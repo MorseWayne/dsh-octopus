@@ -11,8 +11,9 @@ import { BUILTIN_IDS } from '../src/core/categories.ts';
 import { resolveActiveRegistry } from '../src/core/active-registry.ts';
 import {
   buildNativeRoutingPlan, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance,
-  projectSessionPlan, validateNativeSubagentCall,
+  projectSessionPlan, REMINDER_REFRESH_TURNS, shouldEmitNativeSubagentReminder, validateNativeSubagentCall,
 } from '../src/core/native-subagent.ts';
+import type { VisibleReminderMessage } from '../src/core/native-subagent.ts';
 import type { RoutingBehavior, RoutingConfig } from '../src/core/routing-policy.ts';
 import { NativeHarness, customCategory, explicitTarget, route, safeRouting, text } from './helpers.ts';
 
@@ -24,6 +25,42 @@ function mixed(behavior: Partial<RoutingBehavior> = {}): RoutingConfig {
 }
 const call = (model: string, effort?: string) => ({ provider: 'offline', model, ...(effort === undefined ? {} : { reasoning_effort: effort }) });
 function authorized(model: string) { return { provider: 'offline', model }; }
+
+describe('near-field reminder on the committed message surface', () => {
+  const human = { role: 'user', sourceKind: 'user' };
+  const reply = { role: 'assistant', sourceKind: 'model' };
+  const notice = { role: 'user', sourceKind: 'team-router:reminder', text: 'Routes' };
+
+  it('emits on turns 1, 7, 13 and skips every intervening turn', () => {
+    assert.equal(REMINDER_REFRESH_TURNS, 6);
+    const history: VisibleReminderMessage[] = [];
+    for (let turn = 1; turn <= 13; turn++) {
+      const send = shouldEmitNativeSubagentReminder(notice.text, history);
+      assert.equal(send, [1, 7, 13].includes(turn), `turn ${turn}`);
+      history.push(human, ...(send ? [notice] : []), reply);
+    }
+  });
+
+  it('only compares the latest visible reminder, and never sends empty text', () => {
+    const revised = { ...notice, text: 'Routes ' };
+    const history = [notice, reply, human, revised, reply];
+    assert.equal(shouldEmitNativeSubagentReminder(notice.text, history), true);
+    assert.equal(shouldEmitNativeSubagentReminder(revised.text, history), false);
+    assert.equal(shouldEmitNativeSubagentReminder('', []), false);
+    assert.equal(shouldEmitNativeSubagentReminder('', history), false);
+    assert.equal(shouldEmitNativeSubagentReminder(notice.text, [{ role: 'user', sourceKind: 'compact', text: notice.text }]), true);
+  });
+
+  it('counts only human input, once until an assistant reply even across synthetic context', () => {
+    const context = { role: 'user', sourceKind: 'runtime-context' };
+    const tool = { role: 'tool', sourceKind: 'tool' };
+    const history = [notice, reply, context, reply, { role: 'developer', sourceKind: 'user' }, tool, reply];
+    assert.equal(shouldEmitNativeSubagentReminder(notice.text, history, 2), false);
+    history.push(human, context, human, tool, human, reply);
+    assert.equal(shouldEmitNativeSubagentReminder(notice.text, history, 2), true);
+    assert.equal(shouldEmitNativeSubagentReminder(notice.text, history, 3), false);
+  });
+});
 
 describe('core session routing plans', () => {
   it('projects enabled categories once and groups by the complete authorized tuple', () => {
@@ -383,7 +420,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.equal(calls.length, 4);
   });
 
-  it('appends one self-contained trailing user-role reminder per turn across a real bridged tool loop', async t => {
+  it('keeps one trailing user-role reminder across a bridged tool loop and re-emits on mode change', async t => {
     const h = await NativeHarness.create({ routing: mixed({ delegationMode: 'specialist-first' }) }, false);
     t.after(() => h.close());
     const name = 'bridge__host__subagent'; const calls: unknown[] = [];

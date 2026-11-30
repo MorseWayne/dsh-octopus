@@ -1,11 +1,126 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { NativeHarness, customCategory, explicitTarget, route, safeRouting } from './helpers.ts';
+import { NativeHarness, customCategory, explicitTarget, route, safeRouting, text } from './helpers.ts';
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
+import { buildForkSeed, SessionId } from '@deepseek-ai/dsh-session';
 import type { RoutingConfig } from '../src/core/routing-policy.ts';
 import { BUILTIN_IDS } from '../src/core/categories.ts';
-import { LLM_FAILURE_CODES, LlmError } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, LLM_FAILURE_CODES, LlmError } from '@deepseek-ai/dsh-llm';
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
 import { ExecutionStore } from '../src/core/execution-store.ts';
+
+describe('near-field reminder on a native Session', { concurrency: false, timeout: 30_000 }, () => {
+  function setup() {
+    const routing = safeRouting();
+    routing.behavior.delegationMode = 'specialist-first';
+    routing.builtins.writing = { binding: explicitTarget('strong', 'high') };
+    routing.builtins.deep = { binding: explicitTarget('strong') };
+    return NativeHarness.create({ routing }, false);
+  }
+  const reminders = (agent: Agent) => agent.session.deriveMessages().filter(m => m.source.kind === 'team-router:reminder');
+
+  it('only appends on turns 1 and 7; pre-step sees committed history, not the pending input', async t => {
+    const h = await setup(); t.after(() => h.close());
+    const root = await h.lead();
+    const visibleHumanCounts: number[] = [];
+    t.after(h.ctx.on('agent/pre-step', ({ agent, step }, next) => {
+      if (agent === root && step === 1) visibleHumanCounts.push(agent.session.deriveMessages().filter(m => m.source.kind === 'user').length);
+      return next();
+    }));
+    await h.drive(root, 'turn 1', 1);
+    const [first] = reminders(root);
+    assert.ok(first);
+    assert.equal(typeof first.id, 'string');
+    assert.deepEqual(first.source, { kind: 'team-router:reminder', form: 'instructions' });
+    assert.equal(first.role, 'user');
+    assert.equal(first.content.length, 1);
+    assert.equal(first.content[0]?.type, 'text');
+    for (let turn = 2; turn <= 6; turn++) {
+      await h.drive(root, `turn ${turn}`, turn);
+      assert.deepEqual(reminders(root).map(m => m.id), [first.id]);
+    }
+    await h.drive(root, 'turn 7', 7);
+    const refreshed = reminders(root);
+    assert.equal(refreshed.length, 2);
+    assert.notEqual(refreshed[1]!.id, first.id);
+    assert.deepEqual(refreshed[1]!.content, first.content);
+    assert.deepEqual(visibleHumanCounts, [0, 1, 2, 3, 4, 5, 6]);
+  });
+
+  it('immediately appends a changed route table after a parent selection change', async t => {
+    const h = await setup(); t.after(() => h.close());
+    const root = await h.lead(); h.authorize(root);
+    await h.drive(root, 'first', 1);
+    root.model.select(route('fast'));
+    await h.drive(root, 'second', 2);
+    const notices = reminders(root);
+    assert.equal(notices.length, 2);
+    assert.match(JSON.stringify(notices[0]!.content), /writing/);
+    assert.doesNotMatch(JSON.stringify(notices[0]!.content), /: deep /);
+    assert.match(JSON.stringify(notices[1]!.content), /: deep /);
+  });
+
+  it('re-emits after a surface replacement shadows the old reminder', async t => {
+    const h = await setup(); t.after(() => h.close());
+    const root = await h.lead();
+    await h.drive(root, 'first', 1);
+    const [first] = reminders(root);
+    assert.ok(first);
+    const nodes = root.session.surface.nodes.slice(1); // Preserve the native system-prompt head.
+    root.session.append('user/message', createUserMessage({ content: text('Summary of the previous exchange.'),
+      source: { kind: 'runtime-context', form: 'instructions' } }), {
+      surfaceOp: { op: 'replace', startSeq: nodes[0]!, endSeq: nodes.at(-1)! }, sourceEventSeqs: [...nodes],
+    });
+    assert.deepEqual(reminders(root), []);
+    await h.drive(root, 'after compact', 2);
+    const visible = reminders(root);
+    assert.equal(visible.length, 1);
+    assert.notEqual(visible[0]!.id, first.id);
+    assert.deepEqual(visible[0]!.content, first.content);
+  });
+
+  for (const mode of ['resume', 'fork'] as const) {
+    it(`deduplicates inherited reminders on ${mode} without resetting their refresh interval`, async t => {
+      const h = await setup(); t.after(() => h.close());
+      const root = await h.lead();
+      for (let turn = 1; turn <= 5; turn++) await h.drive(root, `turn ${turn}`, turn);
+      const [first] = reminders(root);
+      assert.ok(first);
+      let handle: AgentHandle;
+      if (mode === 'resume') {
+        await h.handles.pop()!.dispose();
+        handle = await h.ctx.agents.resume({ resumeSessionId: root.id });
+      } else {
+        await h.ctx.sessionPersistence.flush();
+        const reader = await h.ctx.sessionPersistence.open(root.id, 'read');
+        try {
+          const { events } = await reader.read();
+          handle = await h.ctx.agents.create({ sessionId: SessionId('forked-root'),
+            meta: { parentSession: root.id, cwd: h.directory, isSeeded: true }, inheritedEventCount: root.session.seq,
+            seed: buildForkSeed(events, events.at(-1)!.seq), agentOptions: route('strong'),
+          });
+        } finally { await reader.close(); }
+      }
+      h.handles.push(handle);
+      await h.drive(handle.agent, 'first input on the reconstructed Agent');
+      assert.deepEqual(reminders(handle.agent).map(m => m.id), [first.id]);
+      await h.drive(handle.agent, 'refresh on turn 7');
+      const refreshed = reminders(handle.agent);
+      assert.equal(refreshed.length, 2);
+      assert.notEqual(refreshed[1]!.id, first.id);
+    });
+  }
+
+  it('appends conservatively when the router cannot read visible history', async t => {
+    const h = await setup(); t.after(() => h.close());
+    const root = await h.lead();
+    await h.drive(root, 'first', 1);
+    // Only fail the router read: the host needs its own later read to construct the request.
+    t.mock.method(root.session, 'deriveMessages', () => { throw new Error('History unavailable'); }, { times: 1 });
+    await h.drive(root, 'second', 2);
+    assert.equal(reminders(root).length, 2);
+  });
+});
 
 // Real Cordis services, AgentLoop, Session events, Teams and native subagents;
 // only LLM transport is offline. Never executes an external CLI or network call.

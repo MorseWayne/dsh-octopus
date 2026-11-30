@@ -142,6 +142,27 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   return lines.join('\n');
 }
 
+export const REMINDER_SOURCE = 'team-router:reminder';
+export const REMINDER_REFRESH_TURNS = 6;
+export interface VisibleReminderMessage { readonly role: string; readonly sourceKind: string; readonly text?: string }
+
+/** Called for a pending human turn. Its input is not yet part of visibleMessages. */
+export function shouldEmitNativeSubagentReminder(nextReminderText: string, visibleMessages: readonly VisibleReminderMessage[], refreshTurns = REMINDER_REFRESH_TURNS): boolean {
+  if (nextReminderText === '') return false;
+  let turns = 1; // Include the pending turn once, even if its inbox contains several human inputs.
+  let countedHuman = false;
+  for (let i = visibleMessages.length - 1; i >= 0; i--) {
+    const message = visibleMessages[i]!;
+    if (message.sourceKind === REMINDER_SOURCE) return message.text !== nextReminderText || turns >= refreshTurns;
+    if (message.role === 'assistant') countedHuman = false;
+    else if (message.role === 'user' && message.sourceKind === 'user' && !countedHuman) {
+      turns++;
+      countedHuman = true;
+    }
+  }
+  return true; // First reminder on this surface, including after compaction.
+}
+
 export function buildNativeSubagentReminder(config: RoutingConfig, session: SessionRouteContext): string {
   const { guidance, delegationMode } = config.behavior;
   if (!guidance || session.authorizationUnavailable || session.isRoot !== true || delegationMode === 'passive') return '';

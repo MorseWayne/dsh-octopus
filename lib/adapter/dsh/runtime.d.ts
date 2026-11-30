@@ -2,11 +2,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 import { NativeTeams } from './native-team.ts';
 import { Config } from './config.ts';
+import { REMINDER_SOURCE } from '../../core/native-subagent.ts';
 import { ExecutionStore } from '../../core/execution-store.ts';
 export { Config } from './config.ts';
 export declare const name = "team-router";
 export declare const inject: string[];
-declare const REMINDER_SOURCE = "team-router:reminder";
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
         [REMINDER_SOURCE]: {

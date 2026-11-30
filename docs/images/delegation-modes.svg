@@ -75,6 +75,6 @@
   <!-- Footer Note -->
   <g transform="translate(36, 296)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="1048" height="34" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
-    <text x="524" y="21.5" text-anchor="middle" fill="#475569" font-size="12">说明：两种主动模式仅在主会话每轮首步追加紧凑提醒（同模型三元组自动合并），且始终优先服从用户“直接回答 / 直接执行”的明确指示。</text>
+    <text x="524" y="21.5" text-anchor="middle" fill="#475569" font-size="12">说明：两种主动模式仅在主会话按需追加紧凑提醒（同模型合并，内容不变时每 6 轮刷新），且始终优先服从用户“直接回答 / 直接执行”的明确指示。</text>
   </g>
 </svg>

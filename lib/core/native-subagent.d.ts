@@ -53,6 +53,15 @@ export type SubagentValidationResult = {
 export declare function projectSessionPlan(registry: ActiveRegistry, session?: SessionRouteContext): SessionRoutingPlan;
 export declare function buildNativeRoutingPlan(config: RoutingConfig, session?: SessionRouteContext): SessionRoutingPlan;
 export declare function buildNativeSubagentGuidance(config: RoutingConfig, session?: SessionRouteContext): string;
+export declare const REMINDER_SOURCE = "team-router:reminder";
+export declare const REMINDER_REFRESH_TURNS = 6;
+export interface VisibleReminderMessage {
+    readonly role: string;
+    readonly sourceKind: string;
+    readonly text?: string;
+}
+/** Called for a pending human turn. Its input is not yet part of visibleMessages. */
+export declare function shouldEmitNativeSubagentReminder(nextReminderText: string, visibleMessages: readonly VisibleReminderMessage[], refreshTurns?: number): boolean;
 export declare function buildNativeSubagentReminder(config: RoutingConfig, session: SessionRouteContext): string;
 export declare function buildTeamFallbackGuidance(config: RoutingConfig, session?: SessionRouteContext): string;
 export declare function validateNativeSubagentCall(config: RoutingConfig, args: unknown, session?: SessionRouteContext): SubagentValidationResult;

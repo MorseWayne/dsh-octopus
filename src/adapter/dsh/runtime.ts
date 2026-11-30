@@ -22,8 +22,8 @@ import { resolveActiveCategory, resolveActiveRegistry } from '../../core/active-
 import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.ts';
 import { DIAGNOSTICS, buildCategoryPrompt, outcomeState, validateDelegateArgs } from '../../core/delegation.ts';
 import type { DelegateArgs } from '../../core/delegation.ts';
-import { buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance, validateNativeSubagentCall } from '../../core/native-subagent.ts';
-import type { SessionRouteContext } from '../../core/native-subagent.ts';
+import { REMINDER_SOURCE, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
+import type { SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
 import { authorizationProjection, assertAuthorizedRoute } from './authorization.ts';
 import type { AuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
@@ -33,7 +33,6 @@ export const name = 'team-router';
 export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm', 'sessionProjections'];
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
-const REMINDER_SOURCE = 'team-router:reminder';
 // Just before the deployment persona suffix on the supported host; use the
 // same late placement if the host cannot look up its suffix order.
 const FALLBACK_SECTION_ORDER = 10_199;
@@ -42,6 +41,15 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     [REMINDER_SOURCE]: { kind: typeof REMINDER_SOURCE } & ContextFormed;
   }
+}
+
+function visibleReminderHistory(agent: Agent): VisibleReminderMessage[] {
+  try {
+    return agent.session.deriveMessages().map(({ role, source, content }) => {
+      const block = source.kind === REMINDER_SOURCE && content.length === 1 ? content[0] : undefined;
+      return { role, sourceKind: source.kind, ...(block?.type === 'text' ? { text: block.text } : {}) };
+    });
+  } catch { return []; } // Missing/unreadable history must not suppress an otherwise eligible reminder.
 }
 
 function toolSupportsModelSelection(definition: Pick<ToolSchema, 'parameters'> | undefined): boolean {
@@ -326,7 +334,7 @@ export class TeamRouter {
         ...state.authorization,
         parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent), isRoot: true,
       });
-      if (text === '') return decision;
+      if (text === '' || !shouldEmitNativeSubagentReminder(text, visibleReminderHistory(agent))) return decision;
       const reminder = createUserMessage({
         content: [{ type: 'text', text }], source: { kind: REMINDER_SOURCE, form: 'instructions' },
       });

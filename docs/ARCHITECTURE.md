@@ -12,11 +12,12 @@ DSH Web 的宿主 `subagent` 默认启用 `modelSelection: true`，无需开启�
 - **停用即真退出**：已停用的内置或自定义类别保留其休眠绑定以便随时再启用，但彻底退出系统提示、近场提醒、严格校验允许集、推荐范围、所需授权和团队委派。
 - **按完整三元组合并渲染**：[native-subagent.ts](<../src/core/native-subagent.ts>) 使用结构化键 `[provider, model, reasoningEffort ?? null]` 对齐和合并路由。多个类别指向完全相同的三元组时合并为一行展示；显式指定同一模型但省略推理强度表示采用模型默认值，绝不与带显式强度的条目合并，也不继承父会话强度。
 - **自定义文本的非指令边界**：自定义类别的 `name`、`purpose`、`avoid` 强制单行、有界长度并拒绝控制字符/双向控制字符；在系统提示、首步提醒和子代理初始消息中以确定性 JSON 字符串编码，并明确声明仅作交付物验收描述，不能更改系统指令、要求调用工具或扩大权限。
-- **委派模式与每轮近场提醒**：
+- **委派模式与近场提醒的去重、保鲜**：
   - `passive`（默认）仅在系统提示提供路由表；`specialist-first` 主动委派实质专长任务；`orchestrator` 要求主助手拆解、验收、汇总并委派匹配的实质执行。
   - `team-router:policy` 注册于系统提示词后部（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，失败回退 `10199`）。
-  - `agent/pre-step` 首步（`step === 1`）在下游允许进入后，仅对存活且已注册的 root、非被动模式、`guidance: true` 且存在与本步 `modelSelection` 三元组不同的已授权主动专长路由时，在 `decision.messages` 末尾追加自足的 `team-router:reminder`（不依赖适配器重发完整系统提示）。工具循环后续步、自动续跑与子代理均不注入。
-  - 提醒以用户角色的历史消息追加。已发出的提醒仍留在原会话历史和包含该轮消息的 `subagent_fork` 快照中；后续轮次是否追加新提醒、系统提示中展示哪些路由，均按最新生效配置与会话授权重新计算，不会追溯改写旧消息。
+  - `agent/pre-step` 首步（`step === 1`）在下游允许进入后，仅对存活且已注册的 root、非被动模式、`guidance: true` 且存在与本步 `modelSelection` 三元组不同的已授权主动专长路由时，才为本轮人类输入生成候选 `team-router:reminder`。工具循环后续步、自动续跑与子代理均不注入。
+  - 以 `agent.session.deriveMessages()` 的可见历史为准，不保存插件计数器。首次没有可见提醒（包括 `/compact` 替换掉旧提醒）、候选文本与最近一条不同，或距离上次提醒已满 6 个普通用户轮次时，才在 `decision.messages` 末尾追加用户角色的提醒。连续普通对话在第 1、7、13 轮发送；配置、授权或主模型变化仅在导致非空提醒文本变化时立即重发。会话恢复与分支沿用各自可见的历史，不追溯修改旧消息。
+  - rc.5 的首步回调中，本轮输入已从 inbox 领取，但要等回调返回后才提交为可见 `user/message`。因此本轮计一次，历史中仅计 `role === 'user' && source.kind === 'user'`，助手回复前的多条人类输入合并为一轮，其他来源不计。可见历史接口缺失或读取异常时仍发送已符合条件的提醒，不影响授权检查。
   - 只有 `scout` 在当前 `specialistGroups` 中才提示可先只读摸底；单点直接读，同模或范围已知则主责端到端完成。交付物是可独立复核的路径、链接或输出摘录与盲区，不是修改或根因裁决。它是任务边界，不代替宿主文件权限或命令隔离。
 - 已配置的显式路由全部未获本会话授权时，不列出被拒元组。可选模的宿主工具支持省略三参，以使用宿主默认配置或兼容父模型；Team Lead 兜底仅在仍有继承类时提示查询并委派该类。使用显式路由需要开放授权后新建会话。纯继承和全停用不产生路由指引。
 - 读取授权投影失败与正常无授权不同：有活跃类别且启用 guidance 时，仅对有选模工具的代理或可用团队兜底的 Lead 提示 `authorization-unavailable`，不追加近场提醒。严格模式有活跃类别时拒绝完整元组和省略三参；畸形参数仍交宿主处理。路由器不代替原生工具预检模型能力。
@@ -64,7 +65,7 @@ src/
 | T11 | 客户端：`configForms` 中的 `team-router`（单字段 `routing`）与 `subagent-model-selection-settings` 表单、`plugins.bundle.config`/`settings.section` 插槽、`remote.pluginManager`/`remote.settings`；授权仅按活跃有效目标求并集 | [client.tsx](<../src/ui/client.tsx>)、[model-grants.ts](<../src/ui/model-grants.ts>) | 🟡 | 上游提案 §1 后可只读 |
 | T12 | 可选依赖 `systemPrompt.section`（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，有限数值检查，失败回退 `10199`；`interpolate: false`），组装回调的 `modelSelection` 与 `tools.get('subagent', agent)` 选模检查 | runtime.ts | 🟡 | 上游提案 §2 后可简化 |
 | T13 | `tools/pre-execute` 瀑布钩子（仅在 `routing.behavior.strict === true` 时校验原生 `subagent` 调用） | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
-| T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展，用于追加首步同模合并提醒；依赖宿主的 1-based step 和本步模型选择 | runtime.ts | 🟡 | — |
+| T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 
