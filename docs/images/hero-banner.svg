@@ -51,7 +51,7 @@
     <!-- Badge -->
     <rect x="64" y="10" width="232" height="28" rx="14" fill="#547DAE" fill-opacity="0.28" stroke="#93C5FD" stroke-opacity="0.35"/>
     <circle cx="80" cy="24" r="4" fill="#6EE7B7"/>
-    <text x="92" y="29" fill="#E2E8F0" font-size="12.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">DeepSeek Harness 插件 · v1.1.2</text>
+    <text x="92" y="29" fill="#E2E8F0" font-size="12.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">DeepSeek Harness 插件 · v1.1.3</text>
   </g>
 
   <!-- Main Heading & Copy -->
