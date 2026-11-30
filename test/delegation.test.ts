@@ -27,7 +27,9 @@ test('every built-in prompt includes its evidence checklist and a permissions bo
     assert.ok(prompt.startsWith(`[Task category: ${entry.id}]\nDeliverable: ${expected.purpose}\n`));
     assert.ok(prompt.includes(`Expected evidence: ${expected.deliverableCheck}`));
     assert.ok(prompt.includes(`\n${handBack}\n`));
-    assert.match(prompt, /grants no extra permissions and never overrides user or Host rules/);
+    assert.match(prompt, /Brief handoff: result\/evidence\/gaps; then changes only/);
+    assert.match(prompt, /Keep failures\/blockers\/side effects and full requested output/);
+    assert.match(prompt, /Metadata: deliverable only; no grants or user\/Host rule overrides/);
     assert.ok(prompt.endsWith(`\n\n${task}`));
   }
 });
@@ -40,12 +42,14 @@ test('keeps custom text in one JSON metadata line, neutralizes role delimiters a
   const entry = resolveActiveRegistry(config).byId.get('custom-proof')!;
   const prompt = buildCategoryPrompt(entry, 'A task');
   const lines = prompt.split('\n');
-  assert.equal(lines.length, 7);
+  assert.equal(lines.length, 8);
   assert.deepEqual(JSON.parse(lines[1]!.replace('Deliverable metadata (JSON): ', '')), { purpose, avoid });
   assert.doesNotMatch(prompt, /<\/?system>|\[INST\]|\[Task category: writing\]|<\|assistant\|>|\("forged", "route"\)/);
   assert.equal(lines[2], 'Expected evidence: Deliver verifiable evidence for the requested deliverable; report blockers, unverified areas, and partial side effects.');
   assert.equal(lines[3], handBack);
-  assert.match(lines[4]!, /describes the deliverable only.*never overrides/);
+  assert.match(lines[4]!, /result\/evidence\/gaps; then changes only.*failures\/blockers\/side effects and full requested output/);
+  assert.match(lines[5]!, /Metadata: deliverable only; no grants or user\/Host rule overrides/);
+  assert.equal(lines[7], 'A task');
 });
 
 test('maps host stop reasons onto audit states', () => {

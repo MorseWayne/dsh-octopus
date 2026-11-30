@@ -56,8 +56,8 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
     const notices = reminders(root);
     assert.equal(notices.length, 2);
     assert.match(JSON.stringify(notices[0]!.content), /writing/);
-    assert.doesNotMatch(JSON.stringify(notices[0]!.content), /: deep /);
-    assert.match(JSON.stringify(notices[1]!.content), /: deep /);
+    assert.doesNotMatch(JSON.stringify(notices[0]!.content), /\\ndeep: Completed scope/);
+    assert.match(JSON.stringify(notices[1]!.content), /\\ndeep: Completed scope/);
   });
 
   it('re-emits after a surface replacement shadows the old reminder', async t => {
@@ -176,6 +176,8 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     assert.match(prompt, /Read-only: facts, key path:line\/URL\/output excerpts, gaps/);
     assert.match(prompt, /~5 KiB or less; explain thin evidence or overruns.*access blocks and counterevidence; no complex diagnosis/);
     assert.match(prompt, /No edits, state-changing commands, complex diagnoses or architecture decisions/);
+    assert.match(prompt, /Brief handoff: result\/evidence\/gaps; then changes only/);
+    assert.match(prompt, /Keep failures\/blockers\/side effects and full requested output/);
   });
 
   // The rc.3 provider used MALFORMED_RESPONSE; rc.4 introduced a dedicated refusal code.

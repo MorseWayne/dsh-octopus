@@ -145,21 +145,46 @@ describe('core session routing plans', () => {
     assert.deepEqual(validateNativeSubagentCall(config, {}, outage), { ok: true });
   });
 
+  it('counts continuation as delegation without promoting read-only owners or turning passive mode proactive', () => {
+    const session = { isRoot: true, parentRoute: route('strong'), authorizedRoutes: [authorized('review'), authorized('fast')] };
+    for (const delegationMode of ['passive', 'specialist-first', 'orchestrator'] as const) {
+      const config = mixed({ delegationMode });
+      const native = buildNativeSubagentGuidance(config, session);
+      const team = buildTeamFallbackGuidance(config, session);
+      const reminder = buildNativeSubagentReminder(config, session);
+      const outputs = [native, team];
+      if (delegationMode === 'passive') assert.equal(reminder, '');
+      else outputs.push(reminder);
+      for (const output of outputs) {
+        assert.match(output, /Reuse its fit, continuable owner, even idle or for approved implementation: host `send_message` counts as delegation/);
+        assert.match(output, /Read-only stays read-only/);
+        assert.match(output, /New host `subagent`.*independently verifiable new deliverable, independent review or unfit\/unresumable owner/);
+        assert.ok(output.indexOf('`send_message`') < output.indexOf('New host `subagent`'));
+        assert.match(output, /No clear receipt\/final\? Check delivery\/effects in child\/files\/messages before retry\/sign-off/);
+        assert.match(output, /Brief handoff: result\/evidence\/gaps; then changes only.*failures\/blockers\/side effects and full requested output/);
+        assert.doesNotMatch(output, /delegate .* via .*subagent.*(?:follow-ups|post-approval)/);
+        if (delegationMode === 'passive') assert.doesNotMatch(output, /delegate substantive matches/);
+        else assert.match(output, delegationMode === 'orchestrator' ? /must delegate substantive matches/ : /(?<!must )delegate substantive matches/);
+      }
+      assert.match(team, /For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection/);
+    }
+  });
+
   it('only suggests an optional scout evidence pack when scout itself is a specialist', () => {
     const config = mixed({ delegationMode: 'specialist-first' });
     config.builtins.scout = { enabled: true, binding: explicitTarget('fast', 'low') };
     const session = { isRoot: true, parentRoute: route('fast', 'high'), authorizedRoutes: [authorized('fast'), authorized('review')] };
     const renderers = [buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance];
     for (const render of renderers) {
-      const hint = /Read known items directly\..*broad unknowns, scout may gather a read-only evidence pack.*clear scope or same model: owner handles it/;
+      const hint = /Read knowns directly\..*Broad unknowns: optional read-only scout evidence pack.*clear scope\/same model: owner/;
       assert.match(render(config, session), hint);
       for (const context of [{ ...session, isRoot: false }, { ...session, parentRoute: route('fast', 'low') },
-        { ...session, authorizedRoutes: [authorized('review')] }]) assert.doesNotMatch(render(config, context), /scout may gather/);
+        { ...session, authorizedRoutes: [authorized('review')] }]) assert.doesNotMatch(render(config, context), /optional read-only scout evidence pack/);
       for (const behavior of [{ ...config.behavior, guidance: false }, { ...config.behavior, delegationMode: 'passive' as const }]) {
-        assert.doesNotMatch(render({ ...config, behavior }, session), /scout may gather/);
+        assert.doesNotMatch(render({ ...config, behavior }, session), /optional read-only scout evidence pack/);
       }
       for (const scout of [{ enabled: false, binding: explicitTarget('fast', 'low') }, { enabled: true }]) {
-        assert.doesNotMatch(render({ ...config, builtins: { ...config.builtins, scout } }, session), /scout may gather/);
+        assert.doesNotMatch(render({ ...config, builtins: { ...config.builtins, scout } }, session), /optional read-only scout evidence pack/);
       }
     }
   });
@@ -174,7 +199,7 @@ describe('core session routing plans', () => {
     assert.equal(buildNativeSubagentReminder(config, session), '');
     const distinct = { ...session, parentRoute: route('review', 'low') };
     assert.match(buildNativeSubagentGuidance(config, distinct), /Specialist-first/);
-    assert.match(buildNativeSubagentReminder(config, distinct), /\("offline", "review", "high"\): ultrabrain \(Conclusions/);
+    assert.match(buildNativeSubagentReminder(config, distinct), /\("offline", "review", "high"\)\nultrabrain: Conclusions/);
     assert.doesNotMatch(buildNativeSubagentReminder(config, distinct), /writing|"fast"|quick|unspecified/);
     assert.match(buildTeamFallbackGuidance(config, distinct), /team_route_status.*\n[\s\S]*categories: ultrabrain\./);
     assert.equal(buildNativeSubagentReminder(config, { ...distinct, isRoot: false }), '');
@@ -439,7 +464,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.equal(notice!.source.form, 'instructions');
     const content = notice!.content[0];
     assert.ok(content?.type === 'text');
-    assert.match(content.text, /\("offline", "fast"\): writing/);
+    assert.match(content.text, /\("offline", "fast"\)\nwriting: /);
     assert.deepEqual(reminders(continuation!).map(m => m.id), [notice!.id]);
     assert.ok(continuation!.messages.some(m => m.role === 'tool'));
     h.updatePolicy({ routing: mixed({ delegationMode: 'orchestrator' }) });
@@ -448,7 +473,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const nextNotice = reminders(after).at(-1)!;
     assert.equal(reminders(after).length, 2);
     assert.equal(after.messages.at(-1), nextNotice);
-    assert.match(JSON.stringify(nextNotice.content), /orchestrator.*must delegate.*post-approval implementation/);
+    assert.match(JSON.stringify(nextNotice.content), /orchestrator.*must delegate.*approved implementation: host `send_message` counts as delegation/);
     for (const behavior of [{ delegationMode: 'passive' }, { guidance: false, delegationMode: 'orchestrator' }] as const) {
       h.updatePolicy({ routing: mixed(behavior) });
       await h.drive(root, 'This turn needs no additional notice.');

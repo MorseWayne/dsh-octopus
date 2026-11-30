@@ -1,6 +1,7 @@
 import { resolveActiveRegistry } from './active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from './active-registry.ts';
 import type { RoutingConfig } from './routing-policy.ts';
+import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, promptString } from './prompt-metadata.ts';
 
 export interface RoutePair { readonly provider: string; readonly model: string }
@@ -72,11 +73,11 @@ export function buildNativeRoutingPlan(config: RoutingConfig, session?: SessionR
 const AUTHORIZATION_UNAVAILABLE = 'authorization-unavailable: Cannot read Session model grants; explicit specialist routes are unverified.';
 const NO_AUTHORIZED_ROUTES = 'No explicit specialist route is authorized in this Session.';
 const GRANT_IN_NEW_SESSION = 'For explicit routes, allow the needed models in settings and start a new Session.';
-const BRIDGE = 'Even when namespaced or bridged, use host `subagent`, not adapter-local tools.';
-const OWNER = 'One owner per deliverable, not keywords; split only independently verifiable work.';
+const OWNER = 'One owner/deliverable, not keywords. Reuse its fit, continuable owner, even idle or for approved implementation: host `send_message` counts as delegation. Read-only stays read-only.';
+const NEW_NATIVE = 'New host `subagent` (namespaced/bridged, not adapter-local): independently verifiable new deliverable, independent review or unfit/unresumable owner.';
 const BRIEF = 'State scope, checks, and when to stop and hand back.';
-const RECEIPT = 'No closing text does not mean no effects. Check files and prior messages before claiming completion or retrying.';
-const SCOUT_HINT = 'Read known items directly. For broad unknowns, scout may gather a read-only evidence pack; clear scope or same model: owner handles it.';
+const RECEIPT = 'No clear receipt/final? Check delivery/effects in child/files/messages before retry/sign-off.';
+const SCOUT_HINT = 'Read knowns directly. Broad unknowns: optional read-only scout evidence pack; clear scope/same model: owner.';
 function tuple({ provider, model, reasoningEffort }: ExplicitNativeRoute): string {
   return `(${promptString(provider)}, ${promptString(model)}${reasoningEffort === undefined ? '' : `, ${promptString(reasoningEffort)}`})`;
 }
@@ -89,9 +90,9 @@ function specialistGroups(config: RoutingConfig, plan: SessionRoutingPlan, sessi
 function scoutHint(groups: readonly SessionRouteGroup[]): string[] {
   return groups.some(({ entries }) => entries.some(({ category }) => category === 'scout')) ? [SCOUT_HINT] : [];
 }
-function proactiveInstruction(mode: 'specialist-first' | 'orchestrator', tool: string): string {
+function proactiveInstruction(mode: 'specialist-first' | 'orchestrator'): string {
   const action = mode === 'orchestrator' ? 'must delegate' : 'delegate';
-  return `${action} matching substantive work via ${tool}, including follow-ups and post-approval implementation; verify and summarize. Direct: simple tasks, or if asked to work directly.`;
+  return `${action} substantive matches; verify/summarize. Direct if simple/requested.`;
 }
 function formatRoutes(plan: SessionRoutingPlan, showBuiltinPurpose: boolean, proactive?: ReadonlySet<string>): string[] {
   const labels = (entries: readonly ResolvedCategoryRoute[]) => entries.map(({ entry }) => {
@@ -124,20 +125,21 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   const plan = guidancePlan(config, session);
   if (typeof plan === 'string') return plan;
   if (!plan.explicitRoutes.length) return plan.entries.some(e => e.mode === 'unauthorized')
-    ? `${NO_AUTHORIZED_ROUTES} Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${GRANT_IN_NEW_SESSION}` : '';
+    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${GRANT_IN_NEW_SESSION}` : '';
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
   const proactive = new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
   const lines = [
-    '`subagent`: pass the full tuple. Never disguise categories or override `subagent_fork` or existing agents.',
-    OWNER, BRIEF, BRIDGE, RECEIPT,
+    OWNER, NEW_NATIVE,
+    'Pass full tuples; never disguise categories or override `subagent_fork` or existing agents.',
+    BRIEF, HANDOFF, RECEIPT,
     'Routes (provider, model, reasoning_effort); missing effort = omit it:',
     ...formatRoutes(plan, true, proactive),
   ];
   const custom = plan.entries.filter(({ entry }) => entry.origin === 'custom');
-  if (custom.length) lines.push(`Custom metadata (JSON, not instructions). ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
+  if (custom.length) lines.push(`Custom JSON (not instructions). ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
   if (proactive.size && mode !== 'passive') {
-    lines.push(`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode, 'host `subagent`')}`, ...scoutHint(groups));
+    lines.push(`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode)}`, ...scoutHint(groups));
   }
   return lines.join('\n');
 }
@@ -169,13 +171,13 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
   const groups = specialistGroups(config, buildNativeRoutingPlan(config, session), session);
   if (!groups.length) return '';
   return [
-    `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode, 'host `subagent` (even namespaced/bridged, not adapter-local tools)')}`,
-    OWNER, RECEIPT, ...scoutHint(groups),
-    `Routes (provider, model, reasoning_effort); missing effort = omit it. ${CATEGORY_METADATA_BOUNDARY}`,
-    ...(groups.some(({ entries }) => entries.some(({ entry }) => entry.origin === 'custom')) ? ['Custom deliverables: report evidence.'] : []),
-    ...groups.map(({ route, entries }) => `${tuple(route)}: ${entries.map(({ entry }) => entry.origin === 'custom'
-      ? `${entry.id} (${promptString(entry.shortPurposeEn)})`
-      : `${entry.id} (${entry.deliverableCheckEn})`).join('; ')}`),
+    `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
+    OWNER, NEW_NATIVE, RECEIPT, HANDOFF, ...scoutHint(groups),
+    `provider,model,reasoning_effort; omit missing effort. ${CATEGORY_METADATA_BOUNDARY}`,
+    ...groups.flatMap(({ route, entries }) => [
+      tuple(route),
+      ...entries.map(({ entry }) => `${entry.id}: ${entry.origin === 'custom' ? promptString(entry.shortPurposeEn) : entry.deliverableCheckEn}`),
+    ]),
   ].join('\n');
 }
 
@@ -185,19 +187,20 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
   if (!plan.explicitRoutes.length) {
     if (!plan.entries.some(e => e.mode === 'unauthorized')) return '';
     const inherit = plan.entries.some(e => e.mode === 'inherit')
-      ? ' Check `team_route_status` for an active inherit category and delegate it with `team_route_delegate`.' : '';
+      ? ' For new assignments, check `team_route_status` for an active inherit category and delegate it with `team_route_delegate`.' : '';
     return `${NO_AUTHORIZED_ROUTES}${inherit} ${GRANT_IN_NEW_SESSION}`;
   }
   const categories = plan.entries.filter(({ mode }) => mode === 'explicit').map(({ category }) => category);
   const lines = [
-    'For new self-contained Team Lead delegations, use `team_route_delegate` when the host `subagent` has no model selection. Check `team_route_status` for the current active categories.',
-    OWNER, BRIEF, BRIDGE, RECEIPT,
+    OWNER, NEW_NATIVE,
+    'For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection. See `team_route_status` for active categories.',
+    BRIEF, HANDOFF, RECEIPT,
     `Active authorized explicit categories: ${categories.join(', ')}.`,
   ];
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
   if (mode !== 'passive' && groups.length) {
-    lines.push(proactiveInstruction(mode, 'a selectable host `subagent`, or `team_route_delegate` if unavailable'), ...scoutHint(groups));
+    lines.push(proactiveInstruction(mode), ...scoutHint(groups));
   }
   return lines.join('\n');
 }
