@@ -31,6 +31,7 @@ interface Props {
     onToggleEnabled?: (section: RoutingSection, next: boolean) => void;
     onModel(section: RoutingSection, choice: ModelChoice): void;
     onEffort(section: RoutingSection, provider: string, model: string, effort: string): void;
+    hideTargets?: boolean;
     extraActions?: React.ReactNode;
     children?: React.ReactNode;
 }

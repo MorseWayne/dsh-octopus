@@ -73,6 +73,25 @@ function editHistory(editor: RoutingEditor, value = '42'): void {
   editor.edit({ ...editor.getSnapshot().draft!, historyLimit: value });
 }
 
+describe('smart panel migration and restore', () => {
+  it('keeps a stale fixed rule dormant, persists a preference and never grants on rollback combined with a history edit', async () => {
+    const config=createDefaultRoutingConfig();
+    config.builtins.quick={binding:{mode:'explicit',provider:'old',model:'missing',reasoningEffort:'high'}};
+    const initial=structuredClone(config.builtins);
+    const form=new FakeForm({routing:config});const editor=new RoutingEditor(form,form.grants);
+    const before=editor.getSnapshot().draft!;
+    editor.edit({...before,preference:'speed',reviewed:{mode:'required',priority:'speed',useAutomaticPool:true,reviewer:{provider:'api',model:'judge',allowScenarioData:true}}});
+    assert.equal(form.writes.length,0,'preparing activation is not a save');
+    assert.equal(await editor.save({catalog:available}),true);
+    editHistory(editor,'101');assert.equal(await editor.save({catalog:available}),true);
+    const {reviewed,...rollback}=editor.getSnapshot().draft!;
+    assert.equal(reviewed?.useAutomaticPool,true);editor.edit({...rollback,historyLimit:'102'});
+    assert.equal(await editor.save({catalog:available}),true);assert.equal(form.grants.writes,0);
+    assert.deepEqual(form.state.value?.routing?.builtins,initial);assert.equal(form.state.value?.routing?.reviewed,undefined);
+    assert.equal(form.state.value?.routing?.preference,'speed');editor.dispose();
+  });
+});
+
 describe('V3 routing form and draft helpers', () => {
   it('renders all 13 built-ins enabled by default and produces normalized V3 config', () => {
     const draft = routingConfigToDraft(createDefaultRoutingConfig());

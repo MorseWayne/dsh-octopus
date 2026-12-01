@@ -10,6 +10,7 @@ declare const recordSchema: z.ZodObject<{
     source: z.ZodEnum<{
         default: "default";
         category: "category";
+        "automatic-pool": "automatic-pool";
     }>;
     policyDigest: z.ZodString;
     target: z.ZodPipe<z.ZodUnknown, z.ZodTransform<{
@@ -23,12 +24,12 @@ declare const recordSchema: z.ZodObject<{
     ownerProcess: z.ZodOptional<z.ZodString>;
     state: z.ZodEnum<{
         running: "running";
+        unknown: "unknown";
         preparing: "preparing";
         completed: "completed";
         failed: "failed";
         cancelling: "cancelling";
         cancelled: "cancelled";
-        unknown: "unknown";
     }>;
     createdAt: z.ZodString;
     updatedAt: z.ZodString;

@@ -1,6 +1,7 @@
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
+import type { ReviewedPolicy } from './reviewed-routing.ts';
 
 export const DELEGATION_MODES = Object.freeze(['passive', 'specialist-first', 'orchestrator'] as const);
 export type DelegationMode = typeof DELEGATION_MODES[number];
@@ -26,6 +27,10 @@ export interface CustomCategory {
 export interface RoutingBehavior { guidance: boolean; delegationMode: DelegationMode; strict: boolean }
 export interface RoutingConfig {
   version: 3;
+  /** Absent for every legacy route; enable explicitly for new root delegations. */
+  reviewed?: ReviewedPolicy;
+  /** Dormant while reviewed selection is disabled; never opts the profile into routing. */
+  preference?: ReviewedPolicy['priority'];
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Partial<Record<BuiltinId, BuiltinOverride>>;
@@ -114,9 +119,33 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): RoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result = baseConfig({});
+  const parsePriority = (v: unknown, path: string): ReviewedPolicy['priority'] =>
+    v === 'balanced' || v === 'quality' || v === 'cost' || v === 'speed' ? v : fail(path, 'invalid priority');
+  if (Object.hasOwn(source, 'preference')) result.preference = parsePriority(source.preference, 'routing.preference');
+  if (Object.hasOwn(source, 'reviewed')) {
+    const reviewed = record(source.reviewed, 'routing.reviewed');
+    const reviewer = record(reviewed.reviewer, 'routing.reviewed.reviewer');
+    onlyFields(reviewed,['mode','reviewer','priority','maxEstimatedSeconds','maxEstimatedUsd','minTaskBenchmarkPct','useAutomaticPool'],'routing.reviewed');
+    onlyFields(reviewer,['provider','model','allowScenarioData'],'routing.reviewed.reviewer');
+    const priority = parsePriority(reviewed.priority, 'routing.reviewed.priority');
+    if (reviewed.mode!=='required' || reviewer.allowScenarioData!==true) fail('routing.reviewed','required mode and explicit reviewer data authorization are required');
+    if (result.preference !== undefined && result.preference !== priority) fail('routing.preference','must match routing.reviewed.priority when both are present');
+    const routeId = (v:unknown) => typeof v==='string' && /^[A-Za-z0-9][A-Za-z0-9./:_-]{0,127}$/.test(v) ? v : fail('routing.reviewed.reviewer','expected an exact provider/model id');
+    const policy:ReviewedPolicy={mode:'required',priority,reviewer:{provider:routeId(reviewer.provider),model:routeId(reviewer.model),allowScenarioData:true}};
+    if (Object.hasOwn(reviewed, 'useAutomaticPool')) {
+      if (reviewed.useAutomaticPool !== true) fail('routing.reviewed.useAutomaticPool','must be true or omitted');
+      policy.useAutomaticPool = true;
+    }
+    for(const key of ['maxEstimatedUsd','maxEstimatedSeconds','minTaskBenchmarkPct'] as const) if(Object.hasOwn(reviewed,key)) {
+      const value=reviewed[key];
+      if(typeof value!=='number' || !Number.isFinite(value) || value<0 || key==='maxEstimatedSeconds' && value===0 || key==='minTaskBenchmarkPct' && value>100) fail(`routing.reviewed.${key}`,'invalid numeric bound');
+      policy[key]=value;
+    }
+    result.reviewed=policy;
+  }
   if (Object.hasOwn(source, 'defaultTarget')) result.defaultTarget = target(source.defaultTarget, 'routing.defaultTarget');
   if (Object.hasOwn(source, 'behavior')) {
     const path = 'routing.behavior';

@@ -5,6 +5,7 @@ import { type RegisterField } from './RouteRow.tsx';
 import type { CustomCategoryDraft, CustomCategorySeed, RoutingSection, RoutingValidationIssue } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 interface Props {
+    hideTargets?: boolean;
     t: Translate;
     locale: 'en' | 'zh';
     custom: readonly CustomCategoryDraft[];

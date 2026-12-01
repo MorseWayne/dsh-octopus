@@ -36,6 +36,8 @@ export interface CustomCategoryDraft {
     binding: Binding;
 }
 export interface RoutingDraft {
+    preference?: NonNullable<RoutingConfig['preference']>;
+    reviewed?: NonNullable<RoutingConfig['reviewed']>;
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -76,8 +78,10 @@ export interface CustomCategorySeed {
 export declare function routingFormConfig(value: RoutingFormValue): RoutingConfig;
 export declare function routingConfigToDraft(input: unknown, persistedCustomIds?: ReadonlySet<string>): RoutingDraft;
 export declare function routingDraftToConfig(draft: RoutingDraft): RoutingConfig;
+export declare function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean;
+export declare function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean;
 export declare function routingConfigMutations(input: unknown): RoutingMutation[];
-export declare function routingDraftIssue(draft: RoutingDraft, catalog?: ModelCatalog, catalogReady?: boolean): RoutingValidationIssue | undefined;
+export declare function routingDraftIssue(draft: RoutingDraft, catalog?: ModelCatalog, catalogReady?: boolean, ignoreSavedTargets?: boolean): RoutingValidationIssue | undefined;
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */
 export declare class RoutingEditor {
     private state;

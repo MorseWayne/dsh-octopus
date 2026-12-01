@@ -32,6 +32,10 @@ export function indexCatalog(catalog?: ModelCatalog): CatalogIndex {
     }
     providers.set(group.id, { id: group.id, name: group.name, failed: failed.has(group.id), searchText: `${group.name}\n${group.id}`.toLowerCase(), duplicateNames, models });
   }
+  // rc.5 omits failed providers from groups; keep them distinguishable from a confirmed absent route.
+  for (const failure of catalog?.failures ?? []) {
+    if (!providers.has(failure.id)) providers.set(failure.id, {id:failure.id,name:failure.name,failed:true,searchText:failure.id.toLowerCase(),duplicateNames:new Set(),models:new Map()});
+  }
   return providers;
 }
 

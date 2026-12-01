@@ -81,6 +81,8 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
 }
 
 export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {
+  // No fixed model is required in the reviewed pool. Never turn research cards into session grants.
+  if (registry.config.reviewed?.useAutomaticPool) return [];
   const pairs = new Map<string, { provider: string; model: string }>();
   for (const { effectiveTarget } of registry.entries) {
     if (effectiveTarget.mode !== 'explicit') continue;

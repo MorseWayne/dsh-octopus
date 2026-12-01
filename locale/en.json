@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Team task routing",
-    "description": "Route native DSH delegations by deliverable with 13 built-in categories and up to 8 custom categories. Editing routing config directly does not grant model access. Save in Team task routing settings to add missing profile grants, then start a new session; existing sessions keep their permissions."
+    "description": "Open Configuration to preview model selection, browse evidence and set a quality, cost or speed preference. Smart routing is off by default. Preview changes before enabling, and restore saved bindings at any time. Browsing never calls a model or grants access."
   }
 }

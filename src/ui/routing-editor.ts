@@ -44,6 +44,8 @@ export interface CustomCategoryDraft {
   binding: Binding;
 }
 export interface RoutingDraft {
+  preference?: NonNullable<RoutingConfig['preference']>;
+  reviewed?: NonNullable<RoutingConfig['reviewed']>;
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -121,6 +123,8 @@ export function routingConfigToDraft(input: unknown, persistedCustomIds?: Readon
   return {
     defaultTarget: structuredClone(config.defaultTarget),
     behavior: { ...config.behavior },
+    ...(config.preference ? {preference:config.preference} : {}),
+    ...(config.reviewed ? {reviewed:structuredClone(config.reviewed)} : {}),
     builtins,
     custom,
     historyLimit: String(config.historyLimit),
@@ -150,10 +154,24 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     version: 3,
     defaultTarget: draft.defaultTarget,
     behavior: draft.behavior,
+    ...(draft.preference ? {preference:draft.preference} : {}),
+    ...(draft.reviewed ? {reviewed:draft.reviewed} : {}),
     builtins,
     custom,
     historyLimit: draft.historyLimit.trim() === '' ? NaN : Number(draft.historyLimit),
   });
+}
+
+// Editing preferences, enabling review or restoring bindings must not also repair or widen child grants.
+export function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean {
+  return JSON.stringify(draft.reviewed) !== JSON.stringify(baseline.reviewed) || draft.preference !== baseline.preference;
+}
+export function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean {
+  try {
+    const { reviewed: a, preference: ap, ...before } = baseline;
+    const { reviewed: b, preference: bp, ...after } = routingDraftToConfig(draft);
+    return (JSON.stringify(a) !== JSON.stringify(b) || ap !== bp) && routingConfigFingerprint(before) === routingConfigFingerprint(after);
+  } catch { return false; }
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
@@ -187,6 +205,7 @@ export function routingDraftIssue(
   draft: RoutingDraft,
   catalog?: ModelCatalog,
   catalogReady = catalog !== undefined,
+  ignoreSavedTargets = draft.reviewed?.useAutomaticPool === true,
 ): RoutingValidationIssue | undefined {
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
@@ -206,7 +225,7 @@ export function routingDraftIssue(
   }
 
   if (draft.defaultTarget.mode === 'explicit') {
-    const issue = validateExplicitTarget('default', draft.defaultTarget, anyEnabledFollowsDefault, catalog, catalogReady);
+    const issue = validateExplicitTarget('default', draft.defaultTarget, !ignoreSavedTargets && anyEnabledFollowsDefault, catalog, catalogReady);
     if (issue) return issue;
   }
 
@@ -214,7 +233,7 @@ export function routingDraftIssue(
     const entry = draft.builtins[id];
     if (!entry || entry.binding.mode !== 'explicit') continue;
     // Dormant bindings on disabled categories still need valid structure, but stale catalog entries never block saving or disabling.
-    const issue = validateExplicitTarget(id, entry.binding, entry.enabled, catalog, catalogReady);
+    const issue = validateExplicitTarget(id, entry.binding, !ignoreSavedTargets && entry.enabled, catalog, catalogReady);
     if (issue) return issue;
   }
 
@@ -234,7 +253,7 @@ export function routingDraftIssue(
       return { section, field: 'avoid', reason: 'text' };
     }
     if (entry.binding.mode === 'explicit') {
-      const issue = validateExplicitTarget(section, entry.binding, entry.enabled, catalog, catalogReady);
+      const issue = validateExplicitTarget(section, entry.binding, !ignoreSavedTargets && entry.enabled, catalog, catalogReady);
       if (issue) return issue;
     }
   }
@@ -529,8 +548,16 @@ export class RoutingEditor {
     })();
 
     const catalogReady = options.catalogReady ?? options.catalog !== undefined;
-    if (!behaviorOnlyCandidate || catalogReady) {
-      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady);
+    const policyOnly = this.savedConfig !== undefined && policyOnlyEdit(state.draft, this.savedConfig);
+    const policyChange = !!this.savedConfig && changesPolicy(state.draft, this.savedConfig);
+    if (!policyOnly && (!behaviorOnlyCandidate || catalogReady)) {
+      const before=this.savedConfig;
+      const sameBindings = !!before && (()=>{ try {
+        const after=routingDraftToConfig(state.draft!);
+        const targets=(c:RoutingConfig)=>JSON.stringify([c.defaultTarget,c.builtins,c.custom.map(x=>[x.id,x.binding,x.enabled])]);
+        return targets(before)===targets(after);
+      } catch { return false; } })();
+      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || (policyChange && sameBindings));
       if (issue) {
         this.publish({ ...state, issue, error: undefined, notice: undefined });
         return false;
@@ -544,7 +571,7 @@ export class RoutingEditor {
       return false;
     }
 
-    const required = requiredModelRoutes(parsedConfig);
+    const required = policyChange ? [] : requiredModelRoutes(parsedConfig);
     const grant = planModelGrant(required, this.grants.getSnapshot());
     const configDirty = this.savedFingerprint === undefined || routingConfigFingerprint(parsedConfig) !== this.savedFingerprint;
     if (!configDirty && grant.kind === 'complete') return false;

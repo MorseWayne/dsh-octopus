@@ -6,6 +6,7 @@ import {
 } from '../src/core/categories.ts';
 import { createDefaultRoutingConfig, parseBinding, parseRoutingConfig, parseTarget, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import type { CustomCategory } from '../src/core/routing-policy.ts';
+import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 
 const target = { mode: 'explicit', provider: 'p', model: 'm' } as const;
 const custom = (id = 'custom-evidence'): CustomCategory => ({ id, name: 'Evidence', purpose: 'Verify sources.', enabled: true, proactive: false, binding: { mode: 'default' } });
@@ -61,6 +62,26 @@ it('generates ASCII slugs with deterministic fallback, collisions and length bou
 });
 
 describe('V3 strict parsing and fingerprint', () => {
+  it('round-trips the optional reviewed pool overlay without rewriting fixed routes or requesting new grants', () => {
+    const reviewed = {mode:'required',priority:'cost',reviewer:{provider:'api',model:'judge',allowScenarioData:true}} as const;
+    const fixed = parseRoutingConfig({version:3,defaultTarget:target,builtins:{quick:{binding:{mode:'inherit'}}},custom:[custom()]});
+    const old = parseRoutingConfig({...fixed,reviewed});
+    const auto = parseRoutingConfig({...old,reviewed:{...reviewed,useAutomaticPool:true}});
+    assert.deepEqual(old.reviewed,reviewed); assert.ok(!Object.hasOwn(old,'preference'));
+    assert.deepEqual(auto.builtins,fixed.builtins); assert.deepEqual(auto.custom,fixed.custom); assert.deepEqual(auto.defaultTarget,target);
+    assert.notEqual(routingConfigFingerprint(old),routingConfigFingerprint(auto));
+    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(auto)),[]);
+    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry({...auto,reviewed})),[{provider:'p',model:'m'}]);
+    const {reviewed:_off,...restored} = auto; assert.deepEqual(restored,fixed);
+    for(const value of [false,undefined,'true',1]) rejectConfig({...old,reviewed:{...reviewed,useAutomaticPool:value}},/useAutomaticPool/);
+    for(const preference of ['balanced','quality','cost','speed'] as const) {
+      const off = parseRoutingConfig({...fixed,preference}); assert.equal(off.preference,preference); assert.equal(off.reviewed,undefined);
+      assert.notEqual(routingConfigFingerprint(off),routingConfigFingerprint(fixed));
+    }
+    assert.equal(parseRoutingConfig({...auto,preference:'cost'}).reviewed!.priority,'cost');
+    rejectConfig({...old,preference:'quality'},/must match/); rejectConfig({...fixed,preference:'fast'},/priority/);
+    rejectConfig({...fixed,preference:undefined},/priority/); rejectConfig({...fixed,useAutomaticPool:true},/unknown/);
+  });
   it('defaults omitted top-level fields only, validates version, and detaches views', () => {
     const a = createDefaultRoutingConfig(); const b = createDefaultRoutingConfig();
     assert.deepEqual(a, b); assert.deepEqual(parseRoutingConfig({ version: 3 }), { ...a, builtins: {} });

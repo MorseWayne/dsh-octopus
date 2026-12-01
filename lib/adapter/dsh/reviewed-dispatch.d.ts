@@ -1,0 +1,100 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { type ModelEvidence } from '../../core/model-evidence.ts';
+import type { RoutingConfig } from '../../core/routing-policy.ts';
+import { type AuthorizedRoute } from './authorization.ts';
+import { type ReviewedCoverage } from './reviewed-coverage.ts';
+declare module '@deepseek-ai/dsh-llm' {
+    interface LlmRequestPurposeMap {
+        'team-router-review': true;
+    }
+}
+export declare const REVIEWED_TOOL = "reviewed_subagent";
+export declare const REVIEWED_HINT = "For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.";
+interface Access {
+    config(): RoutingConfig;
+    root(agent: Agent): boolean;
+    teamLead(agent: Agent): boolean;
+    grants(agent: Agent): readonly AuthorizedRoute[] | null;
+}
+export declare function bounded<T>(signal: AbortSignal, promise: Promise<T>): Promise<T>;
+export interface ReviewerProbeResult {
+    /** prepareCall returned the requested single-use call, not proof of upstream delivery. */
+    prepared: boolean;
+    /** Entered the Host's prepared stream method, not confirmation of a provider receipt or billing. */
+    streamInvoked: boolean;
+    /** Saw nonempty Host text/reasoning content before termination, not proof of a remote response or valid verdict. */
+    responseObserved: boolean;
+    outcome: 'approved' | 'abstained' | 'invalid-response' | 'prepare-failed' | 'stream-failed' | 'cancelled' | 'timeout';
+}
+/** One fixed-data diagnostic, not dispatch, authorization, transport attestation or an agent tool.
+ * The host action must authorize and check the exact route before calling. rc.5 exposes no
+ * per-call retry knob; this single prepared stream never enters agent-loop request recovery. */
+export declare function runReviewerProbe(ctx: Pick<Context, 'llm'>, target: Readonly<{
+    provider: string;
+    model: string;
+}>, signal: AbortSignal): Promise<ReviewerProbeResult>;
+/** The model-visible wrapper cannot edit original calls. It mints one short-lived non-model-chosen
+ * native call id, which only one matching pipeline invocation can consume. No admission replay. */
+export declare class ReviewedDispatcher {
+    private readonly ctx;
+    private readonly access;
+    private readonly coverage;
+    private readonly cards;
+    private readonly tickets;
+    private readonly lifetime;
+    private generation;
+    private readonly parentSteps;
+    constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage, cards?: readonly ModelEvidence[]);
+    assertCoverage(agent: Agent, provider: string): void;
+    install(): void;
+    private rawName;
+    takeTeamBinding(exec: Readonly<ToolExecution>): {
+        target: {
+            mode: "explicit";
+            provider: string;
+            model: string;
+            reasoningEffort?: string;
+        };
+        check: () => void;
+    } | undefined;
+    guard(exec: Readonly<ToolExecution>): "Invalid reviewed delegation receipt" | "Reviewed policy, authorization, role or runtime changed before dispatch" | "Cannot verify reviewed delegation policy" | "Direct new delegation is blocked by reviewed routing. Use reviewed_subagent; no child was started." | undefined;
+    run(raw: Record<string, unknown>, exec: ToolRunContext): Promise<{
+        activation: import("@deepseek-ai/dsh-util-values").JsonValue;
+        review: {
+            evidenceVersion: string;
+            category: string;
+            scenario: {
+                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
+                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
+                depth: "routine" | "complex";
+                image: boolean;
+                minContextTokens: number;
+            };
+            priority: "quality" | "balanced" | "cost" | "speed";
+            pool: string;
+            selection: string;
+            qualified: number;
+            reviewedCandidates: number;
+            nomination: string;
+            decision: {
+                decision: "approve";
+            } | {
+                decision: "switch";
+                id: string;
+                reason: "quality" | "cost" | "speed" | "task-fit";
+            };
+            selected: string;
+            nominationReason: {
+                taskEvidence: string;
+                categoryPrior: boolean;
+                qualityBand: string;
+                peerOrder: string;
+                costBasis: string;
+                durationBasis: string;
+            };
+        };
+    }>;
+}
+export {};

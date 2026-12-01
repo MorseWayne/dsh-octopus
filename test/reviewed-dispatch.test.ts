@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import {it} from 'node:test';
+import {join} from 'node:path';
+import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
+import { ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import {defineTool} from '@deepseek-ai/dsh-tools';
+import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
+import {NativeHarness, customCategory, safeRouting, route} from './helpers.ts';
+import * as router from '../src/index.ts';
+import { bounded, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
+import {rc5Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
+import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
+const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
+const card={...MODEL_EVIDENCE[0]!,provider:'offline',model:'fast'};
+async function fixture(team:boolean, candidates=[card], grants=['fast']) {
+ const config=safeRouting(); config.reviewed=policy;
+ const h=await NativeHarness.create({routing:config},team);
+ try {
+  await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
+  h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
+    // Offline fixture attests only the no-I/O synthetic adapter; use the production backend check and actual handler.
+    const coverage=rc5Coverage(ctx);
+    await new router.TeamRouter(ctx,c,{cards:candidates,coverage:{...coverage,
+      assertCaller:(_a,p)=>assert.equal(p,'offline'),assertReviewer:p=>assert.equal(p,'offline')}}).start();
+  }},{routing:config,stateDir:join(h.directory,'routes')});
+  const root=await h.lead(); h.authorize(root,grants);
+  const toolSet=await h.ctx.tools.resolve({agent:root,modelSelection:route('strong'),signal:h.signals.signal});
+  let n=0;
+  const exec=async(name:string,args:object, signal=h.signals.signal)=>{
+    const b=await h.ctx.tools.execute({agent:root,toolSet,signal,calls:[{type:'tool-call',name,id:ToolCallId(`offline-reviewed-${++n}`),arguments:JSON.stringify(args)}]});
+    return b.results[0]!.result;
+  };
+  return {h,config,root,exec,toolSet, review:(name:string)=>exec(REVIEWED_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'TASK_SENTINEL',description:'SECRET_LABEL',name})};
+ } catch(e) {await h.close();throw e;}
+}
+for(const team of [false,true]) it(`runs an actual reviewed ${team?'Team':'ordinary'} child; singleton review and no raw delegation`,async()=>{
+ const {h,root,review,exec}=await fixture(team);
+ try {
+  assert.throws(()=>rc5Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
+  const denied=await exec('subagent',{prompt:'TASK_SENTINEL',description:'work'}); assert.equal(denied.isError,true);
+  const result=await review('checked'); assert.equal(result.isError,false,JSON.stringify(result));
+  const calls=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(calls.length,1);assert.equal(calls[0]!.sessionId,undefined);assert.deepEqual(calls[0]!.tools,[]);
+  assert.doesNotMatch(JSON.stringify(calls[0]!.messages),/TASK_SENTINEL|SECRET_LABEL/);
+  assert.equal(h.created.length,2);if(team)assert.equal((await h.status(root)).executions.length,1);
+ } finally {await h.close();}
+});
+for(const team of [false,true]) it(`review approval cannot override an independently denied ${team?'Team':'ordinary'} native tool`,async()=>{
+ const {h,review}=await fixture(team);try {
+  h.ctx.tools.guard(exec=>exec.name===(team?'team_route_delegate':'subagent')?'separate host approval denied':undefined);
+  const denied=await review('denied');assert.equal(denied.isError,true);assert.equal(h.created.length,1);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
+ }finally{await h.close();}
+});
+it('abstention, unsound output, unknown reviewer, missing consent and late policy changes never submit',async()=>{
+ const {h,config,review}=await fixture(true);
+ try {
+  for(const answer of ['{"decision":"abstain"}','not JSON','{"decision":"switch","id":"c42","reason":"quality"}']){h.adapter.reviewerReply=answer;assert.equal((await review('no-launch')).isError,true);}
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,3);
+  h.adapter.reviewerReply='{"decision":"approve"}'; const gate=h.adapter.holdNextRequest();const pending=review('stale');await gate.started;
+  h.updatePolicy({routing:{...config,reviewed:{...policy,priority:'speed'}}});gate.release();assert.equal((await pending).isError,true);
+  h.updatePolicy({routing:{...config,reviewed:{...policy,reviewer:{...policy.reviewer,model:'missing'}}}});assert.equal((await review('missing')).isError,true); assert.equal(h.created.length,1);
+ } finally {await h.close();}
+});
+it('empty shortlist and custom workflow alias perform zero reviews and zero starts',async()=>{
+ const {h,review,root}=await fixture(false,[]);try {
+  let executed=0;
+  h.fibers.push(await h.ctx.plugin({name:'tool-workflow',inject:['tools'],apply(ctx,config:{toolName:string}) {ctx.tools.register(defineTool({name:config.toolName,description:'Synthetic new workflow',parameters:{},output:{schema:{type:'json'},render:()=>[]},execute:async()=>++executed}));}}, {toolName:'unusual_batch'}));
+  assert.equal((await review('no-cards')).isError,true);
+  const b=await h.ctx.tools.execute({agent:root,signal:h.signals.signal,calls:[{type:'tool-call',name:'unusual_batch',id:ToolCallId('alias'),arguments:'{}'}]});
+  assert.equal(b.results[0]?.result.isError,true);assert.equal(executed,0);assert.equal(h.adapter.requests.length,0);assert.equal(h.created.length,1);
+ }finally{await h.close();}
+});
+it('an omitted effort lock requires an advertised matching default, not the parent effort or an invented high',async()=>{
+ const {h,config,review}=await fixture(true);try {
+  h.updatePolicy({routing:{...config,builtins:{...config.builtins,quick:{enabled:true,binding:{mode:'explicit',provider:'offline',model:'fast'}}}}});
+  assert.equal((await review('unknown-default')).isError,true);assert.equal(h.adapter.requests.length,0);
+  const original=h.adapter.resolveModel.bind(h.adapter);const {ReasoningEffortId}=await import('@deepseek-ai/dsh-llm');
+  h.adapter.resolveModel=async(...args)=>{const info=await original(...args);return {...info,reasoning:{...info.reasoning!,defaultEffort:ReasoningEffortId('high')}};};
+  assert.equal((await review('known-default')).isError,false);assert.equal(h.created.length,2);
+ } finally{await h.close();}
+});
+const pin = {provider:'offline',model:'strong',reasoningEffort:'high'};
+const exactTask = {category:'quick',depth:'routine',workload:'repository-code',prompt:'PIN_TASK_SECRET',description:'bounded task',requestedTarget:pin};
+for(const team of [false,true]) it(`only an explicit reversible migration relaxes fixed bindings in reviewed ${team?'Team':'ordinary'} routing`,async()=>{
+ const {h,config,root,review}=await fixture(team);
+ try {
+  for(const binding of [{mode:'inherit'},{mode:'explicit',provider:'offline',model:'strong'},{mode:'default'}] as const) {
+    const locked={...config,defaultTarget:{mode:'explicit',provider:'offline',model:'strong',reasoningEffort:'high'} as const,builtins:{...config.builtins,quick:{binding}}};
+    h.updatePolicy({routing:locked}); assert.equal((await review('locked')).isError,true);
+    h.updatePolicy({routing:{...locked,reviewed:{...policy,useAutomaticPool:true}}});
+    const ok=await review(`auto-${binding.mode}`); assert.equal(ok.isError,false,JSON.stringify(ok));
+    if(team){const status=await h.status(root);const cat=status.categories.find(c=>c.id==='quick')!;assert.equal(cat.source,'automatic-pool');assert.equal(cat.target,null);assert.equal(status.executions.at(-1)!.source,'automatic-pool');}
+    h.updatePolicy({routing:locked}); assert.equal((await review('restored')).isError,true);
+  }
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,3); assert.equal(h.created.length,4);
+ } finally{await h.close();}
+});
+for(const team of [false,true]) it(`disabling reviewed mode restores the actual ${team?'Team':'ordinary strict'} fixed route`,async()=>{
+ const {h,config,exec,review}=await fixture(team,[card],['fast','strong']);
+ try {
+  const {reviewed:_disabled,...legacy}=config;
+  const fixed={...legacy,behavior:{...config.behavior,strict:true},defaultTarget:{mode:'explicit' as const,...pin}};
+  h.updatePolicy({routing:{...fixed,reviewed:{...policy,useAutomaticPool:true}}});
+  assert.equal((await review('pooled')).isError,false);assert.equal(h.created[1]!.model?.current()?.model,'fast');
+  h.updatePolicy({routing:{...fixed,preference:'speed'}});assert.equal((await review('not-enabled')).isError,true);
+  const basic={description:'restore original',prompt:'verify legacy routing',name:'restored'};
+  if(!team){const denied=await exec('subagent',{...basic,provider:'offline',model:'fast',reasoning_effort:'high'});assert.equal(denied.isError,true);}
+  const ok=await exec(team?'team_route_delegate':'subagent',team?{...basic,category:'quick'}:{...basic,provider:'offline',model:'strong',reasoning_effort:'high'});
+  assert.equal(ok.isError,false,JSON.stringify(ok));assert.equal(h.created[2]!.model?.current()?.model,'strong');
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
+ }finally{await h.close();}
+});
+for(const team of [false,true]) it(`requires host confirmation for each exact ${team?'Team':'ordinary'} request; no persistent pin or fallback`,async()=>{
+ const strong={...card,model:'strong',costUsdPerTask:2};
+ const {h,config,root,exec,review}=await fixture(team,[{...card,costUsdPerTask:1},strong],['fast','strong']);
+ try {
+  const auto={...config,reviewed:{...policy,useAutomaticPool:true as const}}; h.updatePolicy({routing:auto});
+  const count=()=>h.adapter.requests.filter(r=>r.purpose==='team-router-review').length;
+  const none=await exec(REVIEWED_TOOL,exactTask); assert.equal(none.isError,true); assert.equal(count(),0);assert.equal(h.created.length,1);
+  h.fibers.push(await h.ctx.plugin(ApprovalService,{policy:'ask'}));
+  let allowed=true;const asks:string[]=[];h.ctx.on('approval/request',async req=>{assert.equal(req.toolName,REVIEWED_TOOL);assert.ok(req.callId);asks.push(req.reason!);return allowed?'allowed-once':'rejected';});
+  const drivePin=async()=>{h.adapter.callToolOnNextRequest(REVIEWED_TOOL,exactTask);await h.drive(root,'Use the specified exact target once.');};
+  await drivePin(); assert.equal(count(),1);assert.equal(h.created.length,2);assert.equal(h.created[1]!.model?.current()?.model,'strong');
+  assert.match(asks[0]!,/\["offline","strong","high"\]/); assert.doesNotMatch(asks[0]!,/PIN_TASK_SECRET/);
+  const payload=JSON.parse((h.adapter.requests.find(r=>r.purpose==='team-router-review')!.messages[0]!.content[0] as {text:string}).text);
+  assert.equal(payload.candidates.length,1); assert.doesNotMatch(JSON.stringify(payload),/PIN_TASK_SECRET|requestedTarget/);
+  allowed=false;await drivePin();assert.equal(asks.length,2);assert.equal(count(),1);assert.equal(h.created.length,2);
+  allowed=true;h.adapter.reviewerReply='{"decision":"abstain"}';await drivePin();assert.equal(asks.length,3);assert.equal(count(),2);assert.equal(h.created.length,2);
+  h.adapter.reviewerReply='{"decision":"approve"}'; assert.equal((await review('next-auto')).isError,false);assert.equal(h.created[2]!.model?.current()?.model,'fast');assert.equal(asks.length,3);
+ } finally{await h.close();}
+});
+it('refuses an exact target on a policy change during confirmation or effort loss after review',async()=>{
+ const {h,config,root}=await fixture(false);try {
+  h.fibers.push(await h.ctx.plugin(ApprovalService,{policy:'ask'}));
+  let phase:'revert'|'lose-effort'='revert';let asked=0;
+  h.ctx.on('approval/request',async()=>{asked++;if(phase==='revert')h.updatePolicy({routing:config});return 'allowed-once';});
+  h.ctx.on('llm/stream',(opt,next)=>{if(opt.purpose==='team-router-review' && phase==='lose-effort')h.adapter.efforts.set('fast',['low']);return next();});
+  for(const p of ['revert','lose-effort'] as const){phase=p;h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true}}});
+   h.adapter.callToolOnNextRequest(REVIEWED_TOOL,{...exactTask,requestedTarget:{...pin,model:'fast'}});
+   await h.drive(root,'Confirm this exact model and effort once.');assert.equal(h.created.length,1);
+  }
+  assert.equal(asked,2);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
+ }finally{await h.close();}
+});
+it('requestedTarget cannot invent grants, revive old models, loosen a category, skip quality, or change the effort',async()=>{
+ const weak={...card,effort:'low',benchmark:{...card.benchmark!,codingPct:40.2}};
+ const {h,config,exec}=await fixture(false,[card,weak,{...card,model:'strong'},{...card,model:'review',retired:true}],['fast','review']);
+ try {
+  const run=(requestedTarget:unknown,extra:object={})=>exec(REVIEWED_TOOL,{...exactTask,requestedTarget,...extra});
+  const good={...pin,model:'fast'};
+  const refused=async(t:unknown,extra:object={})=>{const r=await run(t,extra);assert.equal(r.isError,true);assert.doesNotMatch(JSON.stringify(r),/no approval service/,'must fail before confirmation');};
+  await refused(pin);await refused({...pin,model:'review'});await refused({...good,reasoningEffort:'low'}); // viable alone but outside the full quality band
+  await refused({...good,reasoningEffort:'xhigh'});await refused({...good,yes:true});await refused({model:'fast'});await refused({...good,model:' fast'});
+  h.updatePolicy({routing:{...config,builtins:{quick:{binding:{mode:'inherit'}}}}});await refused(good);
+  h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true},builtins:{quick:{enabled:false}}}});await refused(good);
+  h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true,maxEstimatedUsd:0}}});await refused(good);
+  h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true}}});await refused(good,{image:true});
+  assert.equal(h.adapter.requests.length,0);assert.equal(h.created.length,1);
+ } finally{await h.close();}
+});
+it('two parallel approvals stay call-bound; no replay on a native post-admission error',async()=>{
+ const {h,review}=await fixture(false);try {
+  const [one,two]=await Promise.all([review('first'),review('second')]);assert.equal(one.isError,false);assert.equal(two.isError,false);
+  assert.equal(h.created.length,3);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,2);
+  const start=h.ctx.subagents.startActivation.bind(h.ctx.subagents);let accepted=0;
+  h.ctx.subagents.startActivation=async(...args)=>{const result=await start(...args);accepted++;throw new Error('publication error');};
+  const unknown=await review('uncertain');assert.equal(unknown.isError,true);assert.match(JSON.stringify(unknown),/unconfirmed/);assert.equal(accepted,1);assert.equal(h.created.length,4);
+ }finally{await h.close();}
+});
+it('guards a fresh supported parent at stream submission and refuses a generation replaced after pre-step',async()=>{
+ const {h,root}=await fixture(false);try {
+  await h.drive(root,'Initial request',1);
+  h.ctx.on('agent/pre-step',async(_event,next)=>{const d=await next();h.ctx.emit('llm/adapters-updated');return d;},{prepend:true});
+  root.inbox.clear();const {createUserMessage}=await import('@deepseek-ai/dsh-llm');root.followup(createUserMessage({content:[{type:'text',text:'Changed adapter topology'}],source:{kind:'user'}}));
+  await root.whenIdle();assert.equal(h.requests(root).length,1);assert.equal(h.created.length,1);
+ }finally{await h.close();}
+});
+it('sends only the standalone reviewer envelope, even with private root history and a custom category',async()=>{
+ const {h,root,config,exec}=await fixture(false);try {
+  await h.drive(root,'PRIVATE_EARLIER_HISTORY');
+  const custom=customCategory('custom-private-category-id',{name:'PRIVATE_LABEL',purpose:'PRIVATE_PURPOSE',avoid:'PRIVATE_AVOID'});
+  h.updatePolicy({routing:{...config,custom:[custom]}});
+  h.adapter.reviewerReply='{"decision":"abstain"}';
+  const denied=await exec(REVIEWED_TOOL,{category:custom.id,depth:'routine',workload:'repository-code',focus:'verification',minContextTokens:100,
+   prompt:'PRIVATE_CHILD_BRIEF',description:'PRIVATE_DESCRIPTION',name:'private-child-name',cwd:'/PRIVATE_WORKDIR'});
+  assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/abstained/);
+  assert.ok(h.requests(root).some(r=>JSON.stringify(r.messages).includes('PRIVATE_EARLIER_HISTORY')));
+  const calls=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(calls.length,1);
+  const request=calls[0]!;assert.deepEqual(Object.keys(request).sort(),['maxTokens','messages','model','provider','purpose','signal','system','tools']);
+  assert.equal(request.provider,'offline');assert.equal(request.model,'review');assert.equal(request.maxTokens,160);assert.deepEqual(request.tools,[]);
+  assert.ok(request.signal instanceof AbortSignal);assert.match(request.system!,/^Review one proposed new child model\./);
+  assert.doesNotMatch(JSON.stringify(request),/PRIVATE_|custom-private-category-id|private-child-name|"replayState"|"toolHistory"/);
+  assert.equal(request.messages.length,1);const message=request.messages[0]!;assert.equal(message.role,'user');
+  assert.deepEqual(Object.keys(message).sort(),['content','role']);assert.equal(message.content.length,1);
+  const block=message.content[0]!;assert.equal(block.type,'text');if(block.type!=='text')assert.fail('Only text is allowed');
+  assert.deepEqual(Object.keys(block).sort(),['text','type']);
+  const bench=card.benchmark;assert.deepEqual(JSON.parse(block.text),{category:'custom',workload:'repository-code',depth:'routine',focus:'verification',image:false,minContextTokens:100,priority:'balanced',nomination:'c1',
+   candidates:[{id:'c1',evidence:card.evidence,summary:card.summary.slice(0,280),capabilities:card.strengths,effort:card.effort,estimatedTaskUsd:card.costUsdPerTask,estimatedTaskSeconds:card.durationSeconds,
+    externalBenchmarkNotAccountData:bench?{index:bench.index,coding:bench.codingPct,terminal:bench.terminalPct,minutes:bench.minutesPerTask,usd:bench.usdPerTask}:null}]});
+  assert.equal(h.created.length,1);
+ }finally{await h.close();}
+});
+it('does not dispatch on refusal, non-stop finish, incomplete or contradictory reviewer streams',async()=>{
+ const {h,root,review}=await fixture(true);try {
+  const approval='{"decision":"approve"}';const frame=(s:string):StreamChunk[]=>[
+   {type:'block-start',index:0,blockType:'text'},{type:'text-delta',index:0,text:s},{type:'block-end',index:0,block:{type:'text',text:s}}];
+  const stop:StreamChunk={type:'finish',reason:{kind:'stop'}};
+  const failures:StreamChunk[][]=[ [...frame('I cannot approve this request.'),stop], [...frame('{"decision":"abstain","deci\\u0073ion":"approve"}'),stop],
+   [...frame(approval),{type:'finish',reason:{kind:'max-tokens'}}],
+   [...frame(approval),{type:'finish',reason:{kind:'error',failure:{message:'Provider denied this request',code:'AUTH'}}}],
+   [...frame(approval),{type:'finish',reason:{kind:'tool-calls'}}],frame(approval),[...frame(approval),stop,stop],
+   [{type:'block-start',index:0,blockType:'tool-call'},...frame(approval),stop],
+   [{type:'block-start',index:0,blockType:'text'},{type:'text-delta',index:0,text:'I refuse.'},{type:'block-end',index:0,block:{type:'text',text:approval}},stop],
+   [...frame(approval),{type:'block-start',index:1,blockType:'text'},stop]];
+  let script:StreamChunk[]=[];let attempts=0;
+  h.adapter.stream=async function*(o){assert.equal(o.purpose,'team-router-review');attempts++;yield* script;};
+  for(const [i,failure] of failures.entries()){script=failure;assert.equal((await review('failed')).isError,true,`script ${i}`);}
+  assert.equal(attempts,failures.length);assert.equal(h.created.length,1);assert.equal((await h.status(root)).executions.length,0);
+ }finally{await h.close();}
+});
+it('a reviewer deadline rejects before an uncooperative transport returns; a late approval cannot start a child',async t=>{
+ const {h,root,review}=await fixture(true);const release=Promise.withResolvers<void>();const started=Promise.withResolvers<void>();const done=Promise.withResolvers<void>();try {
+  const deadline=new AbortController();const timeout=AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal,'timeout',(ms:number)=>ms===20_000?deadline.signal:timeout(ms));
+  let calls=0;h.adapter.stream=async function*(o){assert.equal(o.purpose,'team-router-review');calls++;started.resolve();try {await release.promise;
+   yield {type:'block-start',index:0,blockType:'text'};yield {type:'block-end',index:0,block:{type:'text',text:'{"decision":"approve"}'}};yield {type:'finish',reason:{kind:'stop'}};
+  }finally{done.resolve();}};
+  const pending=review('late-approval');await started.promise;deadline.abort(new DOMException('Review deadline','TimeoutError'));
+  const denied=await pending;assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/timed out/);release.resolve();await done.promise;
+  assert.equal(calls,1);assert.equal(h.created.length,1);assert.equal((await h.status(root)).executions.length,0);
+ }finally{release.resolve();await h.close();}
+});
+it('cancellation races a non-cooperating catalog and late results cannot resume dispatch',async()=>{
+ const controller=new AbortController();const deferred=Promise.withResolvers<number>();const result=bounded(controller.signal,deferred.promise);controller.abort();await assert.rejects(result,/cancelled|timed out/);deferred.resolve(1);
+});

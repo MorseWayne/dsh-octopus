@@ -1,4 +1,5 @@
 import type { BuiltinId } from './categories.ts';
+import type { ReviewedPolicy } from './reviewed-routing.ts';
 export declare const DELEGATION_MODES: readonly ["passive", "specialist-first", "orchestrator"];
 export type DelegationMode = typeof DELEGATION_MODES[number];
 export declare function isDelegationMode(value: unknown): value is DelegationMode;
@@ -34,6 +35,10 @@ export interface RoutingBehavior {
 }
 export interface RoutingConfig {
     version: 3;
+    /** Absent for every legacy route; enable explicitly for new root delegations. */
+    reviewed?: ReviewedPolicy;
+    /** Dormant while reviewed selection is disabled; never opts the profile into routing. */
+    preference?: ReviewedPolicy['priority'];
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Partial<Record<BuiltinId, BuiltinOverride>>;

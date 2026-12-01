@@ -60,6 +60,7 @@ export const route = (model: string, reasoningEffort?: string) => ({
 /** Only the LLM transport is synthetic: all sessions, Agents, Teams and hooks are native. */
 export class OfflineAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = [];
+  reviewerReply = '{"decision":"approve"}';
   /** Live capabilities: changing these does not replace the registered adapter. */
   readonly efforts = new Map<string, readonly string[]>();
   private readonly gates: Array<ReturnType<typeof this.makeGate>> = [];
@@ -125,8 +126,9 @@ export class OfflineAdapter extends LlmAdapter {
       return;
     }
     yield { type: 'block-start', index: 0, blockType: 'text' };
-    yield { type: 'text-delta', index: 0, text: 'Offline completion.' };
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Offline completion.' } };
+    const message = options.purpose === 'team-router-review' ? this.reviewerReply : 'Offline completion.';
+    yield { type: 'text-delta', index: 0, text: message };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: message } };
     yield { type: 'finish', reason: { kind: 'stop' } };
   }
 }
@@ -135,7 +137,8 @@ export interface RouterStatus {
   teamId: string;
   routing: RoutingConfig;
   categories: Array<Pick<ActiveCategory, 'id' | 'origin' | 'group' | 'proactive'> & {
-    name: string; purpose: string; source: ActiveCategory['bindingSource']; target: Target;
+    name: string; purpose: string; source: ActiveCategory['bindingSource'] | 'automatic-pool'; target: Target | null;
+    savedSource?: ActiveCategory['bindingSource']; savedTarget?: Target;
   }>;
   executions: Array<ExecutionRecord & { actualModel: ReturnType<typeof route> | null }>;
 }

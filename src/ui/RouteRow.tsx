@@ -53,6 +53,7 @@ interface Props {
   onToggleEnabled?: (section: RoutingSection, next: boolean) => void;
   onModel(section: RoutingSection, choice: ModelChoice): void;
   onEffort(section: RoutingSection, provider: string, model: string, effort: string): void;
+  hideTargets?: boolean;
   extraActions?: React.ReactNode;
   children?: React.ReactNode;
 }
@@ -60,7 +61,7 @@ interface Props {
 export const RouteRow = React.memo(function RouteRow({
   t, section, name, purpose, instance, catalog, catalogReady, catalogStatus,
   provider, model, effort, followsDefault, defaultSummary, enabled = true, proactive = false,
-  disabled, issueField, registerField, onToggleEnabled, onModel, onEffort, extraActions, children,
+  disabled, issueField, registerField, onToggleEnabled, onModel, onEffort, extraActions, children, hideTargets=false,
 }: Props) {
   const baseId = `dtr-${instance}-${section}`;
   const titleId = `${baseId}-title`;
@@ -96,7 +97,7 @@ export const RouteRow = React.memo(function RouteRow({
         />}
         <h4 id={titleId}>{name || section}</h4>
         {isCategory && <code className="dtr-route-id">{section}</code>}
-        {isCategory && enabled && <span className={`dtr-pill${customized ? ' dtr-pill-brand' : ''}`}>{t(customized ? 'customized' : 'useDefault')}</span>}
+        {isCategory && enabled && !hideTargets && <span className={`dtr-pill${customized ? ' dtr-pill-brand' : ''}`}>{t(customized ? 'customized' : 'useDefault')}</span>}
         {isCategory && enabled && proactive && <span className="dtr-pill dtr-pill-accent">{t('proactive')}</span>}
         {isCategory && !enabled && <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>}
       </div>
@@ -106,7 +107,7 @@ export const RouteRow = React.memo(function RouteRow({
       </p>}
     </div>
     <div className="dtr-controls">
-      {enabled && <>
+      {enabled && !hideTargets && <>
         <ModelPicker
           t={t} catalog={catalog} status={catalogStatus} mode={mode} provider={provider} model={model}
           label={display.label} detail={display.detail} defaultSummary={defaultSummary}

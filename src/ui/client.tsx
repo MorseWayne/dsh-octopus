@@ -7,7 +7,7 @@ import {
 } from '../core/categories.ts';
 import {
   previewRecommendations, RECOMMENDATION_VERSION,
-  type ModelCatalog, type RecommendationPreview,
+  type RecommendationPreview,
 } from '../core/recommendations.ts';
 import { DELEGATION_MODES, type DelegationMode, type Target } from '../core/routing-policy.ts';
 import { indexCatalog } from './catalog-index.ts';
@@ -22,11 +22,14 @@ import {
 import { Icon, type ModelChoice } from './ModelPicker.tsx';
 import { fieldKey, RouteRow, targetSummary, type FieldNode, type RegisterField } from './RouteRow.tsx';
 import {
-  RoutingEditor, routingDraftToConfig,
+  RoutingEditor, routingDraftToConfig, changesPolicy, routingFormConfig,
   type BuiltinPreset, type CustomCategoryDraft, type CustomCategorySeed,
   type RoutingField, type RoutingForm, type RoutingIssueReason, type RoutingSection,
 } from './routing-editor.ts';
 import { en, NS, zh, type Translate } from './settings-copy.ts';
+import { canRequestActivation, type ProfileCatalog } from './activation-request.ts';
+import { PreviewAndLibrary } from './EvidencePanel.tsx';
+import { SmartControls } from './SmartControls.tsx';
 import { editorStyles } from './settings-styles.tsx';
 
 const DELEGATION_COPY = {
@@ -58,7 +61,7 @@ interface ClientServices {
   remote: {
     pluginManager?: InventoryReader;
     settings?: { describe(): Promise<{ ok: true; value: { writable: boolean; namespaces: { ns: string; revision: number; value: unknown }[] } } | { ok: false }> };
-    session: { modelCatalog(): Promise<{ ok: true; value: ModelCatalog } | { ok: false; error: { message: string } }> };
+    session: { modelCatalog(): Promise<{ ok: true; value: ProfileCatalog } | { ok: false; error: { message: string } }> };
     $on(event: string, listener: () => void): () => void;
   };
   on(event: string, listener: () => void): () => void;
@@ -178,7 +181,7 @@ export function apply(ctx: Context): void {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
-    const [catalog, setCatalog] = React.useState<ModelCatalog>();
+    const [catalog, setCatalog] = React.useState<ProfileCatalog>();
     const [catalogBusy, setCatalogBusy] = React.useState(true);
     const [catalogError, setCatalogError] = React.useState<string>();
     const [retry, setRetry] = React.useState(0);
@@ -198,17 +201,20 @@ export function apply(ctx: Context): void {
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
-        return planModelGrant(requiredModelRoutes(routingDraftToConfig(draft)), grantSnapshot);
+        const editsPolicy=host.value && changesPolicy(draft,routingFormConfig(host.value));
+        return planModelGrant(editsPolicy?[]:requiredModelRoutes(routingDraftToConfig(draft)), grantSnapshot);
       } catch {
         return undefined;
       }
-    }, [draft, grantSnapshot]);
+    }, [draft, grantSnapshot, host.value]);
     const needsGrant = grantPlan !== undefined && grantPlan.kind !== 'complete';
     const grantProblem = grantPlan?.kind === 'unavailable' ? grantPlan.reason : grantPlan?.kind === 'readOnly' ? 'readOnly' : undefined;
     const navigation = grantProblem ? client.get('pluginNavigation') : undefined;
     const openBundle = React.useCallback((name: string) => navigation?.openBundle(name), [navigation]);
     const hostDisabled = state.saving || host.status !== 'ready' || !host.writable;
-    const disabled = hostDisabled || preview !== undefined;
+    const savedReviewed=host.value?.routing?.reviewed;
+    const activationChanged=!!draft?.reviewed && (!savedReviewed || draft.reviewed.useAutomaticPool!==savedReviewed.useAutomaticPool || JSON.stringify(draft.reviewed.reviewer)!==JSON.stringify(savedReviewed.reviewer));
+    const disabled = hostDisabled || preview !== undefined || activationChanged;
     const catalogReady = catalog !== undefined && !catalogBusy && catalogError === undefined;
     const catalogIndex = React.useMemo(() => indexCatalog(catalog), [catalog]);
     const catalogStatus = catalogBusy ? t('catalogLoading') : catalogError === undefined ? undefined : t('catalogError', { message: catalogError });
@@ -357,17 +363,25 @@ export function apply(ctx: Context): void {
 
     const defaultExplicit = draft?.defaultTarget.mode === 'explicit' ? draft.defaultTarget : undefined;
 
+    const finishButton=React.useRef<HTMLButtonElement>(null);
+    const evidenceProps={t,catalog:catalogIndex,ready:catalogReady,grants:grantSnapshot,priority:draft?.reviewed?.priority??draft?.preference??'balanced' as const,policy:draft?.reviewed};
+    const hasLegacy=!!draft && (draft.defaultTarget.mode==='explicit'||Object.values(draft.builtins).some(b=>b.binding.mode!=='default')||draft.custom.some(b=>b.binding.mode!=='default'));
+    const showLegacy=hasLegacy&&!draft?.reviewed?.useAutomaticPool;
+    const blocked=!canRequestActivation(catalog,catalogReady);
     return <div className="dtr-editor" aria-busy={state.saving}>
       {editorStyles}
       <header className="dtr-header">
-        <h2>{t('title')}</h2><p className="dtr-muted">{t('description')}</p>
+        <div className="dtr-smart-head"><h2>{t('smartTitle')}</h2><span className="dtr-pill">{host.status==='ready'?t('activePolicy',{mode:t(savedReviewed?(savedReviewed.useAutomaticPool?'smartOn':'smartOld'):'smartOff')}):t('notVerified')}</span></div><p>{t('smartIntro')}</p>
         {host.status === 'loading' && <p role="status" className="dtr-muted">{t('loading')}</p>}
         {host.status === 'unavailable' && <p role="status" className="dtr-muted">{t('unavailable')}</p>}
         {host.status === 'ready' && !host.writable && <p className="dtr-muted dtr-warning" role="status">{t('readOnly')}</p>}
       </header>
 
+      <PreviewAndLibrary {...evidenceProps} part="preview"/>
       {draft && <>
-        <fieldset disabled={disabled}>
+        <SmartControls key={`${revision}:${state.notice??''}:${savedReviewed?.reviewer.model??''}`} t={t} draft={draft} onStaged={()=>requestAnimationFrame(()=>finishButton.current?.focus())} catalog={catalogIndex} blocked={blocked} disabled={disabled||state.stale} onEdit={d=>editor.edit(d,revision)} />
+        {catalogError&&<p role="status">{catalogStatus}</p>}<button type="button" disabled={catalogBusy} onClick={()=>setRetry(v=>v+1)}>{t('checkAgain')}</button>
+        <details className="dtr-section dtr-fold"><summary>{t('sharedControls')}</summary><fieldset disabled={disabled}>
           <DelegationSettings
             t={t} id={`dtr-${instance}-behavior`}
             mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText}
@@ -375,8 +389,11 @@ export function apply(ctx: Context): void {
             onToggleStrict={() => editor.editBehavior({ strict: !draft.behavior.strict }, revision)}
           />
         </fieldset>
-
-        <section className="dtr-section" aria-labelledby={`dtr-${instance}-routing`}>
+        <div className="dtr-inline">{BUILTIN_LIST.map(b=><label key={b.id}><input type="checkbox" disabled={disabled} checked={draft.builtins[b.id].enabled} onChange={e=>toggleBuiltin(b.id,e.currentTarget.checked)}/>{b[locale].name}</label>)}</div>
+        {!showLegacy&&<CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={catalogIndex} catalogReady={catalogReady} catalogStatus={catalogStatus} defaultSummary={defaultSummary} disabled={disabled} issue={state.issue} registerField={registerField} onAdd={addCustom} onUpdate={updateCustom} onRemove={removeCustom} onModel={chooseModel} onEffort={chooseEffort}/>}
+        </details>
+        {hasLegacy&&<details className="dtr-section dtr-fold"><summary>{t('oldRules')}</summary><p>{t('oldRulesNote')}</p>
+        {showLegacy ? <section className="dtr-section" aria-labelledby={`dtr-${instance}-routing`}>
           <h3 id={`dtr-${instance}-routing`}>{t('routingTitle')}</h3>
           <fieldset disabled={disabled}>
             <RouteRow
@@ -465,7 +482,7 @@ export function apply(ctx: Context): void {
               />
             </div>
           </fieldset>
-        </section>
+        </section> : <p>{t('keepOld')}</p>}</details>}
 
         <details className="dtr-section dtr-card dtr-advanced"><summary>{t('advanced')}</summary>
           <div className="dtr-advanced-body">
@@ -489,7 +506,9 @@ export function apply(ctx: Context): void {
         </details>
       </>}
 
+      <PreviewAndLibrary {...evidenceProps} part="library"/>
       <div className="dtr-feedback" aria-live="polite">
+        {activationChanged&&<p role="status">{t('migrationPending')}</p>}
         {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
         {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
           {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
@@ -509,8 +528,8 @@ export function apply(ctx: Context): void {
         <div className="dtr-inline dtr-footer-actions">
           <button type="button" disabled={state.saving || preview !== undefined || (!state.dirty && !state.stale)}
             onClick={() => { setPreviewError(undefined); editor.discard(); }}>{t(state.stale ? 'reload' : 'cancel')}</button>
-          <button type="button" className="dtr-primary" disabled={disabled || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
-            onClick={save}>{t(state.saving ? 'saving' : 'save')}</button>
+          <button ref={finishButton} type="button" className="dtr-primary" disabled={hostDisabled || preview!==undefined || (activationChanged&&blocked) || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
+            onClick={save}>{t(state.saving?'saving':activationChanged?'smartEnableSave':savedReviewed&&!draft.reviewed?'smartDisableSave':!state.dirty&&needsGrant?'repair':'save')}</button>
         </div>
       </footer>}
     </div>;
