@@ -22,6 +22,13 @@ export declare function selectModel(pool: Pool, provider: string, model: string)
  */
 export declare function removeModel(pool: Pool, provider: string, model: string): Pool;
 export declare function toggleModel(pool: Pool, provider: string, model: string): Pool;
+/** Add multiple (provider, model) pairs while keeping existing entries intact. */
+export declare function selectModels(pool: Pool, items: readonly {
+    provider: string;
+    model: string;
+}[]): Pool;
+/** Remove all rows belonging to a given provider. */
+export declare function removeProviderModels(pool: Pool, provider: string): Pool;
 /**
  * Intentionally convert a selected model's legacy pinned efforts into a single wildcard entry
  * ({ provider, model } without effort), keeping its position and never altering other models.

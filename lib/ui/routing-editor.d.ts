@@ -35,11 +35,15 @@ export interface CustomCategoryDraft {
     proactive: boolean;
     binding: Binding;
 }
+export interface SmartDraft {
+    mode: 'best-effort';
+    reviewer?: NonNullable<RoutingConfig['smart']>['reviewer'];
+}
 export interface RoutingDraft {
     candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
     preference?: NonNullable<RoutingConfig['preference']>;
     reviewed?: NonNullable<RoutingConfig['reviewed']>;
-    smart?: NonNullable<RoutingConfig['smart']>;
+    smart?: SmartDraft;
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -47,7 +51,7 @@ export interface RoutingDraft {
     historyLimit: string;
 }
 export type RoutingSection = 'default' | BuiltinId | string;
-export type RoutingField = 'provider' | 'model' | 'effort' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
+export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
 export type RoutingIssueReason = 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure' | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
 export interface RoutingValidationIssue {
     section: RoutingSection;
@@ -82,8 +86,9 @@ export declare function routingConfigToDraft(input: unknown, persistedCustomIds?
 export declare function routingDraftToConfig(draft: RoutingDraft): RoutingConfig;
 export declare function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean;
 export declare function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean;
-/** The form and save path share this decision. Only fixed-rule saves or explicit
- * fixed-rule repair retain the legacy grant behavior; smart saves never grant. */
+/** The form and save path share this decision. Policy-only changes (or policy changes
+ * combined with non-binding edits like historyLimit) never trigger grant writes.
+ * Editing per-category fixed bindings in Mode A or fixed mode retains explicit grant sync. */
 export declare function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig): import("./model-grants.ts").Route[];
 export declare function routingConfigMutations(input: unknown): RoutingMutation[];
 export declare function routingDraftIssue(draft: RoutingDraft, catalog?: ModelCatalog, catalogReady?: boolean, ignoreSavedTargets?: boolean): RoutingValidationIssue | undefined;

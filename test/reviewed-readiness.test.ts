@@ -178,15 +178,15 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   await save(dormant);
   assert.deepEqual(descriptor().value.routing, dormant);
   assert.match(await readFile(patchPath,'utf8'), /candidatePool/);
-  const managed = {...dormant, smart:{mode:'best-effort'}};
+  const managed = {...dormant, smart:{mode:'best-effort', reviewer:{provider:'api',model:'judge',allowScenarioData:true}}};
   h.adapters.set('antigravity-acp',{});
-  await save(managed); // No whole-profile transport or idle-root gate in best-effort mode.
-  assert.deepEqual(descriptor().value.routing.smart,managed.smart);
+  await assert.rejects(save({...dormant, smart:{mode:'best-effort'}}), /reviewer model is required/);
   await assert.rejects(save({...managed,smart:{...managed.smart,reviewer:{provider:'antigravity-acp',model:'judge',allowScenarioData:true}}}),/not a verified/);
   if (api) {
     h.adapters.set('api',api);
-    await save({...managed,smart:{...managed.smart,reviewer:{provider:'api',model:'judge',allowScenarioData:true}}});
-    await save(managed); // No mysterious requirement to keep or repair the reviewer.
+    await save(managed); // No whole-profile transport or idle-root gate in best-effort mode when reviewer is verified.
+    assert.deepEqual(descriptor().value.routing.smart,managed.smart);
+    await save(dormant); // Turning off smart routing always succeeds without repairing anything.
     h.adapters.set('api',{});
   }
   h.adapters.delete('antigravity-acp');
@@ -208,4 +208,39 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
     await save(automatic);
     assert.equal(descriptor().value.routing.reviewed.useAutomaticPool, true);
   }
+});
+
+it('boots a pre-upgrade smart config without a reviewer for recovery, then requires a reviewer or disable on save', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'team-router-smart-recovery-'));
+  const dir = join(root, 'profile'), home = join(root, 'home');
+  const patchPath = join(dir, 'cordis.patch.yml'), base = join(root, 'cordis.yml');
+  const ns = 'router-smart-recovery-fixture';
+  const profile = { name: ns, dir, home, patchPath, cwd: root, installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)), startedBundles: [], overlayPaths: [], telemetryDisabledEnv: '1' };
+  const legacySmart = { ...createDefaultRoutingConfig(), candidatePool: [{ provider: 'api', model: 'child' }], smart: { mode: 'best-effort' as const } };
+  let ctx: Context | undefined;
+  t.after(async () => {
+    await ctx?.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  await Promise.all([mkdir(dir), mkdir(home)]);
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: ns, private: true, type: 'module', dsh: { profile: { bundles: [] } } }));
+  await writeFile(base, '[]\n');
+  await writeFile(patchPath, JSON.stringify([{ insert: [{ id: ns, name: `cordis:${ns}`, config: { routing: legacySmart } }] }]));
+  const h = fixture({});
+  ctx = await boot(ns, base, readProfilePatches('test', profile), async owner => {
+    owner.provide('profileContext', profile);
+    owner.provide('llm', h.ctx.llm);
+    owner.provide('agents', h.ctx.agents);
+    owner.provide('agentDefaultModel', h.ctx.get('agentDefaultModel'));
+    owner.loader.builtins[ns] = { name: ns, Config, inject: ['llm', 'agents'], apply(c: Context) { installConfigValidation(c); installReviewedReadiness(c); } };
+    await owner.plugin(ConfigEditor);
+    await owner.plugin(SettingsForms);
+  });
+  const descriptor = () => ctx!.settings.describe().find(row => row.ns === ns)!;
+  const save = (value: unknown) => ctx!.settings.mutate(ns, [{ op: 'set', path: ['routing'], value }], descriptor().revision);
+  assert.ok(descriptor(), 'legacy smart config without reviewer must still mount Settings for recovery');
+  assert.deepEqual(descriptor().value.routing.smart, { mode: 'best-effort' });
+  await assert.rejects(save({ ...legacySmart, historyLimit: 50 }), /reviewer model is required/);
+  await save({ ...createDefaultRoutingConfig(), candidatePool: legacySmart.candidatePool });
+  assert.equal(descriptor().value.routing.smart, undefined);
 });

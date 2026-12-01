@@ -4,13 +4,13 @@ import type { GrantSnapshot } from './preview-evidence.ts';
 import {
   buildChipViewModels, buildPickerGroups, checkPoolEditLimit, computePickerPlacement,
   describePoolCatalog, flattenPickerOptions, moveActiveIndex, resolveFocusAfterChipRemove,
-  resolveFocusAfterConvertToAll, type ChipFocusTarget, type PickerNavKey, type PickerOptionItem,
-  type PoolLimitFeedback, type SelectedModelChip,
+  resolveFocusAfterConvertToAll, type ChipFocusTarget, type PickerNavKey, type PickerOptionGroup,
+  type PickerOptionItem, type PoolLimitFeedback, type SelectedModelChip,
 } from './pool-panel-feedback.ts';
 import { poolPickerStyles } from './PoolPickerStyles.tsx';
 import {
-  convertModelToAllEfforts, explicitPool, removeModel, selectedModelPairs,
-  selectionMode, toggleModel, type Pool,
+  convertModelToAllEfforts, explicitPool, removeModel, removeProviderModels,
+  selectedModelPairs, selectionMode, selectModels, toggleModel, type Pool,
 } from './pool-selection.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -43,6 +43,46 @@ export interface CandidatePoolPanelProps {
   onChange(value: Pool | undefined): void;
 }
 
+function chipHealth(chip: SelectedModelChip): { tone: 'ok' | 'warn' | 'error' | 'muted'; hasAttention: boolean; notes: string[] } {
+  const notes: string[] = [];
+  if (chip.catalogStatus === 'unavailable') notes.push('unavailable');
+  else if (chip.catalogStatus === 'providerUnverified') notes.push('providerUnverified');
+  else if (chip.catalogStatus === 'catalogUnverified') notes.push('catalogUnverified');
+  if (chip.grantStatus === 'profileMissing') notes.push('notGranted');
+  else if (chip.grantStatus === 'grantUnknown') notes.push('grantUnknown');
+  if (!chip.recorded) notes.push('unrecorded');
+  else if (!chip.hasEffortEvidenceMatch) notes.push('noEffortMatch');
+
+  if (chip.catalogStatus === 'unavailable') return { tone: 'error', hasAttention: true, notes };
+  if (chip.grantStatus === 'profileMissing' || !chip.recorded || !chip.hasEffortEvidenceMatch || chip.catalogStatus === 'providerUnverified') {
+    return { tone: 'warn', hasAttention: true, notes };
+  }
+  if (chip.catalogStatus === 'catalogUnverified' || chip.grantStatus === 'grantUnknown') {
+    return { tone: 'muted', hasAttention: false, notes };
+  }
+  return { tone: 'ok', hasAttention: false, notes };
+}
+
+function chipTooltip(chip: SelectedModelChip, t: Translate): string {
+  const lines: string[] = [`${chip.provider} / ${chip.model}`];
+  if (chip.effortMode === 'legacy') {
+    lines.push(t('poolLegacyEffortsBadge', {
+      efforts: chip.legacyEfforts
+        .map(effort => effort.verified ? effort.id : t('poolUnverifiedEffort', { effort: effort.id }))
+        .join(' / '),
+    }));
+  }
+  if (chip.catalogStatus === 'catalogUnverified') lines.push(t('poolChipCatalogUnverified'));
+  if (chip.catalogStatus === 'providerUnverified') lines.push(t('poolChipProviderUnverified'));
+  if (chip.catalogStatus === 'unavailable') lines.push(t('poolChipUnavailable'));
+  if (!chip.recorded) lines.push(t('poolUnrecordedBadge'));
+  if (chip.recorded && !chip.hasEffortEvidenceMatch) lines.push(t('poolNoEffortMatch'));
+  if (chip.grantStatus === 'profileMissing') lines.push(t('poolNotGranted'));
+  if (chip.grantStatus === 'grantUnknown') lines.push(t('poolGrantUnknown'));
+  if (lines.length === 1) lines.push(t('poolChipReadyTip'));
+  return lines.join('\n');
+}
+
 export function CandidatePoolPanel({
   t, catalog, ready, busy, onRetry, grants, selection, disabled, onChange,
 }: CandidatePoolPanelProps) {
@@ -53,6 +93,7 @@ export function CandidatePoolPanel({
   const [activeIndex, setActiveIndex] = React.useState(-1);
   const [limitNotice, setLimitNotice] = React.useState<PoolLimitFeedback>();
   const [announcement, setAnnouncement] = React.useState('');
+  const [chipFilter, setChipFilter] = React.useState<'all' | 'attention'>('all');
 
   const rootRef = React.useRef<HTMLDivElement>(null);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
@@ -84,6 +125,42 @@ export function CandidatePoolPanel({
     [groups, pool, catalog, grants],
   );
   const flatOptions = React.useMemo(() => flattenPickerOptions(pickerGroups), [pickerGroups]);
+
+  const stats = React.useMemo(() => {
+    let notGranted = 0;
+    let unrecorded = 0;
+    let unavailable = 0;
+    let attention = 0;
+    for (const chip of chips) {
+      if (chip.grantStatus === 'profileMissing') notGranted++;
+      if (!chip.recorded || !chip.hasEffortEvidenceMatch) unrecorded++;
+      if (chip.catalogStatus === 'unavailable') unavailable++;
+      if (chipHealth(chip).hasAttention) attention++;
+    }
+    return { notGranted, unrecorded, unavailable, attention };
+  }, [chips]);
+
+  React.useEffect(() => {
+    if (stats.attention === 0 && chipFilter === 'attention') setChipFilter('all');
+  }, [stats.attention, chipFilter]);
+
+  const visibleChips = React.useMemo(
+    () => chipFilter === 'attention' ? chips.filter(chip => chipHealth(chip).hasAttention) : chips,
+    [chips, chipFilter],
+  );
+
+  const groupedChips = React.useMemo(() => {
+    const map = new Map<string, { provider: string; label: string; showId: boolean; items: SelectedModelChip[] }>();
+    for (const chip of visibleChips) {
+      let bucket = map.get(chip.provider);
+      if (!bucket) {
+        bucket = { provider: chip.provider, label: chip.providerLabel, showId: chip.showProviderId, items: [] };
+        map.set(chip.provider, bucket);
+      }
+      bucket.items.push(chip);
+    }
+    return [...map.values()];
+  }, [visibleChips]);
 
   const canOpenPicker = !disabled && catalogView.showSearch;
   const visible = open && canOpenPicker;
@@ -274,6 +351,23 @@ export function CandidatePoolPanel({
     applyEdit(next, { provider: option.provider, model: option.model }, undefined, message);
   };
 
+  const handleSelectPickerGroup = (group: PickerOptionGroup) => {
+    if (disabled) return;
+    const selectable = group.options.filter(opt => !opt.disabled);
+    if (!selectable.length) return;
+    const allSelected = selectable.every(opt => opt.selected);
+    const next = allSelected
+      ? selectable.reduce((acc, opt) => removeModel(acc, opt.provider, opt.model), pool)
+      : selectModels(pool, selectable.map(opt => ({ provider: opt.provider, model: opt.model })));
+    applyEdit(next);
+  };
+
+  const handleRemoveGroup = (provider: string) => {
+    if (disabled) return;
+    const next = removeProviderModels(pool, provider);
+    applyEdit(next, undefined, { kind: 'trigger' });
+  };
+
   const handleRemoveChip = (chip: SelectedModelChip) => {
     if (disabled) return;
     const next = removeModel(pool, chip.provider, chip.model);
@@ -347,31 +441,26 @@ export function CandidatePoolPanel({
   let optionCursor = 0;
 
   return (
-    <section className="dtr-section dtr-pool" aria-labelledby={titleId}>
+    <section className="dtr-pool" aria-labelledby={titleId}>
       {poolPickerStyles}
-      <h3 id={titleId}>{t('poolTitle')}</h3>
-      <p id={hintId} className="dtr-muted">{t('poolHint')}</p>
-
       <div className="dtr-pool-head">
         <div className="dtr-pool-head-meta">
-          <b>{t(mode === 'unset' ? 'poolUnset' : 'poolCustom')}</b>
-          <span className="dtr-count">{t('poolCount', { count: chips.length })}</span>
+          <h4 id={titleId}>{t('poolTitle')}</h4>
+          <span className="dtr-pill dtr-pill-brand">{t('poolCount', { count: chips.length })}</span>
         </div>
         <div className="dtr-pool-actions">
-          <button
-            type="button"
-            disabled={disabled || mode === 'empty'}
-            onClick={handleClear}
-          >
-            {t(mode === 'unset' ? 'poolClearToEmpty' : 'poolClear')}
-          </button>
+          {chips.length > 0 && (
+            <button type="button" className="dtr-ghost-btn" disabled={disabled || mode === 'empty'} onClick={handleClear}>
+              {t(mode === 'unset' ? 'poolClearToEmpty' : 'poolClear')}
+            </button>
+          )}
         </div>
       </div>
 
-      {mode === 'selected' && <small className="dtr-muted">{t('poolClearHint')}</small>}
+      <p id={hintId} className="dtr-smart-micro dtr-muted">{t('poolHint')}</p>
 
-      {mode === 'unset' && <p role="status" className="dtr-muted">{t('poolUnsetHint')}</p>}
-      {mode === 'empty' && <p role="status" className="dtr-warning">{t('poolEmpty')}</p>}
+      {mode === 'unset' && <p role="status" className="dtr-smart-micro dtr-muted">{t('poolUnsetHint')}</p>}
+      {mode === 'empty' && <p role="status" className="dtr-pool-empty-banner">{t('poolEmpty')}</p>}
       {limitMessage && <p role="alert" className="dtr-warning">{limitMessage}</p>}
 
       <div id={statusId}>
@@ -448,7 +537,7 @@ export function CandidatePoolPanel({
                 {t('poolPickerClearQuery')}
               </button>
             )}
-            <button type="button" className="dtr-pool-done" onClick={() => closePicker(true)}>
+            <button type="button" className="dtr-pool-done dtr-primary" onClick={() => closePicker(true)}>
               {t('poolPickerDone')}
             </button>
           </div>
@@ -464,12 +553,26 @@ export function CandidatePoolPanel({
           >
             {pickerGroups.map((group, groupIndex) => {
               const groupLabelId = `${instanceId}-grp-${groupIndex}`;
+              const selectable = group.options.filter(opt => !opt.disabled);
+              const allSelected = selectable.length > 0 && selectable.every(opt => opt.selected);
               return (
                 <div key={group.providerId} className="dtr-pool-group" role="group" aria-labelledby={groupLabelId}>
-                  <div id={groupLabelId} className="dtr-pool-group-label">
-                    <span>{group.providerLabel}</span>
-                    {group.showProviderId && <span className="dtr-pool-group-id">({group.providerId})</span>}
-                    {group.failed && <span className="dtr-pool-group-failed">· {t('poolProviderFailedTag')}</span>}
+                  <div className="dtr-pool-group-header">
+                    <div id={groupLabelId} className="dtr-pool-group-label">
+                      <span>{group.providerLabel}</span>
+                      {group.showProviderId && <span className="dtr-pool-group-id">({group.providerId})</span>}
+                      {group.failed && <span className="dtr-pool-group-failed">· {t('poolProviderFailedTag')}</span>}
+                    </div>
+                    {selectable.length > 1 && (
+                      <button
+                        type="button"
+                        className="dtr-pool-group-action"
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => handleSelectPickerGroup(group)}
+                      >
+                        {allSelected ? t('poolGroupClear') : t('poolGroupSelectAll')}
+                      </button>
+                    )}
                   </div>
                   {group.options.map(option => {
                     const index = optionCursor++;
@@ -503,12 +606,14 @@ export function CandidatePoolPanel({
                             <span className="dtr-pool-option-name">{option.modelLabel}</span>
                             {option.showModelId && <span className="dtr-pool-option-id">{option.model}</span>}
                           </span>
-                          <span className="dtr-pool-option-meta">
-                            {!option.recorded && <span className="dtr-pool-option-warn">{t('poolUnrecordedBadge')}</span>}
-                            {option.legacyEfforts.length > 0 && <span>{t('poolOptionLegacyHint', { efforts: option.legacyEfforts.join(' / ') })}</span>}
-                            {option.grantStatus === 'profileMissing' && <span className="dtr-pool-option-warn">{t('poolNotGranted')}</span>}
-                            {option.grantStatus === 'grantUnknown' && <span>{t('poolGrantUnknown')}</span>}
-                          </span>
+                          {(option.legacyEfforts.length > 0 || !option.recorded || option.grantStatus !== 'profileListed') && (
+                            <span className="dtr-pool-option-meta">
+                              {!option.recorded && <span className="dtr-pool-option-warn">{t('poolUnrecordedBadge')}</span>}
+                              {option.legacyEfforts.length > 0 && <span>{t('poolOptionLegacyHint', { efforts: option.legacyEfforts.join(' / ') })}</span>}
+                              {option.grantStatus === 'profileMissing' && <span className="dtr-pool-option-warn">{t('poolNotGranted')}</span>}
+                              {option.grantStatus === 'grantUnknown' && <span>{t('poolGrantUnknown')}</span>}
+                            </span>
+                          )}
                         </span>
                       </div>
                     );
@@ -554,94 +659,116 @@ export function CandidatePoolPanel({
       </div>
 
       {chips.length > 0 && (
-        <ul className="dtr-pool-chips" aria-label={t('poolSelectedRegion')}>
-          {chips.map(chip => {
-            const chipState = chip.catalogStatus === 'unavailable'
-              ? 'unavailable'
-              : chip.catalogStatus === 'catalogUnverified' || chip.catalogStatus === 'providerUnverified'
-                ? 'unverified'
-                : 'listed';
-            const showMeta = chip.effortMode === 'legacy'
-              || chip.catalogStatus !== 'listed'
-              || !chip.recorded
-              || !chip.hasEffortEvidenceMatch
-              || chip.grantStatus !== 'profileListed';
-            return (
-              <li key={chip.key} className="dtr-pool-chip" data-state={chipState}>
-                <div className="dtr-pool-chip-top">
-                  <div className="dtr-pool-chip-title" title={`${chip.provider} / ${chip.model}`}>
-                    <span className="dtr-pool-chip-provider">
-                      {chip.providerLabel}{chip.showProviderId && ` (${chip.provider})`}
-                    </span>
-                    <span className="dtr-pool-chip-name">{chip.modelLabel}</span>
-                    {chip.showModelId && <span className="dtr-pool-chip-id">{chip.model}</span>}
-                  </div>
-                  <div className="dtr-pool-chip-actions">
-                    {chip.canConvertToAll && (
-                      <button
-                        type="button"
-                        className="dtr-pool-chip-convert"
-                        disabled={disabled}
-                        aria-label={t('poolConvertAllEffortsAria', { route: chip.routeLabel })}
-                        onClick={() => handleConvertToAll(chip)}
-                      >
-                        {t('poolConvertAllEfforts')}
-                      </button>
-                    )}
+        <div className="dtr-pool-roster">
+          {stats.attention > 0 && (
+            <div className="dtr-pool-summary-bar" role="status">
+              <div className="dtr-pool-summary-stats">
+                <span className="dtr-pool-dot" data-tone="warn" aria-hidden="true" />
+                {stats.notGranted > 0 && <span>{t('poolSummaryNotGranted', { count: stats.notGranted })}</span>}
+                {stats.unrecorded > 0 && <span>{t('poolSummaryUnrecorded', { count: stats.unrecorded })}</span>}
+                {stats.unavailable > 0 && <span>{t('poolSummaryUnavailable', { count: stats.unavailable })}</span>}
+              </div>
+              <div className="dtr-pool-summary-filter" role="group">
+                <button
+                  type="button"
+                  className="dtr-pool-filter-pill"
+                  aria-pressed={chipFilter === 'all'}
+                  onClick={() => setChipFilter('all')}
+                >
+                  {t('poolFilterAll', { count: chips.length })}
+                </button>
+                <button
+                  type="button"
+                  className="dtr-pool-filter-pill"
+                  aria-pressed={chipFilter === 'attention'}
+                  onClick={() => setChipFilter(chipFilter === 'attention' ? 'all' : 'attention')}
+                >
+                  {t('poolFilterIssues', { count: stats.attention })}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="dtr-pool-groups" role="region" aria-label={t('poolSelectedRegion')}>
+            {groupedChips.map(group => (
+              <div key={group.provider} className="dtr-pool-provider-box">
+                <div className="dtr-pool-provider-head">
+                  <span className="dtr-pool-provider-name">
+                    {group.label}{group.showId ? ` (${group.provider})` : ''}
+                    <span className="dtr-count">{group.items.length}</span>
+                  </span>
+                  {groupedChips.length > 1 && (
                     <button
-                      ref={node => {
-                        if (node) chipRemoveNodesRef.current.set(chip.key, node);
-                        else chipRemoveNodesRef.current.delete(chip.key);
-                      }}
                       type="button"
-                      className="dtr-pool-chip-remove"
+                      className="dtr-pool-provider-clear"
                       disabled={disabled}
-                      aria-label={t('poolRemoveRoute', { route: chip.routeLabel })}
-                      title={t('poolRemoveRoute', { route: chip.routeLabel })}
-                      onClick={() => handleRemoveChip(chip)}
+                      onClick={() => handleRemoveGroup(group.provider)}
                     >
-                      <PickerIcon name="close" />
+                      {t('poolGroupClear')}
                     </button>
-                  </div>
+                  )}
                 </div>
-                {showMeta && (
-                  <div className="dtr-pool-chip-meta">
-                    {chip.effortMode === 'legacy' && (
-                      <span className="dtr-pool-tag dtr-pool-tag-legacy">
-                        {t('poolLegacyEffortsBadge', {
-                          efforts: chip.legacyEfforts
-                            .map(effort => effort.verified ? effort.id : t('poolUnverifiedEffort', { effort: effort.id }))
-                            .join(' / '),
-                        })}
-                      </span>
-                    )}
-                    {chip.catalogStatus === 'catalogUnverified' && (
-                      <span className="dtr-pool-tag">{t('poolChipCatalogUnverified')}</span>
-                    )}
-                    {chip.catalogStatus === 'providerUnverified' && (
-                      <span className="dtr-pool-tag dtr-pool-tag-warn">{t('poolChipProviderUnverified')}</span>
-                    )}
-                    {chip.catalogStatus === 'unavailable' && (
-                      <span className="dtr-pool-tag dtr-pool-tag-warn">{t('poolChipUnavailable')}</span>
-                    )}
-                    {!chip.recorded && (
-                      <span className="dtr-pool-tag dtr-pool-tag-warn">{t('poolUnrecordedBadge')}</span>
-                    )}
-                    {chip.recorded && !chip.hasEffortEvidenceMatch && (
-                      <span className="dtr-pool-tag dtr-pool-tag-warn">{t('poolNoEffortMatch')}</span>
-                    )}
-                    {chip.grantStatus === 'profileMissing' && (
-                      <span className="dtr-pool-tag dtr-pool-tag-warn">{t('poolNotGranted')}</span>
-                    )}
-                    {chip.grantStatus === 'grantUnknown' && (
-                      <span className="dtr-pool-tag">{t('poolGrantUnknown')}</span>
-                    )}
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                <ul className="dtr-pool-chips">
+                  {group.items.map(chip => {
+                    const health = chipHealth(chip);
+                    const chipState = chip.catalogStatus === 'unavailable'
+                      ? 'unavailable'
+                      : chip.catalogStatus === 'catalogUnverified' || chip.catalogStatus === 'providerUnverified'
+                        ? 'unverified'
+                        : 'listed';
+                    const tooltip = chipTooltip(chip, t);
+                    return (
+                      <li
+                        key={chip.key}
+                        className="dtr-pool-chip"
+                        data-state={chipState}
+                        data-tone={health.tone}
+                        title={tooltip}
+                      >
+                        <span className="dtr-pool-dot" data-tone={health.tone} aria-hidden="true" />
+                        <span className="dtr-pool-chip-label">
+                          <span className="dtr-sr-only">{chip.providerLabel} / </span>
+                          <span className="dtr-pool-chip-name">{chip.modelLabel}</span>
+                          {chip.showModelId && <span className="dtr-pool-chip-id">{chip.model}</span>}
+                        </span>
+                        {chip.effortMode === 'legacy' && (
+                          <span className="dtr-pool-chip-effort">
+                            {chip.legacyEfforts.map(e => e.id).join('/')}
+                          </span>
+                        )}
+                        {chip.canConvertToAll && (
+                          <button
+                            type="button"
+                            className="dtr-pool-chip-convert"
+                            disabled={disabled}
+                            aria-label={t('poolConvertAllEffortsAria', { route: chip.routeLabel })}
+                            onClick={() => handleConvertToAll(chip)}
+                          >
+                            {t('poolConvertAllEfforts')}
+                          </button>
+                        )}
+                        <button
+                          ref={node => {
+                            if (node) chipRemoveNodesRef.current.set(chip.key, node);
+                            else chipRemoveNodesRef.current.delete(chip.key);
+                          }}
+                          type="button"
+                          className="dtr-pool-chip-remove"
+                          disabled={disabled}
+                          aria-label={t('poolRemoveRoute', { route: chip.routeLabel })}
+                          title={t('poolRemoveRoute', { route: chip.routeLabel })}
+                          onClick={() => handleRemoveChip(chip)}
+                        >
+                          <PickerIcon name="close" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       <span className="dtr-sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>

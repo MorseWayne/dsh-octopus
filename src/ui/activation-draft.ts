@@ -9,18 +9,32 @@ export function routingEditorMode(draft: Pick<RoutingDraft, 'reviewed' | 'smart'
 }
 
 /** Changing modes is draft-only. Legacy review requires its own acknowledged
- * downgrade; its reviewer consent never carries over to best-effort review. */
-export function stageRoutingMode(draft: RoutingDraft, mode: SelectableRoutingMode, confirmedLegacy = false): RoutingDraft | undefined {
+ * downgrade; its reviewer consent never carries over to best-effort review.
+ * Smart mode requires a reviewer before saving, though the draft may temporarily
+ * leave it unset right after toggling on so the user can pick one inline. */
+export function stageRoutingMode(
+  draft: RoutingDraft,
+  mode: SelectableRoutingMode,
+  confirmedLegacy = false,
+  initialReviewer?: ReviewerRoute,
+): RoutingDraft | undefined {
   const current = routingEditorMode(draft);
   if (current === mode || (current === 'legacy-reviewed' && !confirmedLegacy)) return undefined;
   const { reviewed: _legacy, smart: _smart, ...unchanged } = draft;
   if (mode === 'fixed') return unchanged;
-  return { ...unchanged, smart: { mode: 'best-effort' }, candidatePool: draft.candidatePool ?? [] };
+  return {
+    ...unchanged,
+    smart: {
+      mode: 'best-effort',
+      ...(initialReviewer ? { reviewer: { provider: initialReviewer.provider, model: initialReviewer.model, allowScenarioData: true } } : {}),
+    },
+    candidatePool: draft.candidatePool ?? [],
+  };
 }
 
-/** Selecting a route is not consent; only explicit confirmation saves it in
- * the draft. Removal is independent and leaves automatic selection enabled. */
-export function stageSmartReviewer(draft: RoutingDraft, reviewer: ReviewerRoute | undefined, confirmed: boolean): RoutingDraft | undefined {
+/** Update or clear the draft's smart-routing reviewer. Explicitly setting a reviewer records consent in the draft;
+ * saving requires a selected reviewer whenever smart routing is enabled. */
+export function stageSmartReviewer(draft: RoutingDraft, reviewer: ReviewerRoute | undefined, confirmed = true): RoutingDraft | undefined {
   if (!draft.smart || draft.reviewed || sameReviewerRoute(draft.smart.reviewer, reviewer) || (reviewer && !confirmed)) return undefined;
   return {
     ...draft,

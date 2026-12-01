@@ -83,5 +83,14 @@ export declare const poolEn: {
     poolAnnounceRemoved: string;
     poolAnnounceConverted: string;
     poolAnnounceCleared: string;
+    poolGroupSelectAll: string;
+    poolGroupClear: string;
+    poolSummaryAllOk: string;
+    poolSummaryNotGranted: string;
+    poolSummaryUnrecorded: string;
+    poolSummaryUnavailable: string;
+    poolFilterAll: string;
+    poolFilterIssues: string;
+    poolChipReadyTip: string;
 };
 export declare const poolZh: Record<keyof typeof poolEn, string>;

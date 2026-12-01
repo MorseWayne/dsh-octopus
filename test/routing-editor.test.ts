@@ -85,7 +85,7 @@ describe('fixed, best-effort smart and legacy reviewed drafts', () => {
     failures: [{ id: 'different-provider', name: 'Other', message: 'unavailable' }],
   };
 
-  it('switches from fixed to smart with an explicit empty pool and no reviewer, even without a catalog or grant form', async () => {
+  it('switches from fixed to smart requiring a reviewer, keeps fixed preferences active under Mode A, and toggles back cleanly', async () => {
     const config = createDefaultRoutingConfig();
     const target = { mode: 'explicit', provider: 'gone', model: 'legacy', reasoningEffort: 'xhigh' } as const;
     config.builtins.quick = { binding: target };
@@ -100,13 +100,26 @@ describe('fixed, best-effort smart and legacy reviewed drafts', () => {
     assert.deepEqual(staged.builtins.quick!.binding, target);
     assert.equal(before.candidatePool, undefined);
     assert.equal(form.writes.length, 0);
-    assert.deepEqual(routingSaveGrantRoutes(staged, config), []);
     editor.edit(staged);
-    assert.equal(await editor.save(), true);
+    // Saving smart mode without a reviewer is blocked with an explicit required-field issue.
+    assert.equal(await editor.save({ catalog: mixedCatalog }), false);
+    assert.deepEqual(editor.getSnapshot().issue, { section: 'default', field: 'reviewer', reason: 'required' });
+    assert.equal(form.writes.length, 0);
+
+    const reviewed = stageSmartReviewer(editor.getSnapshot().draft!, apiReviewer, true)!;
+    assert.deepEqual(routingSaveGrantRoutes(reviewed, config), []);
+    editor.edit(reviewed);
+    assert.equal(await editor.save({ catalog: mixedCatalog }), true);
     assert.equal(form.writes[0]?.revision, 1);
-    assert.deepEqual(form.state.value?.routing, { ...config, smart: { mode: 'best-effort' }, candidatePool: [] });
-    assert.equal(describeSelection(form.state.value!.routing!).mode, 'selectionSmart');
-    assert.equal(describeSelection(form.state.value!.routing!).bindings, 'fixedDormant');
+    assert.deepEqual(form.state.value?.routing, {
+      ...config,
+      smart: { mode: 'best-effort', reviewer: { ...apiReviewer, allowScenarioData: true } },
+      candidatePool: [],
+    });
+    assert.equal(describeSelection(form.state.value!.routing!).mode, 'selectionSmartReviewed');
+    assert.equal(describeSelection(form.state.value!.routing!).bindings, 'fixedCount');
+    assert.equal(describeSelection(form.state.value!.routing!).count, 1);
+
     editHistory(editor);
     assert.equal(await editor.save(), true, 'ordinary smart edits cannot trigger fixed grant repair');
     const fixed = stageRoutingMode(editor.getSnapshot().draft!, 'fixed')!;
@@ -139,7 +152,11 @@ describe('fixed, best-effort smart and legacy reviewed drafts', () => {
     assert.deepEqual(after.candidatePool, config.candidatePool);
     assert.deepEqual(stageRoutingMode(before, 'fixed', true)?.candidatePool, config.candidatePool);
     editor.edit(after);
-    assert.equal(await editor.save(), true);
+    // Legacy reviewer consent is never copied, so saving smart requires selecting a reviewer explicitly.
+    assert.equal(await editor.save({ catalog: mixedCatalog }), false);
+    assert.deepEqual(editor.getSnapshot().issue, { section: 'default', field: 'reviewer', reason: 'required' });
+    editor.edit(stageSmartReviewer(editor.getSnapshot().draft!, apiReviewer, true)!);
+    assert.equal(await editor.save({ catalog: mixedCatalog }), true);
     assert.equal(form.grants.writes, 0);
     editor.dispose();
   });
@@ -160,7 +177,7 @@ describe('fixed, best-effort smart and legacy reviewed drafts', () => {
     editor.dispose();
   });
 
-  it('does not silently persist an unverified reviewer; removing it independently restores a valid smart draft', async () => {
+  it('does not silently persist an unverified reviewer; clearing it blocks smart save until replaced or turned off', async () => {
     const form = new FakeForm();
     const editor = new RoutingEditor(form, form.grants);
     const smart = stageRoutingMode(editor.getSnapshot().draft!, 'smart')!;
@@ -171,10 +188,48 @@ describe('fixed, best-effort smart and legacy reviewed drafts', () => {
     assert.equal(form.writes.length, 0);
     assert.deepEqual(editor.getSnapshot().draft?.smart, withReviewer.smart);
     editor.edit(stageSmartReviewer(editor.getSnapshot().draft!, undefined, false)!);
+    assert.equal(await editor.save({ catalog: mixedCatalog }), false);
+    assert.deepEqual(editor.getSnapshot().issue, { section: 'default', field: 'reviewer', reason: 'required' });
+    // Turning smart routing off still saves cleanly.
+    editor.edit(stageRoutingMode(editor.getSnapshot().draft!, 'fixed')!);
     assert.equal(await editor.save(), true);
-    assert.deepEqual(form.state.value!.routing!.smart, { mode: 'best-effort' });
+    assert.equal(form.state.value!.routing!.smart, undefined);
     assert.equal(form.grants.writes, 0);
     editor.dispose();
+  });
+
+  it('loads a pre-upgrade smart config without a reviewer for UI recovery, blocks saving without one, and lets the user pick one or disable smart', async () => {
+    const legacyNoReviewer = {
+      ...createDefaultRoutingConfig(),
+      smart: { mode: 'best-effort' as const },
+      candidatePool: [{ provider: 'openai', model: 'gpt-5-mini' }],
+    };
+    const form = new FakeForm({ routing: legacyNoReviewer });
+    const editor = new RoutingEditor(form, form.grants);
+    assert.equal(editor.getSnapshot().error, undefined);
+    assert.ok(editor.getSnapshot().draft, 'settings draft must load cleanly instead of locking the user out');
+    assert.equal(describeSelection(form.state.value!.routing!).mode, 'selectionSmart');
+
+    // Editing another setting without picking a reviewer is still blocked on save.
+    editHistory(editor, '88');
+    assert.equal(await editor.save({ catalog: mixedCatalog }), false);
+    assert.deepEqual(editor.getSnapshot().issue, { section: 'default', field: 'reviewer', reason: 'required' });
+    assert.equal(form.writes.length, 0);
+
+    // Selecting a reviewer recovers and saves cleanly.
+    editor.edit(stageSmartReviewer(editor.getSnapshot().draft!, apiReviewer, true)!);
+    assert.equal(await editor.save({ catalog: mixedCatalog }), true);
+    assert.equal(describeSelection(form.state.value!.routing!).mode, 'selectionSmartReviewed');
+    assert.equal(form.state.value!.routing!.historyLimit, 88);
+    editor.dispose();
+
+    // Turning smart routing off from the same legacy config also saves cleanly.
+    const form2 = new FakeForm({ routing: legacyNoReviewer });
+    const editor2 = new RoutingEditor(form2, form2.grants);
+    editor2.edit(stageRoutingMode(editor2.getSnapshot().draft!, 'fixed')!);
+    assert.equal(await editor2.save(), true);
+    assert.equal(form2.state.value!.routing!.smart, undefined);
+    editor2.dispose();
   });
 });
 

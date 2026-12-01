@@ -50,6 +50,18 @@ export function toggleModel(pool: Pool, provider: string, model: string): Pool {
     : selectModel(pool, provider, model);
 }
 
+/** Add multiple (provider, model) pairs while keeping existing entries intact. */
+export function selectModels(pool: Pool, items: readonly { provider: string; model: string }[]): Pool {
+  let next = pool;
+  for (const item of items) next = selectModel(next, item.provider, item.model);
+  return next;
+}
+
+/** Remove all rows belonging to a given provider. */
+export function removeProviderModels(pool: Pool, provider: string): Pool {
+  return pool.filter(row => row.provider !== provider);
+}
+
 /**
  * Intentionally convert a selected model's legacy pinned efforts into a single wildcard entry
  * ({ provider, model } without effort), keeping its position and never altering other models.

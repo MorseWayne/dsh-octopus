@@ -54,6 +54,7 @@ interface Props {
   onModel(section: RoutingSection, choice: ModelChoice): void;
   onEffort(section: RoutingSection, provider: string, model: string, effort: string): void;
   hideTargets?: boolean;
+  smartActive?: boolean;
   extraActions?: React.ReactNode;
   children?: React.ReactNode;
 }
@@ -61,7 +62,7 @@ interface Props {
 export const RouteRow = React.memo(function RouteRow({
   t, section, name, purpose, instance, catalog, catalogReady, catalogStatus,
   provider, model, effort, followsDefault, defaultSummary, enabled = true, proactive = false,
-  disabled, issueField, registerField, onToggleEnabled, onModel, onEffort, extraActions, children, hideTargets=false,
+  disabled, issueField, registerField, onToggleEnabled, onModel, onEffort, extraActions, children, hideTargets=false, smartActive=false,
 }: Props) {
   const baseId = `dtr-${instance}-${section}`;
   const titleId = `${baseId}-title`;
@@ -69,7 +70,9 @@ export const RouteRow = React.memo(function RouteRow({
   const isCategory = section !== 'default';
   const customized = isCategory && !followsDefault;
   const mode = followsDefault ? 'default' : model === undefined ? 'inherit' : 'explicit';
-  const display = followsDefault ? { label: t('useDefault'), detail: defaultSummary } : nativeDisplay(t, catalog, catalogReady, provider, model);
+  const display = followsDefault
+    ? (smartActive ? { label: t('useSmartAuto') } : { label: t('useDefault'), detail: defaultSummary })
+    : nativeDisplay(t, catalog, catalogReady, provider, model);
   const group = provider ? catalog.get(provider) : undefined;
   const catalogModel = model ? group?.models.get(model)?.model : undefined;
   const efforts = catalogModel?.reasoning?.efforts ?? NO_EFFORTS;
@@ -97,11 +100,16 @@ export const RouteRow = React.memo(function RouteRow({
         />}
         <h4 id={titleId}>{name || section}</h4>
         {isCategory && <code className="dtr-route-id">{section}</code>}
-        {isCategory && enabled && !hideTargets && <span className={`dtr-pill${customized ? ' dtr-pill-brand' : ''}`}>{t(customized ? 'customized' : 'useDefault')}</span>}
+        {isCategory && enabled && !hideTargets && (
+          <span className={`dtr-pill${customized ? ' dtr-pill-brand' : ''}`}>
+            {customized ? t(smartActive ? 'fixedPreferenceBadge' : 'customized') : t(smartActive ? 'useSmartAuto' : 'useDefault')}
+          </span>
+        )}
         {isCategory && enabled && proactive && <span className="dtr-pill dtr-pill-accent">{t('proactive')}</span>}
         {isCategory && !enabled && <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>}
       </div>
       {purpose && <p className="dtr-route-purpose">{purpose}</p>}
+      {!isCategory && smartActive && <p className="dtr-muted dtr-dormant-note">{t('defaultDormantSmart')}</p>}
       {!enabled && <p className="dtr-muted dtr-dormant-note">
         {t('disabledNote')}{dormantSummary ? ` · ${t('dormantBinding', { summary: dormantSummary })}` : ''}
       </p>}

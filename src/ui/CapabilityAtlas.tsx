@@ -155,75 +155,94 @@ function ModelDossier({
       <p className="dtr-atlas-status-hint">{statusHint}</p>
     </div>
 
+    {noteText && <section className="dtr-atlas-block" aria-labelledby={notesHeadingId}>
+      <h5 id={notesHeadingId}>{copy('specNotes')}</h5>
+      <p className="dtr-atlas-notes">{noteText}</p>
+    </section>}
+
     <section className="dtr-atlas-block" aria-labelledby={specHeadingId}>
       <h5 id={specHeadingId}>{copy('specSection')}</h5>
       <dl className="dtr-atlas-spec-grid">
-        <dt>{copy('specStage')}</dt>
-        <dd>{copy(stageCopyKey(model.stage))}</dd>
+        <div className="dtr-atlas-spec-item">
+          <dt>{copy('specContext')}</dt>
+          <dd>
+            {ctx
+              ? copy('contextCompactWithExact', { compact: ctx.compact, exact: ctx.exact })
+              : <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>}
+          </dd>
+        </div>
 
-        <dt>{copy('specContext')}</dt>
-        <dd>
-          {ctx
-            ? copy('contextCompactWithExact', { compact: ctx.compact, exact: ctx.exact })
-            : <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>}
-        </dd>
+        <div className="dtr-atlas-spec-item">
+          <dt>{copy('specInput')}</dt>
+          <dd>
+            {model.image === true
+              ? copy('imageSupportedDetail')
+              : model.image === false
+                ? copy('imageTextOnlyDetail')
+                : <span className="dtr-atlas-cell-muted">{copy('imageUnverifiedDetail')}</span>}
+          </dd>
+        </div>
 
-        <dt>{copy('specInput')}</dt>
-        <dd>
-          {model.image === true
-            ? copy('imageSupportedDetail')
-            : model.image === false
-              ? copy('imageTextOnlyDetail')
-              : <span className="dtr-atlas-cell-muted">{copy('imageUnverifiedDetail')}</span>}
-        </dd>
-
-        <dt>{copy('specProductEfforts')}</dt>
-        <dd>
-          <div className="dtr-atlas-effort-wrap">
-            {effortProfile.productKind === 'verified'
-              ? <span className="dtr-atlas-tags">
-                {effortProfile.productEfforts.map(effort => (
-                  <span key={effort} className="dtr-atlas-effort-pill dtr-atlas-effort-product">{effort}</span>
-                ))}
-              </span>
-              : <span className="dtr-atlas-cell-muted">
-                {effortProfile.productKind === 'unverified'
-                  ? copy('effortsUnverifiedDetail')
-                  : copy('effortsNoNamedDetail')}
+        <div className="dtr-atlas-spec-item dtr-atlas-spec-wide">
+          <dt>{copy('specProductEfforts')}</dt>
+          <dd>
+            <div className="dtr-atlas-effort-wrap">
+              {effortProfile.productKind === 'verified'
+                ? <span className="dtr-atlas-tags">
+                  {effortProfile.productEfforts.map(effort => (
+                    <span key={effort} className="dtr-atlas-effort-pill dtr-atlas-effort-product">{effort}</span>
+                  ))}
+                </span>
+                : <span className="dtr-atlas-cell-muted">
+                  {effortProfile.productKind === 'unverified'
+                    ? copy('effortsUnverifiedDetail')
+                    : copy('effortsNoNamedDetail')}
+                </span>}
+              {effortSourceLink && <span className="dtr-atlas-spec-sub">
+                <a href={effortSourceLink.href} target="_blank" rel="noopener noreferrer">
+                  {copy('effortSourceLink', { host: effortSourceLink.host })}
+                </a>
               </span>}
-            {effortSourceLink && <span className="dtr-atlas-spec-sub">
-              <a href={effortSourceLink.href} target="_blank" rel="noopener noreferrer">
-                {copy('effortSourceLink', { host: effortSourceLink.host })}
-              </a>
-            </span>}
-          </div>
-        </dd>
-
-        <dt>{copy('specBenchmarkedEfforts')}</dt>
-        <dd>
-          {effortProfile.benchmarkedEfforts.length > 0
-            ? <div className="dtr-atlas-effort-wrap">
-              <span className="dtr-atlas-tags">
-                {effortProfile.benchmarkedEfforts.map(effort => (
-                  <span key={effort} className="dtr-atlas-effort-pill dtr-atlas-effort-bench">{effort}</span>
-                ))}
-              </span>
-              <span className="dtr-atlas-spec-sub">{copy('benchmarkedEffortsHint')}</span>
             </div>
-            : <span className="dtr-atlas-cell-muted">{copy('benchmarkedEffortsNone')}</span>}
-        </dd>
+          </dd>
+        </div>
 
-        <dt>{copy('specUpdated')}</dt>
-        <dd>{model.updated || <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>}</dd>
+        <div className="dtr-atlas-spec-item dtr-atlas-spec-wide">
+          <dt>{copy('specBenchmarkedEfforts')}</dt>
+          <dd>
+            {effortProfile.benchmarkedEfforts.length > 0
+              ? <div className="dtr-atlas-effort-wrap">
+                <span className="dtr-atlas-tags">
+                  {effortProfile.benchmarkedEfforts.map(effort => (
+                    <span key={effort} className="dtr-atlas-effort-pill dtr-atlas-effort-bench">{effort}</span>
+                  ))}
+                </span>
+                <span className="dtr-atlas-spec-sub">{copy('benchmarkedEffortsHint')}</span>
+              </div>
+              : <span className="dtr-atlas-cell-muted">{copy('benchmarkedEffortsNone')}</span>}
+          </dd>
+        </div>
 
-        <dt>{copy('specSource')}</dt>
-        <dd>
-          {sourceLink
-            ? <a href={sourceLink.href} target="_blank" rel="noopener noreferrer">
-              {copy('openSource', { host: sourceLink.host })}
-            </a>
-            : (model.source.trim() || <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>)}
-        </dd>
+        <div className="dtr-atlas-spec-item">
+          <dt>{copy('specStage')}</dt>
+          <dd>{copy(stageCopyKey(model.stage))}</dd>
+        </div>
+
+        <div className="dtr-atlas-spec-item">
+          <dt>{copy('specUpdated')}</dt>
+          <dd>{model.updated || <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>}</dd>
+        </div>
+
+        <div className="dtr-atlas-spec-item dtr-atlas-spec-wide">
+          <dt>{copy('specSource')}</dt>
+          <dd>
+            {sourceLink
+              ? <a href={sourceLink.href} target="_blank" rel="noopener noreferrer">
+                {copy('openSource', { host: sourceLink.host })}
+              </a>
+              : (model.source.trim() || <span className="dtr-atlas-cell-muted">{copy('specUnverified')}</span>)}
+          </dd>
+        </div>
       </dl>
     </section>
 
@@ -283,11 +302,6 @@ function ModelDossier({
         </ul>
         : <p className="dtr-atlas-cell-muted">{copy('statusNoMappedRoutes')}</p>}
     </section>
-
-    {noteText && <section className="dtr-atlas-block" aria-labelledby={notesHeadingId}>
-      <h5 id={notesHeadingId}>{copy('specNotes')}</h5>
-      <p className="dtr-atlas-notes">{noteText}</p>
-    </section>}
   </aside>;
 }
 
@@ -305,8 +319,10 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
   );
 
   const [filters, setFilters] = React.useState<AtlasFilterState>(DEFAULT_ATLAS_FILTERS);
+  const [search, setSearch] = React.useState('');
   const [selectedSuite, setSelectedSuite] = React.useState<string>(() => ALL_SUITES[0] ?? '');
   const [selectedId, setSelectedId] = React.useState<string | undefined>(() => ATLAS_MODELS[0]?.id);
+  const [compareOpen, setCompareOpen] = React.useState(true);
 
   const connections = React.useMemo(() => {
     const map = new Map<string, AtlasModelConnection>();
@@ -316,9 +332,17 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
     return map;
   }, [catalog, ready]);
 
+  const query = search.trim().toLowerCase();
+  const searchedBase = React.useMemo(
+    () => query
+      ? ATLAS_MODELS.filter(m => m.label.toLowerCase().includes(query) || m.id.toLowerCase().includes(query) || m.family.toLowerCase().includes(query))
+      : ATLAS_MODELS,
+    [query],
+  );
+
   const familyBase = React.useMemo(
-    () => filterAtlasModels(ATLAS_MODELS, { family: 'all', task: filters.task, imageOnly: filters.imageOnly }),
-    [filters.task, filters.imageOnly],
+    () => filterAtlasModels(searchedBase, { family: 'all', task: filters.task, imageOnly: filters.imageOnly }),
+    [searchedBase, filters.task, filters.imageOnly],
   );
 
   const familyCounts = React.useMemo(() => {
@@ -328,13 +352,13 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
   }, [familyBase]);
 
   const taskCounts = React.useMemo(
-    () => countTasksForContext(ATLAS_MODELS, filters, ALL_TASKS),
-    [filters],
+    () => countTasksForContext(searchedBase, filters, ALL_TASKS),
+    [searchedBase, filters],
   );
 
   const filtered = React.useMemo(
-    () => filterAtlasModels(ATLAS_MODELS, filters),
-    [filters],
+    () => filterAtlasModels(searchedBase, filters),
+    [searchedBase, filters],
   );
 
   const statusCounts = React.useMemo(
@@ -361,14 +385,14 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
     ? (connections.get(activeModel.id) ?? resolveModelConnection(activeModel, catalog, ready))
     : undefined;
 
-  const hasActiveFilter = isFilterActive(filters);
+  const hasActiveFilter = isFilterActive(filters) || query.length > 0;
 
   const setFamily = (family: AtlasFamilyFilter) => {
     setFilters(prev => (prev.family === family ? prev : { ...prev, family }));
   };
 
   const setTask = (task: 'all' | string) => {
-    setFilters(prev => ({ ...prev, task: prev.task === task && task !== 'all' ? 'all' : task }));
+    setFilters(prev => ({ ...prev, task }));
   };
 
   const toggleImageOnly = (checked: boolean) => {
@@ -377,13 +401,14 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
 
   const resetFilters = () => {
     setFilters(DEFAULT_ATLAS_FILTERS);
+    setSearch('');
   };
 
   return <section className="dtr-section dtr-atlas" aria-labelledby={headingId}>
     {atlasStyles}
 
-    <header className="dtr-atlas-head">
-      <div className="dtr-atlas-head-top">
+    <header className="dtr-atlas-toolbar">
+      <div className="dtr-atlas-toolbar-top">
         <div className="dtr-atlas-title-group">
           <h3 id={headingId}>{copy('title')}</h3>
           <span className="dtr-atlas-readonly-tag">{copy('staticBadge')}</span>
@@ -411,12 +436,9 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
       {ready && failedProviders.length > 0 && <p className="dtr-atlas-banner" role="status">
         {copy('catalogPartialBanner', { providers: failedProviders.join(', ') })}
       </p>}
-    </header>
 
-    <div className="dtr-atlas-filters" role="region" aria-label={copy('filtersLabel')}>
-      <div className="dtr-atlas-filter-row">
-        <div className="dtr-atlas-filter-group" role="group" aria-label={copy('familyLabel')}>
-          <span className="dtr-atlas-filter-label">{copy('familyLabel')}</span>
+      <div className="dtr-atlas-filters" role="region" aria-label={copy('filtersLabel')}>
+        <div className="dtr-atlas-filter-group dtr-atlas-family-seg" role="group" aria-label={copy('familyLabel')}>
           <button
             type="button"
             className="dtr-atlas-chip"
@@ -437,7 +459,35 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
           </button>)}
         </div>
 
-        <div className="dtr-atlas-filter-group">
+        <div className="dtr-atlas-filter-controls">
+          {ALL_TASKS.length > 0 && (
+            <select
+              aria-label={copy('taskLabel')}
+              className="dtr-atlas-select"
+              value={filters.task}
+              onChange={event => setTask(event.currentTarget.value)}
+            >
+              <option value="all">{copy('taskAll')}</option>
+              {ALL_TASKS.map(taskId => {
+                const count = taskCounts.get(taskId) ?? 0;
+                return (
+                  <option key={taskId} value={taskId}>
+                    {formatTaskLabel(taskId, locale)} ({count})
+                  </option>
+                );
+              })}
+            </select>
+          )}
+
+          <input
+            type="search"
+            className="dtr-atlas-search"
+            aria-label={copy('searchPlaceholder')}
+            placeholder={copy('searchPlaceholder')}
+            value={search}
+            onChange={event => setSearch(event.currentTarget.value)}
+          />
+
           <label className="dtr-atlas-image-toggle" data-active={filters.imageOnly || undefined}>
             <input
               type="checkbox"
@@ -446,38 +496,13 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
             />
             <span>{copy('imageOnlyToggle')}</span>
           </label>
+
           {hasActiveFilter && <button type="button" className="dtr-atlas-reset" onClick={resetFilters}>
             {copy('resetFilters')}
           </button>}
         </div>
       </div>
-
-      {ALL_TASKS.length > 0 && <div className="dtr-atlas-filter-group" role="group" aria-label={copy('taskLabel')}>
-        <span className="dtr-atlas-filter-label">{copy('taskLabel')}</span>
-        <button
-          type="button"
-          className="dtr-atlas-chip"
-          aria-pressed={filters.task === 'all'}
-          onClick={() => setTask('all')}
-        >
-          {copy('taskAll')}
-        </button>
-        {ALL_TASKS.map(taskId => {
-          const count = taskCounts.get(taskId) ?? 0;
-          return <button
-            key={taskId}
-            type="button"
-            className="dtr-atlas-chip"
-            aria-pressed={filters.task === taskId}
-            data-empty={count === 0 || undefined}
-            onClick={() => setTask(taskId)}
-          >
-            <span>{formatTaskLabel(taskId, locale)}</span>
-            <span className="dtr-atlas-chip-count">{count}</span>
-          </button>;
-        })}
-      </div>}
-    </div>
+    </header>
 
     {filtered.length === 0 ? <div className="dtr-atlas-empty" role="status">
       <strong>{copy('emptyFilteredTitle')}</strong>
@@ -488,86 +513,94 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
     </div> : <>
       <section className="dtr-atlas-compare" aria-label={copy('comparisonTitle')}>
         <div className="dtr-atlas-compare-head">
-          <h4>{copy('comparisonTitle')}</h4>
-          {ALL_SUITES.length > 0 && <div className="dtr-atlas-suite-tabs" role="group" aria-label={copy('suiteSelectorLabel')}>
-            {ALL_SUITES.map(suite => <button
-              key={suite}
-              type="button"
-              className="dtr-atlas-chip"
-              aria-pressed={activeSuite === suite}
-              onClick={() => setSelectedSuite(suite)}
-            >
-              {suite}
-            </button>)}
-          </div>}
-          {suiteComparison && suiteComparison.measured.length > 0 && <span className="dtr-atlas-scale">
-            {copy('suiteScale', { max: formatScore(suiteComparison.scaleMax) })}
-          </span>}
+          <div className="dtr-atlas-compare-title-row">
+            <h4>{copy('comparisonTitle')}</h4>
+            {suiteComparison && suiteComparison.measured.length > 0 && <span className="dtr-atlas-scale">
+              {copy('suiteScale', { max: formatScore(suiteComparison.scaleMax) })}
+            </span>}
+          </div>
+          <div className="dtr-atlas-compare-actions">
+            {ALL_SUITES.length > 0 && <div className="dtr-atlas-suite-tabs" role="group" aria-label={copy('suiteSelectorLabel')}>
+              {ALL_SUITES.map(suite => <button
+                key={suite}
+                type="button"
+                className="dtr-atlas-chip"
+                aria-pressed={activeSuite === suite}
+                onClick={() => { setSelectedSuite(suite); setCompareOpen(true); }}
+              >
+                {suite}
+              </button>)}
+            </div>}
+            <button type="button" className="dtr-atlas-reset" aria-expanded={compareOpen} onClick={() => setCompareOpen(v => !v)}>
+              {copy(compareOpen ? 'compareToggleHide' : 'compareToggleShow')}
+            </button>
+          </div>
         </div>
 
-        <p className="dtr-atlas-rule">{copy('suiteRule')}</p>
+        {compareOpen && <>
+          <p className="dtr-atlas-rule">{copy('suiteRule')}</p>
 
-        {!suiteComparison ? <p className="dtr-atlas-cell-muted">{copy('noSuitesAvailable')}</p> : <>
-          {suiteComparison.measured.length > 0 ? <ul className="dtr-atlas-bars">
-            {suiteComparison.measured.map(row => {
-              const connection = connections.get(row.model.id) ?? resolveModelConnection(row.model, catalog, ready);
-              const selected = activeModel?.id === row.model.id;
-              const statusLabel = copy(statusCopyKey(connection.status));
-              return <li key={`${row.model.id}\0${row.effort}`}>
-                <button
-                  type="button"
-                  className="dtr-atlas-bar-btn"
-                  aria-pressed={selected}
-                  onClick={() => setSelectedId(row.model.id)}
-                >
-                  <span className="dtr-atlas-bar-meta">
-                    <span className="dtr-atlas-bar-name">{row.model.label}</span>
-                    <span className="dtr-atlas-family" data-family={row.model.family}>{row.model.family}</span>
-                    <span className="dtr-atlas-effort-pill" title={copy('effortTag', { effort: row.effort })}>
-                      {row.effort}
+          {!suiteComparison ? <p className="dtr-atlas-cell-muted">{copy('noSuitesAvailable')}</p> : <>
+            {suiteComparison.measured.length > 0 ? <ul className="dtr-atlas-bars">
+              {suiteComparison.measured.map(row => {
+                const connection = connections.get(row.model.id) ?? resolveModelConnection(row.model, catalog, ready);
+                const selected = activeModel?.id === row.model.id;
+                const statusLabel = copy(statusCopyKey(connection.status));
+                return <li key={`${row.model.id}\0${row.effort}`}>
+                  <button
+                    type="button"
+                    className="dtr-atlas-bar-btn"
+                    aria-pressed={selected}
+                    onClick={() => setSelectedId(row.model.id)}
+                  >
+                    <span className="dtr-atlas-bar-meta">
+                      <span className="dtr-atlas-bar-name">{row.model.label}</span>
+                      <span className="dtr-atlas-family" data-family={row.model.family}>{row.model.family}</span>
+                      <span className="dtr-atlas-effort-pill" title={copy('effortTag', { effort: row.effort })}>
+                        {row.effort}
+                      </span>
                     </span>
-                  </span>
-                  <span className="dtr-atlas-track" aria-hidden="true">
-                    <span
-                      className="dtr-atlas-fill"
-                      data-family={row.model.family}
-                      style={{ inlineSize: `${row.barPct}%` }}
-                    />
-                  </span>
-                  <span className="dtr-atlas-score">{formatScore(row.score)}</span>
-                  <span className="dtr-atlas-bar-status" title={statusLabel}>
-                    <span className="dtr-atlas-dot" data-status={connection.status} role="img" aria-label={statusLabel} />
-                  </span>
-                </button>
-              </li>;
-            })}
-          </ul> : <p className="dtr-atlas-cell-muted" role="status">
-            {copy('suiteEmptyForFilter', { suite: suiteComparison.suite })}
-          </p>}
-
-          {suiteComparison.unmeasured.length > 0 && <div className="dtr-atlas-unmeasured">
-            <span className="dtr-atlas-unmeasured-title">
-              {copy('unmeasuredHeading', { suite: suiteComparison.suite, count: suiteComparison.unmeasured.length })}
-            </span>
-            <div className="dtr-atlas-unmeasured-list">
-              {suiteComparison.unmeasured.map(model => {
-                const connection = connections.get(model.id) ?? resolveModelConnection(model, catalog, ready);
-                const selected = activeModel?.id === model.id;
-                return <button
-                  key={model.id}
-                  type="button"
-                  className="dtr-atlas-unmeasured-chip"
-                  aria-pressed={selected}
-                  title={copy('unmeasuredDash')}
-                  onClick={() => setSelectedId(model.id)}
-                >
-                  <span className="dtr-atlas-dot" data-status={connection.status} aria-hidden="true" />
-                  <span>{model.label}</span>
-                  <span aria-hidden="true">—</span>
-                </button>;
+                    <span className="dtr-atlas-track" aria-hidden="true">
+                      <span
+                        className="dtr-atlas-fill"
+                        data-family={row.model.family}
+                        style={{ inlineSize: `${row.barPct}%` }}
+                      />
+                    </span>
+                    <span className="dtr-atlas-score">{formatScore(row.score)}</span>
+                    <span className="dtr-atlas-bar-status" title={statusLabel}>
+                      <span className="dtr-atlas-dot" data-status={connection.status} role="img" aria-label={statusLabel} />
+                    </span>
+                  </button>
+                </li>;
               })}
-            </div>
-          </div>}
+            </ul> : <p className="dtr-atlas-cell-muted" role="status">
+              {copy('suiteEmptyForFilter', { suite: suiteComparison.suite })}
+            </p>}
+
+            {suiteComparison.unmeasured.length > 0 && <details className="dtr-atlas-unmeasured">
+              <summary className="dtr-atlas-unmeasured-title">
+                {copy('unmeasuredHeading', { suite: suiteComparison.suite, count: suiteComparison.unmeasured.length })}
+              </summary>
+              <div className="dtr-atlas-unmeasured-list">
+                {suiteComparison.unmeasured.map(model => {
+                  const connection = connections.get(model.id) ?? resolveModelConnection(model, catalog, ready);
+                  const selected = activeModel?.id === model.id;
+                  return <button
+                    key={model.id}
+                    type="button"
+                    className="dtr-atlas-unmeasured-chip"
+                    aria-pressed={selected}
+                    title={copy('unmeasuredDash')}
+                    onClick={() => setSelectedId(model.id)}
+                  >
+                    <span className="dtr-atlas-dot" data-status={connection.status} aria-hidden="true" />
+                    <span>{model.label}</span>
+                  </button>;
+                })}
+              </div>
+            </details>}
+          </>}
         </>}
       </section>
 

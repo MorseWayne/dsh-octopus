@@ -17,25 +17,36 @@ import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
 const chosen = {provider:acp,model:neon};
 const reviewer = {provider:'offline',model:'review',allowScenarioData:true} as const;
-const smart = {mode:'best-effort'} as const;
+const smart = {mode:'best-effort', reviewer} as const;
 const config = {...safeRouting(), behavior:{...safeRouting().behavior,strict:true,delegationMode:'orchestrator' as const},
   defaultTarget:{mode:'explicit' as const,provider:'offline',model:'fast',reasoningEffort:'high'},candidatePool:[chosen],smart};
 const task = {category:'visual-engineering',workload:'visual',depth:'routine',focus:'interaction',name:'visual-child',description:'Visual polish',prompt:'PRIVATE_CHILD_TASK'};
 
-it('parses best-effort only with explicit selection and consent; saving it implies neither grants nor strict review',()=>{
+it('parses best-effort with explicit selection (allowing legacy omitted reviewer on load); fixed category grants remain Mode A scoped',()=>{
   const parsed = parseRoutingConfig(config);
   assert.equal(parsed.reviewed,undefined); assert.deepEqual(parsed.smart,smart);
   assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(parsed)),[]);
+  const legacyNoReviewer = parseRoutingConfig({...config,smart:{mode:'best-effort'}});
+  assert.deepEqual(legacyNoReviewer.smart,{mode:'best-effort'});
+  // Mode A: explicit per-category fixed preferences still require grants while default categories use smart pool.
+  const withFixed = parseRoutingConfig({...config, builtins:{...config.builtins, quick:{binding:{mode:'explicit',provider:'offline',model:'fast'}}}});
+  assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(withFixed)), [{provider:'offline',model:'fast'}]);
   assert.deepEqual(parsed.defaultTarget,config.defaultTarget);
-  assert.notEqual(routingConfigFingerprint(parsed),routingConfigFingerprint({...parsed,smart:{...smart,reviewer}}));
-  for(const invalid of [{...config,candidatePool:undefined},{...config,smart:{mode:'strict'}},{...config,smart:{...smart,allowScenarioData:true}},
-    {...config,smart:{...smart,reviewer:{...reviewer,allowScenarioData:false}}},{...config,smart:{...smart,reviewer:{...reviewer,effort:'high'}}},
-    {...config,reviewed:{mode:'required',reviewer,priority:'balanced'}}]) assert.throws(()=>parseRoutingConfig(invalid),TypeError);
+  assert.notEqual(routingConfigFingerprint(parsed),routingConfigFingerprint({...parsed,smart:{...smart,reviewer:{...reviewer,model:'other'}}}));
+  for(const invalid of [
+    {...config,candidatePool:undefined},
+    {...config,smart:{mode:'best-effort',reviewer:undefined}},
+    {...config,smart:{mode:'strict',reviewer}},
+    {...config,smart:{...smart,allowScenarioData:true}},
+    {...config,smart:{...smart,reviewer:{...reviewer,allowScenarioData:false}}},
+    {...config,smart:{...smart,reviewer:{...reviewer,effort:'high'}}},
+    {...config,reviewed:{mode:'required',reviewer,priority:'balanced'}},
+  ]) assert.throws(()=>parseRoutingConfig(invalid),TypeError);
 });
 
 // Real agent, tool guard, tool admission, Team, native spawn and authorization projection.
 // No actual ACP/API calls: adapters expose controlled live inventory, capabilities and streams.
-async function fixture(team:boolean, grants=[chosen], testReviewer=false) {
+async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
   const h=await NativeHarness.create({routing:config},team);
   try {
     const bridge=new OfflineAdapter();
@@ -45,7 +56,9 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=false) {
     await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
     h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
       const coverage=alpha3Coverage(ctx);
-      if(testReviewer) coverage.assertReviewer=provider=>{assert.equal(provider,'offline');}; // only the synthetic verdict tests
+      if(testReviewer) coverage.assertReviewer=provider=>{
+        if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
+      };
       await new router.TeamRouter(ctx,c,{cards:MODEL_EVIDENCE,coverage}).start();
     }},{routing:config,stateDir:join(h.directory,'routes')});
     const root=await h.lead('mixed',undefined,acp);
@@ -59,13 +72,13 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=false) {
     return {h,bridge,root,invoke,toolStep,registration};
   } catch(error){await h.close();throw error;}
 }
-for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'} child at a selected model's live low effort without calling any reviewer`,async()=>{
+for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'} default category via smart pool + required reviewer`,async()=>{
  const {h,bridge,root,invoke,toolStep}=await fixture(team);
  try {
   assert.equal(toolStep.declarations.find(t=>t.name===REVIEWED_TOOL),undefined);
   assert.ok(toolStep.declarations.find(t=>t.name===SMART_TOOL));
   assert.throws(()=>alpha3Coverage(h.ctx).assertCaller(root,acp),/not a verified/);
-  // An ordinary root step stays live with the actual unattested parent; legacy guidance does not prescribe the saved fixed route.
+  // An ordinary root step stays live with the actual unattested parent.
   await h.drive(root,'Normal unrelated turn');const parent=bridge.requests.find(r=>r.sessionId===root.id)!;
   assert.ok(parent);
   const assembly=await h.ctx.systemPrompt.assemble({scope:root,agent:root});
@@ -73,15 +86,74 @@ for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'}
   if(team) assert.equal((await invoke('team_route_delegate',{category:task.category,prompt:task.prompt,description:task.description})).isError,true);
   const ok=await invoke(SMART_TOOL);assert.equal(ok.isError,false,JSON.stringify(ok));
   const audit=(ok.value as {review:{decision:{decision:string};reviewedCandidates:number;mode:string;selected:string}}).review;
-  assert.equal(audit.mode,'best-effort');assert.equal(audit.decision.decision,'not-configured');assert.equal(audit.reviewedCandidates,0);
+  assert.equal(audit.mode,'best-effort');assert.equal(audit.decision.decision,'approve');assert.equal(audit.reviewedCandidates,1);
   assert.deepEqual(JSON.parse(audit.selected),[acp,neon,'low']);
   assert.equal(h.created.length,2);assert.equal(h.created[1]?.model.current()?.model,neon);
-  assert.equal([...bridge.requests,...h.adapter.requests].filter(r=>r.purpose==='team-router-review').length,0);
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
   if(team){const status=await h.status(root);assert.equal(status.executions[0]?.source,'smart-pool');assert.equal(status.categories[0]?.source,'smart-pool');}
   else { // Other host-native calls are outside the best-effort wrapper; e.g. a user-chosen raw delegation remains host-authorized.
     const raw=await invoke('subagent',{description:'ordinary',prompt:'direct',name:'raw',provider:acp,model:neon,reasoning_effort:'low'});
     assert.equal(raw.isError,false,JSON.stringify(raw));assert.equal(h.created.length,3);
   }
+ }finally{await h.close();}
+});
+
+for(const team of [false,true]) it(`Mode A coexistence: honors per-category fixed preference directly while default categories use smart pool (${team?'Team':'ordinary'})`,async()=>{
+ const fixedPair = {provider:'offline',model:'fast'};
+ const {h,root,invoke}=await fixture(team,[chosen,fixedPair]);
+ try {
+  h.updatePolicy({routing:{
+    ...config,
+    builtins:{...config.builtins, quick:{binding:{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'}}},
+  }});
+  const fixedRes=await invoke(SMART_TOOL,{...task,category:'quick',name:'fixed-quick'});
+  assert.equal(fixedRes.isError,false,JSON.stringify(fixedRes));
+  const fixedAudit=(fixedRes.value as {review:{pool:string;decision:{decision:string};reviewedCandidates:number;selected:string}}).review;
+  assert.equal(fixedAudit.pool,'fixed-rule');
+  assert.equal(fixedAudit.decision.decision,'fixed-rule');
+  assert.equal(fixedAudit.reviewedCandidates,0);
+  assert.deepEqual(JSON.parse(fixedAudit.selected),['offline','fast','high']);
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0,'fixed category must not call reviewer');
+  assert.equal(h.created[1]?.model.current()?.model,'fast');
+
+  // Default category (visual-engineering) still uses smart candidate pool + required reviewer.
+  const smartRes=await invoke(SMART_TOOL,{...task,name:'smart-visual'});
+  assert.equal(smartRes.isError,false,JSON.stringify(smartRes));
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
+  assert.equal(h.created[2]?.model.current()?.model,neon);
+
+  if(team){
+    const status=await h.status(root);
+    const quickCat=status.categories.find(c=>c.id==='quick');
+    const visualCat=status.categories.find(c=>c.id==='visual-engineering');
+    assert.equal(quickCat?.source,'category');
+    assert.deepEqual(quickCat?.target,{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'});
+    assert.equal(visualCat?.source,'smart-pool');
+    assert.equal(visualCat?.target,null);
+    // Team lead can also call team_route_delegate directly for a fixed-preference category.
+    const directTeam=await invoke('team_route_delegate',{category:'quick',prompt:'Direct fixed team task',description:'Quick fixed',name:'direct-fixed'});
+    assert.equal(directTeam.isError,false,JSON.stringify(directTeam));
+  }
+ }finally{await h.close();}
+});
+it('loads a pre-upgrade smart config without a reviewer cleanly while blocking unreviewed smart dispatch',async()=>{
+ const fixedPair = {provider:'offline',model:'fast'};
+ const {h,root,invoke}=await fixture(false,[chosen,fixedPair]);
+ try {
+  h.updatePolicy({routing:{
+    ...config,
+    smart:{mode:'best-effort'},
+    builtins:{...config.builtins, quick:{binding:{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'}}},
+  }});
+  const assembly = await h.ctx.systemPrompt.assemble({scope:root,agent:root});
+  const prompt = assembly.sections.find(s=>s.name==='team-router:policy')!.text;
+  assert.match(prompt, /requires a reviewer model to be selected in Team Router settings/i);
+  const blocked = await invoke(SMART_TOOL, {...task, name:'missing-reviewer'});
+  assert.equal(blocked.isError, true);
+  assert.match(JSON.stringify(blocked), /reviewer model is required/);
+  // Per-category fixed preference still works even before the user picks a reviewer.
+  const fixedRes = await invoke(SMART_TOOL, {...task, category:'quick', name:'fixed-still-works'});
+  assert.equal(fixedRes.isError, false, JSON.stringify(fixedRes));
  }finally{await h.close();}
 });
 it('never substitutes outside the list, authorization, current effort, local dossier or required capability',async()=>{
@@ -119,7 +191,7 @@ it('resolves live capabilities once per authorized selection pair, not once per 
   assert.equal((await invoke(SMART_TOOL)).isError,true);assert.deepEqual(seen,[neon]);assert.equal(h.created.length,1);
  }finally{await h.close();}
 });
-it('revalidates a local-only nomination before minting the native receipt',async()=>{
+it('revalidates a reviewed nomination before minting the native receipt',async()=>{
  const {h,bridge,invoke}=await fixture(false);try{
   const original=bridge.resolveModel.bind(bridge);let resolutions=0;
   bridge.resolveModel=async(...args)=>{
@@ -127,7 +199,7 @@ it('revalidates a local-only nomination before minting the native receipt',async
     return original(...args);
   };
   const rejected=await invoke(SMART_TOOL);assert.equal(rejected.isError,true);assert.match(JSON.stringify(rejected),/capabilities changed/);
-  assert.equal(h.created.length,1);assert.equal(h.adapter.requests.length,0);
+  assert.equal(h.created.length,1);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
  }finally{await h.close();}
 });
 it('refuses an unattested reviewer without touching the route or blocking unrelated root steps',async()=>{

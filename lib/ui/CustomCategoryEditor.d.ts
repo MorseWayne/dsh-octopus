@@ -6,6 +6,7 @@ import type { CustomCategoryDraft, CustomCategorySeed, RoutingSection, RoutingVa
 import type { Translate } from './settings-copy.ts';
 interface Props {
     hideTargets?: boolean;
+    smartActive?: boolean;
     t: Translate;
     locale: 'en' | 'zh';
     custom: readonly CustomCategoryDraft[];

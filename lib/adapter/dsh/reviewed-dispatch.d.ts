@@ -12,7 +12,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 export declare const REVIEWED_TOOL = "reviewed_subagent";
 export declare const SMART_TOOL = "smart_subagent";
-export declare const SMART_HINT = "For plugin-managed new delegations use smart_subagent with an active category, workload and depth. The saved candidate list controls only this route, not adapter-native or other host tools. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.";
+export declare const SMART_HINT = "For plugin-managed new delegations use smart_subagent with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.";
 export declare const REVIEWED_HINT = "For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.";
 interface Access {
     config(): RoutingConfig;
@@ -73,6 +73,33 @@ export declare class ReviewedDispatcher {
     } | undefined;
     guard(exec: Readonly<ToolExecution>): "Invalid reviewed delegation receipt" | "Reviewed policy, authorization, role or runtime changed before dispatch" | "Cannot verify reviewed delegation policy" | "Direct new delegation is blocked by reviewed routing. Use reviewed_subagent; no child was started." | undefined;
     run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
+        activation: {
+            [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
+        };
+        review: {
+            evidenceVersion: string;
+            category: string;
+            scenario: {
+                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
+                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
+                depth: "routine" | "complex";
+                image: boolean;
+                minContextTokens: number;
+            };
+            priority: "quality" | "balanced" | "cost" | "speed";
+            reviewer: null;
+            mode: string;
+            pool: string;
+            selection: string;
+            qualified: number;
+            reviewedCandidates: number;
+            nomination: string;
+            decision: {
+                decision: string;
+            };
+            selected: string;
+        };
+    } | {
         activation: {
             [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
         };

@@ -120,6 +120,7 @@ export declare const smartEn: {
     legacySwitchConfirm: string;
     smartPoolEmpty: string;
     smartReviewerTitle: string;
+    smartReviewerRequired: string;
     smartReviewerConfigured: string;
     smartReviewerNotConfigured: string;
     smartReviewerHint: string;
@@ -133,6 +134,15 @@ export declare const smartEn: {
     smartReviewerApply: string;
     smartReviewerRemove: string;
     smartReviewerUnavailable: string;
+    smartToggleLabel: string;
+    smartPrefBalancedShort: string;
+    smartPrefQualityShort: string;
+    smartPrefSpeedShort: string;
+    smartPrefCostShort: string;
+    smartPrefBalancedDesc: string;
+    smartPrefQualityDesc: string;
+    smartPrefSpeedDesc: string;
+    smartPrefCostDesc: string;
     fixedModeSave: string;
     modeSaveStale: string;
     modeSaveUnknown: string;

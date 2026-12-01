@@ -25,6 +25,14 @@ export interface ActiveRegistry {
 export declare function resolveActiveRegistry(input: unknown): ActiveRegistry;
 /** A legacy category-level inherit pins the parent tuple; default-level inherit leaves choice open. */
 export declare function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPolicy): boolean;
+/**
+ * Mode A coexistence:
+ * - When smart routing is enabled, categories that follow default (no per-category lock) are
+ *   routed by the smart pool + required reviewer, while categories with an explicit per-category
+ *   fixed preference honor their fixed binding directly.
+ * - Legacy required review keeps its previous pool rules.
+ */
+export declare function usesSmartPool(category: ActiveCategory, config: RoutingConfig): boolean;
 export declare function requiredGrantPairs(registry: ActiveRegistry): Array<{
     provider: string;
     model: string;

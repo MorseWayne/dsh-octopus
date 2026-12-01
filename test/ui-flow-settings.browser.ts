@@ -223,11 +223,20 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
 
 type Fixture = ReturnType<typeof setup>;
 const trigger = () => get<HTMLButtonElement>('button.dtr-pool-trigger');
+const smartToggle = (parent: ParentNode = document) => get<HTMLButtonElement>('.dtr-smart-toggle-wrap button[role=switch]', parent);
+const reviewerSelect = (parent: ParentNode = document) => get<HTMLSelectElement>('select.dtr-reviewer-select', parent);
 const smartRadio = () => get<HTMLInputElement>('input[type=radio][value=smart]');
 const fixedRadio = () => get<HTMLInputElement>('input[type=radio][value=fixed]');
 const routePane = () => get<HTMLElement>('[role=tabpanel][id$="-routing-pane"]');
 const poolChips = () => [...document.querySelectorAll('.dtr-pool-chip')].map(node => node.textContent?.trim());
 const status = () => get('.dtr-policy-status strong').textContent;
+
+function selectReviewer(parent: ParentNode = document, provider = 'openai', model = 'gpt-5-mini') {
+  const select = reviewerSelect(parent);
+  const key = JSON.stringify([provider, model]);
+  select.value = key;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+}
 
 async function gptAtlasFlow(capability: HTMLElement, imageOnly: HTMLInputElement, steps: string[]) {
   const copy = (key: AtlasCopyKey, params?: Readonly<Record<string, string | number>>) => formatAtlasCopy('zh', key, params);
@@ -297,20 +306,28 @@ async function gptAtlasFlow(capability: HTMLElement, imageOnly: HTMLInputElement
 async function mainFlow(f: Fixture, scenario: string, steps: string[], capture?: 'atlas' | 'picker') {
   const { t } = f;
   const narrow = scenario === 'narrow';
-  check(fixedRadio().checked, 'Expected initially saved fixed rules');
-  check(!document.querySelector('.dtr-pool-picker'), 'Candidate selector should not be rendered in fixed mode');
+  check(smartToggle().getAttribute('aria-checked') === 'false', 'Expected initially saved fixed rules with smart toggle off');
+  check(!document.querySelector('.dtr-pool-picker'), 'Candidate selector should not be rendered when smart toggle is off');
+  check(!!document.querySelector('.dtr-fixed-panel'), 'Fixed preferences panel must stay visible when smart routing is off');
   check(button(t('save'), routePane()).disabled, 'Pristine draft must not be saveable');
   equal(status(), t('selectionFixed'), 'Saved status should report fixed rules');
-  smartRadio().click();
+  smartToggle().click();
   await until(() => document.querySelector('button.dtr-pool-trigger:not(:disabled)'), 'smart mode and loaded ACP catalog');
+  check(smartToggle().getAttribute('aria-checked') === 'true', 'Smart toggle should be on in draft');
+  check(!!document.querySelector('.dtr-fixed-panel'), 'Mode A: fixed preferences must stay visible and editable when smart routing is on');
   equal(status(), t('selectionFixed'), 'Saved status must not switch during drafting');
   check(get('.dtr-policy-status').textContent?.includes(t('selectionSmart')), 'The new mode must be labeled as a draft');
   check(routePane().textContent?.includes(t('poolEmpty')), 'New smart draft must start explicitly empty');
-  const pref = [...routePane().querySelectorAll<HTMLSelectElement>('select')]
-    .find(select => [...select.options].some(option => option.value === 'balanced'));
-  check(pref?.value === 'balanced', 'The default preference should remain Balanced');
-  equal(f.writes.length, 0, 'Staging smart mode must not write settings');
-  steps.push('fixed → smart draft with ACP default, no Host write or reviewer requirement');
+  const balancedBtn = get<HTMLButtonElement>('.dtr-segmented button[role=radio][aria-checked=true]', routePane());
+  check(balancedBtn.textContent?.trim() === t('smartPrefBalancedShort'), 'The default preference should remain Balanced');
+  // Attempting to save without selecting a reviewer must fail client validation and focus the reviewer select.
+  button(t('save'), routePane()).click();
+  await until(() => reviewerSelect().getAttribute('aria-invalid') === 'true', 'missing reviewer blocks save and highlights field');
+  equal(f.writes.length, 0, 'Saving smart mode without a reviewer must not write settings');
+  selectReviewer(routePane(), 'openai', 'gpt-5-mini');
+  await until(() => reviewerSelect().value === JSON.stringify(['openai', 'gpt-5-mini']), 'reviewer selected directly into draft');
+  equal(f.writes.length, 0, 'Staging smart mode and reviewer must not write settings');
+  steps.push('fixed → smart toggle + Mode A fixed panel stays visible + required reviewer gate verified');
   if (capture === 'atlas') {
     get<HTMLButtonElement>('[role=tab][id$="-atlas-tab"]').click();
     await until(() => document.querySelector('.dtr-atlas-dossier'), 'read-only Atlas preview');
@@ -428,10 +445,10 @@ async function mainFlow(f: Fixture, scenario: string, steps: string[], capture?:
   steps.push(`Atlas at panel width ${atlasWidth}px: statuses and dossier render, filters preserve the exact unsaved candidate roster`);
 
   const save=button(t('save'),routePane());save.click();save.click();
-  await until(() => status() === t('selectionSmart'), 'fixture confirms saved smart mode');
+  await until(() => status() === t('selectionSmartReviewed'), 'fixture confirms saved smart mode with required reviewer');
   equal(f.writes.map(write => write.revision), [7], 'Expected a single optimistic-revision Settings mutation');
-  equal(f.saved().smart, { mode: 'best-effort' }, 'ACP profile should save smart mode without reviewer');
-  equal(f.saved().builtins.quick?.binding, f.initial.builtins.quick?.binding, 'Fixed lock must survive smart mode');
+  equal(f.saved().smart, { mode: 'best-effort', reviewer: { provider: 'openai', model: 'gpt-5-mini', allowScenarioData: true } }, 'Smart mode saves with required reviewer');
+  equal(f.saved().builtins.quick?.binding, f.initial.builtins.quick?.binding, 'Fixed preference must survive smart mode');
   equal(f.saved().candidatePool, [{ provider: acp, model: defaultOnly }, { provider: acp, model: neon }], 'Selection must persist both canonical provider/model pairs without pinning a named effort');
   check(button(t('save'), routePane()).disabled, 'Saved draft must no longer be dirty');
   if (scenario === 'medium') {
@@ -448,15 +465,15 @@ async function mainFlow(f: Fixture, scenario: string, steps: string[], capture?:
     const saveButton=button(t('save'),bar);
     saveButton.scrollIntoView({block:'center'});inViewport(saveButton,'619px save action');
   }
-  steps.push('save acknowledges one in-memory write, rules retained and efforts left to runtime/default');
+  steps.push('save acknowledges one in-memory write, fixed preferences and required reviewer persisted');
 }
 
 async function legacyFlow(f: Fixture, steps: string[]) {
   const { t } = f;
-  check(!smartRadio().checked && !fixedRadio().checked, 'Legacy strict review must not look preconverted');
   check(routePane().textContent?.includes(t('legacyStrictPolicy')), 'Legacy policy warning missing');
   button(t('changeLegacyMode'),routePane()).click();
   await until(()=>visible(smartRadio())&&!smartRadio().matches(':disabled'),'legacy mode choices');
+  check(!smartRadio().checked && !fixedRadio().checked, 'Legacy strict review must not look preconverted');
   smartRadio().click();
   const notice = get<HTMLElement>('.dtr-dialog');
   check(document.activeElement === notice, 'Legacy switch disclosure should receive focus');
@@ -481,21 +498,26 @@ async function legacyFlow(f: Fixture, steps: string[]) {
   smartRadio().click();
   await until(() => document.querySelector('.dtr-dialog'), 'legacy confirmation reopens');
   button(t('legacySwitchConfirm'), get('.dtr-dialog')).click();
-  await until(() => !document.querySelector('.dtr-dialog') && smartRadio().checked, 'legacy mode conversion staged');
+  await until(() => !document.querySelector('.dtr-dialog') && smartToggle().getAttribute('aria-checked') === 'true', 'legacy mode conversion staged');
   equal(f.writes.length, 1, 'Legacy conversion must remain draft-only until the Save action');
   equal(f.saved().reviewed, legacyPolicy, 'Legacy policy should still be saved before draft commit');
+  // Legacy consent is never copied automatically, so saving before picking a reviewer must be blocked.
+  button(t('save'), routePane()).click();
+  await until(() => reviewerSelect().getAttribute('aria-invalid') === 'true', 'legacy switch requires explicit new reviewer');
+  equal(f.writes.length, 1, 'Missing reviewer must block migration save');
+  selectReviewer(routePane(), 'openai', 'gpt-5-mini');
   f.refuse();
   button(t('save'), routePane()).click();
   await until(()=>!!document.querySelector('.dtr-feedback [role=alert]'),'refused save feedback');
   equal(f.saved().reviewed,legacyPolicy,'refused save keeps old review');
   button(t('save'), routePane()).click();
-  await until(() => status() === t('selectionSmart'), 'acknowledged legacy migration');
+  await until(() => status() === t('selectionSmartReviewed'), 'acknowledged legacy migration');
   equal(f.saved().reviewed, undefined, 'Confirmed migration should remove legacy strict policy');
-  equal(f.saved().smart, { mode: 'best-effort' }, 'Legacy reviewer consent must not be copied');
+  equal(f.saved().smart, { mode: 'best-effort', reviewer: { provider: 'openai', model: 'gpt-5-mini', allowScenarioData: true } }, 'Migrated smart mode persists explicitly selected reviewer');
   equal(f.saved().candidatePool, legacyPool, 'Existing exact-effort list should survive migration');
   equal(f.saved().builtins.quick?.binding, retained, 'Migration must retain existing fixed lock');
   equal(f.writes.map(write => write.revision), [7, 8], 'Both saves must use current fixture revision');
-  steps.push('confirmed legacy conversion preserves candidates/bindings, does not copy reviewer consent');
+  steps.push('confirmed legacy conversion preserves candidates/bindings and requires explicit new reviewer selection');
 }
 
 async function pairedFlow(f: Fixture, steps: string[]) {
@@ -506,9 +528,8 @@ async function pairedFlow(f: Fixture, steps: string[]) {
   const old=f.holdRead();
   f.initialRead!.resolve({ok:true,value:catalog});
   await until(()=>f.catalogReads.length===2,'one follow-up read');
-  const smart=(el:HTMLElement)=>get<HTMLInputElement>('input[value=smart]',el);
-  smart(first).click();smart(second).click();
-  await until(()=>first.querySelector('.dtr-footer .dtr-warning') && second.querySelector('.dtr-footer .dtr-warning'),'empty-list consequences next to save');
+  smartToggle(first).click();smartToggle(second).click();
+  await until(()=>first.querySelector('.dtr-footer .dtr-footer-warn') && second.querySelector('.dtr-footer .dtr-footer-warn'),'empty-list consequences next to save');
   f.emit('connection/reset');
   await until(()=>button(f.t('save'),first).disabled && button(f.t('save'),second).disabled,'saving blocked while new revision is unresolved');
   equal(f.writes.length,0,'no submit before revision verification');
@@ -516,6 +537,8 @@ async function pairedFlow(f: Fixture, steps: string[]) {
   await until(()=>f.catalogReads.length===3 && !button(f.t('save'),first).disabled,'new connection verified');
   old.resolve({ok:true,value:{...catalog,groups:[]}});
   await until(()=>first.querySelector('button.dtr-pool-trigger:not(:disabled)'),'late old catalog isolated');
+  selectReviewer(first, 'openai', 'gpt-5-mini');
+  selectReviewer(second, 'openai', 'gpt-5-mini');
   const chooseTwin = async () => {
     const opener=get<HTMLButtonElement>('.dtr-pool-trigger',second);
     opener.scrollIntoView({block:'center'});
@@ -535,7 +558,7 @@ async function pairedFlow(f: Fixture, steps: string[]) {
   await until(()=>button(f.t('save'),second).disabled && !!second.querySelector('.dtr-feedback .dtr-warning'),'second draft marked stale');
   equal(f.writes.length,1,'conflict and double click do not overwrite');
   equal(f.saved().candidatePool,[],'explicit empty list survives');
-  check(smart(second).checked && second.querySelector('.dtr-pool-chip')?.textContent?.includes('OpenAI API fixture'),'conflict retains distinct draft');
+  check(smartToggle(second).getAttribute('aria-checked') === 'true' && second.querySelector('.dtr-pool-chip')?.textContent?.includes('OpenAI API fixture'),'conflict retains distinct draft');
   button(f.t('reload'),second).click();
   await until(()=>!second.querySelector('.dtr-feedback .dtr-warning'),'explicit reload');
   check(!second.querySelector('.dtr-pool-chip'),'reload reads the saved empty list');

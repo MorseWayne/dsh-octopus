@@ -17,6 +17,7 @@ interface Props {
     catalogStatus: string | undefined;
     defaultSummary: string | undefined;
     disabled: boolean;
+    smartActive?: boolean;
     issue: RoutingValidationIssue | undefined;
     registerField: RegisterField;
     onToggleEnabled(id: BuiltinId, enabled: boolean): void;

@@ -18,7 +18,7 @@ import { alpha3Coverage, hostPackageSources, type ReviewedCoverage } from './rev
 declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
 export const SMART_TOOL = 'smart_subagent';
-export const SMART_HINT = 'For plugin-managed new delegations use smart_subagent with an active category, workload and depth. The saved candidate list controls only this route, not adapter-native or other host tools. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
+export const SMART_HINT = 'For plugin-managed new delegations use smart_subagent with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
 const smartNominationError = (reason:string) => new Error(`Smart selection: ${reason} No review or delegation was started; do not substitute another target.`);
 export const REVIEWED_HINT = 'For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
@@ -211,7 +211,7 @@ export class ReviewedDispatcher {
     });
     ctx.tools.guard(exec => this.guard(exec));
     for (const name of [REVIEWED_TOOL, SMART_TOOL] as const) this.registry.register(defineTool({name,
-      description: name === SMART_TOOL ? 'Start a plugin-managed fresh child from the user-selected model list, with optional independent review only when configured. Does not control other adapters.' : 'Start one fresh child only after authorized model selection and independent review. Do not send conversation history. Use fixed scenario attributes; only the child receives the brief.',
+      description: name === SMART_TOOL ? 'Start a plugin-managed fresh child: honors per-category fixed preferences directly, and routes default categories through the user-selected candidate list with required independent review.' : 'Start one fresh child only after authorized model selection and independent review. Do not send conversation history. Use fixed scenario attributes; only the child receives the brief.',
       parameters:{category:{type:'string',required:true,description:'Active task category id.'},
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         focus:{type:'string',enum:[...focuses],description:'Optional specific deliverable for the independent reviewer; not the broad category.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
@@ -271,6 +271,8 @@ export class ReviewedDispatcher {
     const args = fields as unknown as DelegateArgs; validateDelegateArgs(args);
     const cat = initial.byId.get(args.category); if (!cat) throw new Error('Inactive or unknown task category');
     const category = cat.origin === 'builtin' ? cat.id : 'custom';
+    const smartFixed = !!smart && cat.bindingSource === 'category';
+    if (smart && !smartFixed && !reviewer) throw smartNominationError('A reviewer model is required when smart routing is enabled.');
     const parent = parentAgentOptionsForDelegation(agent), parentSelection = JSON.stringify([parent.provider,parent.model,parent.reasoningEffort,agent.model?.current()]);
     const team = this.access.teamLead(agent), epoch = this.generation;
     const adapterEpoch = this.adapterGeneration;
@@ -287,13 +289,14 @@ export class ReviewedDispatcher {
     if (!selectedParent) throw new Error('Parent model is unknown');
     relevant.add(selectedParent);
     if (parent.provider) relevant.add(parent.provider);
+    if (reviewer) relevant.add(reviewer.provider);
     let catalogEpoch = epoch;
-    const localSelection = !!smart && !reviewer;
+    const scopedCatalog = !!smart;
     const catalogChanged = () => [...relevant].some(provider => (this.modelGenerations.get(provider) ?? 0) > catalogEpoch);
     const check = () => {
       signal.throwIfAborted();
       const current = parentAgentOptionsForDelegation(agent);
-      if (!this.access.root(agent) || this.access.teamLead(agent) !== team || (localSelection ? this.adapterGeneration !== adapterEpoch || catalogChanged() : this.generation !== epoch)
+      if (!this.access.root(agent) || this.access.teamLead(agent) !== team || (scopedCatalog ? this.adapterGeneration !== adapterEpoch || catalogChanged() : this.generation !== epoch)
           || resolveActiveRegistry(this.access.config()).configDigest !== initial.configDigest
           || JSON.stringify([current.provider,current.model,current.reasoningEffort,agent.model?.current()]) !== parentSelection) throw new Error('Reviewed policy, caller or runtime changed; no new submission');
       if (smart) this.coverage.assertNativeRegistry(agent);
@@ -306,6 +309,104 @@ export class ReviewedDispatcher {
       }
     };
     check();
+    // Mode A coexistence: when smart routing is enabled and a category declares an explicit
+    // per-category fixed preference, honor that fixed preference directly without pool/reviewer override.
+    if (smartFixed) {
+      const fixedTarget: Explicit = cat.effectiveTarget.mode === 'explicit'
+        ? {
+          mode: 'explicit',
+          provider: cat.effectiveTarget.provider,
+          model: cat.effectiveTarget.model,
+          ...(cat.effectiveTarget.reasoningEffort === undefined ? {} : { reasoningEffort: cat.effectiveTarget.reasoningEffort }),
+        }
+        : (() => {
+          const provider = agent.model?.current()?.provider ?? parent.provider;
+          const model = agent.model?.current()?.model ?? parent.model;
+          const reasoningEffort = agent.model?.current()?.reasoningEffort ?? parent.reasoningEffort;
+          if (!provider || !model) throw smartNominationError('The inherited fixed route has no complete provider/model.');
+          return { mode: 'explicit', provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort: String(reasoningEffort) }) };
+        })();
+      if (requested && (requested.provider !== fixedTarget.provider || requested.model !== fixedTarget.model
+          || (fixedTarget.reasoningEffort !== undefined && requested.reasoningEffort !== fixedTarget.reasoningEffort))) {
+        throw smartNominationError('Requested one-time target conflicts with this category’s fixed preference.');
+      }
+      const effectiveTarget: Explicit = requested ? { mode: 'explicit', provider: requested.provider, model: requested.model, reasoningEffort: requested.reasoningEffort } : fixedTarget;
+      relevant.add(effectiveTarget.provider);
+      const checkFixedAuth = () => {
+        if (cat.effectiveTarget.mode === 'explicit') assertAuthorizedRoute(this.access.grants(agent), parent, effectiveTarget);
+      };
+      checkFixedAuth();
+      const fixedCatalog = await bounded(prepareSignal, this.ctx.llm.listModels(effectiveTarget.provider));
+      if (!fixedCatalog.some(m => m.id === effectiveTarget.model)) throw smartNominationError('The fixed preference model is not advertised by its provider.');
+      const resolved = await bounded(prepareSignal, this.ctx.llm.resolveCallConfig({
+        provider: effectiveTarget.provider, model: effectiveTarget.model,
+        ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(effectiveTarget.reasoningEffort) }),
+      }, prepareSignal));
+      if (resolved.provider !== effectiveTarget.provider || resolved.model !== effectiveTarget.model
+          || (effectiveTarget.reasoningEffort !== undefined && resolved.reasoningEffort !== effectiveTarget.reasoningEffort)) {
+        throw new Error('Host did not resolve the exact fixed preference tuple');
+      }
+      if (requested) {
+        const approval = this.ctx.get('approval');
+        if (!approval) throw new Error('One-time target requires host confirmation; no approval service is available');
+        const tuple = JSON.stringify([requested.provider, requested.model, requested.reasoningEffort]);
+        const reason = `Use ${tuple} for this ${args.category} delegation (${scenario.workload}/${scenario.depth}) only? This does not change model grants or saved routes.`;
+        const outcome = await bounded(signal, approval.request({
+          agent, toolName, callId: exec.callId, reason,
+          displayReason: { en: reason, 'zh-CN': `仅本次为 ${args.category}（${scenario.workload}/${scenario.depth}）使用 ${tuple}？不会更改模型授权或保存的路由。` }, signal,
+        }));
+        if (outcome !== 'allowed-once') throw new Error('One-time target was not confirmed; no review, delegation or fallback was started');
+        prepareSignal = preparationWindow();
+      }
+      const checkFixedFinal = () => { check(); checkFixedAuth(); };
+      prepareSignal.throwIfAborted();
+      checkFixedFinal();
+      const selectedTuple = JSON.stringify([effectiveTarget.provider, effectiveTarget.model, effectiveTarget.reasoningEffort ?? null]);
+      const review = {
+        evidenceVersion: MODEL_EVIDENCE_VERSION, category, scenario, priority: policy.priority,
+        reviewer: null, mode: 'best-effort', pool: 'fixed-rule', selection: requested ? 'confirmed-once' : 'fixed-rule',
+        qualified: 1, reviewedCandidates: 0, nomination: selectedTuple, decision: { decision: 'fixed-rule' }, selected: selectedTuple,
+      };
+      const name = team ? 'team_route_delegate' : 'subagent';
+      const body = JSON.stringify(team ? args : {
+        prompt: buildCategoryPrompt(cat, args.prompt), description: args.description,
+        ...(args.name === undefined ? {} : { name: args.name }),
+        provider: effectiveTarget.provider, model: effectiveTarget.model,
+        ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),
+      });
+      const id = ToolCallId(`reviewed-${randomUUID()}`);
+      const ticket: Ticket = { definition, agent, name, target: effectiveTarget, args: body, check: checkFixedFinal, consumed: false };
+      this.tickets.set(id, ticket);
+      try {
+        let batch: ToolBatchResult;
+        let batchFailed = false;
+        try {
+          batch = await this.ctx.tools.execute({ agent, signal, toolStep: step, calls: [{ type: 'tool-call', id, name, arguments: body }] });
+        } catch (error) {
+          const partial = this.partialBatch(error);
+          if (!partial) throw new Error('Native submission unconfirmed; inspect the existing child before any retry.', { cause: error });
+          batch = partial;
+          batchFailed = true;
+        }
+        const matches = batch.results.filter(row => row.callId === id);
+        const result = matches.length === 1 ? matches[0]!.result : undefined;
+        const value = result && !result.isError ? result.value : undefined;
+        if (ticket.consumed && value && typeof value === 'object' && !Array.isArray(value)
+            && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0) {
+          if (batchFailed) throw new Error(`Child ${value.name} accepted, but the tool batch failed. Inspect the existing child before continuing.`);
+          for (const context of batch.additionalContexts) exec.deferContext(context);
+          if (batch.concluded) exec.concludeTurn();
+          return { activation: value, review };
+        }
+        const code = result?.isError ? result.error.info?.code : undefined;
+        const preDispatchDenial = code === 'ABORTED_BEFORE_DISPATCH' || (!ticket.consumed && code !== undefined &&
+          ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE', 'UNKNOWN_TOOL'].includes(code));
+        if (result?.isError && (ticket.denied || preDispatchDenial)) {
+          throw new Error('Native delegation gate denied submission; no child was started.' + (batchFailed ? ' Tool batch failed.' : ''));
+        }
+        throw new Error('Native submission unconfirmed; inspect the existing child before any retry.' + (batchFailed ? ' Tool batch failed.' : ''));
+      } finally { this.tickets.delete(id); }
+    }
     // The migration overlay is local to reviewed dispatch. The stored default/category binding stays untouched.
     const lock = smart || reviewed?.useAutomaticPool === true ? undefined : cat.effectiveTarget;
     // Older reviewed profiles still pin explicit bindings (or the category-level inherited tuple).
@@ -371,7 +472,7 @@ export class ReviewedDispatcher {
     // A provider changed during discovery. Repeat only read-only nomination once.
     // A second change invalidates the evidence rather than extending this request indefinitely.
     const recheckNomination = async () => {
-      if (localSelection && catalogChanged()) {
+      if (scopedCatalog && catalogChanged()) {
         catalogEpoch = this.generation;
         check();
         nomination = await nominate();

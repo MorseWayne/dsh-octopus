@@ -44,11 +44,15 @@ export interface CustomCategoryDraft {
   proactive: boolean;
   binding: Binding;
 }
+export interface SmartDraft {
+  mode: 'best-effort';
+  reviewer?: NonNullable<RoutingConfig['smart']>['reviewer'];
+}
 export interface RoutingDraft {
   candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
   preference?: NonNullable<RoutingConfig['preference']>;
   reviewed?: NonNullable<RoutingConfig['reviewed']>;
-  smart?: NonNullable<RoutingConfig['smart']>;
+  smart?: SmartDraft;
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -57,7 +61,7 @@ export interface RoutingDraft {
 }
 
 export type RoutingSection = 'default' | BuiltinId | string;
-export type RoutingField = 'provider' | 'model' | 'effort' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
+export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
 export type RoutingIssueReason =
   | 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure'
   | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
@@ -162,7 +166,7 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     ...(draft.candidatePool === undefined ? {} : {candidatePool: draft.candidatePool}),
     ...(draft.preference ? {preference:draft.preference} : {}),
     ...(draft.reviewed ? {reviewed:draft.reviewed} : {}),
-    ...(draft.smart ? {smart:draft.smart} : {}),
+    ...(draft.smart ? { smart: draft.smart.reviewer ? { mode: 'best-effort', reviewer: draft.smart.reviewer } : { mode: 'best-effort' } } : {}),
     builtins,
     custom,
     historyLimit: draft.historyLimit.trim() === '' ? NaN : Number(draft.historyLimit),
@@ -186,11 +190,28 @@ export function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): bo
   } catch { return false; }
 }
 
-/** The form and save path share this decision. Only fixed-rule saves or explicit
- * fixed-rule repair retain the legacy grant behavior; smart saves never grant. */
-export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config = routingDraftToConfig(draft)) {
-  if (config.smart || (baseline && changesPolicy(draft, baseline))) return [];
-  return requiredModelRoutes(config);
+function fixedBindingsSignature(config: RoutingConfig): string {
+  return JSON.stringify([
+    config.defaultTarget,
+    BUILTIN_IDS.map(id => [id, config.builtins[id]?.enabled, config.builtins[id]?.binding]),
+    config.custom.map(x => [x.id, x.enabled, x.binding]),
+  ]);
+}
+
+/** The form and save path share this decision. Policy-only changes (or policy changes
+ * combined with non-binding edits like historyLimit) never trigger grant writes.
+ * Editing per-category fixed bindings in Mode A or fixed mode retains explicit grant sync. */
+export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig) {
+  let resolved = config;
+  if (!resolved) {
+    try { resolved = routingDraftToConfig(draft); }
+    catch { return []; }
+  }
+  if (baseline && fixedBindingsSignature(baseline) === fixedBindingsSignature(resolved)) {
+    if (changesPolicy(draft, baseline)) return [];
+    if (resolved.smart && routingConfigFingerprint(baseline) !== routingConfigFingerprint(resolved)) return [];
+  }
+  return requiredModelRoutes(resolved);
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
@@ -224,8 +245,11 @@ export function routingDraftIssue(
   draft: RoutingDraft,
   catalog?: ModelCatalog,
   catalogReady = catalog !== undefined,
-  ignoreSavedTargets = draft.smart !== undefined || draft.reviewed?.useAutomaticPool === true,
+  ignoreSavedTargets = draft.reviewed?.useAutomaticPool === true,
 ): RoutingValidationIssue | undefined {
+  if (draft.smart && !draft.smart.reviewer) {
+    return { section: 'default', field: 'reviewer', reason: 'required' };
+  }
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
     return { section: 'default', field: 'historyLimit', reason: 'history' };
@@ -243,8 +267,10 @@ export function routingDraftIssue(
     if (entry.enabled && entry.binding.mode === 'default') anyEnabledFollowsDefault = true;
   }
 
+  // When smart routing is enabled, defaultTarget is dormant (default categories use smart routing),
+  // whereas explicit per-category fixed bindings remain active under Mode A.
   if (draft.defaultTarget.mode === 'explicit') {
-    const issue = validateExplicitTarget('default', draft.defaultTarget, !ignoreSavedTargets && anyEnabledFollowsDefault, catalog, catalogReady);
+    const issue = validateExplicitTarget('default', draft.defaultTarget, !ignoreSavedTargets && !draft.smart && anyEnabledFollowsDefault, catalog, catalogReady);
     if (issue) return issue;
   }
 
@@ -572,17 +598,24 @@ export class RoutingEditor {
       }
     })();
 
+    if (state.draft.smart && !state.draft.smart.reviewer) {
+      this.publish({ ...state, issue: { section: 'default', field: 'reviewer', reason: 'required' }, error: undefined, notice: undefined });
+      return false;
+    }
+
     const catalogReady = options.catalogReady ?? options.catalog !== undefined;
     const policyOnly = this.savedConfig !== undefined && policyOnlyEdit(state.draft, this.savedConfig);
     const policyChange = !!this.savedConfig && changesPolicy(state.draft, this.savedConfig);
     if (!policyOnly && (!behaviorOnlyCandidate || catalogReady)) {
-      const before=this.savedConfig;
-      const sameBindings = !!before && (()=>{ try {
-        const after=routingDraftToConfig(state.draft!);
-        const targets=(c:RoutingConfig)=>JSON.stringify([c.defaultTarget,c.builtins,c.custom.map(x=>[x.id,x.binding,x.enabled])]);
-        return targets(before)===targets(after);
-      } catch { return false; } })();
-      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.smart || !!state.draft.reviewed?.useAutomaticPool || (policyChange && sameBindings));
+      const before = this.savedConfig;
+      const sameBindings = !!before && (() => {
+        try {
+          const after = routingDraftToConfig(state.draft!);
+          const targets = (c: RoutingConfig) => JSON.stringify([c.defaultTarget, c.builtins, c.custom.map(x => [x.id, x.binding, x.enabled])]);
+          return targets(before) === targets(after);
+        } catch { return false; }
+      })();
+      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || ((policyChange || !!state.draft.smart) && sameBindings));
       if (issue) {
         this.publish({ ...state, issue, error: undefined, notice: undefined });
         return false;

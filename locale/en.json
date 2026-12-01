@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Team task routing",
-    "description": "Open Configuration to preview model selection, browse evidence and set a quality, cost or speed preference. Smart routing is off by default. Preview changes before enabling, and restore saved bindings at any time. Browsing never calls a model or grants access."
+    "description": "Open Configuration to preview model selection, browse evidence and set a quality, cost or speed preference. Smart routing is off by default. Preview changes before enabling, and restore saved bindings at any time. Browsing never calls a model or grants access.",
+    "detail": "docs/DETAIL.md"
   }
 }

@@ -86,11 +86,27 @@ export function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPo
   return reviewed.useAutomaticPool === true || (category.bindingSource === 'default' && category.effectiveTarget.mode === 'inherit');
 }
 
+/**
+ * Mode A coexistence:
+ * - When smart routing is enabled, categories that follow default (no per-category lock) are
+ *   routed by the smart pool + required reviewer, while categories with an explicit per-category
+ *   fixed preference honor their fixed binding directly.
+ * - Legacy required review keeps its previous pool rules.
+ */
+export function usesSmartPool(category: ActiveCategory, config: RoutingConfig): boolean {
+  if (config.smart) return category.bindingSource === 'default';
+  if (config.reviewed) return usesCandidatePool(category, config.reviewed);
+  return false;
+}
+
 export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {
-  // No fixed model is required in the reviewed pool. Never turn research cards into session grants.
-  if (registry.config.smart || registry.config.reviewed?.useAutomaticPool) return [];
+  // Legacy automatic pool requires no fixed grants. Never turn research cards into session grants.
+  if (registry.config.reviewed?.useAutomaticPool) return [];
   const pairs = new Map<string, { provider: string; model: string }>();
-  for (const { effectiveTarget } of registry.entries) {
+  for (const entry of registry.entries) {
+    // In smart mode, categories following default use the smart candidate pool rather than defaultTarget.
+    if (registry.config.smart && entry.bindingSource !== 'category') continue;
+    const { effectiveTarget } = entry;
     if (effectiveTarget.mode !== 'explicit') continue;
     const { provider, model } = effectiveTarget;
     pairs.set(JSON.stringify([provider, model]), { provider, model });

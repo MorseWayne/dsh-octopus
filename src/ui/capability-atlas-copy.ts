@@ -102,6 +102,9 @@ export const atlasEn = {
   openSource: 'Open reference ({host})',
   measurementSource: 'Source',
   effortsCount: '{count} levels',
+  searchPlaceholder: 'Search models…',
+  compareToggleHide: 'Collapse',
+  compareToggleShow: 'Expand',
 } as const;
 
 export type AtlasCopyKey = keyof typeof atlasEn;
@@ -208,6 +211,9 @@ export const atlasZh: Record<AtlasCopyKey, string> = {
   openSource: '查看来源（{host}）',
   measurementSource: '评测出处',
   effortsCount: '{count} 档',
+  searchPlaceholder: '搜索型号或 ID…',
+  compareToggleHide: '收起',
+  compareToggleShow: '展开',
 };
 
 export function formatAtlasCopy(

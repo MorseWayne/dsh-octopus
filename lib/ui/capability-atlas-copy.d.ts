@@ -93,6 +93,9 @@ export declare const atlasEn: {
     readonly openSource: "Open reference ({host})";
     readonly measurementSource: "Source";
     readonly effortsCount: "{count} levels";
+    readonly searchPlaceholder: "Search models…";
+    readonly compareToggleHide: "Collapse";
+    readonly compareToggleShow: "Expand";
 };
 export type AtlasCopyKey = keyof typeof atlasEn;
 export declare const atlasZh: Record<AtlasCopyKey, string>;

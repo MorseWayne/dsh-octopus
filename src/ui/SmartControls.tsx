@@ -2,8 +2,9 @@ import * as React from 'react';
 import type { ReviewedPolicy } from '../core/reviewed-routing.ts';
 import { routingEditorMode, stageRoutingMode, stageSmartReviewer, type SelectableRoutingMode } from './activation-draft.ts';
 import type { ActivationFormBlock } from './activation-feedback.ts';
-import { possibleReviewer, sameReviewerRoute, type ReviewerRoute } from './activation-request.ts';
+import { possibleReviewer, type ReviewerRoute } from './activation-request.ts';
 import type { CatalogIndex } from './catalog-index.ts';
+import type { FieldNode, RegisterField } from './RouteRow.tsx';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -14,6 +15,9 @@ interface SmartControlsProps {
   catalogReady: boolean;
   catalogBusy: boolean;
   formBlock: ActivationFormBlock | undefined;
+  reviewerInvalid?: boolean | undefined;
+  reviewerIssueId?: string | undefined;
+  registerField?: RegisterField | undefined;
   onEdit(draft: RoutingDraft): void;
   onStaged?: ((before: RoutingDraft, after: RoutingDraft) => void) | undefined;
   onUndoStaging?: (() => void) | undefined;
@@ -22,27 +26,77 @@ interface SmartControlsProps {
 
 const reviewerKey = ({ provider, model }: ReviewerRoute): string => JSON.stringify([provider, model]);
 
-export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, formBlock, onEdit, onStaged, onUndoStaging, children }: SmartControlsProps) {
+const PREFERENCE_COPY = {
+  balanced: { short: 'smartPrefBalancedShort', desc: 'smartPrefBalancedDesc' },
+  quality: { short: 'smartPrefQualityShort', desc: 'smartPrefQualityDesc' },
+  speed: { short: 'smartPrefSpeedShort', desc: 'smartPrefSpeedDesc' },
+  cost: { short: 'smartPrefCostShort', desc: 'smartPrefCostDesc' },
+} as const;
+
+export function SmartControls({
+  t, draft, catalog, catalogReady, catalogBusy, formBlock,
+  reviewerInvalid = false, reviewerIssueId, registerField,
+  onEdit, onStaged, onUndoStaging, children,
+}: SmartControlsProps) {
   const mode = routingEditorMode(draft);
   const legacy = mode === 'legacy-reviewed';
   const smart = draft.smart;
+  const isSmart = mode === 'smart';
   const priority = draft.reviewed?.priority ?? draft.preference ?? 'balanced';
   const disabled = formBlock !== undefined;
   const panel = React.useId();
   const [editingLegacy, setEditingLegacy] = React.useState(false);
   const [pendingMode, setPendingMode] = React.useState<SelectableRoutingMode>();
-  const [choice, setChoice] = React.useState(smart?.reviewer ? reviewerKey(smart.reviewer) : '');
-  const [consent, setConsent] = React.useState(false);
+  const lastReviewer = React.useRef<ReviewerRoute | undefined>(smart?.reviewer);
   const disclosure = React.useRef<HTMLElement>(null);
+  const toggleButton = React.useRef<HTMLButtonElement>(null);
   const modeInputs = React.useRef<Partial<Record<SelectableRoutingMode, HTMLInputElement | null>>>({});
-  const reviewerSelect = React.useRef<HTMLSelectElement>(null);
 
-  const reviewers = catalogReady ? [...catalog.values()].filter(p => !p.failed && possibleReviewer(p.id))
-    .flatMap(p => [...p.models.keys()].map(model => ({ provider: p.id, model, key: reviewerKey({ provider: p.id, model }) }))) : [];
-  const selected = reviewers.find(r => r.key === choice);
-  const candidateChosen = selected !== undefined && !sameReviewerRoute(selected, smart?.reviewer);
-  const reviewerStatus = catalogBusy ? 'smartReviewerCatalogLoading' : !catalogReady ? 'smartReviewerCatalogUnavailable'
-    : !reviewers.length ? 'smartReviewerNoOptions' : candidateChosen ? 'smartReviewerStagedPending' : undefined;
+  React.useEffect(() => {
+    if (smart?.reviewer) {
+      lastReviewer.current = { provider: smart.reviewer.provider, model: smart.reviewer.model };
+    }
+  }, [smart?.reviewer]);
+
+  const registerReviewer = React.useCallback((node: FieldNode | null) => {
+    registerField?.('default', 'reviewer', node);
+  }, [registerField]);
+
+  const reviewerGroups = React.useMemo(() => {
+    if (!catalogReady) return [];
+    return [...catalog.values()]
+      .filter(p => !p.failed && possibleReviewer(p.id) && p.models.size > 0)
+      .map(p => ({
+        providerId: p.id,
+        providerName: p.name && p.name !== p.id ? `${p.name} (${p.id})` : p.id,
+        options: [...p.models.values()].map(m => ({
+          provider: p.id,
+          model: m.model.id,
+          label: m.model.name && m.model.name !== m.model.id ? `${m.model.name} (${m.model.id})` : m.model.id,
+          key: reviewerKey({ provider: p.id, model: m.model.id }),
+        })),
+      }));
+  }, [catalog, catalogReady]);
+
+  const allReviewers = React.useMemo(
+    () => reviewerGroups.flatMap(g => g.options),
+    [reviewerGroups],
+  );
+
+  const currentReviewer = smart?.reviewer;
+  const currentReviewerKey = currentReviewer ? reviewerKey(currentReviewer) : '';
+  const currentInCatalog = currentReviewer ? allReviewers.some(r => r.key === currentReviewerKey) : false;
+
+  const reviewerNotice = catalogBusy
+    ? 'smartReviewerCatalogLoading'
+    : !catalogReady
+      ? 'smartReviewerCatalogUnavailable'
+      : !allReviewers.length
+        ? 'smartReviewerNoOptions'
+        : !currentReviewer
+          ? 'smartReviewerRequired'
+          : undefined;
+
   const showDisclosure = legacy && pendingMode !== undefined && !disabled;
 
   React.useLayoutEffect(() => { if (showDisclosure) disclosure.current?.focus(); }, [showDisclosure]);
@@ -53,104 +107,230 @@ export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, fo
       setPendingMode(nextMode);
       return;
     }
-    const next = stageRoutingMode(draft, nextMode, confirmedLegacy);
+    const remembered = nextMode === 'smart' && !legacy ? lastReviewer.current : undefined;
+    const next = stageRoutingMode(draft, nextMode, confirmedLegacy, remembered);
     if (!next) return;
     setPendingMode(undefined);
-    setChoice('');
-    setConsent(false);
     onEdit(next);
     onStaged?.(draft, next);
   }
 
   function cancelModeConfirmation() {
-    if (pendingMode) modeInputs.current[pendingMode]?.focus();
+    if (pendingMode) {
+      (modeInputs.current[pendingMode] ?? toggleButton.current)?.focus();
+    }
     setPendingMode(undefined);
   }
 
-  function changeReviewer(reviewer: ReviewerRoute | undefined) {
-    if (disabled) return;
-    const next = stageSmartReviewer(draft, reviewer, consent);
-    if (!next) return;
-    setConsent(false);
-    setChoice(reviewer ? reviewerKey(reviewer) : '');
-    onEdit(next);
-    reviewerSelect.current?.focus();
+  function handleReviewerSelect(nextKey: string) {
+    if (disabled || !smart) return;
+    if (!nextKey) {
+      lastReviewer.current = undefined;
+      const next = stageSmartReviewer(draft, undefined, true);
+      if (next) onEdit(next);
+      return;
+    }
+    const picked = allReviewers.find(r => r.key === nextKey);
+    const route = picked
+      ? { provider: picked.provider, model: picked.model }
+      : currentReviewer && nextKey === currentReviewerKey
+        ? { provider: currentReviewer.provider, model: currentReviewer.model }
+        : undefined;
+    if (!route) return;
+    lastReviewer.current = route;
+    const next = stageSmartReviewer(draft, route, true);
+    if (next) onEdit(next);
   }
 
-  return <>
-    <section className="dtr-section">
-      <h3>{t('routingModeLegend')}</h3>
-      {legacy && !editingLegacy && <button type="button" disabled={disabled} onClick={() => setEditingLegacy(true)}>{t('changeLegacyMode')}</button>}
-      <fieldset hidden={legacy && !editingLegacy} disabled={disabled || (legacy && !editingLegacy)} aria-label={t('routingModeLegend')}>
-        <div className="dtr-inline">
-          {(['fixed', 'smart'] as const).map(option => <label className="dtr-check-line" key={option}>
-            <input type="radio" name={`${panel}-mode`} value={option} checked={(pendingMode ?? mode) === option}
-              ref={element => { modeInputs.current[option] = element; }} onChange={() => changeMode(option)} />
-            <span><strong>{t(option === 'fixed' ? 'routingModeFixed' : 'routingModeSmart')}</strong><br />
-              {t(option === 'fixed' ? 'routingModeFixedHint' : 'routingModeSmartHint')}</span>
-          </label>)}
+  const priorityOptions = (['balanced', 'quality', 'speed', ...(priority === 'cost' ? ['cost' as const] : [])] as const);
+
+  return (
+    <section className={`dtr-card dtr-smart-card${isSmart ? ' dtr-smart-card-active' : ''}`} aria-labelledby={`${panel}-title`}>
+      <div className="dtr-smart-header">
+        <div className="dtr-smart-header-copy">
+          <div className="dtr-inline dtr-smart-title-row">
+            <h3 id={`${panel}-title`}>{t('routingModeLegend')}</h3>
+            {isSmart && (
+              <span className={`dtr-pill ${currentReviewer ? 'dtr-pill-success' : 'dtr-pill-warn'}`}>
+                {currentReviewer ? t('smartReviewerConfigured') : t('smartReviewerNotConfigured')}
+              </span>
+            )}
+            {legacy && <span className="dtr-pill dtr-pill-warn">{t('legacyMode')}</span>}
+          </div>
+          <p className="dtr-muted">
+            {legacy
+              ? t('legacyStrictPolicy')
+              : isSmart
+                ? t('routingModeSmartHint')
+                : t('routingModeFixedHint')}
+          </p>
         </div>
-      </fieldset>
-      <p className="dtr-muted">{t('routingBindingsRetained')}</p>
-      {formBlock && <p role="status" className="dtr-muted">{t(formBlock)}</p>}
-      {legacy && <p role="status" className="dtr-warning">{t('legacyStrictPolicy')}</p>}
-      {showDisclosure && <section className="dtr-dialog" aria-labelledby={`${panel}-confirmation`} tabIndex={-1} ref={disclosure}
-        onKeyDown={event => {
-          if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
-            event.preventDefault(); event.stopPropagation(); cancelModeConfirmation();
-          }
-        }}>
-        <h4 id={`${panel}-confirmation`}>{t('legacySwitchTitle')}</h4>
-        <p>{t(pendingMode === 'fixed' ? 'legacySwitchFixed' : 'legacySwitchSmart')}</p>
-        <div className="dtr-inline">
-          <button type="button" onClick={cancelModeConfirmation}>{t('cancel')}</button>
-          <button type="button" className="dtr-primary" onClick={() => changeMode(pendingMode, true)}>{t('legacySwitchConfirm')}</button>
+
+        {!legacy ? (
+          <div className="dtr-smart-toggle-wrap">
+            <button
+              ref={toggleButton}
+              type="button"
+              role="switch"
+              aria-checked={isSmart}
+              aria-labelledby={`${panel}-title`}
+              aria-label={t('smartToggleLabel')}
+              className="dtr-switch dtr-switch-lg"
+              disabled={disabled}
+              onClick={() => changeMode(isSmart ? 'fixed' : 'smart')}
+            />
+          </div>
+        ) : (
+          !editingLegacy && (
+            <button type="button" disabled={disabled} onClick={() => setEditingLegacy(true)}>
+              {t('changeLegacyMode')}
+            </button>
+          )
+        )}
+      </div>
+
+      {legacy && (
+        <div className="dtr-smart-legacy-bar" hidden={!editingLegacy}>
+          <fieldset disabled={disabled || !editingLegacy} aria-label={t('routingModeLegend')}>
+            <div className="dtr-inline">
+              {(['fixed', 'smart'] as const).map(option => (
+                <label className="dtr-check-line" key={option}>
+                  <input
+                    type="radio"
+                    name={`${panel}-mode`}
+                    value={option}
+                    checked={(pendingMode ?? mode) === option}
+                    ref={element => { modeInputs.current[option] = element; }}
+                    onChange={() => changeMode(option)}
+                  />
+                  <span>
+                    <strong>{t(option === 'fixed' ? 'routingModeFixed' : 'routingModeSmart')}</strong>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
         </div>
-      </section>}
-      {onUndoStaging && <button type="button" disabled={disabled} onClick={() => {
-        setPendingMode(undefined); setConsent(false); setChoice(''); onUndoStaging();
-      }}>{t('activationUndoStaging')}</button>}
+      )}
+
+      {showDisclosure && (
+        <section
+          className="dtr-dialog"
+          aria-labelledby={`${panel}-confirmation`}
+          tabIndex={-1}
+          ref={disclosure}
+          onKeyDown={event => {
+            if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelModeConfirmation();
+            }
+          }}
+        >
+          <h4 id={`${panel}-confirmation`}>{t('legacySwitchTitle')}</h4>
+          <p>{t(pendingMode === 'fixed' ? 'legacySwitchFixed' : 'legacySwitchSmart')}</p>
+          <div className="dtr-inline">
+            <button type="button" onClick={cancelModeConfirmation}>{t('cancel')}</button>
+            <button type="button" className="dtr-primary" onClick={() => changeMode(pendingMode, true)}>
+              {t('legacySwitchConfirm')}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {formBlock && <p role="status" className="dtr-muted dtr-smart-block-note">{t(formBlock)}</p>}
+      {onUndoStaging && (
+        <div className="dtr-inline">
+          <button type="button" disabled={disabled} onClick={() => { setPendingMode(undefined); onUndoStaging(); }}>
+            {t('activationUndoStaging')}
+          </button>
+        </div>
+      )}
+
+      {legacy && draft.reviewed && (
+        <div className="dtr-smart-body">
+          <div className="dtr-smart-controls-grid">
+            <div className="dtr-smart-field-block">
+              <span className="dtr-smart-label">{t('reviewSelect')}</span>
+              <p className="dtr-smart-static-val">{draft.reviewed.reviewer.provider} / {draft.reviewed.reviewer.model}</p>
+            </div>
+            <div className="dtr-smart-field-block">
+              <span className="dtr-smart-label">{t('preferenceTitle')}</span>
+              <p className="dtr-muted">{t('legacyPreferenceLocked')}</p>
+            </div>
+          </div>
+          {children}
+        </div>
+      )}
+
+      {isSmart && smart && (
+        <div className="dtr-smart-body">
+          <div className="dtr-smart-controls-grid">
+            <div className="dtr-smart-field-block">
+              <label className="dtr-smart-label" htmlFor={`${panel}-reviewer`}>
+                <span>{t('smartReviewerTitle')}</span>
+                <span className="dtr-required-mark" aria-hidden="true">*</span>
+              </label>
+              <select
+                ref={registerReviewer}
+                id={`${panel}-reviewer`}
+                className={`dtr-reviewer-select${!currentReviewer || reviewerInvalid ? ' dtr-field-attention' : ''}`}
+                disabled={disabled || (!catalogReady && !currentReviewer)}
+                aria-required="true"
+                aria-invalid={reviewerInvalid || (!currentReviewer && undefined) || undefined}
+                aria-describedby={reviewerIssueId ? `${reviewerIssueId} ${panel}-reviewer-hint` : `${panel}-reviewer-hint`}
+                value={currentReviewerKey}
+                onChange={event => handleReviewerSelect(event.currentTarget.value)}
+              >
+                <option value="">{t('reviewOff')}</option>
+                {currentReviewer && !currentInCatalog && (
+                  <option value={currentReviewerKey}>
+                    {`${currentReviewer.provider} / ${currentReviewer.model}${catalogReady ? ` (${t('unavailableOption', { name: '' }).replace(/[()（）\s]/g, '')})` : ''}`}
+                  </option>
+                )}
+                {reviewerGroups.map(group => (
+                  <optgroup key={group.providerId} label={group.providerName}>
+                    {group.options.map(option => (
+                      <option key={option.key} value={option.key}>{option.label}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+              <p id={`${panel}-reviewer-hint`} className={`dtr-smart-micro${!currentReviewer ? ' dtr-text-warn' : ' dtr-muted'}`}>
+                {reviewerNotice ? t(reviewerNotice) : t('smartReviewerHint')}
+              </p>
+              {catalogReady && catalog.has('openai-codex') && (
+                <p className="dtr-smart-micro dtr-muted">{t('codexReviewerUnavailable')}</p>
+              )}
+            </div>
+
+            <div className="dtr-smart-field-block">
+              <span id={`${panel}-pref-label`} className="dtr-smart-label">{t('preferenceTitle')}</span>
+              <div className="dtr-segmented" role="radiogroup" aria-labelledby={`${panel}-pref-label`}>
+                {priorityOptions.map(value => {
+                  const active = priority === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={disabled}
+                      className="dtr-seg-btn"
+                      onClick={() => onEdit({ ...draft, preference: value })}
+                    >
+                      {t(PREFERENCE_COPY[value].short)}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="dtr-smart-micro dtr-muted">{t(PREFERENCE_COPY[priority].desc)}</p>
+            </div>
+          </div>
+
+          {children}
+        </div>
+      )}
     </section>
-    {children}
-    {(smart || legacy) && <details className="dtr-section dtr-fold">
-      <summary>{t('preferenceTitle')} · {t(priority === 'speed' ? 'reviewSpeed' : priority === 'quality' ? 'reviewQuality' : priority === 'cost' ? 'reviewCost' : 'reviewBalanced')}</summary><p className="dtr-muted">{t(legacy ? 'legacyPreferenceLocked' : 'preferenceHint')}</p>
-      <label className="dtr-field">{t('reviewPolicy')}
-        <select disabled={disabled || legacy} value={priority} onChange={event => {
-          onEdit({ ...draft, preference: event.currentTarget.value as ReviewedPolicy['priority'] });
-        }}>
-          {(['balanced', 'speed', 'quality', ...(priority === 'cost' ? ['cost' as const] : [])] as const).map(value =>
-            <option key={value} value={value}>{t(value === 'speed' ? 'reviewSpeed' : value === 'quality' ? 'reviewQuality' : value === 'cost' ? 'reviewCost' : 'reviewBalanced')}</option>)}
-        </select>
-      </label>
-    </details>}
-    {legacy && draft.reviewed && <section className="dtr-section">
-      <h3>{t('reviewTitle')}</h3>
-      <p>{t('reviewSelect')}: {draft.reviewed.reviewer.provider} / {draft.reviewed.reviewer.model}</p>
-    </section>}
-    {smart && <details className="dtr-section dtr-fold">
-      <summary>{t('smartReviewerTitle')} · {t(smart.reviewer ? 'smartReviewerConfigured' : 'smartReviewerNotConfigured')}</summary>
-      <p>{t('smartReviewerHint')}</p><p className="dtr-muted">{t('reviewerRoles')}</p>
-      {catalogReady && catalog.has('openai-codex') && <p className="dtr-muted">{t('codexReviewerUnavailable')}</p>}
-      <p role="status">{smart.reviewer ? t('smartReviewerDraft', { route: `${smart.reviewer.provider} / ${smart.reviewer.model}` }) : t('smartReviewerNone')}</p>
-      <fieldset disabled={disabled}>
-        <label className="dtr-field">{t('reviewSelect')}
-          <select ref={reviewerSelect} disabled={!catalogReady || !reviewers.length} value={selected ? choice : ''}
-            aria-describedby={reviewerStatus ? `${panel}-reviewer-status` : undefined}
-            onChange={event => { setChoice(event.currentTarget.value); setConsent(false); }}>
-            <option value="">{t('reviewOff')}</option>
-            {reviewers.map(reviewer => <option value={reviewer.key} key={reviewer.key}>{reviewer.provider} / {reviewer.model}</option>)}
-          </select>
-        </label>
-        {reviewerStatus && <p id={`${panel}-reviewer-status`} role="status" className="dtr-muted">{t(reviewerStatus)}</p>}
-        {candidateChosen && <label className="dtr-check-line">
-          <input type="checkbox" checked={consent} onChange={event => setConsent(event.currentTarget.checked)} />
-          <span>{t('smartReviewerConsent')}</span>
-        </label>}
-        <div className="dtr-inline">
-          {candidateChosen && <button type="button" disabled={!consent} onClick={() => changeReviewer(selected)}>{t('smartReviewerApply')}</button>}
-          {smart.reviewer && <button type="button" onClick={() => changeReviewer(undefined)}>{t('smartReviewerRemove')}</button>}
-        </div>
-      </fieldset>
-    </details>}
-  </>;
+  );
 }

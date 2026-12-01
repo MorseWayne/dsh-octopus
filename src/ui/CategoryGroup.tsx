@@ -19,6 +19,7 @@ interface Props {
   catalogStatus: string | undefined;
   defaultSummary: string | undefined;
   disabled: boolean;
+  smartActive?: boolean;
   issue: RoutingValidationIssue | undefined;
   registerField: RegisterField;
   onToggleEnabled(id: BuiltinId, enabled: boolean): void;
@@ -28,7 +29,7 @@ interface Props {
 
 export const CategoryGroup = React.memo(function CategoryGroup({
   t, locale, groupId, entries, draftBuiltins, instance, catalog, catalogReady, catalogStatus,
-  defaultSummary, disabled, issue, registerField, onToggleEnabled, onModel, onEffort,
+  defaultSummary, disabled, smartActive = false, issue, registerField, onToggleEnabled, onModel, onEffort,
 }: Props) {
   const headingId = `dtr-${instance}-group-${groupId}`;
   const groupTitle = BUILTIN_GROUPS[groupId][locale];
@@ -61,7 +62,7 @@ export const CategoryGroup = React.memo(function CategoryGroup({
       instance={instance} catalog={catalog} catalogReady={catalogReady} catalogStatus={catalogStatus}
       provider={explicit?.provider} model={explicit?.model} effort={explicit?.reasoningEffort}
       followsDefault={followsDefault} defaultSummary={defaultSummary}
-      enabled={state.enabled} proactive={entry.proactive} disabled={disabled}
+      enabled={state.enabled} proactive={entry.proactive} disabled={disabled} smartActive={smartActive}
       issueField={issue?.section === entry.id ? issue.field : undefined}
       registerField={registerField} onToggleEnabled={handleToggle} onModel={onModel} onEffort={onEffort}
     />;

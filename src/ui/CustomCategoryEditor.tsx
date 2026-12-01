@@ -12,6 +12,7 @@ import type { Translate } from './settings-copy.ts';
 
 interface Props {
   hideTargets?: boolean;
+  smartActive?: boolean;
   t: Translate;
   locale: 'en' | 'zh';
   custom: readonly CustomCategoryDraft[];
@@ -33,7 +34,7 @@ interface Props {
 const META_FIELDS = new Set(['id', 'name', 'purpose', 'avoid']);
 
 export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
-  t, locale, custom, instance, catalog, catalogReady, catalogStatus, hideTargets=false,
+  t, locale, custom, instance, catalog, catalogReady, catalogStatus, hideTargets=false, smartActive=false,
   defaultSummary, disabled, issue, registerField, onAdd, onUpdate, onRemove, onModel, onEffort,
 }: Props) {
   const [editing, setEditing] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -125,7 +126,7 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
       const baseId = `dtr-${instance}-${entry.id}`;
 
       return <RouteRow
-        key={entry.id} hideTargets={hideTargets}
+        key={entry.id} hideTargets={hideTargets} smartActive={smartActive}
         t={t} section={entry.id} name={entry.name || entry.id} purpose={entry.purpose}
         instance={instance} catalog={catalog} catalogReady={catalogReady} catalogStatus={catalogStatus}
         provider={explicit?.provider} model={explicit?.model} effort={explicit?.reasoningEffort}

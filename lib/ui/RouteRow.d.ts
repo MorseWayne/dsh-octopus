@@ -32,6 +32,7 @@ interface Props {
     onModel(section: RoutingSection, choice: ModelChoice): void;
     onEffort(section: RoutingSection, provider: string, model: string, effort: string): void;
     hideTargets?: boolean;
+    smartActive?: boolean;
     extraActions?: React.ReactNode;
     children?: React.ReactNode;
 }
