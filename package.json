@@ -1,6 +1,6 @@
 {
   "name": "dsh-team-router",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Configurable task categories and authorized model routing for native DeepSeek Harness delegation.",
   "type": "module",
   "repository": {

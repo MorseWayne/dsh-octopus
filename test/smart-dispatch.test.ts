@@ -1,3 +1,4 @@
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
 import {defineTool} from '@deepseek-ai/dsh-tools';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
@@ -261,11 +262,12 @@ it('refuses missing step evidence, a program-only step, and an ordinary target r
   const original=bridge.listModels.bind(bridge);
   let release: (()=>void)|undefined;
   t.mock.method(bridge,'listModels',async provider=>{
-    if(!release) release=root.ctx.tools.register(defineTool({...h.ctx.tools.get('subagent')!,execute:async()=>{substituted++;return null;}}));
+    if(!release) release=root.ctx.tools.register({...h.ctx.tools.get('subagent')!,execute:async()=>{substituted++;return null;}});
     return original(provider);
   });
   try {
     assert.equal((await invoke(SMART_TOOL)).isError,true);
+    assert.ok(release, 'the replacement was registered during nomination');
     assert.equal(h.ctx.tools.get(SMART_TOOL,root),wrapper);
     assert.equal(substituted,0);assert.equal(h.created.length,1);
   } finally {release?.();}
@@ -309,4 +311,43 @@ it('withdraws managed tools on a live settings change and never executes a remov
   assert.equal(h.created.length,1);
   await h.unloadRouter();
   assert.equal(h.ctx.tools.get(SMART_TOOL,root),undefined);
+});
+
+it('admits the native model-selecting tool inherited from the active Web preset', async t => {
+  const {h, root} = await fixture(false);
+  t.after(() => h.close());
+  const globalFiber = h.fibers.find(fiber => fiber.runtime?.name === 'tool-subagent');
+  assert.ok(globalFiber);
+  await globalFiber.dispose();
+  // dsh-base supplies a plain global tool. The standard Web preset supplies its
+  // own model-selecting definition under the same name for Agents in that preset.
+  h.fibers.push(await h.ctx.plugin(nativeTool, {provider:'spawn', modelSelection:false}));
+  const preset = {};
+  const scope = createScope(h.ctx, preset);
+  t.after(() => scope.dispose());
+  await scope.ctx.plugin(nativeTool, {provider:'spawn', modelSelection:true});
+  const dispatch = () => h.ctx.tools.execute({
+    agent:root, signal:h.signals.signal, toolStep:ToolStep.capture(h.ctx.tools, root),
+    calls:[{type:'tool-call',name:SMART_TOOL,id:ToolCallId('preset-dispatch'),arguments:JSON.stringify(task)}],
+  });
+  const beforeBinding = await dispatch();
+  assert.match(beforeBinding.results[0]!.result.content[0]!.text, /does not expose provider\/model selection/);
+  assert.equal(h.created.length,1);
+  bindScopeParent(root, preset);
+  const childTool = h.ctx.tools.get('subagent', root);
+  assert.ok(childTool);
+  assert.notEqual(childTool, h.ctx.tools.get('subagent'));
+  const response = await dispatch();
+  assert.equal(response.results[0]!.result.isError,false,JSON.stringify(response.results[0]!.result));
+  assert.equal(h.created.length,2);
+
+  // A live preset elsewhere cannot vouch for an Agent-local replacement, even
+  // when that replacement was already declared in a fresh tool step.
+  let replacements = 0;
+  const undo = root.ctx.tools.register({...childTool, execute:async()=>{ replacements++; return null; }});
+  try {
+    assert.equal((await dispatch()).results[0]!.result.isError,true);
+    assert.equal(replacements,0);
+    assert.equal(h.created.length,2);
+  } finally { undo(); }
 });
