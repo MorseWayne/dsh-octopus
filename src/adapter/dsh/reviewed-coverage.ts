@@ -1,27 +1,34 @@
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { types } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 
-/** rc.5 has no transport/executor attestation API. Isolate two read-only implementation probes;
+/** alpha.3 has no transport/executor attestation API. Isolate two read-only implementation probes;
  * exact class identity (never an adapter label) and released package versions are mandatory.
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
   assertParentTransport(provider: string): void;
-  assertNativeExecutor(agent: Agent): void;
+  assertNativeRegistry(agent: Agent): void;
   assertCaller(agent: Agent, provider: string): void;
   assertReviewer(provider: string): void;
   assertBackend(agent: Agent, native: ToolDefinition|undefined, team: boolean): void;
 }
-export function rc5Coverage(ctx: Context): ReviewedCoverage {
-  const local = createRequire(import.meta.url);
-  const sources = [local, ...(process.env.DSH_INSTALL_DIR ? [createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))] : [])];
+export function hostPackageSources(ctx: Context) {
+  const sources = [createRequire(import.meta.url)];
+  const profile = ctx.get?.('profileContext') as {installAnchor?: string} | undefined;
+  if (profile?.installAnchor && isAbsolute(profile.installAnchor)) sources.push(createRequire(profile.installAnchor));
+  if (process.env.DSH_INSTALL_DIR) sources.push(createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json')));
+  return sources;
+}
+
+export function alpha3Coverage(ctx: Context): ReviewedCoverage {
+  const sources = hostPackageSources(ctx);
   function prototypes(pkg: string, key: string): Set<object> {
     const result = new Set<object>();
     for (const req of sources) try {
-      if (req(`${pkg}/package.json`).version !== '0.2.2-rc.5') continue;
+      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
       const proto = req(pkg)[key]?.prototype;
       if (proto) result.add(proto);
     } catch { /* optional host package, incompatible version, or distinct module graph */ }
@@ -31,7 +38,7 @@ export function rc5Coverage(ctx: Context): ReviewedCoverage {
   function load() {
     return known ??= {
       api: new Set([...prototypes('@deepseek-ai/dsh-llm-pi-ai','PiAiAdapter'), ...prototypes('@deepseek-ai/dsh-llm-deepseek','DeepSeekAdapter')]),
-      native: prototypes('@deepseek-ai/dsh-tool-executor-native', 'NativeToolExecutor'),
+      native: prototypes('@deepseek-ai/dsh-tool-registry-native', 'NativeToolRegistry'),
     };
   }
   function directInstance(instance: object | undefined, audited: Set<object>): boolean {
@@ -44,18 +51,19 @@ export function rc5Coverage(ctx: Context): ReviewedCoverage {
     if (provider === 'openai-codex') {
       if (role === 'parent') throw new Error('Reviewed routing: the Codex subscription is not a verified parent transport. Select a native API parent.');
       // In 3.2.36 the subscription plugin keeps the registered wrapper in a closure.
-      // rc.5's registration lacks an owner. No version, label or prototype comparison
+      // alpha.3's registration lacks an owner. No version, label or prototype comparison
       // can positively link the installed subscription module to this live registration.
       throw new Error('Reviewed routing: the Codex subscription is not a verified reviewer. Its live adapter registration has no owner attestation on this host.');
     }
-    // @internal rc.5. Never probe an adapter, its settings or credentials to infer its transport.
+    if (/acp|antigravity/i.test(provider)) throw new Error(`Reviewed routing: the ${role} adapter is not a verified native API transport.`);
+    // @internal alpha.3. Never probe an adapter, its settings or credentials to infer its transport.
     const llm = ctx.llm as unknown as { registration?(id: string): { adapter?: object } };
     if (!directInstance(llm.registration?.(provider)?.adapter, load().api))
-      throw new Error(`Reviewed routing unsupported: the ${role} adapter is not a verified rc.5 host-only API transport (agent-native/ACP paths are not covered).`);
+      throw new Error(`Reviewed routing unsupported: the ${role} adapter is not a verified alpha.3 host-only API transport (agent-native/ACP paths are not covered).`);
   }
   function mounted(pkg:string, accept:(config:Record<string,unknown>)=>boolean):boolean {
     for (const req of sources) try {
-      if (req(`${pkg}/package.json`).version !== '0.2.2-rc.5') continue;
+      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
       const hostReq=createRequire(req.resolve('@deepseek-ai/dsh-tools'));
       const {scopeOf}=hostReq('@deepseek-ai/dsh-scope');
       const rt=ctx.registry.get(req(pkg));
@@ -63,19 +71,19 @@ export function rc5Coverage(ctx: Context): ReviewedCoverage {
     } catch { /* different package generation or scoped/unknown provider */ }
     return false;
   }
-  function assertNativeExecutor(agent: Agent) {
-    const tools = ctx.tools as unknown as { selectExecutor?(scope: Agent): object };
-    if (!directInstance(tools.selectExecutor?.(agent), load().native)) throw new Error('Managed routing requires an audited rc.5 native tool executor.');
+  function assertNativeRegistry(agent: Agent) {
+    const tools = ctx.tools as unknown as { selectRoot?(scope: Agent): object };
+    if (!directInstance(tools.selectRoot?.(agent), load().native)) throw new Error('Managed routing requires an audited alpha.3 native tool registry.');
   }
-  return { assertNativeExecutor, assertParentTransport: provider => assertTransport(provider, 'parent'),
+  return { assertNativeRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
-      throw new Error('Reviewed routing requires the verified rc.5 fresh spawn backend, not an arbitrary in-process provider.');
+      throw new Error('Reviewed routing requires the verified alpha.3 fresh spawn backend, not an arbitrary in-process provider.');
     if (!team && (!native || native!==ctx.tools.get('subagent') || native!==ctx.tools.get('subagent',agent)
         || !mounted('@deepseek-ai/dsh-tool-subagent',c=>(c.toolName??'subagent')==='subagent' && c.provider==='spawn' && c.modelSelection===true)))
-      throw new Error('Reviewed routing requires an admitted, unshadowed global rc.5 model-selecting native spawn tool.');
+      throw new Error('Reviewed routing requires an admitted, unshadowed global alpha.3 model-selecting native spawn tool.');
   }, assertCaller(agent, provider) {
     assertTransport(provider, 'parent');
-    assertNativeExecutor(agent);
+    assertNativeRegistry(agent);
   } };
 }

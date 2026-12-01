@@ -37,7 +37,7 @@ async function fixture(t: TestContext, key: keyof typeof cases = 'codex') {
   return { dir, ctx, deps, controller, calls: () => calls, run, change: () => { registration = { adapter: {} }; } };
 }
 
-it('rc.5 really loads the CLI overlay and closes without discovery or inference on an unauthorised fixture', async t => {
+it('alpha.3 really loads the CLI overlay and closes without discovery or inference on an unauthorised fixture', async t => {
   const h = await fixture(t), base = await realpath(tmpdir());
   const root = await mkdtemp(join(base,'dsh-probe-boot-'));
   assert.equal(dirname(root),base); assert.ok(root.startsWith(join(base,'dsh-probe-boot-')));
@@ -47,7 +47,7 @@ it('rc.5 really loads the CLI overlay and closes without discovery or inference 
   await Promise.all([mkdir(dir),mkdir(home)]);
   await writeFile(join(dir,'package.json'),JSON.stringify({name:'test',private:true,type:'module',dsh:{profile:{bundles:[]}}}));
   await Promise.all([writeFile(patchPath,'[]\n'),writeFile(conf,'[]\n')]);
-  const profile = {name:'test',dir,home,patchPath,installAnchor:fileURLToPath(new URL('../package.json',import.meta.url)),cwd:root,startedBundles:[],overlays:h.ctx.profileContext.overlays,telemetryDisabledEnv:'1'};
+  const profile = {name:'test',dir,home,patchPath,installAnchor:fileURLToPath(new URL('../package.json',import.meta.url)),cwd:root,startedBundles:[],overlayPaths:[join(h.dir,"once.yml")],telemetryDisabledEnv:'1'};
   const lifetime = new AbortController();
   const events = watch(h.dir,{signal:AbortSignal.any([lifetime.signal,AbortSignal.timeout(5000)])});
   const resultExists = (async () => {

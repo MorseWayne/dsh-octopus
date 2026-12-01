@@ -10,7 +10,7 @@ export interface ExplicitNativeRoute extends RoutePair { readonly reasoningEffor
 export interface SessionRouteContext {
   /** undefined: no filter; null: parent pair only; list: exact Session grants. */
   readonly authorizedRoutes?: readonly RoutePair[] | null;
-  /** The Session projection failed to read; neither grants nor fallback are verified. */
+  /** The live host authorization service failed to read; neither grants nor fallback are verified. */
   readonly authorizationUnavailable?: boolean;
   readonly parentRoute?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string | undefined };
   readonly isRoot?: boolean;
@@ -73,7 +73,7 @@ export function buildNativeRoutingPlan(config: RoutingConfig, session?: SessionR
 
 const AUTHORIZATION_UNAVAILABLE = 'authorization-unavailable: Cannot read Session model grants; explicit specialist routes are unverified.';
 const NO_AUTHORIZED_ROUTES = 'No explicit specialist route is authorized in this Session.';
-const GRANT_IN_NEW_SESSION = 'For explicit routes, allow the needed models in settings and start a new Session.';
+const LIVE_GRANT_HINT = 'For explicit routes, allow the needed models in the current host settings.';
 const OWNER = 'One owner/deliverable, not keywords. Reuse fit owner: host `send_message` = delegation, even idle/approved implementation/small asks/needed history. Read-only stays read-only.';
 const NEW_NATIVE = 'New host `subagent` (namespaced/bridged, not adapter-local): separately testable output, independent review or unfit/unresumable owner.';
 const PHASE_RELAY = 'Relay (fresh `subagent`, not fork) only if heavy mostly irrelevant history + usable brief + likely multi-turn phase. No summary-only wakeup. Confirm old owner/writes settled; pass goal/done/evidence refs/constraints/next check.';
@@ -128,7 +128,7 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   const plan = guidancePlan(config, session);
   if (typeof plan === 'string') return plan;
   if (!plan.explicitRoutes.length) return plan.entries.some(e => e.mode === 'unauthorized')
-    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${GRANT_IN_NEW_SESSION}` : '';
+    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${LIVE_GRANT_HINT}` : '';
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
   const proactive = new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
@@ -207,7 +207,7 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
     if (!plan.entries.some(e => e.mode === 'unauthorized')) return '';
     const inherit = plan.entries.some(e => e.mode === 'inherit')
       ? ' For new assignments, check `team_route_status` for an active inherit category and delegate it with `team_route_delegate`.' : '';
-    return `${NO_AUTHORIZED_ROUTES}${inherit} ${GRANT_IN_NEW_SESSION}`;
+    return `${NO_AUTHORIZED_ROUTES}${inherit} ${LIVE_GRANT_HINT}`;
   }
   const categories = plan.entries.filter(({ mode }) => mode === 'explicit').map(({ category }) => category);
   const mode = config.behavior.delegationMode;
@@ -226,7 +226,7 @@ export function validateNativeSubagentCall(config: RoutingConfig, args: unknown,
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return { ok: true };
   const descriptors = ['provider', 'model', 'reasoning_effort'].map(key => Object.getOwnPropertyDescriptor(args, key));
   if (descriptors.some(descriptor => descriptor && !Object.hasOwn(descriptor, 'value'))) return { ok: true };
-  const [provider, model, effort] = descriptors.map(descriptor => descriptor?.value as unknown);
+  const [provider, model, effort] = descriptors.map(descriptor => descriptor?.value === '' ? undefined : descriptor?.value as unknown);
   const omitted = provider === undefined && model === undefined && effort === undefined;
   const explicit = typeof provider === 'string' && provider.length > 0 && typeof model === 'string' && model.length > 0
     && (effort === undefined || (typeof effort === 'string' && effort.length > 0));

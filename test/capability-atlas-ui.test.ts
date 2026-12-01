@@ -416,7 +416,7 @@ test('formatting, URL validation, task labels, and active selection handle edge 
 });
 
 test('CapabilityAtlas source is read-only, network-free, zero-external-dep, and theme-token styled', () => {
-  const uiDir = fileURLToPath(new URL('../src/ui/', import.meta.url));
+  const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
   const componentSrc = readFileSync(`${uiDir}CapabilityAtlas.tsx`, 'utf8');
   const stylesSrc = readFileSync(`${uiDir}capability-atlas-styles.tsx`, 'utf8');
   const viewSrc = readFileSync(`${uiDir}capability-atlas-view.ts`, 'utf8');

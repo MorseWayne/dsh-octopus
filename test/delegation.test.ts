@@ -10,7 +10,8 @@ const handBack = 'Hand-back: stay within scope; if prerequisites, interfaces, or
 
 test('bounds delegation args before side effects while leaving category activity to the registry', () => {
   validateDelegateArgs(base);
-  validateDelegateArgs({ ...base, category: 'custom-example', name: 'writer', cwd: '/tmp' });
+  validateDelegateArgs({ ...base, category: 'custom-example', name: 'writer' });
+  assert.throws(() => validateDelegateArgs({ ...base, cwd: '/tmp' } as never), /Unknown delegation field: cwd/);
   assert.throws(() => validateDelegateArgs({ ...base, extra: 'x' } as never), /Unknown delegation field: extra/);
   assert.throws(() => validateDelegateArgs({ ...base, name: '  ' }), /name must be a non-empty string/);
   assert.throws(() => validateDelegateArgs({ ...base, prompt: '' }), /prompt must be a non-empty string/);

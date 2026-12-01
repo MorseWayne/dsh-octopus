@@ -6,11 +6,10 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type { Agent, AgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { ContextFormed, ToolSchema } from '@deepseek-ai/dsh-llm';
-import type {} from '@deepseek-ai/dsh-session-projection';
-import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-settings';
@@ -30,13 +29,12 @@ import { DIAGNOSTICS, buildCategoryPrompt, outcomeState, validateDelegateArgs } 
 import type { DelegateArgs } from '../../core/delegation.ts';
 import { REMINDER_SOURCE, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
 import type { SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
-import { authorizationProjection, assertAuthorizedRoute } from './authorization.ts';
-import type { AuthorizedRoute } from './authorization.ts';
+import { liveAuthorization, assertAuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
 export { Config } from './config.ts';
 
 export const name = 'team-router';
-export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm', 'sessionProjections'];
+export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm'];
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
 // Just before the deployment persona suffix on the supported host; use the
@@ -89,7 +87,6 @@ export class TeamRouter {
   private readonly ownedTeamTools = new WeakMap<Agent,ToolDefinition>();
   private readonly registrations = new Map<Agent, Array<() => void>>();
   private readonly active = new Map<string, ActiveExecution>();
-  private authorization!: ProjectionHandle<AuthorizedRoute[] | null>;
   private stopped = false;
   private readonly reviewed: ReviewedDispatcher;
   private readonly ctx: Context;
@@ -99,7 +96,7 @@ export class TeamRouter {
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
     this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
-      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:a=>this.authorization.stateOf(a.session) },dependencies?.coverage,dependencies?.cards);
+      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx) },dependencies?.coverage,dependencies?.cards);
     this.store = new ExecutionStore(configuration.stateDir === undefined
       ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
       : resolve(configuration.stateDir));
@@ -134,7 +131,7 @@ export class TeamRouter {
   }
 
   private async delegate(agent: Agent, args: DelegateArgs, signal: AbortSignal,
-    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void}) {
+    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void; entering(): void}) {
     const membership = this.caller(agent, true);
     const registry = resolveActiveRegistry(readRoutingConfig(this.configuration));
     const category = requireActiveCategory(registry, args?.category);
@@ -152,7 +149,7 @@ export class TeamRouter {
       provider: target.provider, model: target.model,
       reasoningEffort: target.reasoningEffort === undefined ? undefined : ReasoningEffortId(target.reasoningEffort),
     };
-    if (target.mode === 'explicit') assertAuthorizedRoute(this.authorization.stateOf(agent.session), parentOptions, target);
+    if (target.mode === 'explicit') assertAuthorizedRoute(liveAuthorization(this.ctx), parentOptions, target);
     await this.preflight(options, signal);
     signal.throwIfAborted();
     if (this.caller(agent, true).root !== membership.root) throw new Error('Team identity changed during routing preparation');
@@ -165,7 +162,7 @@ export class TeamRouter {
     if (this.ctx.subagents.getProvider('spawn') !== provider) throw new Error('Native spawn provider changed during preparation');
     reviewed?.check();
     // Recheck authorization after metadata I/O, then submit without another await.
-    if (target.mode === 'explicit') assertAuthorizedRoute(this.authorization.stateOf(agent.session), currentParent, target);
+    if (target.mode === 'explicit') assertAuthorizedRoute(liveAuthorization(this.ctx), currentParent, target);
     const maxDepth = this.ctx.subagents.resolveMaxDepth(undefined);
     const teamId = String(membership.id);
     const record = this.store.begin(teamId, {
@@ -174,10 +171,10 @@ export class TeamRouter {
     }, config.historyLimit);
     let activation: SubagentActivation;
     try {
+      reviewed?.entering();
       activation = await this.ctx.subagents.startActivation({
         provider: 'spawn', parent: agent, label: args.description,
         ...(args.name === undefined ? {} : { name: args.name }),
-        ...(args.cwd === undefined ? {} : { cwd: args.cwd }),
         ...(maxDepth === undefined ? {} : { maxDepth }),
         agentOptions: options,
         prompt: [{ type: 'text', text: buildCategoryPrompt(category, args.prompt) }],
@@ -214,8 +211,13 @@ export class TeamRouter {
   }
 
   private install(agent: Agent): void {
-    if (this.stopped || this.registrations.has(agent)) return;
+    if (this.stopped) return;
+    this.reviewed.refresh(agent);
     const membership = this.teams.tryMembership(agent);
+    if (this.registrations.has(agent)) {
+      if (membership && (membership.role === 'lead') === this.ownedTeamTools.has(agent)) return;
+      this.release(agent);
+    }
     if (!membership) return;
     const disposers: Array<() => void> = [];
     this.registrations.set(agent, disposers);
@@ -261,10 +263,13 @@ export class TeamRouter {
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints and acceptance criteria. The child does not inherit conversation history.' },
         description: { type: 'string', required: true, description: 'Short task label, at most 200 characters.' },
         name: { type: 'string', description: 'Optional native child name; lowercase words joined by hyphens, not lead.' },
-        cwd: { type: 'string', description: 'Optional initial directory within the delegated permission scope.' },
       }, output,
       isConcurrencySafe: () => true,
-      execute: (args, exec) => this.delegate(caller(exec.agent, true), args, exec.signal, this.reviewed.takeTeamBinding(exec)),
+      execute: async (args, exec) => {
+        const binding = this.reviewed.takeTeamBinding(exec);
+        try { return await this.delegate(caller(exec.agent, true), args, exec.signal, binding); }
+        catch (error) { binding?.failed(); throw error; }
+      },
     });
     disposers.push(agent.ctx.tools.register(delegateTool));
     this.ownedTeamTools.set(agent, delegateTool);
@@ -294,15 +299,18 @@ export class TeamRouter {
     try { return this.ctx.subagents.rootOf(agent) === agent; }
     catch { return false; }
   }
-  private sessionAuthorization(agent: Agent): Pick<SessionRouteContext, 'authorizedRoutes' | 'authorizationUnavailable'> {
-    try { return { authorizedRoutes: this.authorization.stateOf(agent.session) }; }
-    catch { return { authorizationUnavailable: true }; }
+  private sessionAuthorization(): Pick<SessionRouteContext, 'authorizedRoutes' | 'authorizationUnavailable'> & {invalidSettings?: true} {
+    try { return { authorizedRoutes: liveAuthorization(this.ctx) }; }
+    catch (error) {
+      const invalid = error instanceof Error && 'code' in error && error.code === 'INVALID_MODEL_SELECTION_SETTINGS';
+      return invalid ? {authorizationUnavailable:true, invalidSettings:true} : {authorizationUnavailable:true};
+    }
   }
   private guidanceState(agent: Agent) {
     let config: ReturnType<typeof readRoutingConfig>;
     try { config = readRoutingConfig(this.configuration); }
     catch { return undefined; }
-    if (config.behavior.guidance) return { config, authorization: this.sessionAuthorization(agent) };
+    if (config.behavior.guidance) return { config, authorization: this.sessionAuthorization() };
     return undefined;
   }
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
@@ -332,8 +340,7 @@ export class TeamRouter {
     return '';
   }
   async start(): Promise<void> {
-    this.authorization = await this.ctx.sessionProjections.register(authorizationProjection);
-    // Legacy hosts keep V3 unaffected. Required mode refuses the root step without rc.5 coverage.
+    // Legacy hosts keep V3 unaffected. Required mode refuses the root step without alpha.3 coverage.
     if (typeof this.ctx.tools.guard === 'function') this.reviewed.install();
     this.ctx.inject(['systemPrompt'], child => {
       let order = FALLBACK_SECTION_ORDER;
@@ -380,21 +387,29 @@ export class TeamRouter {
       if (this.stopped || exec.name !== NATIVE_SUBAGENT_TOOL) return next();
       const agent = exec.agent;
       if (agent === undefined || this.ctx.agents.get(agent.id) !== agent) return next();
-      if (!toolSupportsModelSelection(this.ctx.tools.get(NATIVE_SUBAGENT_TOOL, agent, exec.toolSet))) return next();
+      if (!toolSupportsModelSelection(exec.definition)) return next();
       let config: ReturnType<typeof readRoutingConfig>;
       try { config = readRoutingConfig(this.configuration); }
       catch { return next(); }
       if (((config.reviewed || config.smart) && this.isLiveRoot(agent)) || !config.behavior.strict) return next(); // managed tickets do not inherit old fixed bindings
+      const authorization = this.sessionAuthorization();
       const verdict = validateNativeSubagentCall(config, exec.arguments, {
-        ...this.sessionAuthorization(agent), parentRoute: parentAgentOptionsForDelegation(agent),
+        ...authorization, parentRoute: parentAgentOptionsForDelegation(agent),
       });
-      if (!verdict.ok) return Promise.resolve({ kind: 'deny', reason: verdict.reason });
+      if (!verdict.ok) return Promise.resolve({ kind: 'deny', reason: verdict.reason,
+        ...(authorization.invalidSettings ? {info:{name:'SubagentError',code:'INVALID_MODEL_SELECTION_SETTINGS'}} : {}) });
       return next();
     });
     this.ctx.on('agent/created', ({ agent }) => { this.install(agent); return undefined; });
     this.ctx.on('subagent/start', info => { const agent = this.ctx.agents.get(info.id); if (agent) this.install(agent); });
-    this.ctx.on('agent/disposed', ({ agent }) => this.release(agent));
+    this.ctx.on('agent/disposed', ({ agent }) => { this.reviewed.forget(agent); this.release(agent); });
+    this.ctx.on('loader/volatile-update', () => {
+      for (const agent of this.ctx.agents.list()) this.reviewed.refresh(agent);
+    });
     this.ctx.on('session/event', (session, event) => {
+      if (String(event.type) === 'agent-preset/selected') {
+        for (const agent of this.ctx.agents.list()) if (agent.session === session) this.install(agent);
+      }
       if (event.type !== 'team/mode') return;
       for (const agent of [...this.registrations.keys()]) {
         if (this.ctx.subagents.rootOf(agent).session === session && !event.data.enabled) this.release(agent);

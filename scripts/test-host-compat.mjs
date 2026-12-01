@@ -1,5 +1,5 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.2.2-rc.3 /path/to/dsh-team-router.tgz
+// node scripts/test-host-compat.mjs 0.2.3-alpha.3 /path/to/dsh-team-router.tgz
 // node scripts/test-host-compat.mjs --canary 0.2.3 /path/to/dsh-team-router.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
@@ -117,6 +117,8 @@ try {
   // load via real package exports. Both see exactly the same module instances.
   // layering.test.ts inspects source files and is meaningless against stubs.
   cpSync(join(repo, 'test'), join(dir, 'test'), { recursive: true });
+  mkdirSync(join(dir, 'scripts'));
+  copyFileSync(join(repo, 'scripts', 'reviewer-probe.mjs'), join(dir, 'scripts', 'reviewer-probe.mjs'));
   rmSync(join(dir, 'test', 'layering.test.ts'), { force: true });
   const publicModules = { index: pkg, 'core/categories': `${pkg}/categories`, 'core/active-registry': `${pkg}/active-registry`, 'core/routing-policy': `${pkg}/routing-policy` };
   const libRoot = join(installed, 'lib');
@@ -132,7 +134,7 @@ try {
   assert.ok(tests.includes('integration.test.ts') && tests.includes('settings.test.ts'));
   console.log(`Testing ${pkg}@${manifest.version} (${integrity}) against real DSH ${host}: ${tests.length} suites`);
   execFileSync(process.execPath, ['--experimental-strip-types', '--test', ...tests.map(file => `test/${file}`)], {
-    cwd: dir, env: { ...process.env, DSH_HOME: join(dir, 'test-home') }, stdio: 'inherit',
+    cwd: dir, env: { ...process.env, DSH_HOME: join(dir, 'test-home'), DTR_TEST_UI_SOURCE_URL: pathToFileURL(join(repo, 'src', 'ui') + sep).href }, stdio: 'inherit',
   });
 } finally {
   assert.equal(dirname(realpathSync(dir)), tempParent);

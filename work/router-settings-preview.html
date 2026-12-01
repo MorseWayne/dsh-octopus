@@ -1,0 +1,86 @@
+<div id="router-settings-preview" class="viz-dotted-background" lang="zh-CN">
+  <label class="scenario">演示场景
+    <select data-id="scenario"><option value="smart">调整候选模型</option><option value="fixed">首次配置</option><option value="legacy">已有强制复核</option></select>
+  </label>
+  <section class="surface" aria-label="新任务的模型设置">
+    <header><h2>新委派的模型设置</h2><p data-id="summary" role="status"></p></header>
+    <div class="body">
+      <div data-id="legacy" hidden>
+        <h3>每次委派都要复核</h3><p>当前复核无法验证，委派已暂停。你可以保留设置，或主动退出强制复核。</p>
+        <button data-id="exit">更改选模方式…</button>
+      </div>
+      <div data-id="editor">
+        <label class="field">怎么选模型
+          <select data-id="mode"><option value="fixed">按任务类别使用固定模型</option><option value="smart">从我的候选模型中自动挑选</option></select>
+        </label>
+        <div data-id="smart">
+          <h3>候选模型</h3><p data-id="count"></p>
+          <div class="list" data-id="list"></div>
+          <details><summary>选模偏好</summary><label class="field">多个模型都合适时
+            <select data-id="priority"><option>均衡</option><option>质量优先</option><option>速度优先</option></select></label></details>
+        </div>
+        <div data-id="fixed"><h3>默认模型</h3><label class="field">没有单独规则的任务使用
+          <select data-id="default"><option>跟随当前会话</option><option>渠道 A / 模型甲</option></select></label></div>
+      </div>
+      <label class="confirm" data-id="consentRow" hidden><input type="checkbox" data-id="consent">我了解，保存后将退出原有的强制复核。</label>
+    </div>
+    <footer><span data-id="notice" role="status"></span><div><button data-id="undo">撤销修改</button><button class="primary" data-id="save">保存设置</button></div></footer>
+  </section>
+</div>
+<style>
+#router-settings-preview{color-scheme:light dark;--paper:light-dark(#fff,#202328);--ink:light-dark(#20282a,#e6edeb);--sub:light-dark(#485a58,#bbc9c7);--line:light-dark(#d8e0de,#465351);--green:light-dark(#185e52,#95daca);--action:light-dark(#fff,#102b26);color:var(--ink);padding:12px;font:14px/1.55 system-ui,sans-serif}
+#router-settings-preview [hidden]{display:none!important}
+#router-settings-preview .scenario{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 auto 10px;max-width:619px;color:var(--sub)}
+#router-settings-preview .surface{max-width:619px;margin:auto;background:var(--paper);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+#router-settings-preview header,#router-settings-preview .body,#router-settings-preview footer{padding:16px 18px}
+#router-settings-preview h2,#router-settings-preview h3,#router-settings-preview p{margin:0}
+#router-settings-preview h2{font-size:20px}#router-settings-preview h3{font-size:15px;margin-top:14px}
+#router-settings-preview p,#router-settings-preview small{color:var(--sub)}#router-settings-preview header{border-bottom:1px solid var(--line)}
+#router-settings-preview .field{display:grid;gap:5px;max-width:100%}
+#router-settings-preview select,#router-settings-preview button{font:inherit;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 10px;max-width:100%}
+#router-settings-preview button,#router-settings-preview summary{cursor:pointer}
+#router-settings-preview .list{margin:7px 0 12px}.list label{display:flex;gap:10px;align-items:center;padding:7px 0}.list small{margin-left:auto}
+#router-settings-preview input{accent-color:var(--green)}#router-settings-preview details .field{margin-top:8px}
+#router-settings-preview footer{border-top:1px solid var(--line);display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#router-settings-preview .primary{background:var(--green);color:var(--action)}#router-settings-preview button:disabled{opacity:.5;cursor:default}
+#router-settings-preview .confirm{display:block;margin-top:14px}
+</style>
+<script>
+(() => {
+  const root = document.getElementById('router-settings-preview');
+  const get = id => root.querySelector('[data-id="'+id+'"]');
+  const routes = [['模型甲','渠道 A','已列入授权名单'],['模型甲','渠道 B','未列入授权名单'],['模型乙','渠道 A','已列入授权名单']];
+  const boxes = routes.map(([model,provider,status]) => {
+    const label=document.createElement('label'), box=document.createElement('input'), name=document.createElement('span'), note=document.createElement('small');
+    box.type='checkbox'; name.textContent=model+' · '+provider; note.textContent=status;
+    label.append(box,name,note); get('list').append(label); return box;
+  });
+  let saved, draft;
+  function reset(mode) {
+    saved={mode,selected:mode==='smart'?[0]:[],priority:'均衡',fixed:'跟随当前会话'};
+    draft=structuredClone(saved); get('consent').checked=false; render();
+  }
+  function render() {
+    const dirty=JSON.stringify(draft)!==JSON.stringify(saved);
+    const leaving=saved.mode==='legacy' && draft.mode!=='legacy';
+    get('summary').textContent='已保存 · '+(saved.mode==='legacy'?'旧版强制复核':saved.mode==='smart'?'智能选模 · '+saved.selected.length+' 个候选 · 无裁判':'固定规则 · '+saved.fixed);
+    get('legacy').hidden=draft.mode!=='legacy'; get('editor').hidden=draft.mode==='legacy';
+    get('mode').value=draft.mode; get('fixed').hidden=draft.mode!=='fixed'; get('smart').hidden=draft.mode!=='smart';
+    get('consentRow').hidden=!leaving; get('default').value=draft.fixed; get('priority').value=draft.priority;
+    boxes.forEach((b,i)=>{b.checked=draft.selected.includes(i)});
+    get('count').textContent=draft.selected.length?'已选 '+draft.selected.length+' 个。勾选只修改候选名单。':'名单为空。保存后，智能选模将暂停派单。';
+    get('notice').textContent=dirty?'有未保存的修改':'已保存';
+    get('save').disabled=!dirty || (leaving && !get('consent').checked); get('undo').disabled=!dirty;
+  }
+  get('scenario').onchange=e=>reset(e.target.value);
+  get('mode').onchange=e=>{draft.mode=e.target.value;render()};
+  get('default').onchange=e=>{draft.fixed=e.target.value;render()};
+  get('priority').onchange=e=>{draft.priority=e.target.value;render()};
+  boxes.forEach(box=>{box.onchange=()=>{draft.selected=boxes.flatMap((b,i)=>b.checked?[i]:[]);render()}});
+  get('exit').onclick=()=>{draft.mode='smart';get('consent').checked=false;render();get('mode').focus()};
+  get('consent').onchange=render;
+  get('undo').onclick=()=>{draft=structuredClone(saved);get('consent').checked=false;render()};
+  get('save').onclick=()=>{saved=structuredClone(draft);get('consent').checked=false;render()};
+  reset('smart');
+})();
+</script>

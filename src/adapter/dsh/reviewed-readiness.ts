@@ -5,7 +5,7 @@ import { resolveActiveRegistry, usesCandidatePool } from '../../core/active-regi
 import { candidateSelected, type RoutingConfig } from '../../core/routing-policy.ts';
 import { readRoutingConfig } from './config.ts';
 import type { Config } from './config.ts';
-import { rc5Coverage } from './reviewed-coverage.ts';
+import { alpha3Coverage } from './reviewed-coverage.ts';
 
 function targets(config: RoutingConfig) {
   return resolveActiveRegistry(config).entries.map(({ id, bindingSource, effectiveTarget }) => [id, bindingSource, effectiveTarget]);
@@ -56,7 +56,7 @@ export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { prov
   if (!ids.has(policy.reviewer.provider)) unavailable('reviewer-unregistered', 'the selected reviewer provider is not registered');
 
   const parentProvider = parent.provider;
-  const coverage = rc5Coverage(ctx);
+  const coverage = alpha3Coverage(ctx);
   verifyNative('adapter-unverified', () => {
     coverage.assertParentTransport(parentProvider);
     coverage.assertReviewer(policy.reviewer.provider);
@@ -75,7 +75,7 @@ export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { prov
   }
 }
 
-/** rc.5 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
+/** alpha.3 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
  * write. Do not throw on initial mount: the Settings entry is itself the recovery path. */
 export function installReviewedReadiness(ctx: Context): void {
   ctx.on('internal/config', (fiber, next) => {
@@ -84,12 +84,13 @@ export function installReviewedReadiness(ctx: Context): void {
       const after = readRoutingConfig(candidate as Config);
       if (!after.reviewed && !after.smart?.reviewer) return candidate;
       const previous = fiber.effectiveConfig as Config | undefined;
-      const before = previous && readRoutingConfig(previous);
+      if (!previous) return candidate; // Mount the settings recovery UI even when a saved reviewer is unavailable.
+      const before = readRoutingConfig(previous);
       if (after.reviewed && needsReviewedReadiness(before, after)) assertReviewedReadiness(ctx, after.reviewed);
       // Managed routing does not claim control over other adapters or root sessions. Only
       // a newly configured reviewer must be positively attested; removal is always allowed.
       if (after.smart?.reviewer && !isDeepStrictEqual(before?.smart?.reviewer, after.smart.reviewer)) {
-        verifyNative('adapter-unverified', () => rc5Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
+        verifyNative('adapter-unverified', () => alpha3Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
       }
     }
     return candidate;

@@ -31,7 +31,7 @@ const catalog = {
 type Disposer = () => void;
 interface Runtime {
   react: { createElement(component: unknown, props: object): unknown; version: string };
-  dom: { createRoot(node: Element): { render(element: unknown): void; unmount(): void } };
+  dom: { version: string; createRoot(node: Element): { render(element: unknown): void; unmount(): void } };
 }
 const globals = globalThis as typeof globalThis & {
   dtrTestRuntime: Runtime & Record<string, unknown>;
@@ -101,12 +101,24 @@ function inViewport(node: Element, label: string) {
   check(hit && node.contains(hit), `${label} is covered by ${hit?.tagName ?? 'nothing'}`);
 }
 
-function setup(legacy: boolean, locale: 'zh' | 'en') {
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
   const initial = createDefaultRoutingConfig();
   initial.builtins.quick = { binding: retained };
   if (legacy) Object.assign(initial, { reviewed: legacyPolicy, candidatePool: legacyPool });
   const writes: { ops: readonly RoutingMutation[]; revision: number }[] = [];
+  const events = new Map<string, Set<Disposer>>();
   const unsubs = new Set<Disposer>();
+  const pendingReads: Array<ReturnType<typeof Promise.withResolvers<{ok:true;value:typeof catalog}>>> = [];
+  function holdRead() {
+    const gate=Promise.withResolvers<{ok:true;value:typeof catalog}>();
+    pendingReads.push(gate);
+    return gate;
+  }
+  const initialRead=paired ? holdRead() : undefined;
+  const servedCatalog = structuredClone(catalog);
+  if (paired) servedCatalog.groups[1]!.models.push(structuredClone(servedCatalog.groups[0]!.models[0]!));
+  let refuseNextSave = false;
+  const reconnectRevision = Promise.withResolvers<void>();
   const subscriptions = new Set<Disposer>();
   const stopEffects: Disposer[] = [];
   const catalogReads: string[] = [];
@@ -117,6 +129,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en') {
     getSnapshot() { return form.snapshot; },
     subscribe(listener: Disposer) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     async mutate(ops: readonly RoutingMutation[], revision: number) {
+      if (refuseNextSave) { refuseNextSave=false; return false; }
       writes.push({ ops: structuredClone(ops), revision });
       check(revision === form.snapshot.revision, 'Unexpected Host revision in Settings mutation');
       equal(ops.map(({ op, path }) => ({ op, path })), [{ op: 'set', path: ['routing'] }], 'Only fixture routing may be mutated');
@@ -134,12 +147,19 @@ function setup(legacy: boolean, locale: 'zh' | 'en') {
     check(typeof text === 'string', `Missing fixture locale key ${key}`);
     return text.replace(/\{(\w+)\}/g, (match, name) => String((params as Record<string, unknown> | undefined)?.[name] ?? match));
   };
-  const subscribeEvent = (_name: string, listener: Disposer) => {
-    unsubs.add(listener); return () => unsubs.delete(listener);
+  const subscribeEvent = (name: string, listener: Disposer) => {
+    const handlers=events.get(name) ?? new Set();
+    handlers.add(listener); events.set(name,handlers);
+    const stop=()=>{handlers.delete(listener);unsubs.delete(stop);};
+    unsubs.add(stop);return stop;
   };
+  const remoteSettings={describe:async()=>{
+    await reconnectRevision.promise;
+    return {ok:true,value:{writable:true,namespaces:[{ns:'team-router',revision:form.snapshot.revision,value:form.snapshot.value}]}};
+  }};
   const context = {
     effect(start: () => Disposer) { stopEffects.push(start()); },
-    inject() { /* No optional remote.settings or pluginManager fixture. */ },
+    inject(keys:string[], run:(child:unknown)=>void) { if (paired && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect}); },
     get() { return undefined; }, on: subscribeEvent,
     locale: {
       bind: () => t,
@@ -167,7 +187,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en') {
     },
     remote: {
       $on: subscribeEvent,
-      session: { async modelCatalog() { catalogReads.push('modelCatalog'); return { ok: true, value: structuredClone(catalog) }; } },
+      session: { async modelCatalog() { catalogReads.push('modelCatalog'); const gate=pendingReads.shift(); if(gate) return gate.promise; return { ok: true, value: structuredClone(servedCatalog) }; } },
     },
   };
   const { react, dom } = globals.dtrTestRuntime;
@@ -181,11 +201,20 @@ function setup(legacy: boolean, locale: 'zh' | 'en') {
   equal(slots.get('plugins.bundle.config')?.options.key, 'dsh-team-router', 'Bundle details slot key changed');
   const root = dom.createRoot(get('#fixture'));
   root.render(react.createElement(section!.component, { t }));
+  let second: ReturnType<typeof dom.createRoot> | undefined;
+  if(paired){
+    const el=document.createElement('div');el.id='bundle-detail';document.body.append(el);
+    second=dom.createRoot(el);
+    second.render(react.createElement(slots.get('plugins.bundle.config')!.component,{t}));
+  }
   return {
-    t, initial, writes, catalogReads,
+    t, initial, writes, catalogReads, initialRead, holdRead, reconnectRevision,
+    emit:(event:string)=>events.get(event)?.forEach(listener=>listener()),
+    refuse:()=>{refuseNextSave=true;},
+
     saved: (): RoutingConfig => form.snapshot.value.routing,
     dispose() {
-      root.unmount();
+      root.unmount(); second?.unmount();
       for (const stop of stopEffects.reverse()) stop();
       equal([subscriptions.size, unsubs.size, slots.size], [0, 0, 0], 'Slot unmount leaked fixture subscriptions');
     },
@@ -398,13 +427,27 @@ async function mainFlow(f: Fixture, scenario: string, steps: string[], capture?:
   equal(poolChips(), beforeAtlas, 'Navigating Atlas must not mutate the candidate draft');
   steps.push(`Atlas at panel width ${atlasWidth}px: statuses and dossier render, filters preserve the exact unsaved candidate roster`);
 
-  button(t('save'), routePane()).click();
+  const save=button(t('save'),routePane());save.click();save.click();
   await until(() => status() === t('selectionSmart'), 'fixture confirms saved smart mode');
   equal(f.writes.map(write => write.revision), [7], 'Expected a single optimistic-revision Settings mutation');
   equal(f.saved().smart, { mode: 'best-effort' }, 'ACP profile should save smart mode without reviewer');
   equal(f.saved().builtins.quick?.binding, f.initial.builtins.quick?.binding, 'Fixed lock must survive smart mode');
   equal(f.saved().candidatePool, [{ provider: acp, model: defaultOnly }, { provider: acp, model: neon }], 'Selection must persist both canonical provider/model pairs without pinning a named effort');
   check(button(t('save'), routePane()).disabled, 'Saved draft must no longer be dirty');
+  if (scenario === 'medium') {
+    for (const remaining of [1,0]) {
+      await until(()=>routePane().querySelector('button.dtr-pool-chip-remove:not(:disabled)'), 'editable saved roster');
+      get<HTMLButtonElement>('.dtr-pool-chip-remove',routePane()).click();
+      await until(()=>poolChips().length===remaining,'candidate removed');
+    }
+    const bar=get<HTMLElement>('.dtr-footer',routePane());
+    await until(()=>bar.textContent?.includes(t('poolEmpty')), 'clear warning next to save');
+    button(t('discardChanges'),bar).click();
+    await until(()=>poolChips().length===2,'undo restores both candidates');
+    equal(f.writes.length,1,'undo writes nothing');
+    const saveButton=button(t('save'),bar);
+    saveButton.scrollIntoView({block:'center'});inViewport(saveButton,'619px save action');
+  }
   steps.push('save acknowledges one in-memory write, rules retained and efforts left to runtime/default');
 }
 
@@ -412,6 +455,8 @@ async function legacyFlow(f: Fixture, steps: string[]) {
   const { t } = f;
   check(!smartRadio().checked && !fixedRadio().checked, 'Legacy strict review must not look preconverted');
   check(routePane().textContent?.includes(t('legacyStrictPolicy')), 'Legacy policy warning missing');
+  button(t('changeLegacyMode'),routePane()).click();
+  await until(()=>visible(smartRadio())&&!smartRadio().matches(':disabled'),'legacy mode choices');
   smartRadio().click();
   const notice = get<HTMLElement>('.dtr-dialog');
   check(document.activeElement === notice, 'Legacy switch disclosure should receive focus');
@@ -431,12 +476,18 @@ async function legacyFlow(f: Fixture, steps: string[]) {
   equal(f.saved().candidatePool, legacyPool, 'Unrelated edit changed the legacy effort pin');
   steps.push('legacy required review survives Escape/cancel and an unrelated settings save');
 
+  button(t('changeLegacyMode'),routePane()).click();
+  await until(()=>visible(smartRadio())&&!smartRadio().matches(':disabled'),'legacy mode choices');
   smartRadio().click();
   await until(() => document.querySelector('.dtr-dialog'), 'legacy confirmation reopens');
   button(t('legacySwitchConfirm'), get('.dtr-dialog')).click();
   await until(() => !document.querySelector('.dtr-dialog') && smartRadio().checked, 'legacy mode conversion staged');
   equal(f.writes.length, 1, 'Legacy conversion must remain draft-only until the Save action');
   equal(f.saved().reviewed, legacyPolicy, 'Legacy policy should still be saved before draft commit');
+  f.refuse();
+  button(t('save'), routePane()).click();
+  await until(()=>!!document.querySelector('.dtr-feedback [role=alert]'),'refused save feedback');
+  equal(f.saved().reviewed,legacyPolicy,'refused save keeps old review');
   button(t('save'), routePane()).click();
   await until(() => status() === t('selectionSmart'), 'acknowledged legacy migration');
   equal(f.saved().reviewed, undefined, 'Confirmed migration should remove legacy strict policy');
@@ -445,6 +496,54 @@ async function legacyFlow(f: Fixture, steps: string[]) {
   equal(f.saved().builtins.quick?.binding, retained, 'Migration must retain existing fixed lock');
   equal(f.writes.map(write => write.revision), [7, 8], 'Both saves must use current fixture revision');
   steps.push('confirmed legacy conversion preserves candidates/bindings, does not copy reviewer consent');
+}
+
+async function pairedFlow(f: Fixture, steps: string[]) {
+  const first=get<HTMLElement>('#fixture'), second=get<HTMLElement>('#bundle-detail');
+  await until(()=>second.querySelector('.dtr-editor'),'second editor');
+  for(let i=0;i<10;i++) f.emit('llm/models-updated');
+  equal(f.catalogReads.length,1,'ten notifications share the in-flight read');
+  const old=f.holdRead();
+  f.initialRead!.resolve({ok:true,value:catalog});
+  await until(()=>f.catalogReads.length===2,'one follow-up read');
+  const smart=(el:HTMLElement)=>get<HTMLInputElement>('input[value=smart]',el);
+  smart(first).click();smart(second).click();
+  await until(()=>first.querySelector('.dtr-footer .dtr-warning') && second.querySelector('.dtr-footer .dtr-warning'),'empty-list consequences next to save');
+  f.emit('connection/reset');
+  await until(()=>button(f.t('save'),first).disabled && button(f.t('save'),second).disabled,'saving blocked while new revision is unresolved');
+  equal(f.writes.length,0,'no submit before revision verification');
+  f.reconnectRevision.resolve();
+  await until(()=>f.catalogReads.length===3 && !button(f.t('save'),first).disabled,'new connection verified');
+  old.resolve({ok:true,value:{...catalog,groups:[]}});
+  await until(()=>first.querySelector('button.dtr-pool-trigger:not(:disabled)'),'late old catalog isolated');
+  const chooseTwin = async () => {
+    const opener=get<HTMLButtonElement>('.dtr-pool-trigger',second);
+    opener.scrollIntoView({block:'center'});
+    inViewport(opener,'second editor candidate picker');
+    opener.click();
+    await until(()=>second.querySelector('[role=combobox]'),'open candidate menu');
+    value(get<HTMLInputElement>('[role=combobox]',second),neon);
+    await until(()=>second.querySelectorAll('[role=option]').length===2,'both channels expose the same model ID');
+    const group=[...second.querySelectorAll('.dtr-pool-group')].find(g=>g.textContent?.includes('OpenAI API fixture'));
+    check(group,'second channel identity visible');
+    get<HTMLElement>('[role=option]',group).click();
+    button(f.t('poolPickerDone'),second).click();
+    await until(()=>second.querySelector('.dtr-pool-chip'),'channel selection staged');
+  };
+  await chooseTwin();
+  const save=button(f.t('save'),first);save.click();save.click();
+  await until(()=>button(f.t('save'),second).disabled && !!second.querySelector('.dtr-feedback .dtr-warning'),'second draft marked stale');
+  equal(f.writes.length,1,'conflict and double click do not overwrite');
+  equal(f.saved().candidatePool,[],'explicit empty list survives');
+  check(smart(second).checked && second.querySelector('.dtr-pool-chip')?.textContent?.includes('OpenAI API fixture'),'conflict retains distinct draft');
+  button(f.t('reload'),second).click();
+  await until(()=>!second.querySelector('.dtr-feedback .dtr-warning'),'explicit reload');
+  check(!second.querySelector('.dtr-pool-chip'),'reload reads the saved empty list');
+  await chooseTwin();
+  button(f.t('save'),second).click();
+  await until(()=>f.writes.length===2 && button(f.t('save'),second).disabled,'channel-specific save');
+  equal(f.saved().candidatePool,[{provider:'openai',model:neon}],'saved only the chosen channel of the two');
+  steps.push('two real DOM roots share one read plus one replay; reconnect isolates late results; conflict requires reload');
 }
 
 export async function run(scenario: string) {
@@ -458,13 +557,14 @@ export async function run(scenario: string) {
   window.addEventListener('securitypolicyviolation', event => errors.push(`CSP blocked ${event.violatedDirective}: ${event.blockedURI}`));
   const deny = (name: string) => function () { errors.push(`Unexpected network: ${name}`); throw new Error(`No ${name} in UI fixture`); };
   Object.assign(window, { fetch: deny('fetch'), XMLHttpRequest: deny('XHR'), WebSocket: deny('WebSocket'), EventSource: deny('EventSource') });
-  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
+  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
   const capture = scenario === 'atlas-preview' ? 'atlas' : scenario === 'picker-preview' ? 'picker' : undefined;
   try {
-    const fixture = setup(scenario === 'legacy', scenario === 'narrow' || scenario === 'medium' || capture ? 'zh' : 'en');
+    const fixture = setup(scenario === 'legacy', scenario === 'narrow' || scenario === 'medium' || capture ? 'zh' : 'en', scenario==='paired');
     try {
       await until(() => document.querySelector('.dtr-editor') && fixture.catalogReads.length === 1, 'Settings section render and catalog loading');
-      if (scenario === 'legacy') await legacyFlow(fixture, steps);
+      if (scenario === 'paired') await pairedFlow(fixture,steps);
+      else if (scenario === 'legacy') await legacyFlow(fixture, steps);
       else await mainFlow(fixture, scenario, steps, capture);
     } finally { if (!capture) fixture.dispose(); }
     equal(errors, [], 'Unexpected browser console/transport errors');

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
+import { SubagentModelSelectionConfig } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -112,7 +112,7 @@ describe('core session routing plans', () => {
     const config = mixed();
     assert.deepEqual(validateNativeSubagentCall(config, call('unknown')), { ok: true });
     config.behavior.strict = true;
-    for (const malformed of [{ ...call('fast'), provider: '' }, call(''), call('fast', ''), null, [], 'not-object', { provider: 'offline' }, { model: 'fast' }, { reasoning_effort: 'high' },
+    for (const malformed of [{ ...call('fast'), provider: '' }, call(''), null, [], 'not-object', { provider: 'offline' }, { model: 'fast' }, { reasoning_effort: 'high' },
       { provider: false, model: 'fast' }, { ...call('fast'), reasoning_effort: 0 }]) {
       assert.deepEqual(validateNativeSubagentCall(config, malformed), { ok: true });
       assert.deepEqual(validateNativeSubagentCall(config, malformed, { authorizationUnavailable: true }), { ok: true });
@@ -139,7 +139,7 @@ describe('core session routing plans', () => {
     const outage = { isRoot: true, authorizationUnavailable: true };
     const config = mixed({ strict: true, delegationMode: 'orchestrator' });
     for (const render of [buildNativeSubagentGuidance, buildTeamFallbackGuidance]) {
-      assert.match(render(config, denied), /No explicit specialist route is authorized.*settings and start a new Session/);
+      assert.match(render(config, denied), /No explicit specialist route is authorized.*current host settings/);
       assert.match(render(config, outage), /authorization-unavailable/);
       for (const session of [denied, outage]) {
         assert.doesNotMatch(render(config, session), /offline|review|fast|high/);
@@ -153,7 +153,7 @@ describe('core session routing plans', () => {
     assert.doesNotMatch(teamAdvice, /subagent|provider\/model/);
     const allExplicit = { ...config, defaultTarget: explicitTarget('private') };
     const noFallback = buildTeamFallbackGuidance(allExplicit, denied);
-    assert.match(noFallback, /No explicit specialist route is authorized.*start a new Session/);
+    assert.match(noFallback, /No explicit specialist route is authorized.*current host settings/);
     assert.doesNotMatch(noFallback, /private|team_route_delegate|team_route_status|subagent|offline|review|fast|high/);
     for (const session of [denied, outage]) assert.equal(buildNativeSubagentReminder(config, session), '');
     for (const args of [{}, call('review', 'high'), call('other')]) {
@@ -288,7 +288,7 @@ describe('released dsh-tool-subagent with offline live capabilities', { concurre
     const probes = t.mock.method(h.adapter, 'resolveModel');
     const denied = await tool(h, root, call('fast'), 'host-denied');
     assert.equal(denied.isError, true);
-    assert.match(denied.content[0]!.text, /not allowed for this Session/);
+    assert.match(denied.content[0]!.text, /not allowed by the current subagent model selection setting/);
     assert.equal(probes.mock.callCount(), 0, 'Authorization precedes exact model lookup');
     h.adapter.efforts.set('review', ['low']);
     const unsupported = await tool(h, root, call('review', 'high'), 'host-effort');
@@ -352,35 +352,33 @@ describe('released dsh-tool-subagent with offline live capabilities', { concurre
     assert.equal(h.requests(child)[0]!.model, 'review'); assert.equal(h.requests(child)[0]!.reasoningEffort, 'high');
   });
 
-  it('fails closed only in strict mode on an unreadable router projection, without leaking routes in either prompt', async t => {
+  it('fails closed only in strict mode on unreadable live settings, without leaking routes in either prompt', async t => {
     const config = mixed({ strict: true, delegationMode: 'orchestrator' });
     const h = await NativeHarness.create({ routing: config }); t.after(() => h.close());
     const mounted = await mount(h); const root = await h.lead(); h.authorize(root);
-    // Fault-inject only the router reader; the real tool still reads its own Session policy.
-    await h.unloadRouter();
-    const register = SessionProjectionRegistry.prototype.register;
-    const mock = t.mock.method(SessionProjectionRegistry.prototype, 'register', async function (definition, ...args) {
-      const handle = await register.call(this, definition, ...args);
-      if (definition.key === 'teamRouter.modelAuthorization') handle.stateOf = () => { throw new Error('private projection details'); };
-      return handle;
-    });
-    try { await h.reloadRouter(); } finally { mock.mock.restore(); }
+    const failRead = () => { throw new Error('private settings details'); };
+    const mock = t.mock.method(SubagentModelSelectionConfig.prototype, 'allowedRoutes', failRead);
     const guide = await section(h, root) ?? '';
-    assert.match(guide, /authorization-unavailable/); assert.doesNotMatch(guide, /offline|review|fast|private projection details/);
+    assert.match(guide, /authorization-unavailable/); assert.doesNotMatch(guide, /offline|review|fast|private settings details/);
     await h.drive(root, 'go', 1);
     assert.deepEqual(reminders(h.requests(root)[0]!), []);
     for (const [id, args] of [['omitted', {}], ['explicit', call('review', 'high')]] as const) {
       const denied = await tool(h, root, args, id);
       assert.equal(denied.isError, true); assert.match(denied.content[0]!.text, /authorization-unavailable/);
-      assert.doesNotMatch(denied.content[0]!.text, /offline|review|fast|private projection details/);
-    }
-    for (const field of ['provider', 'model', 'reasoning_effort']) {
-      const malformed = await tool(h, root, { ...call('review', 'high'), [field]: '' }, `empty-${field}`);
-      assert.equal(malformed.isError, true);
-      assert.ok(malformed.content[0]!.text.includes(`child LLM \`${field}\` must be non-empty`));
+      assert.doesNotMatch(denied.content[0]!.text, /offline|review|fast|private settings details/);
     }
     assert.equal(h.created.length, 1);
     config.behavior.strict = false; h.updatePolicy({ routing: config });
+    assert.equal((await tool(h, root, call('review', 'high'), 'advisory-failed')).isError, true);
+    mock.mock.restore();
+    config.behavior.strict = true; h.updatePolicy({ routing: config });
+    for (const field of ['provider', 'model', 'reasoning_effort']) {
+      const malformed = await tool(h, root, { ...call('review', 'high'), [field]: '' }, `empty-${field}`);
+      assert.equal(malformed.isError, true);
+      if (field === 'reasoning_effort') assert.match(malformed.content[0]!.text, /Strict task-category routing/);
+      else assert.equal(malformed.error.info?.code, 'INVALID_ARGS');
+    }
+    config.behavior.strict = false; h.updatePolicy({routing:config});
     assert.equal((await tool(h, root, call('review', 'high'), 'advisory')).isError, false);
     const child = h.created[1]!; await h.idle(child, 1);
     assert.equal(h.requests(child)[0]!.model, 'review'); assert.equal(h.requests(child)[0]!.reasoningEffort, 'high');
@@ -388,6 +386,7 @@ describe('released dsh-tool-subagent with offline live capabilities', { concurre
     assert.equal(h.ctx.agents.get(child.id), child, 'The non-Lead child is still live');
     assert.equal(h.ctx.tools.get('subagent', child), undefined);
     assert.equal(await section(h, child), '', 'No selectable tool or Lead fallback for this child');
+    t.mock.method(SubagentModelSelectionConfig.prototype, 'allowedRoutes', failRead);
     assert.match(await section(h, root) ?? '', /authorization-unavailable/, 'Eligible Team Lead fallback');
     config.behavior.guidance = false; h.updatePolicy({ routing: config });
     assert.equal(await section(h, root), '');

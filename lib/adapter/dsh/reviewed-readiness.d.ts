@@ -15,6 +15,6 @@ export declare function assertReviewedReadiness(ctx: Context, policy: {
         provider: string;
     };
 }): void;
-/** rc.5 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
+/** alpha.3 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
  * write. Do not throw on initial mount: the Settings entry is itself the recovery path. */
 export declare function installReviewedReadiness(ctx: Context): void;

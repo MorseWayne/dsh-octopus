@@ -212,12 +212,15 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     assert.deepEqual((await h.status(lead)).executions, []);
   });
 
-  it('does not reuse another Team Session authorization', async (t) => {
+  it('uses live host authorization across already open Teams', async (t) => {
     const h = await NativeHarness.create({ routing: quickPolicy() }); t.after(() => h.close());
-    const authorized = await h.lead('allowed'); h.authorize(authorized);
+    const authorized = await h.lead('allowed');
     const other = await h.lead('denied');
     await assert.rejects(h.delegate(other, 'quick'), /not authorized/i);
+    h.authorize(other);
     const accepted = await h.delegate(authorized, 'quick');
+    h.setRoutes(undefined);
+    await assert.rejects(h.delegate(authorized, 'quick'), /not authorized/i);
     await h.idle(await h.child(authorized, accepted.executionId), 1);
     assert.deepEqual((await h.status(other)).executions, []);
   });
@@ -383,7 +386,7 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
       const policy = safeRouting(); policy.defaultTarget = target;
       const h = await NativeHarness.create({ routing: policy }); t.after(() => h.close());
       const lead = await h.lead();
-      lead.session.append('subagent/model-selection-policy', { allowedModels: [{ provider: target.provider, model: target.model }] });
+      h.setRoutes([{ provider: target.provider, model: target.model }]);
       await assert.rejects(h.delegate(lead));
       assert.equal(h.created.length, 1); assert.equal(h.adapter.requests.length, 0);
       assert.deepEqual((await h.status(lead)).executions, []);

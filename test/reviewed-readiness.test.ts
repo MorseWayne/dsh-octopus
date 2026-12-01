@@ -9,9 +9,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import { boot, readProfilePatches } from '@deepseek-ai/dsh-app-boot';
 import { ConfigEditor } from '@deepseek-ai/dsh-config-editor';
 import { SettingsForms } from '@deepseek-ai/dsh-settings';
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native';
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native';
 import { Config, installConfigValidation } from '../src/adapter/dsh/config.ts';
-import { rc5Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { alpha3Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { assertReviewedReadiness, installReviewedReadiness, needsReviewedReadiness } from '../src/adapter/dsh/reviewed-readiness.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 
@@ -44,13 +44,13 @@ function fixture(adapter: object) {
   const adapters = new Map<string, object>([['api', adapter]]);
   const root = (id: string, child = false) => ({ status: 'idle', session: { header: child ? { origin: 'subagent' } : {} }, model: { current: () => selection(id) } });
   const agents = [root('api')];
-  const state = { defaultSelection: selection('api'), executor: new NativeToolExecutor({} as Context) as object };
+  const state = { defaultSelection: selection('api'), executor: new NativeToolRegistry() as object };
   const llm = {
     listProviders: () => [...adapters.keys()].map(id => ({ id, name: 'Compatible API adapter' })),
     registration: (id: string) => ({ adapter: adapters.get(id) }),
     listModels() { assert.fail('pre-save transport checks must not call upstream discovery'); },
   };
-  const ctx = { llm, agents: { list: () => agents }, tools: { selectExecutor: () => state.executor },
+  const ctx = { llm, agents: { list: () => agents }, tools: { selectRoot: () => state.executor },
     get: (key: string) => key === 'agentDefaultModel' ? { currentSelection: () => state.defaultSelection } : undefined } as unknown as Context;
   return { state, adapters, agents, root, ctx };
 }
@@ -64,7 +64,7 @@ it('rejects unregistered defaults/reviewers and uncovers mislabeled unknown tran
   assert.throws(() => assertReviewedReadiness(h.ctx, reviewed()), /not a verified/);
 });
 
-// The package is optional in a plugin-only checkout; a released rc.5 DSH installation
+// The package is optional in a plugin-only checkout; a released alpha.3 DSH installation
 // (or its first-party optional adapter installed locally) enables the real transport tests.
 const local = createRequire(import.meta.url);
 const anchor = process.env.DSH_INSTALL_DIR;
@@ -77,14 +77,14 @@ function makeApiFixture(): object | undefined {
       if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
       continue;
     }
-    if (req(manifest).version !== '0.2.2-rc.5') continue;
+    if (req(manifest).version !== '0.2.3-alpha.3') continue;
     const { PiAiAdapter } = req(pkg);
     return new PiAiAdapter({ profiles() { assert.fail('no profile resolution should run'); } });
   }
   return undefined;
 }
 const api = makeApiFixture();
-const missing = api === undefined ? 'requires the optional first-party rc.5 Pi adapter; set DSH_INSTALL_DIR to test the deployed runtime' : false;
+const missing = api === undefined ? 'requires the optional first-party alpha.3 Pi adapter; set DSH_INSTALL_DIR to test the deployed runtime' : false;
 
 it('admits a real API default, reviewer and native root, with a child-only subscription route', { skip: missing }, () => {
   const h = fixture(api!);
@@ -112,12 +112,12 @@ it('rejects mixed or unverifiable roots, including unknown active adapters hidde
   assert.throws(() => assertReviewedReadiness(h.ctx, reviewed()), /not idle/);
   h.agents[0]!.status = 'idle';
   h.state.executor = {};
-  assert.throws(() => assertReviewedReadiness(h.ctx, reviewed()), /native tool executor/);
+  assert.throws(() => assertReviewedReadiness(h.ctx, reviewed()), /native tool registry/);
 });
 
 it('keeps an unattested subscription registration child-only regardless of its apparent API class', { skip: missing }, () => {
   const h = fixture(api!);
-  const coverage = rc5Coverage(h.ctx);
+  const coverage = alpha3Coverage(h.ctx);
   for (const candidate of [api!, new Proxy(api!, {})]) {
     h.state.defaultSelection = selection('api');
     h.adapters.set('openai-codex', candidate);
@@ -132,7 +132,7 @@ it('keeps an unattested subscription registration child-only regardless of its a
 
 it('requires a direct live API instance in both roles, not a decorated adapter under another id', { skip: missing }, () => {
   const h = fixture(api!);
-  const coverage = rc5Coverage(h.ctx);
+  const coverage = alpha3Coverage(h.ctx);
   const former = h.adapters.get('api')!;
   coverage.assertParentTransport('api');
   coverage.assertReviewer('api');
@@ -148,7 +148,7 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   const dir = join(root, 'profile'), home = join(root, 'home');
   const patchPath = join(dir, 'cordis.patch.yml'), base = join(root, 'cordis.yml');
   const ns = 'router-readiness-fixture';
-  const profile = { name: ns, dir, home, patchPath, cwd: root, installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)), startedBundles: [], overlays: [], telemetryDisabledEnv: '1' };
+  const profile = { name: ns, dir, home, patchPath, cwd: root, installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)), startedBundles: [], overlayPaths: [], telemetryDisabledEnv: '1' };
   let ctx: Context | undefined;
   t.after(async () => {
     await ctx?.fiber.dispose();
@@ -194,7 +194,7 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   await assert.rejects(save({...dormant,candidatePool:[...dormant.candidatePool,...dormant.candidatePool]}), /duplicate candidate/);
   await assert.rejects(save(automatic), /not a verified/);
   assert.deepEqual(await readFile(patchPath), bytesBefore);
-  // rc.5 allocates fresh Schemastery node ids on describe(); compare the persisted
+  // alpha.3 allocates fresh Schemastery node ids on describe(); compare the persisted
   // layers, effective runtime form and CAS revision, not transient schema references.
   const unchanged = descriptor();
   assert.equal(unchanged.revision, descriptorBefore.revision);

@@ -13,7 +13,7 @@
 - **草稿与持久化**：`smart` 和 `reviewed` 互斥；已保存的 `reviewed` 不会自动迁移，明确确认切换后也须保存。切入智能选模时未配置的 `candidatePool` 初始化为 `[]`，不会把目录或内置研究资料变成候选；旧明确档位与固定规则仍保留。`smart` 持久值必须有显式候选名单；同一渠道型号按目录实时声明的档位展开，旧明确档位继续限制该条目。候选仅表示允许考虑，不授予子模型权限，裁判同意也不从名单推导。
 - **两个保存门槛**：配置表单使用宿主修订号提交一个 `routing` 更新。旧严格策略启用/扩大时仍检查受支持的主模型、裁判、全量 provider 注册与已加载根会话的空闲和执行器；正式写入前拦截。新智能策略不以 profile 混合连接或其他会话的活动状态为门槛；只在新增/换绑可选裁判时核验该裁判自身的目录与宿主的原生 API 接入身份。没设裁判仍可保存，不跳过会话授权。
 - **选模证据**：以精确 `(provider, model, effort)` 求候选名单、会话授权、实时目录/能力、任务条件和离线资料的交集。新智能路径在缺少同口径测量时可使用明确映射的产品能力和任务定性依据，不为缺失测量造分，不把别的渠道或档位的跑分继承过来，也不绕过任务硬限制。样例只用配置与目录做本地提名，不代表真实会话已授权。详见[离线资料说明](<model-evidence.zh-CN.md>)。
-- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 rc.5 可核实的原生执行器与 `spawn` 后端。普通会话必须有当前工具集中已准入、未遮蔽、可精确选模的原生 `subagent`；Team Lead 走该插件的 `team_route_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
+- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 alpha.3 可核实的原生工具注册表与 `spawn` 后端。普通会话必须有当前工具集中已准入、未遮蔽、可精确选模的原生 `subagent`；Team Lead 走该插件的 `team_route_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
 - **复核和提交**：没配置裁判时使用算法提名；配置后只有候选非空才出一条无工具的独立复核请求，只包含结构化任务属性与候选证据。拒绝、弃选、不可用、超时、无效结论或提交前状态变化不派单，不换裁判、不降档。一次性指定还需精确目标属于合格集合、宿主仅本次批准，并保留已配置的复核要求。提交前复验策略、角色、授权和目标能力，一次性内部票据绑定最终工具调用；宿主可能已接单则报告结果未确认，不重放。
 
 ## 活跃注册表、提示词与安全边界
@@ -32,7 +32,7 @@
   - 以 `agent.session.deriveMessages()` 的可见历史为准，不保存插件计数器。首次没有可见提醒（包括 `/compact` 替换掉旧提醒）、候选文本与最近一条不同，或距离上次提醒已满 6 个普通用户轮次时，才在 `decision.messages` 末尾追加用户角色的提醒。连续普通对话在第 1、7、13 轮发送；配置、授权或主模型变化仅在导致非空提醒文本变化时立即重发。会话恢复与分支沿用各自可见的历史，不追溯修改旧消息。
   - rc.5 的首步回调中，本轮输入已从 inbox 领取，但要等回调返回后才提交为可见 `user/message`。因此本轮计一次，历史中仅计 `role === 'user' && source.kind === 'user'`，助手回复前的多条人类输入合并为一轮，其他来源不计。可见历史接口缺失或读取异常时仍发送已符合条件的提醒，不影响授权检查。
   - 只有 `scout` 在当前 `specialistGroups` 中才提示可先只读摸底；单点直接读，同模或范围已知则主责端到端完成。交付物是可独立复核的路径、链接或输出摘录与盲区，不是修改或根因裁决。它是任务边界，不代替宿主文件权限或命令隔离。
-- 已配置的显式路由全部未获本会话授权时，不列出被拒元组。可选模的宿主工具支持省略三参，以使用宿主默认配置或兼容父模型；Team Lead 兜底仅在仍有继承类时提示查询并委派该类。使用显式路由需要开放授权后新建会话。纯继承和全停用不产生路由指引。
+- 已配置的显式路由全部未获本会话授权时，不列出被拒元组。可选模的宿主工具支持省略三参，以使用宿主默认配置或兼容父模型；Team Lead 兜底仅在仍有继承类时提示查询并委派该类。显式路由按宿主当前授权核验。纯继承和全停用不产生路由指引。
 - 读取授权投影失败与正常无授权不同：有活跃类别且启用 guidance 时，仅对有选模工具的代理或可用团队兜底的 Lead 提示 `authorization-unavailable`，不追加近场提醒。严格模式有活跃类别时拒绝完整元组和省略三参；畸形参数仍交宿主处理。路由器不代替原生工具预检模型能力。
 - **固定规则授权可读时的严格校验真值表（`validateNativeSubagentCall`）**：
   - `strict === false` 或活跃类别数 `A === 0`：放行（插件不阻塞宿主）。
@@ -70,7 +70,7 @@ src/
 | T3 | `subagents.startActivation`：rc.3 可能在已接纳后才 reject，因此失败一律记为 `unknown` | runtime.ts | 🟡 | 上游提案 §4 |
 | T4 | `subagents.resolveMaxDepth` / `rootOf` / `namesOf` / `listDescendants` | runtime.ts、[native-team.ts](<../src/adapter/dsh/native-team.ts>) | 🟢 | — |
 | T5 | `agentTeams.isEnabled` 与 `team/mode` 会话事件 | native-team.ts、runtime.ts | 🟡 | — |
-| T6 | 自行折叠 `subagent/model-selection-policy` 事件，复制 `dsh-tool-subagent` 的授权语义 | [authorization.ts](<../src/adapter/dsh/authorization.ts>) | 🔴 | 上游提案 §1 |
+| T6 | 调用 `subagentModelSelection.allowedRoutes()` 读取宿主实时授权 | [authorization.ts](<../src/adapter/dsh/authorization.ts>) | 🔴 | 上游提案 §1 |
 | T7 | `llm.listModels` / `llm.resolveCallConfig` 预检 | runtime.ts | 🟢 | — |
 | T8 | `internal/config` 钩子，用于保存前全量校验 `routing`（1.0.0 已移除旧策略备份） | [config.ts](<../src/adapter/dsh/config.ts>) | 🔴 | 上游提案 §3 |
 | T9 | `agent/created`、`subagent/start`、`agent/disposed`、`session/event` 事件与工具注册（`team_route_delegate` 接受 `string` 并在执行前与预检后按实时活跃注册表校验；已移除 `team_route_set`/`team_route_reset`） | runtime.ts | 🟢 | 上游提案 §2 可删掉专用委派工具 |
@@ -79,8 +79,8 @@ src/
 | T12 | 可选依赖 `systemPrompt.section`（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，有限数值检查，失败回退 `10199`；`interpolate: false`），组装回调的 `modelSelection` 与 `tools.get('subagent', agent)` 选模检查 | runtime.ts | 🟡 | 上游提案 §2 后可简化 |
 | T13 | `tools/pre-execute` 固定规则严格校验；受管根委派不继承旧绑定的校验。 | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
 | T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
-| T15 | 旧版强制复核的 profile 级只读预检：经核实的 rc.5 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
-| T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolExecutor`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
+| T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.3 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
+| T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 

@@ -29,6 +29,7 @@ export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, fo
   const priority = draft.reviewed?.priority ?? draft.preference ?? 'balanced';
   const disabled = formBlock !== undefined;
   const panel = React.useId();
+  const [editingLegacy, setEditingLegacy] = React.useState(false);
   const [pendingMode, setPendingMode] = React.useState<SelectableRoutingMode>();
   const [choice, setChoice] = React.useState(smart?.reviewer ? reviewerKey(smart.reviewer) : '');
   const [consent, setConsent] = React.useState(false);
@@ -79,7 +80,8 @@ export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, fo
   return <>
     <section className="dtr-section">
       <h3>{t('routingModeLegend')}</h3>
-      <fieldset disabled={disabled} aria-label={t('routingModeLegend')}>
+      {legacy && !editingLegacy && <button type="button" disabled={disabled} onClick={() => setEditingLegacy(true)}>{t('changeLegacyMode')}</button>}
+      <fieldset hidden={legacy && !editingLegacy} disabled={disabled || (legacy && !editingLegacy)} aria-label={t('routingModeLegend')}>
         <div className="dtr-inline">
           {(['fixed', 'smart'] as const).map(option => <label className="dtr-check-line" key={option}>
             <input type="radio" name={`${panel}-mode`} value={option} checked={(pendingMode ?? mode) === option}
@@ -110,8 +112,8 @@ export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, fo
       }}>{t('activationUndoStaging')}</button>}
     </section>
     {children}
-    {(smart || legacy) && <section className="dtr-section">
-      <h3>{t('preferenceTitle')}</h3><p className="dtr-muted">{t(legacy ? 'legacyPreferenceLocked' : 'preferenceHint')}</p>
+    {(smart || legacy) && <details className="dtr-section dtr-fold">
+      <summary>{t('preferenceTitle')} · {t(priority === 'speed' ? 'reviewSpeed' : priority === 'quality' ? 'reviewQuality' : priority === 'cost' ? 'reviewCost' : 'reviewBalanced')}</summary><p className="dtr-muted">{t(legacy ? 'legacyPreferenceLocked' : 'preferenceHint')}</p>
       <label className="dtr-field">{t('reviewPolicy')}
         <select disabled={disabled || legacy} value={priority} onChange={event => {
           onEdit({ ...draft, preference: event.currentTarget.value as ReviewedPolicy['priority'] });
@@ -120,7 +122,7 @@ export function SmartControls({ t, draft, catalog, catalogReady, catalogBusy, fo
             <option key={value} value={value}>{t(value === 'speed' ? 'reviewSpeed' : value === 'quality' ? 'reviewQuality' : value === 'cost' ? 'reviewCost' : 'reviewBalanced')}</option>)}
         </select>
       </label>
-    </section>}
+    </details>}
     {legacy && draft.reviewed && <section className="dtr-section">
       <h3>{t('reviewTitle')}</h3>
       <p>{t('reviewSelect')}: {draft.reviewed.reviewer.provider} / {draft.reviewed.reviewer.model}</p>

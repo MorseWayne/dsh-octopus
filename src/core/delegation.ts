@@ -3,8 +3,8 @@ import type { ExecutionRecord } from './execution-store.ts';
 import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, CUSTOM_EXPECTED_EVIDENCE, promptString } from './prompt-metadata.ts';
 
-export interface DelegateArgs { category: string; prompt: string; description: string; name?: string; cwd?: string }
-const DELEGATE_FIELDS = ['category', 'prompt', 'description', 'name', 'cwd'];
+export interface DelegateArgs { category: string; prompt: string; description: string; name?: string }
+const DELEGATE_FIELDS = ['category', 'prompt', 'description', 'name'];
 export const PROMPT_LIMIT = 200_000;
 export const DESCRIPTION_LIMIT = 200;
 

@@ -37,7 +37,7 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   const profile: ProfileContext = {
     name: 'team-router-settings-test', dir, home, patchPath,
     installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)),
-    cwd: root, startedBundles: [], overlays: [], telemetryDisabledEnv: '1',
+    cwd: root, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: '1',
   };
   let current: Context | undefined;
   const stop = async () => { await current?.fiber.dispose(); current = undefined; };

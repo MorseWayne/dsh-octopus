@@ -106,6 +106,7 @@ export declare class RoutingEditor {
     dispose(): void;
     private publish;
     private remember;
+    private baselineChanged;
     private computeDirty;
     private accept;
     edit(draft: RoutingDraft, revision?: number | undefined): void;

@@ -1,6 +1,6 @@
 // Optional rc.5 CLI launch overlay. Never imported by the team-router plugin or client.
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,7 +39,10 @@ async function claim(ctx, config) {
     || Date.now() >= expiresAt || expiresAt > Date.now() + ttl || profile !== ctx.profileContext.name) stop('invalid-or-expired-launch');
   // A persisted plugin row or runtime reload cannot mint consent. Only accept the original
   // launcher-provided overlay with these exact arguments. The OS user also owns its private directory.
-  if (!ctx.profileContext.overlays?.some(p => p.insert?.some(row => row.id === idOf(id) && row.name === import.meta.url
+  const originalPath = join(dirOf(id), 'once.yml');
+  const overlays = ctx.profileContext.overlayPaths === undefined ? ctx.profileContext.overlays
+    : ctx.profileContext.overlayPaths.includes(originalPath) ? JSON.parse(await readFile(originalPath,'utf8')) : [];
+  if (!overlays?.some(p => p.insert?.some(row => row.id === idOf(id) && row.name === import.meta.url
     && row.config?.id === id && row.config.profile === profile && row.config.target === target && row.config.expiresAt === expiresAt))) stop('not-a-launch-overlay');
   const dir = dirOf(id), stat = await lstat(dir);
   if (typeof process.getuid !== 'function' || !stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) stop('not-operator-owned');

@@ -1,5 +1,4 @@
-import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import {hostPackageSources} from './reviewed-coverage.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ACTIVATION_PREFLIGHT_PATH, validPreflightReviewer, type ActivationPreflightCode } from '../../core/activation-preflight.ts';
 import { assertReviewedReadiness, ReviewedReadinessBlocked } from './reviewed-readiness.ts';
@@ -30,13 +29,12 @@ export function activationPreflightRoute(check: ReviewerCheck) {
 
 type ExactOwnerConnection = { fetch: { register(route: ReturnType<typeof activationPreflightRoute>): () => Promise<void> } };
 
-function verifiedOwnerConnection(value: unknown): ExactOwnerConnection | undefined {
+function verifiedOwnerConnection(ctx: Context, value: unknown): ExactOwnerConnection | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const local = createRequire(import.meta.url);
-  const sources = [local, ...(process.env.DSH_INSTALL_DIR ? [createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))] : [])];
+  const sources = hostPackageSources(ctx);
   const pkg = '@deepseek-ai/dsh-client-connection';
   for (const req of sources) try {
-    if (req(`${pkg}/package.json`).version !== '0.2.2-rc.5') continue;
+    if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
     const { API_PATH, HostConnectionService } = req(pkg);
     // Cordis scopes services with its own Proxy; the observed prototype must
     // still be the approved concrete class with the shipped access boundary.
@@ -48,7 +46,7 @@ function verifiedOwnerConnection(value: unknown): ExactOwnerConnection | undefin
 
 export function installActivationPreflight(ctx: Context): void {
   ctx.inject(['connection'], child => {
-    const connection = verifiedOwnerConnection(child.get('connection'));
+    const connection = verifiedOwnerConnection(child, child.get('connection'));
     connection?.fetch.register(activationPreflightRoute(provider => assertReviewedReadiness(ctx, { reviewer: { provider } })));
   });
 }

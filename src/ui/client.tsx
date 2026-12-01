@@ -9,7 +9,8 @@ import {
   previewRecommendations, RECOMMENDATION_VERSION,
   type RecommendationPreview,
 } from '../core/recommendations.ts';
-import { DELEGATION_MODES, type DelegationMode, type Target } from '../core/routing-policy.ts';
+import { DELEGATION_MODES, routingConfigFingerprint, type DelegationMode, type Target } from '../core/routing-policy.ts';
+import { createCatalogReader } from './catalog-reader.ts';
 import { indexCatalog } from './catalog-index.ts';
 import { CategoryGroup } from './CategoryGroup.tsx';
 import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
@@ -24,12 +25,13 @@ import { fieldKey, RouteRow, targetSummary, type FieldNode, type RegisterField }
 import {
   RoutingEditor, routingDraftToConfig, routingSaveGrantRoutes, routingFormConfig,
   type BuiltinPreset, type CustomCategoryDraft, type CustomCategorySeed,
-  type RoutingField, type RoutingForm, type RoutingIssueReason, type RoutingSection,
+  type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason, type RoutingSection,
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
 import { CapabilityAtlas } from './CapabilityAtlas.tsx';
-import type { ProfileCatalog } from './activation-request.ts';
-import { activationFormBlock, activationSaveFeedback } from './activation-feedback.ts';
+import { checkActivationCatalog, possibleReviewer, type ProfileCatalog } from './activation-request.ts';
+import { activationCatalogFeedback, activationFormBlock, activationSaveFeedback } from './activation-feedback.ts';
+import { selectedModelPairs } from './pool-selection.ts';
 import { CandidatePoolPanel } from './CandidatePoolPanel.tsx';
 import { describeSelection } from './selection-status.ts';
 import { TaskPreview } from './EvidencePanel.tsx';
@@ -171,6 +173,20 @@ export function apply(ctx: Context): void {
   const readForm = () => form.getSnapshot();
   const subscribeForm = (listener: () => void) => form.subscribe(listener);
 
+  const directory = createCatalogReader(() => client.remote.session.modelCatalog(), async () => {
+    const reply = await describe?.();
+    const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'team-router') : undefined;
+    const shown = form.getSnapshot();
+    if (!row || !shown.value || shown.status !== 'ready' || row.revision !== shown.revision) return;
+    if (routingConfigFingerprint(routingFormConfig(row.value as RoutingFormValue)) !== routingConfigFingerprint(routingFormConfig(shown.value))) return;
+    return row.revision;
+  }, (refresh, reconnect, verifyRevision) => [
+    form.subscribe(verifyRevision),
+    ...['llm/adapters-updated','llm/models-updated','settings/document-updated','credentials/record-updated','credentials/reference-updated']
+      .map(event => client.remote.$on(event, refresh)),
+    client.on('connection/reset', reconnect),
+  ]);
+
   function Editor({ t }: { t: Translate }): React.ReactNode {
     const [editor, setEditor] = React.useState<RoutingEditor>();
     React.useLayoutEffect(() => {
@@ -185,10 +201,9 @@ export function apply(ctx: Context): void {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
-    const [catalog, setCatalog] = React.useState<ProfileCatalog>();
-    const [catalogBusy, setCatalogBusy] = React.useState(true);
-    const [catalogError, setCatalogError] = React.useState<string>();
-    const [retry, setRetry] = React.useState(0);
+    const {catalog, busy:catalogBusy, error:catalogError, revisionPending, confirmedRevision} =
+      React.useSyncExternalStore(directory.subscribe, directory.getSnapshot);
+    const awaitingRevision = revisionPending || (confirmedRevision !== undefined && (host.revision === undefined || host.revision < confirmedRevision));
     const [overwrite, setOverwrite] = React.useState(false);
     const [scope, setScope] = React.useState<'all' | BuiltinGroupId>('all');
     const [preview, setPreview] = React.useState<{ value: RecommendationPreview; revision: number | undefined }>();
@@ -215,13 +230,26 @@ export function apply(ctx: Context): void {
     const grantProblem = grantPlan?.kind === 'unavailable' ? grantPlan.reason : grantPlan?.kind === 'readOnly' ? 'readOnly' : undefined;
     const navigation = grantProblem ? client.get('pluginNavigation') : undefined;
     const openBundle = React.useCallback((name: string) => navigation?.openBundle(name), [navigation]);
-    const hostDisabled = state.saving || host.status !== 'ready' || !host.writable;
-    const savedReviewed=host.value?.routing?.reviewed;
+    const hostDisabled = awaitingRevision || state.saving || host.status !== 'ready' || !host.writable;
+    const savedReviewed = host.value?.routing?.reviewed;
+    const savedReviewer = savedReviewed?.reviewer ?? host.value?.routing?.smart?.reviewer;
     const disabled = hostDisabled || preview !== undefined || state.stale;
     const catalogReady = catalog !== undefined && !catalogBusy && catalogError === undefined;
     const catalogIndex = React.useMemo(() => indexCatalog(catalog), [catalog]);
     const catalogStatus = catalogBusy ? t('catalogLoading') : catalogError === undefined ? undefined : t('catalogError', { message: catalogError });
     const defaultSummary = draft && targetSummary(t, draft.defaultTarget, catalogIndex, catalogReady);
+
+    let reviewerStatus: string | undefined;
+    if (savedReviewer) {
+      const provider = catalogIndex.get(savedReviewer.provider);
+      if (!possibleReviewer(savedReviewer.provider)) reviewerStatus = t('reviewerUnsupported');
+      else if (catalogReady && (!provider || (!provider.failed && !provider.models.has(savedReviewer.model)))) {
+        reviewerStatus = t('reviewerMissing');
+      } else if (savedReviewed && catalogReady) {
+        reviewerStatus = activationCatalogFeedback(checkActivationCatalog(catalog, catalogReady), t);
+      }
+      reviewerStatus ??= t('reviewIdentityUnknown');
+    }
 
     const activeSummaryText = React.useMemo(() => {
       if (!draft) return '';
@@ -245,30 +273,6 @@ export function apply(ctx: Context): void {
         });
       }
     }, [draft, t]);
-
-    React.useEffect(() => {
-      let active = true;
-      let generation = 0;
-      const refresh = async (): Promise<void> => {
-        const current = ++generation;
-        setCatalogBusy(true);
-        try {
-          const response = await client.remote.session.modelCatalog();
-          if (!active || current !== generation) return;
-          if (response.ok) { setCatalog(response.value); setCatalogError(undefined); }
-          else setCatalogError(response.error.message);
-        } catch (error) {
-          if (active && current === generation) setCatalogError(error instanceof Error ? error.message : String(error));
-        } finally { if (active && current === generation) setCatalogBusy(false); }
-      };
-      const stops = [
-        ...['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated']
-          .map(event => client.remote.$on(event, () => { void refresh(); })),
-        client.on('connection/reset', () => { void refresh(); }),
-      ];
-      void refresh();
-      return () => { active = false; generation++; for (const stop of stops) stop(); };
-    }, [retry]);
 
     React.useLayoutEffect(() => {
       if (!focus) return;
@@ -332,7 +336,11 @@ export function apply(ctx: Context): void {
     const removeCustom = React.useCallback((id: string) => editor.removeCustomCategory(id, revision), [editor, revision]);
 
     const save = (): void => {
-      void editor.save({ ...(catalog === undefined ? {} : { catalog }), catalogReady }).then(() => {
+      const latest = directory.getSnapshot();
+      const currentRevision = form.getSnapshot().revision;
+      if (latest.revisionPending || (latest.confirmedRevision !== undefined &&
+          (currentRevision === undefined || currentRevision < latest.confirmedRevision))) return;
+      void editor.save({ ...(latest.catalog ? {catalog:latest.catalog} : {}), catalogReady: !!latest.catalog && !latest.busy && latest.error === undefined }).then(() => {
         const issue = editor.getSnapshot().issue;
         if (issue) setFocus(fieldKey(issue.section, issue.field));
       });
@@ -372,13 +380,24 @@ export function apply(ctx: Context): void {
     const modeChange = !!draft && (JSON.stringify(host.value?.routing?.smart)!==JSON.stringify(draft.smart) || (!!savedReviewed !== !!draft.reviewed));
     const activationFailure = modeChange ? activationSaveFeedback(state.error?.kind,revision,host.revision,'mode') : undefined;
     const savedSelection = React.useMemo(() => {
-      if (host.status !== 'ready' || !host.value || state.saving) return;
+      if (host.status !== 'ready' || !host.value) return;
       try { return describeSelection(routingFormConfig(host.value)); } catch { return; }
-    }, [host.status, host.value, state.saving]);
+    }, [host.status, host.value]);
     const draftSelection = React.useMemo(() => {
       if (!draft || !state.dirty) return;
       try { return describeSelection(routingDraftToConfig(draft)); } catch { return; }
     }, [draft,state.dirty]);
+    const saveBar = draft && (<footer className="dtr-footer">
+        {draft.smart && draft.candidatePool?.length === 0 && <span className="dtr-warning">{t('poolEmpty')}</span>}
+        {awaitingRevision && <span role="status">{t('checkingConnection')}</span>}
+        <span className="dtr-status dtr-muted" data-status={status} role="status">{t(status)}</span>
+        <div className="dtr-inline dtr-footer-actions">
+          <button type="button" disabled={state.saving || preview !== undefined || (!state.dirty && !state.stale)}
+            onClick={() => { setPreviewError(undefined); editor.discard(); }}>{t(state.stale ? 'reload' : 'discardChanges')}</button>
+          <button type="button" className="dtr-primary" disabled={hostDisabled || preview!==undefined || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
+            onClick={save}>{t(state.saving?'saving':!state.dirty&&needsGrant?'repair':'save')}</button>
+        </div>
+      </footer>);
     return <div className="dtr-editor" aria-busy={state.saving}>
       {editorStyles}
       <div className="dtr-inline dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
@@ -391,7 +410,12 @@ export function apply(ctx: Context): void {
       <header className="dtr-header">
         <h2>{t('selectionTitle')}</h2>
         <div className="dtr-policy-status" role="status"><span>{t('currentSelection')}</span><strong>{savedSelection ? t(savedSelection.mode) : t(state.saving ? 'saving' : 'selectionUnknown')}</strong>
-          {savedSelection && <span>{t(savedSelection.bindings, {count:savedSelection.count})}</span>}
+          {savedSelection && (host.value?.routing?.smart ? <span>{t('poolCount',{count:selectedModelPairs(host.value.routing.candidatePool ?? []).length})}</span>
+            : <span>{t(savedSelection.bindings, {count:savedSelection.count})}</span>)}
+          {savedReviewed && <span>{t('legacyMode')}</span>}
+          {savedReviewer && <span>{t('savedReviewer')} · {savedReviewer.provider} / {savedReviewer.model}</span>}
+          {reviewerStatus && <span>{reviewerStatus}</span>}
+          {savedSelection && !host.value?.routing?.smart && !savedReviewed && <span>{t('defaults')} · {targetSummary(t,host.value?.routing?.defaultTarget ?? {mode:'inherit'},catalogIndex,catalogReady)}</span>}
           {draftSelection && savedSelection && draftSelection.mode !== savedSelection.mode && <span className="dtr-warning">{t('draftSelection', {mode:t(draftSelection.mode)})}</span>}
         </div>
         {host.status === 'loading' && <p role="status" className="dtr-muted">{t('loading')}</p>}
@@ -401,8 +425,9 @@ export function apply(ctx: Context): void {
 
       {draft && <>
         <SmartControls key={`${revision}:${savedReviewed?.reviewer.model??''}`} t={t} draft={draft} catalog={catalogIndex} catalogReady={catalogReady} catalogBusy={catalogBusy} formBlock={formBlock} onEdit={d=>editor.edit(d,revision)}>
-          {(draft.smart || draft.reviewed) && <CandidatePoolPanel t={t} catalog={catalogIndex} ready={catalogReady} busy={catalogBusy} onRetry={()=>setRetry(v=>v+1)} grants={grantSnapshot} selection={draft.candidatePool} disabled={disabled}
+          {(draft.smart || draft.reviewed) && <CandidatePoolPanel t={t} catalog={catalogIndex} ready={catalogReady} busy={catalogBusy} onRetry={directory.retry} grants={grantSnapshot} selection={draft.candidatePool} disabled={disabled}
             onChange={selection => { const {candidatePool: _pool, ...rest} = draft; editor.edit(selection === undefined ? rest : {...rest, candidatePool: selection}, revision); }}/>}
+          {(draft.smart || draft.reviewed) && saveBar}
         </SmartControls>
         {showLegacy && <details className="dtr-section dtr-fold" key="fixed-rules"><summary>{t('selectionFixed')} <span className="dtr-pill">{savedSelection ? t(savedSelection.bindings,{count:savedSelection.count}) : t('selectionUnknown')}</span></summary>
         {draftSelection && savedSelection && (draftSelection.bindings !== savedSelection.bindings || draftSelection.count !== savedSelection.count) && <p className="dtr-warning">{t('draftBindings',{state:t(draftSelection.bindings,{count:draftSelection.count})})}</p>}
@@ -444,7 +469,7 @@ export function apply(ctx: Context): void {
               </div>
               {(catalogBusy || catalogError !== undefined || catalogPartial) && <div className="dtr-inline dtr-catalog-status">
                 <p className={`dtr-muted${catalogBusy ? '' : ' dtr-warning'}`} role="status">{catalogStatus ?? catalogPartial}</p>
-                {!catalogBusy && <button type="button" onClick={() => setRetry(value => value + 1)}>{t('retry')}</button>}
+                {!catalogBusy && <button type="button" onClick={directory.retry}>{t('retry')}</button>}
               </div>}
             </div>
             <p className="dtr-muted">{t('presetHint')}</p>
@@ -499,12 +524,12 @@ export function apply(ctx: Context): void {
           </fieldset>
         </section></details>}
 
-        {(draft.smart || draft.reviewed) && <TaskPreview {...evidenceProps} enabledCategories={BUILTIN_IDS.filter(id=>draft.builtins[id].enabled)}/>}
+        {(draft.smart || draft.reviewed) && <details className="dtr-section dtr-fold"><summary>{t('sampleTask')}</summary><TaskPreview {...evidenceProps} enabledCategories={BUILTIN_IDS.filter(id=>draft.builtins[id].enabled)}/></details>}
         <details className="dtr-section dtr-card dtr-advanced"><summary>{t('advanced')}</summary>
           <div className="dtr-advanced-body">
             <fieldset className="dtr-category-choices" disabled={disabled}><legend>{t('categoryControls')}</legend><p className="dtr-muted">{locale==='zh'?'两种选模方式共用。沿用现有类别即可，不必为智能选模重新勾选。':'Both modes share these categories. There is no need to select them again for smart routing.'}</p><div className="dtr-inline">{BUILTIN_LIST.map(b=><label className="dtr-check dtr-check-line" key={b.id}><input type="checkbox" checked={draft.builtins[b.id].enabled} onChange={e=>toggleBuiltin(b.id,e.currentTarget.checked)}/><span>{b[locale].name}</span></label>)}</div></fieldset>
             {!showLegacy&&<CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={catalogIndex} catalogReady={catalogReady} catalogStatus={catalogStatus} defaultSummary={defaultSummary} disabled={disabled} issue={state.issue} registerField={registerField} onAdd={addCustom} onUpdate={updateCustom} onRemove={removeCustom} onModel={chooseModel} onEffort={chooseEffort}/>}
-            <button type="button" disabled={catalogBusy} onClick={()=>setRetry(v=>v+1)}>{t('checkAgain')}</button>
+            <button type="button" disabled={catalogBusy} onClick={directory.retry}>{t('checkAgain')}</button>
             {showLegacy && <div className="dtr-toggle-row">
               <div>
                 <strong id={`dtr-${instance}-guidance`}>{t('guidanceToggle')}</strong>
@@ -540,15 +565,7 @@ export function apply(ctx: Context): void {
         </p>}
       </div>
 
-      {draft && <footer className="dtr-footer">
-        <span className="dtr-status dtr-muted" data-status={status} role="status">{t(status)}</span>
-        <div className="dtr-inline dtr-footer-actions">
-          <button type="button" disabled={state.saving || preview !== undefined || (!state.dirty && !state.stale)}
-            onClick={() => { setPreviewError(undefined); editor.discard(); }}>{t(state.stale ? 'reload' : 'cancel')}</button>
-          <button type="button" className="dtr-primary" disabled={hostDisabled || preview!==undefined || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
-            onClick={save}>{t(state.saving?'saving':!state.dirty&&needsGrant?'repair':'save')}</button>
-        </div>
-      </footer>}
+      {draft && !draft.smart && !draft.reviewed && saveBar}
       </section>
     </div>;
   }

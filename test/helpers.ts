@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import type { Fiber } from '@deepseek-ai/cordis';
-import { updateVolatile } from '@deepseek-ai/cosmokit';
+import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
 import { AgentRegistry } from '@deepseek-ai/dsh-agent';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import { AgentLoop } from '@deepseek-ai/dsh-agent-loop';
@@ -21,7 +21,8 @@ import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
 import * as fork from '@deepseek-ai/dsh-subagent-fork-in-process';
 import * as spawn from '@deepseek-ai/dsh-subagent-spawn-in-process';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import * as nativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import { SubagentModelSelectionConfig, type Config as SelectionConfig } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings';
+import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { ToolsService } from '@deepseek-ai/dsh-tools';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory';
@@ -32,14 +33,6 @@ import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import type { CustomCategory, RoutingConfig, Target } from '../src/core/routing-policy.ts';
 import type { ActiveCategory } from '../src/core/active-registry.ts';
 import type { ExecutionRecord } from '../src/core/execution-store.ts';
-
-// Same released log-only event used by dsh-tool-subagent's user-controlled opt-in.
-// The harness appends through Session (never mutates the router's projection).
-declare module '@deepseek-ai/dsh-session/types' {
-  interface SessionEventMap {
-    'subagent/model-selection-policy': { allowedModels: Array<{ provider: string; model: string }> };
-  }
-}
 
 export const safeRouting = createDefaultRoutingConfig;
 export const explicitTarget = (model: string, reasoningEffort?: string): Extract<Target, { mode: 'explicit' }> => ({
@@ -150,6 +143,7 @@ export interface Delegated {
 
 export class NativeHarness {
   readonly ctx = new Context();
+  private selection!: SelectionConfig;
   readonly adapter = new OfflineAdapter();
   readonly teams = new NativeTeams(this.ctx);
   readonly activations = new Map<string, SubagentActivation>();
@@ -191,7 +185,7 @@ export class NativeHarness {
     this.fibers.push(await ctx.plugin(SessionProjectionRegistry));
     this.fibers.push(await ctx.plugin(SystemPrompt));
     this.fibers.push(await ctx.plugin(ToolsService));
-    this.fibers.push(await ctx.plugin(nativeExecutor));
+    this.fibers.push(await ctx.plugin(nativeRegistry));
     this.fibers.push(await ctx.plugin(LlmRuntime));
     ctx.llm.registerAdapter(['offline'], this.adapter);
     this.fibers.push(await ctx.plugin(AgentRegistry));
@@ -215,6 +209,9 @@ export class NativeHarness {
         agent.inject(createUserMessage({ content: text('Parked offline test context.'), source: { kind: 'user' } }));
       }
     });
+    const selection = await ctx.plugin(SubagentModelSelectionConfig, { enabled: false });
+    this.selection = selection.effectiveConfig as SelectionConfig;
+    this.fibers.push(selection);
     await this.reloadRouter();
   }
 
@@ -238,6 +235,7 @@ export class NativeHarness {
     const candidate = fiber.resolveConfig({ ...policy, stateDir: active.stateDir }) as EffectiveRouterConfig;
     assert.equal(candidate.stateDir, active.stateDir, 'This helper only commits live policy fields');
     updateVolatile(active.routing, candidate.routing);
+    fiber.ctx.emit('loader/volatile-update', [['routing']]);
     assert.equal(fiber.effectiveConfig, active, 'Live updates retain the native effective config references');
   }
 
@@ -298,10 +296,13 @@ export class NativeHarness {
 
   status(agent: Agent) { return this.tool<RouterStatus>(agent, 'team_route_status'); }
 
-  authorize(agent: Agent, models = ['strong', 'fast', 'review']) {
-    agent.session.append('subagent/model-selection-policy', {
-      allowedModels: models.map(model => ({ provider: 'offline', model })),
-    });
+  setRoutes(routes: {provider:string;model:string}[] | undefined) {
+    updateVolatile(this.selection.allowedModels, createVolatile(routes ?? []));
+    updateVolatile(this.selection.enabled, createVolatile(routes !== undefined));
+  }
+
+  authorize(_agent: Agent, models = ['strong', 'fast', 'review']) {
+    this.setRoutes(models.map(model => ({provider:'offline', model})));
   }
 
   delegate(lead: Agent, category = 'unspecified', name = 'routed-worker', prompt = 'Produce evidence for this task.') {

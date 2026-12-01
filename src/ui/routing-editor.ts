@@ -317,7 +317,7 @@ export class RoutingEditor {
       if (this.state.saving) return;
       if (!this.state.dirty) this.accept();
       else {
-        const stale = form.getSnapshot().revision !== this.state.revision;
+        const stale = this.baselineChanged(form.getSnapshot());
         this.publish({ ...this.state, stale });
       }
     });
@@ -352,6 +352,12 @@ export class RoutingEditor {
         if (entry.binding.mode === 'explicit') this.explicitTargets.set(entry.id, structuredClone(entry.binding));
       }
     }
+  }
+
+  private baselineChanged(host: RoutingFormSnapshot): boolean {
+    if (!host.value || host.status !== 'ready' || host.revision !== this.state.revision) return true;
+    try { return routingConfigFingerprint(routingFormConfig(host.value)) !== this.savedFingerprint; }
+    catch { return true; }
   }
 
   private computeDirty(draft: RoutingDraft): boolean {
@@ -392,7 +398,7 @@ export class RoutingEditor {
   edit(draft: RoutingDraft, revision = this.state.revision): void {
     const host = this.form.getSnapshot();
     if (this.disposed || this.state.saving || host.status !== 'ready' || !host.writable) return;
-    const stale = host.revision !== revision;
+    const stale = host.revision !== revision || this.baselineChanged(host);
     const cloned = structuredClone(draft);
     this.remember(cloned);
     this.publish({
@@ -551,7 +557,7 @@ export class RoutingEditor {
     const host = this.form.getSnapshot();
     if (this.disposed || state.saving || !state.draft || state.revision === undefined
       || host.status !== 'ready' || !host.writable) return false;
-    if (state.stale || host.revision !== state.revision) {
+    if (state.stale || this.baselineChanged(host)) {
       this.publish({ ...state, stale: true, error: { kind: 'refused', detail: '' } });
       return false;
     }

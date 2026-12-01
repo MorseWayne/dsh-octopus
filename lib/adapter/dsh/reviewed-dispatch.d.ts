@@ -32,7 +32,7 @@ export interface ReviewerProbeResult {
     outcome: 'approved' | 'abstained' | 'invalid-response' | 'prepare-failed' | 'stream-failed' | 'cancelled' | 'timeout';
 }
 /** One fixed-data diagnostic, not dispatch, authorization, transport attestation or an agent tool.
- * The host action must authorize and check the exact route before calling. rc.5 exposes no
+ * The host action must authorize and check the exact route before calling. alpha.3 exposes no
  * per-call retry knob; this single prepared stream never enters agent-loop request recovery. */
 export declare function runReviewerProbe(ctx: Pick<Context, 'llm'>, target: Readonly<{
     provider: string;
@@ -44,12 +44,19 @@ export declare class ReviewedDispatcher {
     private readonly ctx;
     private readonly access;
     private readonly coverage;
+    private readonly batchErrorTypes;
     private readonly cards;
     private readonly tickets;
     private readonly lifetime;
     private generation;
+    private readonly registry;
+    private adapterGeneration;
+    private readonly modelGenerations;
+    forget(agent: Agent): void;
+    refresh(agent: Agent): void;
     private readonly parentSteps;
     constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage, cards?: readonly ModelEvidence[]);
+    private partialBatch;
     assertCoverage(agent: Agent, provider: string): void;
     install(): void;
     private rawName;
@@ -61,10 +68,14 @@ export declare class ReviewedDispatcher {
             reasoningEffort?: string;
         };
         check: () => void;
+        entering: () => void;
+        failed: () => void;
     } | undefined;
     guard(exec: Readonly<ToolExecution>): "Invalid reviewed delegation receipt" | "Reviewed policy, authorization, role or runtime changed before dispatch" | "Cannot verify reviewed delegation policy" | "Direct new delegation is blocked by reviewed routing. Use reviewed_subagent; no child was started." | undefined;
     run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
-        activation: import("@deepseek-ai/dsh-util-values").JsonValue;
+        activation: {
+            [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
+        };
         review: {
             mode: string;
             pool: string;

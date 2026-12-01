@@ -1,14 +1,15 @@
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
 import {it} from 'node:test';
 import {join} from 'node:path';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm';
-import {defineTool} from '@deepseek-ai/dsh-tools';
+import {defineTool, ToolBatchExecutionError} from '@deepseek-ai/dsh-tools';
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
 import {NativeHarness, OfflineAdapter, customCategory, safeRouting, route} from './helpers.ts';
 import * as router from '../src/index.ts';
 import { bounded, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
-import {rc5Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
+import {alpha3Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
 import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
 const card={...MODEL_EVIDENCE[0]!,provider:'offline',model:'fast'};
@@ -19,24 +20,24 @@ async function fixture(team:boolean, candidates=[card], grants=['fast'], parentE
   await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
   h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
     // Offline fixture attests only the no-I/O synthetic adapter; use the production backend check and actual handler.
-    const coverage=rc5Coverage(ctx);
+    const coverage=alpha3Coverage(ctx);
     await new router.TeamRouter(ctx,c,{cards:candidates,coverage:{...coverage,
       assertCaller:(_a,p)=>assert.equal(p,'offline'),assertReviewer:p=>assert.equal(p,'offline')}}).start();
   }},{routing:config,stateDir:join(h.directory,'routes')});
   const root=await h.lead('lead',parentEffort); h.authorize(root,grants);
-  const toolSet=await h.ctx.tools.resolve({agent:root,modelSelection:route('strong'),signal:h.signals.signal});
+  const toolStep=ToolStep.capture(h.ctx.tools, root);
   let n=0;
   const exec=async(name:string,args:object, signal=h.signals.signal)=>{
-    const b=await h.ctx.tools.execute({agent:root,toolSet,signal,calls:[{type:'tool-call',name,id:ToolCallId(`offline-reviewed-${++n}`),arguments:JSON.stringify(args)}]});
+    const b=await h.ctx.tools.execute({agent:root,toolStep,signal,calls:[{type:'tool-call',name,id:ToolCallId(`offline-reviewed-${++n}`),arguments:JSON.stringify(args)}]});
     return b.results[0]!.result;
   };
-  return {h,config,root,exec,toolSet, review:(name:string)=>exec(REVIEWED_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'TASK_SENTINEL',description:'SECRET_LABEL',name})};
+  return {h,config,root,exec,toolStep, review:(name:string)=>exec(REVIEWED_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'TASK_SENTINEL',description:'SECRET_LABEL',name})};
  } catch(e) {await h.close();throw e;}
 }
 for(const team of [false,true]) it(`runs an actual reviewed ${team?'Team':'ordinary'} child; singleton review and no raw delegation`,async()=>{
  const {h,root,review,exec}=await fixture(team);
  try {
-  assert.throws(()=>rc5Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
+  assert.throws(()=>alpha3Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
   const denied=await exec('subagent',{prompt:'TASK_SENTINEL',description:'work'}); assert.equal(denied.isError,true);
   const result=await review('checked'); assert.equal(result.isError,false,JSON.stringify(result));
   const calls=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(calls.length,1);assert.equal(calls[0]!.sessionId,undefined);assert.deepEqual(calls[0]!.tools,[]);
@@ -232,7 +233,7 @@ it('sends only the standalone reviewer envelope, even with private root history 
   h.updatePolicy({routing:{...config,custom:[custom]}});
   h.adapter.reviewerReply='{"decision":"abstain"}';
   const denied=await exec(REVIEWED_TOOL,{category:custom.id,depth:'routine',workload:'repository-code',focus:'verification',minContextTokens:100,
-   prompt:'PRIVATE_CHILD_BRIEF',description:'PRIVATE_DESCRIPTION',name:'private-child-name',cwd:'/PRIVATE_WORKDIR'});
+   prompt:'PRIVATE_CHILD_BRIEF',description:'PRIVATE_DESCRIPTION',name:'private-child-name'});
   assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/abstained/);
   assert.ok(h.requests(root).some(r=>JSON.stringify(r.messages).includes('PRIVATE_EARLIER_HISTORY')));
   const calls=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(calls.length,1);
@@ -283,3 +284,24 @@ it('a reviewer deadline rejects before an uncooperative transport returns; a lat
 it('cancellation races a non-cooperating catalog and late results cannot resume dispatch',async()=>{
  const controller=new AbortController();const deferred=Promise.withResolvers<number>();const result=bounded(controller.signal,deferred.promise);controller.abort();await assert.rejects(result,/cancelled|timed out/);deferred.resolve(1);
 });
+
+for (const receipt of ['matching','wrong','missing'] as const) {
+  it(`correlates ${receipt} partial activation receipt and stops after one submission`,async t=>{
+    const {h, review}=await fixture(false);
+    t.after(()=>h.close());
+    const execute=h.ctx.tools.execute.bind(h.ctx.tools);
+    let submitted=0;
+    t.mock.method(h.ctx.tools,'execute', async input=>{
+      const batch=await execute(input);
+      if(input.calls[0]?.name!=='subagent') return batch;
+      submitted++;
+      const results=receipt==='matching'?batch.results:receipt==='missing'?[]:batch.results.map(r=>({...r,callId:ToolCallId('other-call')}));
+      throw new ToolBatchExecutionError(new Error('offline batch commit failed'),{...batch,results});
+    });
+    const result=await review('partial');
+    assert.equal(result.isError,true);
+    assert.match(result.error.message,receipt==='matching'?/accepted, but the tool batch failed/:/unconfirmed.*batch failed/);
+    assert.equal(submitted,1);
+    assert.equal(h.created.length,2);
+  });
+}

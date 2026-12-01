@@ -67,7 +67,7 @@ export const ModelPicker = React.memo(function ModelPicker({ t, catalog, status,
   const trigger = React.useRef<HTMLButtonElement | null>(null);
   const popup = React.useRef<HTMLDivElement>(null);
   const input = React.useRef<HTMLInputElement>(null);
-  const focusMore = React.useRef<number>();
+  const focusMore = React.useRef<number | undefined>(undefined);
   const triggerRef = React.useCallback((node: HTMLButtonElement | null) => { trigger.current = node; register(node); }, [register]);
   const visible = open && !disabled;
   const close = React.useCallback(() => {

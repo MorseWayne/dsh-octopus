@@ -136,6 +136,15 @@ export declare const en: {
     fieldName: string;
     fieldPurpose: string;
     fieldAvoid: string;
+    changeLegacyMode: string;
+    discardChanges: string;
+    reviewerMissing: string;
+    reviewerUnsupported: string;
+    reviewIdentityUnknown: string;
+    checkingConnection: string;
+    legacyMode: string;
+    savedReviewer: string;
+    sampleTask: string;
     selectionTitle: string;
     currentSelection: string;
     selectionFixed: string;

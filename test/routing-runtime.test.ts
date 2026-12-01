@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import { authorizationProjection, assertAuthorizedRoute } from '../src/adapter/dsh/authorization.ts';
+import { liveAuthorization, assertAuthorizedRoute } from '../src/adapter/dsh/authorization.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import { NativeHarness, customCategory, explicitTarget, safeRouting } from './helpers.ts';
 
@@ -15,17 +14,17 @@ test('unrecorded authorization only allows the exact parent pair; explicit polic
   assert.throws(() => assertAuthorizedRoute([], pair('a'), pair('a')), /not authorized/);
 });
 
-test('durable projection folds only the first policy and validates and detaches its contents', () => {
-  const type = 'subagent/model-selection-policy';
-  const event = (allowedModels: unknown) => ({ type, data: { allowedModels } }) as unknown as SessionEvent;
-  const entries = [pair('a')];
-  const first = authorizationProjection.apply(null, event(entries));
-  entries[0]!.model = 'modified';
-  assert.deepEqual(first, [pair('a')]);
-  assert.equal(authorizationProjection.apply(first, event([pair('b')])), first);
-  assert.equal(authorizationProjection.apply(null, { type: 'irrelevant', data: {} } as unknown as SessionEvent), null);
-  for (const invalid of [null, [], [{ model: 'a' }], [pair('a'), pair('a')], [{ ...pair('x'), extra: true }]]) {
-    assert.throws(() => authorizationProjection.apply(null, event(invalid)));
+test('live host settings are detached, validated on read, and immediately reflect replacement', async t => {
+  const h = await NativeHarness.create(); t.after(() => h.close());
+  assert.equal(liveAuthorization(h.ctx), null);
+  h.setRoutes([pair('a')]);
+  const first = liveAuthorization(h.ctx);
+  h.setRoutes([pair('b')]);
+  assert.deepEqual(first,[pair('a')]);
+  assert.deepEqual(liveAuthorization(h.ctx),[pair('b')]);
+  for (const invalid of [[], [{ model:'a' }], [pair('a'),pair('a')]]) {
+    h.setRoutes(invalid as never);
+    assert.throws(() => liveAuthorization(h.ctx), {code:'INVALID_MODEL_SELECTION_SETTINGS'});
   }
 });
 

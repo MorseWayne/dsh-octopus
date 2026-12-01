@@ -77,12 +77,12 @@ const hostRequire = process.env.DSH_INSTALL_DIR ? createRequire(join(process.env
 let installed: { Context: typeof Context; HostConnectionService: new (...args: any[]) => any; PiAiAdapter: new (...args: any[]) => any } | undefined;
 try {
   const connection = '@deepseek-ai/dsh-client-connection', api = '@deepseek-ai/dsh-llm-pi-ai';
-  if (hostRequire(`${connection}/package.json`).version === '0.2.2-rc.5' && hostRequire(`${api}/package.json`).version === '0.2.2-rc.5') {
+  if (hostRequire(`${connection}/package.json`).version === '0.2.3-alpha.3' && hostRequire(`${api}/package.json`).version === '0.2.3-alpha.3') {
     installed = { ...hostRequire('@deepseek-ai/cordis'), ...hostRequire(connection), ...hostRequire(api) };
   }
-} catch { /* These exact rc.5 packages are optional outside the real Host installation. */ }
+} catch { /* These exact alpha.3 packages are optional outside the real Host installation. */ }
 
-test('rc.5 owner boundary protects a live preflight and a busy root is observed without session contents or model I/O', { skip: installed === undefined }, async () => {
+test('alpha.3 owner boundary protects a live preflight and a busy root is observed without session contents or model I/O', { skip: installed === undefined }, async () => {
   const { Context, HostConnectionService, PiAiAdapter } = installed!;
   const ctx = new Context();
   let connection: InstanceType<typeof HostConnectionService>;
@@ -90,7 +90,8 @@ test('rc.5 owner boundary protects a live preflight and a busy root is observed 
   let observed = 0;
   const api = new PiAiAdapter({ profiles() { assert.fail('adapter methods must not run'); } });
   try {
-    await ctx.plugin(child => {
+    await ctx.plugin(hostRequire('@deepseek-ai/dsh-client-connection').ConnectionAuthentication);
+    await ctx.plugin({ inject: ['connection.authentication'], apply(child) {
       child.provide('llm', {
         listProviders: () => [{ id: 'api' }], registration: () => ({ adapter: api }),
         listModels: () => assert.fail('preflight is not a catalog probe'), prepareCall: () => assert.fail('no model request permitted'),
@@ -102,9 +103,9 @@ test('rc.5 owner boundary protects a live preflight and a busy root is observed 
           get events() { return assert.fail('preflight may not read the session journal'); },
         } }]; },
       } as never);
-      child.provide('tools', { selectExecutor: () => ({}) } as never);
-      connection = new HostConnectionService(child, [], { isAuthenticated: () => false, authenticateApi: () => undefined });
-    });
+      child.provide('tools', { selectRoot: () => ({}) } as never);
+      connection = new HostConnectionService(child, []);
+    }});
     await ctx.plugin({ inject: ['llm', 'agents', 'tools'], apply: installActivationPreflight });
     const fetch = connection!.createSharedFetchHandler('/api').fetch;
     assert.equal(connection!.admit({ headers: { host: 'localhost' } }).rejection, 401);

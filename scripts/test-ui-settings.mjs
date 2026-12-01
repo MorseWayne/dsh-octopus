@@ -29,6 +29,7 @@ const dsh = await executable(['dsh']);
 const cli = process.env.DSH_INSTALL_DIR || (dsh && dirname(dirname(await realpath(dsh))));
 assert(cli, 'No installed DSH found; point DSH_INSTALL_DIR to the @deepseek-ai/dsh package');
 const fromDsh = createRequire(join(resolve(cli), 'package.json'));
+assert.equal(fromDsh('./package.json').version, '0.2.3-alpha.3', 'Expected the alpha.3 Web host');
 const frontend = dirname(fromDsh.resolve('@deepseek-ai/dsh-web-frontend/package.json'));
 const assets = join(frontend, 'dist', 'assets');
 const themes = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-theme/package.json'));
@@ -63,7 +64,8 @@ const react = (await build({
     build.onResolve({ filter: /.*/ }, ({ path, importer }) => {
       const id = path.startsWith('./') ? posix.join(posix.dirname(importer), path)
         : ['react', 'react-dom', 'scheduler'].includes(path) ? `${path}/index.js` : `${path}.js`;
-      return modules.has(id) ? { path: id, namespace: 'dsh-react' } : undefined;
+      assert(modules.has(id), 'Missing module from the host renderer: ' + id);
+      return {path:id, namespace:'dsh-react'};
     });
     build.onLoad({ filter: /.*/, namespace: 'dsh-react' }, ({ path }) => ({ contents: modules.get(path), loader: 'js' }));
   } }],
@@ -122,6 +124,7 @@ try {
     { scenario: 'desktop', window: '960,850' },
     { scenario: 'medium', window: '960,850' },
     { scenario: 'narrow', window: '960,920' },
+    { scenario: 'paired', window: '960,900' },
     { scenario: 'legacy', window: '960,850' },
     ...(!previews ? [] : [
       { scenario: 'atlas-preview', window: '1300,1220', png: join(previews, 'atlas-preview.png') },
@@ -157,6 +160,8 @@ try {
       continue;
     }
     const report = JSON.parse(Buffer.from(data, 'hex').toString());
+    assert.match(report.react ?? '', /^19\.3\./, 'Expected shared React 19.3');
+    assert.equal(report.renderer, report.react, 'Expected matching host ReactDOM renderer');
     if (!report.ok) failed = true;
     console[report.ok ? 'log' : 'error'](`${scenario}: ${report.ok ? 'PASS' : 'FAIL'} (React ${report.react}, viewport ${report.viewport})`);
     for (const step of report.steps) console.log(`  ${step}`);

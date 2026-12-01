@@ -22,7 +22,6 @@ export declare class TeamRouter {
     private readonly ownedTeamTools;
     private readonly registrations;
     private readonly active;
-    private authorization;
     private stopped;
     private readonly reviewed;
     private readonly ctx;

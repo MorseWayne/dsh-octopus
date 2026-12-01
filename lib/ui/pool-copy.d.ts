@@ -1,4 +1,13 @@
 export declare const poolEn: {
+    changeLegacyMode: string;
+    discardChanges: string;
+    reviewerMissing: string;
+    reviewerUnsupported: string;
+    reviewIdentityUnknown: string;
+    checkingConnection: string;
+    legacyMode: string;
+    savedReviewer: string;
+    sampleTask: string;
     selectionTitle: string;
     currentSelection: string;
     selectionFixed: string;
