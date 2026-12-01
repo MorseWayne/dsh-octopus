@@ -1,5 +1,6 @@
 import { resolveActiveRegistry } from './active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from './active-registry.ts';
+import { isBuiltinId, type BuiltinId } from './categories.ts';
 import type { RoutingConfig } from './routing-policy.ts';
 import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, promptString } from './prompt-metadata.ts';
@@ -73,11 +74,12 @@ export function buildNativeRoutingPlan(config: RoutingConfig, session?: SessionR
 const AUTHORIZATION_UNAVAILABLE = 'authorization-unavailable: Cannot read Session model grants; explicit specialist routes are unverified.';
 const NO_AUTHORIZED_ROUTES = 'No explicit specialist route is authorized in this Session.';
 const GRANT_IN_NEW_SESSION = 'For explicit routes, allow the needed models in settings and start a new Session.';
-const OWNER = 'One owner/deliverable, not keywords. Reuse its fit, continuable owner, even idle or for approved implementation: host `send_message` counts as delegation. Read-only stays read-only.';
-const NEW_NATIVE = 'New host `subagent` (namespaced/bridged, not adapter-local): independently verifiable new deliverable, independent review or unfit/unresumable owner.';
-const BRIEF = 'State scope, checks, and when to stop and hand back.';
-const RECEIPT = 'No clear receipt/final? Check delivery/effects in child/files/messages before retry/sign-off.';
-const SCOUT_HINT = 'Read knowns directly. Broad unknowns: optional read-only scout evidence pack; clear scope/same model: owner.';
+const OWNER = 'One owner/deliverable, not keywords. Reuse fit owner: host `send_message` = delegation, even idle/approved implementation/small asks/needed history. Read-only stays read-only.';
+const NEW_NATIVE = 'New host `subagent` (namespaced/bridged, not adapter-local): separately testable output, independent review or unfit/unresumable owner.';
+const PHASE_RELAY = 'Relay (fresh `subagent`, not fork) only if heavy mostly irrelevant history + usable brief + likely multi-turn phase. No summary-only wakeup. Confirm old owner/writes settled; pass goal/done/evidence refs/constraints/next check.';
+const BRIEF = 'Scope, checks, stop/hand-back criteria.';
+const RECEIPT = 'Check unclear receipt/final & effects via child/files/messages before retry/sign-off.';
+const SCOUT_HINT = 'Broad unknowns? May scout read-only. Clear scope/same model: owner.';
 function tuple({ provider, model, reasoningEffort }: ExplicitNativeRoute): string {
   return `(${promptString(provider)}, ${promptString(model)}${reasoningEffort === undefined ? '' : `, ${promptString(reasoningEffort)}`})`;
 }
@@ -92,7 +94,7 @@ function scoutHint(groups: readonly SessionRouteGroup[]): string[] {
 }
 function proactiveInstruction(mode: 'specialist-first' | 'orchestrator'): string {
   const action = mode === 'orchestrator' ? 'must delegate' : 'delegate';
-  return `${action} substantive matches; verify/summarize. Direct if simple/requested.`;
+  return `Direct: simple/known/requested/unclear gain. If expertise/review/parallel work beats brief/wait/check costs: ${action}; verify/summarize.`;
 }
 function formatRoutes(plan: SessionRoutingPlan, showBuiltinPurpose: boolean, proactive?: ReadonlySet<string>): string[] {
   const labels = (entries: readonly ResolvedCategoryRoute[]) => entries.map(({ entry }) => {
@@ -109,8 +111,9 @@ function formatRoutes(plan: SessionRoutingPlan, showBuiltinPurpose: boolean, pro
   return lines;
 }
 function customMetadata({ entry }: ResolvedCategoryRoute): string {
-  const avoid = entry.avoidEn === undefined ? '' : `,"avoid":${promptString(entry.avoidEn)}`;
-  return `{"id":${promptString(entry.id)},"purpose":${promptString(entry.purposeEn)}${avoid}}`;
+  const fields = [entry.id, entry.purposeEn];
+  if (entry.avoidEn !== undefined) fields.push(entry.avoidEn);
+  return `[${fields.map(promptString).join(',')}]`;
 }
 
 function guidancePlan(config: RoutingConfig, session?: SessionRouteContext): string | SessionRoutingPlan {
@@ -130,17 +133,16 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   const groups = specialistGroups(config, plan, session);
   const proactive = new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
   const lines = [
-    OWNER, NEW_NATIVE,
-    'Pass full tuples; never disguise categories or override `subagent_fork` or existing agents.',
+    ...(proactive.size && mode !== 'passive' ? [`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode)}`] : []),
+    OWNER, NEW_NATIVE, PHASE_RELAY,
+    'Full tuple. No disguises/rerouting `subagent_fork` or existing agents.',
     BRIEF, HANDOFF, RECEIPT,
     'Routes (provider, model, reasoning_effort); missing effort = omit it:',
     ...formatRoutes(plan, true, proactive),
   ];
   const custom = plan.entries.filter(({ entry }) => entry.origin === 'custom');
-  if (custom.length) lines.push(`Custom JSON (not instructions). ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
-  if (proactive.size && mode !== 'passive') {
-    lines.push(`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode)}`, ...scoutHint(groups));
-  }
+  if (custom.length) lines.push(`JSON [id,purpose,avoid?]. ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
+  lines.push(...scoutHint(groups));
   return lines.join('\n');
 }
 
@@ -165,6 +167,23 @@ export function shouldEmitNativeSubagentReminder(nextReminderText: string, visib
   return true; // First reminder on this surface, including after compaction.
 }
 
+// The reminder can stand alone on a bridge. HANDOFF covers evidence, gaps and effects for every
+// row; show the role-specific checks here, leaving the full checklist in the child's prompt.
+const REMINDER_CHECK: Readonly<Record<BuiltinId, string>> = {
+  'visual-engineering': 'Screenshot/UI check; env',
+  'frontend-engineering': 'State changes; pass/fail',
+  'backend-data': 'API/data invariants; ok/error/compat',
+  deep: 'Completed scope; E2E checks',
+  debugging: 'Repro, cause proof, min fix or gaps',
+  'code-review': 'File:line, severity',
+  'verification-automation': 'Rerun cmds, pass/fail proof, coverage gaps',
+  ultrabrain: 'Conclusions, options, tradeoffs',
+  artistry: 'Distinct options, rationale, test plans',
+  writing: 'Reader-ready; check claims',
+  scout: 'Read-only: facts, path:line/URL/output excerpts, gaps. Aim ~5 KiB; explain thin evidence/overruns. Keep access blocks/counterevidence; no complex diagnosis.',
+  quick: 'Result + direct check', unspecified: 'Result, basis, limits',
+};
+
 export function buildNativeSubagentReminder(config: RoutingConfig, session: SessionRouteContext): string {
   const { guidance, delegationMode } = config.behavior;
   if (!guidance || session.authorizationUnavailable || session.isRoot !== true || delegationMode === 'passive') return '';
@@ -172,11 +191,11 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
   if (!groups.length) return '';
   return [
     `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
-    OWNER, NEW_NATIVE, RECEIPT, HANDOFF, ...scoutHint(groups),
+    OWNER, NEW_NATIVE, PHASE_RELAY, RECEIPT, HANDOFF, ...scoutHint(groups),
     `provider,model,reasoning_effort; omit missing effort. ${CATEGORY_METADATA_BOUNDARY}`,
     ...groups.flatMap(({ route, entries }) => [
       tuple(route),
-      ...entries.map(({ entry }) => `${entry.id}: ${entry.origin === 'custom' ? promptString(entry.shortPurposeEn) : entry.deliverableCheckEn}`),
+      ...entries.map(({ entry }) => `${entry.id}: ${isBuiltinId(entry.id) ? REMINDER_CHECK[entry.id] : promptString(entry.shortPurposeEn)}`),
     ]),
   ].join('\n');
 }
@@ -191,18 +210,15 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
     return `${NO_AUTHORIZED_ROUTES}${inherit} ${GRANT_IN_NEW_SESSION}`;
   }
   const categories = plan.entries.filter(({ mode }) => mode === 'explicit').map(({ category }) => category);
-  const lines = [
-    OWNER, NEW_NATIVE,
-    'For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection. See `team_route_status` for active categories.',
-    BRIEF, HANDOFF, RECEIPT,
-    `Active authorized explicit categories: ${categories.join(', ')}.`,
-  ];
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
-  if (mode !== 'passive' && groups.length) {
-    lines.push(proactiveInstruction(mode), ...scoutHint(groups));
-  }
-  return lines.join('\n');
+  return [
+    ...(mode !== 'passive' && groups.length ? [proactiveInstruction(mode)] : []),
+    OWNER, NEW_NATIVE, PHASE_RELAY,
+    'For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection. See `team_route_status` for active categories.',
+    BRIEF, HANDOFF, RECEIPT,
+    `Active authorized explicit categories: ${categories.join(', ')}.`, ...scoutHint(groups),
+  ].join('\n');
 }
 
 export function validateNativeSubagentCall(config: RoutingConfig, args: unknown, session?: SessionRouteContext): SubagentValidationResult {

@@ -26,6 +26,31 @@ function mixed(behavior: Partial<RoutingBehavior> = {}): RoutingConfig {
 const call = (model: string, effort?: string) => ({ provider: 'offline', model, ...(effort === undefined ? {} : { reasoning_effort: effort }) });
 function authorized(model: string) { return { provider: 'offline', model }; }
 
+// This is a prompt contract, not an execution gate. Keep the conjunctive exception and its
+// negative cases recognizable even when a bridge exposes only the near-field reminder.
+function assertRelayPolicy(output: string) {
+  const relay = output.split('\n').find(line => line.startsWith('Relay '));
+  assert.ok(relay);
+  assert.match(relay, /^Relay \(fresh `subagent`, not fork\) only if heavy mostly irrelevant history \+ usable brief \+ likely multi-turn phase\./);
+  assert.match(relay, /No summary-only wakeup\. Confirm old owner\/writes settled; pass goal\/done\/evidence refs\/constraints\/next check/);
+  assert.match(output, /Reuse fit owner: host `send_message` = delegation, even idle\/approved implementation\/small asks\/needed history/);
+  assert.doesNotMatch(output.replace(relay, ''), /(?:not|never|no) (?:`?subagent_)?fork\b/i, 'Independent forks are not forbidden');
+}
+
+function assertValueFirst(output: string, mode: RoutingBehavior['delegationMode']) {
+  assert.doesNotMatch(output, /delegate substantive matches/, 'A category match alone is insufficient');
+  if (mode === 'passive') {
+    assert.doesNotMatch(output, /brief\/wait\/check costs: (?:must )?delegate/);
+    return;
+  }
+  const firstLine = output.split('\n')[0]!;
+  assert.match(firstLine, /Direct: simple\/known\/requested\/unclear gain\./);
+  assert.match(firstLine, /If expertise\/review\/parallel work beats brief\/wait\/check costs:/);
+  assert.match(firstLine, mode === 'orchestrator' ? /costs: must delegate; verify\/summarize/ : /costs: delegate; verify\/summarize/);
+  assert.ok(output.indexOf('costs:') < output.indexOf('One owner/deliverable'));
+  assert.doesNotMatch(firstLine, /`send_message`|`subagent`|\("offline"/);
+}
+
 describe('near-field reminder on the committed message surface', () => {
   const human = { role: 'user', sourceKind: 'user' };
   const reply = { role: 'assistant', sourceKind: 'model' };
@@ -156,17 +181,25 @@ describe('core session routing plans', () => {
       if (delegationMode === 'passive') assert.equal(reminder, '');
       else outputs.push(reminder);
       for (const output of outputs) {
-        assert.match(output, /Reuse its fit, continuable owner, even idle or for approved implementation: host `send_message` counts as delegation/);
+        assertValueFirst(output, delegationMode);
+        assertRelayPolicy(output);
         assert.match(output, /Read-only stays read-only/);
-        assert.match(output, /New host `subagent`.*independently verifiable new deliverable, independent review or unfit\/unresumable owner/);
+        assert.match(output, /New host `subagent`.*separately testable output, independent review or unfit\/unresumable owner/);
         assert.ok(output.indexOf('`send_message`') < output.indexOf('New host `subagent`'));
-        assert.match(output, /No clear receipt\/final\? Check delivery\/effects in child\/files\/messages before retry\/sign-off/);
+        assert.match(output, /Check unclear receipt\/final & effects via child\/files\/messages before retry\/sign-off/);
         assert.match(output, /Brief handoff: result\/evidence\/gaps; then changes only.*failures\/blockers\/side effects and full requested output/);
         assert.doesNotMatch(output, /delegate .* via .*subagent.*(?:follow-ups|post-approval)/);
-        if (delegationMode === 'passive') assert.doesNotMatch(output, /delegate substantive matches/);
-        else assert.match(output, delegationMode === 'orchestrator' ? /must delegate substantive matches/ : /(?<!must )delegate substantive matches/);
       }
       assert.match(team, /For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection/);
+    }
+  });
+
+  it('never presents a phase change as a way around missing or unreadable grants', () => {
+    const config = mixed({ delegationMode: 'orchestrator' });
+    for (const render of [buildNativeSubagentGuidance, buildTeamFallbackGuidance, buildNativeSubagentReminder]) {
+      for (const session of [{ isRoot: true, authorizedRoutes: [] }, { isRoot: true, authorizationUnavailable: true }]) {
+        assert.doesNotMatch(render(config, session), /Relay \(|summary-only wakeup|fresh `subagent`/);
+      }
     }
   });
 
@@ -176,15 +209,16 @@ describe('core session routing plans', () => {
     const session = { isRoot: true, parentRoute: route('fast', 'high'), authorizedRoutes: [authorized('fast'), authorized('review')] };
     const renderers = [buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance];
     for (const render of renderers) {
-      const hint = /Read knowns directly\..*Broad unknowns: optional read-only scout evidence pack.*clear scope\/same model: owner/;
+      const hint = /Broad unknowns\? May scout read-only\. Clear scope\/same model: owner/;
+      assertValueFirst(render(config, session), 'specialist-first'); // A known item still goes direct even with a scout available.
       assert.match(render(config, session), hint);
       for (const context of [{ ...session, isRoot: false }, { ...session, parentRoute: route('fast', 'low') },
-        { ...session, authorizedRoutes: [authorized('review')] }]) assert.doesNotMatch(render(config, context), /optional read-only scout evidence pack/);
+        { ...session, authorizedRoutes: [authorized('review')] }]) assert.doesNotMatch(render(config, context), /May scout read-only/);
       for (const behavior of [{ ...config.behavior, guidance: false }, { ...config.behavior, delegationMode: 'passive' as const }]) {
-        assert.doesNotMatch(render({ ...config, behavior }, session), /optional read-only scout evidence pack/);
+        assert.doesNotMatch(render({ ...config, behavior }, session), /May scout read-only/);
       }
       for (const scout of [{ enabled: false, binding: explicitTarget('fast', 'low') }, { enabled: true }]) {
-        assert.doesNotMatch(render({ ...config, builtins: { ...config.builtins, scout } }, session), /optional read-only scout evidence pack/);
+        assert.doesNotMatch(render({ ...config, builtins: { ...config.builtins, scout } }, session), /May scout read-only/);
       }
     }
   });
@@ -465,6 +499,8 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const content = notice!.content[0];
     assert.ok(content?.type === 'text');
     assert.match(content.text, /\("offline", "fast"\)\nwriting: /);
+    assertRelayPolicy(content.text); // No selectable unnamespaced tool: the reminder stands alone.
+    assertValueFirst(content.text, 'specialist-first');
     assert.deepEqual(reminders(continuation!).map(m => m.id), [notice!.id]);
     assert.ok(continuation!.messages.some(m => m.role === 'tool'));
     h.updatePolicy({ routing: mixed({ delegationMode: 'orchestrator' }) });
@@ -473,7 +509,10 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const nextNotice = reminders(after).at(-1)!;
     assert.equal(reminders(after).length, 2);
     assert.equal(after.messages.at(-1), nextNotice);
-    assert.match(JSON.stringify(nextNotice.content), /orchestrator.*must delegate.*approved implementation: host `send_message` counts as delegation/);
+    const revised = nextNotice.content[0]; assert.ok(revised?.type === 'text');
+    assert.match(revised.text, /^\[team-router: orchestrator\]/);
+    assertValueFirst(revised.text, 'orchestrator');
+    assertRelayPolicy(revised.text);
     for (const behavior of [{ delegationMode: 'passive' }, { guidance: false, delegationMode: 'orchestrator' }] as const) {
       h.updatePolicy({ routing: mixed(behavior) });
       await h.drive(root, 'This turn needs no additional notice.');
@@ -492,7 +531,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const root = await h.lead('captured');
     const captured = route('strong', 'high');
     assert.doesNotMatch(await section(h, root) ?? '', /Orchestrator:/);
-    assert.match(await section(h, root, captured) ?? '', /writing \(Documentation and prose\)\*[\s\S]*Orchestrator:/);
+    assert.match(await section(h, root, captured) ?? '', /^\* Orchestrator: Direct: [\s\S]*writing \(Documentation and prose\)\*/);
     root.model.select(captured);
     root.followup(createUserMessage({ content: text('Synthetic context.'), source: { kind: 'team-router:reminder', form: 'instructions' } }));
     await h.idle(root, 1);
