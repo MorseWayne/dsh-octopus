@@ -6,6 +6,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
     assertParentTransport(provider: string): void;
+    assertNativeExecutor(agent: Agent): void;
     assertCaller(agent: Agent, provider: string): void;
     assertReviewer(provider: string): void;
     assertBackend(agent: Agent, native: ToolDefinition | undefined, team: boolean): void;

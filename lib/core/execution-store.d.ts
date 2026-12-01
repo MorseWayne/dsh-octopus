@@ -11,6 +11,7 @@ declare const recordSchema: z.ZodObject<{
         default: "default";
         category: "category";
         "automatic-pool": "automatic-pool";
+        "smart-pool": "smart-pool";
     }>;
     policyDigest: z.ZodString;
     target: z.ZodPipe<z.ZodUnknown, z.ZodTransform<{

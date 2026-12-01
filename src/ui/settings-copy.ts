@@ -1,14 +1,16 @@
+import {poolEn,poolZh} from './pool-copy.ts';
 import {smartEn,smartZh} from './smart-copy.ts';
 export const NS = 'teamRouter';
 
 export const en = {
-  ...smartEn,
+  ...smartEn, ...poolEn,
+  draftBindings: 'After saving: {state}. Until then the saved rules still apply.',
   language: 'en', title: 'Team task routing',
   description: 'Choose how the assistant delegates tasks and which models each active category uses.',
   reviewTitle: 'Review every new delegation', reviewSelect: 'Reviewer model', reviewOff: 'Choose a reviewer',
   reviewHint: 'Choose a small API model to authorize one potentially billable review per new delegation. Only task attributes and evidence leave for review, not the brief or history. Profile-wide: affects all root sessions. Test in a separate profile, not your mixed ACP Web profile. Start a fresh idle root with a verified native executor and stable API parent. Unsupported parents cannot run even ordinary steps. In-flight work and provider-local tools are not retroactively intercepted.',
   reviewAuthorize: 'Authorize this reviewer', reviewDisable: 'Disable review', reviewPolicy: 'Among similarly qualified models', reviewBalanced: 'Balanced (cost, then time)', reviewQuality: 'Highest task quality', reviewCost: 'Lower cost', reviewSpeed: 'Shorter time',
-  behaviorTitle: 'Delegation and validation', delegationMode: 'Delegation mode',
+  behaviorTitle: 'How the lead shares work', delegationMode: 'Delegation mode',
   delegationPassive: 'Passive', delegationPassiveNote: 'Apply routing only when the assistant chooses to delegate.',
   delegationSpecialistFirst: 'Specialist-first', delegationSpecialistNote: 'Proactively delegate specialist work; handle small tasks directly.',
   delegationOrchestrator: 'Lead coordinator', delegationOrchestratorNote: 'The lead scopes and verifies while subagents run matching work; does not switch the lead model or enable team boards.',
@@ -72,13 +74,14 @@ type Key = keyof typeof en;
 export type Translate = (key: Key, params?: Record<string, string | number>) => string;
 
 export const zh: Record<Key, string> = {
-  ...smartZh,
+  ...smartZh, ...poolZh,
+  draftBindings: '保存后：{state}。保存前仍沿用原规则。',
   language: 'zh', title: '团队任务路由',
   description: '设置主助手的委派方式，以及各个已启用类别使用的模型。',
   reviewTitle: '每次新建委派都要复核', reviewSelect: '裁判模型', reviewOff: '请选择裁判模型',
   reviewHint: '选择小型 API 模型并授权。每次新委派可产生一次裁判费用；只发送任务属性与证据，不发送任务正文或历史。影响此 profile 的所有根会话。请在独立 profile、全新空闲根会话验证；不要在混用 ACP 的日常 Web profile 启用。保持原生执行器和纯 API 主模型稳定；不支持的主模型连普通步骤也会停止。不会回溯拦截在途请求或供应商本机工具。',
   reviewAuthorize: '授权这个裁判', reviewDisable: '关闭复核', reviewPolicy: '任务能力接近时优先', reviewBalanced: '均衡（先省钱，再省时）', reviewQuality: '最高任务质量', reviewCost: '省钱', reviewSpeed: '省时',
-  behaviorTitle: '委派与校验', delegationMode: '委派模式',
+  behaviorTitle: '主助手的分工习惯', delegationMode: '委派模式',
   delegationPassive: '被动路由', delegationPassiveNote: '仅在主助手主动调用子智能体时应用路由。',
   delegationSpecialistFirst: '专长优先', delegationSpecialistNote: '主动委派专长任务，简单任务由主助手处理。',
   delegationOrchestrator: '主助手统筹', delegationOrchestratorNote: '主助手负责分工和验收，匹配工作交给子助手；不会自动切换主助手模型，也不自动开启团队看板。',

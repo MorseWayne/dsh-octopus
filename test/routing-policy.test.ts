@@ -4,7 +4,7 @@ import {
   BUILTINS, BUILTIN_GROUPS, BUILTIN_IDS, BUILTIN_LIST, CLASSIC7_IDS, CUSTOM_CATEGORY_TEMPLATES,
   CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, generateCustomCategoryId, getBuiltinCategory, isBuiltinId,
 } from '../src/core/categories.ts';
-import { createDefaultRoutingConfig, parseBinding, parseRoutingConfig, parseTarget, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { candidateSelected, createDefaultRoutingConfig, parseBinding, parseRoutingConfig, parseTarget, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import type { CustomCategory } from '../src/core/routing-policy.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 
@@ -62,6 +62,34 @@ it('generates ASCII slugs with deterministic fallback, collisions and length bou
 });
 
 describe('V3 strict parsing and fingerprint', () => {
+  it('accepts a bounded detached set of exact candidate rows; absence, empty and effort pins have distinct digests', () => {
+    const base = createDefaultRoutingConfig();
+    const a = {provider:'p',model:'m'}, b = {provider:'another',model:'m',effort:'high'};
+    const fp = (candidatePool: unknown) => routingConfigFingerprint({...base,candidatePool});
+    assert.equal(fp(undefined), routingConfigFingerprint(base));
+    assert.notEqual(fp([]), fp(undefined));
+    assert.notEqual(fp([a]), fp([{...a,effort:'high'}]));
+    assert.equal(fp([a,b]), fp([b,a]));
+    const versioned = {provider:'channel+dev',model:'模型@2026+east',effort:'h+'};
+    const versionedPool = parseRoutingConfig({...base,candidatePool:[versioned]}).candidatePool;
+    assert.deepEqual(versionedPool,[versioned]);
+    assert.equal(candidateSelected(versionedPool,versioned), true);
+    assert.equal(candidateSelected(versionedPool,{...versioned,provider:'channel@dev'}), false);
+    assert.equal(candidateSelected(versionedPool,{...versioned,model:'模型@2026+East'}), false);
+    const parsed = parseRoutingConfig({...base,candidatePool:[a,b]});
+    assert.notStrictEqual(parsed.candidatePool!.find(row => row.provider === 'p'), a);
+    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(parsed)), []);
+    const max = Array.from({length:128}, (_,i)=>({...a,model:`m${i}`}));
+    assert.equal(parseRoutingConfig({...base,candidatePool:max}).candidatePool?.length,128);
+    for (const bad of [null, {}, [...max,a], [a,a], new Array(1), Object.assign([a],{extra:true}),
+      [Object.create(a)], [{...a,reasoningEffort:'high'}], [{...a,provider:'p\n'}], [{...a,provider:'*'}],
+      [{...a,effort:''}], [{...a,provider:' p'}], [{...a,model:'m '}], [{...a,model:'x\u202Ey'}], [{...a,effort:'x'.repeat(49)}], [{...a,model:'x'.repeat(129)}], [{...a,model:undefined}]]) {
+      rejectConfig({...base,candidatePool:bad}, /candidatePool/);
+    }
+    let called=false;
+    rejectConfig({...base,candidatePool:[{provider:'p',get model(){called=true;return 'm';}}]}, /own data/);
+    assert.equal(called,false);
+  });
   it('round-trips the optional reviewed pool overlay without rewriting fixed routes or requesting new grants', () => {
     const reviewed = {mode:'required',priority:'cost',reviewer:{provider:'api',model:'judge',allowScenarioData:true}} as const;
     const fixed = parseRoutingConfig({version:3,defaultTarget:target,builtins:{quick:{binding:{mode:'inherit'}}},custom:[custom()]});

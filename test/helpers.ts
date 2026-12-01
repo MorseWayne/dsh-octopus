@@ -64,12 +64,12 @@ export class OfflineAdapter extends LlmAdapter {
   /** Live capabilities: changing these does not replace the registered adapter. */
   readonly efforts = new Map<string, readonly string[]>();
   private readonly gates: Array<ReturnType<typeof this.makeGate>> = [];
-  private nextToolCall?: { name: string; args: string };
+  private readonly pendingTools = new Map<string,{ name:string; args:string }>();
 
-  /** Exercise the native tool loop once, then return normal completions. */
-  callToolOnNextRequest(name: string, args: Record<string, unknown> = {}) {
-    assert.equal(this.nextToolCall, undefined);
-    this.nextToolCall = { name, args: JSON.stringify(args) };
+  /** Only the addressed session's next conversational stream consumes its scripted call. */
+  callToolOnNextRequest(sessionId:string, name: string, args: Record<string, unknown> = {}) {
+    assert.ok(!this.pendingTools.has(sessionId));
+    this.pendingTools.set(sessionId, { name, args: JSON.stringify(args) });
   }
 
   override async listModels(provider: string) {
@@ -85,13 +85,13 @@ export class OfflineAdapter extends LlmAdapter {
     } };
   }
 
-  private makeGate() {
-    return { started: Promise.withResolvers<GenerateOptions>(), released: Promise.withResolvers<void>() };
+  private makeGate(matches:(options:GenerateOptions)=>boolean) {
+    return { matches, started: Promise.withResolvers<GenerateOptions>(), released: Promise.withResolvers<void>() };
   }
 
   /** Explicit rendezvous for a running-request test; never sleeps or polls. */
-  holdNextRequest() {
-    const gate = this.makeGate();
+  holdNextRequest(matches:(options:GenerateOptions)=>boolean = ()=>true) {
+    const gate = this.makeGate(matches);
     this.gates.push(gate);
     return { started: gate.started.promise, release: () => gate.released.resolve(), fail: (error: Error) => gate.released.reject(error) };
   }
@@ -104,9 +104,11 @@ export class OfflineAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted();
     this.requests.push(options);
-    const toolCall = this.nextToolCall;
-    this.nextToolCall = undefined;
-    const gate = this.gates.shift();
+    const sessionId = options.purpose === undefined ? options.sessionId : undefined;
+    const toolCall = sessionId === undefined ? undefined : this.pendingTools.get(sessionId);
+    if (sessionId !== undefined) this.pendingTools.delete(sessionId);
+    const index=this.gates.findIndex(g=>g.matches(options));
+    const gate=index<0 ? undefined : this.gates.splice(index,1)[0];
     if (gate !== undefined) {
       gate.started.resolve(options);
       const aborted = Promise.withResolvers<never>();
@@ -137,7 +139,7 @@ export interface RouterStatus {
   teamId: string;
   routing: RoutingConfig;
   categories: Array<Pick<ActiveCategory, 'id' | 'origin' | 'group' | 'proactive'> & {
-    name: string; purpose: string; source: ActiveCategory['bindingSource'] | 'automatic-pool'; target: Target | null;
+    name: string; purpose: string; source: ActiveCategory['bindingSource'] | 'automatic-pool' | 'smart-pool'; target: Target | null;
     savedSource?: ActiveCategory['bindingSource']; savedTarget?: Target;
   }>;
   executions: Array<ExecutionRecord & { actualModel: ReturnType<typeof route> | null }>;
@@ -239,11 +241,11 @@ export class NativeHarness {
     assert.equal(fiber.effectiveConfig, active, 'Live updates retain the native effective config references');
   }
 
-  async lead(prefix = 'lead', reasoningEffort?: string) {
+  async lead(prefix = 'lead', reasoningEffort?: string, provider = 'offline') {
     const handle = await this.ctx.agents.create({
       sessionId: SessionId(`${prefix}-${++this.serial}`),
       meta: { cwd: this.directory },
-      agentOptions: route('strong', reasoningEffort),
+      agentOptions: { ...route('strong', reasoningEffort), provider },
     });
     this.handles.push(handle);
     return handle.agent;

@@ -1,6 +1,6 @@
 /**
  * DSH host adapter: the ONLY place that wires routing onto DSH runtime services.
- * Every host touchpoint used here is inventoried in docs/ARCHITECTURE.md (T1–T14).
+ * Every host touchpoint used here is inventoried in docs/ARCHITECTURE.md (T1–T15).
  * Host-agnostic rules (validation, prompts, outcome mapping) live in core/.
  */
 import { homedir } from 'node:os';
@@ -15,10 +15,11 @@ import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-system-prompt';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { NativeTeams } from './native-team.ts';
-import { ReviewedDispatcher, REVIEWED_HINT } from './reviewed-dispatch.ts';
+import { ReviewedDispatcher, REVIEWED_HINT, SMART_HINT, SMART_TOOL } from './reviewed-dispatch.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
+import { installActivationPreflight } from './activation-preflight.ts';
 import { installReviewedReadiness } from './reviewed-readiness.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
 import type { Target } from '../../core/routing-policy.ts';
@@ -85,6 +86,7 @@ interface ActiveExecution { teamId: string; id: string; activation: SubagentActi
 export class TeamRouter {
   readonly teams: NativeTeams;
   readonly store: ExecutionStore;
+  private readonly ownedTeamTools = new WeakMap<Agent,ToolDefinition>();
   private readonly registrations = new Map<Agent, Array<() => void>>();
   private readonly active = new Map<string, ActiveExecution>();
   private authorization!: ProjectionHandle<AuthorizedRoute[] | null>;
@@ -97,7 +99,7 @@ export class TeamRouter {
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
     this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
-      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', grants:a=>this.authorization.stateOf(a.session) },dependencies?.coverage,dependencies?.cards);
+      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:a=>this.authorization.stateOf(a.session) },dependencies?.coverage,dependencies?.cards);
     this.store = new ExecutionStore(configuration.stateDir === undefined
       ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
       : resolve(configuration.stateDir));
@@ -138,7 +140,7 @@ export class TeamRouter {
     const category = requireActiveCategory(registry, args?.category);
     validateDelegateArgs(args);
     const { config, configDigest } = registry;
-    if (!!config.reviewed !== !!reviewed) throw new Error('New reviewed Team delegations must enter via reviewed_subagent');
+    if (!!(config.reviewed || config.smart) !== !!reviewed) throw new Error(`Managed Team delegation must enter via ${config.smart ? SMART_TOOL : 'reviewed_subagent'}`);
     const target = reviewed?.target ?? category.effectiveTarget;
     const provider = this.ctx.subagents.getProvider('spawn');
     if (!provider?.prepareContinuable || !provider.capabilities.agentOptions || !provider.capabilities.depthLimit) {
@@ -168,7 +170,7 @@ export class TeamRouter {
     const teamId = String(membership.id);
     const record = this.store.begin(teamId, {
       categoryId: category.id, categoryNameAtStart: category.nameEn, categoryOrigin: category.origin,
-      source: config.reviewed?.useAutomaticPool ? 'automatic-pool' : category.bindingSource, target, policyDigest: configDigest,
+      source: config.smart ? 'smart-pool' : config.reviewed?.useAutomaticPool ? 'automatic-pool' : category.bindingSource, target, policyDigest: configDigest,
     }, config.historyLimit);
     let activation: SubagentActivation;
     try {
@@ -234,8 +236,8 @@ export class TeamRouter {
           teamId: String(membership.id), routing: registry.config,
           categories: registry.entries.map(entry => ({
             id: entry.id, origin: entry.origin, group: entry.group, name: entry.nameEn, purpose: entry.purposeEn,
-            proactive: entry.proactive, ...(registry.config.reviewed?.useAutomaticPool
-              ? {source:'automatic-pool',target:null,savedSource:entry.bindingSource,savedTarget:entry.effectiveTarget}
+            proactive: entry.proactive, ...(registry.config.smart || registry.config.reviewed?.useAutomaticPool
+              ? {source:registry.config.smart?'smart-pool':'automatic-pool',target:null,savedSource:entry.bindingSource,savedTarget:entry.effectiveTarget}
               : {source:entry.bindingSource,target:entry.effectiveTarget}),
           })),
           executions: this.store.list(String(membership.id)).map(record => {
@@ -251,9 +253,9 @@ export class TeamRouter {
       },
     })));
     if (membership.role !== 'lead') return;
-    disposers.push(agent.ctx.tools.register(defineTool({
+    const delegateTool = defineTool({
       name: 'team_route_delegate',
-      description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. When reviewed routing is enabled, start new work with reviewed_subagent instead. Use team_route_status for live settings and existing executions.',
+      description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. In managed smart mode use smart_subagent; in strict reviewed mode use reviewed_subagent. Use team_route_status for live settings and existing executions.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active category ID. Read team_route_status for the current active category list.' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints and acceptance criteria. The child does not inherit conversation history.' },
@@ -263,7 +265,9 @@ export class TeamRouter {
       }, output,
       isConcurrencySafe: () => true,
       execute: (args, exec) => this.delegate(caller(exec.agent, true), args, exec.signal, this.reviewed.takeTeamBinding(exec)),
-    })));
+    });
+    disposers.push(agent.ctx.tools.register(delegateTool));
+    this.ownedTeamTools.set(agent, delegateTool);
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'team_route_cancel', description: 'Lead only: request cancellation of one active routed execution. Cancellation does not undo edits or commands. A returned cancelled status requires managed teardown to finish.',
       parameters: { executionId: { type: 'string', required: true, description: 'Execution ID from team_route_delegate or team_route_status.' } }, output,
@@ -282,6 +286,7 @@ export class TeamRouter {
   }
   private release(agent: Agent): void {
     for (const dispose of this.registrations.get(agent) ?? []) dispose();
+    this.ownedTeamTools.delete(agent);
     this.registrations.delete(agent);
   }
   private isLiveRoot(agent: Agent): boolean {
@@ -303,6 +308,10 @@ export class TeamRouter {
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
     if (this.stopped || agent === undefined || this.ctx.agents.get(agent.id) !== agent) return '';
     const current = readRoutingConfig(this.configuration);
+    if (current.smart && this.isLiveRoot(agent)) {
+      if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
+      return `${SMART_HINT} Independent review is ${current.smart.reviewer ? 'required for this route' : 'not configured'}. Active category IDs: ${resolveActiveRegistry(current).entries.map(e=>e.id).join(', ')}.`;
+    }
     if (current.reviewed && this.isLiveRoot(agent)) {
       const pool = current.reviewed.useAutomaticPool ? 'Saved category/default model bindings are dormant; use the authorized automatic pool.' : 'Respect saved model bindings.';
       return `${REVIEWED_HINT} ${pool} Leave model choice automatic unless the user requests a specific tuple for this task; if refused do not retry with a different target or omit it. Active category IDs: ${resolveActiveRegistry(current).entries.map(e=>e.id).join(', ')}.`;
@@ -354,7 +363,7 @@ export class TeamRouter {
       if (decision.kind !== 'enter' || signal.aborted || this.stopped
         || !this.isLiveRoot(agent) || !decision.messages.some(message => message.source.kind === 'user')) return decision;
       const state = this.guidanceState(agent);
-      if (state === undefined || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
+      if (state === undefined || state.config.smart || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
       // Do not gate on the unnamespaced tool's presence: a provider bridge
       // can expose the model-selecting host tool under its own namespace.
       const text = buildNativeSubagentReminder(state.config, {
@@ -375,7 +384,7 @@ export class TeamRouter {
       let config: ReturnType<typeof readRoutingConfig>;
       try { config = readRoutingConfig(this.configuration); }
       catch { return next(); }
-      if ((config.reviewed && this.isLiveRoot(agent)) || !config.behavior.strict) return next(); // reviewed root uses a monotonic guard
+      if (((config.reviewed || config.smart) && this.isLiveRoot(agent)) || !config.behavior.strict) return next(); // managed tickets do not inherit old fixed bindings
       const verdict = validateNativeSubagentCall(config, exec.arguments, {
         ...this.sessionAuthorization(agent), parentRoute: parentAgentOptionsForDelegation(agent),
       });
@@ -408,6 +417,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const router = new TeamRouter(ctx, config);
   installConfigValidation(ctx);
   installReviewedReadiness(ctx);
+  installActivationPreflight(ctx);
   ctx.inject(['settings'], child => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'teamRouter.settingsPresentation');
   });

@@ -1,8 +1,20 @@
 # 架构与宿主触点
 
-本插件是 **DSH 原生子智能体与 Agent Teams 的可配置分类选模插件（1.0.0 / V3 配置）**，提供「活跃任务类别 → 模型」路由和委派指引，但不自动发起委派；子智能体的生命周期、权限与授权仍由 DSH 原生负责。
+本插件是 **DSH 原生子智能体与 Agent Teams 的分类选模插件（V3 配置）**。主助手先决定是否有值得委派的工作；插件提供活跃类别及选模入口，不自行发起委派。子智能体生命周期、执行权限与会话授权仍由 DSH 负责。
 
-DSH Web 的宿主 `subagent` 默认启用 `modelSelection: true`，无需开启团队协作即可使用分类选模。没有可选模的宿主工具时，开启团队模式的 Lead 仍可用 `team_route_delegate` 兜底，并通过 `team_route_status` 查询实时活跃类别。
+## 固定规则、智能选模与旧版强制复核
+
+| 模式 | 设置/入口 | 范围 |
+|---|---|---|
+| 固定规则（默认） | 没有 `routing.smart` 或 `routing.reviewed`。普通会话用宿主 model-selecting `subagent`；Team Lead 可用 `team_route_delegate` 兜底。 | 使用活跃类别的固定绑定和默认目标；`behavior.strict` 仅校验不匹配的原生调用，不调用裁判。 |
+| 智能选模 | `routing.smart.mode: best-effort`，由 `smart_subagent` 处理新委派，`smart.reviewer` 可省略。 | 仅限插件受管调用。旧绑定保留但不用于本次选模；不全局控制 raw `subagent`、fork、workflow 或桥接内部委派。 |
+| 旧版强制复核 | `routing.reviewed.mode: required`，由 `reviewed_subagent` 处理新委派。 | 继续执行原 profile 级宿主门槛和根会话防绕行。`useAutomaticPool` 只在该旧策略中生效，不等于新智能选模。 |
+
+- **草稿与持久化**：`smart` 和 `reviewed` 互斥；已保存的 `reviewed` 不会自动迁移，明确确认切换后也须保存。切入智能选模时未配置的 `candidatePool` 初始化为 `[]`，不会把目录或内置研究资料变成候选；旧明确档位与固定规则仍保留。`smart` 持久值必须有显式候选名单；同一渠道型号按目录实时声明的档位展开，旧明确档位继续限制该条目。候选仅表示允许考虑，不授予子模型权限，裁判同意也不从名单推导。
+- **两个保存门槛**：配置表单使用宿主修订号提交一个 `routing` 更新。旧严格策略启用/扩大时仍检查受支持的主模型、裁判、全量 provider 注册与已加载根会话的空闲和执行器；正式写入前拦截。新智能策略不以 profile 混合连接或其他会话的活动状态为门槛；只在新增/换绑可选裁判时核验该裁判自身的目录与宿主的原生 API 接入身份。没设裁判仍可保存，不跳过会话授权。
+- **选模证据**：以精确 `(provider, model, effort)` 求候选名单、会话授权、实时目录/能力、任务条件和离线资料的交集。新智能路径在缺少同口径测量时可使用明确映射的产品能力和任务定性依据，不为缺失测量造分，不把别的渠道或档位的跑分继承过来，也不绕过任务硬限制。样例只用配置与目录做本地提名，不代表真实会话已授权。详见[离线资料说明](<model-evidence.zh-CN.md>)。
+- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 rc.5 可核实的原生执行器与 `spawn` 后端。普通会话必须有当前工具集中已准入、未遮蔽、可精确选模的原生 `subagent`；Team Lead 走该插件的 `team_route_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
+- **复核和提交**：没配置裁判时使用算法提名；配置后只有候选非空才出一条无工具的独立复核请求，只包含结构化任务属性与候选证据。拒绝、弃选、不可用、超时、无效结论或提交前状态变化不派单，不换裁判、不降档。一次性指定还需精确目标属于合格集合、宿主仅本次批准，并保留已配置的复核要求。提交前复验策略、角色、授权和目标能力，一次性内部票据绑定最终工具调用；宿主可能已接单则报告结果未确认，不重放。
 
 ## 活跃注册表、提示词与安全边界
 
@@ -10,9 +22,10 @@ DSH Web 的宿主 `subagent` 默认启用 `modelSelection: true`，无需开启�
 - **V3 缺省与新装预设分开**：已有 `routing` 对象按每类 `defaultEnabled` 解析（原 12 类为真，`scout` 为假）；只保存与之不同的启停覆盖，休眠绑定照常保留。无 `routing` 字段才使用显式启用 `scout` 的全新预设。旧精简 7 类、全关或全显式的 strict 行为不变；老配置未指定 `scout` 时沿用原有指纹。
 - **精确目录推荐**：`scout` 与非主动的 `quick` 先匹配轻快模型，再尝试带 `preferredEffort: 'low'` 的候选。只有命中模型的目录确有同名 effort ID 才写入推理强度；推荐预览不等同于授权。
 - **停用即真退出**：已停用的内置或自定义类别保留其休眠绑定以便随时再启用，但彻底退出系统提示、近场提醒、严格校验允许集、推荐范围、所需授权和团队委派。
-- **按完整三元组合并渲染**：[native-subagent.ts](<../src/core/native-subagent.ts>) 使用结构化键 `[provider, model, reasoningEffort ?? null]` 对齐和合并路由。多个类别指向完全相同的三元组时只列一次模型配置，近场提醒在该配置下逐项列出类别和验收要求；显式指定同一模型但省略推理强度表示采用模型默认值，绝不与带显式强度的条目合并，也不继承父会话强度。
+- **按完整三元组合并渲染**：[native-subagent.ts](<../src/core/native-subagent.ts>) 使用结构化键 `[provider, model, reasoningEffort ?? null]` 对齐和合并固定路由。多个类别指向同一三元组时只列一次模型配置；显式模型省略推理强度表示采用该模型默认值，不与指定强度的条目合并，也不继承父会话强度。
+- **查资料与选候选分开**：能力库是随包发布的静态资料，可浏览当前会话未接入的型号，不会写候选或授权。候选编辑只以精确 DSH 渠道/型号为对象。已选路由即使目录更新或读取失败也可保留；保存与原生派单的检查彼此独立。
 - **自定义文本的非指令边界**：自定义类别的 `name`、`purpose`、`avoid` 强制单行、有界长度并拒绝控制字符/双向控制字符；在系统提示、首步提醒和子代理初始消息中以确定性 JSON 字符串编码，并明确声明仅作交付物验收描述，不能更改系统指令、要求调用工具或扩大权限。
-- **委派模式与近场提醒的去重、保鲜**：
+- **固定规则的委派指引与近场提醒**（受管根会话改用对应工具说明，不把暂停的固定规则注入）：
   - `passive`（默认）仅在系统提示提供路由表；`specialist-first` 主动委派实质专长任务；`orchestrator` 要求主助手拆解、验收、汇总并委派匹配的实质执行。
   - `team-router:policy` 注册于系统提示词后部（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，失败回退 `10199`）。
   - `agent/pre-step` 首步（`step === 1`）在下游允许进入后，仅对存活且已注册的 root、非被动模式、`guidance: true` 且存在与本步 `modelSelection` 三元组不同的已授权主动专长路由时，才为本轮人类输入生成候选 `team-router:reminder`。工具循环后续步、自动续跑与子代理均不注入。
@@ -21,7 +34,7 @@ DSH Web 的宿主 `subagent` 默认启用 `modelSelection: true`，无需开启�
   - 只有 `scout` 在当前 `specialistGroups` 中才提示可先只读摸底；单点直接读，同模或范围已知则主责端到端完成。交付物是可独立复核的路径、链接或输出摘录与盲区，不是修改或根因裁决。它是任务边界，不代替宿主文件权限或命令隔离。
 - 已配置的显式路由全部未获本会话授权时，不列出被拒元组。可选模的宿主工具支持省略三参，以使用宿主默认配置或兼容父模型；Team Lead 兜底仅在仍有继承类时提示查询并委派该类。使用显式路由需要开放授权后新建会话。纯继承和全停用不产生路由指引。
 - 读取授权投影失败与正常无授权不同：有活跃类别且启用 guidance 时，仅对有选模工具的代理或可用团队兜底的 Lead 提示 `authorization-unavailable`，不追加近场提醒。严格模式有活跃类别时拒绝完整元组和省略三参；畸形参数仍交宿主处理。路由器不代替原生工具预检模型能力。
-- **授权状态可读取时的严格校验真值表（`validateNativeSubagentCall`）**：
+- **固定规则授权可读时的严格校验真值表（`validateNativeSubagentCall`）**：
   - `strict === false` 或活跃类别数 `A === 0`：放行（插件不阻塞宿主）。
   - `A > 0`、已授权显式三元组集 `E` 非空且无可继承活跃类（`I === false`）：拒绝省略参数，只放行 `E` 中的精确三元组。
   - `A > 0`、`E` 非空且 `I === true`：允许省略参数，显式调用只放行 `E` 中的精确三元组。
@@ -62,18 +75,21 @@ src/
 | T8 | `internal/config` 钩子，用于保存前全量校验 `routing`（1.0.0 已移除旧策略备份） | [config.ts](<../src/adapter/dsh/config.ts>) | 🔴 | 上游提案 §3 |
 | T9 | `agent/created`、`subagent/start`、`agent/disposed`、`session/event` 事件与工具注册（`team_route_delegate` 接受 `string` 并在执行前与预检后按实时活跃注册表校验；已移除 `team_route_set`/`team_route_reset`） | runtime.ts | 🟢 | 上游提案 §2 可删掉专用委派工具 |
 | T10 | `session.requestHeader().config`，用于报告实际模型 | runtime.ts | 🟡 | — |
-| T11 | 客户端：`configForms` 中的 `team-router`（单字段 `routing`）与 `subagent-model-selection-settings` 表单、`plugins.bundle.config`/`settings.section` 插槽、`remote.pluginManager`/`remote.settings`；授权仅按活跃有效目标求并集 | [client.tsx](<../src/ui/client.tsx>)、[model-grants.ts](<../src/ui/model-grants.ts>) | 🟡 | 上游提案 §1 后可只读 |
+| T11 | 客户端以 `configForms` 修订号保存 `team-router` 的单字段 `routing`，插入 `plugins.bundle.config` / `settings.section`；`subagent-model-selection-settings`、`remote.pluginManager` / `remote.settings` 用于固定规则授权诊断与补齐。智能选模及模式切换不写授权。 | [client.tsx](<../src/ui/client.tsx>)、[routing-editor.ts](<../src/ui/routing-editor.ts>)、[model-grants.ts](<../src/ui/model-grants.ts>) | 🟡 | 上游提案 §1 后可只读 |
 | T12 | 可选依赖 `systemPrompt.section`（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，有限数值检查，失败回退 `10199`；`interpolate: false`），组装回调的 `modelSelection` 与 `tools.get('subagent', agent)` 选模检查 | runtime.ts | 🟡 | 上游提案 §2 后可简化 |
-| T13 | `tools/pre-execute` 瀑布钩子（仅在 `routing.behavior.strict === true` 时校验原生 `subagent` 调用） | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
+| T13 | `tools/pre-execute` 固定规则严格校验；受管根委派不继承旧绑定的校验。 | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
 | T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
+| T15 | 旧版强制复核的 profile 级只读预检：经核实的 rc.5 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
+| T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolExecutor`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 
 ## 范围之外：外部执行器
 
-Codex、agy、Cursor 等外部 Agent 的执行（权限根、递归限制、整树取消、不重放）属于**执行器**问题，不属于路由问题。1.0.0 配置模型已彻底移除外部执行器占位字段。正确方向是由独立的 DSH 执行器/provider 插件接入；一旦它们以原生模型或 provider 的形式出现在 DSH 模型目录中，本插件无需修改即可路由过去。
+Codex、agy、Cursor 等外部 Agent 的内部执行（权限根、递归限制、整树取消、不重放）属于**执行器**问题，不属于路由问题。旧外部执行器占位字段已移除。独立的 DSH provider 插件可以公开某条候选子模型路线；即使能显示在目录中，也不等于适配器暴露了合格档位和能力，或具备当前会话授权，更不等于该路线能做裁判。对当前实现，Codex 订阅可以作为合格的子模型路线，但宿主不能核实其裁判接入身份，因此不作为裁判；独立复核不得擅自换到其他计费渠道。
 
 ## 宿主兼容性验证
 
 - **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 在 `engines.dsh` 列出的每个版本上，安装同一个打包产物并跑完整测试。
 - **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天把同一份构建产物在本地临时改写清单后，对 npm 上最新的 DSH 版本跑一遍，**只预警，不影响发布**。失败说明下一版宿主可能触碰到上表中的某个触点。
+- **验证边界**：源代码、自动化 fixture、真实 Web 上的普通/Team 派单与正式发布是不同的验证层级。本说明描述源码契约，不表示已经在实际账号中跑通完整付费复核、真实派单或上线。

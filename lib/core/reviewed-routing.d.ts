@@ -14,6 +14,7 @@ export interface ReviewedPolicy {
     maxEstimatedSeconds?: number;
     minTaskBenchmarkPct?: number;
 }
+export type RankingPolicy = Pick<ReviewedPolicy, 'priority' | 'maxEstimatedUsd' | 'maxEstimatedSeconds' | 'minTaskBenchmarkPct'>;
 export declare const workloads: readonly ["general", "repository-code", "terminal", "visual", "prose"];
 export declare const focuses: readonly ["none", "interaction", "creative-direction", "explanation", "debugging", "cross-module", "verification", "data-contract", "discovery"];
 export declare const scenarioSchema: z.ZodObject<{
@@ -63,7 +64,7 @@ export interface LiveCapability {
 }
 export declare function tupleKey(card: Pick<ModelEvidence, 'provider' | 'model' | 'effort'>): string;
 /** Only published same-track estimates enter hard caps. Benchmark prices/timings are never account data. */
-export declare function rankCandidates(cards: readonly ModelEvidence[], capabilities: ReadonlyMap<string, LiveCapability>, policy: ReviewedPolicy, category: string, scenario: Scenario): Candidate[];
+export declare function rankCandidates(cards: readonly ModelEvidence[], capabilities: ReadonlyMap<string, LiveCapability>, policy: RankingPolicy, category: string, scenario: Scenario): Candidate[];
 export declare function reviewerPayload(ranked: readonly Candidate[], category: string, scenario: Scenario, priority: ReviewedPolicy['priority']): string;
 export declare function applyVerdict(text: string, candidates: readonly Candidate[], category: string, scenario: Scenario): {
     candidate: Candidate;

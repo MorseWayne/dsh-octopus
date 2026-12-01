@@ -5,14 +5,14 @@ import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import {defineTool} from '@deepseek-ai/dsh-tools';
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
-import {NativeHarness, customCategory, safeRouting, route} from './helpers.ts';
+import {NativeHarness, OfflineAdapter, customCategory, safeRouting, route} from './helpers.ts';
 import * as router from '../src/index.ts';
 import { bounded, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import {rc5Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
 import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
 const card={...MODEL_EVIDENCE[0]!,provider:'offline',model:'fast'};
-async function fixture(team:boolean, candidates=[card], grants=['fast']) {
+async function fixture(team:boolean, candidates=[card], grants=['fast'], parentEffort?: string) {
  const config=safeRouting(); config.reviewed=policy;
  const h=await NativeHarness.create({routing:config},team);
  try {
@@ -23,7 +23,7 @@ async function fixture(team:boolean, candidates=[card], grants=['fast']) {
     await new router.TeamRouter(ctx,c,{cards:candidates,coverage:{...coverage,
       assertCaller:(_a,p)=>assert.equal(p,'offline'),assertReviewer:p=>assert.equal(p,'offline')}}).start();
   }},{routing:config,stateDir:join(h.directory,'routes')});
-  const root=await h.lead(); h.authorize(root,grants);
+  const root=await h.lead('lead',parentEffort); h.authorize(root,grants);
   const toolSet=await h.ctx.tools.resolve({agent:root,modelSelection:route('strong'),signal:h.signals.signal});
   let n=0;
   const exec=async(name:string,args:object, signal=h.signals.signal)=>{
@@ -55,7 +55,7 @@ it('abstention, unsound output, unknown reviewer, missing consent and late polic
  try {
   for(const answer of ['{"decision":"abstain"}','not JSON','{"decision":"switch","id":"c42","reason":"quality"}']){h.adapter.reviewerReply=answer;assert.equal((await review('no-launch')).isError,true);}
   assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,3);
-  h.adapter.reviewerReply='{"decision":"approve"}'; const gate=h.adapter.holdNextRequest();const pending=review('stale');await gate.started;
+  h.adapter.reviewerReply='{"decision":"approve"}'; const gate=h.adapter.holdNextRequest(r=>r.purpose==='team-router-review');const pending=review('stale');await gate.started;
   h.updatePolicy({routing:{...config,reviewed:{...policy,priority:'speed'}}});gate.release();assert.equal((await pending).isError,true);
   h.updatePolicy({routing:{...config,reviewed:{...policy,reviewer:{...policy.reviewer,model:'missing'}}}});assert.equal((await review('missing')).isError,true); assert.equal(h.created.length,1);
  } finally {await h.close();}
@@ -109,6 +109,15 @@ for(const team of [false,true]) it(`disabling reviewed mode restores the actual 
   assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
  }finally{await h.close();}
 });
+it('a child stream arriving before its parent cannot consume the scripted root tool call',async()=>{
+ const adapter=new OfflineAdapter();
+ adapter.callToolOnNextRequest('root',REVIEWED_TOOL, exactTask);
+ const blocks=async(sessionId:string)=>Array.fromAsync(adapter.stream({provider:'offline',model:'strong',sessionId,messages:[]}));
+ const hasTool=(chunks:StreamChunk[])=>chunks.some(c=>c.type==='block-start' && c.blockType==='tool-call');
+ assert.equal(hasTool(await blocks('active-child')),false);
+ assert.equal(hasTool(await blocks('root')),true);
+ assert.equal(hasTool(await blocks('root')),false);
+});
 for(const team of [false,true]) it(`requires host confirmation for each exact ${team?'Team':'ordinary'} request; no persistent pin or fallback`,async()=>{
  const strong={...card,model:'strong',costUsdPerTask:2};
  const {h,config,root,exec,review}=await fixture(team,[{...card,costUsdPerTask:1},strong],['fast','strong']);
@@ -118,7 +127,7 @@ for(const team of [false,true]) it(`requires host confirmation for each exact ${
   const none=await exec(REVIEWED_TOOL,exactTask); assert.equal(none.isError,true); assert.equal(count(),0);assert.equal(h.created.length,1);
   h.fibers.push(await h.ctx.plugin(ApprovalService,{policy:'ask'}));
   let allowed=true;const asks:string[]=[];h.ctx.on('approval/request',async req=>{assert.equal(req.toolName,REVIEWED_TOOL);assert.ok(req.callId);asks.push(req.reason!);return allowed?'allowed-once':'rejected';});
-  const drivePin=async()=>{h.adapter.callToolOnNextRequest(REVIEWED_TOOL,exactTask);await h.drive(root,'Use the specified exact target once.');};
+  const drivePin=async()=>{h.adapter.callToolOnNextRequest(root.id,REVIEWED_TOOL,exactTask);await h.drive(root,'Use the specified exact target once.');};
   await drivePin(); assert.equal(count(),1);assert.equal(h.created.length,2);assert.equal(h.created[1]!.model?.current()?.model,'strong');
   assert.match(asks[0]!,/\["offline","strong","high"\]/); assert.doesNotMatch(asks[0]!,/PIN_TASK_SECRET/);
   const payload=JSON.parse((h.adapter.requests.find(r=>r.purpose==='team-router-review')!.messages[0]!.content[0] as {text:string}).text);
@@ -135,7 +144,7 @@ it('refuses an exact target on a policy change during confirmation or effort los
   h.ctx.on('approval/request',async()=>{asked++;if(phase==='revert')h.updatePolicy({routing:config});return 'allowed-once';});
   h.ctx.on('llm/stream',(opt,next)=>{if(opt.purpose==='team-router-review' && phase==='lose-effort')h.adapter.efforts.set('fast',['low']);return next();});
   for(const p of ['revert','lose-effort'] as const){phase=p;h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true}}});
-   h.adapter.callToolOnNextRequest(REVIEWED_TOOL,{...exactTask,requestedTarget:{...pin,model:'fast'}});
+   h.adapter.callToolOnNextRequest(root.id,REVIEWED_TOOL,{...exactTask,requestedTarget:{...pin,model:'fast'}});
    await h.drive(root,'Confirm this exact model and effort once.');assert.equal(h.created.length,1);
   }
   assert.equal(asked,2);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
@@ -156,6 +165,48 @@ it('requestedTarget cannot invent grants, revive old models, loosen a category, 
   h.updatePolicy({routing:{...config,reviewed:{...policy,useAutomaticPool:true}}});await refused(good,{image:true});
   assert.equal(h.adapter.requests.length,0);assert.equal(h.created.length,1);
  } finally{await h.close();}
+});
+it('an empty selection affects open choices, never old fixed or category-inherit targets',async()=>{
+ const {h,config,exec,review}=await fixture(false,[card,{...card,model:'strong'}],['fast','strong'],'high');
+ try {
+  const empty={...config,candidatePool:[]};
+  h.updatePolicy({routing:empty});
+  assert.equal((await review('old-open')).isError,true);assert.equal(h.created.length,1);
+  const fast={mode:'explicit' as const,provider:'offline',model:'fast',reasoningEffort:'high'};
+  const cases=[{defaultTarget:fast}, {builtins:{quick:{binding:fast}}}, {builtins:{quick:{binding:{mode:'inherit' as const}}}}];
+  for(const [i,fixed] of cases.entries()) {
+   const route={...empty,...fixed};h.updatePolicy({routing:route});
+   const expected=i===2?'strong':'fast';
+   const alternate=await exec(REVIEWED_TOOL,{...exactTask,requestedTarget:{...pin,model:i===2?'fast':'strong'}});
+   assert.equal(alternate.isError,true);assert.match(JSON.stringify(alternate),/No qualified exact/);
+   const ok=await review(`fixed-${i}`);assert.equal(ok.isError,false,JSON.stringify(ok));
+   assert.equal(h.created.at(-1)?.model.current()?.model,expected);
+   h.updatePolicy({routing:{...route,reviewed:{...policy,useAutomaticPool:true}}});
+   assert.equal((await review('now-open')).isError,true);
+  }
+  assert.equal(h.created.length,4);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,3);
+ }finally{await h.close();}
+});
+it('restricts both reviewed and one-off targets to the saved exact candidate selection',async()=>{
+ const {h,config,exec,review}=await fixture(false,[card,{...card,model:'strong'}],['fast','strong','review']);
+ try {
+  const auto={...config,reviewed:{...policy,useAutomaticPool:true as const}};
+  const count=()=>h.adapter.requests.filter(r=>r.purpose==='team-router-review').length;
+  for(const pool of [[],[{provider:'other',model:'fast'}],[{provider:'offline',model:'review'}],[{provider:'offline',model:'fast',effort:'low'}]]) {
+   h.updatePolicy({routing:{...auto,candidatePool:pool}});
+   assert.equal((await review('excluded')).isError,true);
+  }
+  assert.equal(count(),0);assert.equal(h.created.length,1);
+  h.updatePolicy({routing:{...auto,candidatePool:[{provider:'offline',model:'fast'}]}});
+  const denied=await exec(REVIEWED_TOOL,exactTask);
+  assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/No qualified exact/);
+  assert.equal(count(),0);assert.equal(h.created.length,1);
+  // Reviewer need not belong to this child-only set. Model-only selects advertised, researched effort.
+  assert.equal((await review('chosen')).isError,false);assert.equal(h.created[1]?.model.current()?.model,'fast');
+  const gate=h.adapter.holdNextRequest(r=>r.purpose==='team-router-review');const pending=review('stale-selection');await gate.started;
+  h.updatePolicy({routing:{...auto,candidatePool:[]}});gate.release();assert.equal((await pending).isError,true);
+  assert.equal(count(),2);assert.equal(h.created.length,2);
+ }finally{await h.close();}
 });
 it('two parallel approvals stay call-bound; no replay on a native post-admission error',async()=>{
  const {h,review}=await fixture(false);try {

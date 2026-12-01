@@ -35,6 +35,15 @@ test('activation cannot be requested with a missing default, known ACP route, pr
   assert.equal(canRequestActivation({...api,routableProviders:['antigravity-acp']},true),false);
   assert.equal(canRequestActivation({...api,failures:[{id:'broken',name:'broken',message:'unknown'}]},true),false);
 });
+test('selection intersects researched tuples, catalog, grants and scenario without borrowing another channel’s card',()=>{
+  const run=(pool: {provider:string;model:string;effort?:string}[])=>previewSample('fix','balanced',catalog,true,grants,undefined,pool);
+  for(const pool of [[], [{provider:'other',model}], [{provider,model:'unresearched'}], [{provider,model,effort:'low'}]]) {
+    const preview=run(pool); assert.equal(preview.top,undefined);
+    assert.equal(preview.rows.find(r=>r.card.provider===provider && r.card.model===model && r.card.effort==='high')!.reason,'notSelectedCandidate');
+  }
+  assert.equal(run([{provider,model}]).top?.effort,'high');
+  assert.equal(run([{provider,model,effort:'high'}]).top?.effort,'high');
+});
 test('offline automatic-pool example: exact grants + advertised effort; absences never produce a nomination',()=>{
   assert.equal(previewSample('fix','balanced',catalog,true,grants).top?.model,model);
   assert.equal(previewSample('fix','balanced',catalog,false,grants).top,undefined);

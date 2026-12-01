@@ -3,6 +3,7 @@ import type { BuiltinGroupId } from './categories.ts';
 import { parseRoutingConfig } from './routing-policy.ts';
 import type { Binding, FrozenTarget, RoutingConfig } from './routing-policy.ts';
 import { compareCategoryIds, fingerprintNormalized } from './routing-fingerprint.ts';
+import type { ReviewedPolicy } from './reviewed-routing.ts';
 import { sha256 } from './sha256.ts';
 
 export interface ActiveCategory {
@@ -80,9 +81,14 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
   return Object.freeze({ config, configDigest: sha256(fingerprintNormalized(config)), entries: Object.freeze(entries), byId: indexById(entries) });
 }
 
+/** A legacy category-level inherit pins the parent tuple; default-level inherit leaves choice open. */
+export function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPolicy): boolean {
+  return reviewed.useAutomaticPool === true || (category.bindingSource === 'default' && category.effectiveTarget.mode === 'inherit');
+}
+
 export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {
   // No fixed model is required in the reviewed pool. Never turn research cards into session grants.
-  if (registry.config.reviewed?.useAutomaticPool) return [];
+  if (registry.config.smart || registry.config.reviewed?.useAutomaticPool) return [];
   const pairs = new Map<string, { provider: string; model: string }>();
   for (const { effectiveTarget } of registry.entries) {
     if (effectiveTarget.mode !== 'explicit') continue;

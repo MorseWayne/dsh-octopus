@@ -26,6 +26,15 @@ it('checks transitions affecting reviewed routes, not unrelated edits or recover
   assert.equal(needsReviewedReadiness(enabled, automatic), true);
   assert.equal(needsReviewedReadiness(automatic, enabled), false);
   assert.equal(needsReviewedReadiness(automatic, createDefaultRoutingConfig()), false);
+  const one = { ...automatic, candidatePool: [{...selection('child'), effort:'high'}] };
+  const all = { ...automatic, candidatePool: [selection('child')] };
+  assert.equal(needsReviewedReadiness(one, all), true); // Exact effort -> any qualified effort.
+  assert.equal(needsReviewedReadiness(all, automatic), true); // Restore unrestricted research pool.
+  const fixedOnly = { ...enabled, defaultTarget: { mode: 'explicit' as const, ...selection('fixed') } };
+  assert.equal(needsReviewedReadiness({ ...fixedOnly, candidatePool: [] }, fixedOnly), false);
+  assert.equal(needsReviewedReadiness(all, one), false);
+  assert.equal(needsReviewedReadiness(one, { ...one, candidatePool: [] }), false);
+  assert.equal(needsReviewedReadiness(createDefaultRoutingConfig(), { ...createDefaultRoutingConfig(), candidatePool: all.candidatePool }), false);
   assert.equal(needsReviewedReadiness(enabled, { ...enabled, historyLimit: 17 }), false);
   assert.equal(needsReviewedReadiness(automatic, { ...enabled, reviewed: reviewed('new-reviewer') }), true);
   assert.equal(needsReviewedReadiness(enabled, { ...enabled, defaultTarget: { mode: 'explicit', ...selection('child') } }), true);
@@ -165,7 +174,24 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   assert.ok(descriptor(), 'initial unsafe enabled installation must keep its settings entry');
   await save(enabled); // Roll back the automatic pool, even with an unverified adapter.
   await save(createDefaultRoutingConfig()); // Full restoration is not subject to compatibility checks.
+  const dormant = {...createDefaultRoutingConfig(),candidatePool:[{provider:'api',model:'unknown',effort:'high'}]};
+  await save(dormant);
+  assert.deepEqual(descriptor().value.routing, dormant);
+  assert.match(await readFile(patchPath,'utf8'), /candidatePool/);
+  const managed = {...dormant, smart:{mode:'best-effort'}};
+  h.adapters.set('antigravity-acp',{});
+  await save(managed); // No whole-profile transport or idle-root gate in best-effort mode.
+  assert.deepEqual(descriptor().value.routing.smart,managed.smart);
+  await assert.rejects(save({...managed,smart:{...managed.smart,reviewer:{provider:'antigravity-acp',model:'judge',allowScenarioData:true}}}),/not a verified/);
+  if (api) {
+    h.adapters.set('api',api);
+    await save({...managed,smart:{...managed.smart,reviewer:{provider:'api',model:'judge',allowScenarioData:true}}});
+    await save(managed); // No mysterious requirement to keep or repair the reviewer.
+    h.adapters.set('api',{});
+  }
+  h.adapters.delete('antigravity-acp');
   const descriptorBefore = descriptor(), bytesBefore = await readFile(patchPath);
+  await assert.rejects(save({...dormant,candidatePool:[...dormant.candidatePool,...dormant.candidatePool]}), /duplicate candidate/);
   await assert.rejects(save(automatic), /not a verified/);
   assert.deepEqual(await readFile(patchPath), bytesBefore);
   // rc.5 allocates fresh Schemastery node ids on describe(); compare the persisted

@@ -15,6 +15,8 @@ export function fingerprintNormalized(config: RoutingConfig): string {
       .map(id => [id, config.builtins[id]?.enabled ?? BUILTINS[id].defaultEnabled, config.builtins[id]?.binding ?? { mode: 'default' }]),
     custom: [...config.custom].sort(compareCategoryIds), historyLimit: config.historyLimit,
     ...(config.reviewed === undefined ? {} : { reviewed: config.reviewed }),
+    ...(config.smart === undefined ? {} : { smart: config.smart }),
     ...(config.preference === undefined ? {} : { preference: config.preference }),
+    ...(config.candidatePool === undefined ? {} : { candidatePool: config.candidatePool }),
   });
 }

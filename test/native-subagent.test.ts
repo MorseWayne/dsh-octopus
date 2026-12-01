@@ -487,7 +487,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const root = await h.lead('bridge'); h.authorize(root);
     assert.equal(h.ctx.tools.get('subagent', root), undefined);
     const args = { prompt: 'Write a note.', description: 'Note', ...call('fast') };
-    h.adapter.callToolOnNextRequest(name, args);
+    h.adapter.callToolOnNextRequest(root.id,name, args);
     await h.drive(root, 'Draft the release note.', 2);
     assert.deepEqual(calls, [args]);
     const [first, continuation] = h.requests(root);

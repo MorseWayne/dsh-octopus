@@ -1,8 +1,31 @@
-# 模型选用依据：订阅渠道首批快照
+# 模型选用依据：能力库与订阅研究快照
 
-核对日期：2026-12-01。范围：GPT-6.2 Astra / Sol、GPT-6.1 Sol / Terra、Gemini 4 Neon / Hydrogen / Carbon / Argon，以及 Gemini 3.x 中的 3.8 Flash；共 9 个型号、10 个「型号 × 推理档位」组合。本次新增的 3 款各收录 `high` 档，不把其他档位算作新增型号。收录渠道受限的型号是为了查证和诊断，不代表该账号能派单。只查公开资料和适配器文档，没有访问账号、购买额度、读取对话或向候选发送评测任务。这不是全球模型排行榜，也不是会话授权名单。
+随包资料分为两层：**模型能力库**用于查公开规格、生命周期与来源；下面的**订阅渠道研究快照**用于记录可比的公开测量和渠道差异。核对日期：2026-12-01。只使用公开资料和适配器文档，没有用账号额度跑评测。这不是完整厂商目录、当前登录账号可用名单或 DSH 会话授权清单。
 
-## 相同档位的横向对照
+## 静态 Gemini 能力库的范围
+
+- 稳定条目覆盖通用选模相关的 Gemini 4 Neon / Hydrogen / Carbon / Argon，Gemini 3.8 / 3.6 Flash、3.5 / 3.1 Flash-Lite，也包括仍向既有 API 用户供应的 2.5 Flash-Lite；后者使用思考预算，不提供原生命名推理等级。3.1 Pro 和 3 Flash 是公开预览版本。Gemini 2.5 Pro / Flash 仅作历史参考，不进入自动提名。图像生成、TTS、Live、嵌入等专用接口不在这份通用选模快照的覆盖范围内。
+- 型号和公开规格以 Google 的[模型目录](https://aistudio.google.com/docs/models)为起点；推理等级参考 [Thinking 文档](https://aistudio.google.com/docs/thinking)；退役、端点重定向和替代型号查[生命周期公告](https://aistudio.google.com/docs/deprecations)。生命周期与账号套餐是两件事。例如，2.5 Pro 的 API 端点可能重定向到新型号，而 2.5 Flash-Lite 未退役；型号仍在 Gemini API 目录中，也不代表 Antigravity 个人账号可用。
+- [静态能力库](<../src/core/capability-atlas.ts>) 不依赖你是否接入该型号。来源、官方推理等级和上下文是**公开产品规格**；图像输入不等于图片生成，官方等级不等于 DSH 渠道实际暴露的档位。界面可以显示未接入的模型；浏览不会添加候选、授予权限或调用模型。
+
+## GPT 产品档位与本库参测档位
+
+四款的 OpenAI API 总上下文均为 **1,050,000 tokens**（最多输入 922,000、输出 128,000），支持**文本和图像输入、文本输出**。这是公开产品规格，不是 Codex 或其他渠道给本次会话的额度。下列「有可比成绩」只算本库收录且有具体分数的 FrontierCode-AA 2.0 / Terminal-Bench 4.1，不拿其他套件、旧版或相邻型号补空。
+
+| 型号与官方规格 | API 支持的推理档位 | 本库有可比成绩的档位 |
+|---|---|---|
+| [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra.md) | low、medium、high、xhigh、max | high、xhigh |
+| [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol.md) | low、medium、high、xhigh、max | high |
+| [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol.md) | low、medium、high、xhigh、max | 暂无同口径成绩 |
+| [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra.md) | none、low、medium、high、xhigh、max | high |
+
+6.2 的逐档清单见 [OpenAI 官方型号对照](https://developers.openai.com/api/docs/models)；6.1 的两页型号文档直接列明档位。`none` 表示关闭推理，是 Terra 支持的设置，不是缺失值。6.1 Sol 的 Codex 默认窗口为 500K，不应与 API 总窗口混为一谈。
+
+## 资料如何进入选模
+
+新智能选模先要求自选名单、精确渠道/型号、当前会话授权和实时能力。新选型号使用渠道实时声明的合格档位，旧明确档位仍保留；能力库跟候选名单相互独立。仅当代码或终端任务未产生合格的常规提名时，才有可能用明确映射的产品规格作定性候选依据；任务已有相应数值测量的候选和设置了硬分数门槛的任务不走这条补充路径。算法不借用其他渠道或档位的跑分，不用未知成本或耗时冒充零。没有相应证据、未授权或任务硬限制不符就不提名；旧强制复核沿用原有证据门槛。资料、样例提名、当前宿主可接纳以及实际执行结果是分别核验的状态。
+
+## 订阅渠道：相同档位的横向对照
 
 数字来自 Artificial Analysis（AA）当日打开的型号对照表/详情页。指数取相应页面显示的 Intelligence Index（页面滚动更新，以核对日快照为准）；代码列为 FrontierCode-AA 2.0，终端列为 Terminal-Bench 4.1，后二者单位为百分比。**美元和分钟均为外部基准工作负载，不是跑一次 DSH 子代理的报价或交付时间。** 输入/输出是 AA 的 API 参考价（USD/百万 token，非缓存输入）；厂商价格可能分上下文长度、缓存或服务等级。
 
@@ -45,10 +68,10 @@
 
 “只读调研”不要求永远绑定一个 Flash：对于范围清楚的查找、文档或测试，本地先验也纳入 Sol high 和 Hydrogen high。依据是 [OpenAI 对 Sol 的日常编程定位](https://developers.openai.com/api/docs/models/gpt-6.2-sol.md)和 [Google 对 Hydrogen 日常维护/快速执行的定位](https://antigravity.google/docs/models.md)，不是本地实测成绩，也不静默替换用户锁定的 Flash。
 
-当前会话只读列出的 `openai-codex` 候选只有 6.2 Sol 和 6.2 Astra，没有 6.1 Sol 或 6.1 Terra。新增卡不改变授权；若以后宿主列出 6.1，仍需匹配当前会话和实际支持的档位。对两款 6.2，宿主均列出 `low/medium/high/xhigh/max`，另列一个 DSH 并行档 `ultra`（不是本表的新模型）。同一入口对 Neon 返回模型名但没有列出 effort，按 `high` 创建被宿主拒绝，并未启动该子代理。这正是「厂商支持、适配器可发现、当前宿主允许启动」三者必须分开记录的例子。没有借此调整主助手或用户配置。
+本快照当时通过只读目录核对，只发现 `openai-codex` 的 6.2 Sol 和 6.2 Astra，没有 6.1 Sol 或 6.1 Terra。这不是对当前会话目录的判断：新增研究卡不改变授权，若以后宿主列出 6.1，仍需匹配授权和实际支持的档位。当时宿主为两款 6.2 列出 `low/medium/high/xhigh/max` 及 DSH 并行档 `ultra`。同一入口返回 Neon 的模型名但未列出档位，按 `high` 创建被宿主拒绝，未启动子代理。这说明厂商支持、适配器可发现和宿主允许启动需要分别核验。该历史记录不是对本版智能选模普通或 Team 派单的实测。
 
 ## 如何维护
 
 1. 从实际要使用的 `(provider, model, effort)` 开始，不按名称相似度认亲。先查渠道模型/退役公告和计费规则，再看相同档位的独立评测。冲突时保留来源、差异、日期，不编平均数。
 2. 区分任务适配偏好、公开测量、渠道声明、本地同类任务验收样本。若将来记录本地表现，应区分任务类型/规模、复核耗时与费用、失败和重做、从提交到交付的中位数及样本数；未验收的输出不是成功交付。
-3. 同步修改[结构化卡片](../src/core/model-evidence.ts)、本文和[快照测试](../test/model-evidence.test.ts)，递增证据版本。复查文档页实际打开后的推理档位及指标版本。运行 `node --experimental-strip-types --test test/model-evidence.test.ts`。更新只随审查后的版本发布，派单时不抓网页，不把排行榜全文塞进系统提示词。
+3. 产品规格改[静态能力库](<../src/core/capability-atlas.ts>)，可比成绩改[结构化卡片](<../src/core/model-evidence.ts>)；同步本文、相应测试和证据版本。型号页未列出完整档位时，另附明确列出该型号的官方档位来源。只把有具体分数的同口径测量计入参测档位，无分数则保留空值。运行 `node --experimental-strip-types --test test/model-evidence.test.ts test/smart-evidence.test.ts test/capability-atlas-ui.test.ts`。更新随审查后的版本发布，派单时不抓网页。

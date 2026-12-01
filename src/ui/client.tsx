@@ -16,19 +16,23 @@ import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
 import { GrantDiagnostics } from './GrantDiagnostics.tsx';
 import type { InventoryReader } from './grant-diagnostics.ts';
 import {
-  MODEL_AUTHORIZATION_ENTRY, planModelGrant, requiredModelRoutes,
+  MODEL_AUTHORIZATION_ENTRY, planModelGrant,
   type ModelAuthorizationForm,
 } from './model-grants.ts';
 import { Icon, type ModelChoice } from './ModelPicker.tsx';
 import { fieldKey, RouteRow, targetSummary, type FieldNode, type RegisterField } from './RouteRow.tsx';
 import {
-  RoutingEditor, routingDraftToConfig, changesPolicy, routingFormConfig,
+  RoutingEditor, routingDraftToConfig, routingSaveGrantRoutes, routingFormConfig,
   type BuiltinPreset, type CustomCategoryDraft, type CustomCategorySeed,
   type RoutingField, type RoutingForm, type RoutingIssueReason, type RoutingSection,
 } from './routing-editor.ts';
-import { en, NS, zh, type Translate } from './settings-copy.ts';
-import { canRequestActivation, type ProfileCatalog } from './activation-request.ts';
-import { PreviewAndLibrary } from './EvidencePanel.tsx';
+import { NS, en, zh, type Translate } from './settings-copy.ts';
+import { CapabilityAtlas } from './CapabilityAtlas.tsx';
+import type { ProfileCatalog } from './activation-request.ts';
+import { activationFormBlock, activationSaveFeedback } from './activation-feedback.ts';
+import { CandidatePoolPanel } from './CandidatePoolPanel.tsx';
+import { describeSelection } from './selection-status.ts';
+import { TaskPreview } from './EvidencePanel.tsx';
 import { SmartControls } from './SmartControls.tsx';
 import { editorStyles } from './settings-styles.tsx';
 
@@ -198,11 +202,11 @@ export function apply(ctx: Context): void {
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
     const draft = state.draft;
 
+    const [tab, setTab] = React.useState<'routing'|'atlas'>('routing');
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
-        const editsPolicy=host.value && changesPolicy(draft,routingFormConfig(host.value));
-        return planModelGrant(editsPolicy?[]:requiredModelRoutes(routingDraftToConfig(draft)), grantSnapshot);
+        return planModelGrant(routingSaveGrantRoutes(draft,host.value ? routingFormConfig(host.value) : undefined), grantSnapshot);
       } catch {
         return undefined;
       }
@@ -213,8 +217,7 @@ export function apply(ctx: Context): void {
     const openBundle = React.useCallback((name: string) => navigation?.openBundle(name), [navigation]);
     const hostDisabled = state.saving || host.status !== 'ready' || !host.writable;
     const savedReviewed=host.value?.routing?.reviewed;
-    const activationChanged=!!draft?.reviewed && (!savedReviewed || draft.reviewed.useAutomaticPool!==savedReviewed.useAutomaticPool || JSON.stringify(draft.reviewed.reviewer)!==JSON.stringify(savedReviewed.reviewer));
-    const disabled = hostDisabled || preview !== undefined || activationChanged;
+    const disabled = hostDisabled || preview !== undefined || state.stale;
     const catalogReady = catalog !== undefined && !catalogBusy && catalogError === undefined;
     const catalogIndex = React.useMemo(() => indexCatalog(catalog), [catalog]);
     const catalogStatus = catalogBusy ? t('catalogLoading') : catalogError === undefined ? undefined : t('catalogError', { message: catalogError });
@@ -363,37 +366,49 @@ export function apply(ctx: Context): void {
 
     const defaultExplicit = draft?.defaultTarget.mode === 'explicit' ? draft.defaultTarget : undefined;
 
-    const finishButton=React.useRef<HTMLButtonElement>(null);
-    const evidenceProps={t,catalog:catalogIndex,ready:catalogReady,grants:grantSnapshot,priority:draft?.reviewed?.priority??draft?.preference??'balanced' as const,policy:draft?.reviewed};
-    const hasLegacy=!!draft && (draft.defaultTarget.mode==='explicit'||Object.values(draft.builtins).some(b=>b.binding.mode!=='default')||draft.custom.some(b=>b.binding.mode!=='default'));
-    const showLegacy=hasLegacy&&!draft?.reviewed?.useAutomaticPool;
-    const blocked=!canRequestActivation(catalog,catalogReady);
+    const evidenceProps={t,catalog:catalogIndex,ready:catalogReady,grants:grantSnapshot,priority:draft?.reviewed?.priority??draft?.preference??'balanced' as const,policy:draft?.reviewed,candidatePool:draft?.candidatePool,smart:!!draft?.smart};
+    const showLegacy = !draft?.smart && !draft?.reviewed?.useAutomaticPool;
+    const formBlock = activationFormBlock(host, {saving:state.saving,stale:state.stale,previewOpen:preview!==undefined,staged:false});
+    const modeChange = !!draft && (JSON.stringify(host.value?.routing?.smart)!==JSON.stringify(draft.smart) || (!!savedReviewed !== !!draft.reviewed));
+    const activationFailure = modeChange ? activationSaveFeedback(state.error?.kind,revision,host.revision,'mode') : undefined;
+    const savedSelection = React.useMemo(() => {
+      if (host.status !== 'ready' || !host.value || state.saving) return;
+      try { return describeSelection(routingFormConfig(host.value)); } catch { return; }
+    }, [host.status, host.value, state.saving]);
+    const draftSelection = React.useMemo(() => {
+      if (!draft || !state.dirty) return;
+      try { return describeSelection(routingDraftToConfig(draft)); } catch { return; }
+    }, [draft,state.dirty]);
     return <div className="dtr-editor" aria-busy={state.saving}>
       {editorStyles}
+      <div className="dtr-inline dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
+        const keys=['ArrowLeft','ArrowRight','Home','End']; if(!keys.includes(e.key)) return;
+        e.preventDefault(); const next=e.key==='Home'?'routing':e.key==='End'?'atlas':tab==='atlas'?'routing':'atlas';
+        setTab(next); document.getElementById(`${instance}-${next}-tab`)?.focus();
+      }}>{(['routing','atlas'] as const).map(key=><button type="button" role="tab" key={key} aria-selected={tab===key} tabIndex={tab===key?0:-1} id={`${instance}-${key}-tab`} aria-controls={`${instance}-${key}-pane`} onClick={()=>setTab(key)}>{key==='atlas'?t('modelLibrary'):(locale==='zh'?'路由设置':'Routing settings')}</button>)}</div>
+      <section role="tabpanel" id={`${instance}-atlas-pane`} aria-labelledby={`${instance}-atlas-tab`} hidden={tab!=='atlas'}>{tab==='atlas'&&<CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/>}</section>
+      <section role="tabpanel" id={`${instance}-routing-pane`} aria-labelledby={`${instance}-routing-tab`} hidden={tab!=='routing'}>
       <header className="dtr-header">
-        <div className="dtr-smart-head"><h2>{t('smartTitle')}</h2><span className="dtr-pill">{host.status==='ready'?t('activePolicy',{mode:t(savedReviewed?(savedReviewed.useAutomaticPool?'smartOn':'smartOld'):'smartOff')}):t('notVerified')}</span></div><p>{t('smartIntro')}</p>
+        <h2>{t('selectionTitle')}</h2>
+        <div className="dtr-policy-status" role="status"><span>{t('currentSelection')}</span><strong>{savedSelection ? t(savedSelection.mode) : t(state.saving ? 'saving' : 'selectionUnknown')}</strong>
+          {savedSelection && <span>{t(savedSelection.bindings, {count:savedSelection.count})}</span>}
+          {draftSelection && savedSelection && draftSelection.mode !== savedSelection.mode && <span className="dtr-warning">{t('draftSelection', {mode:t(draftSelection.mode)})}</span>}
+        </div>
         {host.status === 'loading' && <p role="status" className="dtr-muted">{t('loading')}</p>}
         {host.status === 'unavailable' && <p role="status" className="dtr-muted">{t('unavailable')}</p>}
         {host.status === 'ready' && !host.writable && <p className="dtr-muted dtr-warning" role="status">{t('readOnly')}</p>}
       </header>
 
-      <PreviewAndLibrary {...evidenceProps} part="preview"/>
       {draft && <>
-        <SmartControls key={`${revision}:${state.notice??''}:${savedReviewed?.reviewer.model??''}`} t={t} draft={draft} onStaged={()=>requestAnimationFrame(()=>finishButton.current?.focus())} catalog={catalogIndex} blocked={blocked} disabled={disabled||state.stale} onEdit={d=>editor.edit(d,revision)} />
-        {catalogError&&<p role="status">{catalogStatus}</p>}<button type="button" disabled={catalogBusy} onClick={()=>setRetry(v=>v+1)}>{t('checkAgain')}</button>
-        <details className="dtr-section dtr-fold"><summary>{t('sharedControls')}</summary><fieldset disabled={disabled}>
-          <DelegationSettings
-            t={t} id={`dtr-${instance}-behavior`}
-            mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText}
-            onMode={delegationMode => editor.editBehavior({ delegationMode }, revision)}
-            onToggleStrict={() => editor.editBehavior({ strict: !draft.behavior.strict }, revision)}
-          />
-        </fieldset>
-        <div className="dtr-inline">{BUILTIN_LIST.map(b=><label key={b.id}><input type="checkbox" disabled={disabled} checked={draft.builtins[b.id].enabled} onChange={e=>toggleBuiltin(b.id,e.currentTarget.checked)}/>{b[locale].name}</label>)}</div>
-        {!showLegacy&&<CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={catalogIndex} catalogReady={catalogReady} catalogStatus={catalogStatus} defaultSummary={defaultSummary} disabled={disabled} issue={state.issue} registerField={registerField} onAdd={addCustom} onUpdate={updateCustom} onRemove={removeCustom} onModel={chooseModel} onEffort={chooseEffort}/>}
-        </details>
-        {hasLegacy&&<details className="dtr-section dtr-fold"><summary>{t('oldRules')}</summary><p>{t('oldRulesNote')}</p>
-        {showLegacy ? <section className="dtr-section" aria-labelledby={`dtr-${instance}-routing`}>
+        <SmartControls key={`${revision}:${savedReviewed?.reviewer.model??''}`} t={t} draft={draft} catalog={catalogIndex} catalogReady={catalogReady} catalogBusy={catalogBusy} formBlock={formBlock} onEdit={d=>editor.edit(d,revision)}>
+          {(draft.smart || draft.reviewed) && <CandidatePoolPanel t={t} catalog={catalogIndex} ready={catalogReady} busy={catalogBusy} onRetry={()=>setRetry(v=>v+1)} grants={grantSnapshot} selection={draft.candidatePool} disabled={disabled}
+            onChange={selection => { const {candidatePool: _pool, ...rest} = draft; editor.edit(selection === undefined ? rest : {...rest, candidatePool: selection}, revision); }}/>}
+        </SmartControls>
+        {showLegacy && <details className="dtr-section dtr-fold" key="fixed-rules"><summary>{t('selectionFixed')} <span className="dtr-pill">{savedSelection ? t(savedSelection.bindings,{count:savedSelection.count}) : t('selectionUnknown')}</span></summary>
+        {draftSelection && savedSelection && (draftSelection.bindings !== savedSelection.bindings || draftSelection.count !== savedSelection.count) && <p className="dtr-warning">{t('draftBindings',{state:t(draftSelection.bindings,{count:draftSelection.count})})}</p>}
+        <p>{t('fixedExplanation')}</p>
+        <fieldset disabled={disabled}><DelegationSettings t={t} id={`dtr-${instance}-behavior`} mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText} onMode={delegationMode=>editor.editBehavior({delegationMode},revision)} onToggleStrict={()=>editor.editBehavior({strict:!draft.behavior.strict},revision)}/></fieldset>
+        <section className="dtr-section" aria-labelledby={`dtr-${instance}-routing`}>
           <h3 id={`dtr-${instance}-routing`}>{t('routingTitle')}</h3>
           <fieldset disabled={disabled}>
             <RouteRow
@@ -482,11 +497,15 @@ export function apply(ctx: Context): void {
               />
             </div>
           </fieldset>
-        </section> : <p>{t('keepOld')}</p>}</details>}
+        </section></details>}
 
+        {(draft.smart || draft.reviewed) && <TaskPreview {...evidenceProps} enabledCategories={BUILTIN_IDS.filter(id=>draft.builtins[id].enabled)}/>}
         <details className="dtr-section dtr-card dtr-advanced"><summary>{t('advanced')}</summary>
           <div className="dtr-advanced-body">
-            <div className="dtr-toggle-row">
+            <fieldset className="dtr-category-choices" disabled={disabled}><legend>{t('categoryControls')}</legend><p className="dtr-muted">{locale==='zh'?'两种选模方式共用。沿用现有类别即可，不必为智能选模重新勾选。':'Both modes share these categories. There is no need to select them again for smart routing.'}</p><div className="dtr-inline">{BUILTIN_LIST.map(b=><label className="dtr-check dtr-check-line" key={b.id}><input type="checkbox" checked={draft.builtins[b.id].enabled} onChange={e=>toggleBuiltin(b.id,e.currentTarget.checked)}/><span>{b[locale].name}</span></label>)}</div></fieldset>
+            {!showLegacy&&<CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={catalogIndex} catalogReady={catalogReady} catalogStatus={catalogStatus} defaultSummary={defaultSummary} disabled={disabled} issue={state.issue} registerField={registerField} onAdd={addCustom} onUpdate={updateCustom} onRemove={removeCustom} onModel={chooseModel} onEffort={chooseEffort}/>}
+            <button type="button" disabled={catalogBusy} onClick={()=>setRetry(v=>v+1)}>{t('checkAgain')}</button>
+            {showLegacy && <div className="dtr-toggle-row">
               <div>
                 <strong id={`dtr-${instance}-guidance`}>{t('guidanceToggle')}</strong>
                 <p id={`dtr-${instance}-guidance-hint`} className="dtr-muted">{t('guidanceHint')}</p>
@@ -495,7 +514,7 @@ export function apply(ctx: Context): void {
                 aria-labelledby={`dtr-${instance}-guidance`} aria-describedby={`dtr-${instance}-guidance-hint`}
                 className="dtr-switch" disabled={disabled}
                 onClick={() => editor.editBehavior({ guidance: !draft.behavior.guidance }, revision)} />
-            </div>
+            </div>}
             <label className="dtr-field dtr-history">{t('historyLimit')}
               <input ref={registerHistory} id={`dtr-${instance}-history`} aria-invalid={historyInvalid || undefined}
                 aria-describedby={historyInvalid ? `dtr-${instance}-issue` : undefined}
@@ -506,9 +525,7 @@ export function apply(ctx: Context): void {
         </details>
       </>}
 
-      <PreviewAndLibrary {...evidenceProps} part="library"/>
       <div className="dtr-feedback" aria-live="polite">
-        {activationChanged&&<p role="status">{t('migrationPending')}</p>}
         {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
         {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
           {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
@@ -516,7 +533,7 @@ export function apply(ctx: Context): void {
         {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
         {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
         {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && <p role="alert" className="dtr-error">
-          {state.error.kind === 'grantFailed' ? t('grantFailed')
+          {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure) : state.error.kind === 'grantFailed' ? t('grantFailed')
             : state.error.kind === 'refused' ? t('refused')
               : state.error.kind === 'previewChanged' ? t('previewChanged')
                 : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}
@@ -528,10 +545,11 @@ export function apply(ctx: Context): void {
         <div className="dtr-inline dtr-footer-actions">
           <button type="button" disabled={state.saving || preview !== undefined || (!state.dirty && !state.stale)}
             onClick={() => { setPreviewError(undefined); editor.discard(); }}>{t(state.stale ? 'reload' : 'cancel')}</button>
-          <button ref={finishButton} type="button" className="dtr-primary" disabled={hostDisabled || preview!==undefined || (activationChanged&&blocked) || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
-            onClick={save}>{t(state.saving?'saving':activationChanged?'smartEnableSave':savedReviewed&&!draft.reviewed?'smartDisableSave':!state.dirty&&needsGrant?'repair':'save')}</button>
+          <button type="button" className="dtr-primary" disabled={hostDisabled || preview!==undefined || !!grantProblem || (!state.dirty && !needsGrant) || state.stale}
+            onClick={save}>{t(state.saving?'saving':!state.dirty&&needsGrant?'repair':'save')}</button>
         </div>
       </footer>}
+      </section>
     </div>;
   }
 

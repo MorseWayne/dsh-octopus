@@ -9,6 +9,7 @@ export interface ReviewedPolicy {
   useAutomaticPool?: true;
   priority:'balanced'|'quality'|'cost'|'speed'; maxEstimatedUsd?:number; maxEstimatedSeconds?:number; minTaskBenchmarkPct?:number;
 }
+export type RankingPolicy = Pick<ReviewedPolicy, 'priority' | 'maxEstimatedUsd' | 'maxEstimatedSeconds' | 'minTaskBenchmarkPct'>;
 export const workloads = ['general', 'repository-code', 'terminal', 'visual', 'prose'] as const;
 export const focuses = ['none','interaction','creative-direction','explanation','debugging','cross-module','verification','data-contract','discovery'] as const;
 const focusPrior: Record<typeof focuses[number], string> = {none:'',interaction:'visual-engineering','creative-direction':'artistry',explanation:'writing',debugging:'debugging','cross-module':'deep',verification:'verification-automation','data-contract':'backend-data',discovery:'scout'};
@@ -31,7 +32,7 @@ const normalized = (n: number | null | undefined) => finite(n) ? Math.min(1, n /
 
 /** Only published same-track estimates enter hard caps. Benchmark prices/timings are never account data. */
 export function rankCandidates(cards: readonly ModelEvidence[], capabilities: ReadonlyMap<string, LiveCapability>,
-  policy: ReviewedPolicy, category: string, scenario: Scenario): Candidate[] {
+  policy: RankingPolicy, category: string, scenario: Scenario): Candidate[] {
   const software = scenario.workload === 'repository-code' || scenario.workload === 'terminal';
   const weighted = cards.flatMap(card => {
     const cap = capabilities.get(tupleKey(card));

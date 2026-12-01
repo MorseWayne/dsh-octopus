@@ -10,6 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
   assertParentTransport(provider: string): void;
+  assertNativeExecutor(agent: Agent): void;
   assertCaller(agent: Agent, provider: string): void;
   assertReviewer(provider: string): void;
   assertBackend(agent: Agent, native: ToolDefinition|undefined, team: boolean): void;
@@ -62,7 +63,11 @@ export function rc5Coverage(ctx: Context): ReviewedCoverage {
     } catch { /* different package generation or scoped/unknown provider */ }
     return false;
   }
-  return { assertParentTransport: provider => assertTransport(provider, 'parent'),
+  function assertNativeExecutor(agent: Agent) {
+    const tools = ctx.tools as unknown as { selectExecutor?(scope: Agent): object };
+    if (!directInstance(tools.selectExecutor?.(agent), load().native)) throw new Error('Managed routing requires an audited rc.5 native tool executor.');
+  }
+  return { assertNativeExecutor, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
       throw new Error('Reviewed routing requires the verified rc.5 fresh spawn backend, not an arbitrary in-process provider.');
@@ -71,7 +76,6 @@ export function rc5Coverage(ctx: Context): ReviewedCoverage {
       throw new Error('Reviewed routing requires an admitted, unshadowed global rc.5 model-selecting native spawn tool.');
   }, assertCaller(agent, provider) {
     assertTransport(provider, 'parent');
-    const tools = ctx.tools as unknown as { selectExecutor?(scope: Agent): object };
-    if (!directInstance(tools.selectExecutor?.(agent), load().native)) throw new Error('Reviewed routing unsupported: an audited rc.5 native tool executor is required.');
+    assertNativeExecutor(agent);
   } };
 }

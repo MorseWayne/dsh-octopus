@@ -25,12 +25,24 @@ export interface CustomCategory {
   binding: Binding;
 }
 export interface RoutingBehavior { guidance: boolean; delegationMode: DelegationMode; strict: boolean }
+export const MAX_CANDIDATE_POOL_SIZE = 128;
+export interface CandidatePoolEntry { provider: string; model: string; effort?: string }
+/** A saved selection narrows the evidence pool; it never supplies a card or an authorization. */
+export function candidateSelected(pool: readonly CandidatePoolEntry[] | undefined, candidate: CandidatePoolEntry): boolean {
+  return pool === undefined || pool.some(row => row.provider === candidate.provider && row.model === candidate.model
+    && (row.effort === undefined || row.effort === candidate.effort));
+}
+export interface SmartPolicy { mode: 'best-effort'; reviewer?: ReviewedPolicy['reviewer'] }
 export interface RoutingConfig {
   version: 3;
   /** Absent for every legacy route; enable explicitly for new root delegations. */
   reviewed?: ReviewedPolicy;
+  /** Only delegations explicitly routed by this plugin. No profile-wide coverage promise. */
+  smart?: SmartPolicy;
   /** Dormant while reviewed selection is disabled; never opts the profile into routing. */
   preference?: ReviewedPolicy['priority'];
+  /** Omitted: legacy research pool. []: no candidates. Dormant for fixed dispatch. */
+  candidatePool?: CandidatePoolEntry[];
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Partial<Record<BuiltinId, BuiltinOverride>>;
@@ -63,10 +75,10 @@ function record(value: unknown, path: string, fields?: readonly string[]): Recor
 function onlyFields(value: Record<string, unknown>, fields: readonly string[], path: string): void {
   for (const key of Object.keys(value)) if (!fields.includes(key)) fail(`${path}.${key}`, 'unknown field');
 }
-function list(value: unknown, path: string): unknown[] {
+function list(value: unknown, path: string, limit: number): unknown[] {
   if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) fail(path, 'must be a plain array');
   const length = ownValue(value, 'length', `${path}.length`);
-  if (typeof length !== 'number' || length > MAX_CUSTOM_CATEGORIES) fail(path, `must contain at most ${MAX_CUSTOM_CATEGORIES} categories`);
+  if (typeof length !== 'number' || length > limit) fail(path, `must contain at most ${limit} rows`);
   if (Reflect.ownKeys(value).length !== length + 1) fail(path, 'sparse arrays and extra array fields are not allowed');
   return Array.from({ length }, (_, index) => ownValue(value, String(index), `${path}[${index}]`));
 }
@@ -78,6 +90,40 @@ function text(value: unknown, limit: number, path: string): string {
   }
   return trimmed;
 }
+function exactId(value: unknown, limit: number, path: string): string {
+  const exact = text(value, limit, path);
+  if (exact !== value || exact.includes('*')) fail(path, 'expected an exact identifier without outer whitespace or wildcards');
+  return exact;
+}
+export function isCandidateEffort(value: unknown): value is string {
+  // Adapter-advertised efforts must be safe to send in the bounded review envelope and
+  // persist as an exact child target, even when the saved row did not specify an effort.
+  if (typeof value !== 'string' || value.length > 96) return false;
+  try { exactId(value, 48, 'candidate.effort'); return true; } catch { return false; }
+}
+/** Unlike the strict legacy wrapper, managed routes may carry opaque catalog IDs (e.g. @/+). */
+export function parseSmartRequestedTarget(value: unknown): { provider: string; model: string; reasoningEffort: string } {
+  const path = 'requestedTarget';
+  const row = record(value, path, ['provider','model','reasoningEffort']);
+  return {provider:exactId(row.provider,128,`${path}.provider`), model:exactId(row.model,128,`${path}.model`),
+    reasoningEffort:exactId(row.reasoningEffort,48,`${path}.reasoningEffort`)};
+}
+/** Canonical set order makes a display reorder a no-op for saves and in-flight dispatch. */
+export function parseCandidatePool(value: unknown): CandidatePoolEntry[] {
+  const path = 'routing.candidatePool';
+  const rows = new Map<string, CandidatePoolEntry>();
+  for (const [index, item] of list(value, path, MAX_CANDIDATE_POOL_SIZE).entries()) {
+    const at = `${path}[${index}]`;
+    const row = record(item, at, ['provider', 'model', 'effort']);
+    const entry = { provider: exactId(row.provider, 128, `${at}.provider`), model: exactId(row.model, 128, `${at}.model`),
+      ...(Object.hasOwn(row, 'effort') ? { effort: exactId(row.effort, 48, `${at}.effort`) } : {}) };
+    const key = JSON.stringify([entry.provider, entry.model, entry.effort]);
+    if (rows.has(key)) fail(at, 'duplicate candidate selection');
+    rows.set(key, entry);
+  }
+  return [...rows.keys()].sort().map(key => rows.get(key)!);
+}
+
 function boolean(value: unknown, path: string): boolean {
   if (typeof value !== 'boolean') fail(path, 'must be a boolean');
   return value;
@@ -119,12 +165,26 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): RoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result = baseConfig({});
   const parsePriority = (v: unknown, path: string): ReviewedPolicy['priority'] =>
     v === 'balanced' || v === 'quality' || v === 'cost' || v === 'speed' ? v : fail(path, 'invalid priority');
+  if (source.candidatePool !== undefined) result.candidatePool = parseCandidatePool(source.candidatePool);
   if (Object.hasOwn(source, 'preference')) result.preference = parsePriority(source.preference, 'routing.preference');
+  if (Object.hasOwn(source, 'smart')) {
+    if (Object.hasOwn(source, 'reviewed')) fail('routing.smart', 'cannot coexist with reviewed');
+    if (result.candidatePool === undefined) fail('routing.smart', 'requires an explicit candidatePool (which may be empty)');
+    const smart = record(source.smart, 'routing.smart', ['mode', 'reviewer']);
+    if (smart.mode !== 'best-effort') fail('routing.smart.mode', 'expected best-effort');
+    result.smart = { mode: 'best-effort' };
+    if (Object.hasOwn(smart, 'reviewer')) {
+      const path = 'routing.smart.reviewer';
+      const r = record(smart.reviewer, path, ['provider','model','allowScenarioData']);
+      if (r.allowScenarioData !== true) fail(path, 'explicit reviewer data authorization is required');
+      result.smart.reviewer = { provider: exactId(r.provider,128,`${path}.provider`), model: exactId(r.model,128,`${path}.model`), allowScenarioData: true };
+    }
+  }
   if (Object.hasOwn(source, 'reviewed')) {
     const reviewed = record(source.reviewed, 'routing.reviewed');
     const reviewer = record(reviewed.reviewer, 'routing.reviewed.reviewer');
@@ -174,7 +234,7 @@ export function parseRoutingConfig(input: unknown): RoutingConfig {
   }
   if (Object.hasOwn(source, 'custom')) {
     const ids = new Set<string>();
-    result.custom = list(source.custom, 'routing.custom').map((input, index): CustomCategory => {
+    result.custom = list(source.custom, 'routing.custom', MAX_CUSTOM_CATEGORIES).map((input, index): CustomCategory => {
       const path = `routing.custom[${index}]`;
       const entry = record(input, path, ['id', 'name', 'purpose', 'avoid', 'enabled', 'proactive', 'binding']);
       if (typeof entry.id !== 'string' || entry.id.length < 8 || entry.id.length > 40

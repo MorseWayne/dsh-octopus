@@ -3,11 +3,12 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId, ReasoningEffortId, type GenerateOptions, type LlmCallConfig, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { MODEL_EVIDENCE, MODEL_EVIDENCE_VERSION, type ModelEvidence } from '../../core/model-evidence.ts';
-import { resolveActiveRegistry } from '../../core/active-registry.ts';
-import type { RoutingConfig, Target } from '../../core/routing-policy.ts';
+import { rankSmartCandidates, smartCardsForRoute } from '../../core/smart-evidence.ts';
+import { resolveActiveRegistry, usesCandidatePool } from '../../core/active-registry.ts';
+import { candidateSelected, isCandidateEffort, parseSmartRequestedTarget, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { applyVerdict, rankCandidates, reviewerPayload, requestedTargetSchema, scenarioSchema, tupleKey, workloads, focuses, type Candidate, type LiveCapability, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
@@ -15,10 +16,14 @@ import { rc5Coverage, type ReviewedCoverage } from './reviewed-coverage.ts';
 
 declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
+export const SMART_TOOL = 'smart_subagent';
+export const SMART_HINT = 'For plugin-managed new delegations use smart_subagent with an active category, workload and depth. The saved candidate list controls only this route, not adapter-native or other host tools. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
+const smartNominationError = (reason:string) => new Error(`Smart selection: ${reason} No review or delegation was started; do not substitute another target.`);
 export const REVIEWED_HINT = 'For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
   config(): RoutingConfig; root(agent: Agent): boolean; teamLead(agent: Agent): boolean;
+  teamTool(agent: Agent): ToolDefinition | undefined;
   grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
 interface Ticket {agent: Agent; name: string; args: string; target: Explicit; check(): void; consumed: boolean}
@@ -179,17 +184,18 @@ export class ReviewedDispatcher {
       return next();
     });
     ctx.tools.guard(exec => this.guard(exec));
-    ctx.tools.register(defineTool({name:REVIEWED_TOOL, description:'Start one fresh child only after authorized model selection and independent review. Do not send conversation history. Use fixed scenario attributes; only the child receives the brief.',
+    for (const name of [REVIEWED_TOOL, SMART_TOOL] as const) ctx.tools.register(defineTool({name,
+      description: name === SMART_TOOL ? 'Start a plugin-managed fresh child from the user-selected model list, with optional independent review only when configured. Does not control other adapters.' : 'Start one fresh child only after authorized model selection and independent review. Do not send conversation history. Use fixed scenario attributes; only the child receives the brief.',
       parameters:{category:{type:'string',required:true,description:'Active task category id.'},
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         focus:{type:'string',enum:[...focuses],description:'Optional specific deliverable for the independent reviewer; not the broad category.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
         requestedTarget:{type:'object',additionalProperties:false,
-          description:'Only for an explicit user request to use this exact tuple once. Still requires eligibility, host confirmation and independent review. Otherwise omit.',
+          description:'Only for an explicit user request to use this exact tuple once. Still requires eligibility, host confirmation and any configured review. Otherwise omit.',
           properties:{provider:{type:'string',required:true},model:{type:'string',required:true},reasoningEffort:{type:'string',required:true}}},
         prompt:{type:'string',required:true},description:{type:'string',required:true},name:{type:'string'},cwd:{type:'string'}},
       output:{schema:{type:'json'},render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}]},
-      execute:(args,exec)=>this.run(args,exec),
-    }),{when:({agent})=>this.access.root(agent) && !!this.access.config().reviewed});
+      execute:(args,exec)=>this.run(args,exec,name),
+    }),{when:({agent})=>this.access.root(agent) && !!this.access.config()[name===SMART_TOOL?'smart':'reviewed']});
   }
   private rawName(name: string): boolean {
     if (['subagent','subagent_fork','team_route_delegate','workflow','invoke_subagent'].includes(name)) return true;
@@ -216,7 +222,7 @@ export class ReviewedDispatcher {
     try { if (!this.access.config().reviewed) return; } catch { return 'Cannot verify reviewed delegation policy'; }
     return `Direct new delegation is blocked by reviewed routing. Use ${REVIEWED_TOOL}; no child was started.`;
   }
-  async run(raw: Record<string,unknown>, exec: ToolRunContext) {
+  async run(raw: Record<string,unknown>, exec: ToolRunContext, toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL = REVIEWED_TOOL) {
     const agent = exec.agent;
     if (!agent || !this.access.root(agent)) throw new Error('Reviewed delegation requires the live root assistant');
     const signal = AbortSignal.any([exec.signal, this.lifetime.signal]);
@@ -224,10 +230,14 @@ export class ReviewedDispatcher {
     let prepareSignal = preparationWindow();
     prepareSignal.throwIfAborted();
     const initial = resolveActiveRegistry(this.access.config());
-    const policy = initial.config.reviewed;
-    if (!policy) throw new Error('Reviewed routing is not enabled');
+    const {reviewed,smart} = initial.config;
+    if (toolName === SMART_TOOL ? !smart : !reviewed) throw new Error('Selected routing mode is not enabled');
+    const policy = reviewed ?? { priority: initial.config.preference ?? 'balanced' };
+    const reviewer = reviewed?.reviewer ?? smart?.reviewer;
+    const rank: typeof rankCandidates = smart ? rankSmartCandidates : rankCandidates;
     const {workload,depth,focus,image,minContextTokens,requestedTarget,...fields} = raw;
-    const requested = requestedTarget === undefined ? undefined : requestedTargetSchema.parse(requestedTarget);
+    const requested = requestedTarget === undefined ? undefined
+      : smart ? parseSmartRequestedTarget(requestedTarget) : requestedTargetSchema.parse(requestedTarget);
     const scenario = scenarioSchema.parse({workload,depth,focus,image,minContextTokens});
     const args = fields as unknown as DelegateArgs; validateDelegateArgs(args);
     const cat = initial.byId.get(args.category); if (!cat) throw new Error('Inactive or unknown task category');
@@ -244,46 +254,88 @@ export class ReviewedDispatcher {
       if (!this.access.root(agent) || this.access.teamLead(agent) !== team || this.generation !== epoch
           || resolveActiveRegistry(this.access.config()).configDigest !== initial.configDigest
           || JSON.stringify([current.provider,current.model,current.reasoningEffort,agent.model?.current()]) !== parentSelection) throw new Error('Reviewed policy, caller or runtime changed; no new submission');
-      this.coverage.assertCaller(agent, selectedParent);
+      if (smart) this.coverage.assertNativeExecutor(agent);
+      else this.coverage.assertCaller(agent, selectedParent);
       this.coverage.assertBackend(agent,native,team);
-      if (team && (!teamTool || this.ctx.tools.executable('team_route_delegate',agent,exec.toolSet)!==teamTool)) throw new Error('Team delegation is not admitted in the current tool set');
+      if (team && (!teamTool || teamTool!==this.access.teamTool(agent) || this.ctx.tools.get('team_route_delegate',agent)!==teamTool || this.ctx.tools.executable('team_route_delegate',agent,exec.toolSet)!==teamTool)) throw new Error('Team delegation is not admitted in the current tool set');
       if (!team && (!nativeFields(native) || this.ctx.tools.executable('subagent',agent,exec.toolSet) !== native)) throw new Error('An admitted model-selecting native subagent tool is required');
     };
     check();
     // The migration overlay is local to reviewed dispatch. The stored default/category binding stays untouched.
-    const lock = policy.useAutomaticPool === true ? undefined : cat.effectiveTarget;
+    const lock = smart || reviewed?.useAutomaticPool === true ? undefined : cat.effectiveTarget;
+    // Older reviewed profiles still pin explicit bindings (or the category-level inherited tuple).
+    // Candidate selection narrows only an open choice; it cannot disable or relax a fixed rule.
+    const selection = smart ? initial.config.candidatePool ?? [] : reviewed && usesCandidatePool(cat, reviewed) ? initial.config.candidatePool : undefined;
+    if (smart && !selection?.length) throw smartNominationError('The saved candidate list is empty.');
     const needsDefaultEffort = lock?.mode === 'explicit' && lock.reasoningEffort === undefined;
     const canUse = (card: ModelEvidence, grants: readonly AuthorizedRoute[]|null) => {
+      if (!candidateSelected(selection, card)) return false;
       if (card.retired || (lock?.mode === 'explicit' && (lock.provider !== card.provider || lock.model !== card.model || lock.reasoningEffort !== undefined && lock.reasoningEffort !== card.effort))) return false;
       // Explicit per-category inherit remains pinned unless the settings owner migrated the profile.
       if (cat.bindingSource === 'category' && lock?.mode === 'inherit' && (parent.provider !== card.provider || parent.model !== card.model || parent.reasoningEffort !== card.effort)) return false;
       try { assertAuthorizedRoute(grants,parent,card); return true; } catch { return false; }
     };
     const grants = this.access.grants(agent);
-    const pool = this.cards.filter(c=>canUse(c,grants));
+    const pool: ModelEvidence[] = [];
     const capabilities = new Map<string,LiveCapability>();
-    for (const provider of new Set(pool.map(c=>c.provider))) {
+    const routes = new Map<string,Set<string>>();
+    // Probe only selected, authorized pairs. Read each provider catalog once, then each
+    // model capability once, even if many effort rows select the same model.
+    for (const row of smart ? selection ?? [] : this.cards.filter(c=>canUse(c,grants))) {
+      try { assertAuthorizedRoute(grants,parent,row); } catch { continue; }
+      const models = routes.get(row.provider) ?? new Set<string>();
+      models.add(row.model); routes.set(row.provider,models);
+    }
+    if (smart && !routes.size) throw smartNominationError('No selected model is authorized for this session.');
+    // Report how far selection actually got, without exposing provider errors, names or grant details.
+    const observed = {catalog:false,listed:false,resolved:false,selectedEffort:false};
+    for (const [provider,models] of routes) {
       prepareSignal.throwIfAborted();
-      const catalog = await bounded(prepareSignal,this.ctx.llm.listModels(provider).catch(()=>[]));
-      for (const card of pool.filter(c=>c.provider===provider && catalog.some(m=>m.id===c.model))) {
-        try { const info = await bounded(prepareSignal,this.ctx.llm.resolveModelInfo(provider,card.model,prepareSignal));
-          if (needsDefaultEffort && info.reasoning?.defaultEffort!==card.effort) continue;
-          capabilities.set(tupleKey(card), {efforts: info.reasoning?.efforts.map(e=>String(e.id)) ?? [], image: info.inputModalities?.includes('image')===true, contextTokens: info.context?.contextWindow ?? null});
+      const catalog = await bounded(prepareSignal,this.ctx.llm.listModels(provider).catch(()=>undefined));
+      if (!catalog) continue;
+      observed.catalog=true;
+      for (const model of models) {
+        if (!catalog.some(m=>m.id===model)) continue;
+        observed.listed=true;
+        try {
+          const info = await bounded(prepareSignal,this.ctx.llm.resolveModelInfo(provider,model,prepareSignal));
+          observed.resolved=true;
+          if (smart && (info.reasoning?.efforts.length ?? 0) > 128) continue; // Unbounded adapter output is not evidence.
+          const efforts = info.reasoning?.efforts.map(e=>String(e.id)) ?? [];
+          if (smart && !efforts.some(effort=>isCandidateEffort(effort) && candidateSelected(selection,{provider,model,effort}))) continue;
+          observed.selectedEffort=true;
+          const cards = smart ? smartCardsForRoute(provider,model,efforts,this.cards) : this.cards.filter(c=>c.provider===provider && c.model===model);
+          for (const card of cards) {
+            if (card.provider!==provider || card.model!==model || !canUse(card,grants) || (needsDefaultEffort && info.reasoning?.defaultEffort!==card.effort)) continue;
+            if (capabilities.has(tupleKey(card))) continue;
+            capabilities.set(tupleKey(card), {efforts,image:info.inputModalities?.includes('image')===true,contextTokens:info.context?.contextWindow??null});
+            pool.push(card);
+          }
         } catch { prepareSignal.throwIfAborted(); /* An unresolved candidate is never eligible. */ }
       }
     }
     prepareSignal.throwIfAborted(); check();
-    const qualified = rankCandidates(pool,capabilities,policy,category,scenario);
+    const qualified = rank(pool,capabilities,policy,category,scenario);
     // Intersect *after* qualification against every peer. A requested singleton cannot lower the quality bar.
     const ranked = requested ? qualified.filter(({card}) => card.provider === requested.provider && card.model === requested.model && card.effort === requested.reasoningEffort) : qualified;
-    if (!ranked.length) throw new Error('No qualified exact model/effort candidate (authorization, lock, catalog, hard limits or retirement); no review or delegation was started. Do not substitute another target for a request.');
+    if (smart && !ranked.length) {
+      const reason = !observed.catalog ? 'No authorized provider catalog could be read.'
+        : !observed.listed ? 'No selected authorized model was found in the available catalogs.'
+        : !observed.resolved ? 'Live model capabilities could not be verified for any listed selection.'
+        : !observed.selectedEffort ? 'No selected model had a verified eligible reasoning effort matching the saved list.'
+        : !pool.length ? 'No eligible capability evidence was found for the selected live model and effort.'
+        : !qualified.length ? 'No eligible candidate matched this task and its capability requirements.'
+        : 'The one-time target is not in the qualified group for this task.';
+      throw smartNominationError(reason);
+    }
+    if (!ranked.length) throw new Error('No qualified exact model/effort candidate (candidate selection, evidence, authorization, lock, catalog, hard limits or retirement); no review or delegation was started. Do not substitute another target for a request.');
     if (requested) {
       // Ask inside the handler, not a pre-execute waterfall another listener can short-circuit. Never infer consent from tool arguments or transcript text.
       const approval = this.ctx.get('approval');
       if (!approval) throw new Error('One-time target requires host confirmation; no approval service is available');
       const tuple = JSON.stringify([requested.provider, requested.model, requested.reasoningEffort]);
       const reason = `Use ${tuple} for this ${args.category} delegation (${scenario.workload}/${scenario.depth}) only? This does not change model grants or saved routes.`;
-      const outcome = await bounded(signal, approval.request({agent,toolName:REVIEWED_TOOL,callId:exec.callId,reason,
+      const outcome = await bounded(signal, approval.request({agent,toolName,callId:exec.callId,reason,
         displayReason:{en:reason,'zh-CN':`仅本次为 ${args.category}（${scenario.workload}/${scenario.depth}）使用 ${tuple}？不会更改模型授权或保存的路由。`},signal}));
       if (outcome !== 'allowed-once') throw new Error('One-time target was not confirmed; no review, delegation or fallback was started');
       // Human reading time is not API preparation time. Revalidate the live scope after the wait and again before submission.
@@ -291,30 +343,50 @@ export class ReviewedDispatcher {
       if (!canUse(ranked[0]!.card,this.access.grants(agent))) throw new Error('Requested child authorization changed before review');
       prepareSignal = preparationWindow();
     }
-    if (this.cards.some(c=>c.retired && c.provider === policy.reviewer.provider && c.model === policy.reviewer.model)) throw new Error('Reviewer model is retired; no delegation was started');
-    this.coverage.assertReviewer(policy.reviewer.provider);
-    const reviewers = await bounded(prepareSignal,this.ctx.llm.listModels(policy.reviewer.provider));
-    if (!reviewers.some(m=>m.id===policy.reviewer.model)) throw new Error('Authorized reviewer is absent from its provider catalog');
-    const call = await bounded(prepareSignal,this.ctx.llm.prepareCall({ provider: policy.reviewer.provider, model: policy.reviewer.model, maxTokens:reviewMaxTokens },prepareSignal));
-    check(); this.coverage.assertReviewer(policy.reviewer.provider); prepareSignal.throwIfAborted();
-    const stream = call.stream(reviewRequest(call.config,reviewerPayload(ranked,category,scenario,policy.priority),prepareSignal));
-    const text = await bounded(prepareSignal, reviewText(stream,prepareSignal));
-    const {candidate,verdict}=checkedVerdict(text,ranked,category,scenario), card=candidate.card;
+    let candidate = ranked[0]!;
+    let verdict: ReturnType<typeof checkedVerdict>['verdict'] | { decision: 'not-configured' } = {decision:'not-configured'};
+    if (reviewer) {
+      if (ranked.length > 99) throw new Error('Reviewer shortlist exceeds its bounded vocabulary; narrow the candidate list');
+      if (this.cards.some(c=>c.retired && c.provider===reviewer.provider && c.model===reviewer.model)) throw new Error('Reviewer model is retired; no delegation was started');
+      this.coverage.assertReviewer(reviewer.provider);
+      const reviewers = await bounded(prepareSignal,this.ctx.llm.listModels(reviewer.provider));
+      if (!reviewers.some(m=>m.id===reviewer.model)) throw new Error('Authorized reviewer is absent from its provider catalog');
+      const call = await bounded(prepareSignal,this.ctx.llm.prepareCall({provider:reviewer.provider,model:reviewer.model,maxTokens:reviewMaxTokens},prepareSignal));
+      check(); this.coverage.assertReviewer(reviewer.provider); prepareSignal.throwIfAborted();
+      if (call.config.provider!==reviewer.provider || call.config.model!==reviewer.model || call.config.maxTokens!==reviewMaxTokens || call.config.stop!==undefined)
+        throw new Error('Prepared reviewer route or response controls differ from the authorized request');
+      if (ranked.some(c=>!canUse(c.card,this.access.grants(agent)))) throw new Error('Candidate authorization changed before review');
+      const stream = call.stream(reviewRequest(call.config,reviewerPayload(ranked,category,scenario,policy.priority),prepareSignal));
+      const text = await bounded(prepareSignal,reviewText(stream,prepareSignal));
+      ({candidate,verdict} = checkedVerdict(text,ranked,category,scenario));
+    }
+    const card = candidate.card;
     const target: Explicit = {mode:'explicit',provider:card.provider,model:card.model,reasoningEffort:card.effort};
-    const checkFinal = () => {check(); if (!canUse(card,this.access.grants(agent))) throw new Error('Child authorization changed before dispatch');};
+    const checkFinal = () => {
+      check();
+      if (reviewer) this.coverage.assertReviewer(reviewer.provider);
+      if (!canUse(card,this.access.grants(agent))) throw new Error('Child authorization changed before dispatch');
+    };
+    const finalCatalog = await bounded(prepareSignal,this.ctx.llm.listModels(card.provider));
+    if (!finalCatalog.some(m=>m.id===card.model)) throw new Error('Selected child is no longer advertised');
     const finalInfo=await bounded(prepareSignal,this.ctx.llm.resolveModelInfo(card.provider,card.model,prepareSignal));
     if (needsDefaultEffort && finalInfo.reasoning?.defaultEffort!==card.effort)
       throw new Error('The explicit model default effort is unknown or changed; no delegation was started');
     const finalCaps=new Map([[tupleKey(card),{efforts:finalInfo.reasoning?.efforts.map(e=>String(e.id))??[],image:finalInfo.inputModalities?.includes('image')===true,contextTokens:finalInfo.context?.contextWindow??null}]]);
-    if (!rankCandidates([card],finalCaps,policy,category,scenario).length) throw new Error('Selected child capabilities changed before submission');
-    await bounded(prepareSignal,this.ctx.llm.resolveCallConfig({provider:card.provider,model:card.model,reasoningEffort:ReasoningEffortId(card.effort)},prepareSignal));
+    if (!rank([card],finalCaps,policy,category,scenario).length) throw new Error('Selected child capabilities changed before submission');
+    const resolved = await bounded(prepareSignal,this.ctx.llm.resolveCallConfig({provider:card.provider,model:card.model,reasoningEffort:ReasoningEffortId(card.effort)},prepareSignal));
+    if (resolved.provider!==card.provider || resolved.model!==card.model || resolved.reasoningEffort!==card.effort) throw new Error('Host did not resolve the exact selected child tuple');
     prepareSignal.throwIfAborted(); checkFinal();
     const nominee=ranked[0]!;
+    const score = scenario.workload==='repository-code' ? nominee.card.benchmark?.codingPct
+      : scenario.workload==='terminal' ? nominee.card.benchmark?.terminalPct : null;
+    const measured = typeof score==='number' && Number.isFinite(score);
     const review = {evidenceVersion:MODEL_EVIDENCE_VERSION, category, scenario, priority:policy.priority,
-      pool:policy.useAutomaticPool?'automatic':'configured', selection:requested?'confirmed-once':'ranked',
-      qualified:qualified.length, reviewedCandidates:ranked.length, nomination:tupleKey(nominee.card), decision:verdict, selected:tupleKey(card),
-      nominationReason:{taskEvidence:scenario.workload==='repository-code'?'FrontierCode-AA':scenario.workload==='terminal'?'Terminal-Bench':'local-policy prior (not measured)',
-        categoryPrior:nominee.card.strengths.includes(category), qualityBand:scenario.depth==='routine'?'routine competence tier':'complex peer band',
+      ...(smart ? {reviewer:reviewer ? {provider:reviewer.provider,model:reviewer.model} : null} : {}),
+      mode:smart?'best-effort':'required', pool:smart?'user-selected':reviewed?.useAutomaticPool?'automatic':'configured', selection:requested?'confirmed-once':'ranked',
+      qualified:qualified.length, reviewedCandidates:reviewer?ranked.length:0, nomination:tupleKey(nominee.card), decision:verdict, selected:tupleKey(card),
+      nominationReason:{taskEvidence:!measured?'qualitative task prior (not measured)':scenario.workload==='repository-code'?'FrontierCode-AA':'Terminal-Bench',
+        categoryPrior:nominee.card.strengths.includes(category), qualityBand:!measured?'qualitative task fit':scenario.depth==='routine'?'routine competence tier':'complex peer band',
         peerOrder:policy.priority==='speed'?'time then cost':'cost then time',costBasis:nominee.card.costUsdPerTask!==null?'route estimate':nominee.cost!==null?'public API benchmark proxy':'unknown',
         durationBasis:nominee.card.durationSeconds!==null?'route estimate':nominee.seconds!==null?'public benchmark proxy':'unknown'}};
     const name = team ? 'team_route_delegate' : 'subagent';

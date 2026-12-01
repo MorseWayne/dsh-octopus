@@ -5,11 +5,12 @@ import {
 import type { BuiltinId } from '../core/categories.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import {
-  createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprint,
+  createDefaultRoutingConfig, parseCandidatePool, parseRoutingConfig, routingConfigFingerprint,
 } from '../core/routing-policy.ts';
 import type {
   Binding, BuiltinOverride, CustomCategory, RoutingBehavior, RoutingConfig, Target,
 } from '../core/routing-policy.ts';
+import { isSmartReviewerInCatalog, sameReviewerRoute } from './activation-request.ts';
 import { planModelGrant, requiredModelRoutes } from './model-grants.ts';
 import type { ModelAuthorizationForm } from './model-grants.ts';
 
@@ -44,8 +45,10 @@ export interface CustomCategoryDraft {
   binding: Binding;
 }
 export interface RoutingDraft {
+  candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
   preference?: NonNullable<RoutingConfig['preference']>;
   reviewed?: NonNullable<RoutingConfig['reviewed']>;
+  smart?: NonNullable<RoutingConfig['smart']>;
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -65,7 +68,7 @@ export interface RoutingValidationIssue {
   detail?: string;
 }
 export type RoutingEditorError = {
-  kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'grantUnavailable' | 'grantReadOnly' | 'grantFailed';
+  kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'grantUnavailable' | 'grantReadOnly' | 'grantFailed' | 'smartReviewerUnavailable';
   detail: string;
 };
 export interface RoutingEditorSnapshot {
@@ -123,8 +126,10 @@ export function routingConfigToDraft(input: unknown, persistedCustomIds?: Readon
   return {
     defaultTarget: structuredClone(config.defaultTarget),
     behavior: { ...config.behavior },
+    ...(config.candidatePool === undefined ? {} : {candidatePool: structuredClone(config.candidatePool)}),
     ...(config.preference ? {preference:config.preference} : {}),
     ...(config.reviewed ? {reviewed:structuredClone(config.reviewed)} : {}),
+    ...(config.smart ? {smart:structuredClone(config.smart)} : {}),
     builtins,
     custom,
     historyLimit: String(config.historyLimit),
@@ -154,24 +159,38 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     version: 3,
     defaultTarget: draft.defaultTarget,
     behavior: draft.behavior,
+    ...(draft.candidatePool === undefined ? {} : {candidatePool: draft.candidatePool}),
     ...(draft.preference ? {preference:draft.preference} : {}),
     ...(draft.reviewed ? {reviewed:draft.reviewed} : {}),
+    ...(draft.smart ? {smart:draft.smart} : {}),
     builtins,
     custom,
     historyLimit: draft.historyLimit.trim() === '' ? NaN : Number(draft.historyLimit),
   });
 }
 
-// Editing preferences, enabling review or restoring bindings must not also repair or widen child grants.
+// Editing policies, reviewer consent, or restoring bindings must not also repair or widen child grants.
 export function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean {
-  return JSON.stringify(draft.reviewed) !== JSON.stringify(baseline.reviewed) || draft.preference !== baseline.preference;
+  if (JSON.stringify(draft.reviewed) !== JSON.stringify(baseline.reviewed) || draft.preference !== baseline.preference
+      || Boolean(draft.smart) !== Boolean(baseline.smart) || !sameReviewerRoute(draft.smart?.reviewer, baseline.smart?.reviewer)) return true;
+  try {
+    const key = (rows: RoutingDraft['candidatePool']) => rows === undefined ? undefined : JSON.stringify(parseCandidatePool(rows));
+    return key(draft.candidatePool) !== key(baseline.candidatePool);
+  } catch { return true; } // Invalid drafts cannot authorize; save reports the validation issue.
 }
 export function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean {
   try {
-    const { reviewed: a, preference: ap, ...before } = baseline;
-    const { reviewed: b, preference: bp, ...after } = routingDraftToConfig(draft);
-    return (JSON.stringify(a) !== JSON.stringify(b) || ap !== bp) && routingConfigFingerprint(before) === routingConfigFingerprint(after);
+    const fixedConfig = ({ reviewed: _review, smart: _smart, preference: _priority, candidatePool: _pool, ...fixed }: RoutingConfig) => fixed;
+    const after = routingDraftToConfig(draft);
+    return changesPolicy(draft, baseline) && routingConfigFingerprint(fixedConfig(baseline)) === routingConfigFingerprint(fixedConfig(after));
   } catch { return false; }
+}
+
+/** The form and save path share this decision. Only fixed-rule saves or explicit
+ * fixed-rule repair retain the legacy grant behavior; smart saves never grant. */
+export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config = routingDraftToConfig(draft)) {
+  if (config.smart || (baseline && changesPolicy(draft, baseline))) return [];
+  return requiredModelRoutes(config);
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
@@ -205,7 +224,7 @@ export function routingDraftIssue(
   draft: RoutingDraft,
   catalog?: ModelCatalog,
   catalogReady = catalog !== undefined,
-  ignoreSavedTargets = draft.reviewed?.useAutomaticPool === true,
+  ignoreSavedTargets = draft.smart !== undefined || draft.reviewed?.useAutomaticPool === true,
 ): RoutingValidationIssue | undefined {
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
@@ -557,7 +576,7 @@ export class RoutingEditor {
         const targets=(c:RoutingConfig)=>JSON.stringify([c.defaultTarget,c.builtins,c.custom.map(x=>[x.id,x.binding,x.enabled])]);
         return targets(before)===targets(after);
       } catch { return false; } })();
-      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || (policyChange && sameBindings));
+      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.smart || !!state.draft.reviewed?.useAutomaticPool || (policyChange && sameBindings));
       if (issue) {
         this.publish({ ...state, issue, error: undefined, notice: undefined });
         return false;
@@ -571,7 +590,14 @@ export class RoutingEditor {
       return false;
     }
 
-    const required = policyChange ? [] : requiredModelRoutes(parsedConfig);
+    const reviewer = parsedConfig.smart?.reviewer;
+    if (reviewer && !sameReviewerRoute(reviewer, this.savedConfig?.smart?.reviewer)
+        && !isSmartReviewerInCatalog(options.catalog, catalogReady, reviewer)) {
+      this.publish({ ...state, error: { kind: 'smartReviewerUnavailable', detail: '' }, issue: undefined, notice: undefined });
+      return false;
+    }
+
+    const required = routingSaveGrantRoutes(state.draft, this.savedConfig, parsedConfig);
     const grant = planModelGrant(required, this.grants.getSnapshot());
     const configDirty = this.savedFingerprint === undefined || routingConfigFingerprint(parsedConfig) !== this.savedFingerprint;
     if (!configDirty && grant.kind === 'complete') return false;

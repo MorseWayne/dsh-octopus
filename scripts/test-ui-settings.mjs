@@ -1,0 +1,170 @@
+// Run from any cwd: node scripts/test-ui-settings.mjs
+// Requires the existing esbuild dependency, a local DSH Web npm installation
+// (override DSH_INSTALL_DIR), and installed Chromium (override DTR_TEST_CHROME).
+// No production server, settings files, lib build, or package installs are involved.
+// Set DTR_TEST_SCREENSHOTS=1 to retain two Chinese preview PNGs in a new temp directory.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, posix, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+
+async function executable(names) {
+  for (const name of names) {
+    for (const path of name.includes('/') || isAbsolute(name)
+      ? [resolve(name)] : (process.env.PATH ?? '').split(delimiter).filter(Boolean).map(dir => join(dir, name))) {
+      try { await access(path, constants.X_OK); return path; } catch { /* try next */ }
+    }
+  }
+  return undefined;
+}
+
+const dsh = await executable(['dsh']);
+const cli = process.env.DSH_INSTALL_DIR || (dsh && dirname(dirname(await realpath(dsh))));
+assert(cli, 'No installed DSH found; point DSH_INSTALL_DIR to the @deepseek-ai/dsh package');
+const fromDsh = createRequire(join(resolve(cli), 'package.json'));
+const frontend = dirname(fromDsh.resolve('@deepseek-ai/dsh-web-frontend/package.json'));
+const assets = join(frontend, 'dist', 'assets');
+const themes = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-theme/package.json'));
+const theme = (await Promise.all(['base.css', 'design-platform.css'].map(file => readFile(join(themes, 'src', 'styles', file), 'utf8')))).join('\n');
+assert(!/@import\b|\burl\s*\(|<\/style/i.test(theme), 'The offline theme must not load any external resources');
+const chrome = await executable(process.env.DTR_TEST_CHROME ? [process.env.DTR_TEST_CHROME] : ['google-chrome', 'chromium', 'chromium-browser']);
+assert(chrome, 'Use an already installed Chromium via DTR_TEST_CHROME; no browser was run');
+const chromeEnv = Object.fromEntries(['PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'TZ']
+  .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+
+// DSH ships its browser React and ReactDOM bundled into the Web shell, not as
+// standalone packages. Recover only the matching React/ReactDOM/scheduler CJS
+// modules from the installed source map; do not boot or contact the Web shell.
+const modules = new Map();
+for (const file of (await readdir(assets)).filter(name => /^index-.*\.js\.map$/.test(name))) {
+  const { sources, sourcesContent } = JSON.parse(await readFile(join(assets, file), 'utf8'));
+  for (const [index, source] of sources.entries()) {
+    const id = /(?:^|\/)node_modules\/((?:react|react-dom|scheduler)\/.+\.js)$/.exec(source)?.[1];
+    const content = sourcesContent?.[index];
+    if (id && content) modules.set(id, content);
+  }
+}
+assert(modules.has('react-dom/client.js') && modules.has('react/jsx-runtime.js'),
+  'Installed DSH frontend lacks the expected React CJS source map; no real-DOM test was run');
+const react = (await build({
+  stdin: { contents: `globalThis.dtrTestRuntime = {
+    react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'),
+  };` },
+  bundle: true, write: false, target: 'es2022', platform: 'browser',
+  define: { 'process.env.NODE_ENV': '"production"' },
+  plugins: [{ name: 'installed-dsh-react', setup(build) {
+    build.onResolve({ filter: /.*/ }, ({ path, importer }) => {
+      const id = path.startsWith('./') ? posix.join(posix.dirname(importer), path)
+        : ['react', 'react-dom', 'scheduler'].includes(path) ? `${path}/index.js` : `${path}.js`;
+      return modules.has(id) ? { path: id, namespace: 'dsh-react' } : undefined;
+    });
+    build.onLoad({ filter: /.*/, namespace: 'dsh-react' }, ({ path }) => ({ contents: modules.get(path), loader: 'js' }));
+  } }],
+})).outputFiles[0].text;
+
+// Keep the same CJS external/runtime contract as scripts/build-client.mjs;
+// build the source in memory rather than using or regenerating a stale lib.
+const client = (await build({
+  absWorkingDir: repo, entryPoints: ['src/ui/client.tsx'], bundle: true, write: false,
+  platform: 'browser', format: 'cjs', target: 'es2022',
+  external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+  banner: { js: 'window.__ModuleLoader__.load({id:"dsh-team-router",factory(require){var module={exports:{}};var exports=module.exports;' },
+  footer: { js: ';return module.exports;}});' },
+})).outputFiles[0].text;
+const fixture = (await build({
+  absWorkingDir: repo, entryPoints: ['test/ui-flow-settings.browser.ts'], bundle: true, write: false,
+  platform: 'browser', format: 'iife', target: 'es2022', globalName: 'dtrTestFixture',
+})).outputFiles[0].text;
+const inline = source => source.replace(/<\/script/gi, '<\\/script');
+const policy = "default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>${theme}</style>
+<style>
+  html { font-size: 16px; }
+  body { margin: 0; font: 14px var(--dsw-font-family); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+  #fixture { max-width: ${scenario === 'medium' ? 619 : ['wide', 'atlas-preview'].includes(scenario) ? 1080 : 780}px; margin-inline: auto; padding: 12px; }
+  #result { display: none; }
+</style></head><body${scenario === 'narrow' ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+<script>${inline(react)}</script>
+<script>${inline(fixture)}</script>
+<script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
+<script>${inline(client)}</script>
+<script>dtrTestFixture.run(${JSON.stringify(scenario)});</script></body></html>`;
+// Chromium headless clamps non-emulated top-level windows to 500px. A 360px
+// srcdoc frame supplies a genuine viewport for media queries and popover layout.
+const narrowPage = `<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
+<iframe title="360px Settings viewport" id="preview" style="width:360px;height:690px;border:0"></iframe><pre id="result"></pre>
+<script>
+  const frame = document.getElementById('preview');
+  window.addEventListener('message', event => {
+    if (event.source === frame.contentWindow && typeof event.data === 'string' && /^[0-9a-f]+$/.test(event.data)) {
+      document.getElementById('result').textContent = event.data;
+    }
+  });
+  frame.srcdoc = ${JSON.stringify(page('narrow')).replace(/</g, '\\u003c')};
+</script>`;
+
+const scratch = await mkdtemp(join(tmpdir(), 'dtr-ui-flow-'));
+try {
+  const previews = process.env.DTR_TEST_SCREENSHOTS === '1' ? await mkdtemp(join(tmpdir(), 'dtr-ui-previews-')) : undefined;
+  const browsers = [
+    { scenario: 'wide', window: '1300,900' },
+    { scenario: 'desktop', window: '960,850' },
+    { scenario: 'medium', window: '960,850' },
+    { scenario: 'narrow', window: '960,920' },
+    { scenario: 'legacy', window: '960,850' },
+    ...(!previews ? [] : [
+      { scenario: 'atlas-preview', window: '1300,1220', png: join(previews, 'atlas-preview.png') },
+      { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
+    ]),
+  ];
+  const version = spawnSync(chrome, ['--version'], { env: chromeEnv, encoding: 'utf8', timeout: 5_000 });
+  assert.equal(version.status, 0, version.error?.message ?? version.stderr);
+  console.log(`${version.stdout.trim()} | offline settings.section fixture`);
+  let failed = false;
+  for (const { scenario, window, png } of browsers) {
+    const html = join(scratch, `${scenario}.html`);
+    await writeFile(html, scenario === 'narrow' ? narrowPage : page(scenario));
+    const url = pathToFileURL(html);
+    const result = spawnSync(chrome, [
+      '--headless', '--disable-gpu', '--disable-background-networking', '--disable-component-update',
+      '--disable-sync', '--disable-extensions', '--metrics-recording-only', '--no-first-run', '--no-default-browser-check',
+      '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--dump-dom', '--virtual-time-budget=12000', `--window-size=${window}`,
+      ...(png ? [`--screenshot=${png}`] : []),
+      `--user-data-dir=${join(scratch, scenario)}`, url.href,
+    ], { env: chromeEnv, encoding: 'utf8', timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
+    if (result.status !== 0 || result.error) {
+      console.error(`${scenario}: Chromium failed (${result.error?.message ?? result.status})\n${result.stderr}`);
+      failed = true;
+      continue;
+    }
+    // Browser emits ASCII-only hex to avoid HTML escaping and avoid scraping markup as a success condition.
+    const data = result.stdout.match(/<pre id="result">([0-9a-f]+)<\/pre>/)?.[1];
+    if (!data) {
+      console.error(`${scenario}: no assertion result from the browser\n${result.stderr}`);
+      failed = true;
+      continue;
+    }
+    const report = JSON.parse(Buffer.from(data, 'hex').toString());
+    if (!report.ok) failed = true;
+    console[report.ok ? 'log' : 'error'](`${scenario}: ${report.ok ? 'PASS' : 'FAIL'} (React ${report.react}, viewport ${report.viewport})`);
+    for (const step of report.steps) console.log(`  ${step}`);
+    if (report.error) console.error(report.error);
+    if (report.ok && png) { await access(png, constants.R_OK); console.log(`  Offline preview: ${png}`); }
+  }
+  if (failed) process.exitCode = 1;
+} finally {
+  // mkdtemp returns our verified absolute, uniquely owned directory.
+  await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}

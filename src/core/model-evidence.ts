@@ -1,6 +1,6 @@
 // Offline evidence, not a grant, live inventory, account quote or global model ranking.
 // For scope, benchmark definitions and refresh procedure see docs/model-evidence.zh-CN.md.
-export const MODEL_EVIDENCE_VERSION = '2026-12-01.2';
+export const MODEL_EVIDENCE_VERSION = '2026-12-01.3';
 const aa = 'https://artificialanalysis.ai/models/';
 const codex = aa + 'comparisons/gpt-6-2-sol-vs-gpt-6-2-astra';
 const gemini = aa + 'comparisons/gemini-4-neon-vs-gemini-4-hydrogen';

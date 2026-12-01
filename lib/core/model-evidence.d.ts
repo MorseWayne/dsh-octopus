@@ -1,4 +1,4 @@
-export declare const MODEL_EVIDENCE_VERSION = "2026-12-01.2";
+export declare const MODEL_EVIDENCE_VERSION = "2026-12-01.3";
 export interface BenchmarkReference {
     readonly source: string;
     /** Public API workload at the matching reasoning effort; never an account quote. */

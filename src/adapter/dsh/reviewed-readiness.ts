@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
-import { resolveActiveRegistry } from '../../core/active-registry.ts';
-import type { RoutingConfig } from '../../core/routing-policy.ts';
+import type { ActivationPreflightBlock } from '../../core/activation-preflight.ts';
+import { resolveActiveRegistry, usesCandidatePool } from '../../core/active-registry.ts';
+import { candidateSelected, type RoutingConfig } from '../../core/routing-policy.ts';
 import { readRoutingConfig } from './config.ts';
 import type { Config } from './config.ts';
 import { rc5Coverage } from './reviewed-coverage.ts';
@@ -17,38 +18,60 @@ export function needsReviewedReadiness(before: RoutingConfig | undefined, after:
   if (!before?.reviewed) return true;
   const { useAutomaticPool: oldPool, ...oldReview } = before.reviewed;
   const { useAutomaticPool: newPool, ...newReview } = after.reviewed;
-  return (newPool === true && oldPool !== true) || !isDeepStrictEqual(oldReview, newReview)
+  const policy = after.reviewed;
+  const widensCandidates = before.candidatePool !== undefined && (after.candidatePool === undefined
+    || after.candidatePool.some(row => !candidateSelected(before.candidatePool, row)))
+    && resolveActiveRegistry(after).entries.some(cat => usesCandidatePool(cat, policy));
+  return widensCandidates || (newPool === true && oldPool !== true) || !isDeepStrictEqual(oldReview, newReview)
     || !isDeepStrictEqual(targets(before), targets(after));
 }
 
-function unavailable(reason: string): never {
-  throw new Error(`Reviewed routing cannot be enabled: ${reason}. Keep rule-based routing or use a separate native API profile.`);
+export class ReviewedReadinessBlocked extends Error {
+  readonly code: ActivationPreflightBlock;
+  constructor(code: ActivationPreflightBlock, reason: string, options?: ErrorOptions) {
+    super(reason, options);
+    this.code = code;
+  }
+}
+
+function unavailable(code: ActivationPreflightBlock, reason: string): never {
+  throw new ReviewedReadinessBlocked(code, `Reviewed routing cannot be enabled: ${reason}. Keep rule-based routing or use a separate native API profile.`);
+}
+
+function verifyNative(code: 'adapter-unverified' | 'root-runtime-unverified', check: () => void): void {
+  try { check(); }
+  catch (error) {
+    throw new ReviewedReadinessBlocked(code, error instanceof Error ? error.message : 'Reviewed native coverage could not be verified.', { cause: error });
+  }
 }
 
 /** A synchronous *transport* precondition, not model availability, a grant, or a promise
  * about future sessions. Never calls adapter methods or reads credentials/session contents. */
-export function assertReviewedReadiness(ctx: Context, policy: NonNullable<RoutingConfig['reviewed']>): void {
+export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { provider: string } }): void {
   const providers = ctx.llm.listProviders(); // Complete live registrations, including zero-model routes hidden in the GUI.
   const ids = new Set(providers.map(({ id }) => id));
   const defaults = ctx.get('agentDefaultModel') as { currentSelection?(): { provider?: string; model?: string } } | undefined;
   const parent = defaults?.currentSelection?.();
-  if (!parent?.provider || !parent.model || !ids.has(parent.provider)) unavailable('the deployment default is unknown or unregistered');
-  if (!ids.has(policy.reviewer.provider)) unavailable('the selected reviewer provider is not registered');
+  if (!parent?.provider || !parent.model || !ids.has(parent.provider)) unavailable('default-unverified', 'the deployment default is unknown or unregistered');
+  if (!ids.has(policy.reviewer.provider)) unavailable('reviewer-unregistered', 'the selected reviewer provider is not registered');
 
+  const parentProvider = parent.provider;
   const coverage = rc5Coverage(ctx);
-  coverage.assertParentTransport(parent.provider);
-  coverage.assertReviewer(policy.reviewer.provider);
-  for (const id of ids) {
-    // The researched Codex subscription route may supply children, not proof of an API
-    // parent/reviewer. All parent/reviewer roles are checked separately, even for this id.
-    if (id !== 'openai-codex' && id !== parent.provider) coverage.assertParentTransport(id);
-  }
+  verifyNative('adapter-unverified', () => {
+    coverage.assertParentTransport(parentProvider);
+    coverage.assertReviewer(policy.reviewer.provider);
+    for (const id of ids) {
+      // The researched Codex subscription route may supply children, not proof of an API
+      // parent/reviewer. All parent/reviewer roles are checked separately, even for this id.
+      if (id !== 'openai-codex' && id !== parentProvider) coverage.assertParentTransport(id);
+    }
+  });
   for (const agent of ctx.agents.list()) {
     if (agent.session.header.origin === 'subagent') continue;
-    if (agent.status !== 'idle') unavailable('a root session is not idle; wait for it before enabling');
+    if (agent.status !== 'idle') unavailable('roots-not-idle', 'a root session is not idle; wait for it before enabling');
     const selection = agent.model.current();
-    if (!selection?.provider || !selection.model || !ids.has(selection.provider)) unavailable('a live root has no verifiable selected route');
-    coverage.assertCaller(agent, selection.provider);
+    if (!selection?.provider || !selection.model || !ids.has(selection.provider)) unavailable('root-route-unverified', 'a live root has no verifiable selected route');
+    verifyNative('root-runtime-unverified', () => coverage.assertCaller(agent, selection.provider));
   }
 }
 
@@ -59,9 +82,14 @@ export function installReviewedReadiness(ctx: Context): void {
     const candidate = next();
     if (fiber === ctx.fiber) {
       const after = readRoutingConfig(candidate as Config);
-      if (after.reviewed) {
-        const previous = fiber.effectiveConfig as Config | undefined;
-        if (needsReviewedReadiness(previous && readRoutingConfig(previous), after)) assertReviewedReadiness(ctx, after.reviewed);
+      if (!after.reviewed && !after.smart?.reviewer) return candidate;
+      const previous = fiber.effectiveConfig as Config | undefined;
+      const before = previous && readRoutingConfig(previous);
+      if (after.reviewed && needsReviewedReadiness(before, after)) assertReviewedReadiness(ctx, after.reviewed);
+      // Managed routing does not claim control over other adapters or root sessions. Only
+      // a newly configured reviewer must be positively attested; removal is always allowed.
+      if (after.smart?.reviewer && !isDeepStrictEqual(before?.smart?.reviewer, after.smart.reviewer)) {
+        verifyNative('adapter-unverified', () => rc5Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
       }
     }
     return candidate;

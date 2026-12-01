@@ -33,18 +33,43 @@ export interface RoutingBehavior {
     delegationMode: DelegationMode;
     strict: boolean;
 }
+export declare const MAX_CANDIDATE_POOL_SIZE = 128;
+export interface CandidatePoolEntry {
+    provider: string;
+    model: string;
+    effort?: string;
+}
+/** A saved selection narrows the evidence pool; it never supplies a card or an authorization. */
+export declare function candidateSelected(pool: readonly CandidatePoolEntry[] | undefined, candidate: CandidatePoolEntry): boolean;
+export interface SmartPolicy {
+    mode: 'best-effort';
+    reviewer?: ReviewedPolicy['reviewer'];
+}
 export interface RoutingConfig {
     version: 3;
     /** Absent for every legacy route; enable explicitly for new root delegations. */
     reviewed?: ReviewedPolicy;
+    /** Only delegations explicitly routed by this plugin. No profile-wide coverage promise. */
+    smart?: SmartPolicy;
     /** Dormant while reviewed selection is disabled; never opts the profile into routing. */
     preference?: ReviewedPolicy['priority'];
+    /** Omitted: legacy research pool. []: no candidates. Dormant for fixed dispatch. */
+    candidatePool?: CandidatePoolEntry[];
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Partial<Record<BuiltinId, BuiltinOverride>>;
     custom: CustomCategory[];
     historyLimit: number;
 }
+export declare function isCandidateEffort(value: unknown): value is string;
+/** Unlike the strict legacy wrapper, managed routes may carry opaque catalog IDs (e.g. @/+). */
+export declare function parseSmartRequestedTarget(value: unknown): {
+    provider: string;
+    model: string;
+    reasoningEffort: string;
+};
+/** Canonical set order makes a display reorder a no-op for saves and in-flight dispatch. */
+export declare function parseCandidatePool(value: unknown): CandidatePoolEntry[];
 export declare function parseTarget(input: unknown): Target;
 export declare function parseBinding(input: unknown): Binding;
 export declare function createDefaultRoutingConfig(): RoutingConfig;

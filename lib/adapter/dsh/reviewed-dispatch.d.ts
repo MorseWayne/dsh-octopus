@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type ModelEvidence } from '../../core/model-evidence.ts';
-import type { RoutingConfig } from '../../core/routing-policy.ts';
+import { type RoutingConfig } from '../../core/routing-policy.ts';
 import { type AuthorizedRoute } from './authorization.ts';
 import { type ReviewedCoverage } from './reviewed-coverage.ts';
 declare module '@deepseek-ai/dsh-llm' {
@@ -11,11 +11,14 @@ declare module '@deepseek-ai/dsh-llm' {
     }
 }
 export declare const REVIEWED_TOOL = "reviewed_subagent";
+export declare const SMART_TOOL = "smart_subagent";
+export declare const SMART_HINT = "For plugin-managed new delegations use smart_subagent with an active category, workload and depth. The saved candidate list controls only this route, not adapter-native or other host tools. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.";
 export declare const REVIEWED_HINT = "For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.";
 interface Access {
     config(): RoutingConfig;
     root(agent: Agent): boolean;
     teamLead(agent: Agent): boolean;
+    teamTool(agent: Agent): ToolDefinition | undefined;
     grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
 export declare function bounded<T>(signal: AbortSignal, promise: Promise<T>): Promise<T>;
@@ -60,19 +63,10 @@ export declare class ReviewedDispatcher {
         check: () => void;
     } | undefined;
     guard(exec: Readonly<ToolExecution>): "Invalid reviewed delegation receipt" | "Reviewed policy, authorization, role or runtime changed before dispatch" | "Cannot verify reviewed delegation policy" | "Direct new delegation is blocked by reviewed routing. Use reviewed_subagent; no child was started." | undefined;
-    run(raw: Record<string, unknown>, exec: ToolRunContext): Promise<{
+    run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
         activation: import("@deepseek-ai/dsh-util-values").JsonValue;
         review: {
-            evidenceVersion: string;
-            category: string;
-            scenario: {
-                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
-                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
-                depth: "routine" | "complex";
-                image: boolean;
-                minContextTokens: number;
-            };
-            priority: "quality" | "balanced" | "cost" | "speed";
+            mode: string;
             pool: string;
             selection: string;
             qualified: number;
@@ -84,6 +78,8 @@ export declare class ReviewedDispatcher {
                 decision: "switch";
                 id: string;
                 reason: "quality" | "cost" | "speed" | "task-fit";
+            } | {
+                decision: "not-configured";
             };
             selected: string;
             nominationReason: {
@@ -94,6 +90,20 @@ export declare class ReviewedDispatcher {
                 costBasis: string;
                 durationBasis: string;
             };
+            reviewer?: {
+                provider: string;
+                model: string;
+            } | null;
+            evidenceVersion: string;
+            category: string;
+            scenario: {
+                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
+                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
+                depth: "routine" | "complex";
+                image: boolean;
+                minContextTokens: number;
+            };
+            priority: "quality" | "balanced" | "cost" | "speed";
         };
     }>;
 }

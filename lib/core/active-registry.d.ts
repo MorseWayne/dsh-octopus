@@ -1,5 +1,6 @@
 import type { BuiltinGroupId } from './categories.ts';
 import type { FrozenTarget, RoutingConfig } from './routing-policy.ts';
+import type { ReviewedPolicy } from './reviewed-routing.ts';
 export interface ActiveCategory {
     readonly id: string;
     readonly origin: 'builtin' | 'custom';
@@ -22,6 +23,8 @@ export interface ActiveRegistry {
     readonly byId: ReadonlyMap<string, ActiveCategory>;
 }
 export declare function resolveActiveRegistry(input: unknown): ActiveRegistry;
+/** A legacy category-level inherit pins the parent tuple; default-level inherit leaves choice open. */
+export declare function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPolicy): boolean;
 export declare function requiredGrantPairs(registry: ActiveRegistry): Array<{
     provider: string;
     model: string;
