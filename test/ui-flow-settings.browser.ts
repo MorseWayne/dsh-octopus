@@ -252,8 +252,8 @@ async function gptAtlasFlow(capability: HTMLElement, imageOnly: HTMLInputElement
   check(summary.includes('1.05M') && summary.includes(copy('imageSupportedShort')),
     'Terra ledger must show the documented 1.05M product context and image input');
   check(summary.includes(copy('ledgerProductEfforts', { value: copy('effortsCount', { count: 6 }) }))
-    && summary.includes(copy('ledgerBenchEfforts', { value: 'high' })),
-    'Terra ledger must distinguish 6 documented product efforts from the single measured effort');
+    && summary.includes(copy('ledgerBenchEfforts', { value: 'max, xhigh, high, medium, low, none' })),
+    'Terra ledger must distinguish 6 documented product efforts from its benchmarked efforts');
   terra.click();
   await until(() => terra.getAttribute('aria-pressed') === 'true', 'select Terra in GPT model ledger');
   const dossier = () => labeledArea(capability, copy('dossierTitle'));
@@ -272,22 +272,22 @@ async function gptAtlasFlow(capability: HTMLElement, imageOnly: HTMLInputElement
     'Terra dossier must give the exact official context and documented image input');
   const efforts = (text: string) => [...new Set(text.match(/\b(?:none|minimal|low|medium|high|xhigh|max|ultra)\b/g) ?? [])].sort();
   equal(productEfforts.match(/[a-z]+/g)?.sort(), ['high', 'low', 'max', 'medium', 'none', 'xhigh'], 'Terra product reasoning efforts');
-  equal(efforts(field('specBenchmarkedEfforts')), ['high'], 'Terra evaluated efforts must be separately labeled');
+  equal(efforts(field('specBenchmarkedEfforts')), ['high', 'low', 'max', 'medium', 'none', 'xhigh'], 'Terra evaluated efforts must be separately labeled');
   const terraBenchmarks = renderedText(benchmarks());
-  equal(efforts(terraBenchmarks), ['high'], 'Terra benchmark results must show only the measured effort');
+  equal(efforts(terraBenchmarks), ['high', 'low', 'max', 'medium', 'none', 'xhigh'], 'Terra benchmark results must show all measured efforts');
 
   const comparison = labeledArea(capability, copy('comparisonTitle'));
   const suites = labeledArea(comparison, copy('suiteSelectorLabel'));
   for (const [suite, score, otherScore] of [
-    ['FrontierCode-AA 2.0', '37.5', '42.9'], ['Terminal-Bench 4.1', '42.9', '37.5'],
+    ['FrontierCode-AA 2.0', '42.1', '56.6'], ['Terminal-Bench 4.1', '56.6', '42.1'],
   ] as const) {
     check(terraBenchmarks.includes(suite) && terraBenchmarks.includes(score), `Terra dossier must show its ${suite} result`);
     const selector = button(suite, suites);
     selector.click();
     await until(() => selector.getAttribute('aria-pressed') === 'true', `activate ${suite}`);
-    const measured = button(/^GPT[ -]6\.1 Terra/, comparison);
+    const measured = button(/^GPT[ -]6\.1 Terra.*max/, comparison);
     const entry = renderedText(measured);
-    equal(efforts(entry), ['high'], `${suite} must show Terra's evaluated effort, not all product efforts`);
+    equal(efforts(entry), ['max'], `${suite} row must keep each effort distinct`);
     check(entry.includes(score) && !entry.includes(otherScore), `Terra comparison must show only its score for ${suite}`);
     check(measured.getAttribute('aria-pressed') === 'true', 'Changing the suite must preserve the selected model');
     equal(field('specProductEfforts'), productEfforts, 'Changing the suite must not alter documented product efforts');

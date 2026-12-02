@@ -1,9 +1,11 @@
-import type { AtlasModel } from '../core/capability-atlas.ts';
+import { type AtlasFamily, type AtlasModel, type SubscriptionPlanId } from '../core/capability-atlas.ts';
 import type { CatalogIndex } from './catalog-index.ts';
 import type { AtlasLocale } from './capability-atlas-copy.ts';
-export type AtlasFamilyFilter = 'all' | AtlasModel['family'];
+export type AtlasFamilyFilter = 'all' | AtlasFamily;
+export type AtlasSubscriptionFilter = 'all' | SubscriptionPlanId;
 export interface AtlasFilterState {
     readonly family: AtlasFamilyFilter;
+    readonly subscription?: AtlasSubscriptionFilter;
     readonly task: 'all' | string;
     readonly imageOnly: boolean;
 }
@@ -18,6 +20,8 @@ export interface AtlasRouteEvaluation {
     readonly providerName?: string | undefined;
     readonly liveName?: string | undefined;
     readonly advertisedEfforts: readonly string[];
+    /** True when discovered on a custom connected provider via exact canonical ID / alias match. */
+    readonly discovered?: boolean | undefined;
 }
 export interface AtlasModelConnection {
     readonly status: AtlasConnectionStatus;
@@ -80,17 +84,21 @@ export declare function resolveRouteStatus(route: {
     readonly model: string;
 }, catalog: CatalogIndex, ready: boolean): AtlasRouteEvaluation;
 /**
- * Evaluates a model's host connection status solely from its explicit routes
- * and the current catalog. Never infers retirement from absence, and never
- * overrides live availability with the model's stage.
+ * Evaluates a model's host connection status from its explicit routes plus any custom
+ * connected provider in the live catalog that lists the exact canonical model ID or
+ * documented exact alias (never substring/prefix matching).
+ * Never infers retirement from absence, and never overrides live availability with stage.
  */
-export declare function resolveModelConnection(model: Pick<AtlasModel, 'routes'>, catalog: CatalogIndex, ready: boolean): AtlasModelConnection;
+export declare function resolveModelConnection(model: Pick<AtlasModel, 'routes'> & Partial<Pick<AtlasModel, 'id' | 'aliases'>>, catalog: CatalogIndex, ready: boolean): AtlasModelConnection;
 export declare function failedMappedProviders(models: readonly AtlasModel[], catalog: CatalogIndex, ready: boolean): readonly string[];
 export declare function summarizeConnectionCounts(models: readonly AtlasModel[], catalog: CatalogIndex, ready: boolean): AtlasStatusCounts;
 export declare function filterAtlasModels(models: readonly AtlasModel[], filters: AtlasFilterState): readonly AtlasModel[];
 export declare function isFilterActive(filters: AtlasFilterState): boolean;
+export declare function availableAtlasFamilies(models: readonly AtlasModel[]): readonly AtlasFamily[];
+export declare function availableAtlasSubscriptions(models: readonly AtlasModel[]): readonly SubscriptionPlanId[];
+export declare function countSubscriptionsForContext(models: readonly AtlasModel[], filters: Pick<AtlasFilterState, 'family' | 'task' | 'imageOnly'>, plans: readonly SubscriptionPlanId[]): ReadonlyMap<SubscriptionPlanId, number>;
 export declare function availableAtlasTasks(models: readonly AtlasModel[]): readonly string[];
-export declare function countTasksForContext(models: readonly AtlasModel[], filters: Pick<AtlasFilterState, 'family' | 'imageOnly'>, tasks: readonly string[]): ReadonlyMap<string, number>;
+export declare function countTasksForContext(models: readonly AtlasModel[], filters: Pick<AtlasFilterState, 'family' | 'imageOnly'> & Partial<Pick<AtlasFilterState, 'subscription'>>, tasks: readonly string[]): ReadonlyMap<string, number>;
 export declare function availableAtlasSuites(models: readonly AtlasModel[]): readonly string[];
 /**
  * Builds a single-suite horizontal comparison.

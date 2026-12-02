@@ -12,13 +12,14 @@ import {
 export interface RouteEvidenceInfo {
   readonly recorded: boolean;
   readonly efforts: readonly string[];
+  readonly acceptAnyLiveEffort?: boolean | undefined;
 }
 
 export type RecordedRouteLookup = (provider: string, model: string) => RouteEvidenceInfo;
 export type RouteEvidenceSource = ReadonlyMap<string, readonly string[]> | RecordedRouteLookup;
 
 export function createRouteEvidenceLookup(
-  atlasLookup: (provider: string, model: string) => Pick<AtlasModel, 'efforts'> | undefined = atlasForRoute,
+  atlasLookup: (provider: string, model: string) => (Pick<AtlasModel, 'efforts'> & Partial<Pick<AtlasModel, 'stage' | 'effortStatus' | 'measurements'>>) | undefined = atlasForRoute,
   legacyCards: readonly ModelEvidence[] = MODEL_EVIDENCE,
 ): RecordedRouteLookup {
   const legacyByPair = new Map<string, readonly string[]>();
@@ -32,9 +33,15 @@ export function createRouteEvidenceLookup(
     const atlas = atlasLookup(provider, model);
     const legacy = legacyByPair.get(pairKey(provider, model)) ?? [];
     if (!atlas && legacy.length === 0) return { recorded: false, efforts: [] };
+    if (atlas?.stage === 'historical') {
+      return { recorded: true, efforts: legacy };
+    }
+    const measuredEfforts = (atlas?.measurements ?? []).map(m => m.effort);
+    const efforts = [...new Set([...(atlas?.efforts ?? []), ...measuredEfforts, ...legacy])];
     return {
       recorded: true,
-      efforts: [...new Set([...(atlas?.efforts ?? []), ...legacy])],
+      efforts,
+      ...(atlas?.effortStatus === 'unverified' ? { acceptAnyLiveEffort: true } : {}),
     };
   };
 }
@@ -284,7 +291,8 @@ export function buildChipViewModels(
     const recorded = routeEvidence.recorded;
     const hasEffortEvidenceMatch = !recorded || catalogStatus !== 'listed'
       ? true
-      : evidenceEfforts.some(e => listedEfforts.includes(e) && (hasWildcard || explicitIds.includes(e)));
+      : (routeEvidence.acceptAnyLiveEffort && listedEfforts.some(e => hasWildcard || explicitIds.includes(e)))
+        || evidenceEfforts.some(e => listedEfforts.includes(e) && (hasWildcard || explicitIds.includes(e)));
 
     const providerDisplay = showProviderId ? `${providerLabel} (${provider})` : providerLabel;
     const modelDisplay = showModelId ? `${modelLabel} (${model})` : modelLabel;

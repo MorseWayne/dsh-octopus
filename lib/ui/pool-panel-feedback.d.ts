@@ -7,10 +7,11 @@ import { type Pool, type PoolRow } from './pool-selection.ts';
 export interface RouteEvidenceInfo {
     readonly recorded: boolean;
     readonly efforts: readonly string[];
+    readonly acceptAnyLiveEffort?: boolean | undefined;
 }
 export type RecordedRouteLookup = (provider: string, model: string) => RouteEvidenceInfo;
 export type RouteEvidenceSource = ReadonlyMap<string, readonly string[]> | RecordedRouteLookup;
-export declare function createRouteEvidenceLookup(atlasLookup?: (provider: string, model: string) => Pick<AtlasModel, 'efforts'> | undefined, legacyCards?: readonly ModelEvidence[]): RecordedRouteLookup;
+export declare function createRouteEvidenceLookup(atlasLookup?: (provider: string, model: string) => (Pick<AtlasModel, 'efforts'> & Partial<Pick<AtlasModel, 'stage' | 'effortStatus' | 'measurements'>>) | undefined, legacyCards?: readonly ModelEvidence[]): RecordedRouteLookup;
 export declare const defaultRouteEvidence: RecordedRouteLookup;
 export type PoolCatalogState = 'loading' | 'failed' | 'allFailed' | 'empty' | 'partial' | 'ready';
 export type PoolEmptyResult = 'none' | 'noCatalog' | 'noModels' | 'failedProvider';

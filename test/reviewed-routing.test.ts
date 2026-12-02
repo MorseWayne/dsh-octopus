@@ -16,8 +16,8 @@ it('keeps V3 defaults and editor round trips; no implied consent or grant',()=>{
   assert.throws(()=>parseRoutingConfig({...baseline,reviewed:{...policy,reviewer:{provider:'a',model:'b'}}}));
 });
 it('requires relevant quality, not just availability or a low public price; unknown hard caps are not zero',()=>{
-  const carbon=MODEL_EVIDENCE.find(x=>x.model.endsWith('carbon'))!;
-  assert.deepEqual(rank([carbon]),[]); assert.deepEqual(rank(MODEL_EVIDENCE,'deep',{...policy,maxEstimatedUsd:3}),[]);
+  const unmeasured=MODEL_EVIDENCE.find(x=>x.model==='gpt-6.1-sol')!;
+  assert.deepEqual(rank([unmeasured]),[]); assert.deepEqual(rank(MODEL_EVIDENCE,'deep',{...policy,maxEstimatedUsd:3}),[]);
   assert.ok(rank(MODEL_EVIDENCE,'custom').every(c=>c.card.model!=='gpt-6.2-sol'));
   assert.deepEqual(rank([MODEL_EVIDENCE.find(c=>c.retired)!]),[]);
   assert.deepEqual(rank(MODEL_EVIDENCE,'deep',{...policy,minTaskBenchmarkPct:100}),[]);

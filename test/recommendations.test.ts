@@ -17,7 +17,7 @@ function catalog(): ModelCatalog {
 }
 
 test('ships a frozen versioned exact manifest with diverse makers for all thirteen categories', () => {
-  assert.equal(RECOMMENDATION_VERSION, '2026-11-28.1');
+  assert.equal(RECOMMENDATION_VERSION, '2026-12-02.1');
   assert.deepEqual(Object.keys(RECOMMENDATION_CANDIDATES), BUILTIN_IDS);
   assert.ok(Object.isFrozen(RECOMMENDATION_CANDIDATES));
   for (const id of BUILTIN_IDS) {
@@ -59,7 +59,7 @@ test('matches installed subscription adapter IDs by exact native catalog entries
   assert.deepEqual(config.builtins.deep?.binding, { mode: 'explicit', provider: 'antigravity', model: 'claude-sonnet-5-5' });
 });
 
-test('prefers fast models, requests only an exact advertised low effort on fallbacks, and respects manual bindings', () => {
+test('prefers active subscription fast models, requests only an exact advertised low effort, and respects manual bindings', () => {
   for (const [provider, model] of [['antigravity-acp', 'gemini-4-hydrogen'], ['openai-codex', 'gpt-6.2-sol']] as const) {
     for (const ids of [[], ['high', 'LOW'], ['high', 'low']]) {
       const available: ModelCatalog = { failures: [], groups: [{ id: provider, name: provider, models: [{ id: model, name: model,
@@ -72,9 +72,9 @@ test('prefers fast models, requests only an exact advertised low effort on fallb
       const expected = { mode: 'explicit', provider, model, ...(ids.includes('low') ? { reasoningEffort: 'low' } : {}) };
       const preview = previewRecommendations(config, available, { overwrite: true });
       for (const id of ['quick', 'scout'] as const) assert.deepEqual(preview.config.builtins[id]!.binding, expected);
+      // Active subscription leaders stay ahead of legacy google/gemini-2.5-flash when both exist.
       available.groups.push({ id: 'google', name: 'Google', models: [{ id: 'gemini-2.5-flash', name: 'Flash', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } }] });
-      assert.deepEqual(previewRecommendations(config, available, { overwrite: true }).config.builtins.scout!.binding,
-        { mode: 'explicit', provider: 'google', model: 'gemini-2.5-flash' });
+      assert.deepEqual(previewRecommendations(config, available, { overwrite: true }).config.builtins.scout!.binding, expected);
     }
   }
 });
@@ -96,7 +96,7 @@ test('selects exact ACP Flash for scout without changing quick or overwriting ma
     assert.deepEqual(previewRecommendations(config, available).config.builtins.scout?.binding, manual);
   }
   assert.deepEqual(RECOMMENDATION_CANDIDATES.quick.slice(0, 3).map(c => [c.provider, c.model]), [
-    ['openai-codex', 'gpt-5.4-mini'], ['antigravity', model], ['deepseek', 'deepseek-chat'],
+    ['antigravity-acp', 'gemini-4-hydrogen'], ['openai-codex', 'gpt-6.2-sol'], ['claude-code', 'claude-haiku-5-5'],
   ]);
 });
 

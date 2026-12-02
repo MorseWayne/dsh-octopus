@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {ATLAS_MODELS, atlasForRoute} from '../src/core/capability-atlas.ts';
+import {ATLAS_MODELS, atlasForMappedRoute, atlasForRoute} from '../src/core/capability-atlas.ts';
 import type {ModelEvidence} from '../src/core/model-evidence.ts';
 import {createDefaultRoutingConfig, MAX_CANDIDATE_POOL_SIZE} from '../src/core/routing-policy.ts';
 import type {ModelCatalog} from '../src/core/recommendations.ts';
@@ -397,12 +397,14 @@ test('pool copy keys have matching en/zh placeholders', () => {
   }
 });
 
-test('recorded status uses exact provider/model from capability atlas while staying compatible with legacy strict cards', () => {
+test('recorded status uses exact canonical model IDs across custom subscription proxies while staying compatible with legacy strict cards', () => {
   assert.ok(ATLAS_MODELS.length > 0);
   assert.ok(atlasForRoute('google', 'gemini-4-neon'));
   assert.ok(atlasForRoute('google-vertex', 'gemini-3.6-flash'));
   assert.ok(atlasForRoute('openai', 'gpt-6.2-astra'));
-  assert.equal(atlasForRoute('custom-proxy', 'gemini-4-neon'), undefined);
+  assert.equal(atlasForMappedRoute('custom-proxy', 'gemini-4-neon'), undefined);
+  assert.equal(atlasForRoute('custom-proxy', 'gemini-4-neon')?.id, 'gemini-4-neon');
+  assert.equal(atlasForRoute('custom-proxy', 'gemini-4-neon-custom'), undefined);
 
   const catalog = indexCatalog({
     groups: [
@@ -412,7 +414,7 @@ test('recorded status uses exact provider/model from capability atlas while stay
         models: [
           {id: 'gemini-4-neon', name: 'Gemini 4 Neon', reasoning: {efforts: [{id: 'medium', name: 'Medium'}, {id: 'high', name: 'High'}]}},
           {id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', reasoning: {efforts: [{id: 'high', name: 'High'}]}},
-          {id: 'gpt-6.2-astra', name: 'Wrong Provider GPT'},
+          {id: 'unknown-google-model', name: 'Unknown Model'},
         ],
       },
       {
@@ -427,6 +429,8 @@ test('recorded status uses exact provider/model from capability atlas while stay
         name: 'Custom Proxy',
         models: [
           {id: 'gemini-4-neon', name: 'Proxied Neon', reasoning: {efforts: [{id: 'high', name: 'High'}]}},
+          {id: 'glm-5.2', name: 'GLM 5.2', reasoning: {efforts: [{id: 'high', name: 'High'}]}},
+          {id: 'gemini-4-neon-custom', name: 'Custom Unlisted Suffix', reasoning: {efforts: [{id: 'high', name: 'High'}]}},
         ],
       },
     ],
@@ -438,12 +442,13 @@ test('recorded status uses exact provider/model from capability atlas while stay
     {provider: 'openai', model: 'gpt-6.2-astra'},
     {provider: 'google', model: 'gemini-2.5-pro'},
     {provider: 'custom-proxy', model: 'gemini-4-neon'},
-    {provider: 'google', model: 'gpt-6.2-astra'},
+    {provider: 'custom-proxy', model: 'glm-5.2'},
+    {provider: 'custom-proxy', model: 'gemini-4-neon-custom'},
+    {provider: 'google', model: 'unknown-google-model'},
   ];
   const grants = readyGrants(pool);
   const {groups} = searchCatalog(catalog, '', 48);
 
-  // Default lookup (no custom map passed) uses ATLAS_MODELS / atlasForRoute exact provider/model.
   const pickerOptions = flattenPickerOptions(buildPickerGroups(groups, pool, catalog, grants));
   const opt = (provider: string, model: string) =>
     pickerOptions.find(item => item.provider === provider && item.model === model)!;
@@ -451,9 +456,11 @@ test('recorded status uses exact provider/model from capability atlas while stay
   assert.equal(opt('google', 'gemini-4-neon').recorded, true);
   assert.equal(opt('openai', 'gpt-6.2-astra').recorded, true);
   assert.equal(opt('google', 'gemini-2.5-pro').recorded, true);
-  // Same model id under an unmapped provider is NOT recorded.
-  assert.equal(opt('custom-proxy', 'gemini-4-neon').recorded, false);
-  assert.equal(opt('google', 'gpt-6.2-astra').recorded, false);
+  // Exact canonical model ID on a custom subscription proxy IS recorded; non-exact/unknown IDs are NOT.
+  assert.equal(opt('custom-proxy', 'gemini-4-neon').recorded, true);
+  assert.equal(opt('custom-proxy', 'glm-5.2').recorded, true);
+  assert.equal(opt('custom-proxy', 'gemini-4-neon-custom').recorded, false);
+  assert.equal(opt('google', 'unknown-google-model').recorded, false);
 
   const chips = buildChipViewModels(pool, catalog, true, false, grants);
   const chip = (provider: string, model: string) =>
@@ -463,12 +470,17 @@ test('recorded status uses exact provider/model from capability atlas while stay
   assert.equal(chip('google', 'gemini-4-neon').hasEffortEvidenceMatch, true);
   assert.equal(chip('openai', 'gpt-6.2-astra').recorded, true);
   assert.equal(chip('openai', 'gpt-6.2-astra').hasEffortEvidenceMatch, true);
+  assert.equal(chip('custom-proxy', 'gemini-4-neon').recorded, true);
+  assert.equal(chip('custom-proxy', 'gemini-4-neon').hasEffortEvidenceMatch, true);
+  // Active Coding Plan model with unverified static efforts accepts valid live efforts without false mismatch.
+  assert.equal(chip('custom-proxy', 'glm-5.2').recorded, true);
+  assert.equal(chip('custom-proxy', 'glm-5.2').hasEffortEvidenceMatch, true);
   // Historical atlas entry is recorded in the atlas, but has no verifiable nomination efforts.
   assert.equal(chip('google', 'gemini-2.5-pro').recorded, true);
   assert.equal(chip('google', 'gemini-2.5-pro').hasEffortEvidenceMatch, false);
-  // Unmapped providers remain unrecorded on chips as well.
-  assert.equal(chip('custom-proxy', 'gemini-4-neon').recorded, false);
-  assert.equal(chip('google', 'gpt-6.2-astra').recorded, false);
+  // Unknown or non-exact suffix IDs remain unrecorded.
+  assert.equal(chip('custom-proxy', 'gemini-4-neon-custom').recorded, false);
+  assert.equal(chip('google', 'unknown-google-model').recorded, false);
 
   // Legacy strict cards (non-retired) outside the atlas remain compatible, while retired-only cards stay unrecorded.
   const customStrictCards: readonly ModelEvidence[] = [

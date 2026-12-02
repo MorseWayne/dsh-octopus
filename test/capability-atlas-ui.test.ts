@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ATLAS_MODELS, type AtlasModel } from '../src/core/capability-atlas.ts';
+import { ATLAS_FAMILIES, ATLAS_MODELS, SUBSCRIPTION_PLANS, type AtlasModel } from '../src/core/capability-atlas.ts';
 import { BUILTIN_IDS, BUILTINS } from '../src/core/categories.ts';
 import { indexCatalog } from '../src/ui/catalog-index.ts';
 import { atlasEn, atlasZh, formatAtlasCopy } from '../src/ui/capability-atlas-copy.ts';
 import {
+  availableAtlasFamilies,
+  availableAtlasSubscriptions,
   availableAtlasSuites,
   availableAtlasTasks,
   buildSuiteComparison,
+  countSubscriptionsForContext,
   countTasksForContext,
   DEFAULT_ATLAS_FILTERS,
   failedMappedProviders,
@@ -90,17 +93,31 @@ test('atlas copy has complete en/zh keys, matching placeholders, and non-retirem
   assert.notEqual(atlasZh.specProductEfforts, atlasZh.specBenchmarkedEfforts);
 });
 
-test('filters separate family, built-in task categories, and strict documented image support', () => {
+test('filters separate family, subscription channel, built-in task categories, and strict documented image support', () => {
   assert.equal(isFilterActive(DEFAULT_ATLAS_FILTERS), false);
   assert.equal(filterAtlasModels(ATLAS_MODELS, DEFAULT_ATLAS_FILTERS).length, ATLAS_MODELS.length);
 
-  const geminiOnly = filterAtlasModels(ATLAS_MODELS, { ...DEFAULT_ATLAS_FILTERS, family: 'Gemini' });
+  const families = availableAtlasFamilies(ATLAS_MODELS);
+  assert.deepEqual(families, ATLAS_FAMILIES);
+  const totalByFamily = families.reduce((sum, family) => {
+    const subset = filterAtlasModels(ATLAS_MODELS, { ...DEFAULT_ATLAS_FILTERS, family });
+    assert.ok(subset.length > 0, `expected models for ${family}`);
+    assert.ok(subset.every(m => m.family === family));
+    return sum + subset.length;
+  }, 0);
+  assert.equal(totalByFamily, ATLAS_MODELS.length);
+
   const gptOnly = filterAtlasModels(ATLAS_MODELS, { ...DEFAULT_ATLAS_FILTERS, family: 'GPT' });
-  assert.ok(geminiOnly.length > 0);
-  assert.ok(gptOnly.length > 0);
-  assert.ok(geminiOnly.every(m => m.family === 'Gemini'));
-  assert.ok(gptOnly.every(m => m.family === 'GPT'));
-  assert.equal(geminiOnly.length + gptOnly.length, ATLAS_MODELS.length);
+
+  const subscriptions = availableAtlasSubscriptions(ATLAS_MODELS);
+  assert.deepEqual(subscriptions, SUBSCRIPTION_PLANS);
+  const subCounts = countSubscriptionsForContext(ATLAS_MODELS, DEFAULT_ATLAS_FILTERS, subscriptions);
+  for (const plan of subscriptions) {
+    const matched = filterAtlasModels(ATLAS_MODELS, { ...DEFAULT_ATLAS_FILTERS, subscription: plan });
+    assert.ok(matched.length > 0, `expected models for subscription ${plan}`);
+    assert.equal(subCounts.get(plan), matched.length);
+  }
+  assert.equal(isFilterActive({ ...DEFAULT_ATLAS_FILTERS, subscription: 'claude-subscription' }), true);
 
   const frontend = filterAtlasModels(ATLAS_MODELS, { ...DEFAULT_ATLAS_FILTERS, task: 'frontend-engineering' });
   assert.ok(frontend.length > 0);
@@ -117,7 +134,10 @@ test('filters separate family, built-in task categories, and strict documented i
     ['img-yes'],
   );
 
-  // In bundled ATLAS_MODELS, imageOnly must match strictly image === true entries.
+  // In bundled ATLAS_MODELS, imageOnly must match strictly image === true entries (e.g. text-only GLM-5.3 excluded).
+  const glmImage = filterAtlasModels(ATLAS_MODELS, { family: 'GLM', task: 'all', imageOnly: true });
+  assert.equal(glmImage.some(m => m.id === 'glm-5.3'), false);
+  assert.equal(glmImage.some(m => m.id === 'glm-5.3-flash'), true);
   const gptWithImage = filterAtlasModels(ATLAS_MODELS, { family: 'GPT', task: 'all', imageOnly: true });
   assert.equal(gptWithImage.length, gptOnly.filter(m => m.image === true).length);
   assert.ok(gptWithImage.every(m => m.image === true));
@@ -140,6 +160,7 @@ test('same-suite comparison isolates one suite, keeps efforts distinct, and neve
   const suites = availableAtlasSuites(ATLAS_MODELS);
   assert.ok(suites.includes('FrontierCode-AA 2.0'));
   assert.ok(suites.includes('Terminal-Bench 4.1'));
+  assert.ok(suites.includes('AA Intelligence Index v5.0.2'));
 
   const terminal = buildSuiteComparison(ATLAS_MODELS, 'Terminal-Bench 4.1');
   assert.equal(terminal.scaleMax, 100);
@@ -148,7 +169,7 @@ test('same-suite comparison isolates one suite, keeps efforts distinct, and neve
 
   // Multiple efforts on gpt-6.2-astra remain separate entries, never averaged.
   const astraRows = terminal.measured.filter(r => r.model.id === 'gpt-6.2-astra');
-  assert.deepEqual(astraRows.map(r => r.effort), ['xhigh', 'high']);
+  assert.deepEqual(astraRows.map(r => r.effort), ['xhigh', 'max', 'high', 'medium', 'low']);
   assert.ok(astraRows[0]!.score > astraRows[1]!.score);
 
   // Sorted descending by score within the single suite.
@@ -157,9 +178,9 @@ test('same-suite comparison isolates one suite, keeps efforts distinct, and neve
   }
 
   // Models without a figure in this suite stay in unmeasured and never appear as 0 in measured.
-  assert.ok(terminal.unmeasured.some(m => m.id === 'gemini-4-carbon'));
+  assert.ok(terminal.unmeasured.some(m => m.id === 'gemini-4-argon'));
   assert.ok(terminal.unmeasured.some(m => m.id === 'gpt-6.1-sol'));
-  assert.equal(terminal.measured.some(r => r.model.id === 'gemini-4-carbon'), false);
+  assert.equal(terminal.measured.some(r => r.model.id === 'gemini-4-argon'), false);
   assert.equal(terminal.measured.some(r => r.model.id === 'gpt-6.1-sol'), false);
 
   // Non-100 scale and invalid scores are handled cleanly without zero-filling.
@@ -192,8 +213,8 @@ test('same-suite comparison isolates one suite, keeps efforts distinct, and neve
   assert.deepEqual(elo.unmeasured.map(m => m.id), ['elo-missing']);
 
   const grouped = groupModelMeasurements(ATLAS_MODELS.find(m => m.id === 'gpt-6.2-astra')!);
-  assert.deepEqual(grouped.map(g => g.suite), ['FrontierCode-AA 2.0', 'Terminal-Bench 4.1']);
-  assert.equal(grouped[0]!.entries.length, 2);
+  assert.deepEqual(grouped.map(g => g.suite), ['FrontierCode-AA 2.0', 'Terminal-Bench 4.1', 'AA Intelligence Index v5.0.2']);
+  assert.equal(grouped[0]!.entries.length, 5);
 });
 
 test('effort profile distinguishes product-supported efforts, benchmarked efforts, Gemini 2.5 no-named levels, and unverified specs', () => {
@@ -204,19 +225,20 @@ test('effort profile distinguishes product-supported efforts, benchmarked effort
   const astra = ATLAS_MODELS.find(m => m.id === 'gpt-6.2-astra')!;
   const sol61 = ATLAS_MODELS.find(m => m.id === 'gpt-6.1-sol')!;
   const terra = ATLAS_MODELS.find(m => m.id === 'gpt-6.1-terra')!;
+  const glm53 = ATLAS_MODELS.find(m => m.id === 'glm-5.3')!;
+  const haiku45 = ATLAS_MODELS.find(m => m.id === 'claude-haiku-4-5')!;
 
-  // Product supports 4 levels, while only 'high' has bundled public benchmark measurements.
   assert.deepEqual(resolveEffortProfile(neon), {
     productKind: 'verified',
     productEfforts: ['low', 'medium', 'high', 'xhigh'],
-    benchmarkedEfforts: ['high'],
+    benchmarkedEfforts: ['xhigh', 'high', 'medium', 'low'],
   });
 
-  // GPT 6.2 Astra: 5 verified product levels, 2 benchmarked efforts, plus effortSource reference.
+  // GPT 6.2 Astra: 5 verified product levels, all 5 benchmarked, plus effortSource reference.
   assert.deepEqual(resolveEffortProfile(astra), {
     productKind: 'verified',
     productEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    benchmarkedEfforts: ['high', 'xhigh'],
+    benchmarkedEfforts: ['max', 'xhigh', 'high', 'medium', 'low'],
   });
   assert.ok(astra.effortSource && safeExternalUrl(astra.effortSource));
 
@@ -228,28 +250,40 @@ test('effort profile distinguishes product-supported efforts, benchmarked effort
   });
   assert.equal(sol61.effortSource, undefined);
 
-  // GPT 6.1 Terra: 6 verified product levels including 'none', benchmarked only at 'high'.
+  // GPT 6.1 Terra: 6 verified product levels including 'none', all 6 benchmarked.
   assert.deepEqual(resolveEffortProfile(terra), {
     productKind: 'verified',
     productEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-    benchmarkedEfforts: ['high'],
+    benchmarkedEfforts: ['max', 'xhigh', 'high', 'medium', 'low', 'none'],
   });
   assert.equal(terra.effortSource, undefined);
 
-  // Verified product efforts with zero public benchmark figures.
+  // Argon has 3 product efforts and AA index benchmarks on high/medium only.
   assert.deepEqual(resolveEffortProfile(argon), {
     productKind: 'verified',
     productEfforts: ['low', 'medium', 'high'],
-    benchmarkedEfforts: [],
+    benchmarkedEfforts: ['high', 'medium'],
   });
 
-  // Gemini 2.5 models have empty efforts without effortStatus:'unverified' -> verified no named levels.
+  // GLM-5.3 has unverified product named levels even though AA benchmarked max & low.
+  assert.deepEqual(resolveEffortProfile(glm53), {
+    productKind: 'unverified',
+    productEfforts: [],
+    benchmarkedEfforts: ['max', 'low'],
+  });
+
+  // Gemini 2.5 and Claude Haiku 4.5 have empty efforts without effortStatus:'unverified' -> verified no named levels.
   assert.deepEqual(resolveEffortProfile(flashLite25), {
     productKind: 'noneNamed',
     productEfforts: [],
     benchmarkedEfforts: [],
   });
   assert.deepEqual(resolveEffortProfile(pro25), {
+    productKind: 'noneNamed',
+    productEfforts: [],
+    benchmarkedEfforts: [],
+  });
+  assert.deepEqual(resolveEffortProfile(haiku45), {
     productKind: 'noneNamed',
     productEfforts: [],
     benchmarkedEfforts: [],
@@ -305,8 +339,9 @@ test('effort profile distinguishes product-supported efforts, benchmarked effort
   });
 });
 
-test('connection status distinguishes connected, notConnected, and unverified without borrowing providers or inferring retirement', () => {
+test('connection status distinguishes connected, discovered custom proxies, notConnected, and unverified without inferring retirement', () => {
   const neon = ATLAS_MODELS.find(m => m.id === 'gemini-4-neon')!;
+  const carbon = ATLAS_MODELS.find(m => m.id === 'gemini-4-carbon')!;
   const astra = ATLAS_MODELS.find(m => m.id === 'gpt-6.2-astra')!;
   const legacyPro = ATLAS_MODELS.find(m => m.id === 'gemini-2.5-pro')!;
 
@@ -326,7 +361,10 @@ test('connection status distinguishes connected, notConnected, and unverified wi
       {
         id: 'third-party-proxy',
         name: 'Third-Party Proxy',
-        models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { id: 'gemini-4-carbon-custom', name: 'Custom Carbon' },
+        ],
       },
       {
         id: 'google',
@@ -341,28 +379,34 @@ test('connection status distinguishes connected, notConnected, and unverified wi
   assert.equal(resolveModelConnection(astra, catalog, false).status, 'unverified');
   assert.equal(resolveRouteStatus({ provider: 'openai-codex', model: 'gpt-6.2-astra' }, catalog, false).reason, 'catalogNotReady');
 
-  // Connected on openai-codex, unverified on failed aisub2api, notConnected on unlisted openai.
+  // Connected on openai-codex, unverified on failed aisub2api, notConnected on unlisted mapped providers.
   const astraConn = resolveModelConnection(astra, catalog, true);
   assert.equal(astraConn.status, 'connected');
   assert.deepEqual(astraConn.connectedRoutes.map(r => r.provider), ['openai-codex']);
   assert.deepEqual(astraConn.connectedRoutes[0]!.advertisedEfforts, ['high', 'xhigh']);
   assert.deepEqual(astraConn.unverifiedRoutes.map(r => r.provider), ['aisub2api']);
-  assert.deepEqual(astraConn.notConnectedRoutes.map(r => r.provider), ['openai']);
+  assert.ok(astraConn.notConnectedRoutes.some(r => r.provider === 'openai'));
 
-  // Must NEVER borrow third-party-proxy/gemini-4-neon when third-party-proxy is not in neon.routes.
-  // Because aisub2api (which IS in neon.routes) failed, neon is unverified rather than connected.
+  // Exact canonical model ID on a custom provider is discovered as connected (with discovered: true).
   const neonConn = resolveModelConnection(neon, catalog, true);
-  assert.equal(neonConn.status, 'unverified');
-  assert.equal(neonConn.connectedRoutes.length, 0);
+  assert.equal(neonConn.status, 'connected');
+  assert.deepEqual(neonConn.connectedRoutes.map(r => r.provider), ['third-party-proxy']);
+  assert.equal(neonConn.connectedRoutes[0]!.discovered, true);
+  assert.deepEqual(neonConn.unverifiedRoutes.map(r => r.provider), ['aisub2api']);
 
-  // Without failed providers, a matching model ID on an unmapped provider is strictly notConnected.
-  const cleanWrongProvider = indexCatalog({
-    groups: [{ id: 'third-party-proxy', name: 'Proxy', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] }],
+  // Non-exact substring model ID ('gemini-4-carbon-custom') MUST NEVER match; failed aisub2api leaves carbon unverified.
+  const carbonConn = resolveModelConnection(carbon, catalog, true);
+  assert.equal(carbonConn.status, 'unverified');
+  assert.equal(carbonConn.connectedRoutes.length, 0);
+
+  // Without failed providers, a non-exact model ID stays strictly notConnected.
+  const cleanSubstringOnly = indexCatalog({
+    groups: [{ id: 'third-party-proxy', name: 'Proxy', models: [{ id: 'gemini-4-neon-custom', name: 'Custom Neon' }] }],
     failures: [],
   });
-  const neonWrongProvider = resolveModelConnection(neon, cleanWrongProvider, true);
-  assert.equal(neonWrongProvider.status, 'notConnected');
-  assert.equal(neonWrongProvider.connectedRoutes.length, 0);
+  const neonSubstring = resolveModelConnection(neon, cleanSubstringOnly, true);
+  assert.equal(neonSubstring.status, 'notConnected');
+  assert.equal(neonSubstring.connectedRoutes.length, 0);
 
   // Historical stage does NOT block live connected status when a mapped provider lists it.
   assert.equal(legacyPro.stage, 'historical');
@@ -380,7 +424,7 @@ test('connection status distinguishes connected, notConnected, and unverified wi
   assert.deepEqual(failedMappedProviders(ATLAS_MODELS, catalog, true), ['AI Sub2API']);
   assert.deepEqual(failedMappedProviders(ATLAS_MODELS, catalog, false), []);
 
-  const counts = summarizeConnectionCounts([astra, neon, legacyPro], catalog, true);
+  const counts = summarizeConnectionCounts([astra, carbon, legacyPro], catalog, true);
   assert.deepEqual(counts, { connected: 2, unverified: 1, notConnected: 0 });
 });
 

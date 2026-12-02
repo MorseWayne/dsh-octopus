@@ -1,13 +1,16 @@
 import * as React from 'react';
-import { ATLAS_MODELS, type AtlasModel } from '../core/capability-atlas.ts';
+import { ATLAS_MODELS, type AtlasFamily, type AtlasModel, type SubscriptionPlanId } from '../core/capability-atlas.ts';
 import type { CatalogIndex } from './catalog-index.ts';
 import type { Translate } from './settings-copy.ts';
 import { formatAtlasCopy, type AtlasCopyKey, type AtlasLocale } from './capability-atlas-copy.ts';
 import { atlasStyles } from './capability-atlas-styles.tsx';
 import {
+  availableAtlasFamilies,
+  availableAtlasSubscriptions,
   availableAtlasSuites,
   availableAtlasTasks,
   buildSuiteComparison,
+  countSubscriptionsForContext,
   countTasksForContext,
   DEFAULT_ATLAS_FILTERS,
   failedMappedProviders,
@@ -28,6 +31,7 @@ import {
   type AtlasFilterState,
   type AtlasModelConnection,
   type AtlasRouteEvaluation,
+  type AtlasSubscriptionFilter,
 } from './capability-atlas-view.ts';
 
 export interface CapabilityAtlasProps {
@@ -36,9 +40,10 @@ export interface CapabilityAtlasProps {
   ready: boolean;
 }
 
+const ALL_FAMILIES = availableAtlasFamilies(ATLAS_MODELS);
+const ALL_SUBSCRIPTIONS = availableAtlasSubscriptions(ATLAS_MODELS);
 const ALL_TASKS = availableAtlasTasks(ATLAS_MODELS);
 const ALL_SUITES = availableAtlasSuites(ATLAS_MODELS);
-const FAMILIES: readonly AtlasModel['family'][] = ['Gemini', 'GPT'];
 
 type CopyFn = (key: AtlasCopyKey, params?: Readonly<Record<string, string | number>>) => string;
 
@@ -59,9 +64,24 @@ function statusCopyKey(status: AtlasConnectionStatus): AtlasCopyKey {
   }
 }
 
+function subscriptionCopyKey(plan: SubscriptionPlanId): AtlasCopyKey {
+  switch (plan) {
+    case 'openai-codex': return 'subOpenaiCodex';
+    case 'google-antigravity': return 'subGoogleAntigravity';
+    case 'claude-subscription': return 'subClaudeSubscription';
+    case 'github-copilot': return 'subGithubCopilot';
+    case 'cn-coding-plan': return 'subCnCodingPlan';
+  }
+}
+
 function routeDetailText(route: AtlasRouteEvaluation, copy: CopyFn): string {
   switch (route.reason) {
     case 'listed':
+      if (route.discovered) {
+        return route.advertisedEfforts.length > 0
+          ? copy('routeDiscoveredEfforts', { efforts: route.advertisedEfforts.join(', ') })
+          : copy('routeDiscoveredNoEfforts');
+      }
       return route.advertisedEfforts.length > 0
         ? copy('routeListedEfforts', { efforts: route.advertisedEfforts.join(', ') })
         : copy('routeListedNoEfforts');
@@ -123,6 +143,7 @@ function ModelDossier({
   const suiteGroups = groupModelMeasurements(model);
   const effortProfile = resolveEffortProfile(model);
   const noteText = model.notes?.[locale] || model.notes?.en || model.notes?.zh;
+  const subscriptions = model.subscriptions ?? [];
 
   const connectedProviders = connection.connectedRoutes.map(formatProviderLabel).join(', ');
   const unverifiedProviders = connection.unverifiedRoutes.map(formatProviderLabel).join(', ');
@@ -182,6 +203,17 @@ function ModelDossier({
                 : <span className="dtr-atlas-cell-muted">{copy('imageUnverifiedDetail')}</span>}
           </dd>
         </div>
+
+        {subscriptions.length > 0 && <div className="dtr-atlas-spec-item dtr-atlas-spec-wide">
+          <dt>{copy('specSubscriptions')}</dt>
+          <dd>
+            <div className="dtr-atlas-tags">
+              {subscriptions.map(plan => (
+                <span key={plan} className="dtr-atlas-tag">{copy(subscriptionCopyKey(plan))}</span>
+              ))}
+            </div>
+          </dd>
+        </div>}
 
         <div className="dtr-atlas-spec-item dtr-atlas-spec-wide">
           <dt>{copy('specProductEfforts')}</dt>
@@ -335,21 +367,38 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
   const query = search.trim().toLowerCase();
   const searchedBase = React.useMemo(
     () => query
-      ? ATLAS_MODELS.filter(m => m.label.toLowerCase().includes(query) || m.id.toLowerCase().includes(query) || m.family.toLowerCase().includes(query))
+      ? ATLAS_MODELS.filter(m =>
+        m.label.toLowerCase().includes(query)
+        || m.id.toLowerCase().includes(query)
+        || m.family.toLowerCase().includes(query)
+        || (m.aliases?.some(alias => alias.toLowerCase().includes(query)) ?? false))
       : ATLAS_MODELS,
     [query],
   );
 
   const familyBase = React.useMemo(
-    () => filterAtlasModels(searchedBase, { family: 'all', task: filters.task, imageOnly: filters.imageOnly }),
-    [searchedBase, filters.task, filters.imageOnly],
+    () => filterAtlasModels(searchedBase, {
+      family: 'all',
+      subscription: filters.subscription ?? 'all',
+      task: filters.task,
+      imageOnly: filters.imageOnly,
+    }),
+    [searchedBase, filters.subscription, filters.task, filters.imageOnly],
   );
 
   const familyCounts = React.useMemo(() => {
-    const counts: Record<AtlasModel['family'], number> = { Gemini: 0, GPT: 0 };
-    for (const model of familyBase) counts[model.family]++;
+    const counts = new Map<AtlasFamily, number>();
+    for (const family of ALL_FAMILIES) counts.set(family, 0);
+    for (const model of familyBase) {
+      counts.set(model.family, (counts.get(model.family) ?? 0) + 1);
+    }
     return counts;
   }, [familyBase]);
+
+  const subscriptionCounts = React.useMemo(
+    () => countSubscriptionsForContext(searchedBase, filters, ALL_SUBSCRIPTIONS),
+    [searchedBase, filters],
+  );
 
   const taskCounts = React.useMemo(
     () => countTasksForContext(searchedBase, filters, ALL_TASKS),
@@ -389,6 +438,10 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
 
   const setFamily = (family: AtlasFamilyFilter) => {
     setFilters(prev => (prev.family === family ? prev : { ...prev, family }));
+  };
+
+  const setSubscription = (subscription: AtlasSubscriptionFilter) => {
+    setFilters(prev => ((prev.subscription ?? 'all') === subscription ? prev : { ...prev, subscription }));
   };
 
   const setTask = (task: 'all' | string) => {
@@ -447,19 +500,41 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
           >
             {copy('familyAll', { count: familyBase.length })}
           </button>
-          {FAMILIES.map(family => <button
-            key={family}
-            type="button"
-            className="dtr-atlas-chip"
-            aria-pressed={filters.family === family}
-            data-empty={familyCounts[family] === 0 || undefined}
-            onClick={() => setFamily(family)}
-          >
-            {copy('familyItem', { family, count: familyCounts[family] })}
-          </button>)}
+          {ALL_FAMILIES.map(family => {
+            const count = familyCounts.get(family) ?? 0;
+            return <button
+              key={family}
+              type="button"
+              className="dtr-atlas-chip"
+              aria-pressed={filters.family === family}
+              data-empty={count === 0 || undefined}
+              onClick={() => setFamily(family)}
+            >
+              {copy('familyItem', { family, count })}
+            </button>;
+          })}
         </div>
 
         <div className="dtr-atlas-filter-controls">
+          {ALL_SUBSCRIPTIONS.length > 0 && (
+            <select
+              aria-label={copy('subscriptionLabel')}
+              className="dtr-atlas-select"
+              value={filters.subscription ?? 'all'}
+              onChange={event => setSubscription(event.currentTarget.value as AtlasSubscriptionFilter)}
+            >
+              <option value="all">{copy('subscriptionAll')}</option>
+              {ALL_SUBSCRIPTIONS.map(plan => {
+                const count = subscriptionCounts.get(plan) ?? 0;
+                return (
+                  <option key={plan} value={plan}>
+                    {copy(subscriptionCopyKey(plan))} ({count})
+                  </option>
+                );
+              })}
+            </select>
+          )}
+
           {ALL_TASKS.length > 0 && (
             <select
               aria-label={copy('taskLabel')}

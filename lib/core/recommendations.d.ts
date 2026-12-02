@@ -29,7 +29,7 @@ export interface RecommendationCandidate {
     readonly preferredEffort?: string;
 }
 /** Curated exact IDs, not benchmark rankings or promises of availability or authorization. */
-export declare const RECOMMENDATION_VERSION = "2026-11-28.1";
+export declare const RECOMMENDATION_VERSION = "2026-12-02.1";
 export declare const RECOMMENDATION_CANDIDATES: Readonly<Record<BuiltinId, readonly RecommendationCandidate[]>>;
 export interface RecommendationChange {
     category: BuiltinId;

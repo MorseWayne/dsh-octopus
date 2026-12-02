@@ -2,7 +2,7 @@ export type AtlasLocale = 'en' | 'zh';
 export declare const atlasEn: {
     readonly title: "Model capability atlas";
     readonly staticBadge: "Static bundled research";
-    readonly staticNotice: "Bundled offline reference material. Browsing never changes candidate lists, routing rules, or model authorizations, and makes no model or network requests.";
+    readonly staticNotice: "Bundled offline reference material for active subscription models. Browsing never changes candidate lists, routing rules, or model authorizations, and makes no model or network requests.";
     readonly showingCount: "Showing {shown} of {total} models";
     readonly catalogUnverifiedBanner: "Host model catalog is not verified yet. Connection badges stay marked unverified until the catalog loads.";
     readonly catalogPartialBanner: "Some providers could not be checked ({providers}). Mapped routes on those providers remain unverified.";
@@ -13,6 +13,13 @@ export declare const atlasEn: {
     readonly familyLabel: "Family";
     readonly familyAll: "All ({count})";
     readonly familyItem: "{family} ({count})";
+    readonly subscriptionLabel: "Subscription channel";
+    readonly subscriptionAll: "All subscriptions";
+    readonly subOpenaiCodex: "ChatGPT / Codex";
+    readonly subGoogleAntigravity: "Antigravity / Gemini CLI";
+    readonly subClaudeSubscription: "Claude Pro / Max";
+    readonly subGithubCopilot: "GitHub Copilot";
+    readonly subCnCodingPlan: "Domestic Coding Plans";
     readonly imageOnlyToggle: "Verified image input";
     readonly taskLabel: "Task capability";
     readonly taskAll: "All tasks";
@@ -47,6 +54,7 @@ export declare const atlasEn: {
     readonly specInput: "Product input";
     readonly specProductEfforts: "Product reasoning efforts";
     readonly specBenchmarkedEfforts: "Benchmarked efforts";
+    readonly specSubscriptions: "Subscription channels";
     readonly specUpdated: "Updated";
     readonly specSource: "Static spec source";
     readonly specTasks: "Documented task capabilities";
@@ -61,12 +69,14 @@ export declare const atlasEn: {
     readonly statusNotConnected: "Not connected";
     readonly statusUnverified: "Unverified";
     readonly statusConnectedVia: "Connected via {providers}";
-    readonly statusNotConnectedHint: "Not listed under any mapped provider in this host catalog. Absence from this account or host does not mean the model is retired.";
+    readonly statusNotConnectedHint: "Not listed under any connected provider in this host catalog. Absence from this account or host does not mean the model is retired.";
     readonly statusUnverifiedHint: "At least one mapped provider could not be checked, or the host catalog is not ready yet.";
     readonly statusNoMappedRoutes: "No DSH provider route is mapped for this entry in the bundled atlas.";
     readonly statusConnectedPartialUnverified: "Connected via {connected}; {unverified} could not be checked.";
     readonly routeListedEfforts: "Listed (route-advertised efforts: {efforts})";
     readonly routeListedNoEfforts: "Listed (no route-advertised efforts)";
+    readonly routeDiscoveredEfforts: "Matched by exact model ID (route-advertised efforts: {efforts})";
+    readonly routeDiscoveredNoEfforts: "Matched by exact model ID (no route-advertised efforts)";
     readonly routeCatalogNotReady: "Catalog not verified";
     readonly routeProviderFailed: "Provider check failed";
     readonly routeProviderNotListed: "Provider not connected on this host";

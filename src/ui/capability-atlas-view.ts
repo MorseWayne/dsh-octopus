@@ -1,18 +1,27 @@
 import { BUILTIN_IDS, BUILTINS, isBuiltinId } from '../core/categories.ts';
-import type { AtlasModel } from '../core/capability-atlas.ts';
+import {
+  ATLAS_FAMILIES,
+  SUBSCRIPTION_PLANS,
+  type AtlasFamily,
+  type AtlasModel,
+  type SubscriptionPlanId,
+} from '../core/capability-atlas.ts';
 import type { CatalogIndex } from './catalog-index.ts';
 import type { AtlasLocale } from './capability-atlas-copy.ts';
 
-export type AtlasFamilyFilter = 'all' | AtlasModel['family'];
+export type AtlasFamilyFilter = 'all' | AtlasFamily;
+export type AtlasSubscriptionFilter = 'all' | SubscriptionPlanId;
 
 export interface AtlasFilterState {
   readonly family: AtlasFamilyFilter;
+  readonly subscription?: AtlasSubscriptionFilter;
   readonly task: 'all' | string;
   readonly imageOnly: boolean;
 }
 
 export const DEFAULT_ATLAS_FILTERS: AtlasFilterState = Object.freeze({
   family: 'all',
+  subscription: 'all',
   task: 'all',
   imageOnly: false,
 });
@@ -34,6 +43,8 @@ export interface AtlasRouteEvaluation {
   readonly providerName?: string | undefined;
   readonly liveName?: string | undefined;
   readonly advertisedEfforts: readonly string[];
+  /** True when discovered on a custom connected provider via exact canonical ID / alias match. */
+  readonly discovered?: boolean | undefined;
 }
 
 export interface AtlasModelConnection {
@@ -160,12 +171,13 @@ export function resolveRouteStatus(
 }
 
 /**
- * Evaluates a model's host connection status solely from its explicit routes
- * and the current catalog. Never infers retirement from absence, and never
- * overrides live availability with the model's stage.
+ * Evaluates a model's host connection status from its explicit routes plus any custom
+ * connected provider in the live catalog that lists the exact canonical model ID or
+ * documented exact alias (never substring/prefix matching).
+ * Never infers retirement from absence, and never overrides live availability with stage.
  */
 export function resolveModelConnection(
-  model: Pick<AtlasModel, 'routes'>,
+  model: Pick<AtlasModel, 'routes'> & Partial<Pick<AtlasModel, 'id' | 'aliases'>>,
   catalog: CatalogIndex,
   ready: boolean,
 ): AtlasModelConnection {
@@ -185,6 +197,31 @@ export function resolveModelConnection(
   }
 
   const noMappedRoutes = seen.size === 0;
+
+  if (ready && !noMappedRoutes && model.id) {
+    const exactIds = [model.id, ...(model.aliases ?? [])];
+    for (const provider of catalog.values()) {
+      if (provider.failed) continue;
+      for (const candidateId of exactIds) {
+        const key = JSON.stringify([provider.id, candidateId]);
+        if (seen.has(key)) continue;
+        const indexed = provider.models.get(candidateId);
+        if (!indexed) continue;
+        seen.add(key);
+        connectedRoutes.push({
+          provider: provider.id,
+          model: candidateId,
+          status: 'connected',
+          reason: 'listed',
+          providerName: provider.name,
+          liveName: indexed.model.name,
+          advertisedEfforts: indexed.model.reasoning?.efforts.map(e => e.id) ?? [],
+          discovered: true,
+        });
+      }
+    }
+  }
+
   const status: AtlasConnectionStatus = !ready
     ? 'unverified'
     : connectedRoutes.length > 0
@@ -243,8 +280,10 @@ export function filterAtlasModels(
   models: readonly AtlasModel[],
   filters: AtlasFilterState,
 ): readonly AtlasModel[] {
+  const subscription = filters.subscription ?? 'all';
   return models.filter(model => {
     if (filters.family !== 'all' && model.family !== filters.family) return false;
+    if (subscription !== 'all' && !model.subscriptions?.includes(subscription)) return false;
     if (filters.task !== 'all' && !model.tasks.includes(filters.task)) return false;
     // Strictly require documented image === true; never treat null (unknown) or false as image-capable.
     if (filters.imageOnly && model.image !== true) return false;
@@ -253,7 +292,54 @@ export function filterAtlasModels(
 }
 
 export function isFilterActive(filters: AtlasFilterState): boolean {
-  return filters.family !== 'all' || filters.task !== 'all' || filters.imageOnly;
+  return filters.family !== 'all'
+    || (filters.subscription !== undefined && filters.subscription !== 'all')
+    || filters.task !== 'all'
+    || filters.imageOnly;
+}
+
+export function availableAtlasFamilies(models: readonly AtlasModel[]): readonly AtlasFamily[] {
+  const present = new Set<AtlasFamily>();
+  for (const model of models) present.add(model.family);
+  const ordered: AtlasFamily[] = [];
+  for (const family of ATLAS_FAMILIES) {
+    if (present.has(family)) {
+      ordered.push(family);
+      present.delete(family);
+    }
+  }
+  for (const extra of present) ordered.push(extra);
+  return ordered;
+}
+
+export function availableAtlasSubscriptions(models: readonly AtlasModel[]): readonly SubscriptionPlanId[] {
+  const present = new Set<SubscriptionPlanId>();
+  for (const model of models) {
+    for (const sub of model.subscriptions ?? []) present.add(sub);
+  }
+  return SUBSCRIPTION_PLANS.filter(plan => present.has(plan));
+}
+
+export function countSubscriptionsForContext(
+  models: readonly AtlasModel[],
+  filters: Pick<AtlasFilterState, 'family' | 'task' | 'imageOnly'>,
+  plans: readonly SubscriptionPlanId[],
+): ReadonlyMap<SubscriptionPlanId, number> {
+  const base = filterAtlasModels(models, {
+    family: filters.family,
+    subscription: 'all',
+    task: filters.task,
+    imageOnly: filters.imageOnly,
+  });
+  const counts = new Map<SubscriptionPlanId, number>();
+  for (const plan of plans) counts.set(plan, 0);
+  for (const model of base) {
+    for (const plan of model.subscriptions ?? []) {
+      const current = counts.get(plan);
+      if (current !== undefined) counts.set(plan, current + 1);
+    }
+  }
+  return counts;
 }
 
 export function availableAtlasTasks(models: readonly AtlasModel[]): readonly string[] {
@@ -274,10 +360,15 @@ export function availableAtlasTasks(models: readonly AtlasModel[]): readonly str
 
 export function countTasksForContext(
   models: readonly AtlasModel[],
-  filters: Pick<AtlasFilterState, 'family' | 'imageOnly'>,
+  filters: Pick<AtlasFilterState, 'family' | 'imageOnly'> & Partial<Pick<AtlasFilterState, 'subscription'>>,
   tasks: readonly string[],
 ): ReadonlyMap<string, number> {
-  const base = filterAtlasModels(models, { family: filters.family, task: 'all', imageOnly: filters.imageOnly });
+  const base = filterAtlasModels(models, {
+    family: filters.family,
+    subscription: filters.subscription ?? 'all',
+    task: 'all',
+    imageOnly: filters.imageOnly,
+  });
   const counts = new Map<string, number>();
   for (const task of tasks) counts.set(task, 0);
   for (const model of base) {

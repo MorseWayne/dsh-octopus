@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BUILTIN_IDS } from '../src/core/categories.ts';
-import { MODEL_EVIDENCE, MODEL_EVIDENCE_VERSION } from '../src/core/model-evidence.ts';
+import {
+  benchmarkForModel,
+  MODEL_BENCHMARKS,
+  MODEL_EVIDENCE,
+  MODEL_EVIDENCE_VERSION,
+} from '../src/core/model-evidence.ts';
 import { rankCandidates, scenarioSchema, tupleKey } from '../src/core/reviewed-routing.ts';
 
 test('offline evidence has unique, exact routes and bounded non-secret summaries', () => {
@@ -14,6 +19,17 @@ test('offline evidence has unique, exact routes and bounded non-secret summaries
     assert.ok(c.strengths.length > 0 && c.strengths.every(s => (BUILTIN_IDS as readonly string[]).includes(s)));
     assert.ok(c.benchmark && Object.isFrozen(c.benchmark));
     assert.equal(new URL(c.benchmark.source).hostname, 'artificialanalysis.ai');
+  }
+
+  const pubKeys = MODEL_BENCHMARKS.map(c => `${c.model}/${c.effort}`);
+  assert.equal(new Set(pubKeys).size, pubKeys.length);
+  assert.ok(MODEL_BENCHMARKS.length >= 50);
+  for (const p of MODEL_BENCHMARKS) {
+    assert.ok(Object.isFrozen(p) && Object.isFrozen(p.strengths) && Object.isFrozen(p.benchmark));
+    assert.ok(p.summary.length > 0 && p.summary.length <= 240);
+    assert.ok(p.strengths.length > 0 && p.strengths.every(s => (BUILTIN_IDS as readonly string[]).includes(s)));
+    assert.equal(new URL(p.benchmark.source).hostname, 'artificialanalysis.ai');
+    assert.ok(p.benchmark.inputUsdPerMillion > 0 && p.benchmark.outputUsdPerMillion > 0);
   }
 });
 
@@ -33,21 +49,34 @@ test('research snapshot never represents external API estimates as route observa
   assert.equal(flash.benchmark!.index, null, 'do not substitute the high-effort index');
 });
 
-test('the expanded snapshot adds only the three requested high-effort tuples', () => {
-  const keys = MODEL_EVIDENCE.map(tupleKey);
-  assert.equal(keys.length, 10);
-  assert.equal(new Set(MODEL_EVIDENCE.map(c => c.model)).size, 9);
-  assert.deepEqual(MODEL_EVIDENCE.filter(c => c.model.startsWith('gemini-3')).map(c => [c.model, c.effort]), [['gemini-3.8-flash', 'low']]);
-  for (const [provider, model, expected] of [
-    ['openai-codex', 'gpt-6.1-sol', [2, 10, null, null, null, null, null]],
-    ['openai-codex', 'gpt-6.1-terra', [1, 5, 43, 42.9, 37.5, 4.3, 0.26]],
-    ['antigravity-acp', 'gemini-4-argon', [4, 20, 51, null, null, 24.9, 7.06]],
-  ] as const) {
-    const matches = MODEL_EVIDENCE.filter(c => c.model === model);
-    assert.deepEqual(matches.map(tupleKey), [JSON.stringify([provider, model, 'high'])]);
-    const b = matches[0]!.benchmark!;
-    assert.deepEqual([b.inputUsdPerMillion, b.outputUsdPerMillion, b.index, b.terminalPct, b.codingPct, b.minutesPerTask, b.usdPerTask], expected);
-  }
+test('model-level AA v5.0.2 benchmarks cover major subscription families without cross-effort or cross-suite leakage', () => {
+  // Multi-effort verification for GPT, Gemini, Claude, Grok, and domestic Coding Plans
+  assert.equal(benchmarkForModel('gpt-6.2-astra', 'medium')?.benchmark.codingPct, 46.6);
+  assert.equal(benchmarkForModel('gpt-6.2-sol', 'max')?.benchmark.terminalPct, 60.1);
+  assert.equal(benchmarkForModel('gpt-6-luna', 'low')?.benchmark.index, 10);
+  assert.equal(benchmarkForModel('gemini-4-carbon', 'high')?.benchmark.terminalPct, 66.2);
+  assert.equal(benchmarkForModel('gemini-4-carbon', 'high')?.benchmark.codingPct, 40.6);
+  assert.equal(benchmarkForModel('claude-fable-5-2', 'high')?.benchmark.codingPct, 49.1);
+  assert.equal(benchmarkForModel('claude-opus-5-5', 'xhigh')?.benchmark.codingPct, 44.2);
+  assert.equal(benchmarkForModel('claude-sonnet-5-5', 'max')?.benchmark.terminalPct, 65.2);
+  assert.equal(benchmarkForModel('claude-haiku-5-5', 'max')?.benchmark.codingPct, 34.9);
+  assert.equal(benchmarkForModel('grok-4.7', 'xhigh')?.benchmark.codingPct, 28.9);
+  assert.equal(benchmarkForModel('kimi-k3.1-pro', 'default')?.benchmark.terminalPct, 68.2);
+  assert.equal(benchmarkForModel('qwen4-max', 'default')?.benchmark.terminalPct, 47.5);
+  assert.equal(benchmarkForModel('glm-5.3', 'max')?.benchmark.terminalPct, 40.9);
+  assert.equal(benchmarkForModel('glm-5.3', 'medium'), undefined, 'unmeasured effort must remain absent');
+  assert.equal(benchmarkForModel('deepseek-v4.1-flash', 'max')?.benchmark.codingPct, 28.2);
+  assert.equal(benchmarkForModel('MiniMax-M3', 'default')?.benchmark.codingPct, 23.0);
+
+  // Unmeasured v5.0.2 models remain absent/null (never inferred from older suites)
+  assert.equal(benchmarkForModel('gpt-6.1-sol', 'high'), undefined);
+  const sol61 = MODEL_EVIDENCE.find(c => c.model === 'gpt-6.1-sol')!;
+  assert.deepEqual(
+    [sol61.benchmark!.index, sol61.benchmark!.terminalPct, sol61.benchmark!.codingPct],
+    [null, null, null],
+  );
+  const argon = MODEL_EVIDENCE.find(c => c.model === 'gemini-4-argon')!;
+  assert.deepEqual([argon.benchmark!.index, argon.benchmark!.terminalPct, argon.benchmark!.codingPct], [51, null, null]);
 });
 
 test('personal routing refuses Argon even as the only advertised and otherwise suitable candidate', () => {

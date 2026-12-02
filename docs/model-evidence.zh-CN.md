@@ -1,77 +1,80 @@
-# 模型选用依据：能力库与订阅研究快照
+# 模型选用依据：非 API 订阅在役模型能力库与评测快照
 
-随包资料分为两层：**模型能力库**用于查公开规格、生命周期与来源；下面的**订阅渠道研究快照**用于记录可比的公开测量和渠道差异。核对日期：2026-12-01。只使用公开资料和适配器文档，没有用账号额度跑评测。这不是完整厂商目录、当前登录账号可用名单或 DSH 会话授权清单。
+随包资料分为三层：**静态能力库**记录各家主流非 API 订阅渠道在役模型的公开规格、所属订阅与生命周期；**模型级公开评测表**记录按精确「模型 + 推理档位」核验的同口径外部基准；**渠道特有覆盖卡**记录渠道级窗口上限、个人套餐可用性差异和本地路由先验。核对日期：**2026-12-02**（证据版本 `2026-12-02.1`）。全部数据来自公开官方文档与独立评测页面，运行与派单时**零联网**，且绝不代表当前登录账号可用名单或 DSH 会话授权清单。
 
-## 静态 Gemini 能力库的范围
+## 收录范围：五大主流非 API 订阅渠道在役模型
 
-- 稳定条目覆盖通用选模相关的 Gemini 4 Neon / Hydrogen / Carbon / Argon，Gemini 3.8 / 3.6 Flash、3.5 / 3.1 Flash-Lite，也包括仍向既有 API 用户供应的 2.5 Flash-Lite；后者使用思考预算，不提供原生命名推理等级。3.1 Pro 和 3 Flash 是公开预览版本。Gemini 2.5 Pro / Flash 仅作历史参考，不进入自动提名。图像生成、TTS、Live、嵌入等专用接口不在这份通用选模快照的覆盖范围内。
-- 型号和公开规格以 Google 的[模型目录](https://aistudio.google.com/docs/models)为起点；推理等级参考 [Thinking 文档](https://aistudio.google.com/docs/thinking)；退役、端点重定向和替代型号查[生命周期公告](https://aistudio.google.com/docs/deprecations)。生命周期与账号套餐是两件事。例如，2.5 Pro 的 API 端点可能重定向到新型号，而 2.5 Flash-Lite 未退役；型号仍在 Gemini API 目录中，也不代表 Antigravity 个人账号可用。
-- [静态能力库](<../src/core/capability-atlas.ts>) 不依赖你是否接入该型号。来源、官方推理等级和上下文是**公开产品规格**；图像输入不等于图片生成，官方等级不等于 DSH 渠道实际暴露的档位。界面可以显示未接入的模型；浏览不会添加候选、授予权限或调用模型。
+本库不盲目堆砌按量 API 或已退役旧模型，而是集中覆盖目前在主流非 API 订阅渠道仍在服役的 **11 个家族、52 款模型**：
 
-## GPT 产品档位与本库参测档位
+1. **OpenAI ChatGPT / Codex 订阅**（含 `openai-codex`、`aisub2api`、`sub2api` 等）：
+   - 在役主力：`GPT-6.2 Astra`、`GPT-6.2 Sol`、`GPT-6.1 Sol`、`GPT-6.1 Terra`、`GPT-6 Astra`、`GPT-6 Sol`、`GPT-6 Luna`，以及部分渠道仍在沿用的 `GPT-5.4 mini`。
+   - 四款 6.2/6.1 及三款 6.0 的 API 总窗口均为 **1,050,000 tokens**（最多输入 922,000、输出 128,000），均支持文本与图像输入；但 Codex 订阅端的 `GPT-6.1 Sol` 默认窗口为 **500K**，不应与 API 总窗口混为一谈。
+2. **Google Antigravity / Gemini CLI 订阅**（含 `antigravity-acp`、`antigravity`、`gemini-cli`、`aisub2api` 等）：
+   - Gemini 在役：`Gemini 4 Neon`、`Gemini 4 Carbon`、`Gemini 4 Hydrogen`、`Gemini 4 Argon`（Antigravity 仅企业版）、`Gemini 3.8 Flash`（Antigravity 个人版已于 2026-11-30 移除，企业版保留）、`Gemini 3.6 Flash`、`Gemini 3.5 / 3.1 Flash-Lite`、`Gemini 3.1 Pro / 3 Flash Preview`、`Gemini 2.5 Flash-Lite`。
+   - 历史参考（不自动提名）：`Gemini 3.7 Flash`（Google API 已弃用并自动路由至 `3.8 Flash`，仅 Antigravity 企业版文档留存）、`Gemini 2.5 Pro / Flash`（Gemini CLI 2.5 Auto 兼容参考）。
+   - Antigravity 付费订阅内合作模型：`Claude Opus 5.5`、`Claude Sonnet 5.5`（非试用 Pro / Ultra / Enterprise）。
+3. **Anthropic Claude Pro / Max（Claude Code / Kiro / 订阅网关）**：
+   - 最新主力：`Claude Fable 5.2`（及 `5.1` / `5`）、`Claude Opus 5.5`、`Claude Sonnet 5.5`、`Claude Haiku 5.5`（全部为 1M 上下文、文本 + 图像输入、五档命名 effort：`low / medium / high / xhigh / max`）。
+   - 上代在役：`Claude Opus 4.8`、`Claude Sonnet 5`、`Claude Opus 4.6`、`Claude Sonnet 4.6`（4.6 支持四档，无 `xhigh`）、`Claude Opus 4.5`（已于 2026-11-23 宣布弃用，计划 2027-01-22 退役）、`Claude Haiku 4.5`（200K 上下文，无命名 effort 参数）。已排除直连退役的 Opus 4 / 4.1 与 Sonnet 4 / 4.5。
+4. **GitHub Copilot 订阅**：
+   - 复用上述大部分 GPT（含 `GPT-5.6 Sol/Luna`、`GPT-5.4 nano` 与 LTS 兜底模型 `GPT-5.3-Codex`）、Claude、Gemini 在役型号，并补充 `Grok 4.7 / 4.6 / 4.5`（500K 多模态）、`Kimi K3` 与微软自研 `MAI Code 2 / 2 Flash / 1.1 Flash`。
+5. **国产主流 Coding Plan / Token Plan**（智谱、Kimi、MiniMax、阿里云百炼、火山方舟、DeepSeek）：
+   - **智谱 GLM**：`GLM-5.3`（1M，**仅文本输入**）、`GLM-5.3-Flash`（1M，**支持图像**）、`GLM-5.2`、`GLM-5`、`GLM-4.7`。
+   - **月之暗面 Kimi**：`Kimi K3.1 Pro`（1M 多模态）、`Kimi K3`、`Kimi K2.5`（256K 多模态）。
+   - **MiniMax**：`MiniMax-M3`（1M 多模态）、`MiniMax-M3.1-Flash-Preview`、`MiniMax-M2.7`、`MiniMax-M2.5`。
+   - **通义千问 Qwen（阿里云百炼）**：`Qwen4 Max`（984K 多模态）、`Qwen3.8-Max`、`Qwen3.7-Plus`、`Qwen3-Coder-Plus`（纯文本）。
+   - **DeepSeek / 火山方舟**：`DeepSeek V4.1 Flash`（`deepseek-flash`，1M 多模态）、`DeepSeek V4 Pro`（1M，**仅文本**）、`deepseek-chat`、`deepseek-reasoner`、`Doubao Seed Code`（256K 多模态）。
 
-四款的 OpenAI API 总上下文均为 **1,050,000 tokens**（最多输入 922,000、输出 128,000），支持**文本和图像输入、文本输出**。这是公开产品规格，不是 Codex 或其他渠道给本次会话的额度。下列「有可比成绩」只算本库收录且有具体分数的 FrontierCode-AA 2.0 / Terminal-Bench 4.1，不拿其他套件、旧版或相邻型号补空。
+## 跨渠道共享规则与安全边界
 
-| 型号与官方规格 | API 支持的推理档位 | 本库有可比成绩的档位 |
-|---|---|---|
-| [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra.md) | low、medium、high、xhigh、max | high、xhigh |
-| [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol.md) | low、medium、high、xhigh、max | high |
-| [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol.md) | low、medium、high、xhigh、max | 暂无同口径成绩 |
-| [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra.md) | none、low、medium、high、xhigh、max | high |
+- **模型级资料跨订阅渠道共享**：无论用户通过官方订阅适配器（`openai-codex`、`antigravity-acp`、`claude-code`、`github-copilot`）还是自定义网关/国产套餐渠道（如 `aisub2api`、`sub2api`、`glm-coding`、`bailian` 或自定义名称）接入，只要**精确模型 ID（或官方精确别名）**一致，能力图谱与智能选模均共享其公开产品规格与同档位 AA 公开跑分；绝不做子串或模糊猜测。
+- **渠道特有约束始终优先**：若某具体渠道在 [model-evidence.ts](<../src/core/model-evidence.ts>) 中记录了更低上下文上限或套餐限制（例如 Antigravity 对 `Gemini 4 Neon` 标注上限为 **512K**，而非 API 1M；个人 Antigravity 套餐不含 `Gemini 4 Argon` 与 `Gemini 3.8 Flash`），仍严格按该渠道约束生效。
+- **永不越权或虚构能力**：跨渠道共享资料**绝不**授予会话权限，也不代替宿主目录实时核验。每次派单仍要求：1) 位于当前会话授权名单；2) 渠道目录实时列出该模型与精确档位；3) 若任务要求传图或最小上下文，以宿主适配器实时声明能力为准；4) 历史阶段（`historical`）模型不进入自动提名；5) 未测到的档位绝不借用同模型其他档位的跑分。
 
-6.2 的逐档清单见 [OpenAI 官方型号对照](https://developers.openai.com/api/docs/models)；6.1 的两页型号文档直接列明档位。`none` 表示关闭推理，是 Terra 支持的设置，不是缺失值。6.1 Sol 的 Codex 默认窗口为 500K，不应与 API 总窗口混为一谈。
+## 主评测口径：Artificial Analysis v5.0.2（2026-12-02 核对）
 
-## 资料如何进入选模
+全部公开数值取自 **Artificial Analysis Intelligence Index v5.0.2** 同口径对比页与详情页，涵盖三项严格隔离的独立指标：**AA Intelligence Index v5.0.2**（综合指数）、**FrontierCode-AA 2.0**（仓库级软件工程 %）与 **Terminal-Bench 4.1**（终端 Agent 编程 %）。美元/任务与分钟/任务均为 AA 外部基准负载估计，**不是**本地订阅额度或真实交付时间；本地 `costUsdPerTask` 与 `durationSeconds` 一律保持 `null`。
 
-新智能选模先要求自选名单、精确渠道/型号、当前会话授权和实时能力。新选型号使用渠道实时声明的合格档位，旧明确档位仍保留；能力库跟候选名单相互独立。仅当代码或终端任务未产生合格的常规提名时，才有可能用明确映射的产品规格作定性候选依据；任务已有相应数值测量的候选和设置了硬分数门槛的任务不走这条补充路径。算法不借用其他渠道或档位的跑分，不用未知成本或耗时冒充零。没有相应证据、未授权或任务硬限制不符就不提名；旧强制复核沿用原有证据门槛。资料、样例提名、当前宿主可接纳以及实际执行结果是分别核验的状态。
+下表汇总各主力模型代表档位的同口径核对结果（完整全档位明细见 [model-evidence.ts](<../src/core/model-evidence.ts>) 的 `MODEL_BENCHMARKS`）：
 
-## 订阅渠道：相同档位的横向对照
+| 家族与型号 | 核验档位 | AA 综合指数 | FrontierCode-AA 2.0 | Terminal-Bench 4.1 | API 参考价（输入/输出 $/M） | 基准美元 / 任务 | 基准分钟 / 任务 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Claude Fable 5.2 | high / xhigh / max | 62 / 62 / 65 | 49.1 / 47.6 / 48.8 | 60.1 / 61.6 / 61.6 | 8 / 40 | 9.08 / 14.83 / 26.54 | 15.2 / 24.9 / 41.7 |
+| GPT-6.2 Astra | medium / high / xhigh / max | 57 / 60 / 62 / 62 | 46.6 / 47.1 / 49.0 / 45.4 | 59.1 / 62.1 / 66.2 / 64.6 | 8 / 40 | 1.62 / 2.07 / 2.52 / 4.00 | 5.5 / 7.4 / 9.5 / 17.2 |
+| Gemini 4 Neon | medium / high / xhigh | 55 / 60 / 62 | 36.9 / 43.3 / 44.4 | 55.1 / 63.6 / 65.2 | 3 / 15 | 1.90 / 3.74 / 6.44 | 8.4 / 15.2 / 22.8 |
+| Gemini 4 Carbon | low / medium / high | 54 / 58 / 60 | 29.6 / 39.5 / 40.6 | 62.1 / 61.6 / 66.2 | 4 / 20 | 7.19 / 6.59 / 7.76 | 29.2 / 26.5 / 34.3 |
+| Claude Opus 5.5 | medium / high / xhigh / max | 48 / 52 / 58 / 59 | 33.1 / 35.9 / 44.2 / 46.9 | 53.0 / 56.1 / 59.6 / 59.1 | 4 / 20 | 2.45 / 3.46 / 6.05 / 10.04 | 7.1 / 9.7 / 16.1 / 25.1 |
+| GPT-6.2 Sol | medium / high / xhigh / max | 52 / 55 / 56 / 57 | 41.4 / 40.2 / 42.8 / 44.4 | 53.5 / 58.1 / 55.1 / 60.1 | 2 / 10 | 0.41 / 0.56 / 0.65 / 1.01 | 3.6 / 5.4 / 6.2 / 10.3 |
+| Claude Sonnet 5.5 | high / xhigh / max | 41 / 50 / 55 | 25.5 / 35.6 / 41.9 | 43.9 / 56.6 / 65.2 | 2 / 10 | 1.64 / 4.09 / 10.02 | 7.3 / 14.1 / 31.4 |
+| Gemini 4 Hydrogen | medium / high / xhigh | 41 / 51 / 54 | 31.5 / 36.3 / 39.0 | 28.3 / 56.1 / 55.1 | 1.5 / 7.5 | 0.80 / 1.87 / 3.16 | 4.0 / 8.9 / 15.7 |
+| GPT-6.1 Terra | high / xhigh / max | 43 / 45 / 51 | 37.5 / 36.9 / 42.1 | 42.9 / 46.5 / 56.6 | 1 / 5 | 0.26 / 0.40 / 0.96 | 4.5 / 6.7 / 15.3 |
+| Gemini 4 Argon | medium / high | 48 / 51 | — / — | — / — | 4 / 20 | 8.63 / 7.06 | 22.3 / 24.6 |
+| Kimi K3.1 Pro | default | 47 | 25.5 | 68.2 | 2 / 10 | 3.68 | 35.0 |
+| Qwen4 Max | default | 43 | 26.5 | 47.5 | 1.5 / 4.5 | 3.27 | 20.2 |
+| Claude Haiku 5.5 | high / xhigh / max | 30 / 35 / 37 | 23.2 / 29.9 / 34.9 | 22.7 / 28.8 / 33.3 | 0.10 / 0.50 | 0.16 / 0.25 / 0.41 | 6.8 / 10.0 / 15.0 |
+| Grok 4.7 | low / high / xhigh | 31 / 35 / 35 | 21.8 / 27.5 / 28.9 | 16.2 / 24.7 / 24.2 | 2 / 6 | 2.92 / 6.18 / 7.77 | 9.4 / 18.6 / 22.2 |
+| GLM-5.3（纯文本） | low / max | 23 / 32 | 12.7 / 21.6 | 34.8 / 40.9 | 1.40 / 4.40 | 1.57 / 5.01 | 11.8 / 24.3 |
+| DeepSeek V4.1 Flash | high / max | 29 / 32 | 16.8 / 28.2 | 29.8 / 32.3 | 0.30 / 1.20 | 0.46 / 0.60 | 10.6 / 13.9 |
+| Gemini 3.8 Flash | high | 31 | — | — | 0.75 / 3.75 | 3.02 | 16.6 |
+| GPT-6 Luna | high / xhigh / max | 21 / 23 / 28 | 18.6 / 18.4 / 25.2 | 5.1 / 8.1 / 12.6 | 0.10 / 0.50 | 0.0729 / 0.10 / 0.15 | 4.5 / 5.9 / 8.9 |
+| GLM-5.3-Flash | max | 28 | 17.2 | 32.8 | 0.15 / 0.50 | 0.58 | 41.0 |
+| DeepSeek V4 Pro（纯文本） | high / max | 21 / 23 | 16.7 / 17.1 | 6.1 / 14.1 | 1.32 / 3.96 | 0.85 / 1.77 | 15.0 / 20.9 |
+| MiniMax M3 | default | 19 | 23.0 | 2.0 | 0.30 / 1.20 | 1.29 | 15.9 |
 
-数字来自 Artificial Analysis（AA）当日打开的型号对照表/详情页。指数取相应页面显示的 Intelligence Index（页面滚动更新，以核对日快照为准）；代码列为 FrontierCode-AA 2.0，终端列为 Terminal-Bench 4.1，后二者单位为百分比。**美元和分钟均为外部基准工作负载，不是跑一次 DSH 子代理的报价或交付时间。** 输入/输出是 AA 的 API 参考价（USD/百万 token，非缓存输入）；厂商价格可能分上下文长度、缓存或服务等级。
+- “—”表示 AA v5.0.2 页面未公布该子项分数或仅存在旧套件（如 `GPT-6.1 Sol` 仅有 AA v5.0.1 历史分），一律保持空值、不跨套件混填。
+- 对于未在官方文档中列举命名 `effort` 枚举的模型（如国产 Coding Plan 多数型号、微软 MAI Code），静态能力库明确标为 `effortStatus: 'unverified'`，绝不将 AA 评测标签或宿主渠道列表反推成官方产品档位清单。
 
-| 渠道与型号 | effort | 指数 | 代码 / 终端 | API 输入 / 输出 | 基准美元 / 任务 | 基准分钟 / 任务 | 本地使用建议（不是实测） |
-|---|---|---:|---:|---:|---:|---:|---|
-| Codex · Astra 6.2 | high | 60 | 47.1 / 62.1 | 8 / 40 | 2.07 | 7.3 | 服务和数据约束、代码审查；小修不必默认用它。 |
-| Codex · Astra 6.2 | xhigh | 62 | 49.0 / 66.2 | 8 / 40 | 2.52 | 9.1 | 跨模块依赖和复杂推理；单价没变，但推理更多、单任务更贵。 |
-| Codex · Sol 6.2 | high | 55 | 40.2 / 58.1 | 2 / 10 | 0.56 | 5.5 | 边界清楚的修复、复现和回归测试；复杂审查留意返工。 |
-| Codex · Sol 6.1 | high | — | — | 2 / 10 | — | — | 面向复杂编码、电脑操作和专业工作。同档旧版基准见下方备注，不参与新版横向排名。 |
-| Codex · Terra 6.1 | high | 43 | 37.5 / 42.9 | 1 / 5 | 0.26 | 4.3 | 看图推理、理解应用界面、文字起草和修订；不是本地视觉验收成绩。 |
-| ACP · Gemini 4 Neon | high | 60 | 43.3 / 63.6 | 3 / 15 | 3.74 | 15.2 | 视觉与交互、前端实现；公开代码分并不度量截图还原度。 |
-| ACP · Gemini 4 Hydrogen | high | 51 | 36.3 / 56.1 | 1.5 / 7.5 | 1.87 | 8.3 | 文档、说明与可独立验收的工作；写作质量未在本地量化。 |
-| ACP · Gemini 4 Carbon | high | 60 | — | 4 / 20 | 7.76 | 33.9 | 本地用来探索不同创意方向；没有证据证明它是最佳创意模型。 |
-| ACP · Gemini 4 Argon | high | 51 | — | 4 / 20 | 7.06 | 24.9 | 高效推理、编码与多步任务的研究参考。个人 Antigravity 不可派，企业版目录仍列出。 |
-| ACP · Gemini 3.8 Flash | low | — | — | 0.75 / 3.75 | — | — | 历史只读收集路由；Google 公告 2026-11-30 从个人渠道移除，[最新渠道表](https://antigravity.google/docs/models.md)仍列 Enterprise。当前个人订阅卡只保留作诊断。 |
+## 主要原始资料出处
 
-“—”表示这次没有从同档位同口径资料核得，不是零。[Sol 6.1 high 的历史对照](https://artificialanalysis.ai/models/comparisons/gpt-6-1-sol-vs-gpt-6-astra)给出指数 50、$0.59/任务、7.8 分钟/任务，但采用 AA v5.0.1（Terminal-Bench 4.0），此处与新版分开记录，不参与算法的同口径比较。Flash 低档对照链接跳回了高档详情页，因此只引用型号级 API 单价，不拿高档成绩填低档。以打开的详情表为准，不混用搜索摘要中的不同版本。表中 Neon 与 Astra 的综合分一样，不代表对某个交付物能力相同。
-
-原始来源：[Terra 6.1 各档对照](https://artificialanalysis.ai/models/comparisons/gemini-4-hydrogen-vs-gpt-6-1-terra) · [Gemini 4 Argon/Carbon 对照](https://artificialanalysis.ai/models/comparisons/gemini-4-argon-vs-gemini-4-carbon) · [Astra/Sol 各档对照](https://artificialanalysis.ai/models/comparisons/gpt-6-2-sol-vs-gpt-6-2-astra) · [Neon/Hydrogen 各档对照](https://artificialanalysis.ai/models/comparisons/gemini-4-neon-vs-gemini-4-hydrogen) · [Carbon](https://artificialanalysis.ai/models/gemini-4-carbon) · [Flash](https://artificialanalysis.ai/models/gemini-3-8-flash) · [AA 方法](https://artificialanalysis.ai/methodology)。AA 的 time per task 是基于生成 token 数和推理速度的估计；不含 DSH 工具、排队到验收的完整过程或返工。不要把 tokens/s、首字时间或这个估计冒充本地交付速度。
-
-## 官方规格与价格交叉核对
-
-| 厂商原始资料 | 原生输入 → 输出 | 标准 API 费率的关键细节（USD/百万 token） |
-|---|---|---|
-| [OpenAI Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra.md) / [Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol.md) | 文本、图像 → 文本；总窗口 1,050,000，最高输入 922,000、输出 128,000。两者均支持函数调用。 | 短上下文缓存读分别 0.40 / 0.10。输入超过 272K 时，全请求输入与缓存费率翻倍、输出费率乘 1.5。这是 API 规则。 |
-| [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol.md) / [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra.md) | 文本、图像 → 文本；两款 API 总窗口均为 1,050,000，最高输出 128,000。Sol 偏复杂编码、专业工作；Terra 偏视觉推理、屏幕操作、起草与改写。 | Sol 输入/缓存读/输出为 2 / 0.10 / 10，Terra 为 1 / 0.05 / 5。Sol 在 Codex 中默认 500K 窗口，不能拿 API 窗口当订阅默认值。 |
-| [Google Argon](https://aistudio.google.com/docs/models/gemini-4-argon.md) | 多模态输入 → 文本；统一窗口 1,048,576，支持函数调用。厂商定位为兼顾推理深度与效率的型号。 | [Antigravity 渠道表](https://antigravity.google/docs/models.md)在个人 Free/Plus、Pro、Ultra 均标不可用，Enterprise 列为可用。API 基准仅供研究，不是个人订阅报价或授权。 |
-| [Google Neon](https://aistudio.google.com/docs/models/gemini-4-neon.md) / [Hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md) / [Carbon](https://aistudio.google.com/docs/models/gemini-4-carbon.md) | 文本、图像、音频、视频、PDF → 文本；支持函数调用，不原生生成图片。输入/推理/输出共用 1,048,576 窗口，默认同步最多输出 65,536。长输出接口不是 ACP 自动具备的能力。 | 缓存读分别 0.15 / 0.075 / 0.20，输出含思考。Carbon 在 12 月 1 日变价：此前输入/输出是 2/10，快照日是 4/20。厂商定位分别偏复杂工程、日常执行、长程推理；与本地按视觉/写作/创意分工是不同证据。 |
-| [Google Flash 3.8](https://aistudio.google.com/docs/models/gemini-3.8-flash.md) | 同样支持多模态输入和函数调用，输入最多 1,048,576、输出最多 65,536。 | 本表 0.75/3.75 有效至 2026-12-31，缓存读 0.075；2027-01-01 公告价为 1.50/7.50，缓存读 0.15。**API 有价不代表 Antigravity 仍提供这个型号。** |
-
-## 你通过哪个渠道用，决定怎么付费
-
-- **openai-codex**：本插件所对接的 [Codex 订阅适配器](https://github.com/WSL043/dsh-codex-subscription) 使用 ChatGPT 登录，不是用户自行提供 API key 的按 token 账单。[个人订阅政策](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans)是先用内含额度，额度耗尽后可能动用已购 credits。套餐、速度档、共享使用和账户设置都会改变实际结果。作为不同计费单位的例子：[Business/Enterprise/Edu 标准 credits 表](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing) 对 Codex 按百万输入、缓存输入和输出 token 分别计 **credits**；不能把它写成美元，也不能默认这是当前个人账号的适用价。普通 Chat 消息和 Codex 派单不是同一费目。
-- **antigravity-acp**：[Google 套餐说明](https://antigravity.google/docs/plans)区分免费、付费 Pro、试用和 Ultra：Pro/Ultra 有 5 小时窗口及周限，超出后是否用 AI credits 取决于账户设置。额度与工作量有关，并非每模型固定多少条。按[渠道模型页](https://antigravity.google/docs/models?hl=zh-cn)，Hydrogen 开放范围较广，Neon 和 Carbon 有套餐限制；Flash 标明移除日期。不要把公测 API 美元价、月订阅总价、尚余额度混作“每单成本”。
-- **本地实际账单和时间**：本次均无同渠道、同任务类型的验收样本。第一版将 `costUsdPerTask` 和 `durationSeconds` 留为 `null`。有硬美元预算或硬交付时限时，外部基准不能让候选通过。算法可以用公开指标做相对参考，但不能声称验证了“最快最便宜”。
-
-## 渠道能力不等于模型宣传规格
-
-上表所列 GPT 的厂商规格均为文本/图像输入，所列 Gemini 的 API 支持多模态输入，各自的 API 窗口约为 1M。然而 [Antigravity 模型页](https://antigravity.google/docs/models?hl=zh-cn)对 Neon 写的是 **最多 512K**。DSH 适配器还有自己的图片传递、可见工具和上下文策略；外部模型能看图，不代表某次子代理已经收到截图。因此离线参考不自动放行图像或长上下文硬要求。effort 同理：AA 测过 `max` 不代表会话授予了它。每次派单仍以当前精确渠道、模型、档位和宿主可用性为准。
-
-“只读调研”不要求永远绑定一个 Flash：对于范围清楚的查找、文档或测试，本地先验也纳入 Sol high 和 Hydrogen high。依据是 [OpenAI 对 Sol 的日常编程定位](https://developers.openai.com/api/docs/models/gpt-6.2-sol.md)和 [Google 对 Hydrogen 日常维护/快速执行的定位](https://antigravity.google/docs/models.md)，不是本地实测成绩，也不静默替换用户锁定的 Flash。
-
-本快照当时通过只读目录核对，只发现 `openai-codex` 的 6.2 Sol 和 6.2 Astra，没有 6.1 Sol 或 6.1 Terra。这不是对当前会话目录的判断：新增研究卡不改变授权，若以后宿主列出 6.1，仍需匹配授权和实际支持的档位。当时宿主为两款 6.2 列出 `low/medium/high/xhigh/max` 及 DSH 并行档 `ultra`。同一入口返回 Neon 的模型名但未列出档位，按 `high` 创建被宿主拒绝，未启动子代理。这说明厂商支持、适配器可发现和宿主允许启动需要分别核验。该历史记录不是对本版智能选模普通或 Team 派单的实测。
+- OpenAI ChatGPT/Codex 与 API 型号：[ChatGPT/Codex Models](https://learn.chatgpt.com/docs/models) · [OpenAI API Models](https://developers.openai.com/api/docs/models)
+- Google Antigravity 与 Gemini：[Antigravity Models](https://antigravity.google/docs/models) · [Gemini API Models](https://aistudio.google.com/docs/models) · [Gemini CLI Model Selection](https://geminicli.com/docs/cli/model/)
+- Anthropic Claude：[Claude Models Overview](https://platform.claude.com/docs/en/models/overview) · [Claude Effort Docs](https://platform.claude.com/docs/en/build-with-claude/effort) · [Claude Code Model Config](https://code.claude.com/docs/en/model-config)
+- GitHub Copilot & xAI：[Copilot Supported Models](https://docs.github.com/en/copilot/reference/ai-models/supported-models) · [xAI Models](https://docs.x.ai/docs/models)
+- 国产 Coding Plan：[智谱 Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/overview) · [Kimi 开放平台](https://platform.moonshot.cn/docs/overview) · [MiniMax Coding Plan](https://platform.minimaxi.com/document/CodingPlan) · [阿里云百炼 Coding Plan](https://help.aliyun.com/zh/model-studio/coding-plan) · [DeepSeek 文档](https://api-docs.deepseek.com/) · [火山方舟文档](https://www.volcengine.com/docs/82379)
+- 独立基准评测：[Artificial Analysis Methodology](https://artificialanalysis.ai/methodology) · 各型号对比页（均附在 `MODEL_BENCHMARKS[].benchmark.source` 中）。
 
 ## 如何维护
 
-1. 从实际要使用的 `(provider, model, effort)` 开始，不按名称相似度认亲。先查渠道模型/退役公告和计费规则，再看相同档位的独立评测。冲突时保留来源、差异、日期，不编平均数。
-2. 区分任务适配偏好、公开测量、渠道声明、本地同类任务验收样本。若将来记录本地表现，应区分任务类型/规模、复核耗时与费用、失败和重做、从提交到交付的中位数及样本数；未验收的输出不是成功交付。
-3. 产品规格改[静态能力库](<../src/core/capability-atlas.ts>)，可比成绩改[结构化卡片](<../src/core/model-evidence.ts>)；同步本文、相应测试和证据版本。型号页未列出完整档位时，另附明确列出该型号的官方档位来源。只把有具体分数的同口径测量计入参测档位，无分数则保留空值。运行 `node --experimental-strip-types --test test/model-evidence.test.ts test/smart-evidence.test.ts test/capability-atlas-ui.test.ts`。更新随审查后的版本发布，派单时不抓网页。
+1. 新增或更新订阅模型时，先核验官方订阅/退役页面与精确模型 ID，再核对 AA 同一主版本（当前 v5.0.2）的同档位对比页；缺失分数必须留 `null`。
+2. 产品规格与所属订阅改 [capability-atlas.ts](<../src/core/capability-atlas.ts>)，模型级同口径跑分与渠道特有覆盖改 [model-evidence.ts](<../src/core/model-evidence.ts>)，一键推荐名单改 [recommendations.ts](<../src/core/recommendations.ts>)，并同步版本号与本文。
+3. 每次更新后在项目目录运行 `npm run check`（依次执行类型检查、全部单元测试与本地 `lib/` 产物构建），沿用本地 `link:` 安装方式更新插件即可。
