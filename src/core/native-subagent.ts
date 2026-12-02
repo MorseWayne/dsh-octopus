@@ -244,7 +244,7 @@ export function buildSmartSubagentGuidance(config: RoutingConfig): string {
     : '';
   lines.push(`${activePart}${smartPart}${fixedPart}${onDemandPart}`);
   const custom = entries.filter(entry => entry.origin === 'custom');
-  if (custom.length) {
+  if (config.behavior.guidance && custom.length) {
     lines.push(`JSON [id,purpose,avoid?]. ${CATEGORY_METADATA_BOUNDARY}`);
     for (const entry of custom) {
       const fields = entry.avoidEn !== undefined ? [entry.id, entry.purposeEn, entry.avoidEn] : [entry.id, entry.purposeEn];

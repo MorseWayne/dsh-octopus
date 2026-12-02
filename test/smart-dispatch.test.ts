@@ -463,7 +463,10 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   assert.equal(buildSmartSubagentReminder(passive), '');
 
   const noGuidance = parseRoutingConfig({ ...sf, behavior: { guidance: false, delegationMode: 'orchestrator', strict: false } });
-  assert.doesNotMatch(buildSmartSubagentGuidance(noGuidance), /Orchestrator:/);
+  const noGuidanceText = buildSmartSubagentGuidance(noGuidance);
+  assert.doesNotMatch(noGuidanceText, /Orchestrator:/);
+  assert.match(noGuidanceText, /Active category IDs:.*custom-audit/);
+  assert.doesNotMatch(noGuidanceText, /JSON \[id,purpose,avoid\?\]|boundaries|No routine edits/);
   assert.equal(buildSmartSubagentReminder(noGuidance), '');
 
   const unrunnable = parseRoutingConfig({ ...sf, smart: { mode: 'best-effort' }, builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } }, custom: [] });
@@ -509,13 +512,22 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   let rootAgent: Awaited<ReturnType<typeof h.lead>> | undefined;
   let stepBindings: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] = [];
   let liveBindingsOverride: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] | undefined;
+  let throwOnListBindings = false;
+  let activeRoot: { kind: 'ptc'; root: VerifiedPtcRoot } | undefined;
   const ptcRoot: VerifiedPtcRoot = {
     declaredBy: step => step?.declares(runCodeEntry) === true,
     bindings: (_scope, step) => {
+      if (throwOnListBindings) throw new Error('unrelated duplicate dynamic tool in bindings()');
       if (step !== undefined) return stepBindings;
       return liveBindingsOverride ?? h.ctx.tools.getAll(rootAgent);
     },
+    binding: (name, scope, step) => {
+      const live = (liveBindingsOverride ?? h.ctx.tools.getAll(scope)).find(tool => tool.name === name);
+      if (!live || step === undefined) return live;
+      return stepBindings.find(tool => tool.name === name) === live ? live : undefined;
+    },
   };
+  activeRoot = { kind: 'ptc', root: ptcRoot };
 
   h.routerFiber = await h.ctx.plugin({
     ...router,
@@ -525,13 +537,14 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
         cards: MODEL_EVIDENCE,
         coverage: {
           ...base,
-          auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
-          assertNativeRegistry: () => {},
+          auditedRoot: () => activeRoot,
+          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
+          assertManagedRegistry: () => { if (!activeRoot) throw new Error('Managed routing requires an audited alpha.3 native or PTC tool registry.'); },
           assertReviewer: provider => {
             if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
           },
           assertBackend: (agent, native, team) => {
-            const liveSubagent = ptcRoot.bindings(agent).find(tool => tool.name === 'subagent');
+            const liveSubagent = ptcRoot.binding?.('subagent', agent);
             assert.ok(native && native === liveSubagent, 'PTC live subagent must match');
             if (!team) base.assertBackend(agent, native, team);
           },
@@ -554,14 +567,16 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   const ptcPipeline = new ToolExecutionPipeline(h.ctx, {
     get: (name, scope, step) => {
       if (scope !== rootAgent || !ptcRoot.declaredBy(step)) return undefined;
-      const cur = ptcRoot.bindings(rootAgent).find(e => e.name === name);
-      if (!cur) return undefined;
-      return ptcRoot.bindings(rootAgent, step).find(e => e.name === name) === cur ? cur : undefined;
+      return ptcRoot.binding?.(name, rootAgent, step);
     },
   });
+  const outerRootCallId = ToolCallId('run-code-root-1');
+  const outerParentToken = {} as Parameters<typeof ptcPipeline.prepare>[0]['parent'];
   const callPtc = async (id: string, args: object) => {
     const prep = await ptcPipeline.prepare({
       callId: ToolCallId(id),
+      rootCallId: outerRootCallId,
+      parent: outerParentToken,
       name: SMART_TOOL,
       arguments: args,
       agent: rootAgent,
@@ -573,6 +588,17 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
     return ptcPipeline.complete(prep.exec, disp);
   };
 
+  const observedInnerPre: Array<{ rootCallId: unknown; parent: unknown; schemaName: string | undefined; name: string }> = [];
+  const stopPreObserver = h.ctx.on('tools/pre-execute', (exec, next) => {
+    if (exec.name === 'subagent') {
+      observedInnerPre.push({ rootCallId: exec.rootCallId, parent: exec.parent, schemaName: exec.schema?.name, name: exec.name });
+    }
+    return next();
+  });
+
+  // Unrelated duplicate tool causing bindings() to throw must not break single-name lookup.
+  throwOnListBindings = true;
+
   // Run one smart-routed call and one Mode A fixed call concurrently through PTC.
   const [smartRes, fixedRes] = await Promise.all([
     callPtc('ptc-smart-1', { ...task, name: 'ptc-smart-child' }),
@@ -583,12 +609,164 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   assert.equal(h.created.length, 3);
   assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 1);
 
+  // Nested PTC inner calls carry outer rootCallId, parent token, and projected schema, and log matched PTC events.
+  assert.equal(observedInnerPre.length, 2);
+  for (const seen of observedInnerPre) {
+    assert.equal(seen.rootCallId, outerRootCallId);
+    assert.equal(seen.parent, outerParentToken);
+    assert.equal(seen.schemaName, 'subagent');
+  }
+  const ptcEvents = rootAgent.session.snapshotEvents().filter(e => e.type === 'tool/ptc-dispatch-start' || e.type === 'tool/ptc-dispatch');
+  const ptcStarts = ptcEvents.filter(e => e.type === 'tool/ptc-dispatch-start');
+  const ptcSettles = ptcEvents.filter(e => e.type === 'tool/ptc-dispatch');
+  assert.equal(ptcStarts.length, 2);
+  assert.equal(ptcSettles.length, 2);
+  for (const start of ptcStarts) {
+    const data = start.data as { rootCallId: string; parentCallId: string; subCallId: string; name: string };
+    assert.equal(data.rootCallId, outerRootCallId);
+    assert.equal(data.parentCallId, outerRootCallId);
+    assert.equal(data.name, 'subagent');
+    const settle = ptcSettles.find(e => (e.data as { subCallId: string }).subCallId === data.subCallId);
+    assert.ok(settle, 'every tool/ptc-dispatch-start must pair with tool/ptc-dispatch');
+    assert.equal((settle.data as { isError: boolean }).isError, false);
+  }
+  stopPreObserver();
+
   // Mid-flight withdrawal of `subagent` in PTC bindings must still block dispatch.
   liveBindingsOverride = stepBindings.filter(tool => tool.name !== 'subagent');
   const blocked = await callPtc('ptc-withdrawn', { ...task, name: 'ptc-blocked' });
   assert.equal(blocked.isError, true);
   assert.equal(h.created.length, 3);
   liveBindingsOverride = undefined;
+
+  // Mid-flight PTC root swap during async tools/execute (after guard consumed the ticket) must start ZERO children.
+  {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const stopExec = h.ctx.on('tools/execute', async (exec, next) => {
+      if (exec.name === 'subagent') {
+        entered.resolve();
+        await release.promise;
+      }
+      return next();
+    });
+    const pending = callPtc('ptc-root-swap', { ...task, category: 'quick', name: 'ptc-never-started' });
+    await entered.promise;
+    activeRoot = undefined;
+    release.resolve();
+    const swapped = await pending;
+    stopExec();
+    activeRoot = { kind: 'ptc', root: ptcRoot };
+    assert.equal(swapped.isError, true);
+    assert.match(swapped.error.message, /no child was started/);
+    assert.equal(h.created.length, 3);
+  }
+
+  // Mid-flight withdrawal of `smart_subagent` during async tools/execute must also start ZERO children.
+  {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const stopExec = h.ctx.on('tools/execute', async (exec, next) => {
+      if (exec.name === 'subagent') {
+        entered.resolve();
+        await release.promise;
+      }
+      return next();
+    });
+    const pending = callPtc('ptc-wrapper-drop', { ...task, category: 'quick', name: 'ptc-wrapper-dropped' });
+    await entered.promise;
+    liveBindingsOverride = stepBindings.filter(tool => tool.name !== SMART_TOOL);
+    release.resolve();
+    const dropped = await pending;
+    stopExec();
+    liveBindingsOverride = undefined;
+    assert.equal(dropped.isError, true);
+    assert.match(dropped.error.message, /no child was started/);
+    assert.equal(h.created.length, 3);
+  }
+
+  // Auto Review pre-execute denial is reported as not started and starts ZERO children.
+  {
+    const stopDeny = h.ctx.on('tools/pre-execute', (exec, next) =>
+      exec.name === 'subagent'
+        ? Promise.resolve({ kind: 'deny' as const, reason: 'Auto review rejected tool "subagent"; its body was not executed', info: { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' } })
+        : next(),
+    );
+    const denied = await callPtc('ptc-auto-deny', { ...task, category: 'quick', name: 'ptc-auto-denied' });
+    stopDeny();
+    assert.equal(denied.isError, true);
+    assert.match(denied.error.message, /no child was started/);
+    assert.equal(h.created.length, 3);
+    const lastSettle = rootAgent.session.snapshotEvents().filter(e => e.type === 'tool/ptc-dispatch').at(-1);
+    assert.equal((lastSettle?.data as { isError: boolean; error?: { code: string } })?.isError, true);
+    assert.equal((lastSettle?.data as { error?: { code: string } })?.error?.code, 'AUTO_REVIEW_DENIED');
+  }
+});
+
+it('keeps strict reviewed.required mode closed to PTC roots (B1)', async t => {
+  const h = await NativeHarness.create({ routing: safeRouting() }, false);
+  t.after(() => h.close());
+  await h.unloadRouter();
+  h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
+
+  const runCodeEntry = defineTool({
+    name: 'run_code',
+    description: 'PTC entry',
+    parameters: {},
+    output: { schema: { type: 'json' }, render: () => [] },
+    execute: async () => null,
+  });
+  let rootAgent: Awaited<ReturnType<typeof h.lead>> | undefined;
+  let stepBindings: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] = [];
+  const ptcRoot: VerifiedPtcRoot = {
+    declaredBy: step => step?.declares(runCodeEntry) === true,
+    bindings: (_scope, step) => step !== undefined ? stepBindings : h.ctx.tools.getAll(rootAgent),
+    binding: (name, scope, step) => {
+      const live = h.ctx.tools.getAll(scope).find(tool => tool.name === name);
+      if (!live || step === undefined) return live;
+      return stepBindings.find(tool => tool.name === name) === live ? live : undefined;
+    },
+  };
+  const strictConfig = {
+    ...safeRouting(),
+    defaultTarget: { mode: 'explicit' as const, provider: 'offline', model: 'fast', reasoningEffort: 'high' },
+    reviewed: { mode: 'required' as const, reviewer, priority: 'balanced' as const },
+  };
+  h.routerFiber = await h.ctx.plugin({
+    ...router,
+    apply: async (ctx, c) => {
+      const base = alpha3Coverage(ctx);
+      await new router.TeamRouter(ctx, c, {
+        cards: MODEL_EVIDENCE,
+        coverage: {
+          ...base,
+          auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
+          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
+          assertCaller: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
+        },
+      }).start();
+    },
+  }, { routing: strictConfig, stateDir: join(h.directory, 'routes') });
+
+  rootAgent = await h.lead('strict-ptc', undefined, 'offline');
+  h.setRoutes([{ provider: 'offline', model: 'fast' }]);
+  stepBindings = h.ctx.tools.getAll(rootAgent);
+  const ptcStep = ToolStep.capture({ getAll: () => [runCodeEntry] }, rootAgent);
+  const ptcPipeline = new ToolExecutionPipeline(h.ctx, {
+    get: (name, scope, step) => scope === rootAgent && ptcRoot.declaredBy(step) ? ptcRoot.binding?.(name, rootAgent, step) : undefined,
+  });
+  const prep = await ptcPipeline.prepare({
+    callId: ToolCallId('strict-ptc-1'),
+    name: REVIEWED_TOOL,
+    arguments: { ...task, category: 'quick' },
+    agent: rootAgent,
+    toolStep: ptcStep,
+    signal: h.signals.signal,
+  });
+  assert.equal(prep.kind, 'dispatch');
+  const disp = await ptcPipeline.dispatch(prep.exec);
+  const res = await ptcPipeline.complete(prep.exec, disp);
+  assert.equal(res.isError, true);
+  assert.match(res.error.message, /native tool registry/);
+  assert.equal(h.created.length, 1);
 });
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
@@ -600,7 +778,7 @@ const hostPtcAvailable = (() => {
   } catch { return false; }
 })();
 
-it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage', { skip: !hostPtcAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry attestation' }, async t => {
+it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage (managed allowed, strict native rejected)', { skip: !hostPtcAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry attestation' }, async t => {
   const req = createRequire(join(hostAnchor!, 'package.json'));
   const { PtcToolRegistry } = req('@deepseek-ai/dsh-tool-registry-ptc');
   const h = await NativeHarness.create({ routing: config }, false);
@@ -613,8 +791,208 @@ it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage', {
   };
   const coverage = alpha3Coverage(fakeCtx as never);
   assert.equal(coverage.auditedRoot?.(root)?.kind, 'ptc');
-  assert.doesNotThrow(() => coverage.assertNativeRegistry(root));
+  assert.doesNotThrow(() => coverage.assertManagedRegistry?.(root));
+  assert.throws(() => coverage.assertNativeRegistry(root), /Reviewed routing requires an audited alpha\.3 native tool registry/);
 });
+
+const hostAutoAvailable = (() => {
+  if (!hostPtcAvailable || !hostAnchor) return false;
+  try {
+    const req = createRequire(join(hostAnchor, 'package.json'));
+    return req('@deepseek-ai/dsh-experimental-auto-review/package.json').version === '0.2.3-alpha.3';
+  } catch { return false; }
+})();
+
+for (const team of [false, true]) {
+  it(`runs real alpha.3 PtcToolRegistry + experimental-auto-review end-to-end (${team ? 'Team' : 'ordinary'})`, {
+    skip: !hostAutoAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry + Auto Review E2E',
+  }, async t => {
+    const req = createRequire(join(hostAnchor!, 'package.json'));
+    const { PtcToolRegistry } = req('@deepseek-ai/dsh-tool-registry-ptc');
+    const autoReviewPlugin = req('@deepseek-ai/dsh-experimental-auto-review');
+
+    const fixedPair = { provider: 'offline', model: 'fast' };
+    const e2eConfig = {
+      ...config,
+      builtins: { ...config.builtins, quick: { binding: { mode: 'explicit' as const, provider: 'offline', model: 'fast', reasoningEffort: 'high' } } },
+    };
+    const h = await NativeHarness.create({ routing: e2eConfig }, team);
+    t.after(() => h.close());
+
+    const bridge = new OfflineAdapter();
+    bridge.listModels = async provider => ['strong', neon].map(id => ({ provider, id, name: id, inputModalities: ['text' as const] }));
+    bridge.efforts.set(neon, ['low']);
+    h.ctx.llm.registerAdapter([acp], bridge);
+
+    // Provide minimal approval + permissionPresets services required by real experimental-auto-review.
+    const sessionPresets = new WeakMap<object, string>();
+    h.fibers.push(await h.ctx.plugin(ctx => {
+      ctx.provide('approval', { overrideOf: () => 'never' } as never);
+      ctx.provide('permissionPresets', {
+        current: (session: object) => sessionPresets.get(session) ?? 'auto',
+        set: (session: object, preset: string) => { sessionPresets.set(session, preset); },
+        registerAuto: () => () => {},
+      } as never);
+    }));
+    h.fibers.push(await h.ctx.plugin(autoReviewPlugin));
+
+    await h.unloadRouter();
+    h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
+    h.routerFiber = await h.ctx.plugin({
+      ...router,
+      apply: async (ctx, c) => {
+        const coverage = alpha3Coverage(ctx);
+        coverage.assertReviewer = provider => {
+          if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
+        };
+        await new router.TeamRouter(ctx, c, { cards: MODEL_EVIDENCE, coverage }).start();
+      },
+    }, { routing: e2eConfig, stateDir: join(h.directory, 'routes') });
+
+    // Intercept auto-review LLM calls to inspect what Auto Review receives and control allow/deny verdicts.
+    let autoDenySubagent = false;
+    const autoReviewSeen: string[] = [];
+    const baseStream = bridge.stream.bind(bridge);
+    bridge.stream = async function* (options) {
+      if (options.purpose === 'auto-review') {
+        const lastMsg = options.messages.at(-1);
+        const lastText = lastMsg?.content[0]?.type === 'text' ? lastMsg.content[0].text : '';
+        autoReviewSeen.push(lastText);
+        const isTarget = lastText.includes(team ? '"name": "team_route_delegate"' : '"name": "subagent"');
+        const text = autoDenySubagent && isTarget
+          ? '{"risk":"high","decision":"deny","reason":"blocked by e2e auto policy"}'
+          : '{"risk":"low","decision":"allow"}';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      yield* baseStream(options);
+    };
+
+    // Mount a real PtcToolRegistry on an isolated preset scope with an in-process TypeScript runtime stub.
+    const preset = {};
+    const scope = createScope(h.ctx, preset);
+    t.after(() => scope.dispose());
+    const stubRuntime = {
+      language: 'typescript',
+      isolation: 'in-process-test',
+      programFormat: 'function-body' as const,
+      retainsState: false,
+      release: async () => {},
+      resolve: (request: Record<string, unknown>) => ({ ...request, timeoutMs: 60_000 }),
+      run: async (spec: { program: string; bindings: Array<{ functions: Record<string, (args: unknown) => Promise<unknown>> }> }) => {
+        const tools = spec.bindings[0]!.functions;
+        const call = JSON.parse(spec.program) as { tool: string; args: Record<string, unknown> };
+        try {
+          const value = await tools[call.tool]!(call.args);
+          return { output: [{ type: 'text' as const, text: JSON.stringify(value) }], outputTruncated: false };
+        } catch (error) {
+          return {
+            output: [],
+            outputTruncated: false,
+            error: { kind: 'runtime' as const, message: error instanceof Error ? error.message : String(error) },
+          };
+        }
+      },
+    };
+    let ptc!: InstanceType<typeof PtcToolRegistry>;
+    await scope.ctx.plugin({
+      inject: ['tools', 'systemPrompt'],
+      apply: (ctx: typeof h.ctx) => {
+        ptc = new PtcToolRegistry(ctx, { name: 'run_code', runtime: stubRuntime });
+        ptc.mountRoot();
+      },
+    });
+
+    const root = await h.lead(team ? 'ptc-auto-team' : 'ptc-auto-ord', undefined, acp);
+    bindScopeParent(root, preset);
+    h.setRoutes([chosen, fixedPair]);
+    (h.ctx as unknown as { permissionPresets: { set(session: unknown, preset: string): void } }).permissionPresets.set(root.session, 'auto');
+
+    // Verify alpha3Coverage recognizes the real mounted PtcToolRegistry.
+    assert.equal(alpha3Coverage(h.ctx).auditedRoot?.(root)?.kind, 'ptc');
+
+    let stepNum = 0;
+    const runPtcCall = async (args: Record<string, unknown>, addConflictBeforeExec = false) => {
+      const step = ToolStep.capture(h.ctx.tools, root);
+      // Pin step bindings first (just as renderSdk does before the LLM step).
+      ptc.bindings(root, step);
+      let undoConflict: (() => void) | undefined;
+      if (addConflictBeforeExec) {
+        // Dynamic included registries introducing an unrelated duplicate tool mid-step make ptc.bindings(root)
+        // throw ToolCompositionError, while single-name lookup for smart_subagent/subagent must keep working.
+        const dupA = defineTool({
+          name: 'unrelated_dup_tool',
+          description: 'a',
+          parameters: {},
+          output: { schema: { type: 'json' }, render: () => [] },
+          execute: async () => null,
+        });
+        const dupB = defineTool({
+          name: 'unrelated_dup_tool',
+          description: 'b',
+          parameters: {},
+          output: { schema: { type: 'json' }, render: () => [] },
+          execute: async () => null,
+        });
+        let conflictActive = false;
+        const srcA = { get: (n: string) => conflictActive && n === 'unrelated_dup_tool' ? dupA : undefined, getAll: () => conflictActive ? [dupA] : [] };
+        const srcB = { get: (n: string) => conflictActive && n === 'unrelated_dup_tool' ? dupB : undefined, getAll: () => conflictActive ? [dupB] : [] };
+        const u1 = ptc.include(srcA);
+        const u2 = ptc.include(srcB);
+        conflictActive = true;
+        assert.throws(() => ptc.bindings(root), /unrelated_dup_tool/);
+        undoConflict = () => { conflictActive = false; u2(); u1(); };
+      }
+      try {
+        const callId = ToolCallId(`run-code-e2e-${++stepNum}`);
+        const rawArgs = JSON.stringify({ code: JSON.stringify({ tool: SMART_TOOL, args }), description: 'Run smart_subagent in PTC' });
+        root.session.append('turn/start', { turn: stepNum });
+        root.session.append('step/start', { turn: stepNum, step: 1 });
+        if (stepNum === 1) {
+          root.session.append('request/header', { header: { config: { provider: acp, model: neon } }, reason: 'initial' } as never);
+        }
+        root.session.append('user/message', {
+          content: [{ type: 'text', text: 'Delegate the visual polish task' }],
+          source: { kind: 'user' },
+        }, { surfaceOp: 'append' });
+        root.session.append('assistant/message', {
+          turn: stepNum,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: rawArgs }] },
+        } as never, { surfaceOp: 'append' });
+        root.session.append('tool/call', { turn: stepNum, step: 1, callId, name: 'run_code', arguments: rawArgs } as never);
+        const batch = await h.ctx.tools.execute({
+          agent: root,
+          signal: h.signals.signal,
+          toolStep: step,
+          calls: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: rawArgs }],
+        });
+        root.session.append('step/end', { turn: stepNum, step: 1 } as never);
+        root.session.append('turn/end', { turn: stepNum } as never);
+        return batch.results[0]!.result;
+      } finally {
+        undoConflict?.();
+      }
+    };
+
+    // 1. Auto Review allows BOTH smart_subagent AND nested subagent/team_route_delegate, even with an unrelated duplicate tool collision.
+    const allowed = await runPtcCall({ ...task, name: 'ptc-e2e-child' }, true);
+    assert.equal(allowed.isError, false, JSON.stringify(allowed));
+    assert.equal(h.created.length, 2);
+    assert.ok(autoReviewSeen.some(text => text.includes(`"name": "${SMART_TOOL}"`)), 'Auto Review saw outer smart_subagent');
+    assert.ok(autoReviewSeen.some(text => text.includes(team ? '"name": "team_route_delegate"' : '"name": "subagent"')), 'Auto Review saw inner delegation tool with real arguments');
+
+    // 2. When Auto Review denies the inner delegation tool, smart_subagent reports no child started and launches ZERO children.
+    autoDenySubagent = true;
+    const denied = await runPtcCall({ ...task, category: 'quick', name: 'ptc-e2e-denied' });
+    assert.equal(denied.isError, true);
+    assert.match(JSON.stringify(denied), /no child was started/);
+    assert.equal(h.created.length, 2);
+  });
+}
 
 for (const change of ['refreshed-chosen', 'refreshed-other', 'removed', 'adapter', 'revocation'] as const) {
   it(`handles ${change} while waiting on the smart reviewer stream`, async t => {

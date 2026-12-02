@@ -8,8 +8,25 @@ import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 export interface VerifiedPtcRoot {
   declaredBy(toolStep: ToolStep | undefined): boolean;
   bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
+  /** @internal alpha.3 PtcToolRegistry single-name lookup, matching its own pipeline. */
+  binding?(name: string, scope?: Agent, toolStep?: ToolStep): ToolDefinition | undefined;
 }
 export type AuditedRoot = { kind: 'native' } | { kind: 'ptc'; root: VerifiedPtcRoot };
+
+/** Single-name PTC binding lookup matching PtcToolRegistry's own pipeline, with a list fallback for test doubles. */
+export function lookupPtcBinding(
+  root: VerifiedPtcRoot,
+  name: string,
+  agent: Agent,
+  toolStep?: ToolStep,
+): ToolDefinition | undefined {
+  if (typeof root.binding === 'function') {
+    return root.binding(name, agent, toolStep);
+  }
+  const current = root.bindings(agent).find(tool => tool.name === name);
+  if (current === undefined || toolStep === undefined) return current;
+  return root.bindings(agent, toolStep).find(tool => tool.name === name) === current ? current : undefined;
+}
 
 /** alpha.3 has no transport/executor attestation API. Isolate two read-only implementation probes;
  * exact class identity (never an adapter label) and released package versions are mandatory.
@@ -17,6 +34,7 @@ export type AuditedRoot = { kind: 'native' } | { kind: 'ptc'; root: VerifiedPtcR
 export interface ReviewedCoverage {
   assertParentTransport(provider: string): void;
   assertNativeRegistry(agent: Agent): void;
+  assertManagedRegistry?(agent: Agent): void;
   assertCaller(agent: Agent, provider: string): void;
   assertReviewer(provider: string): void;
   assertBackend(agent: Agent, native: ToolDefinition|undefined, team: boolean): void;
@@ -113,13 +131,16 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
   }
   function liveTool(agent: Agent, name: string): ToolDefinition | undefined {
     const selected = auditedRoot(agent);
-    if (selected?.kind === 'ptc') return selected.root.bindings(agent).find(tool => tool.name === name);
+    if (selected?.kind === 'ptc') return lookupPtcBinding(selected.root, name, agent);
     return ctx.tools.get(name, agent);
   }
   function assertNativeRegistry(agent: Agent) {
-    if (!auditedRoot(agent)) throw new Error('Managed routing requires an audited alpha.3 native tool registry.');
+    if (auditedRoot(agent)?.kind !== 'native') throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.');
   }
-  return { auditedRoot, assertNativeRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
+  function assertManagedRegistry(agent: Agent) {
+    if (!auditedRoot(agent)) throw new Error('Managed routing requires an audited alpha.3 native or PTC tool registry.');
+  }
+  return { auditedRoot, assertNativeRegistry, assertManagedRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
       throw new Error('Reviewed routing requires the verified alpha.3 fresh spawn backend, not an arbitrary in-process provider.');

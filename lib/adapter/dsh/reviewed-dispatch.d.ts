@@ -57,6 +57,7 @@ export declare class ReviewedDispatcher {
     refresh(agent: Agent): void;
     liveAgentTool(agent: Agent, name: string): ToolDefinition | undefined;
     private executeDelegation;
+    private submitDelegation;
     private readonly parentSteps;
     constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage, cards?: readonly ModelEvidence[]);
     private partialBatch;

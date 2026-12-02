@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { ToolCallId, ReasoningEffortId, type GenerateOptions, type LlmCallConfig, type StreamChunk } from '@deepseek-ai/dsh-llm';
-import { AgentToolRegistry, executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline';
-import { defineTool, ToolBatchExecutionError, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
+import { ToolCallId, ReasoningEffortId, type ContentBlock, type GenerateOptions, type LlmCallConfig, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import { AgentToolRegistry, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline';
+import { defineTool, projectToolSchema, ToolBatchExecutionError, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
 import type { ToolDefinition, ToolExecution, ToolRunContext, ToolStep } from '@deepseek-ai/dsh-tools';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { MODEL_EVIDENCE, MODEL_EVIDENCE_VERSION, type ModelEvidence } from '../../core/model-evidence.ts';
@@ -13,7 +13,7 @@ import { candidateSelected, isCandidateEffort, parseSmartRequestedTarget, type R
 import { buildCategoryPrompt, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { applyVerdict, rankCandidates, reviewerPayload, requestedTargetSchema, scenarioSchema, tupleKey, workloads, focuses, type Candidate, type LiveCapability, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
-import { alpha3Coverage, hostPackageSources, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { alpha3Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
 
 declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
@@ -155,12 +155,33 @@ const nativeFields = (tool: {parameters: Record<string, unknown>} | undefined) =
   return props && typeof props === 'object' && ['prompt','description','provider','model','reasoning_effort'].every(k => Object.hasOwn(props,k));
 };
 
+type PtcSessionAppend = {
+  append(type: 'tool/ptc-dispatch-start', data: {
+    rootCallId: ToolCallId;
+    parentCallId: ToolCallId;
+    subCallId: ToolCallId;
+    name: string;
+    arguments: unknown;
+  }): unknown;
+  append(type: 'tool/ptc-dispatch', data: {
+    rootCallId: ToolCallId;
+    parentCallId: ToolCallId;
+    subCallId: ToolCallId;
+    name: string;
+    arguments: unknown;
+    isError: boolean;
+    content: ContentBlock[];
+    meta?: unknown;
+    error?: { name: string; code: string; reason?: string };
+  }): unknown;
+};
+
 /** The model-visible wrapper cannot edit original calls. It mints one short-lived non-model-chosen
  * native call id, which only one matching pipeline invocation can consume. No admission replay. */
 export class ReviewedDispatcher {
   private readonly ctx: Context; private readonly access: Access; private readonly coverage: ReviewedCoverage;
   private readonly batchErrorTypes = new Set<typeof ToolBatchExecutionError>([ToolBatchExecutionError]);
-  private readonly hostPipeline?: { ToolExecutionPipeline: typeof ToolExecutionPipeline; executeToolBatch: typeof executeToolBatch };
+  private readonly hostPipeline?: { ToolExecutionPipeline: typeof ToolExecutionPipeline };
   private readonly cards: readonly ModelEvidence[]; private readonly tickets = new Map<string, Ticket>();
   private readonly lifetime = new AbortController(); private generation = 0;
   private readonly registry = new AgentToolRegistry();
@@ -174,29 +195,161 @@ export class ReviewedDispatcher {
   }
   liveAgentTool(agent: Agent, name: string): ToolDefinition | undefined {
     const root = this.coverage.auditedRoot?.(agent);
-    return root?.kind === 'ptc' ? root.root.bindings(agent).find(t => t.name === name) : this.ctx.tools.get(name, agent);
+    return root?.kind === 'ptc' ? lookupPtcBinding(root.root, name, agent) : this.ctx.tools.get(name, agent);
   }
-  private executeDelegation(
+  private async executeDelegation(
     agent: Agent,
+    exec: ToolRunContext,
     signal: AbortSignal,
     step: ToolStep,
     root: AuditedRoot | undefined,
+    toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL,
+    definition: ToolDefinition,
     call: { type: 'tool-call'; id: ToolCallId; name: string; arguments: string },
+    hooks: { onLookupRejected(): void; onPipelineEntered(): void },
   ): Promise<ToolBatchResult> {
     if (root?.kind !== 'ptc') {
+      hooks.onPipelineEntered();
       return this.ctx.tools.execute({ agent, signal, toolStep: step, calls: [call] });
     }
-    const { ToolExecutionPipeline: Pipeline, executeToolBatch: runBatch } = this.hostPipeline ?? { ToolExecutionPipeline, executeToolBatch };
+    const Pipeline = this.hostPipeline?.ToolExecutionPipeline ?? ToolExecutionPipeline;
     const ptcRoot = root.root;
     const pipeline = new Pipeline(this.ctx, {
       get: (called, scope, toolStep) => {
-        if (scope !== agent || !ptcRoot.declaredBy(toolStep)) return undefined;
-        const current = ptcRoot.bindings(agent).find(entry => entry.name === called);
-        if (!current) return undefined;
-        return ptcRoot.bindings(agent, toolStep).find(entry => entry.name === called) === current ? current : undefined;
+        if (scope !== agent || toolStep !== step) { hooks.onLookupRejected(); return undefined; }
+        const currentRoot = this.coverage.auditedRoot?.(agent);
+        if (currentRoot?.kind !== 'ptc' || currentRoot.root !== ptcRoot || !ptcRoot.declaredBy(toolStep)) {
+          hooks.onLookupRejected(); return undefined;
+        }
+        if (lookupPtcBinding(ptcRoot, toolName, agent, toolStep) !== exec.definition) {
+          hooks.onLookupRejected(); return undefined;
+        }
+        const resolved = lookupPtcBinding(ptcRoot, called, agent, toolStep);
+        if (resolved !== definition) { hooks.onLookupRejected(); return undefined; }
+        return resolved;
       },
     });
-    return runBatch({ agent, signal, toolStep: step, calls: [call] }, pipeline);
+    const dispatchedArgs: unknown = JSON.parse(call.arguments);
+    const loggedArgs: unknown = JSON.parse(call.arguments);
+    const schema = projectToolSchema(definition, false);
+    const session = agent.session as unknown as PtcSessionAppend;
+    const rootCallId = exec.rootCallId;
+    const parentCallId = exec.rootCallId;
+    session.append('tool/ptc-dispatch-start', {
+      rootCallId,
+      parentCallId,
+      subCallId: call.id,
+      name: call.name,
+      arguments: loggedArgs,
+    });
+    let settled = false;
+    try {
+      hooks.onPipelineEntered();
+      const prepared = await pipeline.prepare({
+        callId: call.id,
+        rootCallId,
+        name: call.name,
+        schema,
+        arguments: dispatchedArgs,
+        agent,
+        toolStep: step,
+        parent: exec.parent ?? exec.token,
+        signal,
+      });
+      const outcome = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared;
+      const result = await pipeline.complete(prepared.exec, outcome);
+      settled = true;
+      try {
+        session.append('tool/ptc-dispatch', {
+          rootCallId,
+          parentCallId,
+          subCallId: call.id,
+          name: call.name,
+          arguments: loggedArgs,
+          isError: result.isError,
+          ...(result.isError && result.error.info !== undefined ? { error: result.error.info } : {}),
+          content: result.content,
+          ...(result.meta === undefined ? {} : { meta: result.meta }),
+        });
+      } catch (logError) {
+        this.ctx.logger.warn(`team-router: could not append tool/ptc-dispatch for ${call.name} (${call.id}): ${logError instanceof Error ? logError.message : String(logError)}`);
+      }
+      return {
+        results: [{ callId: call.id, result }],
+        additionalContexts: result.additionalContexts ?? [],
+        concluded: !result.isError && result.concludesTurn === true,
+      };
+    } catch (error) {
+      if (!settled) {
+        try {
+          session.append('tool/ptc-dispatch', {
+            rootCallId,
+            parentCallId,
+            subCallId: call.id,
+            name: call.name,
+            arguments: loggedArgs,
+            isError: true,
+            content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+          });
+        } catch { /* Preserve the original failure. */ }
+      }
+      throw error;
+    }
+  }
+  private async submitDelegation<TReview>(
+    agent: Agent,
+    exec: ToolRunContext,
+    signal: AbortSignal,
+    step: ToolStep,
+    root: AuditedRoot | undefined,
+    toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL,
+    definition: ToolDefinition,
+    name: string,
+    body: string,
+    target: Explicit,
+    check: () => void,
+    review: TReview,
+  ) {
+    const id = ToolCallId(`reviewed-${randomUUID()}`);
+    const ticket: Ticket = { definition, agent, name, target, args: body, check, consumed: false };
+    this.tickets.set(id, ticket);
+    let lookupRejected = false;
+    let enteredPipeline = false;
+    try {
+      let batch: ToolBatchResult;
+      let batchFailed = false;
+      try {
+        batch = await this.executeDelegation(agent, exec, signal, step, root, toolName, definition, { type: 'tool-call', id, name, arguments: body }, {
+          onLookupRejected: () => { lookupRejected = true; },
+          onPipelineEntered: () => { enteredPipeline = true; },
+        });
+      } catch (error) {
+        if (!enteredPipeline) throw new Error('Native delegation gate denied submission; no child was started.', { cause: error });
+        const partial = this.partialBatch(error);
+        if (!partial) throw new Error('Native submission unconfirmed; inspect the existing child before any retry.', { cause: error });
+        batch = partial;
+        batchFailed = true;
+      }
+      const matches = batch.results.filter(row => row.callId === id);
+      const result = matches.length === 1 ? matches[0]!.result : undefined;
+      const value = result && !result.isError ? result.value : undefined;
+      if (ticket.consumed && value && typeof value === 'object' && !Array.isArray(value)
+          && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0) {
+        if (batchFailed) throw new Error(`Child ${value.name} accepted, but the tool batch failed. Inspect the existing child before continuing.`);
+        for (const context of batch.additionalContexts) exec.deferContext(context);
+        if (batch.concluded) exec.concludeTurn();
+        return { activation: value, review };
+      }
+      const code = result?.isError ? result.error.info?.code : undefined;
+      const preDispatchDenial = code === 'ABORTED_BEFORE_DISPATCH'
+        || (lookupRejected && code === 'UNKNOWN_TOOL')
+        || (!ticket.consumed && code !== undefined &&
+          ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE', 'UNKNOWN_TOOL', 'AUTO_REVIEW_DENIED', 'AUTO_REVIEW_FAILED'].includes(code));
+      if (result?.isError && (ticket.denied || preDispatchDenial)) {
+        throw new Error('Native delegation gate denied submission; no child was started.' + (batchFailed ? ' Tool batch failed.' : ''));
+      }
+      throw new Error('Native submission unconfirmed; inspect the existing child before any retry.' + (batchFailed ? ' Tool batch failed.' : ''));
+    } finally { this.tickets.delete(id); }
   }
   private readonly parentSteps = new WeakMap<Agent,{provider:string; generation:number; policyDigest:string}>();
   constructor(ctx: Context, access: Access, coverage = alpha3Coverage(ctx), cards: readonly ModelEvidence[] = MODEL_EVIDENCE) {
@@ -208,8 +361,8 @@ export class ReviewedDispatcher {
           this.batchErrorTypes.add(hostTools.ToolBatchExecutionError);
           if (!this.hostPipeline && Object.getPrototypeOf(ctx.tools) === hostTools.ToolsService?.prototype) {
             const pipe = req('@deepseek-ai/dsh-tools/pipeline');
-            if (pipe.ToolExecutionPipeline && pipe.executeToolBatch) {
-              this.hostPipeline = { ToolExecutionPipeline: pipe.ToolExecutionPipeline, executeToolBatch: pipe.executeToolBatch };
+            if (pipe.ToolExecutionPipeline) {
+              this.hostPipeline = { ToolExecutionPipeline: pipe.ToolExecutionPipeline };
             }
           }
         }
@@ -317,10 +470,10 @@ export class ReviewedDispatcher {
     if (!step || step.agent !== agent || !exec.definition
         || exec.definition !== this.registry.get(toolName, agent)) throw new Error('Managed routing requires the original declared tool step');
     const isDeclared = (def: ToolDefinition) => initialRoot?.kind === 'ptc'
-      ? initialRoot.root.declaredBy(step) && initialRoot.root.bindings(agent, step).find(entry => entry.name === def.name) === def
+      ? initialRoot.root.declaredBy(step) && lookupPtcBinding(initialRoot.root, def.name, agent, step) === def
       : step.declares(def);
     const liveTool = (name: string) => initialRoot?.kind === 'ptc'
-      ? initialRoot.root.bindings(agent).find(entry => entry.name === name)
+      ? lookupPtcBinding(initialRoot.root, name, agent)
       : this.ctx.tools.get(name, agent);
     if (!isDeclared(exec.definition)) throw new Error('Managed routing requires the original declared tool step');
     const native = liveTool('subagent');
@@ -344,9 +497,16 @@ export class ReviewedDispatcher {
           || (scopedCatalog ? this.adapterGeneration !== adapterEpoch || (providers !== null && catalogChanged(providers)) : this.generation !== epoch)
           || resolveActiveRegistry(this.access.config()).configDigest !== initial.configDigest
           || JSON.stringify([current.provider,current.model,current.reasoningEffort,agent.model?.current()]) !== parentSelection) throw new Error('Reviewed policy, caller or runtime changed; no new submission');
-      if (smart) this.coverage.assertNativeRegistry(agent);
-      else this.coverage.assertCaller(agent, selectedParent);
+      if (smart) {
+        if (this.coverage.assertManagedRegistry) this.coverage.assertManagedRegistry(agent);
+        else this.coverage.assertNativeRegistry(agent);
+      } else {
+        this.coverage.assertCaller(agent, selectedParent);
+      }
       const currentRoot = this.coverage.auditedRoot?.(agent);
+      if (!smart && currentRoot?.kind === 'ptc') {
+        throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.');
+      }
       if (currentRoot?.kind !== initialRoot?.kind
           || (initialRoot?.kind === 'ptc' && (currentRoot?.kind !== 'ptc' || currentRoot.root !== initialRoot.root))) {
         throw new Error('Tool registry changed before submission');
@@ -437,38 +597,7 @@ export class ReviewedDispatcher {
         provider: effectiveTarget.provider, model: effectiveTarget.model,
         ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),
       });
-      const id = ToolCallId(`reviewed-${randomUUID()}`);
-      const ticket: Ticket = { definition, agent, name, target: effectiveTarget, args: body, check: checkFixedFinal, consumed: false };
-      this.tickets.set(id, ticket);
-      try {
-        let batch: ToolBatchResult;
-        let batchFailed = false;
-        try {
-          batch = await this.executeDelegation(agent, signal, step, initialRoot, { type: 'tool-call', id, name, arguments: body });
-        } catch (error) {
-          const partial = this.partialBatch(error);
-          if (!partial) throw new Error('Native submission unconfirmed; inspect the existing child before any retry.', { cause: error });
-          batch = partial;
-          batchFailed = true;
-        }
-        const matches = batch.results.filter(row => row.callId === id);
-        const result = matches.length === 1 ? matches[0]!.result : undefined;
-        const value = result && !result.isError ? result.value : undefined;
-        if (ticket.consumed && value && typeof value === 'object' && !Array.isArray(value)
-            && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0) {
-          if (batchFailed) throw new Error(`Child ${value.name} accepted, but the tool batch failed. Inspect the existing child before continuing.`);
-          for (const context of batch.additionalContexts) exec.deferContext(context);
-          if (batch.concluded) exec.concludeTurn();
-          return { activation: value, review };
-        }
-        const code = result?.isError ? result.error.info?.code : undefined;
-        const preDispatchDenial = code === 'ABORTED_BEFORE_DISPATCH' || (!ticket.consumed && code !== undefined &&
-          ['APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE', 'UNKNOWN_TOOL'].includes(code));
-        if (result?.isError && (ticket.denied || preDispatchDenial)) {
-          throw new Error('Native delegation gate denied submission; no child was started.' + (batchFailed ? ' Tool batch failed.' : ''));
-        }
-        throw new Error('Native submission unconfirmed; inspect the existing child before any retry.' + (batchFailed ? ' Tool batch failed.' : ''));
-      } finally { this.tickets.delete(id); }
+      return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, effectiveTarget, checkFixedFinal, review);
     }
     // The migration overlay is local to reviewed dispatch. The stored default/category binding stays untouched.
     const lock = smart || reviewed?.useAutomaticPool === true ? undefined : cat.effectiveTarget;
@@ -643,36 +772,6 @@ export class ReviewedDispatcher {
     const name = team ? 'team_route_delegate' : 'subagent';
     const body = JSON.stringify(team ? args : {prompt:buildCategoryPrompt(cat,args.prompt),description:args.description,
       ...(args.name===undefined?{}:{name:args.name}),provider:card.provider,model:card.model,reasoning_effort:card.effort});
-    const id=ToolCallId(`reviewed-${randomUUID()}`); const ticket:Ticket={definition,agent,name,target,args:body,check:checkFinal,consumed:false};
-    this.tickets.set(id,ticket);
-    try {
-      let batch: ToolBatchResult;
-      let batchFailed = false;
-      try {
-        batch = await this.executeDelegation(agent, signal, step, initialRoot, {type:'tool-call',id,name,arguments:body});
-      } catch (error) {
-        const partial = this.partialBatch(error);
-        if (!partial) throw new Error('Native submission unconfirmed; inspect the existing child before any retry.', {cause:error});
-        batch = partial;
-        batchFailed = true;
-      }
-      const matches = batch.results.filter(row => row.callId === id);
-      const result = matches.length === 1 ? matches[0]!.result : undefined;
-      const value = result && !result.isError ? result.value : undefined;
-      if (ticket.consumed && value && typeof value === 'object' && !Array.isArray(value)
-          && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0) {
-        if (batchFailed) throw new Error(`Child ${value.name} accepted, but the tool batch failed. Inspect the existing child before continuing.`);
-        for (const context of batch.additionalContexts) exec.deferContext(context);
-        if (batch.concluded) exec.concludeTurn();
-        return {activation:value, review};
-      }
-      const code = result?.isError ? result.error.info?.code : undefined;
-      const preDispatchDenial = code === 'ABORTED_BEFORE_DISPATCH' || (!ticket.consumed && code !== undefined &&
-        ['APPROVAL_REJECTED','APPROVAL_CANCELLED','APPROVAL_UNAVAILABLE','UNKNOWN_TOOL'].includes(code));
-      if (result?.isError && (ticket.denied || preDispatchDenial)) {
-        throw new Error('Native delegation gate denied submission; no child was started.' + (batchFailed ? ' Tool batch failed.' : ''));
-      }
-      throw new Error('Native submission unconfirmed; inspect the existing child before any retry.' + (batchFailed ? ' Tool batch failed.' : ''));
-    } finally {this.tickets.delete(id);}
+    return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, target, checkFinal, review);
   }
 }
