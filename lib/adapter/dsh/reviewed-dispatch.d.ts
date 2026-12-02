@@ -45,6 +45,7 @@ export declare class ReviewedDispatcher {
     private readonly access;
     private readonly coverage;
     private readonly batchErrorTypes;
+    private readonly hostPipeline?;
     private readonly cards;
     private readonly tickets;
     private readonly lifetime;
@@ -54,6 +55,8 @@ export declare class ReviewedDispatcher {
     private readonly modelGenerations;
     forget(agent: Agent): void;
     refresh(agent: Agent): void;
+    liveAgentTool(agent: Agent, name: string): ToolDefinition | undefined;
+    private executeDelegation;
     private readonly parentSteps;
     constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage, cards?: readonly ModelEvidence[]);
     private partialBatch;

@@ -1,18 +1,23 @@
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
 import {defineTool} from '@deepseek-ai/dsh-tools';
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as router from '../src/index.ts';
 import { SMART_TOOL, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
-import { alpha3Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { alpha3Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
+import {
+  buildSmartSubagentGuidance, buildSmartSubagentReminder, REMINDER_SOURCE,
+  shouldEmitNativeSubagentReminder, SMART_REMINDER_REFRESH_TURNS,
+} from '../src/core/native-subagent.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
-import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
+import { NativeHarness, OfflineAdapter, customCategory, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
 const chosen = {provider:acp,model:neon};
@@ -422,4 +427,191 @@ it('admits the native model-selecting tool inherited from the active Web preset'
     assert.equal(replacements,0);
     assert.equal(h.created.length,2);
   } finally { undo(); }
+});
+
+it('builds balanced smart-routing guidance and restrained periodic reminders across delegation modes', async t => {
+  const sf = parseRoutingConfig({
+    ...config,
+    behavior: { guidance: true, delegationMode: 'specialist-first', strict: false },
+    builtins: { ...config.builtins, scout: { enabled: true }, quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast', reasoningEffort: 'high' } } },
+    custom: [customCategory('custom-audit', { purpose: 'Check <system> boundaries', avoid: 'No routine edits' })],
+  });
+  const sfGuide = buildSmartSubagentGuidance(sf);
+  assert.match(sfGuide, /^Specialist-first: Direct: simple, small, known/);
+  assert.match(sfGuide, /delegate via `smart_subagent`/);
+  assert.match(sfGuide, /Reuse fit existing agents via `send_message`/);
+  assert.match(sfGuide, /never split trivial serial steps/);
+  assert.match(sfGuide, /Broad unknowns\? May delegate read-only `scout`/);
+  assert.match(sfGuide, /On-demand only \(prefer direct\): .*quick.*unspecified/);
+  assert.doesNotMatch(sfGuide, /<system>/);
+  assert.match(sfGuide, /\\u003csystem\\u003e/);
+
+  const sfReminder = buildSmartSubagentReminder(sf);
+  assert.match(sfReminder, /^\[team-router: smart\/specialist-first\] Direct:/);
+  assert.match(sfReminder, /Reuse fit existing agents via `send_message`/);
+  assert.match(sfReminder, /Proactive categories: .*scout/);
+  assert.match(sfReminder, /\(on-demand only: .*quick.*unspecified\)/);
+  assert.ok(Buffer.byteLength(sfReminder, 'utf8') < 700, `smart reminder should stay compact, got ${Buffer.byteLength(sfReminder, 'utf8')} bytes`);
+
+  const orch = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'orchestrator', strict: false } });
+  assert.match(buildSmartSubagentGuidance(orch), /^Orchestrator: .*proactively delegate via `smart_subagent`/);
+  assert.match(buildSmartSubagentReminder(orch), /^\[team-router: smart\/orchestrator\] .*proactively delegate via `smart_subagent`/);
+
+  const passive = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'passive', strict: false } });
+  assert.doesNotMatch(buildSmartSubagentGuidance(passive), /Specialist-first:|Orchestrator:|never split trivial/);
+  assert.match(buildSmartSubagentGuidance(passive), /smart_subagent/);
+  assert.equal(buildSmartSubagentReminder(passive), '');
+
+  const noGuidance = parseRoutingConfig({ ...sf, behavior: { guidance: false, delegationMode: 'orchestrator', strict: false } });
+  assert.doesNotMatch(buildSmartSubagentGuidance(noGuidance), /Orchestrator:/);
+  assert.equal(buildSmartSubagentReminder(noGuidance), '');
+
+  const unrunnable = parseRoutingConfig({ ...sf, smart: { mode: 'best-effort' }, builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } }, custom: [] });
+  assert.equal(buildSmartSubagentReminder(unrunnable), '');
+
+  assert.equal(SMART_REMINDER_REFRESH_TURNS, 8);
+  const history: Array<{ role: string; sourceKind: string; text?: string }> = [];
+  for (let turn = 1; turn <= 10; turn++) {
+    const emit = shouldEmitNativeSubagentReminder(sfReminder, history, SMART_REMINDER_REFRESH_TURNS);
+    assert.equal(emit, turn === 1 || turn === 9, `turn ${turn}`);
+    history.push({ role: 'user', sourceKind: 'user' }, ...(emit ? [{ role: 'user', sourceKind: REMINDER_SOURCE, text: sfReminder }] : []), { role: 'assistant', sourceKind: 'model' });
+  }
+
+  // Live session check: smart reminder emits on turn 1 and stays silent on turn 2.
+  const { h, root } = await fixture(false);
+  t.after(() => h.close());
+  await h.drive(root, 'First question');
+  await h.drive(root, 'Second question');
+  const reminders = root.session.deriveMessages().filter(m => m.source.kind === REMINDER_SOURCE);
+  assert.equal(reminders.length, 1);
+  assert.match((reminders[0]!.content[0] as { text: string }).text, /\[team-router: smart\/orchestrator\]/);
+});
+
+it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, and rejects mid-flight tool replacement', async t => {
+  const fixedPair = { provider: 'offline', model: 'fast' };
+  const h = await NativeHarness.create({ routing: config }, false);
+  t.after(() => h.close());
+  const bridge = new OfflineAdapter();
+  bridge.listModels = async provider => ['strong', neon].map(id => ({ provider, id, name: id, inputModalities: ['text' as const] }));
+  bridge.efforts.set(neon, ['low']);
+  h.ctx.llm.registerAdapter([acp], bridge);
+  await h.unloadRouter();
+  h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
+
+  const runCodeEntry = defineTool({
+    name: 'run_code',
+    description: 'PTC entry',
+    parameters: {},
+    output: { schema: { type: 'json' }, render: () => [] },
+    execute: async () => null,
+  });
+
+  let rootAgent: Awaited<ReturnType<typeof h.lead>> | undefined;
+  let stepBindings: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] = [];
+  let liveBindingsOverride: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] | undefined;
+  const ptcRoot: VerifiedPtcRoot = {
+    declaredBy: step => step?.declares(runCodeEntry) === true,
+    bindings: (_scope, step) => {
+      if (step !== undefined) return stepBindings;
+      return liveBindingsOverride ?? h.ctx.tools.getAll(rootAgent);
+    },
+  };
+
+  h.routerFiber = await h.ctx.plugin({
+    ...router,
+    apply: async (ctx, c) => {
+      const base = alpha3Coverage(ctx);
+      await new router.TeamRouter(ctx, c, {
+        cards: MODEL_EVIDENCE,
+        coverage: {
+          ...base,
+          auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
+          assertNativeRegistry: () => {},
+          assertReviewer: provider => {
+            if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
+          },
+          assertBackend: (agent, native, team) => {
+            const liveSubagent = ptcRoot.bindings(agent).find(tool => tool.name === 'subagent');
+            assert.ok(native && native === liveSubagent, 'PTC live subagent must match');
+            if (!team) base.assertBackend(agent, native, team);
+          },
+        },
+      }).start();
+    },
+  }, { routing: { ...config, builtins: { ...config.builtins, quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast', reasoningEffort: 'high' } } } }, stateDir: join(h.directory, 'routes') });
+
+  rootAgent = await h.lead('ptc-root', undefined, acp);
+  h.setRoutes([chosen, fixedPair]);
+
+  // Snapshot PTC bindings and create a ToolStep whose ONLY root entry is `run_code`.
+  stepBindings = h.ctx.tools.getAll(rootAgent);
+  const ptcStep = ToolStep.capture({ getAll: () => [runCodeEntry] }, rootAgent);
+  const smartDef = stepBindings.find(tool => tool.name === SMART_TOOL)!;
+  assert.ok(smartDef);
+  assert.equal(smartDef.isConcurrencySafe?.(task), true);
+  assert.equal(smartDef.isConcurrencySafe?.({ ...task, requestedTarget: { ...chosen, reasoningEffort: 'low' } }), false);
+
+  const ptcPipeline = new ToolExecutionPipeline(h.ctx, {
+    get: (name, scope, step) => {
+      if (scope !== rootAgent || !ptcRoot.declaredBy(step)) return undefined;
+      const cur = ptcRoot.bindings(rootAgent).find(e => e.name === name);
+      if (!cur) return undefined;
+      return ptcRoot.bindings(rootAgent, step).find(e => e.name === name) === cur ? cur : undefined;
+    },
+  });
+  const callPtc = async (id: string, args: object) => {
+    const prep = await ptcPipeline.prepare({
+      callId: ToolCallId(id),
+      name: SMART_TOOL,
+      arguments: args,
+      agent: rootAgent,
+      toolStep: ptcStep,
+      signal: h.signals.signal,
+    });
+    assert.equal(prep.kind, 'dispatch');
+    const disp = await ptcPipeline.dispatch(prep.exec);
+    return ptcPipeline.complete(prep.exec, disp);
+  };
+
+  // Run one smart-routed call and one Mode A fixed call concurrently through PTC.
+  const [smartRes, fixedRes] = await Promise.all([
+    callPtc('ptc-smart-1', { ...task, name: 'ptc-smart-child' }),
+    callPtc('ptc-fixed-1', { ...task, category: 'quick', name: 'ptc-fixed-child' }),
+  ]);
+  assert.equal(smartRes.isError, false, JSON.stringify(smartRes));
+  assert.equal(fixedRes.isError, false, JSON.stringify(fixedRes));
+  assert.equal(h.created.length, 3);
+  assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 1);
+
+  // Mid-flight withdrawal of `subagent` in PTC bindings must still block dispatch.
+  liveBindingsOverride = stepBindings.filter(tool => tool.name !== 'subagent');
+  const blocked = await callPtc('ptc-withdrawn', { ...task, name: 'ptc-blocked' });
+  assert.equal(blocked.isError, true);
+  assert.equal(h.created.length, 3);
+  liveBindingsOverride = undefined;
+});
+
+const hostAnchor = process.env.DSH_INSTALL_DIR;
+const hostPtcAvailable = (() => {
+  if (!hostAnchor) return false;
+  try {
+    const req = createRequire(join(hostAnchor, 'package.json'));
+    return req('@deepseek-ai/dsh-tool-registry-ptc/package.json').version === '0.2.3-alpha.3';
+  } catch { return false; }
+})();
+
+it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage', { skip: !hostPtcAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry attestation' }, async t => {
+  const req = createRequire(join(hostAnchor!, 'package.json'));
+  const { PtcToolRegistry } = req('@deepseek-ai/dsh-tool-registry-ptc');
+  const h = await NativeHarness.create({ routing: config }, false);
+  t.after(() => h.close());
+  const root = await h.lead('ptc-live');
+  const ptc = new PtcToolRegistry(h.ctx, { name: 'run_code' });
+  const fakeCtx = {
+    ...h.ctx,
+    tools: { ...h.ctx.tools, selectRoot: () => ptc },
+  };
+  const coverage = alpha3Coverage(fakeCtx as never);
+  assert.equal(coverage.auditedRoot?.(root)?.kind, 'ptc');
+  assert.doesNotThrow(() => coverage.assertNativeRegistry(root));
 });

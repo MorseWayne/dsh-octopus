@@ -3,7 +3,13 @@ import { isAbsolute, join } from 'node:path';
 import { types } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
+
+export interface VerifiedPtcRoot {
+  declaredBy(toolStep: ToolStep | undefined): boolean;
+  bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
+}
+export type AuditedRoot = { kind: 'native' } | { kind: 'ptc'; root: VerifiedPtcRoot };
 
 /** alpha.3 has no transport/executor attestation API. Isolate two read-only implementation probes;
  * exact class identity (never an adapter label) and released package versions are mandatory.
@@ -14,6 +20,7 @@ export interface ReviewedCoverage {
   assertCaller(agent: Agent, provider: string): void;
   assertReviewer(provider: string): void;
   assertBackend(agent: Agent, native: ToolDefinition|undefined, team: boolean): void;
+  auditedRoot?(agent: Agent): AuditedRoot | undefined;
 }
 export function hostPackageSources(ctx: Context) {
   const sources = [createRequire(import.meta.url)];
@@ -34,11 +41,12 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
     } catch { /* optional host package, incompatible version, or distinct module graph */ }
     return result;
   }
-  let known: { api: Set<object>; native: Set<object> } | undefined;
+  let known: { api: Set<object>; native: Set<object>; ptc: Set<object> } | undefined;
   function load() {
     return known ??= {
       api: new Set([...prototypes('@deepseek-ai/dsh-llm-pi-ai','PiAiAdapter'), ...prototypes('@deepseek-ai/dsh-llm-deepseek','DeepSeekAdapter')]),
       native: prototypes('@deepseek-ai/dsh-tool-registry-native', 'NativeToolRegistry'),
+      ptc: prototypes('@deepseek-ai/dsh-tool-registry-ptc', 'PtcToolRegistry'),
     };
   }
   function directInstance(instance: object | undefined, audited: Set<object>): boolean {
@@ -96,16 +104,27 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
     } catch { /* Missing evidence or a different host module graph cannot attest this registration. */ }
     return false;
   }
-  function assertNativeRegistry(agent: Agent) {
+  function auditedRoot(agent: Agent): AuditedRoot | undefined {
     const tools = ctx.tools as unknown as { selectRoot?(scope: Agent): object };
-    if (!directInstance(tools.selectRoot?.(agent), load().native)) throw new Error('Managed routing requires an audited alpha.3 native tool registry.');
+    const root = tools.selectRoot?.(agent);
+    if (directInstance(root, load().native)) return { kind: 'native' };
+    if (directInstance(root, load().ptc)) return { kind: 'ptc', root: root as VerifiedPtcRoot };
+    return undefined;
   }
-  return { assertNativeRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
+  function liveTool(agent: Agent, name: string): ToolDefinition | undefined {
+    const selected = auditedRoot(agent);
+    if (selected?.kind === 'ptc') return selected.root.bindings(agent).find(tool => tool.name === name);
+    return ctx.tools.get(name, agent);
+  }
+  function assertNativeRegistry(agent: Agent) {
+    if (!auditedRoot(agent)) throw new Error('Managed routing requires an audited alpha.3 native tool registry.');
+  }
+  return { auditedRoot, assertNativeRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
       throw new Error('Reviewed routing requires the verified alpha.3 fresh spawn backend, not an arbitrary in-process provider.');
     if (team) return;
-    if (!native || native !== ctx.tools.get('subagent',agent))
+    if (!native || native !== liveTool(agent, 'subagent'))
       throw new Error('Managed routing: the original subagent tool is no longer available to this Agent.');
     const fields = native.parameters.properties;
     if (!fields || typeof fields !== 'object' || !Object.hasOwn(fields,'provider') || !Object.hasOwn(fields,'model'))

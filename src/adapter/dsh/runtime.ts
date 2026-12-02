@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { NativeTeams } from './native-team.ts';
-import { ReviewedDispatcher, REVIEWED_HINT, SMART_HINT, SMART_TOOL } from './reviewed-dispatch.ts';
+import { ReviewedDispatcher, REVIEWED_HINT, SMART_TOOL } from './reviewed-dispatch.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 import { installActivationPreflight } from './activation-preflight.ts';
 import { installReviewedReadiness } from './reviewed-readiness.ts';
@@ -27,7 +27,7 @@ import { resolveActiveCategory, resolveActiveRegistry } from '../../core/active-
 import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.ts';
 import { DIAGNOSTICS, buildCategoryPrompt, outcomeState, validateDelegateArgs } from '../../core/delegation.ts';
 import type { DelegateArgs } from '../../core/delegation.ts';
-import { REMINDER_SOURCE, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
+import { REMINDER_REFRESH_TURNS, REMINDER_SOURCE, SMART_REMINDER_REFRESH_TURNS, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildSmartSubagentGuidance, buildSmartSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
 import type { SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
 import { liveAuthorization, assertAuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
@@ -320,14 +320,7 @@ export class TeamRouter {
     const current = readRoutingConfig(this.configuration);
     if (current.smart && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
-      const entries = resolveActiveRegistry(current).entries;
-      const smartIds = entries.filter(e => e.bindingSource === 'default').map(e => e.id);
-      const fixedIds = entries.filter(e => e.bindingSource === 'category').map(e => e.id);
-      const fixedPart = fixedIds.length ? ` Fixed-preference category IDs (honored directly): ${fixedIds.join(', ')}.` : '';
-      const reviewerNote = current.smart.reviewer
-        ? `Independent review is required (${current.smart.reviewer.provider}/${current.smart.reviewer.model}) for smart-routed categories.`
-        : 'Smart routing requires a reviewer model to be selected in Team Router settings before smart-routed categories can run.';
-      return `${SMART_HINT} ${reviewerNote} Active category IDs: ${entries.map(e => e.id).join(', ')}.${smartIds.length ? ` Smart-routed: ${smartIds.join(', ')}.` : ''}${fixedPart}`;
+      return buildSmartSubagentGuidance(current);
     }
     if (current.reviewed && this.isLiveRoot(agent)) {
       const pool = current.reviewed.useAutomaticPool ? 'Saved category/default model bindings are dormant; use the authorized automatic pool.' : 'Respect saved model bindings.';
@@ -340,7 +333,7 @@ export class TeamRouter {
       parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent),
       isRoot: this.isLiveRoot(agent),
     };
-    if (toolSupportsModelSelection(this.ctx.tools.get(NATIVE_SUBAGENT_TOOL, agent))) {
+    if (toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))) {
       return buildNativeSubagentGuidance(state.config, session);
     }
     if (session.isRoot && this.teams.tryMembership(agent)?.role === 'lead') {
@@ -379,14 +372,22 @@ export class TeamRouter {
       if (decision.kind !== 'enter' || signal.aborted || this.stopped
         || !this.isLiveRoot(agent) || !decision.messages.some(message => message.source.kind === 'user')) return decision;
       const state = this.guidanceState(agent);
-      if (state === undefined || state.config.smart || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
-      // Do not gate on the unnamespaced tool's presence: a provider bridge
-      // can expose the model-selecting host tool under its own namespace.
-      const text = buildNativeSubagentReminder(state.config, {
-        ...state.authorization,
-        parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent), isRoot: true,
-      });
-      if (text === '' || !shouldEmitNativeSubagentReminder(text, visibleReminderHistory(agent))) return decision;
+      if (state === undefined || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
+      let text = '';
+      let refreshTurns = REMINDER_REFRESH_TURNS;
+      if (state.config.smart) {
+        if (typeof this.ctx.tools.guard !== 'function') return decision;
+        text = buildSmartSubagentReminder(state.config);
+        refreshTurns = SMART_REMINDER_REFRESH_TURNS;
+      } else {
+        // Do not gate on the unnamespaced tool's presence: a provider bridge
+        // can expose the model-selecting host tool under its own namespace.
+        text = buildNativeSubagentReminder(state.config, {
+          ...state.authorization,
+          parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent), isRoot: true,
+        });
+      }
+      if (text === '' || !shouldEmitNativeSubagentReminder(text, visibleReminderHistory(agent), refreshTurns)) return decision;
       const reminder = createUserMessage({
         content: [{ type: 'text', text }], source: { kind: REMINDER_SOURCE, form: 'instructions' },
       });
