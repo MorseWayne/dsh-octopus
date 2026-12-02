@@ -335,11 +335,13 @@ export class ReviewedDispatcher {
     if (reviewer) relevant.add(reviewer.provider);
     let catalogEpoch = epoch;
     const scopedCatalog = !!smart;
-    const catalogChanged = () => [...relevant].some(provider => (this.modelGenerations.get(provider) ?? 0) > catalogEpoch);
-    const check = () => {
+    const catalogChanged = (providers: Iterable<string> = relevant) =>
+      [...providers].some(provider => (this.modelGenerations.get(provider) ?? 0) > catalogEpoch);
+    const check = (providers: Iterable<string> | null = relevant) => {
       signal.throwIfAborted();
       const current = parentAgentOptionsForDelegation(agent);
-      if (!this.access.root(agent) || this.access.teamLead(agent) !== team || (scopedCatalog ? this.adapterGeneration !== adapterEpoch || catalogChanged() : this.generation !== epoch)
+      if (!this.access.root(agent) || this.access.teamLead(agent) !== team
+          || (scopedCatalog ? this.adapterGeneration !== adapterEpoch || (providers !== null && catalogChanged(providers)) : this.generation !== epoch)
           || resolveActiveRegistry(this.access.config()).configDigest !== initial.configDigest
           || JSON.stringify([current.provider,current.model,current.reasoningEffort,agent.model?.current()]) !== parentSelection) throw new Error('Reviewed policy, caller or runtime changed; no new submission');
       if (smart) this.coverage.assertNativeRegistry(agent);
@@ -380,19 +382,28 @@ export class ReviewedDispatcher {
       }
       const effectiveTarget: Explicit = requested ? { mode: 'explicit', provider: requested.provider, model: requested.model, reasoningEffort: requested.reasoningEffort } : fixedTarget;
       relevant.add(effectiveTarget.provider);
+      const fixedProviders = [effectiveTarget.provider];
       const checkFixedAuth = () => {
         if (cat.effectiveTarget.mode === 'explicit') assertAuthorizedRoute(this.access.grants(agent), parent, effectiveTarget);
       };
       checkFixedAuth();
-      const fixedCatalog = await bounded(prepareSignal, this.ctx.llm.listModels(effectiveTarget.provider));
-      if (!fixedCatalog.some(m => m.id === effectiveTarget.model)) throw smartNominationError('The fixed preference model is not advertised by its provider.');
-      const resolved = await bounded(prepareSignal, this.ctx.llm.resolveCallConfig({
-        provider: effectiveTarget.provider, model: effectiveTarget.model,
-        ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(effectiveTarget.reasoningEffort) }),
-      }, prepareSignal));
-      if (resolved.provider !== effectiveTarget.provider || resolved.model !== effectiveTarget.model
-          || (effectiveTarget.reasoningEffort !== undefined && resolved.reasoningEffort !== effectiveTarget.reasoningEffort)) {
-        throw new Error('Host did not resolve the exact fixed preference tuple');
+      const verifyFixedTarget = async () => {
+        catalogEpoch = this.generation;
+        const fixedCatalog = await bounded(prepareSignal, this.ctx.llm.listModels(effectiveTarget.provider));
+        if (!fixedCatalog.some(m => m.id === effectiveTarget.model)) throw smartNominationError('The fixed preference model is not advertised by its provider.');
+        const resolved = await bounded(prepareSignal, this.ctx.llm.resolveCallConfig({
+          provider: effectiveTarget.provider, model: effectiveTarget.model,
+          ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(effectiveTarget.reasoningEffort) }),
+        }, prepareSignal));
+        if (resolved.provider !== effectiveTarget.provider || resolved.model !== effectiveTarget.model
+            || (effectiveTarget.reasoningEffort !== undefined && resolved.reasoningEffort !== effectiveTarget.reasoningEffort)) {
+          throw new Error('Host did not resolve the exact fixed preference tuple');
+        }
+      };
+      await verifyFixedTarget();
+      if (catalogChanged(fixedProviders)) {
+        check(null);
+        await verifyFixedTarget();
       }
       if (requested) {
         const approval = this.ctx.get('approval');
@@ -405,8 +416,12 @@ export class ReviewedDispatcher {
         }));
         if (outcome !== 'allowed-once') throw new Error('One-time target was not confirmed; no review, delegation or fallback was started');
         prepareSignal = preparationWindow();
+        if (catalogChanged(fixedProviders)) {
+          check(null);
+          await verifyFixedTarget();
+        }
       }
-      const checkFixedFinal = () => { check(); checkFixedAuth(); };
+      const checkFixedFinal = () => { check(fixedProviders); checkFixedAuth(); };
       prepareSignal.throwIfAborted();
       checkFixedFinal();
       const selectedTuple = JSON.stringify([effectiveTarget.provider, effectiveTarget.model, effectiveTarget.reasoningEffort ?? null]);
@@ -566,10 +581,19 @@ export class ReviewedDispatcher {
       if (ranked.length > 99) throw new Error('Reviewer shortlist exceeds its bounded vocabulary; narrow the candidate list');
       if (this.cards.some(c=>c.retired && c.provider===reviewer.provider && c.model===reviewer.model)) throw new Error('Reviewer model is retired; no delegation was started');
       this.coverage.assertReviewer(reviewer.provider);
-      const reviewers = await bounded(prepareSignal,this.ctx.llm.listModels(reviewer.provider));
-      if (!reviewers.some(m=>m.id===reviewer.model)) throw new Error('Authorized reviewer is absent from its provider catalog');
-      const call = await bounded(prepareSignal,this.ctx.llm.prepareCall({provider:reviewer.provider,model:reviewer.model,maxTokens:reviewMaxTokens},prepareSignal));
-      check(); this.coverage.assertReviewer(reviewer.provider); prepareSignal.throwIfAborted();
+      const reviewerProviders = scopedCatalog ? [reviewer.provider] : relevant;
+      const prepareReviewer = async () => {
+        if (scopedCatalog) catalogEpoch = this.generation;
+        const reviewers = await bounded(prepareSignal,this.ctx.llm.listModels(reviewer.provider));
+        if (!reviewers.some(m=>m.id===reviewer.model)) throw new Error('Authorized reviewer is absent from its provider catalog');
+        return bounded(prepareSignal,this.ctx.llm.prepareCall({provider:reviewer.provider,model:reviewer.model,maxTokens:reviewMaxTokens},prepareSignal));
+      };
+      let call = await prepareReviewer();
+      if (scopedCatalog && catalogChanged(reviewerProviders)) {
+        check(null); this.coverage.assertReviewer(reviewer.provider);
+        call = await prepareReviewer();
+      }
+      check(reviewerProviders); this.coverage.assertReviewer(reviewer.provider); prepareSignal.throwIfAborted();
       if (call.config.provider!==reviewer.provider || call.config.model!==reviewer.model || call.config.maxTokens!==reviewMaxTokens || call.config.stop!==undefined)
         throw new Error('Prepared reviewer route or response controls differ from the authorized request');
       const reviewGrants = this.access.grants(agent);
@@ -580,20 +604,29 @@ export class ReviewedDispatcher {
     }
     const card = candidate.card;
     const target: Explicit = {mode:'explicit',provider:card.provider,model:card.model,reasoningEffort:card.effort};
+    const finalProviders = scopedCatalog ? [card.provider] : relevant;
     const checkFinal = () => {
-      check();
+      check(finalProviders);
       if (reviewer) this.coverage.assertReviewer(reviewer.provider);
       if (!canUse(card,this.access.grants(agent))) throw new Error('Child authorization changed before dispatch');
     };
-    const finalCatalog = await bounded(prepareSignal,this.ctx.llm.listModels(card.provider));
-    if (!finalCatalog.some(m=>m.id===card.model)) throw new Error('Selected child is no longer advertised');
-    const finalInfo=await bounded(prepareSignal,this.ctx.llm.resolveModelInfo(card.provider,card.model,prepareSignal));
-    if (needsDefaultEffort && finalInfo.reasoning?.defaultEffort!==card.effort)
-      throw new Error('The explicit model default effort is unknown or changed; no delegation was started');
-    const finalCaps=new Map([[tupleKey(card),{efforts:finalInfo.reasoning?.efforts.map(e=>String(e.id))??[],image:finalInfo.inputModalities?.includes('image')===true,contextTokens:finalInfo.context?.contextWindow??null}]]);
-    if (!rank([card],finalCaps,policy,category,scenario).length) throw new Error('Selected child capabilities changed before submission');
-    const resolved = await bounded(prepareSignal,this.ctx.llm.resolveCallConfig({provider:card.provider,model:card.model,reasoningEffort:ReasoningEffortId(card.effort)},prepareSignal));
-    if (resolved.provider!==card.provider || resolved.model!==card.model || resolved.reasoningEffort!==card.effort) throw new Error('Host did not resolve the exact selected child tuple');
+    const verifyFinalTarget = async () => {
+      if (scopedCatalog) catalogEpoch = this.generation;
+      const finalCatalog = await bounded(prepareSignal,this.ctx.llm.listModels(card.provider));
+      if (!finalCatalog.some(m=>m.id===card.model)) throw new Error('Selected child is no longer advertised');
+      const finalInfo=await bounded(prepareSignal,this.ctx.llm.resolveModelInfo(card.provider,card.model,prepareSignal));
+      if (needsDefaultEffort && finalInfo.reasoning?.defaultEffort!==card.effort)
+        throw new Error('The explicit model default effort is unknown or changed; no delegation was started');
+      const finalCaps=new Map([[tupleKey(card),{efforts:finalInfo.reasoning?.efforts.map(e=>String(e.id))??[],image:finalInfo.inputModalities?.includes('image')===true,contextTokens:finalInfo.context?.contextWindow??null}]]);
+      if (!rank([card],finalCaps,policy,category,scenario).length) throw new Error('Selected child capabilities changed before submission');
+      const resolved = await bounded(prepareSignal,this.ctx.llm.resolveCallConfig({provider:card.provider,model:card.model,reasoningEffort:ReasoningEffortId(card.effort)},prepareSignal));
+      if (resolved.provider!==card.provider || resolved.model!==card.model || resolved.reasoningEffort!==card.effort) throw new Error('Host did not resolve the exact selected child tuple');
+    };
+    await verifyFinalTarget();
+    if (scopedCatalog && catalogChanged(finalProviders)) {
+      check(null);
+      await verifyFinalTarget();
+    }
     prepareSignal.throwIfAborted(); checkFinal();
     const nominee=ranked[0]!;
     const score = scenario.workload==='repository-code' ? nominee.card.benchmark?.codingPct

@@ -615,3 +615,96 @@ it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage', {
   assert.equal(coverage.auditedRoot?.(root)?.kind, 'ptc');
   assert.doesNotThrow(() => coverage.assertNativeRegistry(root));
 });
+
+for (const change of ['refreshed-chosen', 'refreshed-other', 'removed', 'adapter', 'revocation'] as const) {
+  it(`handles ${change} while waiting on the smart reviewer stream`, async t => {
+    const { h, bridge, invoke, registration } = await fixture(false);
+    t.after(() => h.close());
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const list = bridge.listModels.bind(bridge);
+    const stream = h.adapter.stream.bind(h.adapter);
+    let removed = false;
+    t.mock.method(bridge, 'listModels', async provider => removed ? [] : list(provider));
+    t.mock.method(h.adapter, 'stream', async function* (options) {
+      if (options.purpose === 'team-router-review') {
+        entered.resolve();
+        await release.promise;
+      }
+      yield* stream(options);
+    });
+    const pending = invoke(SMART_TOOL);
+    await entered.promise;
+    if (change === 'adapter') {
+      registration();
+      h.ctx.llm.registerAdapter([acp], new OfflineAdapter());
+    } else if (change === 'revocation') {
+      h.setRoutes(undefined);
+    } else if (change === 'refreshed-other') {
+      h.ctx.emit('llm/models-updated', 'offline');
+    } else {
+      removed = change === 'removed';
+      h.ctx.emit('llm/models-updated', acp);
+    }
+    release.resolve();
+    const res = await pending;
+    const allowed = change === 'refreshed-chosen' || change === 'refreshed-other';
+    assert.equal(res.isError, !allowed, JSON.stringify(res));
+    assert.equal(h.created.length, allowed ? 2 : 1);
+  });
+}
+
+for (const change of ['refreshed', 'removed'] as const) {
+  it(`handles ${change} during Mode A fixed-preference smart preflight`, async t => {
+    const fixedConfig = {
+      ...config,
+      builtins: {
+        ...config.builtins,
+        quick: { binding: { mode: 'explicit' as const, provider: acp, model: neon, reasoningEffort: 'low' } },
+      },
+    };
+    const h = await NativeHarness.create({ routing: fixedConfig }, false);
+    t.after(() => h.close());
+    const bridge = new OfflineAdapter();
+    const baseList = async (provider: string) => ['strong', neon].map(id => ({ provider, id, name: id, inputModalities: ['text' as const] }));
+    let first = true, removed = false;
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    bridge.listModels = async provider => {
+      if (first) {
+        first = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return removed ? [] : baseList(provider);
+    };
+    bridge.efforts.set(neon, ['low']);
+    h.ctx.llm.registerAdapter([acp], bridge);
+    await h.unloadRouter();
+    h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
+    h.routerFiber = await h.ctx.plugin({
+      ...router,
+      apply: async (ctx, c) => {
+        const coverage = alpha3Coverage(ctx);
+        coverage.assertReviewer = provider => { if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`); };
+        await new router.TeamRouter(ctx, c, { cards: MODEL_EVIDENCE, coverage }).start();
+      },
+    }, { routing: fixedConfig, stateDir: join(h.directory, 'routes') });
+    const root = await h.lead('fixed-refresh', undefined, acp);
+    h.setRoutes([chosen]);
+    const toolStep = ToolStep.capture(h.ctx.tools, root);
+    const pending = h.ctx.tools.execute({
+      agent: root,
+      toolStep,
+      signal: h.signals.signal,
+      calls: [{ type: 'tool-call', name: SMART_TOOL, id: ToolCallId('fixed-refresh-1'), arguments: JSON.stringify({ ...task, category: 'quick' }) }],
+    });
+    await entered.promise;
+    removed = change === 'removed';
+    h.ctx.emit('llm/models-updated', acp);
+    release.resolve();
+    const out = await pending;
+    const res = out.results[0]!.result;
+    const allowed = change === 'refreshed';
+    assert.equal(res.isError, !allowed, JSON.stringify(res));
+    assert.equal(h.created.length, allowed ? 2 : 1);
+  });
+}
