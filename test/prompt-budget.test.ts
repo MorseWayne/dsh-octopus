@@ -64,11 +64,13 @@ function fullFixture(multi = false, chinese = false) {
   return config;
 }
 
-for (const [label, multi, chinese, maxSystemBytes, maxReminderBytes] of [
+// Preserve the routing budgets; the approved root wait lines cost 316 / 183 UTF-8 bytes including the newline.
+for (const [label, multi, chinese, routeBytes, reminderRouteBytes] of [
   ['single', false, false, 3800, 2250], ['eight tuples', true, false, 4100, 2570],
   ['eight tuples + Chinese', true, true, 7300, 3200],
 ] as const) {
   test(`measures UTF-8 prompt budgets: ${label}`, t => {
+    const maxSystemBytes = routeBytes + 316, maxReminderBytes = reminderRouteBytes + 183;
     const config = fullFixture(multi, chinese);
     const guide = buildNativeSubagentGuidance(config, context);
     const reminder = buildNativeSubagentReminder(config, context);
@@ -108,8 +110,8 @@ test('keeps 13 built-ins + 8 custom categories within budget while retaining all
   }
   assert.match(reminder, /^\[team-router: orchestrator\] Direct: .*unclear gain\. If .* beats brief\/wait\/check costs: must delegate/);
   assert.match(reminder, /\nscout: Read-only: facts, path:line\/URL\/output excerpts, gaps\. Aim ~5 KiB; explain thin evidence\/overruns\. Keep access blocks\/counterevidence; no complex diagnosis\./);
-  assert.ok(guide.length < 3_800, `guidance used ${guide.length} chars`);
-  assert.ok(reminder.length < 2_400, `reminder used ${reminder.length} chars`);
+  assert.ok(guide.length < 3_800 + 314, `guidance used ${guide.length} chars`);
+  assert.ok(reminder.length < 2_400 + 181, `reminder used ${reminder.length} chars`);
   for (const output of [guide, reminder]) assert.equal(output.match(/\("provider", "specialist-model"\)/g)?.length, 1);
   for (const id of [...BUILTIN_IDS, ...config.custom.map(c => c.id)]) assert.ok(guide.includes(id), id);
   assert.deepEqual(metadataRows(guide), config.custom.map(({ id, purpose, avoid }) => [id, purpose, avoid]));

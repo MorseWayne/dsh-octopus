@@ -37,6 +37,7 @@ export const name = 'team-router';
 export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm'];
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
+const READ_WINDOW_GUIDANCE = 'When reading a file for context, omit `limit` by default; `read` returns up to 2000 lines. For larger files, read 250–500 lines or more per call instead of paging in 30–80-line slices. Use a smaller range for a known, specific target.';
 // Just before the deployment persona suffix on the supported host; use the
 // same late placement if the host cannot look up its suffix order.
 const FALLBACK_SECTION_ORDER = 10_199;
@@ -357,6 +358,11 @@ export class TeamRouter {
         interpolate: false,
         text: ({ agent, modelSelection }) => this.renderPromptGuidance(agent, modelSelection),
       }), 'teamRouter.systemPrompt');
+      // Independent of role, grants and routing tools: this also applies to children without a route table.
+      child.effect(() => child.systemPrompt.section({
+        name: 'team-router:read-window', order, interpolate: false,
+        text: () => !this.stopped && readRoutingConfig(this.configuration).behavior.guidance ? READ_WINDOW_GUIDANCE : '',
+      }), 'teamRouter.readWindow');
     });
     this.ctx.on('agent/pre-step', async ({ agent, step, messages, signal, modelSelection }, next) => {
       // An external agentic adapter may launch its own children without a host tool call.

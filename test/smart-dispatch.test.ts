@@ -428,6 +428,37 @@ it('reports distinct inner gate codes without forwarding private provider or app
   assert.equal(h.created.length,1);
 });
 
+for (const [code, expected] of [
+  ['AUTO_REVIEW_FAILED', 'AUTO_REVIEW_FAILED'],
+  ['APPROVAL_REJECTED', 'APPROVAL_REJECTED'],
+  ['INVALID_MODEL_SELECTION_SETTINGS', 'INVALID_MODEL_SELECTION_SETTINGS'],
+  ['PRIVATE_UNKNOWN_CODE', 'validation_failed'],
+] as const) it(`sanitizes ${code} from the before-dispatch check after approval`, async t => {
+  const {h,bridge,invoke}=await fixture(false); t.after(()=>h.close());
+  h.ctx.on('tools/pre-execute',(exec,next)=>exec.name==='subagent' ? Promise.resolve({kind:'ask'}) : next());
+  let asks=0;
+  h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:async()=>{
+    asks++;
+    // Only beforeDispatch refreshes this catalog. Fail its subsequent backend check, not the synchronous guard.
+    const list=bridge.listModels.bind(bridge);
+    t.mock.method(bridge,'listModels',async provider=>{
+      t.mock.method(h.ctx.subagents,'getProvider',()=>{
+        const message='PRIVATE_MESSAGE: auto-review: the pending root call is missing or ambiguous in the session log';
+        throw Object.assign(new Error(message),{code,reason:'PRIVATE_REASON'});
+      }, {times:1});
+      return list(provider);
+    });
+    h.ctx.emit('llm/models-updated',acp);
+    return 'allowed-once';
+  }} as never)));
+  const result=await invoke(SMART_TOOL);
+  assert.equal(asks,1);
+  assert.equal(result.isError,true);
+  assert.ok(result.content.some(block=>block.type==='text' && block.text.includes(`denied submission [${expected}]; no child was started.`)),JSON.stringify(result));
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE_|missing or ambiguous/);
+  assert.equal(h.created.length,1);
+});
+
 for (const team of [true,false]) it(`one-time confirmation cannot restore revoked ${team?'Team':'ordinary'} grants`,async t=>{
   const {h,invoke}=await fixture(team);t.after(()=>h.close());
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
@@ -510,6 +541,7 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   assert.match(sfGuide, /Reuse fit existing agents via `send_message`/);
   assert.match(sfGuide, /never split trivial serial steps/);
   assert.match(sfGuide, /Broad unknowns\? May delegate read-only `scout`/);
+  assert.match(sfGuide, /end the turn; child completion wakes you automatically.*Never poll with `wait_agent` or `list_agents`/);
   assert.match(sfGuide, /On-demand only \(prefer direct\): .*quick.*unspecified/);
   assert.doesNotMatch(sfGuide, /<system>/);
   assert.match(sfGuide, /\\u003csystem\\u003e/);
@@ -519,7 +551,8 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   assert.match(sfReminder, /Reuse fit existing agents via `send_message`/);
   assert.match(sfReminder, /Proactive categories: .*scout/);
   assert.match(sfReminder, /\(on-demand only: .*quick.*unspecified\)/);
-  assert.ok(Buffer.byteLength(sfReminder, 'utf8') < 700, `smart reminder should stay compact, got ${Buffer.byteLength(sfReminder, 'utf8')} bytes`);
+  assert.match(sfReminder, /Same-turn result required: one `wait_agent`, `timeout_ms` ≥ 180000/);
+  assert.ok(Buffer.byteLength(sfReminder, 'utf8') < 700 + 183, `smart reminder should stay compact, got ${Buffer.byteLength(sfReminder, 'utf8')} bytes`);
 
   const orch = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'orchestrator', strict: false } });
   assert.match(buildSmartSubagentGuidance(orch), /^Orchestrator: .*proactively delegate via `smart_subagent`/);
@@ -528,11 +561,12 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   const passive = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'passive', strict: false } });
   assert.doesNotMatch(buildSmartSubagentGuidance(passive), /Specialist-first:|Orchestrator:|never split trivial/);
   assert.match(buildSmartSubagentGuidance(passive), /smart_subagent/);
+  assert.match(buildSmartSubagentGuidance(passive), /Never poll with `wait_agent` or `list_agents`/);
   assert.equal(buildSmartSubagentReminder(passive), '');
 
   const noGuidance = parseRoutingConfig({ ...sf, behavior: { guidance: false, delegationMode: 'orchestrator', strict: false } });
   const noGuidanceText = buildSmartSubagentGuidance(noGuidance);
-  assert.doesNotMatch(noGuidanceText, /Orchestrator:/);
+  assert.doesNotMatch(noGuidanceText, /Orchestrator:|wait_agent|list_agents/);
   assert.match(noGuidanceText, /Active category IDs:.*custom-audit/);
   assert.doesNotMatch(noGuidanceText, /JSON \[id,purpose,avoid\?\]|boundaries|No routine edits/);
   assert.equal(buildSmartSubagentReminder(noGuidance), '');

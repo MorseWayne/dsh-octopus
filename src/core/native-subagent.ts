@@ -80,6 +80,14 @@ const PHASE_RELAY = 'Relay (fresh `subagent`, not fork) only if heavy mostly irr
 const BRIEF = 'Scope, checks, stop/hand-back criteria.';
 const RECEIPT = 'Check unclear receipt/final & effects via child/files/messages before retry/sign-off.';
 const SCOUT_HINT = 'Broad unknowns? May scout read-only. Clear scope/same model: owner.';
+const WAIT_GUIDANCE = 'After delegation, continue independent work if available. If only waiting remains, briefly say what is pending and end the turn; child completion wakes you automatically. Never poll with `wait_agent` or `list_agents`. Only if the result is required in this turn, call `wait_agent` once with `timeout_ms` ≥ 180000.';
+const WAIT_REMINDER = 'Only waiting? Say what is pending and end the turn; completion wakes you. No `wait_agent`/`list_agents` polling. Same-turn result required: one `wait_agent`, `timeout_ms` ≥ 180000.';
+
+// Inherited routes still allow delegation, even when there is no route table to show.
+function withRootWait(text: string, session?: SessionRouteContext): string {
+  if (session?.isRoot !== true) return text;
+  return text ? `${text}\n${WAIT_GUIDANCE}` : WAIT_GUIDANCE;
+}
 function tuple({ provider, model, reasoningEffort }: ExplicitNativeRoute): string {
   return `(${promptString(provider)}, ${promptString(model)}${reasoningEffort === undefined ? '' : `, ${promptString(reasoningEffort)}`})`;
 }
@@ -127,8 +135,8 @@ function guidancePlan(config: RoutingConfig, session?: SessionRouteContext): str
 export function buildNativeSubagentGuidance(config: RoutingConfig, session?: SessionRouteContext): string {
   const plan = guidancePlan(config, session);
   if (typeof plan === 'string') return plan;
-  if (!plan.explicitRoutes.length) return plan.entries.some(e => e.mode === 'unauthorized')
-    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${LIVE_GRANT_HINT}` : '';
+  if (!plan.explicitRoutes.length) return withRootWait(plan.entries.some(e => e.mode === 'unauthorized')
+    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${LIVE_GRANT_HINT}` : '', session);
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
   const proactive = new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
@@ -143,7 +151,7 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   const custom = plan.entries.filter(({ entry }) => entry.origin === 'custom');
   if (custom.length) lines.push(`JSON [id,purpose,avoid?]. ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
   lines.push(...scoutHint(groups));
-  return lines.join('\n');
+  return withRootWait(lines.join('\n'), session);
 }
 
 export const REMINDER_SOURCE = 'team-router:reminder';
@@ -192,7 +200,7 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
   if (!groups.length) return '';
   return [
     `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
-    OWNER, NEW_NATIVE, PHASE_RELAY, RECEIPT, HANDOFF, ...scoutHint(groups),
+    OWNER, NEW_NATIVE, PHASE_RELAY, RECEIPT, HANDOFF, WAIT_REMINDER, ...scoutHint(groups),
     `provider,model,reasoning_effort; omit missing effort. ${CATEGORY_METADATA_BOUNDARY}`,
     ...groups.flatMap(({ route, entries }) => [
       tuple(route),
@@ -235,6 +243,8 @@ export function buildSmartSubagentGuidance(config: RoutingConfig): string {
       lines.push('Broad unknowns? May delegate read-only `scout` via `smart_subagent` to isolate heavy exploration; read single known files directly.');
     }
   }
+  // The runtime calls the smart builders only for the live root.
+  if (config.behavior.guidance) lines.push(WAIT_GUIDANCE);
   lines.push(`${SMART_CONTRACT} ${reviewerNote}`);
   const activePart = `Active category IDs: ${entries.map(entry => entry.id).join(', ')}.`;
   const smartPart = smartIds.length ? ` Smart-routed: ${smartIds.join(', ')}.` : '';
@@ -263,6 +273,7 @@ export function buildSmartSubagentReminder(config: RoutingConfig): string {
   return [
     `[team-router: smart/${delegationMode}] ${smartProactiveInstruction(delegationMode)}`,
     'Reuse fit existing agents via `send_message` instead of spawning duplicates. Do not fall back to raw `subagent` if `smart_subagent` fails.',
+    WAIT_REMINDER,
     `Proactive categories: ${proactive.map(entry => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(entry => entry.id).join(', ')})` : ''}.`,
   ].join('\n');
 }
@@ -271,21 +282,22 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
   const plan = guidancePlan(config, session);
   if (typeof plan === 'string') return plan;
   if (!plan.explicitRoutes.length) {
-    if (!plan.entries.some(e => e.mode === 'unauthorized')) return '';
+    if (!plan.entries.some(e => e.mode === 'unauthorized')) return withRootWait('', session);
     const inherit = plan.entries.some(e => e.mode === 'inherit')
       ? ' For new assignments, check `team_route_status` for an active inherit category and delegate it with `team_route_delegate`.' : '';
-    return `${NO_AUTHORIZED_ROUTES}${inherit} ${LIVE_GRANT_HINT}`;
+    const diagnostic = `${NO_AUTHORIZED_ROUTES}${inherit} ${LIVE_GRANT_HINT}`;
+    return inherit ? withRootWait(diagnostic, session) : diagnostic;
   }
   const categories = plan.entries.filter(({ mode }) => mode === 'explicit').map(({ category }) => category);
   const mode = config.behavior.delegationMode;
   const groups = specialistGroups(config, plan, session);
-  return [
+  return withRootWait([
     ...(mode !== 'passive' && groups.length ? [proactiveInstruction(mode)] : []),
     OWNER, NEW_NATIVE, PHASE_RELAY,
     'For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection. See `team_route_status` for active categories.',
     BRIEF, HANDOFF, RECEIPT,
     `Active authorized explicit categories: ${categories.join(', ')}.`, ...scoutHint(groups),
-  ].join('\n');
+  ].join('\n'), session);
 }
 
 export function validateNativeSubagentCall(config: RoutingConfig, args: unknown, session?: SessionRouteContext): SubagentValidationResult {

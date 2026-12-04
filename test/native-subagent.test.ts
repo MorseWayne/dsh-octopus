@@ -145,7 +145,9 @@ describe('core session routing plans', () => {
         assert.doesNotMatch(render(config, session), /offline|review|fast|high/);
         assert.equal(render({ ...config, behavior: { ...config.behavior, guidance: false } }, session), '');
       }
-      assert.equal(render(safeRouting(), denied), '');
+      const inherited = render(safeRouting(), denied);
+      assert.match(inherited, /^After delegation, .*`timeout_ms` ≥ 180000\.$/); // Wait policy only; no route table.
+      assert.equal(render(safeRouting(), { ...denied, isRoot: false }), '');
     }
     assert.match(buildNativeSubagentGuidance(config, denied), /Omit provider\/model\/reasoning_effort on host `subagent`/);
     const teamAdvice = buildTeamFallbackGuidance(config, denied);
@@ -178,8 +180,15 @@ describe('core session routing plans', () => {
       const team = buildTeamFallbackGuidance(config, session);
       const reminder = buildNativeSubagentReminder(config, session);
       const outputs = [native, team];
+      for (const guide of outputs) {
+        assert.match(guide, /continue independent work.*end the turn; child completion wakes you automatically/);
+        assert.match(guide, /Never poll with `wait_agent` or `list_agents`.*required in this turn.*once with `timeout_ms` ≥ 180000/);
+      }
       if (delegationMode === 'passive') assert.equal(reminder, '');
-      else outputs.push(reminder);
+      else {
+        assert.match(reminder, /end the turn; completion wakes you.*No `wait_agent`\/`list_agents` polling.*one `wait_agent`, `timeout_ms` ≥ 180000/);
+        outputs.push(reminder);
+      }
       for (const output of outputs) {
         assertValueFirst(output, delegationMode);
         assertRelayPolicy(output);
@@ -434,11 +443,34 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     h.authorize(child);
     const childSection = await section(h, child) ?? '';
     assert.match(childSection, /Routes \(provider, model/);
-    assert.doesNotMatch(childSection, /Specialist-first/);
+    assert.doesNotMatch(childSection, /Specialist-first|wait_agent|list_agents/);
     h.updatePolicy({ routing: mixed({ guidance: false }) });
     assert.equal(await section(h, root), '');
     await h.unloadRouter();
     assert.equal(await section(h, root), undefined);
+  });
+
+  it('shares read windows with root, spawn and fork without routing tools; respects the live switch and unload', async t => {
+    const h = await NativeHarness.create({ routing: safeRouting() }, false); t.after(() => h.close());
+    const root = await h.lead('read-window');
+    const agents = [root, await h.teammate(root, 'reader', 'Read.'), await h.teammate(root, 'fork-reader', 'Read.', 'fork')];
+    const window = async (agent: Agent) => {
+      const { sections } = await h.ctx.systemPrompt.assemble({ scope: agent, agent });
+      return sections.find(s => s.name === 'team-router:read-window')?.text;
+    };
+    const enabled = await window(root);
+    assert.match(enabled ?? '', /omit `limit` by default; `read` returns up to 2000 lines/);
+    assert.match(enabled ?? '', /250–500 lines or more.*30–80-line slices.*smaller range for a known, specific target/);
+    for (const agent of agents) {
+      assert.equal(await section(h, agent), '');
+      assert.equal(await window(agent), enabled);
+    }
+    h.updatePolicy({ routing: mixed({ guidance: false }) });
+    for (const agent of agents) assert.equal(await window(agent), '');
+    h.updatePolicy({ routing: safeRouting() });
+    for (const agent of agents) assert.equal(await window(agent), enabled);
+    await h.unloadRouter();
+    for (const agent of agents) assert.equal(await window(agent), undefined);
   });
 
   it('uses the Lead-only fallback for subagent without model selection and never blocks that tool', async t => {
@@ -548,7 +580,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     try {
       const guide = await section(h, root) ?? '';
       assert.match(guide, /Routes \(provider, model/);
-      assert.doesNotMatch(guide, /Orchestrator:/);
+      assert.doesNotMatch(guide, /Orchestrator:|wait_agent/);
       await h.drive(root, 'Uncertain root ownership.', 3);
       assert.equal(reminders(h.requests(root)[2]!).length, 2);
     } finally { mock.mock.restore(); }
