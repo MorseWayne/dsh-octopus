@@ -9,6 +9,7 @@ export interface VerifiedPtcRoot {
 }
 export type AuditedRoot = {
     kind: 'native';
+    root: object;
 } | {
     kind: 'ptc';
     root: VerifiedPtcRoot;

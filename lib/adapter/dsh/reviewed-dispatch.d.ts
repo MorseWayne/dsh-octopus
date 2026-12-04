@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type ModelEvidence } from '../../core/model-evidence.ts';
 import { type RoutingConfig } from '../../core/routing-policy.ts';
@@ -38,6 +39,25 @@ export declare function runReviewerProbe(ctx: Pick<Context, 'llm'>, target: Read
     provider: string;
     model: string;
 }>, signal: AbortSignal): Promise<ReviewerProbeResult>;
+/** @internal Alpha.3's log has a call id but no execution token. Bind the two once,
+ * synchronously, within the exact step that recorded the call. */
+export declare class NativeOuterStep {
+    readonly turn: number;
+    readonly step: number;
+    readonly seq: number;
+    private readonly calls;
+    constructor(turn: number, step: number, seq: number);
+    record(call: {
+        turn: number;
+        step: number;
+        callId: ToolCallId;
+        name: string;
+        arguments: string;
+    }): void;
+    close(id: ToolCallId): void;
+    claim(exec: Pick<ToolExecution, 'callId' | 'name' | 'arguments' | 'token' | 'toolStep'>): boolean;
+    holds(exec: Pick<ToolExecution, 'callId' | 'token' | 'toolStep'>): boolean;
+}
 /** The model-visible wrapper cannot edit original calls. It mints one short-lived non-model-chosen
  * native call id, which only one matching pipeline invocation can consume. No admission replay. */
 export declare class ReviewedDispatcher {
@@ -51,6 +71,9 @@ export declare class ReviewedDispatcher {
     private readonly lifetime;
     private generation;
     private readonly registry;
+    private nativeOuterCalls;
+    private readonly nativeClaims;
+    private nativeOuterLog;
     private adapterGeneration;
     private readonly modelGenerations;
     forget(agent: Agent): void;
@@ -65,6 +88,9 @@ export declare class ReviewedDispatcher {
     install(): void;
     private rawName;
     takeTeamBinding(exec: Readonly<ToolExecution>): {
+        entering: () => void;
+        failed: (error: unknown) => void;
+        revalidate?: (signal: AbortSignal) => Promise<void>;
         target: {
             mode: "explicit";
             provider: string;
@@ -72,10 +98,8 @@ export declare class ReviewedDispatcher {
             reasoningEffort?: string;
         };
         check: () => void;
-        entering: () => void;
-        failed: () => void;
     } | undefined;
-    guard(exec: Readonly<ToolExecution>): "Invalid reviewed delegation receipt" | "Reviewed policy, authorization, role or runtime changed before dispatch" | "Cannot verify reviewed delegation policy" | "Direct new delegation is blocked by reviewed routing. Use reviewed_subagent; no child was started." | undefined;
+    guard(exec: Readonly<ToolExecution>): string | undefined;
     run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
         activation: {
             [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;

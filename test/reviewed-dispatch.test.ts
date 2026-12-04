@@ -1,14 +1,14 @@
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { NativeToolRegistry, ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
 import {it} from 'node:test';
 import {join} from 'node:path';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm';
-import {defineTool, ToolBatchExecutionError} from '@deepseek-ai/dsh-tools';
+import {defineTool, ToolBatchExecutionError, type ToolExecution} from '@deepseek-ai/dsh-tools';
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
 import {NativeHarness, OfflineAdapter, customCategory, safeRouting, route} from './helpers.ts';
 import * as router from '../src/index.ts';
-import { bounded, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
+import { bounded, NativeOuterStep, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import {alpha3Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
 import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
@@ -282,21 +282,95 @@ it('a reviewer deadline rejects before an uncooperative transport returns; a lat
  }finally{release.resolve();await h.close();}
 });
 it('cancellation races a non-cooperating catalog and late results cannot resume dispatch',async()=>{
- const controller=new AbortController();const deferred=Promise.withResolvers<number>();const result=bounded(controller.signal,deferred.promise);controller.abort();await assert.rejects(result,/cancelled|timed out/);deferred.resolve(1);
+  const controller=new AbortController();const deferred=Promise.withResolvers<number>();const result=bounded(controller.signal,deferred.promise);controller.abort();await assert.rejects(result,/cancelled|timed out/);deferred.resolve(1);
+});
+
+it('refuses a native root replacement after guards even if the exact definitions are still visible',async t=>{
+  const {h,root,review}=await fixture(false); t.after(()=>h.close());
+  const original=h.ctx.tools.get('subagent',root);
+  let swapped=false;
+  h.ctx.on('tools/execute',async(exec,next)=>{
+    if (exec.name==='subagent') {
+      root.ctx.tools.setRoot(new NativeToolRegistry());
+      assert.equal(h.ctx.tools.get('subagent',root),original);
+      swapped=true;
+    }
+    return next();
+  });
+  const result=await review('no-replacement');
+  assert.ok(swapped); assert.equal(result.isError,true); assert.match(JSON.stringify(result),/no child was started/);
+  assert.equal(h.created.length,1);
+});
+
+it('does not log orphan inner calls for standalone execution or borrow another open turn',async t=>{
+  const {h,root,review}=await fixture(false); t.after(()=>h.close());
+  const gate=h.adapter.holdNextRequest(req=>req.sessionId===root.id);
+  const running=h.drive(root,'Unrelated active request'); await gate.started;
+  try {
+    const unrelated=await review('not-part-of-turn');
+    assert.equal(unrelated.isError,true); assert.match(JSON.stringify(unrelated),/no child was started/);
+    assert.equal(h.created.length,1);
+  } finally {gate.release(); await running;}
+  const standalone=await review('standalone');
+  assert.equal(standalone.isError,false); assert.equal(h.created.length,2);
+  const nestedEvents=root.session.snapshotEvents().filter(e=>e.type==='tool/ptc-dispatch-start' || e.type==='tool/ptc-dispatch');
+  assert.equal(nestedEvents.length,0);
+});
+
+it('binds one exact logged action to its execution token and step only once',async t=>{
+  const {h,root,toolStep}=await fixture(false); t.after(()=>h.close());
+  const log=new NativeOuterStep(1,2,7), callId=ToolCallId('recorded-action');
+  const record={turn:1,step:2,callId,name:REVIEWED_TOOL,arguments:'{ "name": "original" }'};
+  const call={callId,name:REVIEWED_TOOL,arguments:{name:'original'},token:Symbol() as ToolExecution['token'],toolStep};
+  log.record(record);
+  assert.equal(log.claim({...call,arguments:{name:'different'}}),false);
+  assert.equal(log.claim({...call,name:'another-tool'}),false);
+  assert.equal(log.claim(call),true);
+  assert.equal(log.claim(call),false);
+  const otherToken={...call,token:Symbol() as ToolExecution['token']};
+  assert.equal(log.claim(otherToken),false);
+  assert.equal(log.holds(otherToken),false);
+  assert.equal(log.holds({...call,toolStep:ToolStep.capture(h.ctx.tools,root)}),false);
+  assert.equal(log.holds(call),true);
+  log.close(callId);
+  assert.equal(log.holds(call),false);
+  log.record(record);
+  assert.equal(log.claim(call),false,'repeated id is ambiguous, not a fresh action');
+  const next=new NativeOuterStep(1,3,9); next.record(record);
+  assert.equal(next.claim(call),false,'prior step cannot authorize a current action');
+});
+
+it('never downgrades a logged native call to standalone when its turn closes during review',async t=>{
+  const {h,root}=await fixture(false); t.after(()=>h.close());
+  h.adapter.callToolOnNextRequest(root.id,REVIEWED_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'Check the fixture',description:'fixture'});
+  const review=h.adapter.holdNextRequest(req=>req.purpose==='team-router-review');
+  const running=h.drive(root,'Delegate the fixture check.'); await review.started;
+  const current=h.ctx.agents.turnBoundaryOf.bind(h.ctx.agents);
+  // Inject a closed boundary at the read seam rather than corrupting a real session log.
+  t.mock.method(h.ctx.agents,'turnBoundaryOf',(session:typeof root.session)=>{
+    const boundary=current(session);
+    return session===root.session ? {...boundary,openTurnStartSeq:null} : boundary;
+  });
+  review.release(); await running;
+  const results=root.session.snapshotEvents().filter(e=>e.type==='tool/result');
+  assert.equal(results.length,1); assert.equal(results[0]!.data.message.isError,true);
+  assert.match(JSON.stringify(results[0]!.data.message.content),/native_outer_call_changed/);
+  assert.equal(h.created.length,1);
 });
 
 for (const receipt of ['matching','wrong','missing'] as const) {
   it(`correlates ${receipt} partial activation receipt and stops after one submission`,async t=>{
     const {h, review}=await fixture(false);
     t.after(()=>h.close());
-    const execute=h.ctx.tools.execute.bind(h.ctx.tools);
+    const complete=ToolExecutionPipeline.prototype.complete;
     let submitted=0;
-    t.mock.method(h.ctx.tools,'execute', async input=>{
-      const batch=await execute(input);
-      if(input.calls[0]?.name!=='subagent') return batch;
+    t.mock.method(ToolExecutionPipeline.prototype,'complete', async function(this:ToolExecutionPipeline,...args:Parameters<typeof complete>){
+      const result=await complete.apply(this,args);
+      const [exec]=args;
+      if(exec.name!=='subagent') return result;
       submitted++;
-      const results=receipt==='matching'?batch.results:receipt==='missing'?[]:batch.results.map(r=>({...r,callId:ToolCallId('other-call')}));
-      throw new ToolBatchExecutionError(new Error('offline batch commit failed'),{...batch,results});
+      const results=receipt==='missing'?[]:[{callId:receipt==='matching'?exec.callId:ToolCallId('other-call'),result}];
+      throw new ToolBatchExecutionError(new Error('offline batch commit failed'),{results,additionalContexts:[],concluded:false});
     });
     const result=await review('partial');
     assert.equal(result.isError,true);

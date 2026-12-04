@@ -3,7 +3,7 @@
 <img src="docs/images/hero-banner.svg" alt="dsh-team-router — 让最拿手的模型，干最擅长的活" width="100%" />
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.2.0-547DAE?style=flat-square" alt="Version 2.2.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.2.1-547DAE?style=flat-square" alt="Version 2.2.1" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.3-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -80,13 +80,13 @@
 ### 第 1 步：安装插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.2.0`，点击安装并启用。
+1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.2.1`，点击安装并启用。
 2. 刷新页面（若提示需要重启，先重启 DSH）。
 
 **命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@2.2.0
+dsh plugin --profile web add dsh-team-router@2.2.1
 ```
 
 > 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部有「路由设置」和「模型能力库」。
@@ -106,7 +106,7 @@ dsh plugin --profile web add dsh-team-router@2.2.0
 > [!IMPORTANT]
 > **1.0.0 破坏性更新（Breaking Change）与兼容范围**
 > - **已有 V3 无需迁移**：旧配置没有显式启用 `scout` 就保持停用；精简 7 类和严格校验行为不变。新安装未配置 `routing` 时启用全部 13 类，仍继承主模型、被动路由、关闭严格校验。
-> - 插件 2.2.0 适配 DSH **`0.2.3-alpha.3`**（Node.js 24+），Web 使用宿主共享的 React 19。
+> - 插件 2.2.1 适配 DSH **`0.2.3-alpha.3`**（Node.js 24+），Web 使用宿主共享的 React 19。
 > - 配置已升级为单一的 `routing`（V3）结构，**不再读取或迁移旧版 V1/V2 配置**，并移除旧版 `./policy` 导出、`team_route_set`/`team_route_reset` 及未开放的外部执行器占位字段。升级后在设置页重新点选保存即可；旧版执行历史目录不会被扫描、改写或删除。
 
 > [!NOTE]

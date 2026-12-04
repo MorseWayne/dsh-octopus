@@ -356,7 +356,75 @@ it('reports a correlated host approval denial as not started',async t=>{
   h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:async()=>'rejected'} as never)));
   const denied=await invoke(SMART_TOOL);
   assert.equal(denied.isError,true);
-  assert.match(denied.error.message,/no child was started/);
+  assert.match(denied.error.message,/APPROVAL_REJECTED.*no child was started/);
+  assert.equal(h.created.length,1);
+});
+
+it('reports the witnessed dispatch stage when execution middleware concludes without calling the native body',async t=>{
+  const {h,invoke}=await fixture(false); t.after(()=>h.close());
+  h.ctx.on('tools/execute',(exec,next)=>exec.name==='subagent'
+    ? Promise.resolve({isError:false as const,content:[],value:{kind:'activation',name:'not-started'}}) : next());
+  const result=await invoke(SMART_TOOL);
+  assert.equal(result.isError,true);
+  assert.match(result.error.message,/native_body_not_invoked.*no child was started/);
+  assert.equal(h.created.length,1);
+});
+
+for (const churn of ['reviewer-only','selected'] as const) it(`bounds nomination rereads under ${churn} directory churn`,async t=>{
+  const {h,bridge,invoke}=await fixture(false); t.after(()=>h.close());
+  const resolve=bridge.resolveModel.bind(bridge);
+  let reads=0;
+  t.mock.method(bridge,'resolveModel',async(...args)=>{
+    if(args[1]===neon){ reads++; h.ctx.emit('llm/models-updated',churn==='selected'?acp:reviewer.provider); }
+    return resolve(...args);
+  });
+  const result=await invoke(SMART_TOOL);
+  if(churn==='selected') {
+    assert.equal(result.isError,true); assert.match(result.error.message,/catalog_updated: antigravity-acp/);
+    assert.equal(reads,3); assert.equal(h.created.length,1);
+  } else {
+    assert.equal(result.isError,false,JSON.stringify(result)); assert.equal(h.created.length,2);
+  }
+});
+
+for (const fixed of [false, true]) for (const change of ['refresh','removed','revoked','config'] as const) {
+  it(`revalidates ${fixed?'fixed':'routed'} target after host approval: ${change}`, async t => {
+    const {h,bridge,invoke} = await fixture(false);
+    t.after(() => h.close());
+    const settings = fixed ? {...config,builtins:{...config.builtins,quick:{binding:{mode:'explicit' as const,...chosen,reasoningEffort:'low'}}}} : config;
+    h.updatePolicy({routing:settings});
+    let asks = 0;
+    h.ctx.on('tools/pre-execute',(exec,next) => exec.name==='subagent' ? Promise.resolve({kind:'ask'}) : next());
+    h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:async()=>{
+      asks++;
+      if (change==='removed') t.mock.method(bridge,'listModels',async()=>[]);
+      if (change==='revoked') h.setRoutes([{provider:'offline',model:'strong'}]);
+      if (change==='config') h.updatePolicy({routing:{...settings,candidatePool:[]}});
+      h.ctx.emit('llm/models-updated',acp);
+      return 'allowed-once';
+    }} as never)));
+    const result = await invoke(SMART_TOOL,{...task,category:fixed?'quick':task.category});
+    assert.equal(asks,1);
+    assert.equal(result.isError,change!=='refresh',JSON.stringify(result));
+    assert.equal(h.created.length,change==='refresh'?2:1);
+    if (result.isError) assert.match(result.error.message,change==='removed' ? /target_not_listed/ : change==='revoked' ? /authorization_changed/ : /config_changed/);
+  });
+}
+
+it('reports distinct inner gate codes without forwarding private provider or approval text', async t => {
+  const {h,invoke}=await fixture(false); t.after(()=>h.close());
+  for (const [code,detail,expected] of [
+    ['AUTO_REVIEW_FAILED','auto-review: the pending root call is missing or ambiguous in the session log','missing or ambiguous'],
+    ['AUTO_REVIEW_FAILED','SECRET_PROVIDER_ERROR','AUTO_REVIEW_FAILED'],
+    ...['AUTO_REVIEW_DENIED','APPROVAL_CANCELLED','APPROVAL_UNAVAILABLE','UNKNOWN_TOOL','ABORTED_BEFORE_DISPATCH'].map(code=>[code,'SECRET_PROVIDER_ERROR',code]),
+  ]) {
+    const stop=h.ctx.on('tools/pre-execute',(exec,next)=>exec.name==='subagent' ? Promise.resolve({kind:'deny',reason:detail,info:{code,name:'GateError',reason:'SECRET_UI_REASON'}}) : next());
+    try {
+      const result=await invoke(SMART_TOOL); assert.equal(result.isError,true);
+      assert.ok(result.error.message.includes(code)); assert.ok(result.error.message.includes(expected));
+      assert.match(result.error.message,/no child was started/); assert.doesNotMatch(result.error.message,/SECRET_/);
+    } finally { stop(); }
+  }
   assert.equal(h.created.length,1);
 });
 

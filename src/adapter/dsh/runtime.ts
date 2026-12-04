@@ -131,7 +131,7 @@ export class TeamRouter {
   }
 
   private async delegate(agent: Agent, args: DelegateArgs, signal: AbortSignal,
-    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void; entering(): void}) {
+    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void; revalidate?: (signal: AbortSignal) => Promise<void>; entering(): void}) {
     const membership = this.caller(agent, true);
     const registry = resolveActiveRegistry(readRoutingConfig(this.configuration));
     const category = requireActiveCategory(registry, args?.category);
@@ -153,6 +153,7 @@ export class TeamRouter {
     };
     if (target.mode === 'explicit') assertAuthorizedRoute(liveAuthorization(this.ctx), parentOptions, target);
     await this.preflight(options, signal);
+    if (reviewed?.revalidate) await reviewed.revalidate(signal);
     signal.throwIfAborted();
     if (this.caller(agent, true).root !== membership.root) throw new Error('Team identity changed during routing preparation');
     const currentRegistry = resolveActiveRegistry(readRoutingConfig(this.configuration));
@@ -270,7 +271,7 @@ export class TeamRouter {
       execute: async (args, exec) => {
         const binding = this.reviewed.takeTeamBinding(exec);
         try { return await this.delegate(caller(exec.agent, true), args, exec.signal, binding); }
-        catch (error) { binding?.failed(); throw error; }
+        catch (error) { binding?.failed(error); throw error; }
       },
     });
     disposers.push(agent.ctx.tools.register(delegateTool));

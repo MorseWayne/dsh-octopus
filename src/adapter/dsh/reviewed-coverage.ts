@@ -11,7 +11,7 @@ export interface VerifiedPtcRoot {
   /** @internal alpha.3 PtcToolRegistry single-name lookup, matching its own pipeline. */
   binding?(name: string, scope?: Agent, toolStep?: ToolStep): ToolDefinition | undefined;
 }
-export type AuditedRoot = { kind: 'native' } | { kind: 'ptc'; root: VerifiedPtcRoot };
+export type AuditedRoot = { kind: 'native'; root: object } | { kind: 'ptc'; root: VerifiedPtcRoot };
 
 /** Single-name PTC binding lookup matching PtcToolRegistry's own pipeline, with a list fallback for test doubles. */
 export function lookupPtcBinding(
@@ -125,7 +125,7 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
   function auditedRoot(agent: Agent): AuditedRoot | undefined {
     const tools = ctx.tools as unknown as { selectRoot?(scope: Agent): object };
     const root = tools.selectRoot?.(agent);
-    if (directInstance(root, load().native)) return { kind: 'native' };
+    if (root && directInstance(root, load().native)) return { kind: 'native', root };
     if (directInstance(root, load().ptc)) return { kind: 'ptc', root: root as VerifiedPtcRoot };
     return undefined;
   }
