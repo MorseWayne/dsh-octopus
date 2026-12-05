@@ -222,11 +222,11 @@ export function apply(ctx: Context): void {
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
-        return planModelGrant(routingSaveGrantRoutes(draft,host.value ? routingFormConfig(host.value) : undefined), grantSnapshot);
+        return planModelGrant(state.error?.retryRoutes ?? routingSaveGrantRoutes(draft,host.value ? routingFormConfig(host.value) : undefined), grantSnapshot);
       } catch {
         return undefined;
       }
-    }, [draft, grantSnapshot, host.value]);
+    }, [draft, grantSnapshot, host.value, state.error]);
     const needsGrant = grantPlan !== undefined && grantPlan.kind !== 'complete';
     const grantProblem = grantPlan?.kind === 'unavailable' ? grantPlan.reason : grantPlan?.kind === 'readOnly' ? 'readOnly' : undefined;
     const navigation = grantProblem ? client.get('pluginNavigation') : undefined;
@@ -408,6 +408,9 @@ export function apply(ctx: Context): void {
             {missingReviewer ? t('smartReviewerNone') : t(status)}
           </span>
           {draft.smart && draft.candidatePool?.length === 0 && <span className="dtr-footer-warn">{t('poolEmpty')}</span>}
+          {grantPlan?.kind === 'write' && grantSnapshot.value?.enabled === false && <span className="dtr-footer-warn">{t('enableModelGrants')}</span>}
+          {state.error?.kind === 'grantFailed' && needsGrant && <span role="alert" className="dtr-error">{t('grantFailed')}</span>}
+          {grantProblem && <button type="button" onClick={() => document.getElementById(`dtr-${instance}-grants`)?.focus()}>{t('showGrantProblem')}</button>}
           {awaitingRevision && <span className="dtr-muted" role="status">{t('checkingConnection')}</span>}
         </div>
         <div className="dtr-inline dtr-footer-actions">
@@ -616,8 +619,8 @@ export function apply(ctx: Context): void {
         </p>}
         {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
         {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
-        {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && <p role="alert" className="dtr-error">
-          {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure) : state.error.kind === 'grantFailed' ? t('grantFailed')
+        {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && state.error.kind !== 'grantFailed' && <p role="alert" className="dtr-error">
+          {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure)
             : state.error.kind === 'refused' ? t('refused')
               : state.error.kind === 'previewChanged' ? t('previewChanged')
                 : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}

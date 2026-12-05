@@ -168,6 +168,8 @@ test('picker groups and chips disambiguate duplicate provider and model names an
   assert.equal(pickerGroups[1]!.showProviderId, true);
   assert.equal(pickerGroups[2]!.failed, true);
   assert.equal(pickerGroups[2]!.options[0]!.disabled, true);
+  const cached = {provider:'flaky',model:'flaky-model'};
+  assert.equal(buildChipViewModels([cached], catalog, true, false, readyGrants([cached]))[0]!.catalogStatus, 'providerUnverified');
 
   // Unrecorded model is selectable (disabled: false) and flagged recorded: false.
   const unrecordedOpt = pickerGroups[0]!.options[1]!;

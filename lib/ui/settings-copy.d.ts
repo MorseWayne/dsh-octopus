@@ -120,6 +120,8 @@ export declare const en: {
     needsGrant: string;
     stale: string;
     refused: string;
+    enableModelGrants: string;
+    showGrantProblem: string;
     grantFailed: string;
     validationError: string;
     transportError: string;
@@ -219,6 +221,7 @@ export declare const en: {
     poolChipCatalogUnverified: string;
     poolChipProviderUnverified: string;
     poolChipUnavailable: string;
+    poolProviderMissing: string;
     poolProviderFailedTag: string;
     poolRemoveRoute: string;
     poolOptionLegacyHint: string;
@@ -230,6 +233,7 @@ export declare const en: {
     poolGroupClear: string;
     poolSummaryAllOk: string;
     poolSummaryNotGranted: string;
+    poolSummaryUnverified: string;
     poolSummaryUnrecorded: string;
     poolSummaryUnavailable: string;
     poolFilterAll: string;

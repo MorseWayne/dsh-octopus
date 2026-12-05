@@ -268,10 +268,10 @@ export function buildChipViewModels(
     let catalogStatus: ChipCatalogStatus;
     if (busy || !ready) {
       catalogStatus = 'catalogUnverified';
-    } else if (indexedProvider?.models.has(model)) {
-      catalogStatus = 'listed';
     } else if (indexedProvider?.failed) {
       catalogStatus = 'providerUnverified';
+    } else if (indexedProvider?.models.has(model)) {
+      catalogStatus = 'listed';
     } else {
       catalogStatus = 'unavailable';
     }

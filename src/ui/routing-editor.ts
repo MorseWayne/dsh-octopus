@@ -11,8 +11,9 @@ import type {
   Binding, BuiltinOverride, CustomCategory, RoutingBehavior, RoutingConfig, Target,
 } from '../core/routing-policy.ts';
 import { isSmartReviewerInCatalog, sameReviewerRoute } from './activation-request.ts';
+import { selectedModelPairs } from './pool-selection.ts';
 import { planModelGrant, requiredModelRoutes } from './model-grants.ts';
-import type { ModelAuthorizationForm } from './model-grants.ts';
+import type { ModelAuthorizationForm, Route } from './model-grants.ts';
 
 export interface RoutingFormValue {
   routing?: RoutingConfig | null;
@@ -74,6 +75,7 @@ export interface RoutingValidationIssue {
 export type RoutingEditorError = {
   kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'grantUnavailable' | 'grantReadOnly' | 'grantFailed' | 'smartReviewerUnavailable';
   detail: string;
+  retryRoutes?: Route[]; // A partial save retries only what the user just tried to authorize.
 };
 export interface RoutingEditorSnapshot {
   draft: RoutingDraft | undefined;
@@ -173,7 +175,7 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   });
 }
 
-// Editing policies, reviewer consent, or restoring bindings must not also repair or widen child grants.
+// Distinguish policy edits from fixed-binding edits when planning authorization.
 export function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean {
   if (JSON.stringify(draft.reviewed) !== JSON.stringify(baseline.reviewed) || draft.preference !== baseline.preference
       || Boolean(draft.smart) !== Boolean(baseline.smart) || !sameReviewerRoute(draft.smart?.reviewer, baseline.smart?.reviewer)) return true;
@@ -198,20 +200,21 @@ function fixedBindingsSignature(config: RoutingConfig): string {
   ]);
 }
 
-/** The form and save path share this decision. Policy-only changes (or policy changes
- * combined with non-binding edits like historyLimit) never trigger grant writes.
- * Editing per-category fixed bindings in Mode A or fixed mode retains explicit grant sync. */
+/** Shared by the Save button and the writer. Saving a pool edit authorizes its explicit
+ * selections. An unchanged form can repair the visible pool; merely editing a reviewer,
+ * preference, or mode is not consent to grant a previously saved pool. */
 export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig) {
   let resolved = config;
   if (!resolved) {
     try { resolved = routingDraftToConfig(draft); }
     catch { return []; }
   }
-  if (baseline && fixedBindingsSignature(baseline) === fixedBindingsSignature(resolved)) {
-    if (changesPolicy(draft, baseline)) return [];
-    if (resolved.smart && routingConfigFingerprint(baseline) !== routingConfigFingerprint(resolved)) return [];
-  }
-  return requiredModelRoutes(resolved);
+  const unchanged = !!baseline && routingConfigFingerprint(baseline) === routingConfigFingerprint(resolved);
+  const poolEdited = JSON.stringify(resolved.candidatePool) !== JSON.stringify(baseline?.candidatePool);
+  const pool = poolEdited || (unchanged && (resolved.smart || resolved.reviewed)) ? resolved.candidatePool : undefined;
+  const skipFixed = baseline && fixedBindingsSignature(baseline) === fixedBindingsSignature(resolved)
+    && (changesPolicy(draft, baseline) || (resolved.smart && !unchanged));
+  return [...selectedModelPairs([...(pool ?? []), ...(skipFixed ? [] : requiredModelRoutes(resolved))])];
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
@@ -399,8 +402,11 @@ export class RoutingEditor {
     const host = this.form.getSnapshot();
     try {
       const config = host.value === undefined ? undefined : routingFormConfig(host.value);
+      const fingerprint = config === undefined ? undefined : routingConfigFingerprint(config);
+      const partial = !notice && this.state.error?.kind === 'grantFailed' && this.savedFingerprint === fingerprint
+        ? this.state.error : undefined;
       this.savedConfig = config;
-      this.savedFingerprint = config === undefined ? undefined : routingConfigFingerprint(config);
+      this.savedFingerprint = fingerprint;
       this.persistedCustomIds = new Set(config?.custom.map(entry => entry.id) ?? []);
       const draft = config === undefined ? undefined : routingConfigToDraft(config, this.persistedCustomIds);
       this.customBindings.clear();
@@ -408,7 +414,7 @@ export class RoutingEditor {
       if (draft) this.remember(draft, true);
       this.publish({
         draft, revision: host.revision, dirty: false, saving: false, stale: false,
-        issue: undefined, error: undefined, notice,
+        issue: undefined, error: partial, notice,
       });
     } catch (error) {
       this.savedConfig = undefined;
@@ -606,7 +612,8 @@ export class RoutingEditor {
     const catalogReady = options.catalogReady ?? options.catalog !== undefined;
     const policyOnly = this.savedConfig !== undefined && policyOnlyEdit(state.draft, this.savedConfig);
     const policyChange = !!this.savedConfig && changesPolicy(state.draft, this.savedConfig);
-    if (!policyOnly && (!behaviorOnlyCandidate || catalogReady)) {
+    const retryRoutes = !state.dirty ? state.error?.retryRoutes : undefined;
+    if (!retryRoutes && !policyOnly && (!behaviorOnlyCandidate || catalogReady)) {
       const before = this.savedConfig;
       const sameBindings = !!before && (() => {
         try {
@@ -636,12 +643,12 @@ export class RoutingEditor {
       return false;
     }
 
-    const required = routingSaveGrantRoutes(state.draft, this.savedConfig, parsedConfig);
+    const required = retryRoutes ?? routingSaveGrantRoutes(state.draft, this.savedConfig, parsedConfig);
     const grant = planModelGrant(required, this.grants.getSnapshot());
     const configDirty = this.savedFingerprint === undefined || routingConfigFingerprint(parsedConfig) !== this.savedFingerprint;
     if (!configDirty && grant.kind === 'complete') return false;
     if (grant.kind === 'unavailable' || grant.kind === 'readOnly') {
-      this.publish({ ...state, error: { kind: grant.kind === 'readOnly' ? 'grantReadOnly' : 'grantUnavailable', detail: '' }, notice: undefined });
+      if (!retryRoutes) this.publish({ ...state, error: { kind: grant.kind === 'readOnly' ? 'grantReadOnly' : 'grantUnavailable', detail: '' }, notice: undefined });
       return false;
     }
 
@@ -674,7 +681,9 @@ export class RoutingEditor {
       if (planModelGrant(required, this.grants.getSnapshot()).kind !== 'complete') throw new Error('Authorization not confirmed');
     } catch {
       this.accept(); // Config is already persisted. Retry from current Host revisions without rewriting it.
-      this.publish({ ...this.state, error: { kind: 'grantFailed', detail: '' }, notice: undefined });
+      if (this.savedFingerprint === routingConfigFingerprint(parsedConfig)) {
+        this.publish({ ...this.state, error: { kind: 'grantFailed', detail: '', retryRoutes:required }, notice: undefined });
+      }
       return false;
     }
 

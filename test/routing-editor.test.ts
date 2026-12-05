@@ -242,6 +242,7 @@ describe('smart panel migration and restore', () => {
     const row = {provider:'new-provider',model:'unresearched'};
     editor.edit({...snapshot(),candidatePool:[row]});
     assert.equal(editor.getSnapshot().dirty, true);
+    assert.equal(form.grants.writes, 0, 'editing the draft does not grant');
     assert.equal(await editor.save(), true);
     assert.deepEqual(snapshot().candidatePool, [row]);
     editor.edit({...snapshot(),candidatePool:[],historyLimit:'42'});
@@ -251,7 +252,8 @@ describe('smart panel migration and restore', () => {
     editor.edit(legacy);
     assert.equal(await editor.save(), true);
     assert.deepEqual(form.state.value!.routing, {...config,historyLimit:42});
-    assert.equal(form.grants.writes, 0);
+    assert.equal(form.grants.writes, 1);
+    assert.deepEqual(form.grants.state.value, {enabled:true,allowedModels:[{provider:'other',model:'keep'},row]});
     editor.dispose();
   });
   it('keeps a stale fixed rule dormant, persists a preference and never grants on rollback combined with a history edit', async () => {
@@ -342,6 +344,49 @@ describe('V3 routing form and draft helpers', () => {
 describe('Active-only model grants synchronization', () => {
   const mini = { provider: 'openai', model: 'gpt-5-mini' };
   const codex = { provider: 'openai', model: 'gpt-5-codex' };
+
+  it('repairs an existing smart pool once, deduplicates efforts and fixed bindings, and leaves the reviewer alone', async () => {
+    const config = createDefaultRoutingConfig();
+    config.smart = {mode:'best-effort', reviewer:{...codex,allowScenarioData:true}};
+    config.builtins.deep = {binding:{mode:'explicit', ...mini}};
+    config.candidatePool = [{...mini,effort:'low'}, {...mini,effort:'high'}, {...mini,provider:'other-api'}];
+    const form = new FakeForm({routing:config}), editor = new RoutingEditor(form,form.grants);
+    assert.equal(form.grants.writes, 0);
+    assert.equal(await editor.save({catalog:available}), true);
+    assert.deepEqual(form.grants.state.value!.allowedModels, [{provider:'other',model:'keep'},mini,{...mini,provider:'other-api'}]);
+    assert.equal(await editor.save({catalog:available}), false);
+    assert.equal(form.grants.writes, 1);
+    assert.equal(form.writes.length, 0);
+    editor.dispose();
+  });
+
+  it('blocks a read-only pool grant and retries only authorization after a concurrent allowlist edit', async () => {
+    const config = createDefaultRoutingConfig();
+    config.smart = {mode:'best-effort', reviewer:{...codex,allowScenarioData:true}};
+    config.candidatePool = [];
+    const form = new FakeForm({routing:config}), editor = new RoutingEditor(form,form.grants);
+    editor.edit({...editor.getSnapshot().draft!,candidatePool:[mini]});
+    form.grants.state.writable = false;
+    assert.equal(await editor.save(), false);
+    assert.equal(editor.getSnapshot().error?.kind, 'grantReadOnly');
+    assert.equal(form.writes.length, 0);
+    form.grants.state.writable = true;
+    form.delay = true;
+    const saving = editor.save();
+    form.grants.state.revision = 8;
+    form.grants.state.value!.allowedModels.push({provider:'other',model:'concurrent'});
+    form.pending!();
+    assert.equal(await saving, false);
+    assert.equal(editor.getSnapshot().error?.kind, 'grantFailed');
+    assert.equal(editor.getSnapshot().notice, undefined);
+    // A duplicate routing notification must not erase the warning or expand the retry.
+    form.push(form.state.value!);
+    assert.deepEqual(editor.getSnapshot().error?.retryRoutes, [mini]);
+    assert.equal(await editor.save(), true);
+    assert.deepEqual(form.grants.state.value!.allowedModels, [{provider:'other',model:'keep'}, {provider:'other',model:'concurrent'}, mini]);
+    assert.equal(form.writes.length, 1);
+    editor.dispose();
+  });
 
   it('opts a saved V3 draft into scout recommendations without granting until save', async () => {
     const form = new FakeForm({ routing: { ...createDefaultRoutingConfig(), builtins: {} } });

@@ -76,6 +76,7 @@ export declare const poolEn: {
     poolChipCatalogUnverified: string;
     poolChipProviderUnverified: string;
     poolChipUnavailable: string;
+    poolProviderMissing: string;
     poolProviderFailedTag: string;
     poolRemoveRoute: string;
     poolOptionLegacyHint: string;
@@ -87,6 +88,7 @@ export declare const poolEn: {
     poolGroupClear: string;
     poolSummaryAllOk: string;
     poolSummaryNotGranted: string;
+    poolSummaryUnverified: string;
     poolSummaryUnrecorded: string;
     poolSummaryUnavailable: string;
     poolFilterAll: string;

@@ -1,7 +1,7 @@
 import type { BuiltinId } from '../core/categories.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import type { Binding, RoutingBehavior, RoutingConfig, Target } from '../core/routing-policy.ts';
-import type { ModelAuthorizationForm } from './model-grants.ts';
+import type { ModelAuthorizationForm, Route } from './model-grants.ts';
 export interface RoutingFormValue {
     routing?: RoutingConfig | null;
 }
@@ -62,6 +62,7 @@ export interface RoutingValidationIssue {
 export type RoutingEditorError = {
     kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'grantUnavailable' | 'grantReadOnly' | 'grantFailed' | 'smartReviewerUnavailable';
     detail: string;
+    retryRoutes?: Route[];
 };
 export interface RoutingEditorSnapshot {
     draft: RoutingDraft | undefined;
@@ -86,10 +87,13 @@ export declare function routingConfigToDraft(input: unknown, persistedCustomIds?
 export declare function routingDraftToConfig(draft: RoutingDraft): RoutingConfig;
 export declare function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean;
 export declare function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean;
-/** The form and save path share this decision. Policy-only changes (or policy changes
- * combined with non-binding edits like historyLimit) never trigger grant writes.
- * Editing per-category fixed bindings in Mode A or fixed mode retains explicit grant sync. */
-export declare function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig): import("./model-grants.ts").Route[];
+/** Shared by the Save button and the writer. Saving a pool edit authorizes its explicit
+ * selections. An unchanged form can repair the visible pool; merely editing a reviewer,
+ * preference, or mode is not consent to grant a previously saved pool. */
+export declare function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig): {
+    readonly provider: string;
+    readonly model: string;
+}[];
 export declare function routingConfigMutations(input: unknown): RoutingMutation[];
 export declare function routingDraftIssue(draft: RoutingDraft, catalog?: ModelCatalog, catalogReady?: boolean, ignoreSavedTargets?: boolean): RoutingValidationIssue | undefined;
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */

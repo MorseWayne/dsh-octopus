@@ -63,7 +63,7 @@ function chipHealth(chip: SelectedModelChip): { tone: 'ok' | 'warn' | 'error' | 
   return { tone: 'ok', hasAttention: false, notes };
 }
 
-function chipTooltip(chip: SelectedModelChip, t: Translate): string {
+function chipTooltip(chip: SelectedModelChip, t: Translate, unavailableLabel: 'poolChipUnavailable' | 'poolProviderMissing'): string {
   const lines: string[] = [`${chip.provider} / ${chip.model}`];
   if (chip.effortMode === 'legacy') {
     lines.push(t('poolLegacyEffortsBadge', {
@@ -74,7 +74,7 @@ function chipTooltip(chip: SelectedModelChip, t: Translate): string {
   }
   if (chip.catalogStatus === 'catalogUnverified') lines.push(t('poolChipCatalogUnverified'));
   if (chip.catalogStatus === 'providerUnverified') lines.push(t('poolChipProviderUnverified'));
-  if (chip.catalogStatus === 'unavailable') lines.push(t('poolChipUnavailable'));
+  if (chip.catalogStatus === 'unavailable') lines.push(t(unavailableLabel));
   if (!chip.recorded) lines.push(t('poolUnrecordedBadge'));
   if (chip.recorded && !chip.hasEffortEvidenceMatch) lines.push(t('poolNoEffortMatch'));
   if (chip.grantStatus === 'profileMissing') lines.push(t('poolNotGranted'));
@@ -130,14 +130,16 @@ export function CandidatePoolPanel({
     let notGranted = 0;
     let unrecorded = 0;
     let unavailable = 0;
+    let unverified = 0;
     let attention = 0;
     for (const chip of chips) {
       if (chip.grantStatus === 'profileMissing') notGranted++;
       if (!chip.recorded || !chip.hasEffortEvidenceMatch) unrecorded++;
       if (chip.catalogStatus === 'unavailable') unavailable++;
+      if (chip.catalogStatus === 'providerUnverified') unverified++;
       if (chipHealth(chip).hasAttention) attention++;
     }
-    return { notGranted, unrecorded, unavailable, attention };
+    return { notGranted, unrecorded, unavailable, unverified, attention };
   }, [chips]);
 
   React.useEffect(() => {
@@ -667,6 +669,7 @@ export function CandidatePoolPanel({
                 {stats.notGranted > 0 && <span>{t('poolSummaryNotGranted', { count: stats.notGranted })}</span>}
                 {stats.unrecorded > 0 && <span>{t('poolSummaryUnrecorded', { count: stats.unrecorded })}</span>}
                 {stats.unavailable > 0 && <span>{t('poolSummaryUnavailable', { count: stats.unavailable })}</span>}
+                {stats.unverified > 0 && <span>{t('poolSummaryUnverified', { count: stats.unverified })}</span>}
               </div>
               <div className="dtr-pool-summary-filter" role="group">
                 <button
@@ -716,7 +719,8 @@ export function CandidatePoolPanel({
                       : chip.catalogStatus === 'catalogUnverified' || chip.catalogStatus === 'providerUnverified'
                         ? 'unverified'
                         : 'listed';
-                    const tooltip = chipTooltip(chip, t);
+                    const unavailableLabel = catalog.has(chip.provider) ? 'poolChipUnavailable' : 'poolProviderMissing';
+                    const tooltip = chipTooltip(chip, t, unavailableLabel);
                     return (
                       <li
                         key={chip.key}
@@ -730,6 +734,9 @@ export function CandidatePoolPanel({
                           <span className="dtr-sr-only">{chip.providerLabel} / </span>
                           <span className="dtr-pool-chip-name">{chip.modelLabel}</span>
                           {chip.showModelId && <span className="dtr-pool-chip-id">{chip.model}</span>}
+                          {chip.catalogStatus === 'unavailable' && <span className="dtr-pool-chip-id">{t(unavailableLabel)}</span>}
+                          {chip.catalogStatus === 'providerUnverified' && <span className="dtr-pool-chip-id">{t('poolChipProviderUnverified')}</span>}
+                          {chip.grantStatus === 'profileMissing' && <span className="dtr-pool-chip-id">{t('poolNotGranted')}</span>}
                         </span>
                         {chip.effortMode === 'legacy' && (
                           <span className="dtr-pool-chip-effort">
