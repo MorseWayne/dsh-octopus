@@ -19,6 +19,7 @@ declare module '@deepseek-ai/dsh-llm' {
 export declare class TeamRouter {
     readonly teams: NativeTeams;
     readonly store: ExecutionStore;
+    private readonly tasks;
     private readonly ownedTeamTools;
     private readonly registrations;
     private readonly active;

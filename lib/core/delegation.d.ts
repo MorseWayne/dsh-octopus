@@ -5,6 +5,7 @@ export interface DelegateArgs {
     prompt: string;
     description: string;
     name?: string;
+    taskId?: string;
 }
 export declare const PROMPT_LIMIT = 200000;
 export declare const DESCRIPTION_LIMIT = 200;

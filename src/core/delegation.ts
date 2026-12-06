@@ -2,21 +2,24 @@ import type { ActiveCategory } from './active-registry.ts';
 import type { ExecutionRecord } from './execution-store.ts';
 import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, CUSTOM_EXPECTED_EVIDENCE, promptString } from './prompt-metadata.ts';
+import { validateTaskId } from './team-task.ts';
+import { PreparationRefused } from './dispatch-receipt.ts';
 
-export interface DelegateArgs { category: string; prompt: string; description: string; name?: string }
-const DELEGATE_FIELDS = ['category', 'prompt', 'description', 'name'];
+export interface DelegateArgs { category: string; prompt: string; description: string; name?: string; taskId?: string }
+const DELEGATE_FIELDS = ['category', 'prompt', 'description', 'name', 'taskId'];
 export const PROMPT_LIMIT = 200_000;
 export const DESCRIPTION_LIMIT = 200;
 
 /** Reject unknown, empty or oversized fields before any host side effect. */
 export function validateDelegateArgs(args: DelegateArgs): void {
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) throw new Error('Expected delegation arguments');
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) throw new PreparationRefused('Expected delegation arguments');
   for (const [key, value] of Object.entries(args)) {
-    if (!DELEGATE_FIELDS.includes(key)) throw new Error(`Unknown delegation field: ${key}`);
-    if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) throw new Error(`Delegation ${key} must be a non-empty string`);
+    if (!DELEGATE_FIELDS.includes(key)) throw new PreparationRefused(`Unknown delegation field: ${/^[a-zA-Z_]\w{0,40}$/u.test(key) ? key : '(unrecognized key)'}`);
+    if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) throw new PreparationRefused(`Delegation ${key} must be a non-empty string`);
   }
-  if (!args.prompt?.trim() || !args.description?.trim()) throw new Error('Delegation requires a task prompt and description');
-  if (args.prompt.length > PROMPT_LIMIT || args.description.length > DESCRIPTION_LIMIT) throw new Error('Task prompt or description exceeds the routing limit');
+  if (!args.prompt?.trim() || !args.description?.trim()) throw new PreparationRefused('Delegation requires a task prompt and description');
+  if (args.taskId !== undefined) validateTaskId(args.taskId);
+  if (args.prompt.length > PROMPT_LIMIT || args.description.length > DESCRIPTION_LIMIT) throw new PreparationRefused('Task prompt or description exceeds the routing limit');
 }
 
 export function buildCategoryPrompt(category: ActiveCategory, prompt: string): string {

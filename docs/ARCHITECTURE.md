@@ -17,6 +17,12 @@
 - **选模复核与 Auto 审批是两件事**：智能候选池的独立裁判只看结构化任务属性与候选证据；固定偏好不需要这次选模复核。启用宿主 Auto 权限时，两条路径都要审核外层请求和实际的内层调用。alpha.3 通过同一根调用下成对的嵌套派发事件核对工具和参数；外层获准不等于内层获准。
 - **提交与拒单**：宿主审批后，智能路径只对发生刷新的目标目录限次重验，不重新选人；授权撤回、目标失效或无法取得稳定结果则不派单。严格复核模式仍拒绝目录代次变化。一次性票据只在匹配调用上消费。拒单区分 `AUTO_REVIEW_FAILED`（审批过程失败）、`AUTO_REVIEW_DENIED`（审批拒绝）、`APPROVAL_*`（人工审批结果）及策略变化；提示 `submission unconfirmed` 时先核查子代理是否已经启动，不自动重试。
 
+## 托管回执与 Team 任务
+
+- **回执描述单次派单，不评价交付物。** 插件用实际观察到的阶段区分 `not_started`、`accepted`、`unconfirmed`、`accepted_with_error`。宿主若在进入插件工具体前拒绝，仍使用宿主自己的错误。错误不会为了统一输出而变成成功结果。托管选模的正常文本回执默认只给下一步所需信息；程序调用仍可读取选模详情。
+- **Team 任务按需关联。** `taskId` 是当前 Team 看板的原生标识，不是 Timeline 计划节点，也不是子助手昵称。普通根会话传入它会被拒绝；不传时不创建或认领任务。托管选模先检查任务能否派出，经过异步复核后再核对原修订号。Team 入口在提交之前检查当前负责人、就绪性、原生写范围警告，以及本 Team 中已经派出但还未认领的重叠写任务。它只约束这条派单路径，不是工作区文件锁。
+- **负责人和执行人来自不同证据。** 启动成功只关联一次执行；子助手按原修订认领看板任务，失败就交还。`team_route_status({taskId})` 读当前原生任务和最近一条保留的尝试；按 `executionId` 可查指定尝试。旧执行的结束回调只能更新那一单，不写看板的 owner 或完成状态。主助手据此联系当前负责人，单独验收产物、测试或其他证据。
+
 ## 活跃注册表、提示词与安全边界
 
 - **单一真相源（[active-registry.ts](<../src/core/active-registry.ts>)）**：`resolveActiveRegistry(config)` 一次性校验并解析 V3 `RoutingConfig`，从 13 个内置类和最多 8 个自定义类中选出所有当前启用的类别，解析其唯一有效目标（`effectiveTarget`）。系统提示、首步近场提醒、严格校验、团队委派、推荐预览范围和设置页授权集合（`requiredGrantPairs`）全部消费同一份活跃注册表，避免语义漂移。
@@ -41,7 +47,7 @@
   - `A > 0`、已授权显式三元组集 `E` 非空且无可继承活跃类（`I === false`）：拒绝省略参数，只放行 `E` 中的精确三元组。
   - `A > 0`、`E` 非空且 `I === true`：允许省略参数，显式调用只放行 `E` 中的精确三元组。
   - `A > 0`、`E` 为空且 `I === true`：允许省略参数，**拒绝**任何显式模型三元组（防止借由停用类别残留的历史授权绕过当前策略）。
-- **与注册表解耦的执行历史（[execution-store.ts](<../src/core/execution-store.ts>)）**：落盘在 `executions/<team-hash>.json`（`format: 1`），记录发起时的 `categoryId`、`categoryNameAtStart`、`categoryOrigin`、`source`、`target` 和 `policyDigest`。读取时仅校验落盘结构与长度，不回查当前注册表，确保停用或删除自定义类别后保留期内的历史始终可读。旧目录原封不动。
+- **执行历史与配置解耦（[execution-store.ts](<../src/core/execution-store.ts>)）**：未关联共享任务的执行沿用 `executions/<team-hash>.json`（`format: 1`），关联任务的执行单独写 `task-executions-v2/<team-hash>.json`（`format: 2`），附任务号、当时的修订和写范围。不会迁移或重写旧历史；回退插件后旧版仍能读取和结清它认识的执行，但看不到新格式的关联历史。两个文件分别按 `historyLimit` 保留已结束记录，各限 4 MiB；活跃执行与可能仍在工作的关联 `unknown` 不会为腾位置被裁掉。达到空间上限且没有可裁记录时，拒绝新的派单，不丢旧单。
 
 ## 分层
 
@@ -83,6 +89,7 @@ src/
 | T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
 | T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.3 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
 | T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
+| T17 | `agentTeams.getTask` 提供当前修订、负责人、依赖是否就绪和写范围警告；这些事实由宿主管理，不从执行历史反推。 | [team-task.ts](<../src/adapter/dsh/team-task.ts>) | 🟢 | — |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 

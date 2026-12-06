@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type { Agent, AgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { ContextFormed, ToolSchema } from '@deepseek-ai/dsh-llm';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
@@ -31,6 +32,9 @@ import { REMINDER_REFRESH_TURNS, REMINDER_SOURCE, SMART_REMINDER_REFRESH_TURNS, 
 import type { SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
 import { liveAuthorization, assertAuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
+import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
+import { TeamTasks, boundTaskBrief } from './team-task.ts';
+import { ToolReceipts } from './tool-receipts.ts';
 export { Config } from './config.ts';
 
 export const name = 'team-router';
@@ -67,7 +71,7 @@ function requireActiveCategory(registry: ActiveRegistry, id: unknown): ActiveCat
   const category = resolveActiveCategory(registry, id);
   if (category) return category;
   const activeIds = registry.entries.map(entry => entry.id);
-  throw new Error(activeIds.length === 0
+  throw receiptError('not_started', activeIds.length === 0
     ? 'No active routing categories. Enable at least one category in Team Router settings first.'
     : `Requested category is inactive or unknown. Active category IDs: ${activeIds.join(', ')}. Check team_route_status for current routing.`);
 }
@@ -81,10 +85,20 @@ function parentModelDigest(agent: Agent, options: AgentOptions): string {
 }
 
 interface ActiveExecution { teamId: string; id: string; activation: SubagentActivation; historyLimit: number }
+interface SubmissionWitness { executionId?: string; name?: string }
+
+function teamReceiptFailure(cause: unknown, witness: SubmissionWitness): DispatchReceiptError {
+  if (cause instanceof DispatchReceiptError) return cause;
+  if (witness.name) return receiptError('accepted_with_error', 'Team dispatch failed after native acceptance.', {...witness, cause});
+  if (witness.executionId) return receiptError('unconfirmed', 'The native submission did not return a confirmed activation.', {...witness, cause});
+  return receiptError('not_started', cause instanceof PreparationRefused ? cause.message
+    : 'Could not verify the Team caller, delegation arguments, model configuration or execution audit.', {cause});
+}
 
 export class TeamRouter {
   readonly teams: NativeTeams;
   readonly store: ExecutionStore;
+  private readonly tasks: TeamTasks;
   private readonly ownedTeamTools = new WeakMap<Agent,ToolDefinition>();
   private readonly registrations = new Map<Agent, Array<() => void>>();
   private readonly active = new Map<string, ActiveExecution>();
@@ -96,21 +110,24 @@ export class TeamRouter {
     this.ctx = ctx;
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
-    this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
-      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx) },dependencies?.coverage,dependencies?.cards);
     this.store = new ExecutionStore(configuration.stateDir === undefined
       ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
       : resolve(configuration.stateDir));
+    this.tasks = new TeamTasks(ctx, this.store);
+    this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
+      teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx),
+      checkTeamTask: (a, id, revision) => { this.caller(a, true); return this.tasks.check(a, id, revision).revision; },
+    },dependencies?.coverage,dependencies?.cards);
   }
   private caller(agent: Agent | undefined, leadOnly = false) {
-    if (this.stopped || agent === undefined) throw new Error('A live native Agent Teams caller is required');
+    if (this.stopped || agent === undefined) throw new PreparationRefused('A live native Agent Teams caller is required');
     const membership = this.teams.tryMembership(agent);
-    if (membership === undefined) throw new Error('Caller is not a live native Agent Teams member');
-    if (leadOnly && membership.role !== 'lead') throw new Error('Only the Team Lead may delegate or cancel routed tasks');
+    if (membership === undefined) throw new PreparationRefused('Caller is not a live native Agent Teams member');
+    if (leadOnly && membership.role !== 'lead') throw new PreparationRefused('Only the Team Lead may delegate or cancel routed tasks');
     return membership;
   }
   private async preflight(options: AgentOptions, signal: AbortSignal): Promise<void> {
-    if (!options.provider || !options.model) throw new Error('The selected native target has no complete provider/model route');
+    if (!options.provider || !options.model) throw receiptError('not_started', 'The selected native target has no complete provider/model route');
     const timeout = AbortSignal.timeout(5000);
     const checkSignal = AbortSignal.any([signal, timeout]);
     let abort: (() => void) | undefined;
@@ -119,32 +136,34 @@ export class TeamRouter {
         (async () => {
           const models = await this.ctx.llm.listModels(options.provider!);
           checkSignal.throwIfAborted();
-          if (!models.some(model => model.id === options.model)) throw new Error('The configured model is not advertised by its provider; review the category settings');
+          if (!models.some(model => model.id === options.model)) throw receiptError('not_started', 'The configured model is not advertised by its provider; review the category settings');
           await this.ctx.llm.resolveCallConfig({ provider: options.provider!, model: options.model!,
             ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }) }, checkSignal);
         })(),
         new Promise<never>((_resolve, reject) => {
-          abort = () => reject(new Error(signal.aborted ? 'Routing preparation cancelled' : 'Model catalog preflight timed out'));
+          abort = () => reject(receiptError('not_started', signal.aborted ? 'Routing preparation cancelled' : 'Model catalog preflight timed out'));
           if (checkSignal.aborted) abort(); else checkSignal.addEventListener('abort', abort, { once: true });
         }),
       ]);
     } finally { if (abort) checkSignal.removeEventListener('abort', abort); }
   }
 
-  private async delegate(agent: Agent, args: DelegateArgs, signal: AbortSignal,
-    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void; revalidate?: (signal: AbortSignal) => Promise<void>; entering(): void}) {
+  private async delegate(agent: Agent, args: DelegateArgs, signal: AbortSignal, witness: SubmissionWitness,
+    reviewed?: {target: Extract<Target, {mode:'explicit'}>; check(): void; revalidate?: (signal: AbortSignal) => Promise<void>;
+      entering(): void; accepted(name: string, executionId: string, task?: {taskId: string; taskRevision: number}): void}) {
     const membership = this.caller(agent, true);
     const registry = resolveActiveRegistry(readRoutingConfig(this.configuration));
     const category = requireActiveCategory(registry, args?.category);
     validateDelegateArgs(args);
     const { config, configDigest } = registry;
     const requiresManaged = Boolean(config.reviewed) || (Boolean(config.smart) && category.bindingSource === 'default');
-    if (requiresManaged && !reviewed) throw new Error(`Managed Team delegation must enter via ${config.smart ? SMART_TOOL : 'reviewed_subagent'}`);
-    if (!config.reviewed && !config.smart && reviewed) throw new Error('Managed Team delegation is not enabled');
+    if (requiresManaged && !reviewed) throw receiptError('not_started', `Managed Team delegation must enter via ${config.smart ? SMART_TOOL : 'reviewed_subagent'}`);
+    if (!config.reviewed && !config.smart && reviewed) throw receiptError('not_started', 'Managed Team delegation is not enabled');
+    const initialTask = args.taskId === undefined ? undefined : this.tasks.check(agent, args.taskId);
     const target = reviewed?.target ?? category.effectiveTarget;
     const provider = this.ctx.subagents.getProvider('spawn');
     if (!provider?.prepareContinuable || !provider.capabilities.agentOptions || !provider.capabilities.depthLimit) {
-      throw new Error('The native spawn provider with model selection and depth enforcement is required');
+      throw receiptError('not_started', 'The native spawn provider with model selection and depth enforcement is required');
     }
     const parentOptions = parentAgentOptionsForDelegation(agent);
     const parentDigest = parentModelDigest(agent, parentOptions);
@@ -156,32 +175,41 @@ export class TeamRouter {
     await this.preflight(options, signal);
     if (reviewed?.revalidate) await reviewed.revalidate(signal);
     signal.throwIfAborted();
-    if (this.caller(agent, true).root !== membership.root) throw new Error('Team identity changed during routing preparation');
+    if (this.caller(agent, true).root !== membership.root) throw receiptError('not_started', 'Team identity changed during routing preparation');
     const currentRegistry = resolveActiveRegistry(readRoutingConfig(this.configuration));
     requireActiveCategory(currentRegistry, category.id);
     const currentParent = parentAgentOptionsForDelegation(agent);
     if (currentRegistry.configDigest !== configDigest || parentModelDigest(agent, currentParent) !== parentDigest) {
-      throw new Error('Routing configuration or inherited model changed before submission; inspect settings and delegate again');
+      throw receiptError('not_started', 'Routing configuration or inherited model changed before submission; inspect settings first');
     }
-    if (this.ctx.subagents.getProvider('spawn') !== provider) throw new Error('Native spawn provider changed during preparation');
+    if (this.ctx.subagents.getProvider('spawn') !== provider) throw receiptError('not_started', 'Native spawn provider changed during preparation');
     reviewed?.check();
     // Recheck authorization after metadata I/O, then submit without another await.
     if (target.mode === 'explicit') assertAuthorizedRoute(liveAuthorization(this.ctx), currentParent, target);
     const maxDepth = this.ctx.subagents.resolveMaxDepth(undefined);
     const teamId = String(membership.id);
+    // No awaits between this board+audit re-read, durable reservation and native
+    // submission. Concurrent calls in this Host cannot both reserve the same task.
+    const task = initialTask && this.tasks.check(agent, initialTask.id, initialTask.revision);
+    const prompt = buildCategoryPrompt(category, task ? `${boundTaskBrief(task)}\n\n${args.prompt}` : args.prompt);
     const record = this.store.begin(teamId, {
       categoryId: category.id, categoryNameAtStart: category.nameEn, categoryOrigin: category.origin,
       source: config.smart ? (category.bindingSource === 'category' ? 'category' : 'smart-pool') : config.reviewed?.useAutomaticPool ? 'automatic-pool' : category.bindingSource, target, policyDigest: configDigest,
+      ...(task ? {task: {id: task.id, revision: task.revision, writeScopes: task.writeScopes}} : {}),
     }, config.historyLimit);
     let activation: SubagentActivation;
     try {
       reviewed?.entering();
+      witness.executionId = record.id;
       activation = await this.ctx.subagents.startActivation({
         provider: 'spawn', parent: agent, label: args.description,
+        // A correlation ID the Lead can inspect even if the Host never returns a
+        // receipt. Requesting it is not evidence that the child exists or ran.
+        ...(task ? {childId: SessionId(record.id)} : {}),
         ...(args.name === undefined ? {} : { name: args.name }),
         ...(maxDepth === undefined ? {} : { maxDepth }),
         agentOptions: options,
-        prompt: [{ type: 'text', text: buildCategoryPrompt(category, args.prompt) }],
+        prompt: [{ type: 'text', text: prompt }],
         signal, delivery: 'parent',
       });
     } catch (error) {
@@ -189,29 +217,34 @@ export class TeamRouter {
       // even cleanup failure is only logged by the manager. Never claim no effects.
       try { this.store.update(teamId, record.id, { state: 'unknown', diagnostic: DIAGNOSTICS.uncertainStartup }, config.historyLimit); }
       catch { this.ctx.logger.warn(`Could not persist uncertain startup for ${record.id}`); }
-      throw error;
+      throw receiptError('unconfirmed', DIAGNOSTICS.uncertainStartup, {executionId: record.id, cause: error});
     }
+    witness.name = activation.name;
+    reviewed?.accepted(activation.name, record.id, task ? {taskId: task.id, taskRevision: task.revision} : undefined);
     const running = { teamId, id: record.id, activation, historyLimit: config.historyLimit };
     this.active.set(record.id, running);
+    const executor = {childId: String(activation.childId), name: activation.name};
     void activation.result.then(result => {
       this.store.update(teamId, record.id, {
+        ...executor,
         state: outcomeState(result.stopReason),
         stopReason: result.stopReason,
       }, config.historyLimit);
     }, () => {
-      this.store.update(teamId, record.id, { state: 'unknown', diagnostic: DIAGNOSTICS.unknownOutcome }, config.historyLimit);
+      this.store.update(teamId, record.id, { ...executor, state: 'unknown', diagnostic: DIAGNOSTICS.unknownOutcome }, config.historyLimit);
     }).catch(() => {
       this.ctx.logger.warn(`Could not persist routing outcome for ${record.id}; inspect the native child outcome`);
     }).finally(() => { this.active.delete(record.id); });
     // Observe completion before any fallible post-start persistence or teardown.
     try {
-      this.store.update(teamId, record.id, { state: 'running', childId: String(activation.childId), name: activation.name }, config.historyLimit);
+      this.store.update(teamId, record.id, { ...executor, state: 'running' }, config.historyLimit);
     } catch (error) {
       try { await activation.dispose(); }
-      catch { throw new Error(`Audit write failed for ${record.id} (${activation.name}); child cleanup is unconfirmed. Inspect the native child and partial effects before retrying.`, { cause: error }); }
-      throw new Error(`Audit write failed for ${record.id} (${activation.name}); managed teardown finished. Inspect partial effects before retrying.`, { cause: error });
+      catch { throw receiptError('accepted_with_error', 'Audit write failed; child cleanup is unconfirmed. Inspect the native child and partial effects.', {name: activation.name, executionId: record.id, cause: error}); }
+      throw receiptError('accepted_with_error', 'Audit write failed; managed teardown finished. Inspect partial effects.', {name: activation.name, executionId: record.id, cause: error});
     }
-    return { kind: 'activation' as const, name: activation.name, executionId: record.id, category: category.id, target };
+    return { kind: 'activation' as const, ...acceptedReceipt(activation.name), executionId: record.id, category: category.id, target,
+      ...(task ? {taskId: task.id, taskRevision: task.revision} : {}) };
   }
 
   private install(agent: Agent): void {
@@ -227,15 +260,17 @@ export class TeamRouter {
     this.registrations.set(agent, disposers);
     const output = { schema: { type: 'json' } as const, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] };
     const caller = (candidate: Agent | undefined, leadOnly = false): Agent => {
-      if (candidate !== agent) throw new Error('Routing tool caller does not match its registered Agent');
+      if (candidate !== agent) throw new PreparationRefused('Routing tool caller does not match its registered Agent');
       this.caller(candidate, leadOnly); return candidate;
     };
     disposers.push(agent.ctx.tools.register(defineTool({
-      name: 'team_route_status', description: 'Read current routing settings, active task categories and managed execution history. Actual models are reported only from native request headers; this tool does not start tasks.',
-      parameters: {}, output,
-      execute: async (_args, exec) => {
+      name: 'team_route_status', description: 'Inspect a Team task or execution by ID: current board owner is separate from the worker on that attempt. Omit IDs for routing settings, categories and execution history. Does not start tasks.',
+      parameters: {taskId: {type: 'string', description: 'Native Team board ID, e.g. task-1; reports its latest retained attempt.'},
+        executionId: {type: 'string', description: 'Execution ID from a Team dispatch. If both IDs are given, they must match.'}}, output,
+      execute: async (args, exec) => {
         const current = caller(exec.agent);
         const membership = this.caller(current);
+        if (args.taskId !== undefined || args.executionId !== undefined) return this.tasks.status(current, String(membership.id), args);
         const registry = resolveActiveRegistry(readRoutingConfig(this.configuration));
         // Normalize optional audit fields to the tool's JSON-only wire contract.
         return JSON.parse(JSON.stringify({
@@ -259,6 +294,7 @@ export class TeamRouter {
       },
     })));
     if (membership.role !== 'lead') return;
+    const receipts = new ToolReceipts();
     const delegateTool = defineTool({
       name: 'team_route_delegate',
       description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. In managed smart mode use smart_subagent; in strict reviewed mode use reviewed_subagent. Use team_route_status for live settings and existing executions.',
@@ -267,12 +303,23 @@ export class TeamRouter {
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints and acceptance criteria. The child does not inherit conversation history.' },
         description: { type: 'string', required: true, description: 'Short task label, at most 200 characters.' },
         name: { type: 'string', description: 'Optional native child name; lowercase words joined by hyphens, not lead.' },
+        taskId: { type: 'string', description: 'Optional existing Team task ID (e.g. task-1). Checks ownership, readiness and advisory write overlaps before starting.' },
       }, output,
+      finalizeContent: receipts.finalizeContent,
       isConcurrencySafe: () => true,
       execute: async (args, exec) => {
         const binding = this.reviewed.takeTeamBinding(exec);
-        try { return await this.delegate(caller(exec.agent, true), args, exec.signal, binding); }
-        catch (error) { binding?.failed(error); throw error; }
+        const witness: SubmissionWitness = {};
+        try {
+          const result = await this.delegate(caller(exec.agent, true), args, exec.signal, witness, binding);
+          receipts.set(exec, {name: result.name, executionId: result.executionId});
+          return result;
+        }
+        catch (cause) {
+          const failure = teamReceiptFailure(cause, witness);
+          receipts.set(exec, failure);
+          binding?.failed(failure); throw failure;
+        }
       },
     });
     disposers.push(agent.ctx.tools.register(delegateTool));
@@ -320,13 +367,17 @@ export class TeamRouter {
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
     if (this.stopped || agent === undefined || this.ctx.agents.get(agent.id) !== agent) return '';
     const current = readRoutingConfig(this.configuration);
+    const forTeamTask = (base: string, tool: string) => {
+      if (!base || !current.behavior.guidance || !this.ownedTeamTools.has(agent) || !this.reviewed.liveAgentTool(agent, tool)) return base;
+      return `${base}\nExisting Team task: pass taskId to ${tool}; team_route_status finds its current owner. Separate write scopes; verify the deliverable.`;
+    };
     if (current.smart && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
-      return buildSmartSubagentGuidance(current);
+      return forTeamTask(buildSmartSubagentGuidance(current), SMART_TOOL);
     }
     if (current.reviewed && this.isLiveRoot(agent)) {
       const pool = current.reviewed.useAutomaticPool ? 'Saved category/default model bindings are dormant; use the authorized automatic pool.' : 'Respect saved model bindings.';
-      return `${REVIEWED_HINT} ${pool} Leave model choice automatic unless the user requests a specific tuple for this task; if refused do not retry with a different target or omit it. Active category IDs: ${resolveActiveRegistry(current).entries.map(e=>e.id).join(', ')}.`;
+      return forTeamTask(`${REVIEWED_HINT} ${pool} Leave model choice automatic unless the user requests a specific tuple for this task; if refused do not retry with a different target or omit it. Active category IDs: ${resolveActiveRegistry(current).entries.map(e=>e.id).join(', ')}.`, 'reviewed_subagent');
     }
     const state = this.guidanceState(agent);
     if (state === undefined) return '';
@@ -336,10 +387,10 @@ export class TeamRouter {
       isRoot: this.isLiveRoot(agent),
     };
     if (toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))) {
-      return buildNativeSubagentGuidance(state.config, session);
+      return forTeamTask(buildNativeSubagentGuidance(state.config, session), 'team_route_delegate');
     }
     if (session.isRoot && this.teams.tryMembership(agent)?.role === 'lead') {
-      return buildTeamFallbackGuidance(state.config, session);
+      return forTeamTask(buildTeamFallbackGuidance(state.config, session), 'team_route_delegate');
     }
     return '';
   }

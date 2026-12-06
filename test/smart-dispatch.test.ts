@@ -11,6 +11,7 @@ import * as router from '../src/index.ts';
 import { SMART_TOOL, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import { alpha3Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
+import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import {
   buildSmartSubagentGuidance, buildSmartSubagentReminder, REMINDER_SOURCE,
@@ -90,6 +91,9 @@ for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'}
   assert.match(assembly.sections.find(s=>s.name==='team-router:policy')!.text,/smart_subagent/);
   if(team) assert.equal((await invoke('team_route_delegate',{category:task.category,prompt:task.prompt,description:task.description})).isError,true);
   const ok=await invoke(SMART_TOOL);assert.equal(ok.isError,false,JSON.stringify(ok));
+  const receipt=JSON.parse(ok.content[0]!.text);assert.equal(receipt.status,'accepted');assert.equal(receipt.name,task.name);
+  assert.deepEqual(receipt.selectedTarget,{mode:'explicit',...chosen,reasoningEffort:'low'});
+  assert.ok(receipt.nextAction);assert.doesNotMatch(JSON.stringify(receipt),/evidenceVersion|nominationReason|reviewedCandidates/);
   const audit=(ok.value as {review:{decision:{decision:string};reviewedCandidates:number;mode:string;selected:string}}).review;
   assert.equal(audit.mode,'best-effort');assert.equal(audit.decision.decision,'approve');assert.equal(audit.reviewedCandidates,1);
   assert.deepEqual(JSON.parse(audit.selected),[acp,neon,'low']);
@@ -164,7 +168,8 @@ it('loads a pre-upgrade smart config without a reviewer cleanly while blocking u
 it('never substitutes outside the list, authorization, current effort, local dossier or required capability',async()=>{
  const {h,bridge,invoke}=await fixture(false,[chosen,{provider:acp,model:'unresearched'},{provider:acp,model:'absent'}]);try{
   const refuse = async(reason:RegExp,attrs:object={})=>{
-    const result=await invoke(SMART_TOOL,{...task,...attrs});assert.equal(result.isError,true);
+   const result=await invoke(SMART_TOOL,{...task,...attrs});assert.equal(result.isError,true);
+    assert.match(result.error.message,/^not_started:.*do not substitute/i);
     const wire=JSON.stringify(result);assert.match(wire,reason);assert.doesNotMatch(wire,/PRIVATE_CHILD_TASK|SECRET_ADAPTER_DETAILS/);
   };
   const cases: [{provider:string;model:string;effort?:string}[],RegExp][] = [
@@ -213,6 +218,27 @@ it('refuses an unattested reviewer without touching the route or blocking unrela
   assert.equal((await invoke(SMART_TOOL)).isError,true);assert.equal(bridge.requests.length,0);assert.equal(h.created.length,1);
   await h.drive(root,'A separate normal step');assert.ok(bridge.requests.some(r=>r.sessionId===root.id));
  }finally{await h.close();}
+});
+
+it('redacts thrown provider and approval text while identifying the failed preparation stage',async t=>{
+  const fixedPair={provider:'offline',model:'fast'};
+  const {h,bridge,invoke}=await fixture(false,[chosen,fixedPair]); t.after(()=>h.close());
+  const fail=(reason:string)=>()=>{throw new Error(`SECRET_PROVIDER_REQUEST_${reason}`);};
+  const check=async(args:object,stage:RegExp)=>{
+    const result=await invoke(SMART_TOOL,args); assert.equal(result.isError,true);
+    assert.match(result.error.message,/^not_started:/); assert.match(result.error.message,stage);
+    assert.doesNotMatch(JSON.stringify(result),/SECRET_PROVIDER_REQUEST|PRIVATE_CHILD_TASK/);
+  };
+  const reviewerStream=t.mock.method(h.adapter,'stream',fail('stream'));
+  await check(task,/Reviewer did not complete/); reviewerStream.mock.restore();
+  const reviewerPrepare=t.mock.method(h.ctx.llm,'prepareCall',fail('reviewer route'));
+  await check(task,/Reviewer preparation failed/); reviewerPrepare.mock.restore();
+  h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:fail('approval')} as never)));
+  await check({...task,requestedTarget:{...chosen,reasoningEffort:'low'}},/target confirmation failed/);
+  h.updatePolicy({routing:{...config,builtins:{...config.builtins,quick:{binding:{mode:'explicit',...chosen,reasoningEffort:'low'}}}}});
+  t.mock.method(bridge,'listModels',fail('catalog'));
+  await check({...task,category:'quick'},/Fixed target preflight failed/);
+  assert.equal(h.created.length,1);
 });
 it('an explicitly enabled reviewer sees no task text, cannot abstain-and-fallback, and cannot approve a stale selection',async()=>{
  const {h,invoke}=await fixture(true,[chosen],true);try{
@@ -356,6 +382,7 @@ it('reports a correlated host approval denial as not started',async t=>{
   h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:async()=>'rejected'} as never)));
   const denied=await invoke(SMART_TOOL);
   assert.equal(denied.isError,true);
+  assert.match(denied.error.message,/^not_started:/);
   assert.match(denied.error.message,/APPROVAL_REJECTED.*no child was started/);
   assert.equal(h.created.length,1);
 });
@@ -708,6 +735,9 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   ]);
   assert.equal(smartRes.isError, false, JSON.stringify(smartRes));
   assert.equal(fixedRes.isError, false, JSON.stringify(fixedRes));
+  assert.equal(smartRes.value.status,'accepted'); assert.equal(fixedRes.value.status,'accepted');
+  assert.equal(smartRes.value.review.decision.decision,'approve');assert.equal(fixedRes.value.review.pool,'fixed-rule');
+  assert.doesNotMatch(JSON.stringify(smartRes.content),/reviewedCandidates|nominationReason/);
   assert.equal(h.created.length, 3);
   assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 1);
 
@@ -795,6 +825,7 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
     const denied = await callPtc('ptc-auto-deny', { ...task, category: 'quick', name: 'ptc-auto-denied' });
     stopDeny();
     assert.equal(denied.isError, true);
+    assert.match(denied.error.message, /^not_started:/);
     assert.match(denied.error.message, /no child was started/);
     assert.equal(h.created.length, 3);
     const lastSettle = rootAgent.session.snapshotEvents().filter(e => e.type === 'tool/ptc-dispatch').at(-1);
@@ -842,7 +873,7 @@ it('keeps strict reviewed.required mode closed to PTC roots (B1)', async t => {
           ...base,
           auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
           assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
-          assertCaller: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
+          assertCaller: () => { throw new PreparationRefused('Reviewed routing requires an audited alpha.3 native tool registry.'); },
         },
       }).start();
     },

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { it, type TestContext } from 'node:test';
 import type { Context, Fiber } from '@deepseek-ai/cordis';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import * as router from '../src/index.ts';
@@ -75,7 +75,7 @@ class ScriptedAutoTransport extends OfflineAdapter {
   }
 }
 
-async function installedFixture(t: TestContext, team: boolean, route: RouteCase) {
+async function installedFixture(t: TestContext, team: boolean, route: RouteCase, taskTools = false) {
   // Load the Host as one module graph, as for a linked plugin. Pulling just the
   // Auto Review plugin from this path would leave tools/AgentLoop on a separate graph.
   assert.ok(hostAnchor);
@@ -126,6 +126,10 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase)
   await mount('dsh-subagent', { maxActiveSubagents: 4, maxDepth: 2 });
   await mount('dsh-subagent-spawn-in-process', { providerName: 'spawn' }, true);
   await mount('dsh-agent-team', { defaultEnabled: team });
+  if (taskTools) {
+    await mount('dsh-tool-agent-team', {}, true);
+    await mount('dsh-tool-subagent-control', { interrupt: false }, true);
+  }
   await mount('dsh-tool-subagent/model-selection-settings', {
     enabled: true, allowedModels: [fixed, pooled].map(({ provider, model }) => ({ provider, model })),
   });
@@ -176,9 +180,9 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase)
   assert.equal(ctx.agentTeams.isEnabled(root), team);
   assert.equal(alpha3Coverage(ctx).auditedRoot?.(root)?.kind, 'native');
   const targetName = team ? 'team_route_delegate' : 'subagent';
-  const run = async (name: string) => {
+  const run = async (name: string, taskId?: string, expectedRouteReviews = route.routeReview ? 1 : 0) => {
     const args = { category: route.category, workload: 'general', depth: 'routine',
-      prompt: childBrief, description: 'Verify fixture', name };
+      prompt: childBrief, description: 'Verify fixture', name, ...(taskId === undefined ? {} : { taskId }) };
     const since = root.session.seq;
     const requestStart = transport.requests.length;
     transport.callToolOnNextRequest(root.id, route.wrapper, args);
@@ -193,7 +197,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase)
     assert.ok(result?.type === 'tool/result', 'The AgentLoop must publish the wrapper result');
     const requests = transport.requests.slice(requestStart);
     const reviews = requests.filter(request => request.purpose === 'team-router-review');
-    assert.equal(reviews.length, route.routeReview ? 1 : 0, 'Fixed preferences skip only the route reviewer');
+    assert.equal(reviews.length, expectedRouteReviews, 'No paid reviewer for a fixed route or an inadmissible task');
     for (const review of reviews) {
       assert.equal(review.model, reviewer.model);
       assert.equal(review.sessionId, undefined);
@@ -218,7 +222,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase)
     assert.equal(policy.workspaceRoot, directory);
     assert.equal(ctx.approval.overrideOf(child.session), 'never');
   };
-  return { ctx, root, directory, children, transport, targetName, run, assertChild };
+  return { ctx, root, directory, children, transport, targetName, run, assertChild, ended: ended.promise };
 }
 
 type Run = Awaited<ReturnType<Awaited<ReturnType<typeof installedFixture>>['run']>>;
@@ -244,7 +248,8 @@ function assertNested(run: Run, route: RouteCase, targetName: string, isError: b
     assert.deepEqual({ provider: fields.provider, model: fields.model, reasoningEffort: fields.reasoning_effort }, route.target);
     assert.match(String(fields.prompt), /PRIVATE_DELEGATION_FIXTURE/);
   } else {
-    assert.deepEqual(args, { category: run.args.category, prompt: childBrief, description: run.args.description, name: run.args.name });
+    assert.deepEqual(args, { category: run.args.category, prompt: childBrief, description: run.args.description, name: run.args.name,
+      ...(run.args.taskId === undefined ? {} : { taskId: run.args.taskId }) });
   }
   return settle;
 }
@@ -265,6 +270,103 @@ function assertAutoReviews(run: Run, route: RouteCase, targetName: string, id: s
       .find(entry => entry.kind === 'tool-schema' && entry.name === pending.name && entry.mode === pending.mode);
     assert.equal(typeof schema?.parameters?.properties?.prompt, 'object', `Auto Review must receive the real ${pending.name} schema`);
   }
+}
+
+// These are actual installed Host tool calls and journal transitions; the LLM
+// decisions are scripted. Count children/reviews and inspect delivery IDs instead
+// of treating an instruction mentioning reuse as proof that reuse works.
+it('installed Team: blocked → ready → claimed → follow-up reaches the original session without a duplicate worker', hostOnly, async t => {
+  const route = routeCases[1];
+  const { ctx, root, run, transport, targetName, children, ended } = await installedFixture(t, true, route, true);
+  const blocker = await ctx.agentTeams.createTask(root, { subject: 'Reproduce', description: 'Find the failing check' });
+  const task = await ctx.agentTeams.createTask(root, { subject: 'Verify fix', description: 'Report remaining failures', blockedBy: [blocker.id] });
+  const refused = await run('too-early', task.id, 0);
+  assert.equal(refused.message.isError, true);
+  assert.match(JSON.stringify(refused.message.content), /not_started.*dependencies/);
+  assert.equal(children.length, 0);
+  assert.ok(!refused.events.some(event => String(event.type) === 'tool/ptc-dispatch-start'), 'Do not submit the nested dispatch');
+  const claimed = await ctx.agentTeams.updateTask(root, { taskId: blocker.id, expectedRevision: blocker.revision, action: 'claim' });
+  await ctx.agentTeams.updateTask(root, { taskId: blocker.id, expectedRevision: claimed.revision, action: 'complete' });
+  const scriptedClaim = ctx.on('agent/created', ({ agent }) => {
+    if (agent.session.header.origin === 'subagent') transport.callToolOnNextRequest(agent.id, 'team_task_update', {
+      task_id: task.id, expected_revision: task.revision, action: 'claim',
+    });
+  });
+  const started = await run('verifier', task.id);
+  assert.notEqual(started.message.isError, true, JSON.stringify(started.message.content));
+  const summary = started.message.content[0];
+  assert.ok(summary?.type === 'text');
+  const receipt = JSON.parse(summary.text);
+  assert.equal(receipt.status, 'accepted');
+  assert.equal(receipt.taskId, task.id);
+  assert.equal(receipt.name, 'verifier');
+  assert.ok(receipt.executionId);
+  assert.ok(!('review' in receipt), 'Keep the full selection audit out of model-facing text');
+  assertNested(started, route, targetName, false);
+  const completed = await ended;
+  scriptedClaim();
+  assert.equal(completed.stopReason, 'completed');
+  const board = ctx.agentTeams.getTask(root, task.id);
+  assert.equal(board.ownerId, completed.id);
+  assert.equal(board.status, 'in_progress', 'A normal worker exit does not accept the deliverable');
+  const duplicate = await run('replacement', task.id, 0);
+  assert.equal(duplicate.message.isError, true);
+  assert.equal(children.length, 1, 'A new name cannot bypass the existing owner');
+  // Drive the public status and messaging tools via real AgentLoop turns, not
+  // a direct call on a pre-picked Agent object. Cold resume may rehydrate it.
+  const call = async (tool: string, args: Record<string, unknown>) => {
+    const since = root.session.seq;
+    transport.callToolOnNextRequest(root.id, tool, args);
+    root.followup(createUserMessage({ content: text('Follow up on the same task.'), source: { kind: 'user' } }));
+    await root.whenIdle();
+    const events = root.session.snapshotEvents(since);
+    const sent = events.find(event => event.type === 'tool/call' && event.data.name === tool);
+    assert.ok(sent?.type === 'tool/call');
+    const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === sent.data.callId);
+    assert.ok(result?.type === 'tool/result' && !result.data.message.isError, JSON.stringify(result?.data));
+    return result.data.message.content;
+  };
+  const [status] = await call('team_route_status', { taskId: task.id });
+  assert.ok(status?.type === 'text');
+  const report = JSON.parse(status.text);
+  assert.deepEqual(report.task.currentOwner, { id: completed.id, name: 'verifier' });
+  assert.equal(report.attempt.executionId, receipt.executionId);
+  assert.equal(report.attempt.executor.id, completed.id);
+  assert.doesNotMatch(status.text, /PRIVATE_DELEGATION_FIXTURE|"categories"/);
+  const followUp = 'TEST_FOLLOWUP_174: Recheck the failing assertion.';
+  // Use the handle in the status response, not the name supplied on the rejected call.
+  const received = transport.holdNextRequest(req => req.sessionId === completed.id && JSON.stringify(req.messages).includes(followUp));
+  try {
+    const follow = call('send_message', { agent: report.task.currentOwner.name, message: followUp });
+    await Promise.all([received.started, follow]);
+  } finally { received.release(); }
+  assert.equal(new Set(children.map(child => child.id)).size, 1);
+  assert.equal(transport.requests.filter(req => req.purpose === 'team-router-review').length, 1);
+});
+
+it('installed ordinary root: a Team task id is rejected before route review or child creation', hostOnly, async t => {
+  const { run, children } = await installedFixture(t, false, routeCases[1]);
+  const denied = await run('wrong-mode', 'task-1', 0);
+  assert.equal(denied.message.isError, true);
+  assert.match(JSON.stringify(denied.message.content), /Team/);
+  assert.deepEqual(children, []);
+});
+
+for (const route of [routeCases[1], routeCases[2]]) {
+  it(`installed Team: ${route.label} refuses a brief revised while the model reviewer is running`, hostOnly, async t => {
+    const { ctx, root, run, transport, children } = await installedFixture(t, true, route);
+    const task = await ctx.agentTeams.createTask(root, { subject: 'Verify sample', description: 'Original brief' });
+    const gate = transport.holdNextRequest(req => req.purpose === 'team-router-review');
+    const pending = run('stale-review', task.id);
+    try {
+      await gate.started;
+      await ctx.agentTeams.updateTask(root, { taskId: task.id, expectedRevision: task.revision, action: 'edit', description: 'Different deliverable' });
+    } finally { gate.release(); }
+    const result = await pending;
+    assert.equal(result.message.isError, true);
+    assert.match(JSON.stringify(result.message.content), /team_task_changed/);
+    assert.equal(children.length, 0, 'A paid review of the old brief is not authority for the new one');
+  });
 }
 
 for (const team of [false, true]) {

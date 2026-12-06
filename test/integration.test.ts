@@ -464,7 +464,11 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
       throw new Error('Injected rejection after native admission');
     });
     try {
-      await assert.rejects(h.delegate(lead), /rejection after native admission/);
+      await assert.rejects(h.delegate(lead), (error: Error) => {
+        assert.match(error.message, /unconfirmed/i);
+        assert.doesNotMatch(error.message, /Injected rejection/);
+        return true;
+      });
       await gate.started;
       assert.ok(admitted);
       const record = (await h.status(lead)).executions[0]!;

@@ -3,7 +3,7 @@
 <img src="docs/images/hero-banner.svg" alt="dsh-team-router — 让最拿手的模型，干最擅长的活" width="100%" />
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.2.3-547DAE?style=flat-square" alt="Version 2.2.3" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.3.0-547DAE?style=flat-square" alt="Version 2.3.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.3-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -80,13 +80,13 @@
 ### 第 1 步：安装插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.2.3`，点击安装并启用。
+1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.3.0`，点击安装并启用。
 2. 刷新页面（若提示需要重启，先重启 DSH）。
 
 **命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@2.2.3
+dsh plugin --profile web add dsh-team-router@2.3.0
 ```
 
 > 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部有「路由设置」和「模型能力库」。
@@ -106,7 +106,7 @@ dsh plugin --profile web add dsh-team-router@2.2.3
 > [!IMPORTANT]
 > **1.0.0 破坏性更新（Breaking Change）与兼容范围**
 > - **已有 V3 无需迁移**：旧配置没有显式启用 `scout` 就保持停用；精简 7 类和严格校验行为不变。新安装未配置 `routing` 时启用全部 13 类，仍继承主模型、被动路由、关闭严格校验。
-> - 插件 2.2.3 适配 DSH **`0.2.3-alpha.3`**（Node.js 24+），Web 使用宿主共享的 React 19。
+> - 插件 2.3.0 适配 DSH **`0.2.3-alpha.3`**（Node.js 24+），Web 使用宿主共享的 React 19。
 > - 配置已升级为单一的 `routing`（V3）结构，**不再读取或迁移旧版 V1/V2 配置**，并移除旧版 `./policy` 导出、`team_route_set`/`team_route_reset` 及未开放的外部执行器占位字段。升级后在设置页重新点选保存即可；旧版执行历史目录不会被扫描、改写或删除。
 
 > [!NOTE]
@@ -130,6 +130,23 @@ dsh plugin --profile web add dsh-team-router@2.2.3
 - **固定规则的同模合并与提示去重**：主动模式的主会话提醒按完整的 `(provider, model, reasoningEffort)` 三元组合并类别，并基于可见历史去重；内容不变时仅在首轮与每满 6 轮刷新。智能选模的根会话用受管入口提示，不展示这些已暂停的固定规则。
 - **固定规则的可选严格校验（`strict: true`）**：拦截不匹配活跃固定规则的原生 `subagent` 调用。继承类不允许自行填入任意显式模型；类别全部停用时插件退出此项拦截。它不等于旧强制复核，也不改变智能选模的派单条件。
 - **固定规则的授权与兜底**：授权可读且仍有可继承类别时，按规则可省略模型三参使用宿主默认；`authorization-unavailable` 表示无法读取授权，不是某个模型被拒。没有可选模工具时，Team Lead 可用 `team_route_delegate` 执行固定规则；智能与旧强制复核分别用各自的托管入口，不能偷用旧工具兜底。`team_route_status` 可查询团队类别与执行历史。
+
+### 派单后怎么继续？
+
+看托管派单回执，不用根据一条报错猜要不要重派：
+
+| 回执 | 下一步 |
+|---|---|
+| `accepted`（已接单） | 有别的独立工作就继续；否则结束本轮等通知。**接单不等于验收通过。** |
+| `not_started`（本次未启动） | 看原因：已有负责人就联系原人，依赖未好就暂缓，授权或选模失败就报告原因。不换入口绕过。 |
+| `unconfirmed`（是否接单不明） | 核对已有子助手、消息或实际改动；不能确认就保留“未知”，不要再派一份。 |
+| `accepted_with_error`（已接单，后续出错） | 查回执指向的那次执行；不要因为外层工具报错就另开一个人。 |
+
+**已有 Team 任务时**，将它的 `taskId`（例如 `task-3`）传给当前模式的托管入口。追问时用 `team_route_status({taskId:"task-3"})` 看任务的**当前负责人**和最近一次执行人；核查某次旧单用 `executionId`。已有负责人就用 `send_message` 续原人，不把旧回报当作新负责人的验收结果。没有共享任务时不必建单，也不用填 `taskId`。
+
+例如，“找出导出失败的原因”和“核对客户端重试条件”可以分头只读排查；“修改共享重试逻辑”只交给一个人。把先后顺序和预计要改的目录记在宿主任务板上，再发起关联派单。路由检查不代替文件锁，子助手正常结束也不会替主助手把任务标成验收通过。宿主原生 `subagent` 仍按自身契约运行，不产生此插件的短回执。
+
+**遇到长期未知的关联派单**：按 `executionId` 查该次记录，结合原生子会话、消息和工作区改动核实。能确认原人可继续，就续原人。插件不会仅因超时、重启或修改任务标题，就自动解除对同一任务及重叠写范围的保护；仍无法排除旧人会写文件时，不在同一工作区重派。
 
 ---
 

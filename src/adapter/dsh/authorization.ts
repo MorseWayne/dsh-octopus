@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { AgentOptions } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-tool-subagent/model-selection-settings';
 import { promptString } from '../../core/prompt-metadata.ts';
+import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 
 export interface AuthorizedRoute { provider: string; model: string }
 
@@ -16,5 +17,5 @@ export function assertAuthorizedRoute(routes: readonly AuthorizedRoute[] | null,
   const allowed = routes === null
     ? selected.provider === parent.provider && selected.model === parent.model
     : routes.some(route => route.provider === selected.provider && route.model === selected.model);
-  if (!allowed) throw new Error(`Model route (${promptString(selected.provider)}, ${promptString(selected.model)}) is not authorized for this Session. Review the current host model-selection settings.`);
+  if (!allowed) throw new PreparationRefused(`Model route (${promptString(selected.provider)}, ${promptString(selected.model)}) is not authorized for this Session. Review the current host model-selection settings.`);
 }

@@ -20,6 +20,7 @@ interface Access {
     root(agent: Agent): boolean;
     teamLead(agent: Agent): boolean;
     teamTool(agent: Agent): ToolDefinition | undefined;
+    checkTeamTask(agent: Agent, taskId: string, expectedRevision?: number): number;
     grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
 export declare function bounded<T>(signal: AbortSignal, promise: Promise<T>): Promise<T>;
@@ -73,6 +74,7 @@ export declare class ReviewedDispatcher {
     private readonly registry;
     private nativeOuterCalls;
     private readonly nativeClaims;
+    private readonly outerReceipts;
     private nativeOuterLog;
     private adapterGeneration;
     private readonly modelGenerations;
@@ -89,6 +91,10 @@ export declare class ReviewedDispatcher {
     private rawName;
     takeTeamBinding(exec: Readonly<ToolExecution>): {
         entering: () => void;
+        accepted: (name: string, executionId: string, task?: {
+            taskId: string;
+            taskRevision: number;
+        }) => void;
         failed: (error: unknown) => void;
         revalidate?: (signal: AbortSignal) => Promise<void>;
         target: {
@@ -101,6 +107,12 @@ export declare class ReviewedDispatcher {
     } | undefined;
     guard(exec: Readonly<ToolExecution>): string | undefined;
     run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
+        selectedTarget: {
+            mode: "explicit";
+            provider: string;
+            model: string;
+            reasoningEffort?: string;
+        };
         activation: {
             [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
         };
@@ -127,7 +139,16 @@ export declare class ReviewedDispatcher {
             };
             selected: string;
         };
+        status: "accepted";
+        name: string;
+        nextAction: "Continue independent work; if only waiting, end the turn for automatic delivery.";
     } | {
+        selectedTarget: {
+            mode: "explicit";
+            provider: string;
+            model: string;
+            reasoningEffort?: string;
+        };
         activation: {
             [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
         };
@@ -171,6 +192,10 @@ export declare class ReviewedDispatcher {
             };
             priority: "quality" | "balanced" | "cost" | "speed";
         };
+        status: "accepted";
+        name: string;
+        nextAction: "Continue independent work; if only waiting, end the turn for automatic delivery.";
     }>;
+    private prepareAndSubmit;
 }
 export {};

@@ -83,3 +83,38 @@ test('trims oldest terminal and previous-process orphan history, not current act
   assert.notEqual(active.id, orphan.id);
   assert.throws(() => restarted.begin('team', record(), 0), /history limit/);
 });
+
+test('a task-bound unknown survives restart and terminal-history eviction, preserving its original scopes', t => {
+  const {root, store} = fixture(t);
+  const task = {id: 'task-2', revision: 3, writeScopes: ['src/api']};
+  const pending = store.begin('team', {...record(), task}, 1);
+  const path = join(root, 'task-executions-v2', `${policyDigest('team')}.json`);
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  saved.records[0].ownerProcess = 'former-process'; writeFileSync(path, JSON.stringify(saved));
+  const restarted = new ExecutionStore(root);
+  for (let i = 0; i < 4; i++) {
+    const run = restarted.begin('team', {...record(), task: {...task, id:'task-3', revision:i+1}}, 1);
+    restarted.update('team', run.id, {state:'completed'}, 1);
+  }
+  const records = restarted.list('team');
+  assert.equal(records.length, 2);
+  assert.deepEqual([records[0]!.id, records[0]!.state, records[0]!.task], [pending.id, 'unknown', task]);
+});
+
+test('bound work cannot change format 1; a strict old callback can still settle its own unbound job', t => {
+  const {root, store, path} = fixture(t);
+  const old = store.begin('team', record(), 1);
+  const before = readFileSync(path('team'), 'utf8');
+  const reloaded = new ExecutionStore(root);
+  const linked = reloaded.begin('team', {...record(), task: {id:'task-1',revision:1,writeScopes:[]}}, 1);
+  assert.equal(readFileSync(path('team'), 'utf8'), before);
+  const cut = JSON.parse(before);
+  assert.equal(cut.format, 1);
+  assert.deepEqual(cut.records.map((r: {id: string}) => r.id), [old.id]);
+  const oldKeys = new Set(['id','categoryId','categoryNameAtStart','categoryOrigin','source','policyDigest','target','ownerProcess',
+    'state','createdAt','updatedAt','childId','name','stopReason','diagnostic']);
+  assert.ok(Object.keys(cut.records[0]).every(k => oldKeys.has(k)));
+  cut.records[0].state = 'completed'; writeFileSync(path('team'), JSON.stringify(cut)); // pre-upgrade callback writes only v1
+  reloaded.update('team', linked.id, {state:'completed'}, 1);
+  assert.deepEqual(reloaded.list('team').map(r => [r.id,r.state]), [[old.id,'completed'],[linked.id,'completed']]);
+});

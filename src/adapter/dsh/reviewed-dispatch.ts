@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId, ReasoningEffortId, type ContentBlock, type GenerateOptions, type LlmCallConfig, type StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -6,30 +7,33 @@ import { AgentToolRegistry, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools
 import { defineTool, projectToolSchema, ToolBatchExecutionError, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
 import type { ToolDefinition, ToolExecution, ToolRunContext, ToolStep } from '@deepseek-ai/dsh-tools';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
+import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { MODEL_EVIDENCE, MODEL_EVIDENCE_VERSION, type ModelEvidence } from '../../core/model-evidence.ts';
 import { rankSmartCandidates, smartCardsForRoute } from '../../core/smart-evidence.ts';
 import { resolveActiveRegistry, usesCandidatePool } from '../../core/active-registry.ts';
 import { candidateSelected, isCandidateEffort, parseSmartRequestedTarget, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
+import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
 import { applyVerdict, rankCandidates, reviewerPayload, requestedTargetSchema, scenarioSchema, tupleKey, workloads, focuses, type Candidate, type LiveCapability, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
+import { ToolReceipts } from './tool-receipts.ts';
 import { alpha3Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
 
 declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
 export const SMART_TOOL = 'smart_subagent';
 export const SMART_HINT = 'For plugin-managed new delegations use smart_subagent with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
-const smartNominationError = (reason:string) => new Error(`Smart selection: ${reason} No review or delegation was started; do not substitute another target.`);
+const smartNominationError = (reason:string) => new PreparationRefused(`Smart selection: ${reason} No review or delegation was started; do not substitute another target.`);
 export const REVIEWED_HINT = 'For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
   config(): RoutingConfig; root(agent: Agent): boolean; teamLead(agent: Agent): boolean;
   teamTool(agent: Agent): ToolDefinition | undefined;
+  checkTeamTask(agent: Agent, taskId: string, expectedRevision?: number): number;
   grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
-// Only this class carries model-facing runtime diagnostics. Adapter/approval
-// exceptions can contain request data, so never forward an arbitrary message.
-class DispatchChanged extends Error {
+// Only locally authored diagnostics cross the adapter/approval error boundary.
+class DispatchChanged extends PreparationRefused {
   readonly reason: string;
   constructor(reason: string, description = 'Reviewed policy, caller or runtime changed') {
     super(`${description} [${reason}]; no new submission`);
@@ -52,8 +56,16 @@ interface Ticket {
   definition: ToolDefinition; agent: Agent; name: string; args: string; target: Explicit;
   parent: ToolExecution['token']; rootCallId: ToolCallId; step: ToolStep;
   consumed?: ToolExecution['token']; denied?: string; catalog?: CatalogVerification;
+  teamFailure?: DispatchReceiptError; teamAccepted?: { name: string; executionId: string; taskId?: string; taskRevision?: number };
   check(): void;
 }
+
+type InnerResult = ToolBatchResult['results'][number]['result'];
+const activationOf = (result: InnerResult | undefined) => {
+  const value = result && !result.isError ? result.value : undefined;
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0 ? value : undefined;
+};
 
 function hostDenial(code: string | undefined, message: string): string {
   if (!isHostDenialCode(code)) return 'host_gate';
@@ -72,7 +84,7 @@ const reviewSystem = 'Review one proposed new child model. The input contains on
 export async function bounded<T>(signal:AbortSignal, promise:Promise<T>):Promise<T> {
   signal.throwIfAborted();
   let abort!:()=>void;
-  const cancelled=new Promise<never>((_,reject)=>{ abort=()=>reject(new Error('Reviewed preparation cancelled or timed out; no delegation was started')); });
+  const cancelled=new Promise<never>((_,reject)=>{ abort=()=>reject(new PreparationRefused('Reviewed preparation cancelled or timed out; no delegation was started')); });
   signal.addEventListener('abort',abort,{once:true});
   try {return await Promise.race([promise,cancelled]);} finally { signal.removeEventListener('abort',abort); }
 }
@@ -85,7 +97,7 @@ function reviewRequest(config:LlmCallConfig, payload:string, signal:AbortSignal)
     ...(config.temperature===undefined?{}:{temperature:config.temperature}), ...(config.stop===undefined?{}:{stop:config.stop}),
     purpose:'team-router-review',system:reviewSystem,messages:[{role:'user',content:[{type:'text',text:payload}]}],tools:[],signal};
 }
-class InvalidReviewResponse extends Error {}
+class InvalidReviewResponse extends PreparationRefused {}
 /** A successful transport finish alone is not a verdict. Ignore reasoning, but require one
  * coherent text block and refuse truncation, mixed tool output and trailing chunks. */
 async function reviewText(stream: AsyncIterable<StreamChunk>, signal: AbortSignal, observeContent?:()=>void): Promise<string> {
@@ -122,7 +134,7 @@ async function reviewText(stream: AsyncIterable<StreamChunk>, signal: AbortSigna
         break;
       case 'usage': break;
       case 'finish':
-        if (chunk.reason.kind==='error' || chunk.reason.kind==='aborted') throw new Error('Reviewer did not complete; no delegation was started');
+        if (chunk.reason.kind==='error' || chunk.reason.kind==='aborted') throw new PreparationRefused('Reviewer did not complete; no delegation was started');
         if (chunk.reason.kind!=='stop' || open.size!==0) throw new InvalidReviewResponse('Reviewer did not complete; no delegation was started');
         stopped=true; break;
       default: throw invalid();
@@ -135,7 +147,10 @@ async function reviewText(stream: AsyncIterable<StreamChunk>, signal: AbortSigna
 // spellings) ends in a quote followed by a colon. JSON.parse by itself drops duplicates.
 const fieldCount = (text:string) => Array.from(text.matchAll(/"\s*:/g)).length;
 function checkedVerdict(text:string, ranked:readonly Candidate[], category:string, scenario:Scenario) {
-  const result=applyVerdict(text,ranked,category,scenario);
+  // The pure verdict checker emits only fixed protocol diagnostics, not the supplied text.
+  let result: ReturnType<typeof applyVerdict>;
+  try { result=applyVerdict(text,ranked,category,scenario); }
+  catch (error) { throw new InvalidReviewResponse(error instanceof Error ? error.message : 'Invalid reviewer response', {cause:error}); }
   if (fieldCount(text)!==Object.keys(result.verdict).length) throw new InvalidReviewResponse('Ambiguous reviewer JSON; no delegation was started');
   return result;
 }
@@ -256,6 +271,8 @@ export class ReviewedDispatcher {
   private nativeOuterCalls = new WeakMap<Agent['session'], NativeOuterStep>();
   // null is a positively identified *standalone* invocation, not a lost logged call.
   private readonly nativeClaims = new WeakMap<ToolRunContext, NativeOuterStep | null>();
+  // Used only to annotate a later Host error, never to override its error signal or retry a call.
+  private readonly outerReceipts = new ToolReceipts();
   private nativeOuterLog(agent: Agent, exec: ToolRunContext): boolean {
     const claim = this.nativeClaims.get(exec);
     const boundary = this.ctx.agents.turnBoundaryOf(agent.session);
@@ -289,9 +306,10 @@ export class ReviewedDispatcher {
     hooks: {
       onLookupRejected(): void; onPipelineEntered(): void;
       beforeDispatch(exec: ToolExecution): Promise<void>; admitBody(): void;
+      observedDispatch(result: InnerResult): void;
     },
   ): Promise<ToolBatchResult> {
-    if (!root) throw new Error('The original delegation registry is unavailable');
+    if (!root) throw new PreparationRefused('The original delegation registry is unavailable');
     const Pipeline = this.hostPipeline?.ToolExecutionPipeline ?? ToolExecutionPipeline;
     let bodyAuthorized = false;
     const pipeline = new Pipeline(this.ctx, {
@@ -354,6 +372,7 @@ export class ReviewedDispatcher {
       } else {
         outcome = prepared;
       }
+      hooks.observedDispatch(outcome.result);
       const result = await pipeline.complete(prepared.exec, outcome);
       const batch = {
         results: [{ callId: call.id, result }],
@@ -406,6 +425,7 @@ export class ReviewedDispatcher {
     definition: ToolDefinition,
     name: string,
     body: string,
+    categoryId: string,
     target: Explicit,
     check: () => void,
     review: TReview,
@@ -418,6 +438,7 @@ export class ReviewedDispatcher {
     let lookupRejected = false;
     let enteredPipeline = false;
     let bodyAdmitted = false;
+    let acknowledged: { name: string; executionId?: string } | undefined;
     const admitBody = () => {
       try { check(); }
       catch (error) { ticket.denied = safeChange(error); throw new DispatchChanged(ticket.denied); }
@@ -425,7 +446,7 @@ export class ReviewedDispatcher {
     };
     try {
       let batch: ToolBatchResult;
-      let batchFailed = false;
+      let batchFailure: unknown;
       try {
         batch = await this.executeDelegation(agent, exec, signal, step, root, toolName, definition, { type: 'tool-call', id, name, arguments: body }, {
           onLookupRejected: () => { lookupRejected = true; },
@@ -438,34 +459,59 @@ export class ReviewedDispatcher {
             } catch (error) { ticket.denied = safeChange(error, 'beforeDispatch'); throw new DispatchChanged(ticket.denied); }
           },
           admitBody,
+          observedDispatch: result => {
+            const value = activationOf(result);
+            if (bodyAdmitted && ticket.consumed && !ticket.denied && value) acknowledged = { name: value.name as string };
+          },
         });
       } catch (error) {
-        if (!enteredPipeline) throw new Error('Native delegation gate denied submission [dispatch_setup_failed]; no child was started.', { cause: error });
         const partial = this.partialBatch(error);
-        if (!partial) throw new Error('Native submission unconfirmed; inspect the existing child before any retry.', { cause: error });
+        if (!partial) {
+          const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : acknowledged;
+          if (ticket.teamFailure) throw ticket.teamFailure;
+          if (accepted) throw receiptError('accepted_with_error', 'Child accepted, but the delegation pipeline failed.', {...accepted, cause:error});
+          if (!bodyAdmitted) throw receiptError('not_started', `Native delegation gate denied submission [${ticket.denied ?? (enteredPipeline ? 'pipeline_failed_before_body' : 'dispatch_setup_failed')}]; no child was started.`, {cause:error});
+          throw receiptError('unconfirmed', 'Native submission unconfirmed; the delegation pipeline failed.', {cause:error});
+        }
         batch = partial;
-        batchFailed = true;
+        batchFailure = error;
       }
       const matches = batch.results.filter(row => row.callId === id);
       const result = matches.length === 1 ? matches[0]!.result : undefined;
-      const value = result && !result.isError ? result.value : undefined;
-      if (bodyAdmitted && !ticket.denied && ticket.consumed && value && typeof value === 'object' && !Array.isArray(value)
-          && value.kind === 'activation' && typeof value.name === 'string' && value.name.length > 0) {
-        if (batchFailed) throw new Error(`Child ${value.name} accepted, but the tool batch failed. Inspect the existing child before continuing.`);
-        for (const context of batch.additionalContexts) exec.deferContext(context);
-        if (batch.concluded) exec.concludeTurn();
-        return { activation: value, review };
-      }
+      const cause = batchFailure ?? (result?.isError ? result.error : undefined);
       const code = result?.isError ? result.error.info?.code : undefined;
+      const value = activationOf(result);
+      const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : result && acknowledged;
+      if (ticket.teamFailure) throw ticket.teamFailure;
+      // The released native tool returns only kind/name. The Team body additionally
+      // witnesses its reservation and task revision. A rewritten success must not
+      // redirect the parent to another execution, task or selected target.
+      const expected = ticket.teamAccepted ? {
+        kind:'activation', ...acceptedReceipt(ticket.teamAccepted.name), ...ticket.teamAccepted, category:categoryId, target,
+      } : accepted ? {kind:'activation',name:accepted.name} : undefined;
+      if (bodyAdmitted && !ticket.denied && ticket.consumed && accepted && value && isDeepStrictEqual(value, expected)) {
+        if (batchFailure) throw receiptError('accepted_with_error', `Child ${accepted.name} accepted, but the tool batch failed.`, {...accepted,cause});
+        try {
+          for (const context of batch.additionalContexts) exec.deferContext(context);
+          if (batch.concluded) exec.concludeTurn();
+        } catch (error) { throw receiptError('accepted_with_error', 'Child accepted, but forwarding the tool result failed.', {...accepted,cause:error}); }
+        return { ...acceptedReceipt(accepted.name), selectedTarget: target, activation: value, review };
+      }
+      if (accepted) throw receiptError('accepted_with_error', `Child accepted, but its tool result ${result?.isError ? `failed [${hostDenial(code, result.error.message)}]` : 'is missing or inconsistent'}.` + (batchFailure ? ' Tool batch failed.' : ''), {...accepted,cause});
       // Classify effects by the stage we witnessed, not by a possibly rewritten
       // post-execute error code. A body can already have started a child.
-      if (result && (ticket.denied || !bodyAdmitted)) {
+      if (ticket.denied || !bodyAdmitted) {
         const reason = ticket.denied ?? (lookupRejected && code === 'UNKNOWN_TOOL' ? 'UNKNOWN_TOOL: target_binding_changed' :
-          result.isError ? hostDenial(code, result.error.message) : 'native_body_not_invoked');
-        throw new Error(`Native delegation gate denied submission [${reason}]; no child was started.` + (batchFailed ? ' Tool batch failed.' : ''));
+          result?.isError ? hostDenial(code, result.error.message) : 'native_body_not_invoked');
+        throw receiptError('not_started', `Native delegation gate denied submission [${reason}]; no child was started.` + (batchFailure ? ' Tool batch failed.' : ''), {cause});
       }
       const detail = result?.isError && code ? hostDenial(code, result.error.message) : 'unknown_outcome';
-      throw new Error(`Native submission unconfirmed [${detail}]; inspect the existing child before any retry.` + (batchFailed ? ' Tool batch failed.' : ''));
+      throw receiptError('unconfirmed', `Native submission unconfirmed [${detail}].` + (batchFailure ? ' Tool batch failed.' : ''), {cause});
+    } catch (error) {
+      if (error instanceof DispatchReceiptError) throw error;
+      const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : acknowledged;
+      if (accepted) throw receiptError('accepted_with_error', 'Child accepted, but processing its receipt failed.', {...accepted,cause:error});
+      throw receiptError(bodyAdmitted ? 'unconfirmed' : 'not_started', 'Delegation receipt could not be processed.', {cause:error});
     } finally { this.tickets.delete(id); }
   }
   private readonly parentSteps = new WeakMap<Agent,{provider:string; generation:number; policyDigest:string}>();
@@ -520,7 +566,7 @@ export class ReviewedDispatcher {
       if (agent && agent.session.header.origin!=='subagent' && this.access.config().reviewed) {
         const step=this.parentSteps.get(agent);
         if (!step || step.provider!==options.provider || step.generation!==this.generation || step.policyDigest!==resolveActiveRegistry(this.access.config()).configDigest)
-          throw new Error('Cannot certify this parent request after a routing/adapter change; open a fresh idle root session.');
+          throw new PreparationRefused('Cannot certify this parent request after a routing/adapter change; open a fresh idle root session.');
         this.coverage.assertCaller(agent,options.provider);
       }
       return next();
@@ -529,13 +575,23 @@ export class ReviewedDispatcher {
     for (const name of [REVIEWED_TOOL, SMART_TOOL] as const) this.registry.register(defineTool({name,
       description: name === SMART_TOOL ? 'Start a plugin-managed fresh child: honors per-category fixed preferences directly, and routes default categories through the user-selected candidate list with required independent review.' : 'Start one fresh child only after authorized model selection and independent review. Do not send conversation history. Use fixed scenario attributes; only the child receives the brief.',
       parameters:{category:{type:'string',required:true,description:'Active task category id.'},
+        taskId:{type:'string',description:'Team only: existing board task (task-N).'},
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         focus:{type:'string',enum:[...focuses],description:'Optional specific deliverable for the independent reviewer; not the broad category.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
         requestedTarget:{type:'object',additionalProperties:false,
           description:'Only for an explicit user request to use this exact tuple once. Still requires eligibility, host confirmation and any configured review. Otherwise omit.',
           properties:{provider:{type:'string',required:true},model:{type:'string',required:true},reasoningEffort:{type:'string',required:true}}},
         prompt:{type:'string',required:true},description:{type:'string',required:true},name:{type:'string'}},
-      output:{schema:{type:'json'},render:(_a,v)=>[{type:'text',text:JSON.stringify(v)}]},
+      output:{schema:{type:'json'},render:(_a,v)=>{
+        if (v && typeof v==='object' && !Array.isArray(v) && v.status==='accepted' && typeof v.name==='string') {
+          const a = v.activation;
+          const ids = a && typeof a==='object' && !Array.isArray(a) ? {executionId:a.executionId,taskId:a.taskId} : {};
+          return [{type:'text',text:JSON.stringify({...acceptedReceipt(v.name),selectedTarget:v.selectedTarget,...ids})}];
+        }
+        // Host middleware may intentionally substitute a different successful value.
+        return [{type:'text',text:JSON.stringify(v)}];
+      },presentationMeta:(_a,v)=>v},
+      finalizeContent:this.outerReceipts.finalizeContent,
       isConcurrencySafe: args => !(typeof args === 'object' && args !== null && 'requestedTarget' in args && (args as { requestedTarget?: unknown }).requestedTarget !== undefined),
       execute:(args,exec)=>this.run(args,exec,name),
     }));
@@ -555,7 +611,14 @@ export class ReviewedDispatcher {
     this.tickets.delete(exec.callId);
     let entered = false;
     return {target:ticket.target, check:ticket.check, ...(ticket.catalog ? {revalidate:ticket.catalog.refreshIfNeeded} : {}), entering:()=>{entered=true;},
-      failed:(error: unknown)=>{if (!entered) ticket.denied=safeChange(error);}};
+      accepted:(name:string,executionId:string,task?:{taskId:string;taskRevision:number})=>{ticket.teamAccepted={name,executionId,...task};},
+      failed:(error: unknown)=>{
+        // Inner Host pipelines flatten thrown errors. Bind the actual failure to this
+        // exact ticket before it crosses that boundary; never parse a claimed status.
+        const status = ticket.teamAccepted ? 'accepted_with_error' : entered ? 'unconfirmed' : 'not_started';
+        if (error instanceof DispatchReceiptError && error.status === status) ticket.teamFailure = error;
+        else if (!entered) ticket.denied=safeChange(error);
+      }};
   }
   guard(exec: Readonly<ToolExecution>) {
     const ticket = this.tickets.get(exec.callId);
@@ -573,42 +636,65 @@ export class ReviewedDispatcher {
     return `Direct new delegation is blocked by reviewed routing. Use ${REVIEWED_TOOL}; no child was started.`;
   }
   async run(raw: Record<string,unknown>, exec: ToolRunContext, toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL = REVIEWED_TOOL) {
+    let stage = 'Routing setup';
+    try {
+      const value = await this.prepareAndSubmit(raw, exec, toolName, label => {stage=label;});
+      const executionId = value.activation.executionId;
+      this.outerReceipts.set(exec, {name:value.name,...(typeof executionId==='string' ? {executionId} : {})});
+      return value;
+    } catch (error) {
+      // submitDelegation owns all errors from the submission boundary onward; the rest occurred in preparation.
+      const receipt = error instanceof DispatchReceiptError ? error : receiptError('not_started',
+        error instanceof PreparationRefused ? error.message : `${stage} failed${safeChange(error)==='INVALID_MODEL_SELECTION_SETTINGS' ? ' [INVALID_MODEL_SELECTION_SETTINGS]' : ''}.`, {cause:error});
+      this.outerReceipts.set(exec, receipt);
+      throw receipt;
+    }
+  }
+  private async prepareAndSubmit(raw: Record<string,unknown>, exec: ToolRunContext, toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL, setStage:(label:string)=>void) {
     const agent = exec.agent;
-    if (!agent || !this.access.root(agent)) throw new Error('Reviewed delegation requires the live root assistant');
+    if (!agent || !this.access.root(agent)) throw new PreparationRefused('Reviewed delegation requires the live root assistant');
     const signal = AbortSignal.any([exec.signal, this.lifetime.signal]);
     const preparationWindow = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     let prepareSignal = preparationWindow();
     prepareSignal.throwIfAborted();
     const initial = resolveActiveRegistry(this.access.config());
     const {reviewed,smart} = initial.config;
-    if (toolName === SMART_TOOL ? !smart : !reviewed) throw new Error('Selected routing mode is not enabled');
+    if (toolName === SMART_TOOL ? !smart : !reviewed) throw new PreparationRefused('Selected routing mode is not enabled');
     const policy = reviewed ?? { priority: initial.config.preference ?? 'balanced' };
     const reviewer = reviewed?.reviewer ?? smart?.reviewer;
     const rank: typeof rankCandidates = smart ? rankSmartCandidates : rankCandidates;
     const {workload,depth,focus,image,minContextTokens,requestedTarget,...fields} = raw;
+    setStage('Validating requestedTarget');
     const requested = requestedTarget === undefined ? undefined
       : smart ? parseSmartRequestedTarget(requestedTarget) : requestedTargetSchema.parse(requestedTarget);
+    setStage('Validating scenario attributes');
     const scenario = scenarioSchema.parse({workload,depth,focus,image,minContextTokens});
-    const args = fields as unknown as DelegateArgs; validateDelegateArgs(args);
-    const cat = initial.byId.get(args.category); if (!cat) throw new Error('Inactive or unknown task category');
+    const args = fields as unknown as DelegateArgs;
+    // This local validator reports field names/rules, never prompt or description values.
+    try { validateDelegateArgs(args); }
+    catch (error) { throw new PreparationRefused(error instanceof Error ? error.message : 'Invalid delegation arguments',{cause:error}); }
+    setStage('Routing preflight');
+    const cat = initial.byId.get(args.category); if (!cat) throw new PreparationRefused('Inactive or unknown task category');
     const category = cat.origin === 'builtin' ? cat.id : 'custom';
     const smartFixed = !!smart && cat.bindingSource === 'category';
     if (smart && !smartFixed && !reviewer) throw smartNominationError('A reviewer model is required when smart routing is enabled.');
     const parent = parentAgentOptionsForDelegation(agent), parentSelection = JSON.stringify([parent.provider,parent.model,parent.reasoningEffort,agent.model?.current()]);
     const team = this.access.teamLead(agent), epoch = this.generation;
+    const taskId = args.taskId === undefined ? undefined : TeamTaskId(args.taskId);
+    if (taskId !== undefined && !team) throw new PreparationRefused('taskId requires an enabled native Team. No child was started.');
     const adapterEpoch = this.adapterGeneration;
     const relevant = new Set<string>();
     const step = exec.toolStep;
     const initialRoot = this.coverage.auditedRoot?.(agent);
     if (!step || step.agent !== agent || !exec.definition
-        || exec.definition !== this.registry.get(toolName, agent)) throw new Error('Managed routing requires the original declared tool step');
+        || exec.definition !== this.registry.get(toolName, agent)) throw new PreparationRefused('Managed routing requires the original declared tool step');
     const isDeclared = (def: ToolDefinition) => initialRoot?.kind === 'ptc'
       ? initialRoot.root.declaredBy(step) && lookupPtcBinding(initialRoot.root, def.name, agent, step) === def
       : step.declares(def);
     const liveTool = (name: string) => initialRoot?.kind === 'ptc'
       ? lookupPtcBinding(initialRoot.root, name, agent)
       : this.ctx.tools.get(name, agent);
-    if (!isDeclared(exec.definition)) throw new Error('Managed routing requires the original declared tool step');
+    if (!isDeclared(exec.definition)) throw new PreparationRefused('Managed routing requires the original declared tool step');
     if (initialRoot?.kind === 'native') {
       const boundary = this.ctx.agents.turnBoundaryOf(agent.session);
       const owner = boundary.openTurnStartSeq === null ? null : this.nativeOuterCalls.get(agent.session);
@@ -622,9 +708,9 @@ export class ReviewedDispatcher {
     const backend = this.ctx.subagents.getProvider('spawn');
     const targetName = team ? 'team_route_delegate' : 'subagent';
     const definition = liveTool(targetName);
-    if (!definition || !isDeclared(definition)) throw new Error('Delegation target missing from the original tool step');
+    if (!definition || !isDeclared(definition)) throw new PreparationRefused('Delegation target missing from the original tool step');
     const selectedParent = agent.model?.current()?.provider ?? parent.provider;
-    if (!selectedParent) throw new Error('Parent model is unknown');
+    if (!selectedParent) throw new PreparationRefused('Parent model is unknown');
     // During nomination only providers whose catalogs were actually probed
     // can invalidate its evidence. Reviewer and final tuple have separate cuts.
     let catalogEpoch = epoch;
@@ -654,7 +740,7 @@ export class ReviewedDispatcher {
       }
       const currentRoot = this.coverage.auditedRoot?.(agent);
       if (!smart && currentRoot?.kind === 'ptc') {
-        throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.');
+        throw new PreparationRefused('Reviewed routing requires an audited alpha.3 native tool registry.');
       }
       if (currentRoot?.kind !== initialRoot?.kind || currentRoot?.root !== initialRoot?.root) {
         throw new DispatchChanged('registry_changed');
@@ -684,6 +770,15 @@ export class ReviewedDispatcher {
       } };
     };
     check();
+    // Do not pay for model review to discover the task already has an owner. Pin
+    // the original brief across review/approval; the Team body still checks all
+    // current blockers and reserves an attempt immediately before native spawn.
+    const taskRevision = taskId === undefined ? undefined : this.access.checkTeamTask(agent, taskId);
+    const checkTaskRevision = () => {
+      if (taskId !== undefined && this.ctx.agentTeams.getTask(agent, taskId).revision !== taskRevision) {
+        throw new DispatchChanged('team_task_changed', 'Read the current Team task before dispatching its changed brief');
+      }
+    };
     // Mode A coexistence: when smart routing is enabled and a category declares an explicit
     // per-category fixed preference, honor that fixed preference directly without pool/reviewer override.
     if (smartFixed) {
@@ -716,6 +811,7 @@ export class ReviewedDispatcher {
         try { assertFixedAuth(); } catch { throw new DispatchChanged('authorization_changed'); }
       };
       const verifyFixedTarget = async (activeSignal = prepareSignal) => {
+        setStage('Fixed target preflight');
         catalogEpoch = this.generation;
         const fixedCatalog = await bounded(activeSignal, this.ctx.llm.listModels(effectiveTarget.provider));
         if (!fixedCatalog.some(m => m.id === effectiveTarget.model)) throw new DispatchChanged('target_not_listed', 'The fixed preference model is not advertised by its provider');
@@ -734,22 +830,23 @@ export class ReviewedDispatcher {
         await verifyFixedTarget();
       }
       if (requested) {
+        setStage('One-time target confirmation');
         const approval = this.ctx.get('approval');
-        if (!approval) throw new Error('One-time target requires host confirmation; no approval service is available');
+        if (!approval) throw new PreparationRefused('One-time target requires host confirmation; no approval service is available');
         const tuple = JSON.stringify([requested.provider, requested.model, requested.reasoningEffort]);
         const reason = `Use ${tuple} for this ${args.category} delegation (${scenario.workload}/${scenario.depth}) only? This does not change model grants or saved routes.`;
         const outcome = await bounded(signal, approval.request({
           agent, toolName, callId: exec.callId, reason,
           displayReason: { en: reason, 'zh-CN': `仅本次为 ${args.category}（${scenario.workload}/${scenario.depth}）使用 ${tuple}？不会更改模型授权或保存的路由。` }, signal,
         }));
-        if (outcome !== 'allowed-once') throw new Error('One-time target was not confirmed; no review, delegation or fallback was started');
+        if (outcome !== 'allowed-once') throw new PreparationRefused('One-time target was not confirmed; no review, delegation or fallback was started');
         prepareSignal = preparationWindow();
         if (catalogChanged(fixedProviders)) {
           check(null);
           await verifyFixedTarget();
         }
       }
-      const checkFixedFinal = () => { check(fixedProviders); checkFixedAuth(); };
+      const checkFixedFinal = () => { check(fixedProviders); checkFixedAuth(); checkTaskRevision(); };
       prepareSignal.throwIfAborted();
       checkFixedFinal();
       const selectedTuple = JSON.stringify([effectiveTarget.provider, effectiveTarget.model, effectiveTarget.reasoningEffort ?? null]);
@@ -765,7 +862,7 @@ export class ReviewedDispatcher {
         provider: effectiveTarget.provider, model: effectiveTarget.model,
         ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),
       });
-      return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, effectiveTarget, checkFixedFinal, review,
+      return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, args.category, effectiveTarget, checkFixedFinal, review,
         catalogVerification(effectiveTarget.provider, checkFixedAuth, verifyFixedTarget));
     }
     // The migration overlay is local to reviewed dispatch. The stored default/category binding stays untouched.
@@ -783,6 +880,7 @@ export class ReviewedDispatcher {
       try { assertAuthorizedRoute(grants,parent,card); return true; } catch { return false; }
     };
     const nominate = async () => {
+      setStage('Candidate qualification');
       const grants = this.access.grants(agent);
       const pool: ModelEvidence[] = [];
       const capabilities = new Map<string,LiveCapability>();
@@ -853,36 +951,38 @@ export class ReviewedDispatcher {
         : 'The one-time target is not in the qualified group for this task.';
       throw smartNominationError(reason);
     }
-    if (!ranked.length) throw new Error('No qualified exact model/effort candidate (candidate selection, evidence, authorization, lock, catalog, hard limits or retirement); no review or delegation was started. Do not substitute another target for a request.');
+    if (!ranked.length) throw new PreparationRefused('No qualified exact model/effort candidate (candidate selection, evidence, authorization, lock, catalog, hard limits or retirement); no review or delegation was started. Do not substitute another target for a request.');
     const confirmedGrants = this.access.grants(agent);
-    if (ranked.some(c => !canUse(c.card, confirmedGrants))) throw new Error('Candidate authorization changed during nomination');
+    if (ranked.some(c => !canUse(c.card, confirmedGrants))) throw new PreparationRefused('Candidate authorization changed during nomination');
     if (requested) {
       // Ask inside the handler, not a pre-execute waterfall another listener can short-circuit. Never infer consent from tool arguments or transcript text.
+      setStage('One-time target confirmation');
       const approval = this.ctx.get('approval');
-      if (!approval) throw new Error('One-time target requires host confirmation; no approval service is available');
+      if (!approval) throw new PreparationRefused('One-time target requires host confirmation; no approval service is available');
       const tuple = JSON.stringify([requested.provider, requested.model, requested.reasoningEffort]);
       const reason = `Use ${tuple} for this ${args.category} delegation (${scenario.workload}/${scenario.depth}) only? This does not change model grants or saved routes.`;
       const outcome = await bounded(signal, approval.request({agent,toolName,callId:exec.callId,reason,
         displayReason:{en:reason,'zh-CN':`仅本次为 ${args.category}（${scenario.workload}/${scenario.depth}）使用 ${tuple}？不会更改模型授权或保存的路由。`},signal}));
-      if (outcome !== 'allowed-once') throw new Error('One-time target was not confirmed; no review, delegation or fallback was started');
+      if (outcome !== 'allowed-once') throw new PreparationRefused('One-time target was not confirmed; no review, delegation or fallback was started');
       // Human reading time is not API preparation time. Revalidate the live scope after the wait and again before submission.
       prepareSignal = preparationWindow();
       await recheckNomination();
       check();
       ranked = nomination.ranked;
-      if (!ranked.length || !canUse(ranked[0]!.card,this.access.grants(agent))) throw new Error('Requested child eligibility or authorization changed before review');
+      if (!ranked.length || !canUse(ranked[0]!.card,this.access.grants(agent))) throw new PreparationRefused('Requested child eligibility or authorization changed before review');
     }
     let candidate = ranked[0]!;
     let verdict: ReturnType<typeof checkedVerdict>['verdict'] | { decision: 'not-configured' } = {decision:'not-configured'};
     if (reviewer) {
-      if (ranked.length > 99) throw new Error('Reviewer shortlist exceeds its bounded vocabulary; narrow the candidate list');
-      if (this.cards.some(c=>c.retired && c.provider===reviewer.provider && c.model===reviewer.model)) throw new Error('Reviewer model is retired; no delegation was started');
+      setStage('Reviewer preparation');
+      if (ranked.length > 99) throw new PreparationRefused('Reviewer shortlist exceeds its bounded vocabulary; narrow the candidate list');
+      if (this.cards.some(c=>c.retired && c.provider===reviewer.provider && c.model===reviewer.model)) throw new PreparationRefused('Reviewer model is retired; no delegation was started');
       this.coverage.assertReviewer(reviewer.provider);
       const reviewerProviders = scopedCatalog ? [reviewer.provider] : relevant;
       const prepareReviewer = async () => {
         if (scopedCatalog) catalogEpoch = this.generation;
         const reviewers = await bounded(prepareSignal,this.ctx.llm.listModels(reviewer.provider));
-        if (!reviewers.some(m=>m.id===reviewer.model)) throw new Error('Authorized reviewer is absent from its provider catalog');
+        if (!reviewers.some(m=>m.id===reviewer.model)) throw new PreparationRefused('Authorized reviewer is absent from its provider catalog');
         return bounded(prepareSignal,this.ctx.llm.prepareCall({provider:reviewer.provider,model:reviewer.model,maxTokens:reviewMaxTokens},prepareSignal));
       };
       let call = await prepareReviewer();
@@ -892,9 +992,10 @@ export class ReviewedDispatcher {
       }
       check(reviewerProviders); this.coverage.assertReviewer(reviewer.provider); prepareSignal.throwIfAborted();
       if (call.config.provider!==reviewer.provider || call.config.model!==reviewer.model || call.config.maxTokens!==reviewMaxTokens || call.config.stop!==undefined)
-        throw new Error('Prepared reviewer route or response controls differ from the authorized request');
+        throw new PreparationRefused('Prepared reviewer route or response controls differ from the authorized request');
       const reviewGrants = this.access.grants(agent);
-      if (ranked.some(c=>!canUse(c.card,reviewGrants))) throw new Error('Candidate authorization changed before review');
+      if (ranked.some(c=>!canUse(c.card,reviewGrants))) throw new PreparationRefused('Candidate authorization changed before review');
+      setStage('Reviewer stream');
       const stream = call.stream(reviewRequest(call.config,reviewerPayload(ranked,category,scenario,policy.priority),prepareSignal));
       const text = await bounded(prepareSignal,reviewText(stream,prepareSignal));
       ({candidate,verdict} = checkedVerdict(text,ranked,category,scenario));
@@ -906,14 +1007,15 @@ export class ReviewedDispatcher {
       if (reviewer) this.coverage.assertReviewer(reviewer.provider);
       if (!canUse(card,this.access.grants(agent))) throw new DispatchChanged('authorization_changed');
     };
-    const checkFinal = () => { check(finalProviders); checkSelectedAuth(); };
+    const checkFinal = () => { check(finalProviders); checkSelectedAuth(); checkTaskRevision(); };
     const verifyFinalTarget = async (activeSignal = prepareSignal) => {
+      setStage('Selected target preflight');
       if (scopedCatalog) catalogEpoch = this.generation;
       const finalCatalog = await bounded(activeSignal,this.ctx.llm.listModels(card.provider));
       if (!finalCatalog.some(m=>m.id===card.model)) throw new DispatchChanged('target_not_listed', 'Selected child is no longer advertised');
       const finalInfo=await bounded(activeSignal,this.ctx.llm.resolveModelInfo(card.provider,card.model,activeSignal));
       if (needsDefaultEffort && finalInfo.reasoning?.defaultEffort!==card.effort)
-        throw new Error('The explicit model default effort is unknown or changed; no delegation was started');
+        throw new PreparationRefused('The explicit model default effort is unknown or changed; no delegation was started');
       const finalCaps=new Map([[tupleKey(card),{efforts:finalInfo.reasoning?.efforts.map(e=>String(e.id))??[],image:finalInfo.inputModalities?.includes('image')===true,contextTokens:finalInfo.context?.contextWindow??null}]]);
       if (!rank([card],finalCaps,policy,category,scenario).length) throw new DispatchChanged('target_capabilities_changed', 'Selected child capabilities changed before submission');
       const resolved = await bounded(activeSignal,this.ctx.llm.resolveCallConfig({provider:card.provider,model:card.model,reasoningEffort:ReasoningEffortId(card.effort)},activeSignal));
@@ -940,7 +1042,7 @@ export class ReviewedDispatcher {
     const name = team ? 'team_route_delegate' : 'subagent';
     const body = JSON.stringify(team ? args : {prompt:buildCategoryPrompt(cat,args.prompt),description:args.description,
       ...(args.name===undefined?{}:{name:args.name}),provider:card.provider,model:card.model,reasoning_effort:card.effort});
-    return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, target, checkFinal, review,
+    return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, args.category, target, checkFinal, review,
       scopedCatalog ? catalogVerification(card.provider, checkSelectedAuth, verifyFinalTarget) : undefined);
   }
 }

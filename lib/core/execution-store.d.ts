@@ -38,6 +38,11 @@ declare const recordSchema: z.ZodObject<{
     name: z.ZodOptional<z.ZodString>;
     stopReason: z.ZodOptional<z.ZodString>;
     diagnostic: z.ZodOptional<z.ZodString>;
+    task: z.ZodOptional<z.ZodObject<{
+        id: z.ZodString & z.ZodType<string, string, z.core.$ZodTypeInternals<string, string>>;
+        revision: z.ZodNumber;
+        writeScopes: z.ZodArray<z.ZodString>;
+    }, z.core.$strict>>;
 }, z.core.$strict>;
 export type ExecutionRecord = z.infer<typeof recordSchema>;
 export type ExecutionState = ExecutionRecord['state'];
@@ -50,9 +55,39 @@ export declare class ExecutionStore {
     private path;
     private atomic;
     private records;
+    private visible;
+    listLinked(teamId: string): {
+        id: string;
+        categoryId: string;
+        categoryNameAtStart: string;
+        categoryOrigin: "custom" | "builtin";
+        source: "default" | "category" | "automatic-pool" | "smart-pool";
+        policyDigest: string;
+        target: {
+            mode: "inherit";
+        } | {
+            mode: "explicit";
+            provider: string;
+            model: string;
+            reasoningEffort?: string;
+        };
+        state: "running" | "unknown" | "preparing" | "completed" | "failed" | "cancelling" | "cancelled";
+        createdAt: string;
+        updatedAt: string;
+        ownerProcess?: string | undefined;
+        childId?: string | undefined;
+        name?: string | undefined;
+        stopReason?: string | undefined;
+        diagnostic?: string | undefined;
+        task?: {
+            id: string;
+            revision: number;
+            writeScopes: string[];
+        } | undefined;
+    }[];
     list(teamId: string): ExecutionRecord[];
     private commit;
-    begin(teamId: string, input: Pick<ExecutionRecord, 'categoryId' | 'categoryNameAtStart' | 'categoryOrigin' | 'source' | 'target' | 'policyDigest'>, limit: number): ExecutionRecord;
+    begin(teamId: string, input: Pick<ExecutionRecord, 'categoryId' | 'categoryNameAtStart' | 'categoryOrigin' | 'source' | 'target' | 'policyDigest' | 'task'>, limit: number): ExecutionRecord;
     update(teamId: string, id: string, patch: Partial<Pick<ExecutionRecord, 'state' | 'childId' | 'name' | 'stopReason' | 'diagnostic'>>, limit: number): void;
 }
 export {};

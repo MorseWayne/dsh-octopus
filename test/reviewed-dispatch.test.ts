@@ -11,6 +11,7 @@ import * as router from '../src/index.ts';
 import { bounded, NativeOuterStep, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import {alpha3Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
 import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
+import {ExecutionStore} from '../src/core/execution-store.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
 const card={...MODEL_EVIDENCE[0]!,provider:'offline',model:'fast'};
 async function fixture(team:boolean, candidates=[card], grants=['fast'], parentEffort?: string) {
@@ -39,7 +40,12 @@ for(const team of [false,true]) it(`runs an actual reviewed ${team?'Team':'ordin
  try {
   assert.throws(()=>alpha3Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
   const denied=await exec('subagent',{prompt:'TASK_SENTINEL',description:'work'}); assert.equal(denied.isError,true);
-  const result=await review('checked'); assert.equal(result.isError,false,JSON.stringify(result));
+   const result=await review('checked'); assert.equal(result.isError,false,JSON.stringify(result));
+   const shown=JSON.parse(result.content[0]!.text);
+   assert.equal(shown.status,'accepted'); assert.equal(shown.name,'checked'); assert.match(shown.nextAction,/end the turn/);
+   assert.equal(shown.executionId,team ? result.value.activation.executionId : undefined);
+   assert.doesNotMatch(JSON.stringify(shown),/review|nomination|evidenceVersion|TASK_SENTINEL/);
+   assert.equal(result.meta.review.decision.decision,'approve','full audit retained outside model-facing content');
   const calls=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(calls.length,1);assert.equal(calls[0]!.sessionId,undefined);assert.deepEqual(calls[0]!.tools,[]);
   assert.doesNotMatch(JSON.stringify(calls[0]!.messages),/TASK_SENTINEL|SECRET_LABEL/);
   assert.equal(h.created.length,2);if(team)assert.equal((await h.status(root)).executions.length,1);
@@ -48,7 +54,7 @@ for(const team of [false,true]) it(`runs an actual reviewed ${team?'Team':'ordin
 for(const team of [false,true]) it(`review approval cannot override an independently denied ${team?'Team':'ordinary'} native tool`,async()=>{
  const {h,review}=await fixture(team);try {
   h.ctx.tools.guard(exec=>exec.name===(team?'team_route_delegate':'subagent')?'separate host approval denied':undefined);
-  const denied=await review('denied');assert.equal(denied.isError,true);assert.equal(h.created.length,1);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
+   const denied=await review('denied');assert.equal(denied.isError,true);assert.match(denied.error.message,/^not_started:.*correct the blocker/);assert.equal(h.created.length,1);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
  }finally{await h.close();}
 });
 it('abstention, unsound output, unknown reviewer, missing consent and late policy changes never submit',async()=>{
@@ -215,7 +221,7 @@ it('two parallel approvals stay call-bound; no replay on a native post-admission
   assert.equal(h.created.length,3);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,2);
   const start=h.ctx.subagents.startActivation.bind(h.ctx.subagents);let accepted=0;
   h.ctx.subagents.startActivation=async(...args)=>{const result=await start(...args);accepted++;throw new Error('publication error');};
-  const unknown=await review('uncertain');assert.equal(unknown.isError,true);assert.match(JSON.stringify(unknown),/unconfirmed/);assert.equal(accepted,1);assert.equal(h.created.length,4);
+   const unknown=await review('uncertain');assert.equal(unknown.isError,true);assert.match(unknown.error.message,/^unconfirmed:.*Do not resubmit/);assert.equal(accepted,1);assert.equal(h.created.length,4);
  }finally{await h.close();}
 });
 it('guards a fresh supported parent at stream submission and refuses a generation replaced after pre-step',async()=>{
@@ -374,8 +380,74 @@ for (const receipt of ['matching','wrong','missing'] as const) {
     });
     const result=await review('partial');
     assert.equal(result.isError,true);
-    assert.match(result.error.message,receipt==='matching'?/accepted, but the tool batch failed/:/unconfirmed.*batch failed/);
+    assert.match(result.error.message,receipt==='matching'?/^accepted_with_error \(child=partial\).*accepted, but the tool batch failed/:/^unconfirmed.*batch failed/);
+    assert.match(result.error.message,/Do not resubmit/);
     assert.equal(submitted,1);
     assert.equal(h.created.length,2);
   });
 }
+
+for (const team of [false,true]) for (const outer of [false,true]) it(`retains acknowledged ${team?'Team':'ordinary'} child and host error on ${outer?'outer':'inner'} postprocessing failure`,async t=>{
+  const {h,review}=await fixture(team); t.after(()=>h.close());
+  const scope=outer ? REVIEWED_TOOL : team ? 'team_route_delegate' : 'subagent';
+  h.ctx.on('tools/post-execute',(exec,_res,next)=>exec.name===scope
+    ? Promise.resolve({kind:'block',feedback:[{type:'text',text:'fixture host block'}],info:{name:'PostError',code:'POST_BLOCK'}}) : next());
+  const name=outer?'outer-failed':'inner-failed';
+  const result=await review(name); assert.equal(result.isError,true);
+  const content=result.content.map(b=>b.text).join(' ');
+  assert.match(content,/accepted_with_error/); assert.ok(content.includes(name)); assert.match(content,/Do not resubmit/);
+  if (team) assert.match(content,/executionId=/);
+  if (outer) {
+    assert.equal(result.error.message,'fixture host block'); assert.equal(result.error.info.code,'POST_BLOCK');
+    assert.match(content,/fixture host block/);
+  }
+  assert.equal(h.created.length,2,'exactly one child; no replay');
+});
+
+it('carries the witnessed Team activation across a flattened inner audit failure',async t=>{
+  const {h,review}=await fixture(true); t.after(()=>h.close());
+  const update=ExecutionStore.prototype.update;
+  const failRecord=t.mock.method(ExecutionStore.prototype,'update',function(this:ExecutionStore,...args:Parameters<typeof update>){
+    if(args[2].state==='running') throw Error('PRIVATE_FS_PATH');
+    return update.apply(this,args);
+  });
+  const known=await review('record-failed');failRecord.mock.restore();
+  assert.equal(known.isError,true);assert.match(known.error.message,/^accepted_with_error \(child=record-failed, executionId=.*Audit write failed/);
+  assert.match(known.error.message,/teardown finished.*Do not resubmit/);
+  assert.doesNotMatch(JSON.stringify(known),/PRIVATE_FS_PATH/);
+  assert.equal(h.created.length,2);
+});
+
+it('keeps the Team attempt ID on an unconfirmed inner startup',async t=>{
+  const {h,review,root}=await fixture(true); t.after(()=>h.close());
+  const start=h.ctx.subagents.startActivation.bind(h.ctx.subagents);
+  let admitted:Awaited<ReturnType<typeof start>>|undefined;
+  const startup=t.mock.method(h.ctx.subagents,'startActivation',async(...args:Parameters<typeof start>)=>{
+    admitted=await start(...args);throw Error('PRIVATE_START_ERROR');
+  });
+  try {
+    const uncertain=await review('no-ack'); assert.equal(uncertain.isError,true);
+    assert.match(uncertain.error.message,/^unconfirmed \(executionId=.*Do not resubmit/);
+    assert.doesNotMatch(JSON.stringify(uncertain),/no child was started|PRIVATE_START_ERROR/);
+    assert.equal(startup.mock.callCount(),1);assert.equal(h.created.length,2);
+    assert.ok((await h.status(root)).executions.some(row=>row.state==='unknown'));
+  } finally {startup.mock.restore(); await admitted?.dispose();}
+});
+
+for (const change of ['executionId','taskId','taskRevision','native'] as const) it(`rejects same-name activation rewritten at ${change} after execution`,async t=>{
+  const team=change!=='native';
+  const {h,root,exec}=await fixture(team); t.after(()=>h.close());
+  const task=team ? await h.ctx.agentTeams.createTask(root,{subject:'Bound task',description:'Verify exactly this item'}) : undefined;
+  const inner=team?'team_route_delegate':'subagent';
+  h.ctx.on('tools/post-execute',(e,r,next)=>e.name===inner && !r.isError
+    ? Promise.resolve({kind:'accept',value:{...r.value,...(team ? {[change]:change==='taskRevision'?424242:'forged-id'} : {executionId:'forged-id',taskId:'forged-task'})}}) : next());
+  const result=await exec(REVIEWED_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'Bounded change',description:'Validate activation',name:'real-child',...(task?{taskId:task.id}:{})});
+  assert.equal(result.isError,true);assert.match(result.error.message,/^accepted_with_error \(child=real-child/);
+  assert.match(result.error.message,team ? /inconsistent.*Do not resubmit/ : /INVALID_TOOL_OUTPUT.*Do not resubmit/);
+  assert.doesNotMatch(JSON.stringify(result),/forged-|424242/);
+  if (task) {
+    const records=(await h.status(root)).executions;assert.equal(records.length,1);
+    assert.ok(result.error.message.includes(`executionId=${records[0]!.id}`));assert.ok(result.error.message.includes(`taskId=${task.id}`));
+  } else assert.doesNotMatch(result.error.message,/executionId=|taskId=/);
+  assert.equal(h.created.length,2);
+});
