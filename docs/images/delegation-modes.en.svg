@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 348" width="1120" height="348" role="img" aria-label="Comparison of three delegation modes: Passive, Specialist-first, Orchestrator">
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="1118" height="346" rx="18" fill="#F8FAFC" stroke="#DCE5F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <text x="36" y="40" fill="#0F172A" font-size="17.5" font-weight="700">3 Delegation Modes: From Passive Routing to Lead Orchestrator</text>
+    <rect x="860" y="19" width="224" height="26" rx="13" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="972" y="36" text-anchor="middle" fill="#475569" font-size="11.2" font-weight="600">Switch anytime at top of Settings</text>
+  </g>
+
+  <!-- Card 1: Passive -->
+  <g transform="translate(36, 64)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="332" height="218" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <rect x="20" y="18" width="64" height="22" rx="6" fill="#F1F5F9"/>
+    <text x="52" y="33" text-anchor="middle" fill="#475569" font-size="11" font-weight="700">Default</text>
+    <text x="312" y="33" text-anchor="end" fill="#64748B" font-size="11.5" font-family="'SFMono-Regular', Consolas, monospace">passive</text>
+
+    <text x="20" y="68" fill="#0F172A" font-size="18.5" font-weight="800">Passive Routing</text>
+    <rect x="20" y="80" width="90" height="6" rx="3" fill="#547DAE"/>
+    <rect x="116" y="80" width="90" height="6" rx="3" fill="#E2E8F0"/>
+    <rect x="212" y="80" width="90" height="6" rx="3" fill="#E2E8F0"/>
+
+    <text x="20" y="114" fill="#0F172A" font-size="12.8" font-weight="700">Zero nudges, no turn reminders</text>
+    <text x="20" y="138" fill="#475569" font-size="12">Only applies the routing table when the</text>
+    <text x="20" y="157" fill="#475569" font-size="12">lead decides to spawn a subagent itself.</text>
+
+    <rect x="20" y="174" width="292" height="28" rx="7" fill="#F8FAFC"/>
+    <text x="32" y="192.5" fill="#475569" font-size="11.2"><tspan font-weight="700" fill="#334155">Best for:</tspan> first-time setup &amp; quiet sessions</text>
+  </g>
+
+  <!-- Card 2: Specialist-first (Highlighted) -->
+  <g transform="translate(394, 64)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="332" height="218" rx="14" fill="#FFFFFF" stroke="#3B8276" stroke-width="2"/>
+    <rect x="20" y="18" width="96" height="22" rx="6" fill="#E6F4F1"/>
+    <text x="68" y="33" text-anchor="middle" fill="#1F5E54" font-size="11" font-weight="700">Recommended</text>
+    <text x="312" y="33" text-anchor="end" fill="#2E7D6F" font-size="11.5" font-family="'SFMono-Regular', Consolas, monospace">specialist-first</text>
+
+    <text x="20" y="68" fill="#0F172A" font-size="18.5" font-weight="800">Specialist-First</text>
+    <rect x="20" y="80" width="90" height="6" rx="3" fill="#3B8276"/>
+    <rect x="116" y="80" width="90" height="6" rx="3" fill="#3B8276"/>
+    <rect x="212" y="80" width="90" height="6" rx="3" fill="#E2E8F0"/>
+
+    <text x="20" y="114" fill="#0F172A" font-size="12.8" font-weight="700">Delegate real work, answer fast</text>
+    <text x="20" y="138" fill="#475569" font-size="12">Routes substantive specialist tasks to</text>
+    <text x="20" y="157" fill="#475569" font-size="12">better models; handles small Q&amp;A directly.</text>
+
+    <rect x="20" y="174" width="292" height="28" rx="7" fill="#ECF7F4"/>
+    <text x="32" y="192.5" fill="#1F5E54" font-size="11.2"><tspan font-weight="700">Best for:</tspan> daily multi-model engineering</text>
+  </g>
+
+  <!-- Card 3: Orchestrator -->
+  <g transform="translate(752, 64)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="332" height="218" rx="14" fill="#FFFFFF" stroke="#7889B6" stroke-width="1.6"/>
+    <rect x="20" y="18" width="98" height="22" rx="6" fill="#EEF0FA"/>
+    <text x="69" y="33" text-anchor="middle" fill="#495A8A" font-size="11" font-weight="700">Strict Split</text>
+    <text x="312" y="33" text-anchor="end" fill="#58699B" font-size="11.5" font-family="'SFMono-Regular', Consolas, monospace">orchestrator</text>
+
+    <text x="20" y="68" fill="#0F172A" font-size="18.5" font-weight="800">Orchestrator</text>
+    <rect x="20" y="80" width="90" height="6" rx="3" fill="#58699B"/>
+    <rect x="116" y="80" width="90" height="6" rx="3" fill="#58699B"/>
+    <rect x="212" y="80" width="90" height="6" rx="3" fill="#58699B"/>
+
+    <text x="20" y="114" fill="#0F172A" font-size="12.8" font-weight="700">Lead scopes, splits &amp; verifies</text>
+    <text x="20" y="138" fill="#475569" font-size="12">Matching substantive work goes to</text>
+    <text x="20" y="157" fill="#475569" font-size="12">specialists. Never switches lead model.</text>
+
+    <rect x="20" y="174" width="292" height="28" rx="7" fill="#F2F3FA"/>
+    <text x="32" y="192.5" fill="#3E4D7A" font-size="11.2"><tspan font-weight="700">Best for:</tspan> large projects &amp; strict division</text>
+  </g>
+
+  <!-- Footer Note -->
+  <g transform="translate(36, 296)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="1048" height="34" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="524" y="21.5" text-anchor="middle" fill="#475569" font-size="11.8">Note: Proactive modes inject compact reminders only in the root session (same-model merged, refreshed every 6 user turns) and always honor direct user requests.</text>
+  </g>
+</svg>

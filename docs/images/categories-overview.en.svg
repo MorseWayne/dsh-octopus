@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 674" width="1120" height="674" role="img" aria-label="Overview of 13 built-in categories and 4 custom category templates">
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="1118" height="672" rx="18" fill="#F8FAFC" stroke="#DCE5F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <text x="36" y="40" fill="#0F172A" font-size="17.5" font-weight="700">Task Taxonomy: 13 Built-In Categories (4 Groups) + Up to 8 Custom</text>
+    <rect x="742" y="19" width="160" height="26" rx="13" fill="#EEF4FB" stroke="#BDD2EC"/>
+    <text x="822" y="36" text-anchor="middle" fill="#2F598A" font-size="11" font-weight="600">Top 7 = Compact preset</text>
+    <rect x="914" y="19" width="170" height="26" rx="13" fill="#E6F4F1" stroke="#A7D8CE"/>
+    <text x="999" y="36" text-anchor="middle" fill="#1F5E54" font-size="11" font-weight="600">Toggle any category on/off</text>
+  </g>
+
+  <!-- Group 1: Product & Engineering (Top Left) -->
+  <g transform="translate(36, 66)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="514" height="206" rx="14" fill="#FFFFFF" stroke="#D5E2F1" stroke-width="1.4"/>
+    <path d="M 14 0 L 500 0 Q 514 0 514 14 L 514 40 L 0 40 L 0 14 Q 0 0 14 0 Z" fill="#EEF4FB"/>
+    <circle cx="22" cy="20" r="5" fill="#3B679E"/>
+    <text x="36" y="25" fill="#1E3A5F" font-size="13.5" font-weight="700">1. Product &amp; Engineering</text>
+    <text x="496" y="25" text-anchor="end" fill="#547DAE" font-size="11" font-weight="600">4 categories · proactive</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(14, 50)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#547DAE" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">visual-engineering</text>
+      <text x="166" y="20.5" fill="#475569" font-size="11.5">UI layout, styling, motion &amp; UX</text>
+      <rect x="430" y="6" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="19.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(14, 88)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#547DAE" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">frontend-engineering</text>
+      <text x="180" y="20.5" fill="#475569" font-size="11.5">Components, state, caching &amp; perf</text>
+    </g>
+    <!-- Row 3 -->
+    <g transform="translate(14, 126)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#547DAE" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">backend-data</text>
+      <text x="122" y="20.5" fill="#475569" font-size="11.5">APIs, persistence, transactions &amp; pipelines</text>
+    </g>
+    <!-- Row 4 -->
+    <g transform="translate(14, 164)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#547DAE" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">deep</text>
+      <text x="64" y="20.5" fill="#475569" font-size="11.5">Cross-module end-to-end engineering delivery</text>
+      <rect x="430" y="6" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="19.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+  </g>
+
+  <!-- Group 2: Quality & Delivery (Top Right) -->
+  <g transform="translate(570, 66)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="514" height="206" rx="14" fill="#FFFFFF" stroke="#CBE5DF" stroke-width="1.4"/>
+    <path d="M 14 0 L 500 0 Q 514 0 514 14 L 514 40 L 0 40 L 0 14 Q 0 0 14 0 Z" fill="#EAF6F3"/>
+    <circle cx="22" cy="20" r="5" fill="#2E7D6F"/>
+    <text x="36" y="25" fill="#174D44" font-size="13.5" font-weight="700">2. Quality &amp; Delivery</text>
+    <text x="496" y="25" text-anchor="end" fill="#2E7D6F" font-size="11" font-weight="600">3 categories · proactive</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(14, 50)">
+      <rect x="0" y="0" width="486" height="34" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="21.5" fill="#2E7D6F" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">debugging</text>
+      <text x="98" y="21.5" fill="#475569" font-size="11.5">Reproduce bugs, prove root cause &amp; fix</text>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(14, 92)">
+      <rect x="0" y="0" width="486" height="34" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="21.5" fill="#2E7D6F" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">code-review</text>
+      <text x="114" y="21.5" fill="#475569" font-size="11.5">Read-only diff review with file:line risks</text>
+    </g>
+    <!-- Row 3 -->
+    <g transform="translate(14, 134)">
+      <rect x="0" y="0" width="486" height="34" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="21.5" fill="#2E7D6F" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">verification-automation</text>
+      <text x="200" y="21.5" fill="#475569" font-size="11.5">Automated tests, CI, build &amp; release</text>
+    </g>
+    <text x="22" y="191" fill="#2E7D6F" font-size="11.2">✦ Every specialist handoff includes concrete acceptance criteria &amp; evidence</text>
+  </g>
+
+  <!-- Group 3: Analysis & Communication (Bottom Left) -->
+  <g transform="translate(36, 288)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="514" height="202" rx="14" fill="#FFFFFF" stroke="#D8DDF0" stroke-width="1.4"/>
+    <path d="M 14 0 L 500 0 Q 514 0 514 14 L 514 40 L 0 40 L 0 14 Q 0 0 14 0 Z" fill="#F2F3FA"/>
+    <circle cx="22" cy="20" r="5" fill="#58699B"/>
+    <text x="36" y="25" fill="#2F3B61" font-size="13.5" font-weight="700">3. Analysis &amp; Communication</text>
+    <text x="496" y="25" text-anchor="end" fill="#58699B" font-size="11" font-weight="600">4 categories · proactive</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(14, 50)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#58699B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">ultrabrain</text>
+      <text x="106" y="20.5" fill="#475569" font-size="11.5">Hard architecture, algorithms &amp; trade-offs</text>
+      <rect x="430" y="6" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="19.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(14, 88)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#58699B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">artistry</text>
+      <text x="92" y="20.5" fill="#475569" font-size="11.5">Distinct creative concepts &amp; ideation</text>
+      <rect x="430" y="6" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="19.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <!-- Row 3 -->
+    <g transform="translate(14, 126)">
+      <rect x="0" y="0" width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#58699B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">writing</text>
+      <text x="86" y="20.5" fill="#475569" font-size="11.5">Reader-facing docs, guides &amp; summaries</text>
+      <rect x="430" y="6" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="19.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <!-- Row 4 -->
+    <g transform="translate(14, 164)">
+      <rect width="486" height="32" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="20.5" fill="#58699B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">scout</text>
+      <text x="72" y="20.5" fill="#475569" font-size="11.5">Read-only evidence gathering &amp; blind spots</text>
+    </g>
+  </g>
+
+  <!-- Group 4: General & Fallback (Bottom Right) -->
+  <g transform="translate(570, 288)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="514" height="202" rx="14" fill="#FFFFFF" stroke="#DCE2EA" stroke-width="1.4"/>
+    <path d="M 14 0 L 500 0 Q 514 0 514 14 L 514 40 L 0 40 L 0 14 Q 0 0 14 0 Z" fill="#F1F5F9"/>
+    <circle cx="22" cy="20" r="5" fill="#64748B"/>
+    <text x="36" y="25" fill="#334155" font-size="13.5" font-weight="700">4. General &amp; Fallback</text>
+    <text x="496" y="25" text-anchor="end" fill="#64748B" font-size="11" font-weight="600">2 categories · on-demand only</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(14, 52)">
+      <rect x="0" y="0" width="486" height="36" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="22.5" fill="#64748B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">quick</text>
+      <text x="72" y="22.5" fill="#475569" font-size="11.5">Small, clear, easy-to-verify edits or lookups</text>
+      <rect x="430" y="8" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="21.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(14, 96)">
+      <rect x="0" y="0" width="486" height="36" rx="8" fill="#F8FAFC"/>
+      <text x="12" y="22.5" fill="#64748B" font-size="11.5" font-weight="700" font-family="'SFMono-Regular', Consolas, monospace">unspecified</text>
+      <text x="114" y="22.5" fill="#475569" font-size="11.5">Last-resort fallback for uncategorized work</text>
+      <rect x="430" y="8" width="48" height="20" rx="5" fill="#DCEBFA"/>
+      <text x="454" y="21.5" text-anchor="middle" fill="#2F598A" font-size="10.5" font-weight="700">Top 7</text>
+    </g>
+    <text x="22" y="151" fill="#64748B" font-size="11.2">✦ Never triggers proactive reminders, keeping trivial questions fast</text>
+  </g>
+
+  <!-- Custom Categories Section -->
+  <g transform="translate(36, 508)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <rect x="0" y="0" width="1048" height="142" rx="14" fill="#FFFFFF" stroke="#9BB7D9" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="20" y="29" fill="#0F172A" font-size="14" font-weight="700">Custom Categories (Up to 8)</text>
+    <text x="234" y="29" fill="#547DAE" font-size="12" font-weight="600">Create from scratch or start from 4 built-in scenario templates</text>
+    <text x="1028" y="29" text-anchor="end" fill="#64748B" font-size="11">Passive by default · history stays readable</text>
+
+    <!-- Template 1 -->
+    <g transform="translate(20, 44)">
+      <rect x="0" y="0" width="242" height="82" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <text x="14" y="24" fill="#0F172A" font-size="13" font-weight="700">Evidence Check</text>
+      <text x="14" y="42" fill="#547DAE" font-size="11" font-family="'SFMono-Regular', Consolas, monospace">custom-evidence-check</text>
+      <text x="14" y="64" fill="#475569" font-size="11">Cross-verify claims with citations</text>
+    </g>
+
+    <!-- Template 2 -->
+    <g transform="translate(275, 44)">
+      <rect x="0" y="0" width="242" height="82" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <text x="14" y="24" fill="#0F172A" font-size="13" font-weight="700">Defensive Security Audit</text>
+      <text x="14" y="42" fill="#2E7D6F" font-size="11" font-family="'SFMono-Regular', Consolas, monospace">custom-security-audit</text>
+      <text x="14" y="64" fill="#475569" font-size="11">Risk locations, scope &amp; mitigations</text>
+    </g>
+
+    <!-- Template 3 -->
+    <g transform="translate(530, 44)">
+      <rect x="0" y="0" width="242" height="82" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <text x="14" y="24" fill="#0F172A" font-size="13" font-weight="700">Data &amp; Model Evaluation</text>
+      <text x="14" y="42" fill="#58699B" font-size="11" font-family="'SFMono-Regular', Consolas, monospace">custom-data-eval</text>
+      <text x="14" y="64" fill="#475569" font-size="11">Benchmarks, bounds &amp; metrics</text>
+    </g>
+
+    <!-- Template 4 -->
+    <g transform="translate(785, 44)">
+      <rect x="0" y="0" width="243" height="82" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <text x="14" y="24" fill="#0F172A" font-size="13" font-weight="700">Safe Behavior Migration</text>
+      <text x="14" y="42" fill="#B47228" font-size="11" font-family="'SFMono-Regular', Consolas, monospace">custom-safe-migration</text>
+      <text x="14" y="64" fill="#475569" font-size="11">Invariants, compatibility &amp; rollback</text>
+    </g>
+  </g>
+</svg>
