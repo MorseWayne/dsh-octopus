@@ -11,7 +11,7 @@ import { ConfigEditor } from '@deepseek-ai/dsh-config-editor';
 import { SettingsForms } from '@deepseek-ai/dsh-settings';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native';
 import { Config, installConfigValidation } from '../src/adapter/dsh/config.ts';
-import { alpha3Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { alpha4Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { assertReviewedReadiness, installReviewedReadiness, needsReviewedReadiness } from '../src/adapter/dsh/reviewed-readiness.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 
@@ -64,11 +64,11 @@ it('rejects unregistered defaults/reviewers and uncovers mislabeled unknown tran
   assert.throws(() => assertReviewedReadiness(h.ctx, reviewed()), /not a verified/);
 });
 
-// The package is optional in a plugin-only checkout; a released alpha.3 DSH installation
+// The package is optional in a plugin-only checkout; a released alpha.4 DSH installation
 // (or its first-party optional adapter installed locally) enables the real transport tests.
 const local = createRequire(import.meta.url);
 const anchor = process.env.DSH_INSTALL_DIR;
-const sources = [local, ...(anchor ? [createRequire(join(anchor, 'package.json'))] : [])];
+const sources = anchor ? [createRequire(join(anchor, 'package.json'))] : [local];
 function makeApiFixture(): object | undefined {
   for (const req of sources) {
     const pkg = '@deepseek-ai/dsh-llm-pi-ai';
@@ -77,14 +77,15 @@ function makeApiFixture(): object | undefined {
       if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
       continue;
     }
-    if (req(manifest).version !== '0.2.3-alpha.3') continue;
+    if (req(manifest).version !== '0.2.3-alpha.4') continue;
     const { PiAiAdapter } = req(pkg);
     return new PiAiAdapter({ profiles() { assert.fail('no profile resolution should run'); } });
   }
   return undefined;
 }
 const api = makeApiFixture();
-const missing = api === undefined ? 'requires the optional first-party alpha.3 Pi adapter; set DSH_INSTALL_DIR to test the deployed runtime' : false;
+if (anchor) assert.ok(api, 'The specified Host must supply its alpha.4 Pi adapter');
+const missing = api === undefined ? 'requires the optional first-party alpha.4 Pi adapter; set DSH_INSTALL_DIR to test the deployed runtime' : false;
 
 it('admits a real API default, reviewer and native root, with a child-only subscription route', { skip: missing }, () => {
   const h = fixture(api!);
@@ -117,7 +118,7 @@ it('rejects mixed or unverifiable roots, including unknown active adapters hidde
 
 it('keeps an unattested subscription registration child-only regardless of its apparent API class', { skip: missing }, () => {
   const h = fixture(api!);
-  const coverage = alpha3Coverage(h.ctx);
+  const coverage = alpha4Coverage(h.ctx);
   for (const candidate of [api!, new Proxy(api!, {})]) {
     h.state.defaultSelection = selection('api');
     h.adapters.set('openai-codex', candidate);
@@ -132,7 +133,7 @@ it('keeps an unattested subscription registration child-only regardless of its a
 
 it('requires a direct live API instance in both roles, not a decorated adapter under another id', { skip: missing }, () => {
   const h = fixture(api!);
-  const coverage = alpha3Coverage(h.ctx);
+  const coverage = alpha4Coverage(h.ctx);
   const former = h.adapters.get('api')!;
   coverage.assertParentTransport('api');
   coverage.assertReviewer('api');
@@ -194,7 +195,7 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   await assert.rejects(save({...dormant,candidatePool:[...dormant.candidatePool,...dormant.candidatePool]}), /duplicate candidate/);
   await assert.rejects(save(automatic), /not a verified/);
   assert.deepEqual(await readFile(patchPath), bytesBefore);
-  // alpha.3 allocates fresh Schemastery node ids on describe(); compare the persisted
+  // alpha.4 allocates fresh Schemastery node ids on describe(); compare the persisted
   // layers, effective runtime form and CAS revision, not transient schema references.
   const unchanged = descriptor();
   assert.equal(unchanged.revision, descriptorBefore.revision);

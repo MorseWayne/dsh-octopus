@@ -13,8 +13,8 @@
 - **草稿与持久化**：`smart` 和 `reviewed` 互斥；已保存的 `reviewed` 不会自动迁移，明确确认切换后也须保存。切入智能选模时未配置的 `candidatePool` 初始化为 `[]`，不会把目录或内置研究资料变成候选；旧明确档位与固定规则仍保留。`smart` 持久值必须有显式候选名单；同一渠道型号按目录实时声明的档位展开，旧明确档位继续限制该条目。在设置页保存修改过的候选名单时，路由设置先写入，再按渠道与型号去重、补齐 DSH 子模型授权；移除候选不撤销授权。加载或预览配置不写授权，裁判同意也不从候选名单推导。
 - **两个保存门槛**：配置表单使用宿主修订号提交一个 `routing` 更新。旧严格策略启用/扩大时仍检查受支持的主模型、裁判、全量 provider 注册与已加载根会话的空闲和执行器；正式写入前拦截。新智能策略不以 profile 混合连接或其他会话的活动状态为门槛；保存智能策略时需要配置裁判；裁判本身的目录与宿主原生 API 接入身份也需核验。旧配置没有裁判仍可加载，但不能发起候选池派单；这不会放宽会话授权。
 - **选模证据**：以精确 `(provider, model, effort)` 求候选名单、会话授权、实时目录/能力、任务条件和离线资料的交集。新智能路径在缺少同口径测量时可使用明确映射的产品能力和任务定性依据，不为缺失测量造分，不把别的渠道或档位的跑分继承过来，也不绕过任务硬限制。样例只用配置与目录做本地提名，不代表真实会话已授权。详见[离线资料说明](<model-evidence.zh-CN.md>)。
-- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 alpha.3 可核实的原生工具注册表与 `spawn` 后端。普通会话按原步骤声明核对 `subagent` 的定义对象。它须由 alpha.3 原生工具实例直接注册在全局或调用 Agent 所属的作用域链中，并启用 `provider: spawn`、`modelSelection: true`。Web 预设可以提供自己的定义，同名替换或其他预设的注册不能作为凭据；Team Lead 走该插件的 `team_route_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
-- **选模复核与 Auto 审批是两件事**：智能候选池的独立裁判只看结构化任务属性与候选证据；固定偏好不需要这次选模复核。启用宿主 Auto 权限时，两条路径都要审核外层请求和实际的内层调用。alpha.3 通过同一根调用下成对的嵌套派发事件核对工具和参数；外层获准不等于内层获准。
+- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 alpha.4 可核实的原生工具注册表与 `spawn` 后端。普通会话按原步骤声明核对 `subagent` 的定义对象。它须由 alpha.4 原生工具实例直接注册在全局或调用 Agent 所属的作用域链中，并启用 `provider: spawn`、`modelSelection: true`。Web 预设可以提供自己的定义，同名替换或其他预设的注册不能作为凭据；Team Lead 走该插件的 `team_route_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
+- **选模复核与 Auto 审批是两件事**：智能候选池的独立裁判只看结构化任务属性与候选证据；固定偏好不需要这次选模复核。启用宿主 Auto 权限时，两条路径都要审核外层请求和实际的内层调用。alpha.4 通过同一根调用下成对的嵌套派发事件核对工具和参数；外层获准不等于内层获准。
 - **提交与拒单**：宿主审批后，智能路径只对发生刷新的目标目录限次重验，不重新选人；授权撤回、目标失效或无法取得稳定结果则不派单。严格复核模式仍拒绝目录代次变化。一次性票据只在匹配调用上消费。拒单区分 `AUTO_REVIEW_FAILED`（审批过程失败）、`AUTO_REVIEW_DENIED`（审批拒绝）、`APPROVAL_*`（人工审批结果）及策略变化；提示 `submission unconfirmed` 时先核查子代理是否已经启动，不自动重试。
 
 ## 托管回执与 Team 任务
@@ -87,7 +87,7 @@ src/
 | T12 | 可选依赖 `systemPrompt.section`（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，有限数值检查，失败回退 `10199`；`interpolate: false`），组装回调的 `modelSelection` 与 `tools.get('subagent', agent)` 选模检查 | runtime.ts | 🟡 | 上游提案 §2 后可简化 |
 | T13 | `tools/pre-execute` 固定规则严格校验；受管根委派不继承旧绑定的校验。 | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
 | T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
-| T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.3 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
+| T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.4 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
 | T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 | T17 | `agentTeams.getTask` 提供当前修订、负责人、依赖是否就绪和写范围警告；这些事实由宿主管理，不从执行历史反推。 | [team-task.ts](<../src/adapter/dsh/team-task.ts>) | 🟢 | — |
 

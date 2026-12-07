@@ -10,14 +10,14 @@ import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deep
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import * as router from '../src/index.ts';
-import { alpha3Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { alpha4Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { REVIEWED_TOOL, SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import type { ModelEvidence } from '../src/core/model-evidence.ts';
 import { OfflineAdapter, safeRouting, text } from './helpers.ts';
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
-const hostOnly = { skip: !hostAnchor && 'Set DSH_INSTALL_DIR to an installed DSH 0.2.3-alpha.3 CLI package directory', timeout: 15_000 };
-const pinnedHost = '0.2.3-alpha.3';
+const hostOnly = { skip: !hostAnchor && 'Set DSH_INSTALL_DIR to an installed DSH 0.2.3-alpha.4 CLI package directory', timeout: 15_000 };
+const pinnedHost = '0.2.3-alpha.4';
 const fixed = { provider: 'offline', model: 'fast', reasoningEffort: 'low' };
 const pooled = { provider: 'offline-pool', model: 'fast', reasoningEffort: 'high' };
 const reviewer = { provider: 'offline', model: 'review', allowScenarioData: true } as const;
@@ -110,7 +110,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
     const pkg = host(name);
     fibers.push(await ctx.plugin(namespace ? pkg : pkg.default, config));
   };
-  await mount('dsh-session');
+  await mount('dsh-session-store');
   await mount('dsh-session-projection');
   await mount('dsh-system-prompt');
   await mount('dsh-tools');
@@ -122,6 +122,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   await mount('dsh-working-directory', { defaultDirectory: directory });
   await mount('dsh-session-persistence-jsonl', { root: join(directory, 'sessions'), compression: 'none' }, true);
   await mount('dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' });
+  await mount('dsh-session-data-persisted');
   await mount('dsh-agent-loop', { agents: [] });
   await mount('dsh-subagent', { maxActiveSubagents: 4, maxDepth: 2 });
   await mount('dsh-subagent-spawn-in-process', { providerName: 'spawn' }, true);
@@ -150,7 +151,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
     routing.builtins.quick = { binding: { mode: 'explicit', ...fixed } };
   }
   fibers.push(await ctx.plugin({ ...router, apply: async (scoped: Context, config: Parameters<typeof router.apply>[1]) => {
-    const coverage = alpha3Coverage(scoped);
+    const coverage = alpha4Coverage(scoped);
     // Attest only the controlled transport for this test. Production registry,
     // native tool identity, spawn provider, and authorization checks stay intact.
     await new router.TeamRouter(scoped, config, { cards: [evidence], coverage: {
@@ -178,7 +179,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
     agentOptions: { provider: reviewer.provider, model: 'strong' } });
   const root = lead.agent;
   assert.equal(ctx.agentTeams.isEnabled(root), team);
-  assert.equal(alpha3Coverage(ctx).auditedRoot?.(root)?.kind, 'native');
+  assert.equal(alpha4Coverage(ctx).auditedRoot?.(root)?.kind, 'native');
   const targetName = team ? 'team_route_delegate' : 'subagent';
   const run = async (name: string, taskId?: string, expectedRouteReviews = route.routeReview ? 1 : 0) => {
     const args = { category: route.category, workload: 'general', depth: 'routine',
@@ -226,7 +227,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
 }
 
 type Run = Awaited<ReturnType<Awaited<ReturnType<typeof installedFixture>>['run']>>;
-// The alpha.3 nested event vocabulary is supplied by the installed host, not a workspace dependency.
+// The alpha.4 nested event vocabulary is supplied by the installed host, not a workspace dependency.
 type NestedCall = { rootCallId: string; parentCallId: string; subCallId: string; name: string; arguments: unknown };
 type NestedEvent = { type: 'tool/ptc-dispatch-start'; data: NestedCall }
   | { type: 'tool/ptc-dispatch'; data: NestedCall & { isError: boolean; error?: { code: string; reason?: string } } };
@@ -344,6 +345,19 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
   assert.equal(transport.requests.filter(req => req.purpose === 'team-router-review').length, 1);
 });
 
+it('refuses the installed environment registry even with the local machine selected', hostOnly, async t => {
+  const { ctx, root, run, children } = await installedFixture(t, false, routeCases[0]);
+  const req = createRequire(join(hostAnchor!, 'package.json'));
+  await ctx.plugin(req('@deepseek-ai/dsh-environment').default);
+  await ctx.plugin(req('@deepseek-ai/dsh-tool-environment'), {});
+  assert.equal(ctx.workingDirectory.environment(root.session), undefined);
+  assert.equal(alpha4Coverage(ctx).auditedRoot?.(root), undefined);
+  const result = await run('local-wrapped');
+  assert.equal(result.message.isError, true);
+  assert.match(JSON.stringify(result.message.content), /not_started/);
+  assert.equal(children.length, 0);
+});
+
 it('installed ordinary root: a Team task id is rejected before route review or child creation', hostOnly, async t => {
   const { run, children } = await installedFixture(t, false, routeCases[1]);
   const denied = await run('wrong-mode', 'task-1', 0);
@@ -383,7 +397,7 @@ for (const team of [false, true]) {
       const innerAllowed = assertNested(allowed, route, targetName, false);
       assertAutoReviews(allowed, route, targetName, root.id, innerAllowed.arguments);
       assert.deepEqual(allowed.events.filter(event => event.type === 'approval/asked'), []);
-      await assertChild('danger-full-access'); // Actual Auto preset semantics on alpha.3.
+      await assertChild('danger-full-access'); // Actual Auto preset semantics on alpha.4.
 
       ctx.on('approval/request', async () => 'rejected');
       transport.denyTool = targetName;

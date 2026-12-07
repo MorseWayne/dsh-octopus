@@ -1,5 +1,5 @@
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
-import {defineTool} from '@deepseek-ai/dsh-tools';
+import {defineTool, type ToolExecution, type ToolEnvironmentId} from '@deepseek-ai/dsh-tools';
 import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -9,7 +9,7 @@ import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as router from '../src/index.ts';
 import { SMART_TOOL, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
-import { alpha3Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
@@ -61,7 +61,7 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
     const registration = h.ctx.llm.registerAdapter([acp],bridge);
     await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
     h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
-      const coverage=alpha3Coverage(ctx);
+      const coverage=alpha4Coverage(ctx);
       if(testReviewer) coverage.assertReviewer=provider=>{
         if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
       };
@@ -83,7 +83,7 @@ for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'}
  try {
   assert.equal(toolStep.declarations.find(t=>t.name===REVIEWED_TOOL),undefined);
   assert.ok(toolStep.declarations.find(t=>t.name===SMART_TOOL));
-  assert.throws(()=>alpha3Coverage(h.ctx).assertCaller(root,acp),/not a verified/);
+  assert.throws(()=>alpha4Coverage(h.ctx).assertCaller(root,acp),/not a verified/);
   // An ordinary root step stays live with the actual unattested parent.
   await h.drive(root,'Normal unrelated turn');const parent=bridge.requests.find(r=>r.sessionId===root.id)!;
   assert.ok(parent);
@@ -661,14 +661,14 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   h.routerFiber = await h.ctx.plugin({
     ...router,
     apply: async (ctx, c) => {
-      const base = alpha3Coverage(ctx);
+      const base = alpha4Coverage(ctx);
       await new router.TeamRouter(ctx, c, {
         cards: MODEL_EVIDENCE,
         coverage: {
           ...base,
           auditedRoot: () => activeRoot,
-          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
-          assertManagedRegistry: () => { if (!activeRoot) throw new Error('Managed routing requires an audited alpha.3 native or PTC tool registry.'); },
+          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.4 native tool registry.'); },
+          assertManagedRegistry: () => { if (!activeRoot) throw new Error('Managed routing requires an audited alpha.4 native or PTC tool registry.'); },
           assertReviewer: provider => {
             if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
           },
@@ -700,12 +700,12 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
     },
   });
   const outerRootCallId = ToolCallId('run-code-root-1');
-  const outerParentToken = {} as Parameters<typeof ptcPipeline.prepare>[0]['parent'];
+  const outerParent = { token: Symbol('run_code') as ToolExecution['token'], environment: undefined };
   const callPtc = async (id: string, args: object) => {
     const prep = await ptcPipeline.prepare({
       callId: ToolCallId(id),
       rootCallId: outerRootCallId,
-      parent: outerParentToken,
+      parent: outerParent,
       name: SMART_TOOL,
       arguments: args,
       agent: rootAgent,
@@ -720,6 +720,9 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   const observedInnerPre: Array<{ rootCallId: unknown; parent: unknown; schemaName: string | undefined; name: string }> = [];
   const stopPreObserver = h.ctx.on('tools/pre-execute', (exec, next) => {
     if (exec.name === 'subagent') {
+      assert.ok(exec.parent);
+      const changedParent = { ...exec.parent, environment: { id: 'other' as ToolEnvironmentId, cwd: '/fixture' } };
+      assert.match(h.ctx.tools.checkGuards({ ...exec, parent: changedParent })?.reason ?? '', /Invalid reviewed delegation receipt/);
       observedInnerPre.push({ rootCallId: exec.rootCallId, parent: exec.parent, schemaName: exec.schema?.name, name: exec.name });
     }
     return next();
@@ -745,7 +748,7 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   assert.equal(observedInnerPre.length, 2);
   for (const seen of observedInnerPre) {
     assert.equal(seen.rootCallId, outerRootCallId);
-    assert.equal(seen.parent, outerParentToken);
+    assert.deepEqual(seen.parent, outerParent);
     assert.equal(seen.schemaName, 'subagent');
   }
   const ptcEvents = rootAgent.session.snapshotEvents().filter(e => e.type === 'tool/ptc-dispatch-start' || e.type === 'tool/ptc-dispatch');
@@ -866,14 +869,14 @@ it('keeps strict reviewed.required mode closed to PTC roots (B1)', async t => {
   h.routerFiber = await h.ctx.plugin({
     ...router,
     apply: async (ctx, c) => {
-      const base = alpha3Coverage(ctx);
+      const base = alpha4Coverage(ctx);
       await new router.TeamRouter(ctx, c, {
         cards: MODEL_EVIDENCE,
         coverage: {
           ...base,
           auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
-          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.3 native tool registry.'); },
-          assertCaller: () => { throw new PreparationRefused('Reviewed routing requires an audited alpha.3 native tool registry.'); },
+          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.4 native tool registry.'); },
+          assertCaller: () => { throw new PreparationRefused('Reviewed routing requires an audited alpha.4 native tool registry.'); },
         },
       }).start();
     },
@@ -903,15 +906,9 @@ it('keeps strict reviewed.required mode closed to PTC roots (B1)', async t => {
 });
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
-const hostPtcAvailable = (() => {
-  if (!hostAnchor) return false;
-  try {
-    const req = createRequire(join(hostAnchor, 'package.json'));
-    return req('@deepseek-ai/dsh-tool-registry-ptc/package.json').version === '0.2.3-alpha.3';
-  } catch { return false; }
-})();
+const hostOnly = { skip: !hostAnchor && 'Set DSH_INSTALL_DIR to an installed alpha.4 CLI' };
 
-it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage (managed allowed, strict native rejected)', { skip: !hostPtcAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry attestation' }, async t => {
+it('recognizes the released alpha.4 PtcToolRegistry class via alpha4Coverage (managed allowed, strict native rejected)', hostOnly, async t => {
   const req = createRequire(join(hostAnchor!, 'package.json'));
   const { PtcToolRegistry } = req('@deepseek-ai/dsh-tool-registry-ptc');
   const h = await NativeHarness.create({ routing: config }, false);
@@ -922,26 +919,19 @@ it('recognizes the released alpha.3 PtcToolRegistry class via alpha3Coverage (ma
     ...h.ctx,
     tools: { ...h.ctx.tools, selectRoot: () => ptc },
   };
-  const coverage = alpha3Coverage(fakeCtx as never);
+  const coverage = alpha4Coverage(fakeCtx as never);
   assert.equal(coverage.auditedRoot?.(root)?.kind, 'ptc');
   assert.doesNotThrow(() => coverage.assertManagedRegistry?.(root));
-  assert.throws(() => coverage.assertNativeRegistry(root), /Reviewed routing requires an audited alpha\.3 native tool registry/);
+  assert.throws(() => coverage.assertNativeRegistry(root), /Reviewed routing requires an audited alpha\.4 native tool registry/);
 });
 
-const hostAutoAvailable = (() => {
-  if (!hostPtcAvailable || !hostAnchor) return false;
-  try {
-    const req = createRequire(join(hostAnchor, 'package.json'));
-    return req('@deepseek-ai/dsh-experimental-auto-review/package.json').version === '0.2.3-alpha.3';
-  } catch { return false; }
-})();
-
 for (const team of [false, true]) {
-  it(`runs real alpha.3 PtcToolRegistry + experimental-auto-review end-to-end (${team ? 'Team' : 'ordinary'})`, {
-    skip: !hostAutoAvailable && 'set DSH_INSTALL_DIR to test live PtcToolRegistry + Auto Review E2E',
-  }, async t => {
+  it(`runs real alpha.4 PtcToolRegistry + experimental-auto-review end-to-end (${team ? 'Team' : 'ordinary'})`, hostOnly, async t => {
     const req = createRequire(join(hostAnchor!, 'package.json'));
     const { PtcToolRegistry } = req('@deepseek-ai/dsh-tool-registry-ptc');
+    for (const pkg of ['dsh-tool-registry-ptc', 'dsh-experimental-auto-review']) {
+      assert.equal(req(`@deepseek-ai/${pkg}/package.json`).version, '0.2.3-alpha.4');
+    }
     const autoReviewPlugin = req('@deepseek-ai/dsh-experimental-auto-review');
 
     const fixedPair = { provider: 'offline', model: 'fast' };
@@ -974,7 +964,7 @@ for (const team of [false, true]) {
     h.routerFiber = await h.ctx.plugin({
       ...router,
       apply: async (ctx, c) => {
-        const coverage = alpha3Coverage(ctx);
+        const coverage = alpha4Coverage(ctx);
         coverage.assertReviewer = provider => {
           if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
         };
@@ -1044,8 +1034,8 @@ for (const team of [false, true]) {
     h.setRoutes([chosen, fixedPair]);
     (h.ctx as unknown as { permissionPresets: { set(session: unknown, preset: string): void } }).permissionPresets.set(root.session, 'auto');
 
-    // Verify alpha3Coverage recognizes the real mounted PtcToolRegistry.
-    assert.equal(alpha3Coverage(h.ctx).auditedRoot?.(root)?.kind, 'ptc');
+    // Verify alpha4Coverage recognizes the real mounted PtcToolRegistry.
+    assert.equal(alpha4Coverage(h.ctx).auditedRoot?.(root)?.kind, 'ptc');
 
     let stepNum = 0;
     const runPtcCall = async (args: Record<string, unknown>, addConflictBeforeExec = false) => {
@@ -1124,6 +1114,28 @@ for (const team of [false, true]) {
     assert.equal(denied.isError, true);
     assert.match(JSON.stringify(denied), /no child was started/);
     assert.equal(h.created.length, 2);
+
+    autoDenySubagent = false;
+    const append = root.session.append.bind(root.session);
+    let rejectedWrites = 0;
+    const targetTool = team ? 'team_route_delegate' : 'subagent';
+    t.mock.method(root.session, 'append', (type, data, ...options) => {
+      if (type === 'tool/ptc-dispatch' && data.name === targetTool) {
+        rejectedWrites++;
+        throw new Error('PRIVATE_STORAGE_ERROR');
+      }
+      return append(type, data, ...options);
+    });
+    const partial = await runPtcCall({ ...task, category: 'quick', name: 'ptc-log-failed' });
+    assert.equal(rejectedWrites, 1);
+    assert.equal(h.created.length, 3, 'the final log failure starts exactly one additional child');
+    assert.equal(partial.isError, true);
+    const message = partial.content.map(block => block.text).join(' ');
+    assert.match(message, /accepted_with_error \(child=ptc-log-failed/);
+    if (team) assert.match(message, /executionId=[^), ]+/);
+    assert.match(message, /final dispatch record could not be written/);
+    assert.match(message, /Do not resubmit/);
+    assert.doesNotMatch(message, /not_started|PRIVATE_STORAGE_ERROR/);
   });
 }
 
@@ -1194,7 +1206,7 @@ for (const change of ['refreshed', 'removed'] as const) {
     h.routerFiber = await h.ctx.plugin({
       ...router,
       apply: async (ctx, c) => {
-        const coverage = alpha3Coverage(ctx);
+        const coverage = alpha4Coverage(ctx);
         coverage.assertReviewer = provider => { if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`); };
         await new router.TeamRouter(ctx, c, { cards: MODEL_EVIDENCE, coverage }).start();
       },

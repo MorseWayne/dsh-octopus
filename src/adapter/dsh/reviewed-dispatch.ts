@@ -5,7 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId, ReasoningEffortId, type ContentBlock, type GenerateOptions, type LlmCallConfig, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import { AgentToolRegistry, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline';
 import { defineTool, projectToolSchema, ToolBatchExecutionError, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
-import type { ToolDefinition, ToolExecution, ToolRunContext, ToolStep } from '@deepseek-ai/dsh-tools';
+import type { ToolCallParent, ToolDefinition, ToolExecution, ToolRunContext, ToolStep } from '@deepseek-ai/dsh-tools';
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { MODEL_EVIDENCE, MODEL_EVIDENCE_VERSION, type ModelEvidence } from '../../core/model-evidence.ts';
@@ -17,7 +17,7 @@ import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError
 import { applyVerdict, rankCandidates, reviewerPayload, requestedTargetSchema, scenarioSchema, tupleKey, workloads, focuses, type Candidate, type LiveCapability, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
 import { ToolReceipts } from './tool-receipts.ts';
-import { alpha3Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { alpha4Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
 
 declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
@@ -54,7 +54,7 @@ interface CatalogVerification {
 }
 interface Ticket {
   definition: ToolDefinition; agent: Agent; name: string; args: string; target: Explicit;
-  parent: ToolExecution['token']; rootCallId: ToolCallId; step: ToolStep;
+  parent: ToolCallParent; rootCallId: ToolCallId; step: ToolStep;
   consumed?: ToolExecution['token']; denied?: string; catalog?: CatalogVerification;
   teamFailure?: DispatchReceiptError; teamAccepted?: { name: string; executionId: string; taskId?: string; taskRevision?: number };
   check(): void;
@@ -70,7 +70,7 @@ const activationOf = (result: InnerResult | undefined) => {
 function hostDenial(code: string | undefined, message: string): string {
   if (!isHostDenialCode(code)) return 'host_gate';
   if (code === 'AUTO_REVIEW_FAILED') {
-    // Only repeat known static alpha.3 explanations, not provider errors or UI-only reasons.
+    // Only repeat known static alpha.4 explanations, not provider errors or UI-only reasons.
     const detail = ['the pending root call is missing or ambiguous in the session log',
       'the pending PTC call is missing or ambiguous in the session log',
       'the pending PTC call disagrees with its logged action', 'the pending call has no open step in the session log',
@@ -97,6 +97,7 @@ function reviewRequest(config:LlmCallConfig, payload:string, signal:AbortSignal)
     ...(config.temperature===undefined?{}:{temperature:config.temperature}), ...(config.stop===undefined?{}:{stop:config.stop}),
     purpose:'team-router-review',system:reviewSystem,messages:[{role:'user',content:[{type:'text',text:payload}]}],tools:[],signal};
 }
+class DispatchLogError extends ToolBatchExecutionError {}
 class InvalidReviewResponse extends PreparationRefused {}
 /** A successful transport finish alone is not a verdict. Ignore reasoning, but require one
  * coherent text block and refuse truncation, mixed tool output and trailing chunks. */
@@ -179,7 +180,7 @@ const probeCandidates:readonly Candidate[]=[{token:'c1',priority:'balanced',fit:
 }}];
 const probePayload=reviewerPayload(probeCandidates,'quick',probeScenario,'balanced');
 /** One fixed-data diagnostic, not dispatch, authorization, transport attestation or an agent tool.
- * The host action must authorize and check the exact route before calling. alpha.3 exposes no
+ * The host action must authorize and check the exact route before calling. alpha.4 exposes no
  * per-call retry knob; this single prepared stream never enters agent-loop request recovery. */
 export async function runReviewerProbe(ctx:Pick<Context,'llm'>, target:Readonly<{provider:string;model:string}>, signal:AbortSignal):Promise<ReviewerProbeResult> {
   const deadline=AbortSignal.timeout(20_000), window=AbortSignal.any([signal,deadline]);
@@ -303,6 +304,7 @@ export class ReviewedDispatcher {
     toolName: typeof REVIEWED_TOOL | typeof SMART_TOOL,
     definition: ToolDefinition,
     call: { type: 'tool-call'; id: ToolCallId; name: string; arguments: string },
+    parent: ToolCallParent,
     hooks: {
       onLookupRejected(): void; onPipelineEntered(): void;
       beforeDispatch(exec: ToolExecution): Promise<void>; admitBody(): void;
@@ -335,7 +337,6 @@ export class ReviewedDispatcher {
     const schema = projectToolSchema(definition, false);
     const rootCallId = exec.rootCallId;
     const parentCallId = root.kind === 'ptc' ? rootCallId : exec.callId;
-    const parent = root.kind === 'ptc' ? exec.parent ?? exec.token : exec.token;
     // Only log inside the same, still-open outer action (including after async policy).
     const logSession = () => root.kind === 'ptc' || this.nativeOuterLog(agent, exec) ? agent.session as unknown as PtcSessionAppend : undefined;
     logSession()?.append('tool/ptc-dispatch-start', {
@@ -394,8 +395,7 @@ export class ReviewedDispatcher {
         });
       } catch (logError) {
         // Execution already settled: keep its exact receipt, never rerun a missing log write.
-        if (root.kind === 'native') throw new ToolBatchExecutionError(logError, batch);
-        this.ctx.logger.warn(`team-router: could not append tool/ptc-dispatch for ${call.name} (${call.id}): ${logError instanceof Error ? logError.message : String(logError)}`);
+        throw new DispatchLogError(logError, batch);
       }
       return batch;
     } catch (error) {
@@ -432,8 +432,15 @@ export class ReviewedDispatcher {
     catalog?: CatalogVerification,
   ) {
     const id = ToolCallId(`reviewed-${randomUUID()}`);
+    // PTC settlement belongs to the enclosing program. A native wrapper owns its own call.
+    const outer = root?.kind === 'ptc' ? exec.parent : exec;
+    if (!outer || typeof outer.token !== 'symbol') throw new PreparationRefused('Missing enclosing delegation execution');
+    const parent: ToolCallParent = Object.freeze({
+      token: outer.token,
+      environment: outer.environment && Object.freeze({ ...outer.environment }),
+    });
     const ticket: Ticket = { definition, agent, name, target, args: body, check,
-      rootCallId:exec.rootCallId, parent:exec.parent ?? exec.token, step, ...(catalog ? {catalog} : {}) };
+      rootCallId:exec.rootCallId, parent, step, ...(catalog ? {catalog} : {}) };
     this.tickets.set(id, ticket);
     let lookupRejected = false;
     let enteredPipeline = false;
@@ -448,7 +455,7 @@ export class ReviewedDispatcher {
       let batch: ToolBatchResult;
       let batchFailure: unknown;
       try {
-        batch = await this.executeDelegation(agent, exec, signal, step, root, toolName, definition, { type: 'tool-call', id, name, arguments: body }, {
+        batch = await this.executeDelegation(agent, exec, signal, step, root, toolName, definition, { type: 'tool-call', id, name, arguments: body }, parent, {
           onLookupRejected: () => { lookupRejected = true; },
           onPipelineEntered: () => { enteredPipeline = true; },
           beforeDispatch: async inner => {
@@ -490,7 +497,10 @@ export class ReviewedDispatcher {
         kind:'activation', ...acceptedReceipt(ticket.teamAccepted.name), ...ticket.teamAccepted, category:categoryId, target,
       } : accepted ? {kind:'activation',name:accepted.name} : undefined;
       if (bodyAdmitted && !ticket.denied && ticket.consumed && accepted && value && isDeepStrictEqual(value, expected)) {
-        if (batchFailure) throw receiptError('accepted_with_error', `Child ${accepted.name} accepted, but the tool batch failed.`, {...accepted,cause});
+        if (batchFailure) {
+          const detail = batchFailure instanceof DispatchLogError ? 'its final dispatch record could not be written' : 'the tool batch failed';
+          throw receiptError('accepted_with_error', `Child ${accepted.name} accepted, but ${detail}.`, {...accepted, cause});
+        }
         try {
           for (const context of batch.additionalContexts) exec.deferContext(context);
           if (batch.concluded) exec.concludeTurn();
@@ -515,11 +525,11 @@ export class ReviewedDispatcher {
     } finally { this.tickets.delete(id); }
   }
   private readonly parentSteps = new WeakMap<Agent,{provider:string; generation:number; policyDigest:string}>();
-  constructor(ctx: Context, access: Access, coverage = alpha3Coverage(ctx), cards: readonly ModelEvidence[] = MODEL_EVIDENCE) {
+  constructor(ctx: Context, access: Access, coverage = alpha4Coverage(ctx), cards: readonly ModelEvidence[] = MODEL_EVIDENCE) {
     // A linked plugin and its running host can resolve separate copies of dsh-tools.
     for (const req of hostPackageSources(ctx)) {
       try {
-        if (req('@deepseek-ai/dsh-tools/package.json').version === '0.2.3-alpha.3') {
+        if (req('@deepseek-ai/dsh-tools/package.json').version === '0.2.3-alpha.4') {
           const hostTools = req('@deepseek-ai/dsh-tools');
           this.batchErrorTypes.add(hostTools.ToolBatchExecutionError);
           if (!this.hostPipeline && Object.getPrototypeOf(ctx.tools) === hostTools.ToolsService?.prototype) {
@@ -599,7 +609,7 @@ export class ReviewedDispatcher {
   }
   private rawName(name: string): boolean {
     if (['subagent','subagent_fork','team_route_delegate','workflow','invoke_subagent'].includes(name)) return true;
-    // alpha.3 native producers can register under arbitrary toolName. Refuse every configured alias as well.
+    // alpha.4 native producers can register under arbitrary toolName. Refuse every configured alias as well.
     for (const rt of this.ctx.registry.values()) if (rt.name === 'tool-subagent' || rt.name === 'tool-workflow') {
       for (const fiber of rt.fibers) if ((fiber.effectiveConfig as {toolName?:string}|undefined)?.toolName === name) return true;
     }
@@ -623,7 +633,13 @@ export class ReviewedDispatcher {
   guard(exec: Readonly<ToolExecution>) {
     const ticket = this.tickets.get(exec.callId);
     if (ticket) {
-      if (ticket.consumed || exec.parent !== ticket.parent || exec.rootCallId !== ticket.rootCallId || exec.toolStep !== ticket.step || exec.definition !== ticket.definition || exec.name !== ticket.name || exec.agent !== ticket.agent || JSON.stringify(exec.arguments) !== ticket.args) return 'Invalid reviewed delegation receipt';
+      const parent = exec.parent;
+      if (ticket.consumed || !parent || parent.token !== ticket.parent.token || !Object.hasOwn(parent, 'environment')
+          || !isDeepStrictEqual(parent.environment, ticket.parent.environment)
+          || exec.rootCallId !== ticket.rootCallId || exec.toolStep !== ticket.step || exec.definition !== ticket.definition
+          || exec.name !== ticket.name || exec.agent !== ticket.agent || JSON.stringify(exec.arguments) !== ticket.args) {
+        return 'Invalid reviewed delegation receipt';
+      }
       // The guard is synchronous. Consume exactly once here. Our owning pipeline
       // checks this exact token and completes any pending catalog read after host
       // approval, then checks all invariants synchronously at the body boundary.
@@ -698,7 +714,7 @@ export class ReviewedDispatcher {
     if (initialRoot?.kind === 'native') {
       const boundary = this.ctx.agents.turnBoundaryOf(agent.session);
       const owner = boundary.openTurnStartSeq === null ? null : this.nativeOuterCalls.get(agent.session);
-      if (exec.callId !== exec.rootCallId || exec.name !== toolName || exec.arguments !== raw || this.nativeClaims.has(exec)
+      if (exec.parent !== undefined || exec.callId !== exec.rootCallId || exec.name !== toolName || exec.arguments !== raw || this.nativeClaims.has(exec)
           || owner === undefined || (owner !== null && !owner.claim(exec)))
         throw new DispatchChanged('native_outer_call_mismatch', 'Native delegation gate denied submission; no child was started');
       this.nativeClaims.set(exec, owner);
@@ -740,7 +756,7 @@ export class ReviewedDispatcher {
       }
       const currentRoot = this.coverage.auditedRoot?.(agent);
       if (!smart && currentRoot?.kind === 'ptc') {
-        throw new PreparationRefused('Reviewed routing requires an audited alpha.3 native tool registry.');
+        throw new PreparationRefused('Reviewed routing requires an audited alpha.4 native tool registry.');
       }
       if (currentRoot?.kind !== initialRoot?.kind || currentRoot?.root !== initialRoot?.root) {
         throw new DispatchChanged('registry_changed');

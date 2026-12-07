@@ -5,7 +5,7 @@ const owner = '@deepseek-ai/dsh-tool-subagent';
 export const CODEX_SUBAGENT = '@deepseek-ai/dsh-subagent-codex';
 type Plugin = { entryId: string; moduleName: string; enabled: boolean; fiberPhase: string | null };
 type Incompatible = { name: string; version: string; runtimeVersion: string };
-type Bundle = { name: string; installed: boolean; version?: string; installTarget?: {version: string}; error?: {code: string; incompatible?: Incompatible[]} };
+type Bundle = { name: string; enabled?: boolean; installed: boolean; version?: string; installTarget?: {version: string}; error?: {code: string; incompatible?: Incompatible[]} };
 type Answer<T> = {ok: true; value: T} | {ok: false};
 export interface InventoryReader {
   listPlugins(): Promise<Answer<Plugin[]>>;
@@ -35,4 +35,13 @@ export async function readGrantEvidence(reader?: InventoryReader): Promise<Grant
       ...(version(offered) && offered !== bad.version ? {offered} : {})};
   }
   return result;
+}
+
+export async function isAgyBundleDisabled(reader: InventoryReader): Promise<boolean> {
+  const name = '@morsewayne/dsh-agy-acp';
+  try {
+    const [bundles, plugins] = await Promise.all([reader.listBundles(), reader.listPlugins()]);
+    return bundles.ok && bundles.value.some(row => row.name === name && row.installed && row.enabled === false)
+      && plugins.ok && !plugins.value.some(row => row.moduleName === name && (row.enabled || row.fiberPhase === 'active'));
+  } catch { return false; }
 }

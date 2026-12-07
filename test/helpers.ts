@@ -12,7 +12,9 @@ import { TeamService } from '@deepseek-ai/dsh-agent-team';
 import * as localFs from '@deepseek-ai/dsh-fs-local';
 import { LlmAdapter, LlmRuntime, ReasoningEffortId, ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { ContentBlock, GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite';
@@ -193,6 +195,7 @@ export class NativeHarness {
     this.fibers.push(await ctx.plugin(WorkingDirectoryService, { defaultDirectory: this.directory }));
     this.fibers.push(await ctx.plugin(jsonl, { root: join(this.directory, 'sessions'), compression: 'none' }));
     this.fibers.push(await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' }));
+    this.fibers.push(await ctx.plugin(PersistedSessionDataService));
     this.fibers.push(await ctx.plugin(AgentLoop, { agents: [] }));
     this.fibers.push(await ctx.plugin(SubagentRuntime, { maxActiveSubagents: 32, maxDepth: 2 }));
     this.fibers.push(await ctx.plugin(spawn, { providerName: 'spawn' }));

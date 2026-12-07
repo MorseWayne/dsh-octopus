@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { CODEX_SUBAGENT, readGrantEvidence, type InventoryReader } from '../src/ui/grant-diagnostics.ts';
+import { CODEX_SUBAGENT, isAgyBundleDisabled, readGrantEvidence, type InventoryReader } from '../src/ui/grant-diagnostics.ts';
 import { MODEL_AUTHORIZATION_ENTRY, planModelGrant } from '../src/ui/model-grants.ts';
 
 const row = {entryId: `include:${MODEL_AUTHORIZATION_ENTRY}`, moduleName: '@deepseek-ai/dsh-tool-subagent/model-selection-settings', enabled: false, fiberPhase: null};
@@ -30,4 +30,20 @@ it('separates loading, unavailable and malformed settings without blocking inher
     assert.deepEqual(planModelGrant(required,snapshot), {kind:'unavailable',reason});
     assert.deepEqual(planModelGrant([],snapshot), {kind:'complete'});
   }
+});
+
+
+it('reports a disabled AGY bundle only for an installed, deselected bundle without an enabled plugin entry', async () => {
+  const name = '@morsewayne/dsh-agy-acp';
+  const disabled: InventoryReader = {
+    listBundles: async () => ({ok: true, value: [{name, installed: true, enabled: false}]}),
+    listPlugins: async () => ({ok: true, value: []}),
+  };
+  assert.equal(await isAgyBundleDisabled(disabled), true);
+  for (const change of [{name: 'unrelated'}, {installed: false}, {enabled: true}]) {
+    assert.equal(await isAgyBundleDisabled({...disabled, listBundles: async () => ({ok: true, value: [{name, installed: true, enabled: false, ...change}]})}), false);
+  }
+  assert.equal(await isAgyBundleDisabled({...disabled, listPlugins: async () => ({ok: false})}), false);
+  assert.equal(await isAgyBundleDisabled({...disabled, listBundles: async () => {throw Error('internal');}}), false);
+  assert.equal(await isAgyBundleDisabled({...disabled, listPlugins: async () => ({ok: true, value: [{...row, moduleName: name, enabled: true}]})}), false);
 });

@@ -37,7 +37,7 @@ async function fixture(t: TestContext, key: keyof typeof cases = 'codex') {
   return { dir, ctx, deps, controller, calls: () => calls, run, change: () => { registration = { adapter: {} }; } };
 }
 
-it('alpha.3 really loads the CLI overlay and closes without discovery or inference on an unauthorised fixture', async t => {
+it('alpha.4 really loads the CLI overlay and closes without discovery or inference on an unauthorised fixture', async t => {
   const h = await fixture(t), base = await realpath(tmpdir());
   const root = await mkdtemp(join(base,'dsh-probe-boot-'));
   assert.equal(dirname(root),base); assert.ok(root.startsWith(join(base,'dsh-probe-boot-')));

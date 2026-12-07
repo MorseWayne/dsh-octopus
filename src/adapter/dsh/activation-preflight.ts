@@ -34,7 +34,7 @@ function verifiedOwnerConnection(ctx: Context, value: unknown): ExactOwnerConnec
   const sources = hostPackageSources(ctx);
   const pkg = '@deepseek-ai/dsh-client-connection';
   for (const req of sources) try {
-    if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
+    if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.4') continue;
     const { API_PATH, HostConnectionService } = req(pkg);
     // Cordis scopes services with its own Proxy; the observed prototype must
     // still be the approved concrete class with the shipped access boundary.

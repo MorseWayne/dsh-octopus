@@ -395,7 +395,7 @@ export class TeamRouter {
     return '';
   }
   async start(): Promise<void> {
-    // Legacy hosts keep V3 unaffected. Required mode refuses the root step without alpha.3 coverage.
+    // Legacy hosts keep V3 unaffected. Required mode refuses the root step without alpha.4 coverage.
     if (typeof this.ctx.tools.guard === 'function') this.reviewed.install();
     this.ctx.inject(['systemPrompt'], child => {
       let order = FALLBACK_SECTION_ORDER;

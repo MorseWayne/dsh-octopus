@@ -9,7 +9,7 @@ import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
 import {NativeHarness, OfflineAdapter, customCategory, safeRouting, route} from './helpers.ts';
 import * as router from '../src/index.ts';
 import { bounded, NativeOuterStep, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
-import {alpha3Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
+import {alpha4Coverage} from '../src/adapter/dsh/reviewed-coverage.ts';
 import {MODEL_EVIDENCE} from '../src/core/model-evidence.ts';
 import {ExecutionStore} from '../src/core/execution-store.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
@@ -21,7 +21,7 @@ async function fixture(team:boolean, candidates=[card], grants=['fast'], parentE
   await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
   h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
     // Offline fixture attests only the no-I/O synthetic adapter; use the production backend check and actual handler.
-    const coverage=alpha3Coverage(ctx);
+    const coverage=alpha4Coverage(ctx);
     await new router.TeamRouter(ctx,c,{cards:candidates,coverage:{...coverage,
       assertCaller:(_a,p)=>assert.equal(p,'offline'),assertReviewer:p=>assert.equal(p,'offline')}}).start();
   }},{routing:config,stateDir:join(h.directory,'routes')});
@@ -38,7 +38,7 @@ async function fixture(team:boolean, candidates=[card], grants=['fast'], parentE
 for(const team of [false,true]) it(`runs an actual reviewed ${team?'Team':'ordinary'} child; singleton review and no raw delegation`,async()=>{
  const {h,root,review,exec}=await fixture(team);
  try {
-  assert.throws(()=>alpha3Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
+  assert.throws(()=>alpha4Coverage(h.ctx).assertCaller(root,'offline'),/not a verified/);
   const denied=await exec('subagent',{prompt:'TASK_SENTINEL',description:'work'}); assert.equal(denied.isError,true);
    const result=await review('checked'); assert.equal(result.isError,false,JSON.stringify(result));
    const shown=JSON.parse(result.content[0]!.text);

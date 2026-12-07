@@ -29,9 +29,8 @@ const dsh = await executable(['dsh']);
 const cli = process.env.DSH_INSTALL_DIR || (dsh && dirname(dirname(await realpath(dsh))));
 assert(cli, 'No installed DSH found; point DSH_INSTALL_DIR to the @deepseek-ai/dsh package');
 const fromDsh = createRequire(join(resolve(cli), 'package.json'));
-assert.equal(fromDsh('./package.json').version, '0.2.3-alpha.3', 'Expected the alpha.3 Web host');
-const frontend = dirname(fromDsh.resolve('@deepseek-ai/dsh-web-frontend/package.json'));
-const assets = join(frontend, 'dist', 'assets');
+assert.equal(fromDsh('./package.json').version, '0.2.3-alpha.4', 'Expected the alpha.4 Web host');
+const renderer = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-react/client'));
 const themes = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-theme/package.json'));
 const theme = (await Promise.all(['base.css', 'design-platform.css'].map(file => readFile(join(themes, 'src', 'styles', file), 'utf8')))).join('\n');
 assert(!/@import\b|\burl\s*\(|<\/style/i.test(theme), 'The offline theme must not load any external resources');
@@ -40,12 +39,12 @@ assert(chrome, 'Use an already installed Chromium via DTR_TEST_CHROME; no browse
 const chromeEnv = Object.fromEntries(['PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'TZ']
   .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
 
-// DSH ships its browser React and ReactDOM bundled into the Web shell, not as
+// DSH ships its browser React and ReactDOM in the shared UI React plugin, not as
 // standalone packages. Recover only the matching React/ReactDOM/scheduler CJS
 // modules from the installed source map; do not boot or contact the Web shell.
 const modules = new Map();
-for (const file of (await readdir(assets)).filter(name => /^index-.*\.js\.map$/.test(name))) {
-  const { sources, sourcesContent } = JSON.parse(await readFile(join(assets, file), 'utf8'));
+for (const file of (await readdir(renderer)).filter(name => /^client\.react.*\.js\.map$/.test(name))) {
+  const { sources, sourcesContent } = JSON.parse(await readFile(join(renderer, file), 'utf8'));
   for (const [index, source] of sources.entries()) {
     const id = /(?:^|\/)node_modules\/((?:react|react-dom|scheduler)\/.+\.js)$/.exec(source)?.[1];
     const content = sourcesContent?.[index];
@@ -53,7 +52,7 @@ for (const file of (await readdir(assets)).filter(name => /^index-.*\.js\.map$/.
   }
 }
 assert(modules.has('react-dom/client.js') && modules.has('react/jsx-runtime.js'),
-  'Installed DSH frontend lacks the expected React CJS source map; no real-DOM test was run');
+  'Installed DSH UI React plugin lacks the expected React CJS source map; no real-DOM test was run');
 const react = (await build({
   stdin: { contents: `globalThis.dtrTestRuntime = {
     react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'),
@@ -125,6 +124,7 @@ try {
     { scenario: 'medium', window: '960,850' },
     { scenario: 'narrow', window: '960,920' },
     { scenario: 'paired', window: '960,900' },
+    { scenario: 'availability', window: '960,850' },
     { scenario: 'legacy', window: '960,850' },
     ...(!previews ? [] : [
       { scenario: 'atlas-preview', window: '1300,1220', png: join(previews, 'atlas-preview.png') },

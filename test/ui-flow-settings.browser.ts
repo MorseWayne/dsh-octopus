@@ -2,6 +2,7 @@
 // Credentials, Host APIs, and dispatch are intentionally absent from this fixture.
 import { createDefaultRoutingConfig, type RoutingConfig } from '../src/core/routing-policy.ts';
 import { formatAtlasCopy, type AtlasCopyKey } from '../src/ui/capability-atlas-copy.ts';
+import type { ModelAuthorizationForm, Route } from '../src/ui/model-grants.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
 
@@ -101,10 +102,15 @@ function inViewport(node: Element, label: string) {
   check(hit && node.contains(hit), `${label} is covered by ${hit?.tagName ?? 'nothing'}`);
 }
 
-function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false) {
   const initial = createDefaultRoutingConfig();
   initial.builtins.quick = { binding: retained };
   if (legacy) Object.assign(initial, { reviewed: legacyPolicy, candidatePool: legacyPool });
+  if (availability) {
+    initial.smart = { mode: 'best-effort', reviewer: legacyPolicy.reviewer };
+    initial.candidatePool = [{ provider: acp, model: neon, effort: 'low' }, { provider: acp, model: neon, effort: 'high' }, { provider: acp, model: defaultOnly }];
+    initial.builtins.quick = { enabled: true, binding: { ...retained, provider: acp, model: neon } };
+  }
   const writes: { ops: readonly RoutingMutation[]; revision: number }[] = [];
   const events = new Map<string, Set<Disposer>>();
   const unsubs = new Set<Disposer>();
@@ -116,6 +122,12 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
   }
   const initialRead=paired ? holdRead() : undefined;
   const servedCatalog = structuredClone(catalog);
+  if (availability) servedCatalog.groups = servedCatalog.groups.filter(group => group.id !== acp);
+  let bundleEnabled = false;
+  const pluginManager = {
+    listBundles: async () => ({ ok: true, value: [{ name: '@morsewayne/dsh-agy-acp', installed: true, enabled: bundleEnabled }] }),
+    listPlugins: async () => ({ ok: true, value: [] }),
+  };
   if (paired) servedCatalog.groups[1]!.models.push(structuredClone(servedCatalog.groups[0]!.models[0]!));
   let refuseNextSave = false;
   const reconnectRevision = Promise.withResolvers<void>();
@@ -123,7 +135,8 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
   const stopEffects: Disposer[] = [];
   const catalogReads: string[] = [];
   const slots = new Map<string, { options: Record<string, unknown>; component: unknown }>();
-  const grantSnapshot = { status: 'ready', writable: true, revision: 10, value: { enabled: true, allowedModels: [{ provider: retained.provider, model: retained.model }] } };
+  const grantListeners = new Set<Disposer>();
+  let grantSnapshot = { status: 'ready', writable: true, revision: 10, value: { enabled: true, allowedModels: [{ provider: retained.provider, model: retained.model }] as Route[] } };
   const form = {
     snapshot: { status: 'ready', writable: true, revision: 7, value: { routing: structuredClone(initial) } },
     getSnapshot() { return form.snapshot; },
@@ -159,7 +172,10 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
   }};
   const context = {
     effect(start: () => Disposer) { stopEffects.push(start()); },
-    inject(keys:string[], run:(child:unknown)=>void) { if (paired && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect}); },
+    inject(keys:string[], run:(child:unknown)=>void) {
+      if (paired && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect});
+      if (availability && keys.includes('remote.pluginManager')) run({remote:{pluginManager},effect:context.effect});
+    },
     get() { return undefined; }, on: subscribeEvent,
     locale: {
       bind: () => t,
@@ -172,8 +188,19 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
         if (id === 'team-router') return form;
         check(id === grantsId, `Unexpected configForms.get(${id})`);
         return {
-          getSnapshot: () => grantSnapshot, subscribe: () => () => {},
-          mutate: () => { throw new Error('Unexpected grant mutation'); },
+          getSnapshot: () => grantSnapshot,
+          subscribe(listener: Disposer) { grantListeners.add(listener); return () => { grantListeners.delete(listener); }; },
+          async mutate(ops: Parameters<ModelAuthorizationForm['mutate']>[0], revision: number) {
+            equal(revision, grantSnapshot.revision, 'Grant revision must be current');
+            const next = { ...grantSnapshot.value };
+            for (const op of ops) {
+              if (op.value === true) next.enabled = true;
+              else next.allowedModels = structuredClone(op.value);
+            }
+            grantSnapshot = { ...grantSnapshot, revision: revision + 1, value: next };
+            for (const listener of grantListeners) listener();
+            return true;
+          },
         };
       },
       whileServed(ids: string[], register: () => Disposer) { equal(ids, ['team-router'], 'Expected routing namespace'); return register(); },
@@ -187,7 +214,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
     },
     remote: {
       $on: subscribeEvent,
-      session: { async modelCatalog() { catalogReads.push('modelCatalog'); const gate=pendingReads.shift(); if(gate) return gate.promise; return { ok: true, value: structuredClone(servedCatalog) }; } },
+      models: { async catalog() { catalogReads.push('models/catalog'); const gate=pendingReads.shift(); if(gate) return gate.promise; return { ok: true, value: structuredClone(servedCatalog) }; } },
     },
   };
   const { react, dom } = globals.dtrTestRuntime;
@@ -209,6 +236,9 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false) {
   }
   return {
     t, initial, writes, catalogReads, initialRead, holdRead, reconnectRevision,
+    enableAgyBundle() { bundleEnabled = true; },
+    restoreCatalog() { servedCatalog.groups = structuredClone(catalog.groups); },
+    readGrants: () => grantSnapshot,
     emit:(event:string)=>events.get(event)?.forEach(listener=>listener()),
     refuse:()=>{refuseNextSave=true;},
 
@@ -583,10 +613,28 @@ export async function run(scenario: string) {
   const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
   const capture = scenario === 'atlas-preview' ? 'atlas' : scenario === 'picker-preview' ? 'picker' : undefined;
   try {
-    const fixture = setup(scenario === 'legacy', scenario === 'narrow' || scenario === 'medium' || capture ? 'zh' : 'en', scenario==='paired');
+    const fixture = setup(scenario === 'legacy', scenario === 'narrow' || scenario === 'medium' || capture ? 'zh' : 'en', scenario==='paired', scenario==='availability');
     try {
       await until(() => document.querySelector('.dtr-editor') && fixture.catalogReads.length === 1, 'Settings section render and catalog loading');
-      if (scenario === 'paired') await pairedFlow(fixture,steps);
+      if (scenario === 'availability') {
+        const { t } = fixture;
+        const notices = () => document.querySelector(`ul[aria-label="${t('affectedRoutes')}"]`)?.textContent;
+        await until(() => notices()?.includes(t('agyDisabled')), 'confirmed disabled AGY ACP bundle');
+        check(notices()?.includes(t('affectedCandidates', { count: 2 })), 'count distinct models across effort rows');
+        check(notices()?.includes(t('affectedFixed', { count: 1 })), 'include the fixed preference');
+        const originalGrants = structuredClone(fixture.readGrants());
+        fixture.enableAgyBundle();
+        fixture.emit('plugin-manager/changed');
+        await until(() => notices()?.includes(t('modelsNotListed')), 'enabled plugin with a still-missing route');
+        fixture.restoreCatalog();
+        fixture.emit('llm/models-updated');
+        await until(() => !notices() && !!document.querySelector('.dtr-pool-trigger:not(:disabled)'), 'recovered catalog');
+        equal(fixture.saved(), fixture.initial, 'catalog recovery preserves saved preferences');
+        equal(fixture.writes.length, 0, 'diagnostics never save routing');
+        equal(fixture.readGrants(), originalGrants, 'diagnostics never grant models');
+        steps.push('disabled bundle, unavailable catalog entries and recovery preserve saved routes and grants');
+      }
+      else if (scenario === 'paired') await pairedFlow(fixture,steps);
       else if (scenario === 'legacy') await legacyFlow(fixture, steps);
       else await mainFlow(fixture, scenario, steps, capture);
     } finally { if (!capture) fixture.dispose(); }

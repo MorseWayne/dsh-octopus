@@ -12,6 +12,7 @@ type Incompatible = {
 };
 type Bundle = {
     name: string;
+    enabled?: boolean;
     installed: boolean;
     version?: string;
     installTarget?: {
@@ -42,4 +43,5 @@ export interface GrantEvidence {
     };
 }
 export declare function readGrantEvidence(reader?: InventoryReader): Promise<GrantEvidence>;
+export declare function isAgyBundleDisabled(reader: InventoryReader): Promise<boolean>;
 export {};

@@ -3,8 +3,8 @@
 <img src="docs/images/hero-banner.svg" alt="dsh-team-router — 让最拿手的模型，干最擅长的活" width="100%" />
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.3.0-547DAE?style=flat-square" alt="Version 2.3.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.3-3B8276?style=flat-square" alt="DSH Compatibility" />
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.3.1-547DAE?style=flat-square" alt="Version 2.3.1" /></a>
+  <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -59,7 +59,7 @@
 
 候选必须同时满足所选名单、当前会话授权、实时目录与档位、任务能力及[证据规则](docs/model-evidence.zh-CN.md)。有可比的公开基准时按基准和任务匹配排序；缺少相应测量时，已明确映射的产品规格和任务适配可以提供定性依据，不虚构跑分。未知渠道或缺少证据的型号仍可保留在名单中，不代表可以提名。预览是本地算法示例，使用页面草稿，不调用模型、不扣费，不证明当前会话授权或真实派单可用。若没有合格候选，不询问裁判、不降档、不换入口重试。
 
-**运行边界：** 新增托管入口依赖当前受支持的原生执行链（目标宿主为 DSH 0.2.3-alpha.3）。普通根会话要求工具集中有已准入、未遮蔽的原生 model-selecting `subagent`；Team Lead 走插件的受管 Team 委派，保留执行记录和取消。两者都需要经核实的原生工具执行器和 `spawn` 后端。混合 ACP 配置或其他根会话忙碌不阻止保存智能选模，但保存成功并不证明某个根会话具备托管工具和运行能力；桥接内部另开的子代理不受此名单控制。不可核实，就报告而不是换另一个入口。当宿主可能已接单但结果未知时，先检查现有子助手，不自动重放。
+**运行边界：** 新增托管入口依赖当前受支持的原生执行链（目标宿主为 DSH 0.2.3-alpha.4）。普通根会话要求工具集中有已准入、未遮蔽的原生 model-selecting `subagent`；Team Lead 走插件的受管 Team 委派，保留执行记录和取消。两者都需要经核实的工具注册表和 `spawn` 后端。当前版本不支持由 tool-environment 包装的注册表，包括选择本机的情况。混合 ACP 配置或其他根会话忙碌不阻止保存智能选模，但保存成功并不证明某个根会话具备托管工具和运行能力；桥接内部另开的子代理不受此名单控制。不可核实，就报告而不是换另一个入口。当宿主可能已接单但结果未知时，先检查现有子助手，不自动重放。
 
 **单次指定**：用户可明确提出此次使用的渠道、型号及推理档位。`smart_subagent.requestedTarget` 仅对本次调用生效：精确组合必须本来就在本任务合格集合内，还要宿主单次批准，以及已配置裁判时通过复核；不会改名单、固定规则或长期偏好。旧版强制复核用对应的 `reviewed_subagent.requestedTarget`。
 
@@ -80,13 +80,13 @@
 ### 第 1 步：安装插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.3.0`，点击安装并启用。
+1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.3.1`，点击安装并启用。
 2. 刷新页面（若提示需要重启，先重启 DSH）。
 
 **命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@2.3.0
+dsh plugin --profile web add dsh-team-router@2.3.1
 ```
 
 > 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部有「路由设置」和「模型能力库」。
@@ -106,7 +106,7 @@ dsh plugin --profile web add dsh-team-router@2.3.0
 > [!IMPORTANT]
 > **1.0.0 破坏性更新（Breaking Change）与兼容范围**
 > - **已有 V3 无需迁移**：旧配置没有显式启用 `scout` 就保持停用；精简 7 类和严格校验行为不变。新安装未配置 `routing` 时启用全部 13 类，仍继承主模型、被动路由、关闭严格校验。
-> - 插件 2.3.0 适配 DSH **`0.2.3-alpha.3`**（Node.js 24+），Web 使用宿主共享的 React 19。
+> - 插件 2.3.1 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。
 > - 配置已升级为单一的 `routing`（V3）结构，**不再读取或迁移旧版 V1/V2 配置**，并移除旧版 `./policy` 导出、`team_route_set`/`team_route_reset` 及未开放的外部执行器占位字段。升级后在设置页重新点选保存即可；旧版执行历史目录不会被扫描、改写或删除。
 
 > [!NOTE]

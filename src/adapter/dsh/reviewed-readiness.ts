@@ -5,7 +5,7 @@ import { resolveActiveRegistry, usesCandidatePool } from '../../core/active-regi
 import { candidateSelected, type RoutingConfig } from '../../core/routing-policy.ts';
 import { readRoutingConfig } from './config.ts';
 import type { Config } from './config.ts';
-import { alpha3Coverage } from './reviewed-coverage.ts';
+import { alpha4Coverage } from './reviewed-coverage.ts';
 
 function targets(config: RoutingConfig) {
   return resolveActiveRegistry(config).entries.map(({ id, bindingSource, effectiveTarget }) => [id, bindingSource, effectiveTarget]);
@@ -56,7 +56,7 @@ export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { prov
   if (!ids.has(policy.reviewer.provider)) unavailable('reviewer-unregistered', 'the selected reviewer provider is not registered');
 
   const parentProvider = parent.provider;
-  const coverage = alpha3Coverage(ctx);
+  const coverage = alpha4Coverage(ctx);
   verifyNative('adapter-unverified', () => {
     coverage.assertParentTransport(parentProvider);
     coverage.assertReviewer(policy.reviewer.provider);
@@ -75,7 +75,7 @@ export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { prov
   }
 }
 
-/** alpha.3 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
+/** alpha.4 Settings CAS -> ConfigEditor.edit -> owning Fiber.resolveConfig, before the YAML
  * write. Do not throw on initial mount: the Settings entry is itself the recovery path. */
 export function installReviewedReadiness(ctx: Context): void {
   ctx.on('internal/config', (fiber, next) => {
@@ -93,7 +93,7 @@ export function installReviewedReadiness(ctx: Context): void {
       // Managed routing does not claim control over other adapters or root sessions. Only
       // a newly configured reviewer must be positively attested; removal is always allowed.
       if (after.smart?.reviewer && !isDeepStrictEqual(before?.smart?.reviewer, after.smart.reviewer)) {
-        verifyNative('adapter-unverified', () => alpha3Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
+        verifyNative('adapter-unverified', () => alpha4Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
       }
     }
     return candidate;

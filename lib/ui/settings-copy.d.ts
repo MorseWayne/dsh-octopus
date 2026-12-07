@@ -231,6 +231,12 @@ export declare const en: {
     poolAnnounceCleared: string;
     poolGroupSelectAll: string;
     poolGroupClear: string;
+    affectedRoutes: string;
+    agyDisabled: string;
+    modelsNotListed: string;
+    providerCatalogFailed: string;
+    affectedCandidates: string;
+    affectedFixed: string;
     poolSummaryAllOk: string;
     poolSummaryNotGranted: string;
     poolSummaryUnverified: string;

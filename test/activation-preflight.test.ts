@@ -77,12 +77,12 @@ const hostRequire = process.env.DSH_INSTALL_DIR ? createRequire(join(process.env
 let installed: { Context: typeof Context; HostConnectionService: new (...args: any[]) => any; PiAiAdapter: new (...args: any[]) => any } | undefined;
 try {
   const connection = '@deepseek-ai/dsh-client-connection', api = '@deepseek-ai/dsh-llm-pi-ai';
-  if (hostRequire(`${connection}/package.json`).version === '0.2.3-alpha.3' && hostRequire(`${api}/package.json`).version === '0.2.3-alpha.3') {
+  if (hostRequire(`${connection}/package.json`).version === '0.2.3-alpha.4' && hostRequire(`${api}/package.json`).version === '0.2.3-alpha.4') {
     installed = { ...hostRequire('@deepseek-ai/cordis'), ...hostRequire(connection), ...hostRequire(api) };
   }
-} catch { /* These exact alpha.3 packages are optional outside the real Host installation. */ }
+} catch { /* These exact alpha.4 packages are optional outside the real Host installation. */ }
 
-test('alpha.3 owner boundary protects a live preflight and a busy root is observed without session contents or model I/O', { skip: installed === undefined }, async () => {
+test('alpha.4 owner boundary protects a live preflight and a busy root is observed without session contents or model I/O', { skip: !process.env.DSH_INSTALL_DIR && installed === undefined }, async () => {
   const { Context, HostConnectionService, PiAiAdapter } = installed!;
   const ctx = new Context();
   let connection: InstanceType<typeof HostConnectionService>;

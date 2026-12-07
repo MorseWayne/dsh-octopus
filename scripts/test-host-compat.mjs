@@ -1,12 +1,12 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.2.3-alpha.3 /path/to/dsh-team-router.tgz
+// node scripts/test-host-compat.mjs 0.2.3-alpha.4 /path/to/dsh-team-router.tgz
 // node scripts/test-host-compat.mjs --canary 0.2.3 /path/to/dsh-team-router.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
@@ -56,7 +56,7 @@ try {
   assert.ok(pinned.includes('@deepseek-ai/dsh-app-boot') && pinned.includes('@deepseek-ai/dsh-subagent'));
   for (const name of pinned) deps[name] = host;
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'team-router-compat-test', private: true, type: 'module',
-    dependencies: { ...deps, [pkg]: 'file:./bundle.tgz' } }));
+    dependencies: { ...deps, '@deepseek-ai/dsh': host, [pkg]: 'file:./bundle.tgz' } }));
 
   const registry = 'https://registry.npmjs.org/';
   const userConfig = join(dir, 'user.npmrc');
@@ -73,7 +73,10 @@ try {
   for (const [entry, metadata] of Object.entries(lock)) {
     if (!/(?:^|\/)node_modules\/@deepseek-ai\/dsh-[^/]+$/.test(entry)) continue;
     assert.equal(metadata.version, host, `Wrong locked host: ${entry}`);
-    assert.equal(json(join(dir, entry, 'package.json')).version, host, `Wrong installed host: ${entry}`);
+    const packageFile = join(dir, entry, 'package.json');
+    // The full CLI locks optional native plugins for every OS; npm installs only the matching ones.
+    if (!existsSync(packageFile) && metadata.optional && metadata.os?.some(os => !os.startsWith('!')) && !metadata.os.includes(process.platform)) continue;
+    assert.equal(json(packageFile).version, host, `Wrong installed host: ${entry}`);
   }
   for (const name of pinned) {
     assert.equal(lock[`node_modules/${name}`]?.version, host, `Missing root Host dependency: ${name}`);
@@ -97,6 +100,7 @@ try {
   try { await import(pathToFileURL(localRequire.resolve(`${pkg}/client`)).href); }
   finally { delete globalThis.window; }
   const slots = new Map(), stops = [], requestedForms = [], optionalRemotes = [];
+  assert.ok(client.inject.includes('remote.models'));
   client.apply({
     effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
@@ -133,8 +137,8 @@ try {
   const tests = readdirSync(join(dir, 'test')).filter(file => file.endsWith('.test.ts')).sort();
   assert.ok(tests.includes('integration.test.ts') && tests.includes('settings.test.ts'));
   console.log(`Testing ${pkg}@${manifest.version} (${integrity}) against real DSH ${host}: ${tests.length} suites`);
-  execFileSync(process.execPath, ['--experimental-strip-types', '--test', ...tests.map(file => `test/${file}`)], {
-    cwd: dir, env: { ...process.env, DSH_HOME: join(dir, 'test-home'), DTR_TEST_UI_SOURCE_URL: pathToFileURL(join(repo, 'src', 'ui') + sep).href }, stdio: 'inherit',
+  execFileSync(process.execPath, ['--experimental-strip-types', '--test', '--test-isolation=none', ...tests.map(file => `test/${file}`)], {
+    cwd: dir, env: { ...process.env, DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home'), DTR_TEST_UI_SOURCE_URL: pathToFileURL(join(repo, 'src', 'ui') + sep).href }, stdio: 'inherit',
   });
 } finally {
   assert.equal(dirname(realpathSync(dir)), tempParent);

@@ -34,7 +34,7 @@ export interface ReviewerProbeResult {
     outcome: 'approved' | 'abstained' | 'invalid-response' | 'prepare-failed' | 'stream-failed' | 'cancelled' | 'timeout';
 }
 /** One fixed-data diagnostic, not dispatch, authorization, transport attestation or an agent tool.
- * The host action must authorize and check the exact route before calling. alpha.3 exposes no
+ * The host action must authorize and check the exact route before calling. alpha.4 exposes no
  * per-call retry knob; this single prepared stream never enters agent-loop request recovery. */
 export declare function runReviewerProbe(ctx: Pick<Context, 'llm'>, target: Readonly<{
     provider: string;

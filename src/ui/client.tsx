@@ -14,6 +14,7 @@ import { createCatalogReader } from './catalog-reader.ts';
 import { indexCatalog } from './catalog-index.ts';
 import { CategoryGroup } from './CategoryGroup.tsx';
 import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
+import { ProviderAvailability } from './ProviderAvailability.tsx';
 import { GrantDiagnostics } from './GrantDiagnostics.tsx';
 import type { InventoryReader } from './grant-diagnostics.ts';
 import {
@@ -67,7 +68,7 @@ interface ClientServices {
   remote: {
     pluginManager?: InventoryReader;
     settings?: { describe(): Promise<{ ok: true; value: { writable: boolean; namespaces: { ns: string; revision: number; value: unknown }[] } } | { ok: false }> };
-    session: { modelCatalog(): Promise<{ ok: true; value: ProfileCatalog } | { ok: false; error: { message: string } }> };
+    models: { catalog(): Promise<{ ok: true; value: ProfileCatalog } | { ok: false; error: { message: string } }> };
     $on(event: string, listener: () => void): () => void;
   };
   on(event: string, listener: () => void): () => void;
@@ -143,7 +144,7 @@ function DelegationSettings({ t, id, mode, strict, summary, onMode, onToggleStri
   </section>;
 }
 
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.session'];
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.models'];
 export function apply(ctx: Context): void {
   const client = ctx as unknown as ClientServices;
   ctx.effect(() => client.locale.register(NS, { en, zh }), 'team-router: editor dictionaries');
@@ -151,10 +152,19 @@ export function apply(ctx: Context): void {
   const grants = client.configForms.get(MODEL_AUTHORIZATION_ENTRY);
   let reader: InventoryReader | undefined;
   const inventory = () => reader;
+  const readerListeners = new Set<() => void>();
+  const subscribeInventory = (listener: () => void) => {
+    readerListeners.add(listener);
+    return () => { readerListeners.delete(listener); };
+  };
+  const setReader = (value: InventoryReader | undefined) => {
+    reader = value;
+    for (const listener of readerListeners) listener();
+  };
   const optional = ctx as unknown as { inject(keys: string[], callback: (child: Context) => void): void };
   optional.inject(['remote.pluginManager'], child => {
-    reader = (child as unknown as ClientServices).remote.pluginManager;
-    child.effect(() => () => { reader = undefined; }, 'team-router: release diagnostics reader');
+    setReader((child as unknown as ClientServices).remote.pluginManager);
+    child.effect(() => () => setReader(undefined), 'team-router: release diagnostics reader');
   });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
   optional.inject(['remote.settings'], child => {
@@ -174,7 +184,7 @@ export function apply(ctx: Context): void {
   const readForm = () => form.getSnapshot();
   const subscribeForm = (listener: () => void) => form.subscribe(listener);
 
-  const directory = createCatalogReader(() => client.remote.session.modelCatalog(), async () => {
+  const directory = createCatalogReader(() => client.remote.models.catalog(), async () => {
     const reply = await describe?.();
     const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'team-router') : undefined;
     const shown = form.getSnapshot();
@@ -183,7 +193,7 @@ export function apply(ctx: Context): void {
     return row.revision;
   }, (refresh, reconnect, verifyRevision) => [
     form.subscribe(verifyRevision),
-    ...['llm/adapters-updated','llm/models-updated','settings/document-updated','credentials/record-updated','credentials/reference-updated']
+    ...['plugin-manager/changed','llm/adapters-updated','llm/models-updated','settings/document-updated','credentials/record-updated','credentials/reference-updated']
       .map(event => client.remote.$on(event, refresh)),
     client.on('connection/reset', reconnect),
   ]);
@@ -201,6 +211,7 @@ export function apply(ctx: Context): void {
   function EditorForm({ t, editor }: { t: Translate; editor: RoutingEditor }): React.ReactNode {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
+    const inventoryReader = React.useSyncExternalStore(subscribeInventory, inventory);
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
     const {catalog, busy:catalogBusy, error:catalogError, revisionPending, confirmedRevision} =
       React.useSyncExternalStore(directory.subscribe, directory.getSnapshot);
@@ -462,6 +473,7 @@ export function apply(ctx: Context): void {
       </div>}
 
       {draft && <>
+        {catalogReady && <ProviderAvailability draft={draft} catalog={catalogIndex} reader={inventoryReader} t={t}/>}
         <SmartControls
           key={`${revision}:${savedReviewed?.reviewer.model??''}`}
           t={t} draft={draft} catalog={catalogIndex} catalogReady={catalogReady} catalogBusy={catalogBusy}

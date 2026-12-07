@@ -4,7 +4,7 @@ import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 export interface VerifiedPtcRoot {
     declaredBy(toolStep: ToolStep | undefined): boolean;
     bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
-    /** @internal alpha.3 PtcToolRegistry single-name lookup, matching its own pipeline. */
+    /** @internal alpha.4 PtcToolRegistry single-name lookup, matching its own pipeline. */
     binding?(name: string, scope?: Agent, toolStep?: ToolStep): ToolDefinition | undefined;
 }
 export type AuditedRoot = {
@@ -16,7 +16,7 @@ export type AuditedRoot = {
 };
 /** Single-name PTC binding lookup matching PtcToolRegistry's own pipeline, with a list fallback for test doubles. */
 export declare function lookupPtcBinding(root: VerifiedPtcRoot, name: string, agent: Agent, toolStep?: ToolStep): ToolDefinition | undefined;
-/** alpha.3 has no transport/executor attestation API. Isolate two read-only implementation probes;
+/** alpha.4 has no transport/executor attestation API. Isolate two read-only implementation probes;
  * exact class identity (never an adapter label) and released package versions are mandatory.
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
@@ -29,4 +29,4 @@ export interface ReviewedCoverage {
     auditedRoot?(agent: Agent): AuditedRoot | undefined;
 }
 export declare function hostPackageSources(ctx: Context): NodeJS.Require[];
-export declare function alpha3Coverage(ctx: Context): ReviewedCoverage;
+export declare function alpha4Coverage(ctx: Context): ReviewedCoverage;

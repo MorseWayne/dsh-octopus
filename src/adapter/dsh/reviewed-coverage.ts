@@ -9,7 +9,7 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 export interface VerifiedPtcRoot {
   declaredBy(toolStep: ToolStep | undefined): boolean;
   bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
-  /** @internal alpha.3 PtcToolRegistry single-name lookup, matching its own pipeline. */
+  /** @internal alpha.4 PtcToolRegistry single-name lookup, matching its own pipeline. */
   binding?(name: string, scope?: Agent, toolStep?: ToolStep): ToolDefinition | undefined;
 }
 export type AuditedRoot = { kind: 'native'; root: object } | { kind: 'ptc'; root: VerifiedPtcRoot };
@@ -29,7 +29,7 @@ export function lookupPtcBinding(
   return root.bindings(agent, toolStep).find(tool => tool.name === name) === current ? current : undefined;
 }
 
-/** alpha.3 has no transport/executor attestation API. Isolate two read-only implementation probes;
+/** alpha.4 has no transport/executor attestation API. Isolate two read-only implementation probes;
  * exact class identity (never an adapter label) and released package versions are mandatory.
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
@@ -49,12 +49,12 @@ export function hostPackageSources(ctx: Context) {
   return sources;
 }
 
-export function alpha3Coverage(ctx: Context): ReviewedCoverage {
+export function alpha4Coverage(ctx: Context): ReviewedCoverage {
   const sources = hostPackageSources(ctx);
   function prototypes(pkg: string, key: string): Set<object> {
     const result = new Set<object>();
     for (const req of sources) try {
-      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
+      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.4') continue;
       const proto = req(pkg)[key]?.prototype;
       if (proto) result.add(proto);
     } catch { /* optional host package, incompatible version, or distinct module graph */ }
@@ -78,20 +78,20 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
     if (provider === 'openai-codex') {
       if (role === 'parent') throw new PreparationRefused('Reviewed routing: the Codex subscription is not a verified parent transport. Select a native API parent.');
       // In 3.2.36 the subscription plugin keeps the registered wrapper in a closure.
-      // alpha.3's registration lacks an owner. No version, label or prototype comparison
+      // alpha.4's registration lacks an owner. No version, label or prototype comparison
       // can positively link the installed subscription module to this live registration.
       throw new PreparationRefused('Reviewed routing: the Codex subscription is not a verified reviewer. Its live adapter registration has no owner attestation on this host.');
     }
     if (/acp|antigravity/i.test(provider)) throw new PreparationRefused(`Reviewed routing: the ${role} adapter is not a verified native API transport.`);
-    // @internal alpha.3. Never probe an adapter, its settings or credentials to infer its transport.
+    // @internal alpha.4. Never probe an adapter, its settings or credentials to infer its transport.
     const llm = ctx.llm as unknown as { registration?(id: string): { adapter?: object } };
     if (!directInstance(llm.registration?.(provider)?.adapter, load().api))
-      throw new PreparationRefused(`Reviewed routing unsupported: the ${role} adapter is not a verified alpha.3 host-only API transport (agent-native/ACP paths are not covered).`);
+      throw new PreparationRefused(`Reviewed routing unsupported: the ${role} adapter is not a verified alpha.4 host-only API transport (agent-native/ACP paths are not covered).`);
   }
   type Layer = {tools: {get(name: string): ToolDefinition | undefined}};
   type ToolLayers = {global: Layer; peek(scope: object): Layer | undefined};
 
-  // alpha.3 registers the native tool directly in the fiber's scope. Looking
+  // alpha.4 registers the native tool directly in the fiber's scope. Looking
   // up the name in a root view can instead return an inherited or included tool.
   function toolLayers(context: Context): ToolLayers | undefined {
     return (context.tools as unknown as {layers?: ToolLayers}).layers;
@@ -99,7 +99,7 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
   function mounted(pkg: string, accept: (config: Record<string,unknown>) => boolean,
     caller?: {agent: Agent; tool: ToolDefinition}): boolean {
     for (const req of sources) try {
-      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.3') continue;
+      if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.4') continue;
       const hostReq = createRequire(req.resolve('@deepseek-ai/dsh-tools'));
       const {scopeOf, scopeChainOf} = hostReq('@deepseek-ai/dsh-scope');
       // Scope tags and parent links belong to this copy of the host modules.
@@ -136,15 +136,15 @@ export function alpha3Coverage(ctx: Context): ReviewedCoverage {
     return ctx.tools.get(name, agent);
   }
   function assertNativeRegistry(agent: Agent) {
-    if (auditedRoot(agent)?.kind !== 'native') throw new PreparationRefused('Reviewed routing requires an audited alpha.3 native tool registry.');
+    if (auditedRoot(agent)?.kind !== 'native') throw new PreparationRefused('Reviewed routing requires an audited alpha.4 native tool registry.');
   }
   function assertManagedRegistry(agent: Agent) {
-    if (!auditedRoot(agent)) throw new PreparationRefused('Managed routing requires an audited alpha.3 native or PTC tool registry.');
+    if (!auditedRoot(agent)) throw new PreparationRefused('Managed routing requires an audited alpha.4 native or PTC tool registry.');
   }
   return { auditedRoot, assertNativeRegistry, assertManagedRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
-      throw new PreparationRefused('Reviewed routing requires the verified alpha.3 fresh spawn backend, not an arbitrary in-process provider.');
+      throw new PreparationRefused('Reviewed routing requires the verified alpha.4 fresh spawn backend, not an arbitrary in-process provider.');
     if (team) return;
     if (!native || native !== liveTool(agent, 'subagent'))
       throw new PreparationRefused('Managed routing: the original subagent tool is no longer available to this Agent.');
