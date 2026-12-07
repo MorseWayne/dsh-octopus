@@ -39,6 +39,14 @@ export declare const localAgentsEn: {
     localAgentsAdvancedSummary: string;
     localAgentsWriteOn: string;
     localAgentsWriteOff: string;
+    localAgentsWriteWorktree: string;
+    localAgentsWritePolicyLabel: string;
+    localAgentsWritePolicyReadOnly: string;
+    localAgentsWritePolicyReadOnlyHint: string;
+    localAgentsWritePolicyWorktree: string;
+    localAgentsWritePolicyWorktreeHint: string;
+    localAgentsWritePolicyDirect: string;
+    localAgentsWritePolicyDirectHint: string;
     localAgentsAllowWrite: string;
     localAgentsAllowWriteHint: string;
     localAgentsTimeout: string;

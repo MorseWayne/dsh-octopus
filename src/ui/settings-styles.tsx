@@ -491,6 +491,7 @@ const CSS = `
 /* Local CLI agents tab */
 .dtr-local-pane { display: grid; gap: 18px; }
 .dtr-local-priority-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.dtr-local-write-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .dtr-local-cards-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .dtr-local-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .dtr-local-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--dtr-border-soft); border-radius: 12px; background: var(--dtr-surface); }
@@ -518,7 +519,7 @@ const CSS = `
   .dtr-exception-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container dtr-editor (max-width: 42rem) {
-  .dtr-smart-controls-grid, .dtr-local-grid, .dtr-local-priority-grid, .dtr-local-paths-grid { grid-template-columns: minmax(0, 1fr); }
+  .dtr-smart-controls-grid, .dtr-local-grid, .dtr-local-priority-grid, .dtr-local-write-grid, .dtr-local-paths-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container dtr-editor (max-width: 38rem) {
   .dtr-mode-grid, .dtr-route, .dtr-template-grid, .dtr-custom-form-grid { grid-template-columns: minmax(0, 1fr); }

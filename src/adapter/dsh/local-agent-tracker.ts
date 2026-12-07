@@ -383,7 +383,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'threadId' | 'usage'
+      'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);

@@ -9,11 +9,13 @@ import { safeSlice } from '../src/core/local-agent-runs.ts';
 import {
   buildLocalAgentsGuidance,
   createDefaultLocalAgentsConfig,
+  effectiveLocalAgentWritePolicy,
   parseAgyModelsOutput,
   parseCodexModelList,
   parseLocalAgentsConfig,
   resolveCliModelInvocation,
   selectLocalAgentTarget,
+  shouldAutoWorktree,
   type LocalAgentStatus,
 } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
@@ -1129,6 +1131,168 @@ test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict s
     await discardLocalAgentWorktree(wt2);
     assert.equal(existsSync(wt2.path), false);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree matrix, and guidance', () => {
+  // Default config is read-only.
+  const def = createDefaultLocalAgentsConfig();
+  assert.equal(def.writePolicy, 'read-only');
+  assert.equal(def.allowWrite, false);
+  assert.equal(effectiveLocalAgentWritePolicy(def), 'read-only');
+
+  // Legacy allowWrite: true without writePolicy maps cleanly to workspace-write.
+  const legacyWrite = parseLocalAgentsConfig({ allowWrite: true });
+  assert.equal(legacyWrite.writePolicy, 'workspace-write');
+  assert.equal(legacyWrite.allowWrite, true);
+
+  // Legacy allowWrite: false without writePolicy maps cleanly to read-only.
+  const legacyRo = parseLocalAgentsConfig({ allowWrite: false });
+  assert.equal(legacyRo.writePolicy, 'read-only');
+  assert.equal(legacyRo.allowWrite, false);
+
+  // Explicit writePolicy: 'worktree' keeps allowWrite false (no direct main-tree edits).
+  const wtCfg = parseLocalAgentsConfig({ writePolicy: 'worktree', allowWrite: true });
+  assert.equal(wtCfg.writePolicy, 'worktree');
+  assert.equal(wtCfg.allowWrite, false);
+
+  // Explicit writePolicy: 'workspace-write' syncs allowWrite true.
+  const directCfg = parseLocalAgentsConfig({ writePolicy: 'workspace-write', allowWrite: false });
+  assert.equal(directCfg.writePolicy, 'workspace-write');
+  assert.equal(directCfg.allowWrite, true);
+
+  // Invalid writePolicy is rejected.
+  assert.throws(() => parseLocalAgentsConfig({ writePolicy: 'yolo' }), /writePolicy/);
+
+  // Auto-worktree decision matrix.
+  assert.equal(shouldAutoWorktree('read-only', 'deep'), false);
+  assert.equal(shouldAutoWorktree('read-only', 'deep', true), true);
+  assert.equal(shouldAutoWorktree('workspace-write', 'deep'), false);
+  assert.equal(shouldAutoWorktree('workspace-write', 'deep', true), true);
+  assert.equal(shouldAutoWorktree('worktree', 'deep'), true);
+  assert.equal(shouldAutoWorktree('worktree', 'frontend-engineering'), true);
+  assert.equal(shouldAutoWorktree('worktree', 'code-review'), false);
+  assert.equal(shouldAutoWorktree('worktree', 'scout'), false);
+  assert.equal(shouldAutoWorktree('worktree', 'code-review', true), true);
+  assert.equal(shouldAutoWorktree('worktree', 'deep', false), false);
+
+  // Guidance reflects each tier accurately.
+  assert.match(buildLocalAgentsGuidance(legacyRo, ['codex']), /read-only by default/i);
+  assert.match(buildLocalAgentsGuidance(wtCfg, ['codex']), /automatically use isolated Git worktree/i);
+  assert.match(buildLocalAgentsGuidance(directCfg, ['codex']), /Workspace writes are enabled/i);
+});
+
+test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only categories, explicit false, and non-Git fallback)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dtr-wt-policy-'));
+  const repoDir = join(root, 'repo');
+  const nonGitDir = join(root, 'plain');
+  const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+  const h = await NativeHarness.create();
+
+  try {
+    execFileSync('mkdir', ['-p', repoDir, nonGitDir]);
+    git(repoDir, ['init']);
+    git(repoDir, ['config', 'user.name', 'Test User']);
+    git(repoDir, ['config', 'user.email', 'test@example.com']);
+    writeFileSync(join(repoDir, 'index.ts'), 'export const v = 1;\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'init']);
+
+    await h.unloadRouter();
+    const cfg = createDefaultRoutingConfig();
+    cfg.localAgents = {
+      ...createDefaultLocalAgentsConfig(),
+      priority: 'local-first',
+      writePolicy: 'worktree',
+      allowWrite: false,
+    };
+    const discovery = new LocalAgentDiscovery({
+      probeFn: async id => sampleStatuses().find(s => s.id === id)!,
+    });
+    await discovery.probeAll(cfg.localAgents);
+
+    const calls: Array<{ cwd: string; allowWrite: boolean; prompt: string }> = [];
+    const router = new TeamRouter(
+      h.ctx,
+      { routing: createVolatile(cfg), stateDir: join(root, 'state') } as never,
+      {
+        localAgentDiscovery: discovery,
+        localAgentRunner: async req => {
+          calls.push({ cwd: req.cwd, allowWrite: req.allowWrite, prompt: req.prompt });
+          return { response: 'Done', durationMs: 25, threadId: 'thr-wt' };
+        },
+      },
+    );
+    await router.start();
+    const lead = await h.lead('wt-policy-root');
+
+    // Status exposes writePolicy = 'worktree' and allowWrite = false.
+    const statusRes = await h.tool<Record<string, unknown>>(lead, 'local_agent_status', {});
+    assert.equal(statusRes.writePolicy, 'worktree');
+    assert.equal(statusRes.allowWrite, false);
+
+    // 1) Non-read-only category automatically spawns an isolated Git worktree.
+    const resAuto = await h.tool<Record<string, unknown>>(lead, 'local_agent_delegate', {
+      category: 'deep',
+      description: 'Edit feature in repo',
+      prompt: 'Implement v2',
+      agent: 'codex',
+      cwd: repoDir,
+    });
+    assert.equal(resAuto.readOnly, false);
+    assert.ok(resAuto.worktree && typeof resAuto.worktree === 'object');
+    assert.notEqual(calls[0]!.cwd, repoDir);
+    assert.equal(calls[0]!.allowWrite, true);
+    assert.match(calls[0]!.prompt, /ISOLATED GIT WORKTREE/);
+
+    // Clean up worktree created in step 1.
+    await discardLocalAgentWorktree(resAuto.worktree as { branch: string; path: string; baseRepoPath: string; status: 'active' });
+
+    // 2) Read-only category (code-review) stays read-only without creating a worktree.
+    const resReview = await h.tool<Record<string, unknown>>(lead, 'local_agent_delegate', {
+      category: 'code-review',
+      description: 'Review code',
+      prompt: 'Inspect index.ts',
+      agent: 'codex',
+      cwd: repoDir,
+    });
+    assert.equal(resReview.readOnly, true);
+    assert.equal(resReview.worktree, undefined);
+    assert.equal(calls[1]!.cwd, repoDir);
+    assert.equal(calls[1]!.allowWrite, false);
+
+    // 3) Explicit worktree: false forces read-only even for non-read-only category.
+    const resFalse = await h.tool<Record<string, unknown>>(lead, 'local_agent_delegate', {
+      category: 'deep',
+      description: 'Analyze only',
+      prompt: 'Just read architecture',
+      agent: 'codex',
+      cwd: repoDir,
+      worktree: false,
+    });
+    assert.equal(resFalse.readOnly, true);
+    assert.equal(resFalse.worktree, undefined);
+    assert.equal(calls[2]!.allowWrite, false);
+
+    // 4) Non-Git directory under auto-worktree falls back safely to read-only instead of failing.
+    const resPlain = await h.tool<Record<string, unknown>>(lead, 'local_agent_delegate', {
+      category: 'deep',
+      description: 'Inspect plain folder',
+      prompt: 'Check folder contents',
+      agent: 'codex',
+      cwd: nonGitDir,
+    });
+    assert.equal(resPlain.readOnly, true);
+    assert.equal(resPlain.worktree, undefined);
+    assert.equal(calls[3]!.cwd, nonGitDir);
+    assert.equal(calls[3]!.allowWrite, false);
+    assert.match(calls[3]!.prompt, /Execution policy: READ-ONLY/);
+    const snapPlain = router.localAgents.tracker.get(String(resPlain.runId), true);
+    assert.equal(snapPlain?.readOnly, true);
+    assert.ok(snapPlain?.transcript?.some(item => item.id === 'worktree-fallback'));
+  } finally {
+    await h.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -6,12 +6,14 @@ import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
   MAX_LOCAL_AGENT_EXCEPTIONS,
+  effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
   type LocalAgentException,
   type LocalAgentId,
   type LocalAgentModelEntry,
   type LocalAgentPriority,
   type LocalAgentStatus,
+  type LocalAgentWritePolicy,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import { Icon } from './ModelPicker.tsx';
@@ -107,8 +109,16 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
     onChange({ ...localCfg, ...patch });
   };
 
+  const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
+
   const setPriority = (priority: LocalAgentPriority) => {
     if (priority !== localCfg.priority) update({ priority });
+  };
+
+  const setWritePolicy = (next: LocalAgentWritePolicy) => {
+    if (next !== writePolicy || localCfg.writePolicy !== next) {
+      update({ writePolicy: next, allowWrite: next === 'workspace-write' });
+    }
   };
 
   const toggleAgent = (id: LocalAgentId) => {
@@ -193,6 +203,26 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
           <Icon name="info" />
           <span>{t('localAgentsSharedHint', { preference: t(PREFERENCE_COPY[sharedPref]), reviewer: reviewerLabel })}</span>
         </p>
+      </section>
+
+      {/* 1b. File write policy: read-only / isolated worktree / direct workspace write */}
+      <section className="dtr-section" aria-labelledby={`${instance}-local-write-policy`}>
+        <h3 id={`${instance}-local-write-policy`}>{t('localAgentsWritePolicyLabel')}</h3>
+        <div role="radiogroup" aria-labelledby={`${instance}-local-write-policy`} className="dtr-local-write-grid">
+          {([
+            { id: 'read-only', title: t('localAgentsWritePolicyReadOnly'), note: t('localAgentsWritePolicyReadOnlyHint') },
+            { id: 'worktree', title: t('localAgentsWritePolicyWorktree'), note: t('localAgentsWritePolicyWorktreeHint') },
+            { id: 'workspace-write', title: t('localAgentsWritePolicyDirect'), note: t('localAgentsWritePolicyDirectHint') },
+          ] as const).map(opt => {
+            const active = writePolicy === opt.id;
+            return <button key={opt.id} type="button" role="radio" aria-checked={active} className="dtr-mode"
+              onClick={() => setWritePolicy(opt.id)}>
+              <span className="dtr-mode-title">{opt.title}</span>
+              {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
+              <span className="dtr-mode-copy">{opt.note}</span>
+            </button>;
+          })}
+        </div>
       </section>
     </fieldset>
 
@@ -367,22 +397,17 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
     <details className="dtr-section dtr-card dtr-advanced">
       <summary>
         {t('localAgentsAdvancedSummary', {
-          writeState: t(localCfg.allowWrite ? 'localAgentsWriteOn' : 'localAgentsWriteOff'),
+          writeState: t(
+            writePolicy === 'workspace-write'
+              ? 'localAgentsWriteOn'
+              : writePolicy === 'worktree'
+                ? 'localAgentsWriteWorktree'
+                : 'localAgentsWriteOff',
+          ),
           timeout: localCfg.timeoutSeconds,
         })}
       </summary>
       <div className="dtr-advanced-body">
-        <div className="dtr-toggle-row">
-          <div>
-            <strong id={`${instance}-local-write`}>{t('localAgentsAllowWrite')}</strong>
-            <p id={`${instance}-local-write-hint`} className="dtr-muted">{t('localAgentsAllowWriteHint')}</p>
-          </div>
-          <button type="button" role="switch" aria-checked={localCfg.allowWrite}
-            aria-labelledby={`${instance}-local-write`} aria-describedby={`${instance}-local-write-hint`}
-            className="dtr-switch" disabled={disabled}
-            onClick={() => update({ allowWrite: !localCfg.allowWrite })} />
-        </div>
-
         <label className="dtr-field dtr-history">
           {t('localAgentsTimeout')}
           <input type="number" min={LOCAL_AGENT_MIN_TIMEOUT_SECONDS} max={LOCAL_AGENT_MAX_TIMEOUT_SECONDS} step={10}

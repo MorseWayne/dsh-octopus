@@ -4,6 +4,10 @@ export declare const LOCAL_AGENT_IDS: readonly ["codex", "agy"];
 export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
 export declare const LOCAL_AGENT_PRIORITIES: readonly ["dsh-first", "local-first"];
 export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
+export declare const LOCAL_AGENT_WRITE_POLICIES: readonly ["read-only", "worktree", "workspace-write"];
+export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
+/** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
+export declare const LOCAL_AGENT_READ_ONLY_CATEGORIES: readonly ["code-review", "scout"];
 export declare const LOCAL_AGENT_STATUS_PATH = "api/team-router/local-agents/status";
 export declare const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export declare const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
@@ -30,7 +34,10 @@ export interface LocalAgentsConfig {
     priority: LocalAgentPriority;
     agents: Record<LocalAgentId, LocalAgentEntryConfig>;
     exceptions: LocalAgentException[];
+    /** Legacy boolean kept synchronized with `writePolicy === 'workspace-write'` for backwards compatibility. */
     allowWrite: boolean;
+    /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
+    writePolicy?: LocalAgentWritePolicy;
     timeoutSeconds: number;
 }
 export interface LocalAgentModelEntry {
@@ -62,6 +69,9 @@ export interface LocalAgentStatusResponse {
 }
 export declare function isLocalAgentId(value: unknown): value is LocalAgentId;
 export declare function isLocalAgentPriority(value: unknown): value is LocalAgentPriority;
+export declare function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy;
+export declare function effectiveLocalAgentWritePolicy(config: Pick<LocalAgentsConfig, 'writePolicy' | 'allowWrite'> | undefined): LocalAgentWritePolicy;
+export declare function shouldAutoWorktree(writePolicy: LocalAgentWritePolicy, categoryId: string, explicitWorktree?: boolean): boolean;
 export declare function createDefaultLocalAgentsConfig(): LocalAgentsConfig;
 export declare function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig;
 export declare function parseLocalAgentsConfig(input: unknown, basePath?: string): LocalAgentsConfig;

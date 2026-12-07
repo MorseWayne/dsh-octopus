@@ -11,6 +11,12 @@ export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
 export const LOCAL_AGENT_PRIORITIES = Object.freeze(['dsh-first', 'local-first'] as const);
 export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
 
+export const LOCAL_AGENT_WRITE_POLICIES = Object.freeze(['read-only', 'worktree', 'workspace-write'] as const);
+export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
+
+/** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
+export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
+
 export const LOCAL_AGENT_STATUS_PATH = 'api/team-router/local-agents/status';
 export const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
@@ -48,7 +54,10 @@ export interface LocalAgentsConfig {
   priority: LocalAgentPriority;
   agents: Record<LocalAgentId, LocalAgentEntryConfig>;
   exceptions: LocalAgentException[];
+  /** Legacy boolean kept synchronized with `writePolicy === 'workspace-write'` for backwards compatibility. */
   allowWrite: boolean;
+  /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
+  writePolicy?: LocalAgentWritePolicy;
   timeoutSeconds: number;
 }
 
@@ -90,6 +99,30 @@ export function isLocalAgentPriority(value: unknown): value is LocalAgentPriorit
   return value === 'dsh-first' || value === 'local-first';
 }
 
+export function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy {
+  return value === 'read-only' || value === 'worktree' || value === 'workspace-write';
+}
+
+export function effectiveLocalAgentWritePolicy(
+  config: Pick<LocalAgentsConfig, 'writePolicy' | 'allowWrite'> | undefined,
+): LocalAgentWritePolicy {
+  if (config?.writePolicy && isLocalAgentWritePolicy(config.writePolicy)) {
+    return config.writePolicy;
+  }
+  return config?.allowWrite === true ? 'workspace-write' : 'read-only';
+}
+
+export function shouldAutoWorktree(
+  writePolicy: LocalAgentWritePolicy,
+  categoryId: string,
+  explicitWorktree?: boolean,
+): boolean {
+  if (explicitWorktree === true) return true;
+  if (explicitWorktree === false) return false;
+  if (writePolicy !== 'worktree') return false;
+  return !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(categoryId);
+}
+
 export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
   return {
     priority: 'dsh-first',
@@ -99,6 +132,7 @@ export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
     },
     exceptions: [],
     allowWrite: false,
+    writePolicy: 'read-only',
     timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
   };
 }
@@ -150,7 +184,7 @@ function parseScope(value: unknown, path: string): string {
 }
 
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
-  const src = ownRecord(input, basePath, ['priority', 'agents', 'exceptions', 'allowWrite', 'timeoutSeconds']);
+  const src = ownRecord(input, basePath, ['priority', 'agents', 'exceptions', 'allowWrite', 'writePolicy', 'timeoutSeconds']);
   const defaults = createDefaultLocalAgentsConfig();
 
   let priority: LocalAgentPriority = defaults.priority;
@@ -212,6 +246,15 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     allowWrite = src.allowWrite;
   }
 
+  let writePolicy: LocalAgentWritePolicy = allowWrite ? 'workspace-write' : 'read-only';
+  if (Object.hasOwn(src, 'writePolicy') && src.writePolicy !== undefined) {
+    if (!isLocalAgentWritePolicy(src.writePolicy)) {
+      fail(`${basePath}.writePolicy`, `expected ${LOCAL_AGENT_WRITE_POLICIES.join(', ')}`);
+    }
+    writePolicy = src.writePolicy;
+    allowWrite = writePolicy === 'workspace-write';
+  }
+
   let timeoutSeconds = defaults.timeoutSeconds;
   if (Object.hasOwn(src, 'timeoutSeconds')) {
     const v = src.timeoutSeconds;
@@ -221,7 +264,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     timeoutSeconds = v;
   }
 
-  return { priority, agents, exceptions, allowWrite, timeoutSeconds };
+  return { priority, agents, exceptions, allowWrite, writePolicy, timeoutSeconds };
 }
 
 export function sortEfforts(efforts: Iterable<string>): string[] {
@@ -668,9 +711,12 @@ export function buildLocalAgentsGuidance(
 ): string {
   if (readyAgents.length === 0) return '';
   const list = readyAgents.join(', ');
-  const writeBoundary = config.allowWrite
+  const writePolicy = effectiveLocalAgentWritePolicy(config);
+  const writeBoundary = writePolicy === 'workspace-write'
     ? 'Workspace writes are enabled for local agents (pass `worktree: true` for isolated Git branch edits with UI diff/merge).'
-    : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
+    : writePolicy === 'worktree'
+      ? 'Local agents automatically use isolated Git worktree branches with UI diff/merge for non-read-only tasks (code-review and scout stay read-only; pass `worktree: false` to force read-only, or `worktree: true` to force a worktree).'
+      : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
   if (config.priority === 'local-first') {
     return [
       `[team-router: local-agents (${list}) · local-first]`,

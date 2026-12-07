@@ -19,10 +19,13 @@ import {
 import {
   LOCAL_AGENT_IDS,
   LOCAL_AGENT_LABELS,
+  effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
   isLocalAgentId,
+  isLocalAgentWritePolicy,
   resolveCliModelInvocation,
   selectLocalAgentTarget,
+  shouldAutoWorktree,
   type LocalAgentId,
   type LocalAgentsConfig,
 } from '../../core/local-agents.ts';
@@ -120,10 +123,12 @@ export function presentLocalAgentStatusResult(_args: unknown, result: ToolResult
   const data = parseToolResultJson(result);
   if (!data) return undefined;
   const priority = typeof data.priority === 'string' ? data.priority : 'dsh-first';
-  const allowWrite = data.allowWrite === true;
+  const writePolicy = isLocalAgentWritePolicy(data.writePolicy)
+    ? data.writePolicy
+    : (data.allowWrite === true ? 'workspace-write' : 'read-only');
   const agents = Array.isArray(data.agents) ? data.agents as Record<string, unknown>[] : [];
   const lines = [
-    `**Priority:** \`${priority}\` · **Write policy:** ${allowWrite ? 'workspace-write' : 'read-only'}`,
+    `**Priority:** \`${priority}\` · **Write policy:** \`${writePolicy}\``,
     '',
   ];
   for (const agent of agents) {
@@ -545,9 +550,11 @@ export class LocalAgentTools {
           forceRefresh: args.refresh === true,
           signal,
         });
+        const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
         return JSON.parse(JSON.stringify({
           priority: localCfg.priority,
-          allowWrite: localCfg.allowWrite,
+          writePolicy,
+          allowWrite: writePolicy === 'workspace-write',
           timeoutSeconds: localCfg.timeoutSeconds,
           sharedPreference: routing.preference ?? routing.reviewed?.priority ?? 'balanced',
           sharedReviewer: routing.smart?.reviewer
@@ -622,7 +629,10 @@ export class LocalAgentTools {
         const requestedAgent = args.agent as LocalAgentId | undefined;
         const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
         const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
-        const useWorktree = args.worktree === true;
+        const explicitWorktree = typeof args.worktree === 'boolean' ? args.worktree : undefined;
+        const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
+        const requestedWorktree = shouldAutoWorktree(writePolicy, cat.id, explicitWorktree);
+        const autoWorktree = requestedWorktree && explicitWorktree !== true;
         const resumeRunId = typeof args.resume_run_id === 'string' && args.resume_run_id.trim()
           ? args.resume_run_id.trim()
           : undefined;
@@ -732,11 +742,8 @@ export class LocalAgentTools {
           }
         }
 
-        const effectiveAllowWrite = useWorktree ? true : localCfg.allowWrite;
+        const initialAllowWrite = requestedWorktree ? true : writePolicy === 'workspace-write';
         const categoryPrompt = buildCategoryPrompt(cat, prompt);
-        const fullPrompt = useWorktree
-          ? `${WORKTREE_BOUNDARY}\n\n${categoryPrompt}`
-          : (effectiveAllowWrite ? categoryPrompt : `${READ_ONLY_BOUNDARY}\n\n${categoryPrompt}`);
 
         const runId = this.tracker.start({
           sessionId: String(caller.id),
@@ -745,7 +752,7 @@ export class LocalAgentTools {
           category: cat.id,
           description,
           prompt,
-          readOnly: !effectiveAllowWrite,
+          readOnly: !initialAllowWrite,
           cwd: baseCwd,
           ...(requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {}),
           ...(requestedModel ? { model: requestedModel } : {}),
@@ -765,25 +772,51 @@ export class LocalAgentTools {
           };
 
           let effectiveCwd = baseCwd;
+          let useWorktree = requestedWorktree;
+          let effectiveAllowWrite = initialAllowWrite;
           let worktreeInfo: LocalAgentWorktreeInfo | undefined;
           if (useWorktree) {
             const wtLabel = 'Creating isolated Git worktree…';
             this.tracker.setPhase(runId, 'selecting', wtLabel, false);
             setProgress(wtLabel);
             logJob(`▸ ${wtLabel}\n`);
-            worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, this.worktreeBaseDir);
-            effectiveCwd = worktreeInfo.path;
-            this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
-            this.tracker.upsertTranscript(runId, {
-              id: 'worktree-created',
-              kind: 'status',
-              at: Date.now(),
-              title: `Isolated Git worktree ready (${worktreeInfo.branch})`,
-              detail: worktreeInfo.path,
-              tone: 'info',
-            });
-            logJob(`▸ Worktree branch ${worktreeInfo.branch} @ ${worktreeInfo.path}\n`);
+            try {
+              worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, this.worktreeBaseDir);
+              effectiveCwd = worktreeInfo.path;
+              this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
+              this.tracker.upsertTranscript(runId, {
+                id: 'worktree-created',
+                kind: 'status',
+                at: Date.now(),
+                title: `Isolated Git worktree ready (${worktreeInfo.branch})`,
+                detail: worktreeInfo.path,
+                tone: 'info',
+              });
+              logJob(`▸ Worktree branch ${worktreeInfo.branch} @ ${worktreeInfo.path}\n`);
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              if (autoWorktree && /requires a Git repository/i.test(reason)) {
+                useWorktree = false;
+                effectiveAllowWrite = false;
+                this.tracker.updateMeta(runId, { readOnly: true });
+                this.tracker.upsertTranscript(runId, {
+                  id: 'worktree-fallback',
+                  kind: 'status',
+                  at: Date.now(),
+                  title: 'Not a Git repository — running read-only instead of auto-worktree',
+                  detail: baseCwd,
+                  tone: 'warning',
+                });
+                logJob(`▸ Auto-worktree skipped (${baseCwd} is not a Git repo); falling back to read-only\n`);
+              } else {
+                throw err;
+              }
+            }
           }
+
+          const fullPrompt = useWorktree
+            ? `${WORKTREE_BOUNDARY}\n\n${categoryPrompt}`
+            : (effectiveAllowWrite ? categoryPrompt : `${READ_ONLY_BOUNDARY}\n\n${categoryPrompt}`);
 
           setProgress('Probing local CLI agents…');
           logJob(`▸ Task: ${description} [${cat.id} · ${useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only'}]\n`);
@@ -1059,8 +1092,8 @@ export class LocalAgentTools {
             runId,
             category: cat.id,
             description,
-            readOnly: !effectiveAllowWrite,
-            ...(useWorktree ? { worktreeRequested: true } : {}),
+            readOnly: !initialAllowWrite,
+            ...(requestedWorktree ? { worktreeRequested: true } : {}),
             ...(requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {}),
           }));
         }

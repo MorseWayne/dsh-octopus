@@ -486,7 +486,9 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
   const running = phase === 'preparing' || phase === 'start';
 
   const priority = typeof data?.priority === 'string' ? data.priority : undefined;
-  const allowWrite = data?.allowWrite === true;
+  const writePolicy = data?.writePolicy === 'worktree'
+    ? 'worktree'
+    : (data?.writePolicy === 'workspace-write' || data?.allowWrite === true ? 'workspace-write' : 'read-only');
   const agents = Array.isArray(data?.agents) ? data.agents as Record<string, unknown>[] : [];
   const readyLabels = agents
     .filter(a => a.enabled !== false && a.available === true)
@@ -528,7 +530,11 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                 {priority && <span><span className="dtr-tv-fact-k">{t('localAgentsPriorityLabel')}</span>{priority}</span>}
                 <span>
                   <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-                  {allowWrite ? t('localAgentsWriteTag') : t('localAgentsReadOnlyTag')}
+                  {writePolicy === 'workspace-write'
+                    ? t('localAgentsWriteTag')
+                    : writePolicy === 'worktree'
+                      ? t('localAgentsWorktreeTag')
+                      : t('localAgentsReadOnlyTag')}
                 </span>
               </div>
               <div className="dtr-tv-status-grid">
