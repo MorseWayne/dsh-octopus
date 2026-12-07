@@ -109,7 +109,14 @@ try {
     slots: { inject: (_, fn) => fn(), register: (options, component) => { slots.set(options.name, { options, component }); return () => slots.delete(options.name); } },
   });
   assert.deepEqual(requestedForms.sort(), ['subagent-model-selection-settings', 'team-router']);
-  assert.deepEqual(optionalRemotes.sort(), ['remote.pluginManager', 'remote.settings']);
+  assert.deepEqual(optionalRemotes.sort(), [
+    'remote.pluginManager',
+    'remote.settings',
+    'resources',
+    'sessionActivities',
+    'sidebarRight',
+    'sidebarRightTabs',
+  ]);
   const detail = slots.get('plugins.bundle.config'), settings = slots.get('settings.section');
   assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'team-router');
   assert.equal(typeof detail.component, 'function'); assert.equal(detail.component, settings.component);
