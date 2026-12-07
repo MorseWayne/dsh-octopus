@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.4.0-547DAE?style=flat-square" alt="Version 2.4.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
 
 <p>
   <a href="#-为什么用它">为什么用它</a> ·
-  <a href="#️-v240-重磅新增本机-cli-agent-协同codex--agy">本机 Agent（v2.4.0）</a> ·
+  <a href="#local-cli-agents">本机 Agent</a> ·
   <a href="#固定规则智能选模与旧版强制复核">智能选模</a> ·
   <a href="#-3-步快速上手">3 步上手</a> ·
   <a href="#-工作原理">工作原理</a> ·
@@ -54,7 +54,9 @@
 
 ---
 
-## 🖥️ v2.4.0 重磅新增：本机 CLI Agent 协同（Codex / AGY）
+<a id="local-cli-agents"></a>
+
+## 本机 CLI Agent：Codex 与 AGY
 
 很多开发者同时订阅了本机的 **Codex CLI** 或 **Antigravity（`agy`）**。从 **v2.4.0** 开始，`dsh-team-router` 不再把它们留在会话之外，而是以一等公民的方式接入 DSH：统一选模、全链路可视化、支持多轮续聊，并且用 Git Worktree 把“让外部 CLI 写代码”变成**先看 Diff、确认再合入**的安全闭环。
 
@@ -71,13 +73,13 @@
 - **聊天气泡原生工具卡片**：直接展示所选 CLI、模型与推理档位、任务类别、读写/Worktree 策略、裁判徽章与实时阶段；点击 **「实时观看 ↗ / 打开会话 ↗」** 即可拉起右侧栏。
 - **左侧会话面板「本机 Agent」活动区块**：汇总当前会话所有运行中与历史任务，展示实时计数、Worktree（`wt`）标记与快捷 **「停止」** 按钮（Unix 进程组级安全终止，同时清理子孙进程）。
 - **右侧栏独立实时会话视图（SSE 推流）**：服务端通过 `GET /api/team-router/local-agents/runs/stream` 以 **Server-Sent Events** 零延迟推送实时事件（断线自动退避重连 + 快照兜底），原生呈现可折叠思维链、工具命令（`CMD`）与输入输出（`IN`/`OUT`）、Markdown 回复、耗时与 Token 统计。
-- **原生后台任务集成**：支持传 `run_in_background: true`，长耗时分析立即返回 `jobId` 并接入 DSH 后台任务体系（`job_output` / `job_kill`），不阻塞主对话继续推进。
+- **插件自管执行与完成通知**：支持传 `run_in_background: true`，长耗时任务立即返回 `{ status: "background", runId, turn }`，不再占用 DSH 后台任务（避免与「后台任务」双重展示，普通 DSH job 行为保持不变）。轮次结束后，进程内尽力向主会话发送一次完成通知；主会话可通过 `local_agent_result({ run_id, turn, offset? })` 按轮重读保留的结果（长结果每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读），或通过 `local_agent_cancel({ run_id, turn })` 精确停止指定轮次避免误杀。
 
-### 3. 多轮追问续聊 + 磁盘原子持久化（重启不丢）
+### 3. 多轮追问续聊 + 磁盘按轮保存
 - **多轮续聊**：原生对接 Codex `codex exec resume <threadId>` 与 AGY `agy --resume <conversation_id>`：
-  - **人在右侧栏直接追问**：任务完成后，右侧栏底部自动展示续聊输入框（`Enter` 发送、`Shift+Enter` 换行），每轮追问作为独立气泡无缝接入同一会话，完整保留前文上下文；
+  - **人在右侧栏直接追问**：任务完成后，右侧栏底部自动展示续聊输入框（`Enter` 发送、`Shift+Enter` 换行），每轮追问作为独立气泡无缝接入同一会话，完整保留前文上下文（需打开所属会话；手动追问不会唤醒主会话）；
   - **主助手程序化续聊**：主助手调用 `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` 即可在同一线程上继续深挖或补做验证。
-- **重启不丢历史**：会话快照与完整 transcript 采用**临时文件原子重命名**持久化到 `~/.dsh/storages/team-router/local-agent-runs.json`。DSH 服务重启后历史会话与记录自动恢复，重启时正在运行的任务会自动收敛为 `killed`（`Interrupted by DSH restart`），不留僵尸状态。
+- **重启后的历史**：会话快照与限长的过程记录采用**临时文件原子重命名**持久化到 `~/.dsh/storages/team-router/local-agent-runs.json`。DSH 服务重启后历史会话与记录自动恢复，重启时正在运行的任务会自动收敛为 `killed`（`Interrupted by DSH restart`），不留僵尸状态。重启后只有已落盘的历史结果才可经 `local_agent_result` 重读（结果库每 run 保留最近 32 个结束轮次、全局目标 40 条 run，不淘汰活跃任务；已结束的旧 run 仍可查看）。
 
 ### 4. 自动 Git Worktree 隔离编辑 + Diff / Merge / Discard 安全闭环
 本机 Agent 默认运行在**只读边界（`allowWrite: false`）**。当你希望 Codex 或 AGY 动手改代码、跑测试，又不愿它们直接污染当前主工作区时：
@@ -91,8 +93,12 @@
 
 | 工具 | 关键参数 | 说明 |
 |---|---|---|
-| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category?`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description?` | 委派任务给本机 CLI Agent；省略 `agent` 时按异常规则与能力证据自动择优 |
+| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | 委派任务给本机 CLI Agent（或通过 `resume_run_id` 续跑）；传 `run_in_background: true` 时返回 `{ status: "background", runId, turn }`，不使用 DSH job |
+| `local_agent_result` | `run_id`, `turn`, `offset?` | 按轮重读保留的本机 Agent 结果（支持可选 `offset` 分页，每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读） |
+| `local_agent_cancel` | `run_id`, `turn` | 停止指定运行中的本机 Agent 轮次，避免误杀其他轮次 |
 | `local_agent_status` | `refresh?` (`boolean`) | 检测并返回本机 Codex / AGY 的安装路径、登录态、实时模型清单与当前策略 |
+
+> **插件顶层可选执行配置（`localAgentExecution`）**：与 `routing` 同级，支持可选配置 `localAgentExecution.maxConcurrentPerSession`（默认 `10`）与 `localAgentExecution.wakeOnResult`（默认 `true`；设为 `false` 时仅排入主会话收件箱而不主动唤醒）。写盘失败会有提示；结果在当前进程中仍可读取，但可能无法跨重启保留。
 
 <details>
 <summary><strong>V3 配置示例：<code>routing.localAgents</code>（点击展开）</strong></summary>
@@ -159,13 +165,13 @@
 ### 第 1 步：安装或升级插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@2.4.0`，点击安装并启用（已安装用户可直接升级）。
-2. 重启 DSH 服务并刷新页面（升级至 2.4.0 新增服务端 SSE 与 Worktree 路由，建议重启一次使全部后端路由生效）。
+1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@3.0.0`，点击安装并启用。
+2. 如果 DSH 提示需要重启，请重启并刷新页面。
 
 **命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@2.4.0
+dsh plugin --profile web add dsh-team-router@3.0.0
 ```
 
 > 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部提供 **「模型路由（DSH 子助手）」**、**「本机 Agent」** 和 **「模型能力库」** 三个标签页。
@@ -185,8 +191,9 @@ dsh plugin --profile web add dsh-team-router@2.4.0
 
 > [!IMPORTANT]
 > **版本兼容与升级说明**
+> - **3.0.0 不兼容变更**：新发起的本机后台任务返回 `runId` 和 `turn`，不再返回 `jobId`。旧脚本应将这类任务的 `job_output(jobId)` 和 `job_kill(jobId)` 分别改为 `local_agent_result({ run_id: runId, turn })` 和 `local_agent_cancel({ run_id: runId, turn })`。已有 V3 路由配置无需迁移；普通 DSH 后台任务及历史作业记录不变。
 > - **2.3.x → 2.4.0 平滑升级**：已有 V3 `routing` 配置零改动即可升级；`localAgents` 未配置时自动采用安全默认值（DSH 优先、Codex & AGY 自动探测启用、只读模式、超时 600s）。
-> - **1.0.0 历史兼容范围**：旧配置没有显式启用 `scout` 就保持停用；精简 7 类和严格校验行为不变。插件 2.4.0 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。不再读取或迁移远古 V1/V2 配置。
+> - **宿主兼容范围**：插件 3.0.0 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。不迁移旧 V1/V2 配置。
 
 > [!NOTE]
 > **边界说明**：本插件为 DSH 原生子智能体、Agent Teams 以及通过 `local_agent_delegate` 受控启动的本机 Codex / AGY 提供统一选模、观测与 Worktree 隔离协作，不干预 Cursor 等外部 IDE 或桥接内部私有的再委派流程。受管 DSH 子模型可以来自独立的 provider 插件，但在宿主目录中出现只表示可发现；还须满足实际工具、档位、任务能力和会话授权（详见[架构说明](docs/ARCHITECTURE.md#本机-cli-agent-协同codex--agy)）。

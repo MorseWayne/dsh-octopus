@@ -192,13 +192,13 @@ export async function fetchLocalAgentRunDetail(
   }
 }
 
-export async function cancelLocalAgentRun(runId: string, reason?: string): Promise<boolean> {
+export async function cancelLocalAgentRun(runId: string, turn: number): Promise<boolean> {
   try {
     const res = await fetchWithFallback(LOCAL_AGENT_CANCEL_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ runId, ...(reason ? { reason } : {}) }),
+      body: JSON.stringify({ runId, turn }),
       cache: 'no-store',
     });
     return Boolean(res?.ok);
@@ -569,13 +569,13 @@ export function useLocalAgentRuns(sessionId?: string): {
   loading: boolean;
   error?: string;
   refresh: () => void;
-  cancelRun: (runId: string) => Promise<boolean>;
+  cancelRun: (runId: string, turn: number) => Promise<boolean>;
 } {
   const channel = React.useMemo(() => getListChannel(sessionId), [sessionId]);
   const snapshot = React.useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
 
-  const cancelRun = React.useCallback(async (runId: string) => {
-    const ok = await cancelLocalAgentRun(runId);
+  const cancelRun = React.useCallback(async (runId: string, turn: number) => {
+    const ok = await cancelLocalAgentRun(runId, turn);
     if (ok) channel.refresh();
     return ok;
   }, [channel]);
@@ -722,11 +722,11 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
   }, []);
 
   const cancel = React.useCallback(async () => {
-    if (!runId) return false;
-    const ok = await cancelLocalAgentRun(runId);
+    if (!runId || state.run?.runId !== runId) return false;
+    const ok = await cancelLocalAgentRun(runId, state.run.turns ?? 1);
     if (ok) reconnectRef.current?.();
     return ok;
-  }, [runId]);
+  }, [runId, state.run]);
 
   const resume = React.useCallback(async (prompt: string) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };

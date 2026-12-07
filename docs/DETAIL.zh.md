@@ -7,7 +7,7 @@
 
 ---
 
-## v2.4.0 重磅更新：本机 CLI Agent 原生协同闭环
+## v3.0.0：本机 CLI Agent 与按轮结果
 
 把本机已登录的 Codex / AGY 变成 DSH 团队里**可视化、可续聊、可隔离改代码**的专长成员：
 
@@ -16,8 +16,9 @@
   - 聊天气泡内置原生工具卡片，实时展示所选 CLI、模型、策略、裁判徽章与运行状态；
   - 左侧会话面板新增 **「本机 Agent」** 实时任务区块，支持进度统计与一键停止；
   - 点击即可在 **右侧栏** 打开独立实时会话视图，通过 SSE 零延迟流式查看思维链、工具命令与输入输出、Markdown 结论及耗时/Token 统计。
-- **右侧栏直接多轮追问续聊**：基于 Codex `exec resume` 与 AGY `--resume`，任务完成后可在右侧栏底部输入框直接发下一轮追问，也可由主助手通过 `local_agent_delegate({ resume_run_id })` 续接原线程，持续复用上下文。
-- **落盘持久化，重启不丢记录**：执行记录与完整会话 transcript 采用临时文件原子落盘，DSH 重启后自动恢复历史记录，并将中断中的活跃任务自动安全收敛。
+- **插件自管执行与按轮控制**：传 `run_in_background: true` 立即返回 `{ status: "background", runId, turn }`，不使用 DSH 后台任务（避免双重展示，普通 DSH job 行为不变）。轮次结束后进程内尽力通知主会话一次（插件顶层可选 `localAgentExecution.wakeOnResult` 默认 `true`，`false` 时只排入收件箱不主动唤醒；`maxConcurrentPerSession` 默认 `10`）。主会话可通过 `local_agent_result({ run_id, turn, offset? })` 按轮重读保留的结果（长结果每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读），或通过 `local_agent_cancel({ run_id, turn })` 停止指定轮次避免误杀。
+- **右侧栏直接多轮追问续聊**：基于 Codex `exec resume` 与 AGY `--resume`，任务完成后可在右侧栏底部输入框直接发下一轮追问（手动 UI 续聊不会唤醒主会话），也可由主助手通过 `local_agent_delegate({ resume_run_id })` 续接原线程，持续复用上下文。
+- **重启后的历史**：执行快照与限长的会话记录采用临时文件原子落盘，DSH 重启后自动恢复历史记录，并将中断中的活跃任务自动安全收敛。重启后只有已落盘的历史结果才可重读（结果库每 run 保留最近 32 个结束轮次、全局目标 40 条 run，不淘汰活跃任务；已结束的旧 run 仍可查看）。
 - **自动 Git Worktree 隔离编辑与 Diff / Merge 闭环**：本机 Agent 默认只读；当需要修改代码时，开启 `worktree: true` 自动创建隔离分支 `team-router/<runId>` 与独立工作目录，绝不污染主工作区。完成后在右侧栏直接展开**彩色 Unified Diff** 审阅改动（含新增未跟踪文件），二次确认一键 **「合并到主分支」**（遇冲突自动 `git merge --abort` 保护主工作区并保留分支）或 **「丢弃改动」** 清理。
 
 ---

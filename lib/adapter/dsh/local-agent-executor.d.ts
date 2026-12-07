@@ -41,16 +41,13 @@ export interface AgyStreamParserState {
 }
 export declare function createAgyStreamParserState(): AgyStreamParserState;
 export declare function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState): LocalAgentStreamEvent | undefined;
-export declare function parseCodexExecJsonl(stdout: string): {
+interface ParsedOutput {
     response?: string;
     threadId?: string;
     usage?: Record<string, unknown>;
     error?: string;
-};
-export declare function parseAgyJsonOutput(stdout: string): {
-    response?: string;
-    threadId?: string;
-    usage?: Record<string, unknown>;
-    error?: string;
-};
+}
+export declare function parseCodexExecJsonl(stdout: string): ParsedOutput;
+export declare function parseAgyJsonOutput(stdout: string): ParsedOutput;
 export declare function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
+export {};

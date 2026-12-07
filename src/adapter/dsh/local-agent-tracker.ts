@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   LOCAL_AGENT_CANCEL_PATH,
@@ -24,14 +23,17 @@ import {
   type LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
+import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
 import type { WorktreeMergeResult } from './local-agent-worktree.ts';
 import { hostPackageSources } from './reviewed-coverage.ts';
+
+export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
 const MAX_RETAINED_RUNS = 40;
 const MAX_EVENTS_PER_RUN = 60;
 const MAX_TRANSCRIPT_ITEMS = 240;
 const MAX_PROMPT_CHARS = 64 * 1024;
-const MAX_RESPONSE_CHARS = 256 * 1024;
+const MAX_RESPONSE_CHARS = 16 * 1024; // UI detail only; never used for turn results.
 const MAX_RESPONSE_PREVIEW_CHARS = 1200;
 const MAX_EVENT_SUMMARY_CHARS = 180;
 const MAX_EVENT_DETAIL_CHARS = 500;
@@ -42,6 +44,7 @@ const noStore = { 'cache-control': 'no-store' };
 
 interface MutableRunRecord {
   snapshot: LocalAgentRunSnapshot;
+  history: LocalAgentTurnHistory;
   transcript: LocalAgentTranscriptItem[];
   prompt?: string;
   response?: string;
@@ -51,9 +54,10 @@ interface MutableRunRecord {
 }
 
 interface PersistedRunsEnvelope {
-  version: 1;
+  version: 1 | 2;
   savedAt: number;
   runs: LocalAgentRunSnapshot[];
+  turnIndex?: Record<string, TurnReference[]>;
 }
 
 export interface StartTrackedRunInput {
@@ -88,9 +92,14 @@ export interface LocalAgentRouteActions {
 }
 
 function clipBounded(text: string, limit: number): string {
-  const normalized = text.replace(/\r\n/g, '\n');
+  // Even all-CRLF input needs at most two code units per normalized character.
+  // Do not normalize a multi-megabyte CLI reply just to produce its UI prefix.
+  const normalized = text.slice(0, 2 * (limit + 1)).replace(/\r\n/g, '\n');
   if (normalized.length <= limit) return normalized;
-  return `${safeSlice(normalized, limit)}\n… (truncated)`;
+  // Detach the preview: V8 substring slices can keep a huge source buffer alive
+  // in the transcript even after its turn result was offloaded or expired.
+  const prefix = Buffer.from(safeSlice(normalized, limit), 'utf16le').toString('utf16le');
+  return `${prefix}\n… (truncated)`;
 }
 
 function deepCloneJson<T>(value: T): T {
@@ -122,6 +131,7 @@ export class LocalAgentRunTracker {
   private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly storagePath: string | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private indexWarning: string | undefined;
 
   constructor(options?: { storagePath?: string }) {
     if (options?.storagePath) {
@@ -167,10 +177,6 @@ export class LocalAgentRunTracker {
   private schedulePersist(immediate = false): void {
     if (!this.storagePath) return;
     if (immediate) {
-      if (this.persistTimer) {
-        clearTimeout(this.persistTimer);
-        this.persistTimer = undefined;
-      }
       this.flushToDisk();
       return;
     }
@@ -184,18 +190,25 @@ export class LocalAgentRunTracker {
 
   flushToDisk(): void {
     if (!this.storagePath) return;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
     try {
-      mkdirSync(dirname(this.storagePath), { recursive: true });
       const runs = [...this.records.values()].map(rec => cloneSnapshot(rec, true));
       const payload: PersistedRunsEnvelope = {
-        version: 1,
+        version: 2,
         savedAt: Date.now(),
         runs,
+        turnIndex: Object.fromEntries([...this.records].map(([id, rec]) => [id, rec.history.index()])),
       };
-      const tmpPath = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
-      renameSync(tmpPath, this.storagePath);
-    } catch { /* persistence failures must never crash runtime */ }
+      writePrivateJson(this.storagePath, payload);
+      this.indexWarning = undefined;
+    } catch (err) {
+      const warning = persistenceWarning('Could not persist the run index', err);
+      if (warning !== this.indexWarning) console.warn(warning);
+      this.indexWarning = warning;
+    }
   }
 
   private loadFromDisk(): void {
@@ -208,6 +221,7 @@ export class LocalAgentRunTracker {
       let reconciledAny = false;
       for (const item of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
+        if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
         const transcript: LocalAgentTranscriptItem[] = Array.isArray(item.transcript)
           ? item.transcript.map(entry => ({ ...entry }))
           : [];
@@ -215,16 +229,21 @@ export class LocalAgentRunTracker {
           ? item.events.map(e => ({ ...e }))
           : [];
         const wasLive = isLocalAgentRunLive(item.phase);
-        const phase: LocalAgentRunPhase = wasLive ? 'killed' : item.phase;
+        const history = new LocalAgentTurnHistory(item.runId, this.storagePath,
+          parsed.version === 2 ? parsed.turnIndex?.[item.runId] : undefined);
+        const committed = wasLive && parsed.version === 2 ? history.recoverCommitted(item.turns ?? 1) : undefined;
+        const phase = committed?.status ?? (wasLive ? 'killed' : item.phase);
+        const restartDetail = committed ? `Recovered ${committed.status} turn after restart` : 'Interrupted by DSH restart';
         if (wasLive) {
           reconciledAny = true;
-          settleTranscriptItems(transcript, 'killed');
+          if (!committed) history.save({ runId: item.runId, turn: item.turns ?? 1, status: 'killed', error: restartDetail });
+          settleTranscriptItems(transcript, committed?.status ?? 'killed');
           transcript.push({
             id: `phase-restart-${now}`,
             kind: 'status',
             at: now,
-            title: 'Interrupted by DSH restart',
-            tone: 'warning',
+            title: restartDetail,
+            tone: committed?.status === 'completed' ? 'success' : 'warning',
           });
         }
         const nextSeq = events.reduce((max, e) => Math.max(max, typeof e.seq === 'number' ? e.seq + 1 : 1), 1);
@@ -232,7 +251,7 @@ export class LocalAgentRunTracker {
           ...item,
           phase,
           ...(wasLive ? {
-            phaseDetail: 'Interrupted by DSH restart',
+            phaseDetail: restartDetail,
             finishedAt: item.updatedAt || now,
             durationMs: Math.max(0, (item.updatedAt || now) - (item.startedAt || now)),
           } : {}),
@@ -248,12 +267,16 @@ export class LocalAgentRunTracker {
         delete snapshot.transcript;
         delete snapshot.prompt;
         delete snapshot.response;
+        if (wasLive) delete snapshot.responsePreview;
+        if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
         this.records.set(item.runId, {
           snapshot,
+          history,
           transcript,
           ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
-          ...(typeof item.response === 'string' ? { response: item.response } : {}),
+          ...(!wasLive && typeof item.response === 'string' ? { response: item.response } : {}),
+          ...(committed?.response !== undefined ? { response: clipBounded(committed.response, MAX_RESPONSE_CHARS) } : {}),
           nextSeq,
         });
       }
@@ -261,7 +284,7 @@ export class LocalAgentRunTracker {
       if (reconciledAny) {
         this.flushToDisk();
       }
-    } catch { /* ignore corrupted persistence file */ }
+    } catch (err) { console.warn(persistenceWarning('Could not load the run index', err)); }
   }
 
   start(input: StartTrackedRunInput): string {
@@ -316,6 +339,7 @@ export class LocalAgentRunTracker {
     ];
     this.records.set(runId, {
       snapshot,
+      history: new LocalAgentTurnHistory(runId, this.storagePath),
       transcript,
       ...(clippedPrompt !== undefined ? { prompt: clippedPrompt } : {}),
       nextSeq: 2,
@@ -336,13 +360,18 @@ export class LocalAgentRunTracker {
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
     const now = Date.now();
     const nextTurn = (rec.snapshot.turns ?? 1) + 1;
+    if (!Number.isSafeInteger(nextTurn)) return undefined;
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
     rec.snapshot.turns = nextTurn;
     rec.snapshot.phase = 'running';
     rec.snapshot.phaseDetail = `Resuming session (turn ${nextTurn})…`;
     rec.snapshot.updatedAt = now;
     delete rec.snapshot.finishedAt;
+    delete rec.snapshot.jobId; // A legacy job, if present, belonged to an earlier turn.
+    delete rec.snapshot.durationMs;
     delete rec.snapshot.error;
+    delete rec.snapshot.responsePreview;
+    delete rec.response;
     rec.cancelling = false;
     rec.snapshot.canCancel = Boolean(rec.cancel);
     rec.snapshot.canResume = false;
@@ -417,7 +446,11 @@ export class LocalAgentRunTracker {
 
   setPhase(runId: string, phase: LocalAgentRunPhase, phaseDetail?: string, recordEvent = true): void {
     const rec = this.records.get(runId);
-    if (!rec) return;
+    if (!rec || !isLocalAgentRunLive(rec.snapshot.phase)) return;
+    if (phase === 'completed' || phase === 'failed' || phase === 'killed') {
+      this.finish(runId, { phase, ...(phaseDetail !== undefined ? { phaseDetail } : {}) });
+      return;
+    }
     const now = Date.now();
     rec.snapshot.phase = phase;
     if (phaseDetail !== undefined) rec.snapshot.phaseDetail = truncateRunText(phaseDetail, MAX_EVENT_SUMMARY_CHARS);
@@ -431,7 +464,7 @@ export class LocalAgentRunTracker {
         kind: 'status',
         at: now,
         title: phaseDetail,
-        tone: phase === 'failed' ? 'error' : phase === 'killed' ? 'warning' : 'info',
+        tone: 'info',
       });
     }
     this.emitChange({
@@ -539,9 +572,12 @@ export class LocalAgentRunTracker {
       response?: string;
       error?: string;
     },
-  ): void {
+    expectedTurn?: number,
+  ): LocalAgentTurnResult | undefined {
     const rec = this.records.get(runId);
-    if (!rec) return;
+    if (!rec || !isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
+    const turn = rec.snapshot.turns ?? 1;
+    if (expectedTurn !== undefined && expectedTurn !== turn) return undefined;
     const now = Date.now();
     rec.snapshot.phase = outcome.phase;
     rec.snapshot.finishedAt = now;
@@ -562,17 +598,17 @@ export class LocalAgentRunTracker {
 
     if (outcome.response !== undefined) {
       rec.response = clipBounded(outcome.response, MAX_RESPONSE_CHARS);
-      rec.snapshot.responsePreview = truncateRunText(outcome.response, MAX_RESPONSE_PREVIEW_CHARS);
+      rec.snapshot.responsePreview = truncateRunText(rec.response, MAX_RESPONSE_PREVIEW_CHARS);
       let matchedFinal = false;
       for (let i = rec.transcript.length - 1; i >= 0; i--) {
         const entry = rec.transcript[i]!;
         if (entry.kind === 'user') break; // Only match against the current turn's messages.
-        if (entry.kind === 'message' && entry.text.trim() === outcome.response.trim()) {
+        if (entry.kind === 'message' && entry.text.trim() === rec.response.trim()) {
           matchedFinal = true;
           break;
         }
       }
-      if (!matchedFinal && outcome.response.trim()) {
+      if (!matchedFinal && rec.response.trim()) {
         const turnSuffix = (rec.snapshot.turns ?? 1) > 1 ? `-t${rec.snapshot.turns}` : '';
         this.upsertTranscript(runId, {
           id: `final-response${turnSuffix}`,
@@ -593,7 +629,7 @@ export class LocalAgentRunTracker {
         kind: 'status',
         at: now,
         title: outcome.phase === 'killed' ? 'Stopped' : 'Failed',
-        detail: outcome.error,
+        detail: rec.snapshot.error,
         tone: outcome.phase === 'killed' ? 'warning' : 'error',
       });
     } else if (outcome.phase === 'completed') {
@@ -602,20 +638,38 @@ export class LocalAgentRunTracker {
       this.appendEvent(runId, 'phase', outcome.phaseDetail ?? 'Stopped');
     }
 
-    this.prune();
+    const saved = rec.history.save({
+      runId, turn, status: outcome.phase,
+      ...(outcome.response !== undefined ? { response: outcome.response } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    });
+    this.prune(runId); // All other runs may still be live: do not expire the result we just returned.
+    this.schedulePersist(true);
     this.emitChange({
       type: 'upsert',
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(true);
+    return this.withIndexWarning(saved);
   }
 
-  cancel(runId: string, reason = 'Cancelled from UI'): 'requested' | 'already-finished' | 'not-found' {
+  turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {
+    const result = this.records.get(runId)?.history.get(turn);
+    return result && this.withIndexWarning(result);
+  }
+
+  private withIndexWarning(result: LocalAgentTurnResult): LocalAgentTurnResult {
+    if (!this.indexWarning) return result;
+    return { ...result, persistenceWarning: [result.persistenceWarning, this.indexWarning].filter(Boolean).join(' ') };
+  }
+
+  cancel(runId: string, reason = 'Cancelled from UI', expectedTurn?: number): 'requested' | 'already-finished' | 'not-found' | 'turn-mismatch' {
     const rec = this.records.get(runId);
     if (!rec) return 'not-found';
+    if (expectedTurn !== undefined && expectedTurn !== (rec.snapshot.turns ?? 1)) return 'turn-mismatch';
     if (!isLocalAgentRunLive(rec.snapshot.phase)) return 'already-finished';
-    if (!rec.cancel) return 'already-finished';
+    const cancelThisTurn = rec.cancel;
+    if (!cancelThisTurn) return 'already-finished';
     if (rec.cancelling) return 'requested';
     rec.cancelling = true;
     const now = Date.now();
@@ -633,7 +687,8 @@ export class LocalAgentRunTracker {
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
     try {
-      rec.cancel(reason);
+      // A synchronous subscriber may already have finished/resumed the run.
+      cancelThisTurn(reason);
     } catch { /* ignore producer cancel errors */ }
     return 'requested';
   }
@@ -659,14 +714,15 @@ export class LocalAgentRunTracker {
     return items;
   }
 
-  private prune(): void {
+  private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => !isLocalAgentRunLive(rec.snapshot.phase))
+      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
       this.records.delete(oldest.snapshot.runId);
+      oldest.history.discard();
       this.emitChange({
         type: 'delete',
         runId: oldest.snapshot.runId,
@@ -846,18 +902,22 @@ export function localAgentCancelRoute(tracker: LocalAgentRunTracker) {
         return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown; reason?: unknown };
+        const body = await request.json() as { runId?: unknown; reason?: unknown; turn?: unknown };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         if (!runId) {
           return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
         }
+        const turn = body.turn;
+        if (turn !== undefined && (typeof turn !== 'number' || !Number.isSafeInteger(turn) || turn < 1)) {
+          return Response.json({ ok: false, error: 'invalid_turn' }, { status: 400, headers: noStore });
+        }
         const reason = typeof body?.reason === 'string' && body.reason.trim()
           ? body.reason.trim().slice(0, 120)
           : 'Stopped by user';
-        const outcome = tracker.cancel(runId, reason);
+        const outcome = tracker.cancel(runId, reason, turn);
         return Response.json(
           { ok: outcome === 'requested' || outcome === 'already-finished', status: outcome },
-          { status: outcome === 'not-found' ? 404 : 200, headers: noStore },
+          { status: outcome === 'turn-mismatch' ? 409 : outcome === 'not-found' ? 404 : 200, headers: noStore },
         );
       } catch {
         return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });

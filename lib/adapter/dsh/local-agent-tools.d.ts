@@ -5,10 +5,12 @@ import { type LocalAgentId, type LocalAgentsConfig } from '../../core/local-agen
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { type LocalAgentExecutionRequest, type LocalAgentExecutionResult } from './local-agent-executor.ts';
+import { type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
 import { LocalAgentRunTracker, type LocalAgentRouteActions } from './local-agent-tracker.ts';
 export declare const LOCAL_AGENT_DELEGATE_TOOL = "local_agent_delegate";
 export declare const LOCAL_AGENT_STATUS_TOOL = "local_agent_status";
-export declare const LOCAL_AGENT_JOB_KIND = "local-agent";
+export declare const LOCAL_AGENT_RESULT_TOOL = "local_agent_result";
+export declare const LOCAL_AGENT_CANCEL_TOOL = "local_agent_cancel";
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 interface LocalAgentAccess {
     config(): RoutingConfig;
@@ -27,11 +29,13 @@ export declare class LocalAgentTools {
     private readonly worktreeBaseDir;
     private readonly registry;
     private readonly lifetime;
+    private readonly driver;
     constructor(ctx: Context, access: LocalAgentAccess, dependencies?: {
         stateDir?: string;
         discovery?: LocalAgentDiscovery;
         runner?: LocalAgentRunner;
         tracker?: LocalAgentRunTracker;
+        policy?: LocalExecutionPolicy;
     });
     private executeResumedTurn;
     /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */

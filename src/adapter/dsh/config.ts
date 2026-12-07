@@ -6,7 +6,13 @@ import type { RoutingConfig } from '../../core/routing-policy.ts';
 const text = () => Schema.string().pattern(/\S/);
 // Keep routing volatile and without a schema default: absence selects the new-install
 // preset; any present V3 object uses its own per-category compatibility defaults.
-export const Config = Schema.object({ routing: Schema.any().volatile(), stateDir: text() });
+export const Config = Schema.object({
+  routing: Schema.any().volatile(), stateDir: text(),
+  localAgentExecution: Schema.object({
+    maxConcurrentPerSession: Schema.natural().min(1).default(10),
+    wakeOnResult: Schema.boolean().default(true),
+  }),
+});
 export type Config = ReturnType<typeof Config>;
 
 export function readRoutingConfig(config: Config): RoutingConfig {

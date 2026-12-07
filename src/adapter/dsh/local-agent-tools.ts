@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { defineTool, type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
@@ -36,9 +37,8 @@ import {
   runLocalAgentTask,
   type LocalAgentExecutionRequest,
   type LocalAgentExecutionResult,
-  type LocalAgentStreamEvent,
 } from './local-agent-executor.ts';
-import { getDshJobRegistry, type DshJobHandle, type DshJobOutcome, type DshJobRegistry } from './local-agent-jobs.ts';
+import { LocalAgentTurnDriver, resultPage, type CompletedLocalTurn, type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
 import { LocalAgentRunTracker, type LocalAgentRouteActions } from './local-agent-tracker.ts';
 import {
   createLocalAgentWorktree,
@@ -50,7 +50,8 @@ import { reviewShortlist } from './reviewed-dispatch.ts';
 
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
 export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
-export const LOCAL_AGENT_JOB_KIND = 'local-agent';
+export const LOCAL_AGENT_RESULT_TOOL = 'local_agent_result';
+export const LOCAL_AGENT_CANCEL_TOOL = 'local_agent_cancel';
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 
@@ -196,19 +197,19 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
   const reviewBadge = formatReviewBadge(data.review);
 
   if (status === 'background') {
-    const jobId = typeof data.jobId === 'string' ? data.jobId : '';
+    const turn = typeof data.turn === 'number' ? data.turn : 1;
     const runId = typeof data.runId === 'string' ? data.runId : '';
     const desc = typeof data.description === 'string' ? data.description : '';
     const lines = [
-      `Started background local agent job \`${jobId}\` (run \`${runId}\`).`,
+      `Started local agent \`${runId}\`, turn ${turn}.`,
       `- **Category:** \`${category}\` · **Mode:** ${readOnly ? 'read-only' : 'workspace-write'}`,
       ...(desc ? [`- **Task:** ${desc}`] : []),
-      '- Live progress and steps are streaming in the Session Panel (**Local Agents** & **Background Jobs**).',
-      '- Collect results via `job_output` or stop via `job_kill` (or the UI stop button).',
+      '- Live progress and steps are streaming in the Session Panel (**Local Agents**).',
+      '- Results arrive automatically. Use `local_agent_result` to read this turn or `local_agent_cancel` to stop it.',
     ];
     return {
       card: 'generic',
-      title: `Local Agent · ${category} (background · ${jobId})`,
+      title: `Local Agent · ${category} (background · ${runId} · turn ${turn})`,
       content: [{ type: 'text', text: lines.join('\n') }],
     };
   }
@@ -243,19 +244,6 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
   return undefined;
 }
 
-function formatStreamEventLog(event: LocalAgentStreamEvent): string {
-  const prefix = event.kind === 'thinking'
-    ? '💭'
-    : event.kind === 'tool'
-      ? '🔧'
-      : event.kind === 'message'
-        ? '💬'
-        : event.kind === 'error'
-          ? '✖'
-          : '▸';
-  return `${prefix} ${event.summary}\n`;
-}
-
 export class LocalAgentTools {
   private readonly ctx: Context;
   private readonly access: LocalAgentAccess;
@@ -265,6 +253,7 @@ export class LocalAgentTools {
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new AgentToolRegistry();
   private readonly lifetime = new AbortController();
+  private readonly driver: LocalAgentTurnDriver;
 
   constructor(
     ctx: Context,
@@ -274,6 +263,7 @@ export class LocalAgentTools {
       discovery?: LocalAgentDiscovery;
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
+      policy?: LocalExecutionPolicy;
     },
   ) {
     this.ctx = ctx;
@@ -283,6 +273,8 @@ export class LocalAgentTools {
     this.worktreeBaseDir = dependencies?.stateDir ? join(dependencies.stateDir, 'worktrees') : undefined;
     this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker(storagePath ? { storagePath } : undefined);
     this.runner = dependencies?.runner ?? runLocalAgentTask;
+    this.driver = new LocalAgentTurnDriver(this.tracker, owner => this.access.root(owner),
+      dependencies?.policy ?? {}, text => this.ctx.logger.warn(text));
   }
 
   private async executeResumedTurn(
@@ -290,13 +282,16 @@ export class LocalAgentTools {
     prompt: string,
     turn: number,
     runSignal: AbortSignal,
-    jobHandle?: DshJobHandle,
-  ): Promise<Record<string, unknown>> {
-    const existing = this.tracker.get(runId, true);
+  ): Promise<CompletedLocalTurn> {
+    const existing = this.tracker.get(runId, false);
     if (!existing || !existing.agent || !existing.threadId) {
       throw new PreparationRefused(`Cannot resume local agent run "${runId}": missing agent or threadId.`);
     }
-    const localCfg = this.localConfig();
+    const routing = this.access.config();
+    const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
+    if (routing.reviewed || !localCfg.agents[existing.agent].enabled) {
+      throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
+    }
     const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
     const chosenStatus = statuses.find(s => s.id === existing.agent);
     if (!chosenStatus?.command) {
@@ -316,9 +311,8 @@ export class LocalAgentTools {
 
     const label = `${LOCAL_AGENT_LABELS[existing.agent]} · ${existing.model ?? cliModel} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
-    jobHandle?.updateProgress(label);
-    jobHandle?.append(`▸ Resuming ${LOCAL_AGENT_LABELS[existing.agent]} (${existing.threadId}) turn ${turn}\n`, { channel: 'log' });
 
+    runSignal.throwIfAborted();
     const execution = await this.runner({
       agent: existing.agent,
       command: chosenStatus.command,
@@ -342,18 +336,12 @@ export class LocalAgentTools {
           this.tracker.upsertTranscript(runId, event.transcript);
         }
         this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-        jobHandle?.updateProgress(truncateRunText(event.summary, 120));
-        jobHandle?.append(formatStreamEventLog(event), { channel: 'log' });
       },
     });
 
     const latest = this.tracker.get(runId, false);
-    const payload = JSON.parse(JSON.stringify({
-      status: 'completed',
-      runId,
-      resumed: true,
-      turn,
-      ...(jobHandle ? { jobId: jobHandle.id } : {}),
+    return {
+      status: 'completed', runId, resumed: true, turn,
       agent: existing.agent,
       agentLabel: LOCAL_AGENT_LABELS[existing.agent],
       model: existing.model ?? cliModel,
@@ -366,18 +354,7 @@ export class LocalAgentTools {
       ...(execution.threadId ? { threadId: execution.threadId } : {}),
       ...(execution.usage ? { usage: execution.usage } : {}),
       response: execution.response,
-    })) as Record<string, unknown>;
-
-    this.tracker.finish(runId, {
-      phase: 'completed',
-      phaseDetail: `Turn ${turn} completed in ${formatRunDuration(execution.durationMs)}`,
-      durationMs: execution.durationMs,
-      ...(execution.threadId ? { threadId: execution.threadId } : {}),
-      ...(execution.usage ? { usage: execution.usage } : {}),
-      response: execution.response,
-    });
-    jobHandle?.append(`✓ Turn ${turn} completed in ${formatRunDuration(execution.durationMs)}\n`, { channel: 'log' });
-    return payload;
+    };
   }
 
   /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
@@ -393,28 +370,17 @@ export class LocalAgentTools {
     if (!canResumeLocalAgentRun(existing)) {
       return { ok: false, status: 400, error: 'This run cannot be resumed (missing threadId or worktree closed)' };
     }
+    const owner = existing.sessionId ? this.ctx.agents.get(SessionId(existing.sessionId)) : undefined;
+    if (!owner || !this.access.root(owner)) return { ok: false, status: 409, error: 'Open the owning session before resuming this run' };
+    try { this.driver.checkAdmission(owner, runId); }
+    catch (err) { return { ok: false, status: 409, error: String(err) }; }
     const prepared = this.tracker.prepareResume(runId, prompt);
     if (!prepared) {
       return { ok: false, status: 409, error: 'Run could not enter resumed state' };
     }
 
-    const abort = new AbortController();
-    const combinedSignal = AbortSignal.any([abort.signal, this.lifetime.signal]);
-    let cancelledReason: string | undefined;
-    this.tracker.setCancel(runId, (reason) => {
-      if (cancelledReason === undefined) cancelledReason = reason ?? 'Stopped by user';
-      abort.abort(new Error(cancelledReason));
-    });
-
-    void this.executeResumedTurn(runId, prompt, prepared.turn, combinedSignal).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
-      this.tracker.finish(runId, {
-        phase: cancelledReason !== undefined || abort.signal.aborted ? 'killed' : 'failed',
-        phaseDetail: cancelledReason ?? truncateRunText(message, 140),
-        error: message,
-      });
-    });
-
+    void this.driver.launch(owner, runId, prepared.turn, false,
+      signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal));
     return { ok: true, runId, turn: prepared.turn };
   }
 
@@ -509,6 +475,7 @@ export class LocalAgentTools {
   }
 
   forget(agent: Agent): void {
+    this.driver.release(agent);
     this.registry.set(agent, []);
   }
 
@@ -518,15 +485,52 @@ export class LocalAgentTools {
       return;
     }
     const active = this.activeAgents();
-    this.registry.set(agent, active.length > 0 ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : []);
+    const tools = active.length > 0 ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
+    if (tools.length || this.tracker.list(String(agent.id)).length) tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL);
+    this.registry.set(agent, tools);
   }
 
   install(): void {
-    this.ctx.effect(() => () => this.lifetime.abort(), 'teamRouter.localAgentsLifetime');
+    this.ctx.effect(() => () => { this.lifetime.abort(); return this.driver.dispose(); }, 'teamRouter.localAgentsLifetime');
     const jsonOutput = {
       schema: { type: 'json' } as const,
       render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
     };
+
+    const turnKey = {
+      run_id: { type: 'string', required: true, description: 'Local run ID from the delegation receipt.' },
+      turn: { type: 'integer', required: true, description: 'Exact positive turn number from that receipt.' },
+    } as const;
+    const ownedTurn = (agent: Agent | undefined, id: string, turn: number) => {
+      if (!agent || !this.access.root(agent)) throw new PreparationRefused('A live root assistant is required');
+      if (!Number.isSafeInteger(turn) || turn < 1) throw new PreparationRefused('Expected a positive turn number');
+      const run = this.tracker.get(id, false);
+      if (!run || run.sessionId !== String(agent.id)) throw new PreparationRefused('Local agent run not found in this session');
+      return run;
+    };
+    this.registry.register(defineTool({
+      name: LOCAL_AGENT_RESULT_TOOL,
+      description: 'Read one retained local agent turn or its current status. Reading does not consume it.',
+      parameters: { ...turnKey, offset: { type: 'integer', description: 'Pass nextOffset from the previous page for a long answer.' } },
+      output: jsonOutput, isConcurrencySafe: () => true,
+      execute: async ({ run_id, turn, offset }, exec) => {
+        const run = ownedTurn(exec.agent, run_id, turn);
+        const result = this.tracker.turnResult(run_id, turn);
+        if (result) return resultPage(result, offset ?? 0);
+        if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase };
+        throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
+      },
+    }));
+    this.registry.register(defineTool({
+      name: LOCAL_AGENT_CANCEL_TOOL,
+      description: 'Stop a specific local agent turn in this session without affecting a later follow-up.',
+      parameters: turnKey, output: jsonOutput, isConcurrencySafe: () => true,
+      execute: async ({ run_id, turn }, exec) => {
+        const run = ownedTurn(exec.agent, run_id, turn);
+        if (run.turns !== turn) throw new PreparationRefused('Not the current turn; no turn was stopped');
+        return { runId: run_id, turn, status: this.tracker.cancel(run_id, 'Stopped by the owning agent', turn) };
+      },
+    }));
 
     this.registry.register(defineTool({
       name: LOCAL_AGENT_STATUS_TOOL,
@@ -591,7 +595,7 @@ export class LocalAgentTools {
         cwd: { type: 'string', description: 'Optional working directory; defaults to the current session working directory.' },
         worktree: { type: 'boolean', description: 'Set true to run inside an isolated Git worktree branch (enables safe workspace edits with UI diff/merge/discard without touching the main working tree).' },
         resume_run_id: { type: 'string', description: 'Optional existing runId to continue in the same CLI thread/conversation instead of starting a new session.' },
-        run_in_background: { type: 'boolean', description: 'Set true to run asynchronously as a DSH background job and return jobId immediately (collect with job_output, stop with job_kill).' },
+        run_in_background: { type: 'boolean', description: 'Return runId and turn immediately; the owning session receives a completion notice. Read that turn with local_agent_result or stop it with local_agent_cancel.' },
       },
       output: jsonOutput,
       isConcurrencySafe: () => true,
@@ -645,17 +649,13 @@ export class LocalAgentTools {
         });
         const priority = routing.preference ?? 'balanced';
         const baseCwd = resolveWorkingDirectory(this.ctx, caller, args.cwd);
-        const jobs: DshJobRegistry | undefined = getDshJobRegistry(this.ctx);
-        if (runInBackground && !jobs) {
-          throw new PreparationRefused('Background execution requires DSH background jobs service (ctx.jobs), which is unavailable in this host.');
-        }
-
         // Fast path: continue an existing local agent session via resume_run_id.
         if (resumeRunId) {
           const existing = this.tracker.get(resumeRunId, false);
-          if (!existing) {
+          if (!existing || existing.sessionId !== String(caller.id)) {
             throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
           }
+          this.driver.checkAdmission(caller, resumeRunId);
           if (isLocalAgentRunLive(existing.phase)) {
             throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": it is currently active.`);
           }
@@ -667,84 +667,21 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);
           }
           const resumeTurn = prepared.turn;
-          if (runInBackground && jobs) {
-            const jobAbort = new AbortController();
-            const combinedSignal = AbortSignal.any([jobAbort.signal, this.lifetime.signal]);
-            let killedReason: string | undefined;
-            const jobId = jobs.start({
-              kind: LOCAL_AGENT_JOB_KIND,
-              label: `${existing.agentLabel ?? 'Local Agent'} · resume (turn ${resumeTurn}): ${truncateRunText(description, 80)}`,
-              owner: caller.id,
-              toolCall: { callId: String(exec.callId), rootCallId: String(exec.rootCallId) },
-              run: (jobHandle) => {
-                this.tracker.updateMeta(resumeRunId, { jobId: jobHandle.id });
-                const cancelFn = (reason?: string) => {
-                  if (killedReason === undefined) killedReason = reason ?? 'Stopped';
-                  jobAbort.abort(new Error(killedReason));
-                };
-                this.tracker.setCancel(resumeRunId, (reason) => {
-                  try { jobs.kill(jobHandle.id, caller.id, reason ?? 'Stopped from UI'); }
-                  catch { cancelFn(reason); }
-                });
-                const done: Promise<DshJobOutcome> = this.executeResumedTurn(resumeRunId, prompt, resumeTurn, combinedSignal, jobHandle).then(
-                  (payload): DshJobOutcome => ({
-                    status: 'completed',
-                    detail: `${existing.agentLabel ?? 'Local Agent'} · turn ${resumeTurn}`,
-                    result: JSON.stringify(payload),
-                  }),
-                  (err: unknown): DshJobOutcome => {
-                    const message = err instanceof Error ? err.message : String(err);
-                    const isKilled = killedReason !== undefined || jobAbort.signal.aborted;
-                    this.tracker.finish(resumeRunId, {
-                      phase: isKilled ? 'killed' : 'failed',
-                      phaseDetail: isKilled ? (killedReason ?? 'Stopped') : truncateRunText(message, 140),
-                      error: message,
-                    });
-                    return isKilled
-                      ? { status: 'killed', detail: killedReason ?? 'Stopped' }
-                      : { status: 'failed', detail: truncateRunText(message, 180) };
-                  },
-                );
-                return { cancel: cancelFn, done };
-              },
-            });
-            return JSON.parse(JSON.stringify({
-              status: 'background',
-              resumed: true,
-              turn: resumeTurn,
-              jobId,
-              runId: resumeRunId,
-              category: existing.category,
-              description,
-              readOnly: existing.readOnly,
-              ...(existing.worktree ? { worktree: existing.worktree } : {}),
-              ...(existing.agent ? { agent: existing.agent, agentLabel: existing.agentLabel ?? LOCAL_AGENT_LABELS[existing.agent] } : {}),
-            }));
-          }
-
-          const runAbort = new AbortController();
-          const combinedSignal = AbortSignal.any([exec.signal, this.lifetime.signal, runAbort.signal]);
-          let cancelledReason: string | undefined;
-          this.tracker.setCancel(resumeRunId, (reason) => {
-            if (cancelledReason === undefined) cancelledReason = reason ?? 'Stopped';
-            runAbort.abort(new Error(cancelledReason));
-          });
-          try {
-            return await this.executeResumedTurn(resumeRunId, prompt, resumeTurn, combinedSignal);
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            this.tracker.finish(resumeRunId, {
-              phase: cancelledReason !== undefined || runAbort.signal.aborted ? 'killed' : 'failed',
-              phaseDetail: cancelledReason ?? truncateRunText(message, 140),
-              error: message,
-            });
-            throw err;
-          }
+          const done = this.driver.launch(caller, resumeRunId, resumeTurn, runInBackground,
+            signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal), runInBackground ? undefined : exec.signal);
+          if (!runInBackground) return await done;
+          return JSON.parse(JSON.stringify({
+            status: 'background', resumed: true, turn: resumeTurn, runId: resumeRunId,
+            category: existing.category, description, readOnly: existing.readOnly,
+            ...(existing.worktree ? { worktree: existing.worktree } : {}),
+            ...(existing.agent ? { agent: existing.agent, agentLabel: existing.agentLabel ?? LOCAL_AGENT_LABELS[existing.agent] } : {}),
+          }));
         }
 
         const initialAllowWrite = requestedWorktree ? true : writePolicy === 'workspace-write';
         const categoryPrompt = buildCategoryPrompt(cat, prompt);
 
+        this.driver.checkAdmission(caller);
         const runId = this.tracker.start({
           sessionId: String(caller.id),
           callId: String(exec.callId),
@@ -759,18 +696,8 @@ export class LocalAgentTools {
           ...(requestedEffort ? { effort: requestedEffort } : {}),
         });
 
-        // Core execution pipeline shared across foreground, job-backed foreground, and background modes.
-        const executePipeline = async (
-          runSignal: AbortSignal,
-          jobHandle?: DshJobHandle,
-        ): Promise<Record<string, unknown>> => {
-          const logJob = (line: string) => {
-            jobHandle?.append(line, { channel: 'log' });
-          };
-          const setProgress = (line: string) => {
-            jobHandle?.updateProgress(line);
-          };
-
+        // Both modes use the same runner and tracker; neither registers a native job.
+        const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
           let effectiveCwd = baseCwd;
           let useWorktree = requestedWorktree;
           let effectiveAllowWrite = initialAllowWrite;
@@ -778,8 +705,6 @@ export class LocalAgentTools {
           if (useWorktree) {
             const wtLabel = 'Creating isolated Git worktree…';
             this.tracker.setPhase(runId, 'selecting', wtLabel, false);
-            setProgress(wtLabel);
-            logJob(`▸ ${wtLabel}\n`);
             try {
               worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, this.worktreeBaseDir);
               effectiveCwd = worktreeInfo.path;
@@ -792,7 +717,6 @@ export class LocalAgentTools {
                 detail: worktreeInfo.path,
                 tone: 'info',
               });
-              logJob(`▸ Worktree branch ${worktreeInfo.branch} @ ${worktreeInfo.path}\n`);
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               if (autoWorktree && /requires a Git repository/i.test(reason)) {
@@ -807,7 +731,6 @@ export class LocalAgentTools {
                   detail: baseCwd,
                   tone: 'warning',
                 });
-                logJob(`▸ Auto-worktree skipped (${baseCwd} is not a Git repo); falling back to read-only\n`);
               } else {
                 throw err;
               }
@@ -818,10 +741,7 @@ export class LocalAgentTools {
             ? `${WORKTREE_BOUNDARY}\n\n${categoryPrompt}`
             : (effectiveAllowWrite ? categoryPrompt : `${READ_ONLY_BOUNDARY}\n\n${categoryPrompt}`);
 
-          setProgress('Probing local CLI agents…');
-          logJob(`▸ Task: ${description} [${cat.id} · ${useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only'}]\n`);
-          logJob('▸ Probing local CLI agents & selecting model…\n');
-
+          runSignal.throwIfAborted();
           const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
           const selection = selectLocalAgentTarget(localCfg, statuses, {
             ...(requestedAgent ? { agent: requestedAgent } : {}),
@@ -860,8 +780,6 @@ export class LocalAgentTools {
             const categoryForRank = isBuiltinId(cat.id) ? cat.id : 'custom';
             const reviewLabel = `Reviewing ${selection.candidates.length} candidates with ${reviewer.provider}/${reviewer.model}…`;
             this.tracker.setPhase(runId, 'reviewing', reviewLabel);
-            setProgress(reviewLabel);
-            logJob(`▸ ${reviewLabel}\n`);
             try {
               const outcome = await reviewShortlist(
                 this.ctx,
@@ -897,7 +815,6 @@ export class LocalAgentTools {
                 detail: `reviewer: ${reviewer.provider}/${reviewer.model}`,
                 tone: 'success',
               });
-              logJob(`▸ ${verdictLine}\n`);
             } catch (error) {
               if (runSignal.aborted) throw error;
               const reason = error instanceof Error ? error.message.slice(0, 160) : 'reviewer_unavailable';
@@ -915,7 +832,6 @@ export class LocalAgentTools {
                 detail: reason,
                 tone: 'warning',
               });
-              logJob(`▸ Review fallback (${reason}); keeping ${LOCAL_AGENT_LABELS[finalAgent]} · ${finalModel}\n`);
             }
           }
 
@@ -937,9 +853,8 @@ export class LocalAgentTools {
 
           const runningLabel = `${LOCAL_AGENT_LABELS[finalAgent]} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''} running…`;
           this.tracker.setPhase(runId, 'running', runningLabel);
-          setProgress(runningLabel);
-          logJob(`▸ Launching ${LOCAL_AGENT_LABELS[finalAgent]} (${finalCliModel}${finalCliEffort ? ` · ${finalCliEffort}` : ''})\n`);
 
+          runSignal.throwIfAborted();
           const execution = await this.runner({
             agent: finalAgent,
             command: chosenStatus.command,
@@ -962,15 +877,13 @@ export class LocalAgentTools {
                 this.tracker.upsertTranscript(runId, event.transcript);
               }
               this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-              setProgress(truncateRunText(event.summary, 120));
-              logJob(formatStreamEventLog(event));
             },
           });
 
-          const payload = JSON.parse(JSON.stringify({
+          return {
+            turn: 1,
             status: 'completed',
             runId,
-            ...(jobHandle ? { jobId: jobHandle.id } : {}),
             agent: finalAgent,
             agentLabel: LOCAL_AGENT_LABELS[finalAgent],
             model: finalModel,
@@ -985,173 +898,16 @@ export class LocalAgentTools {
             ...(execution.threadId ? { threadId: execution.threadId } : {}),
             ...(execution.usage ? { usage: execution.usage } : {}),
             response: execution.response,
-          })) as Record<string, unknown>;
-
-          this.tracker.finish(runId, {
-            phase: 'completed',
-            phaseDetail: `Completed in ${formatRunDuration(execution.durationMs)}`,
-            durationMs: execution.durationMs,
-            ...(execution.threadId ? { threadId: execution.threadId } : {}),
-            ...(execution.usage ? { usage: execution.usage } : {}),
-            response: execution.response,
-          });
-          logJob(`✓ Completed in ${formatRunDuration(execution.durationMs)}\n`);
-          return payload;
-        };
-
-        // Helper to start a DSH job wrapping executePipeline.
-        const startAsJob = (jobRegistry: DshJobRegistry): {
-          jobId: string;
-          getResult: () => Record<string, unknown> | undefined;
-          getError: () => unknown;
-          wasKilled: () => string | undefined;
-        } => {
-          const jobAbort = new AbortController();
-          const combinedSignal = AbortSignal.any([jobAbort.signal, this.lifetime.signal]);
-          let finalPayload: Record<string, unknown> | undefined;
-          let finalError: unknown;
-          let killedReason: string | undefined;
-
-          const labelPrefix = requestedAgent ? LOCAL_AGENT_LABELS[requestedAgent] : 'Local Agent';
-          const jobLabel = `${labelPrefix} · ${cat.id}: ${truncateRunText(description, 90)}`;
-          const jobId = jobRegistry.start({
-            kind: LOCAL_AGENT_JOB_KIND,
-            label: jobLabel,
-            owner: caller.id,
-            toolCall: { callId: String(exec.callId), rootCallId: String(exec.rootCallId) },
-            run: (jobHandle) => {
-              this.tracker.updateMeta(runId, { jobId: jobHandle.id });
-              const cancelFn = (reason?: string) => {
-                if (killedReason === undefined) killedReason = reason ?? 'Stopped';
-                jobAbort.abort(new Error(killedReason));
-              };
-              this.tracker.setCancel(runId, (reason) => {
-                try {
-                  jobRegistry.kill(jobHandle.id, caller.id, reason ?? 'Stopped from UI');
-                } catch {
-                  cancelFn(reason);
-                }
-              });
-
-              const done: Promise<DshJobOutcome> = executePipeline(combinedSignal, jobHandle).then(
-                (payload): DshJobOutcome => {
-                  finalPayload = payload;
-                  const agentLbl = typeof payload.agentLabel === 'string' ? payload.agentLabel : labelPrefix;
-                  const mdl = typeof payload.model === 'string' ? payload.model : '';
-                  const dur = typeof payload.durationMs === 'number' ? formatRunDuration(payload.durationMs) : '';
-                  return {
-                    status: 'completed',
-                    detail: [agentLbl, mdl, dur].filter(Boolean).join(' · '),
-                    result: JSON.stringify(payload),
-                  };
-                },
-                (err: unknown): DshJobOutcome => {
-                  finalError = err;
-                  const message = err instanceof Error ? err.message : String(err);
-                  if (killedReason !== undefined || jobAbort.signal.aborted) {
-                    const reason = killedReason ?? 'Stopped';
-                    this.tracker.finish(runId, {
-                      phase: 'killed',
-                      phaseDetail: reason,
-                      error: message,
-                    });
-                    jobHandle.append(`■ Stopped: ${reason}\n`, { channel: 'log' });
-                    return { status: 'killed', detail: reason };
-                  }
-                  this.tracker.finish(runId, {
-                    phase: 'failed',
-                    phaseDetail: truncateRunText(message, 140),
-                    error: message,
-                  });
-                  jobHandle.append(`✖ Failed: ${message}\n`, { channel: 'log' });
-                  return { status: 'failed', detail: truncateRunText(message, 180) };
-                },
-              );
-
-              return {
-                cancel: cancelFn,
-                done,
-              };
-            },
-          });
-
-          return {
-            jobId,
-            getResult: () => finalPayload,
-            getError: () => finalError,
-            wasKilled: () => killedReason,
           };
         };
 
-        // 1) Explicit background dispatch: return jobId immediately while live progress streams.
-        if (runInBackground && jobs) {
-          const started = startAsJob(jobs);
-          return JSON.parse(JSON.stringify({
-            status: 'background',
-            jobId: started.jobId,
-            runId,
-            category: cat.id,
-            description,
-            readOnly: !initialAllowWrite,
-            ...(requestedWorktree ? { worktreeRequested: true } : {}),
-            ...(requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {}),
-          }));
-        }
-
-        // 2) Foreground dispatch with DSH job visibility (live in Jobs & Local Agents panels, killable from UI).
-        if (jobs) {
-          let started: ReturnType<typeof startAsJob> | undefined;
-          try {
-            started = startAsJob(jobs);
-          } catch {
-            // Admission refused (e.g., job limit or unattached controller) — fall back cleanly to direct execution.
-          }
-          if (started) {
-            const waitTimeoutMs = Math.max(localCfg.timeoutSeconds * 1000 + 30_000, 60_000);
-            try {
-              const view = await jobs.wait(started.jobId, waitTimeoutMs, caller.id, exec.signal);
-              if (view.status !== 'running' && view.status !== 'stopping') {
-                try { jobs.remove(started.jobId, caller.id); } catch { /* already removed */ }
-              }
-            } catch (waitErr) {
-              // Caller aborted the foreground tool call — stop the underlying job cleanly.
-              try {
-                jobs.kill(started.jobId, caller.id, 'Tool call aborted');
-                const settled = await jobs.wait(started.jobId, 10_000, caller.id);
-                if (settled.status !== 'running' && settled.status !== 'stopping') {
-                  try { jobs.remove(started.jobId, caller.id); } catch { /* ignore */ }
-                }
-              } catch { /* ignore teardown wait failures */ }
-              throw waitErr;
-            }
-            const payload = started.getResult();
-            if (payload) return payload;
-            const err = started.getError();
-            if (err instanceof Error) throw err;
-            const killed = started.wasKilled();
-            throw new Error(killed ? `Local agent stopped: ${killed}` : 'Local agent execution failed');
-          }
-        }
-
-        // 3) Direct foreground fallback when ctx.jobs is unavailable (e.g. unit tests or minimal hosts).
-        const runAbort = new AbortController();
-        const combinedSignal = AbortSignal.any([exec.signal, this.lifetime.signal, runAbort.signal]);
-        let cancelledReason: string | undefined;
-        this.tracker.setCancel(runId, (reason) => {
-          cancelledReason = reason ?? 'Stopped';
-          runAbort.abort(new Error(cancelledReason));
-        });
-        try {
-          return await executePipeline(combinedSignal);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.tracker.finish(runId, {
-            phase: cancelledReason !== undefined || runAbort.signal.aborted ? 'killed' : 'failed',
-            phaseDetail: cancelledReason ?? truncateRunText(message, 140),
-            error: message,
-          });
-          throw err;
-        }
+        const done = this.driver.launch(caller, runId, 1, runInBackground, executePipeline, runInBackground ? undefined : exec.signal);
+        if (!runInBackground) return await done;
+        return JSON.parse(JSON.stringify({
+          status: 'background', runId, turn: 1, category: cat.id, description, readOnly: !initialAllowWrite,
+          ...(requestedWorktree ? { worktreeRequested: true } : {}),
+          ...(requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {}),
+        }));
       },
     }));
 

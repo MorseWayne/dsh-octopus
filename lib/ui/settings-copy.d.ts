@@ -245,8 +245,11 @@ export declare const en: {
     localAgentsFactCategory: string;
     localAgentsFactMode: string;
     localAgentsFactReview: string;
+    localAgentsFactRun: string;
+    localAgentsFactTurn: string;
     localAgentsPromptLabel: string;
     localAgentsBackgroundHint: string;
+    localAgentsTurnFinishedHint: string;
     localAgentsThinkingLive: string;
     localAgentsThinkingDone: string;
     localAgentsToolCommand: string;

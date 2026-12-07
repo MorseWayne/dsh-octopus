@@ -7,7 +7,7 @@
 
 ---
 
-## What's New in v2.4.0: Native Local CLI Agent Workflow
+## v3.0.0: Local CLI agents and per-turn results
 
 Turn your signed-in local Codex and AGY CLIs into observable, continuable, branch-isolated teammates inside DSH:
 
@@ -16,8 +16,9 @@ Turn your signed-in local Codex and AGY CLIs into observable, continuable, branc
   - Native chat tool cards showing selected CLI, model, policy, reviewer badge, and live status;
   - Dedicated **Local Agents** section in the chat Session Panel with live progress counts and one-click Stop;
   - Dedicated **right-sidebar session view** powered by Server-Sent Events (SSE) streaming live thinking blocks, tool commands/outputs, Markdown replies, duration, and token usage.
-- **Multi-Turn Follow-Ups & Thread Resume**: Built on `codex exec resume` and `agy --resume`. Send follow-up prompts directly from the right-sidebar input box, or let the lead agent continue a thread with `local_agent_delegate({ resume_run_id })`.
-- **Restart Persistence**: Run snapshots and full transcripts are atomically persisted to disk so history survives DSH restarts, while any interrupted live runs cleanly settle as stopped.
+- **Plugin-managed runs & turn controls**: Pass `run_in_background: true` to return `{ status: "background", runId, turn }` without creating a DSH Background Job (no duplicate entries; normal DSH jobs stay unchanged). A best-effort in-process completion notice is sent once to the main session (configurable via optional top-level `localAgentExecution.wakeOnResult`, default `true`; `false` queues in inbox without waking; per-session concurrency defaults to `maxConcurrentPerSession: 10`). Re-read retained turns with `local_agent_result({ run_id, turn, offset? })` (long outputs paginate at ~12 Ki UTF-16 units per page via `nextOffset`), or stop a specific turn with `local_agent_cancel({ run_id, turn })`.
+- **Multi-Turn Follow-Ups & Thread Resume**: Built on `codex exec resume` and `agy --resume`. Send follow-up prompts directly from the right-sidebar input box (manual UI follow-ups do not wake the main session), or let the lead agent continue a thread with `local_agent_delegate({ resume_run_id })`.
+- **Restart Persistence**: Bounded run snapshots and transcript previews are atomically persisted to disk so history survives DSH restarts, while any interrupted live runs cleanly settle as stopped. Persisted results can be re-read via `local_agent_result` (up to 32 finished turns per run; a target of 40 runs globally, without evicting active work; previously finished runs remain viewable).
 - **Isolated Git Worktree Editing + Diff / Merge Loop**: Local agents are read-only by default. Pass `worktree: true` to spin up an isolated `team-router/<runId>` branch and working tree without touching your main checkout. Review tracked and untracked changes in a colorized **Unified Diff** viewer right in the sidebar, then **Merge to main branch** (with automatic `git merge --abort` conflict protection) or **Discard changes** with two-step confirmation.
 
 ---

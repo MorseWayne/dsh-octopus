@@ -39,12 +39,14 @@ export interface LocalAgentExecutionResult {
 }
 
 const MAX_STDERR_CHARS = 16 * 1024;
-const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
-const MAX_LINE_REMAINDER_CHARS = 256 * 1024;
-const MAX_AGY_STEP_TEXT_CHARS = 256 * 1024;
+// Protocol limits (UTF-16 code units), independent of transcript clipping.
+const MAX_PROTOCOL_LINE_CHARS = 16 * 1024 * 1024;
+const MAX_RESULT_CHARS = 8 * 1024 * 1024;
+const MAX_MESSAGE_PREVIEW_CHARS = 16 * 1024;
 const MAX_AGY_THINKING_CHARS = 24_000;
 const MAX_TOOL_TEXT_CHARS = 12_000;
 const KILL_GRACE_MS = 3_000;
+const KILL_CLOSE_MS = 2_000;
 
 function safeSliceTail(value: string, maxChars: number): string {
   if (maxChars <= 0) return '';
@@ -74,22 +76,8 @@ function sendSignalToChild(child: ReturnType<typeof spawn>, signal: NodeJS.Signa
   try { child.kill(signal); } catch { /* ignore */ }
 }
 
-function terminateChild(child: ReturnType<typeof spawn>): void {
-  // On Unix detached process groups, grandchildren can remain alive even after the
-  // direct child exits (holding stdout open), so always signal the group.
-  const canKillGroup = process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0;
-  if (!canKillGroup && (child.exitCode !== null || child.signalCode !== null)) return;
-  sendSignalToChild(child, 'SIGTERM');
-  const timer = setTimeout(() => {
-    if (canKillGroup || (child.exitCode === null && child.signalCode === null)) {
-      sendSignalToChild(child, 'SIGKILL');
-    }
-  }, KILL_GRACE_MS);
-  timer.unref();
-}
-
 function firstLine(value: string, maxChars = 140): string {
-  const line = value.replace(/\r\n/g, '\n').split('\n').map(s => s.trim()).find(Boolean) ?? '';
+  const line = safeSlice(value.trimStart(), maxChars + 1).split('\n', 1)[0]!.trimEnd();
   return line.length > maxChars ? `${safeSlice(line, maxChars - 1)}…` : line;
 }
 
@@ -182,7 +170,10 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
   if (!line || !line.startsWith('{')) return undefined;
   let event: Record<string, unknown>;
   try { event = JSON.parse(line) as Record<string, unknown>; } catch { return undefined; }
+  return codexStreamEvent(event);
+}
 
+function codexStreamEvent(event: Record<string, unknown>): LocalAgentStreamEvent | undefined {
   const now = Date.now();
   const type = typeof event.type === 'string' ? event.type : '';
   if (type === 'thread.started' && typeof event.thread_id === 'string') {
@@ -298,7 +289,7 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
           toolName: 'file_change',
           title: 'File changes',
           summary,
-          ...(lines.length > 0 ? { output: lines.join('\n') } : {}),
+          ...(lines.length > 0 ? { output: clipText(lines.join('\n')) } : {}),
           status: isCompleted ? 'completed' : 'running',
         },
       };
@@ -340,7 +331,7 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
           updatedAt: now,
           toolName: 'web_search',
           title: 'Web search',
-          ...(query ? { summary: firstLine(query, 120), input: query } : {}),
+          ...(query ? { summary: firstLine(query, 120), input: clipText(query) } : {}),
           status: isCompleted ? 'completed' : 'running',
         },
       };
@@ -357,7 +348,7 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
           kind: 'message',
           startedAt: now,
           updatedAt: now,
-          text: fullText,
+          text: clipText(fullText, MAX_MESSAGE_PREVIEW_CHARS),
           streaming: !isCompleted,
         },
       };
@@ -378,7 +369,7 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
         kind: 'status',
         at: now,
         title: 'Codex error',
-        detail: event.message,
+        detail: clipText(event.message),
         tone: 'error',
       },
     };
@@ -394,7 +385,7 @@ export function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | u
         kind: 'status',
         at: now,
         title: 'Codex turn failed',
-        detail: message,
+        detail: clipText(message),
         tone: 'error',
       },
     };
@@ -421,7 +412,10 @@ export function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState)
   if (!line || !line.startsWith('{')) return undefined;
   let parsed: Record<string, unknown>;
   try { parsed = JSON.parse(line) as Record<string, unknown>; } catch { return undefined; }
+  return agyStreamEvent(parsed, state);
+}
 
+function agyStreamEvent(parsed: Record<string, unknown>, state: AgyStreamParserState): LocalAgentStreamEvent | undefined {
   const now = Date.now();
   const eventName = typeof parsed.event === 'string' ? parsed.event : '';
   if (eventName === 'init') {
@@ -488,9 +482,9 @@ export function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState)
     if (stepType === 'agent_response') {
       if (textDelta) {
         const prevStep = state.buffersByStep.get(stepIndex) ?? '';
-        const nextStep = prevStep.length >= MAX_AGY_STEP_TEXT_CHARS
+        const nextStep = prevStep.length >= MAX_MESSAGE_PREVIEW_CHARS
           ? prevStep
-          : safeSlice(prevStep + textDelta, MAX_AGY_STEP_TEXT_CHARS);
+          : safeSlice(prevStep + textDelta, MAX_MESSAGE_PREVIEW_CHARS);
         state.buffersByStep.set(stepIndex, nextStep);
       }
       const stepText = state.buffersByStep.get(stepIndex) ?? '';
@@ -543,7 +537,7 @@ export function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState)
 
     if (stepType.includes('think') || stepType.includes('reason') || stepType.includes('thought')) {
       const prev = state.thinkingByStep.get(stepIndex) ?? '';
-      const next = textDelta ? prev + textDelta : prev;
+      const next = textDelta ? safeSlice(prev + textDelta, MAX_AGY_THINKING_CHARS) : prev;
       if (textDelta) state.thinkingByStep.set(stepIndex, next);
       const preview = next ? firstLine(next, 120) : '';
       return {
@@ -623,7 +617,7 @@ export function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState)
           kind: 'status',
           at: now,
           title: 'AGY error',
-          detail: result.error,
+          detail: clipText(result.error),
           tone: 'error',
         },
       };
@@ -638,126 +632,115 @@ export function parseAgyStreamLine(rawLine: string, state: AgyStreamParserState)
   return undefined;
 }
 
-export function parseCodexExecJsonl(stdout: string): {
+interface ParsedOutput {
   response?: string;
   threadId?: string;
   usage?: Record<string, unknown>;
   error?: string;
-} {
-  let threadId: string | undefined;
-  let lastMessage: string | undefined;
-  let usage: Record<string, unknown> | undefined;
-  let errorMessage: string | undefined;
-
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || !line.startsWith('{')) continue;
-    let event: Record<string, unknown>;
-    try { event = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-    if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
-      threadId = event.thread_id;
-    } else if (event.type === 'item.completed' && typeof event.item === 'object' && event.item !== null) {
-      const item = event.item as Record<string, unknown>;
-      if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
-        lastMessage = item.text;
-      }
-    } else if (event.type === 'turn.completed' && typeof event.usage === 'object' && event.usage !== null) {
-      usage = event.usage as Record<string, unknown>;
-    } else if (event.type === 'error' && typeof event.message === 'string') {
-      errorMessage = event.message;
-    } else if (event.type === 'turn.failed') {
-      const err = event.error as { message?: unknown } | undefined;
-      errorMessage = typeof err?.message === 'string' ? err.message : 'Codex turn failed';
-    }
-  }
-
-  return {
-    ...(lastMessage !== undefined ? { response: lastMessage } : {}),
-    ...(threadId !== undefined ? { threadId } : {}),
-    ...(usage !== undefined ? { usage } : {}),
-    ...(errorMessage !== undefined ? { error: errorMessage } : {}),
-  };
 }
 
-export function parseAgyJsonOutput(stdout: string): {
-  response?: string;
-  threadId?: string;
-  usage?: Record<string, unknown>;
-  error?: string;
-} {
-  const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-  let streamedResponse = '';
-  let streamedThreadId: string | undefined;
-  let streamedUsage: Record<string, unknown> | undefined;
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
 
-  for (const candidate of lines) {
-    if (!candidate.startsWith('{')) continue;
-    let parsed: Record<string, unknown>;
-    try { parsed = JSON.parse(candidate) as Record<string, unknown>; } catch { continue; }
-    if (parsed.event === 'init' && typeof parsed.conversation_id === 'string') {
-      streamedThreadId = parsed.conversation_id;
-    } else if (parsed.event === 'step_update' && typeof parsed.step_update === 'object' && parsed.step_update !== null) {
-      const step = parsed.step_update as Record<string, unknown>;
-      if (typeof step.conversation_id === 'string') streamedThreadId = step.conversation_id;
-      if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
-        streamedResponse += step.text_delta;
+function checkResultSize(length: number): void {
+  if (length > MAX_RESULT_CHARS) throw new Error(`Local agent response exceeds ${MAX_RESULT_CHARS} UTF-16 code units; no partial result returned`);
+}
+
+/** Only protocol answer fields can populate the result; UI/log events are lossy. */
+class FinalOutput {
+  private readonly data: ParsedOutput = {};
+  private deltas = '';
+  private deltasSettled = false;
+
+  consume(agent: LocalAgentId, record: Record<string, unknown>): void {
+    if (agent === 'codex') {
+      const item = object(record.item);
+      if (record.type === 'thread.started' && typeof record.thread_id === 'string') this.data.threadId = record.thread_id;
+      const usage = object(record.usage);
+      if (record.type === 'turn.completed' && usage) this.data.usage = usage;
+      if (record.type === 'error') this.data.error = typeof record.message === 'string' && record.message.trim() ? record.message : 'Codex reported an error';
+      if (record.type === 'turn.failed') {
+        const msg = object(record.error)?.message;
+        this.data.error = typeof msg === 'string' && msg.trim() ? msg : 'Codex turn failed';
       }
-      if (typeof step.usage === 'object' && step.usage !== null) {
-        streamedUsage = step.usage as Record<string, unknown>;
+      if (item?.type === 'agent_message' && (record.type === 'item.started' || record.type === 'item.updated' || record.type === 'item.completed')) {
+        // A prior draft must not stand in for a newer, unfinished assistant item.
+        delete this.data.response;
+        if (record.type === 'item.completed') this.setResponse(item.text);
       }
-    } else if (parsed.event === 'result' && typeof parsed.result === 'object' && parsed.result !== null) {
-      const res = parsed.result as Record<string, unknown>;
-      const status = typeof res.status === 'string' ? res.status : '';
-      const response = typeof res.response === 'string'
-        ? res.response.trimEnd()
-        : streamedResponse ? streamedResponse.trimEnd() : undefined;
-      const threadId = typeof res.conversation_id === 'string' ? res.conversation_id : streamedThreadId;
-      const usage = typeof res.usage === 'object' && res.usage !== null
-        ? res.usage as Record<string, unknown>
-        : streamedUsage;
-      const error = typeof res.error === 'string' && res.error.trim()
-        ? res.error.trim()
-        : status && status !== 'SUCCESS' ? `AGY exited with status ${status}` : undefined;
-      return {
-        ...(response !== undefined ? { response } : {}),
-        ...(threadId !== undefined ? { threadId } : {}),
-        ...(usage !== undefined ? { usage } : {}),
-        ...(error !== undefined ? { error } : {}),
-      };
+      return;
+    }
+
+    if (record.event === 'init') this.agyMeta(record);
+    const step = object(record.step_update);
+    if (record.event === 'step_update' && step) {
+      this.agyMeta(step);
+      if (step.step_type === 'agent_response') {
+        if (typeof step.text_delta === 'string') {
+          checkResultSize(this.deltas.length + step.text_delta.length);
+          this.deltas += step.text_delta;
+        }
+        this.deltasSettled = step.state === 'DONE';
+      }
+    }
+    // Older AGY emits a standalone result object instead of the stream wrapper.
+    const legacyResult = record.event === undefined && record.type === undefined && typeof record.status === 'string';
+    const result = record.event === 'result' ? object(record.result) : legacyResult ? record : undefined;
+    if (result) {
+      this.agyMeta(result);
+      if (typeof result.error === 'string' && result.error.trim()) this.data.error = result.error;
+      else if (typeof result.status === 'string' && result.status && result.status !== 'SUCCESS') {
+        this.data.error = `AGY exited with status ${result.status}`;
+      }
+      this.deltasSettled = true;
+      this.setResponse(result.response);
     }
   }
 
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const candidate = lines[i]!;
-    if (!candidate.startsWith('{')) continue;
-    try {
-      const parsed = JSON.parse(candidate) as Record<string, unknown>;
-      if (typeof parsed.status === 'string' || typeof parsed.response === 'string') {
-        const status = typeof parsed.status === 'string' ? parsed.status : '';
-        const response = typeof parsed.response === 'string' ? parsed.response.trimEnd() : undefined;
-        const threadId = typeof parsed.conversation_id === 'string' ? parsed.conversation_id : undefined;
-        const usage = typeof parsed.usage === 'object' && parsed.usage !== null ? parsed.usage as Record<string, unknown> : undefined;
-        const error = typeof parsed.error === 'string' && parsed.error.trim()
-          ? parsed.error.trim()
-          : status && status !== 'SUCCESS' ? `AGY exited with status ${status}` : undefined;
-        return {
-          ...(response !== undefined ? { response } : {}),
-          ...(threadId !== undefined ? { threadId } : {}),
-          ...(usage !== undefined ? { usage } : {}),
-          ...(error !== undefined ? { error } : {}),
-        };
-      }
-    } catch { /* try previous line */ }
+  private setResponse(value: unknown): void {
+    if (typeof value !== 'string') return;
+    checkResultSize(value.length);
+    if (value.trim()) this.data.response = value;
   }
 
-  if (streamedResponse.trim()) {
-    return {
-      response: streamedResponse.trimEnd(),
-      ...(streamedThreadId ? { threadId: streamedThreadId } : {}),
-      ...(streamedUsage ? { usage: streamedUsage } : {}),
-    };
+  private agyMeta(record: Record<string, unknown>): void {
+    if (typeof record.conversation_id === 'string') this.data.threadId = record.conversation_id;
+    const usage = object(record.usage);
+    if (usage) this.data.usage = usage;
   }
-  return {};
+
+  get(): ParsedOutput {
+    return this.data.response === undefined && this.deltasSettled && this.deltas.trim()
+      ? { ...this.data, response: this.deltas } : { ...this.data };
+  }
+}
+
+function decodeProtocolLine(raw: string): Record<string, unknown> | undefined {
+  if (raw.length > MAX_PROTOCOL_LINE_CHARS) throw new Error(`Local agent protocol line exceeds ${MAX_PROTOCOL_LINE_CHARS} UTF-16 code units`);
+  if (!raw.trimStart().startsWith('{')) return undefined; // Ignore banners, never use them as a reply.
+  try { return object(JSON.parse(raw)); }
+  catch { throw new Error('Malformed local agent JSON record; no partial result returned'); }
+}
+
+function parseJsonOutput(agent: LocalAgentId, stdout: string): ParsedOutput {
+  const capture = new FinalOutput();
+  try {
+    for (const line of stdout.split('\n')) {
+      const record = decodeProtocolLine(line);
+      if (record) capture.consume(agent, record);
+    }
+  } catch (err) { return { error: err instanceof Error ? err.message : String(err) }; }
+  return capture.get();
+}
+
+export function parseCodexExecJsonl(stdout: string): ParsedOutput { return parseJsonOutput('codex', stdout); }
+
+export function parseAgyJsonOutput(stdout: string): ParsedOutput {
+  const parsed = parseJsonOutput('agy', stdout);
+  // Keep the old helper's display normalization; the executor returns the exact body.
+  if (parsed.response !== undefined) parsed.response = parsed.response.trimEnd();
+  return parsed;
 }
 
 export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
@@ -779,74 +762,106 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
       windowsHide: true,
     });
 
-    const stdoutDecoder = new StringDecoder('utf8');
+    // Invalid/truncated UTF-8 must not silently turn into replacement characters
+    // inside an otherwise parseable final answer. Stderr is diagnostic only.
+    const stdoutDecoder = new TextDecoder('utf-8', { fatal: true });
     const stderrDecoder = new StringDecoder('utf8');
-    let stdout = '';
     let stderr = '';
-    let stdoutTruncated = false;
-    let lineRemainder = '';
+    let chunks: string[] = [];
+    let lineLength = 0;
     let settled = false;
-    let timedOut = false;
-    let streamedFinalResponse: string | undefined;
-    let streamedThreadId: string | undefined;
-    let streamedUsage: Record<string, unknown> | undefined;
+    let closed = false;
+    let stopping: Error | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    const capture = new FinalOutput();
     const turnPrefix = (request.turnIndex ?? 1) > 1 ? `t${request.turnIndex}-` : '';
     const agyState = createAgyStreamParserState();
 
     const emitLine = (line: string) => {
-      if (settled) return;
-      const evt = isCodex ? parseCodexStreamLine(line) : parseAgyStreamLine(line, agyState);
+      const record = decodeProtocolLine(line);
+      if (!record) return;
+      capture.consume(request.agent, record);
+      if (!request.onEvent) return;
+      const evt = isCodex ? codexStreamEvent(record) : agyStreamEvent(record, agyState);
       if (!evt) return;
-      if (evt.threadId) streamedThreadId = evt.threadId;
-      if (evt.usage) streamedUsage = evt.usage;
       const normalizedEvt: LocalAgentStreamEvent = turnPrefix && evt.transcript
         ? { ...evt, transcript: { ...evt.transcript, id: `${turnPrefix}${evt.transcript.id}` } }
         : evt;
-      if (normalizedEvt.transcript?.kind === 'message' && normalizedEvt.transcript.text.trim()) {
-        streamedFinalResponse = normalizedEvt.transcript.text;
-      }
-      if (!request.onEvent) return;
       try { request.onEvent(normalizedEvt); } catch { /* observer errors must not break execution */ }
     };
 
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
+      clearTimeout(closeTimer);
       request.signal.removeEventListener('abort', onAbort);
     };
 
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      terminateChild(child);
-      rejectRun(err);
+    const stop = (err: Error) => {
+      if (settled || stopping) return;
+      stopping = err;
+      clearTimeout(timer);
+      if (closed) return; // The close handler reports errors in the trailing frame.
+      sendSignalToChild(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        sendSignalToChild(child, 'SIGKILL');
+        closeTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.stdin?.destroy();
+          child.unref();
+          rejectRun(new Error(`${err.message}; could not confirm CLI close after forced termination`));
+        }, KILL_CLOSE_MS);
+      }, KILL_GRACE_MS);
     };
 
-    const onAbort = () => fail(new Error(`Local agent ${request.agent} execution cancelled`));
+    const onAbort = () => stop(new Error(`Local agent ${request.agent} execution cancelled`));
     request.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      timedOut = true;
-      fail(new Error(`Local agent ${request.agent} execution timed out after ${Math.round(request.timeoutMs / 1000)}s`));
+      stop(new Error(`Local agent ${request.agent} execution timed out after ${Math.round(request.timeoutMs / 1000)}s`));
     }, request.timeoutMs);
 
-    child.on('error', err => fail(new Error(`Failed to launch ${request.agent} CLI: ${err.message}`)));
+    // Keep whole frames, not a rolling tail (which can silently drop a JSON prefix).
+    // Join once per record rather than flattening the partial line on every pipe read.
+    const consume = (text: string, eof = false) => {
+      try {
+        let start = 0;
+        while (start < text.length && !stopping) {
+          const nl = text.indexOf('\n', start);
+          const end = nl < 0 ? text.length : nl;
+          lineLength += end - start;
+          if (lineLength > MAX_PROTOCOL_LINE_CHARS) throw new Error(`Local agent protocol line exceeds ${MAX_PROTOCOL_LINE_CHARS} UTF-16 code units`);
+          if (end > start) chunks.push(text.slice(start, end));
+          if (nl < 0) break;
+          emitLine(chunks.join(''));
+          chunks = [];
+          lineLength = 0;
+          start = nl + 1;
+        }
+        if (eof && lineLength && !stopping) emitLine(chunks.join(''));
+      } catch (err) { stop(err instanceof Error ? err : new Error(String(err))); }
+    };
+
+    child.on('error', err => stop(new Error(`Failed to launch ${request.agent} CLI: ${err.message}`)));
+    child.stdout?.on('error', err => stop(new Error(`Failed reading CLI stdout: ${err.message}`)));
+    child.stderr?.on('error', err => stop(new Error(`Failed reading CLI stderr: ${err.message}`)));
+    const readStdout = (chunk?: Buffer | string) => {
+      if (settled || stopping) return;
+      try {
+        const text = typeof chunk === 'string' ? chunk : stdoutDecoder.decode(chunk, { stream: chunk !== undefined });
+        consume(text, chunk === undefined);
+      } catch { stop(new Error('Invalid UTF-8 on CLI stdout; no partial result returned')); }
+    };
     child.stdout?.on('data', (chunk: Buffer | string) => {
-      if (settled) return;
-      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
-      const next = appendBounded(stdout, text, MAX_STDOUT_CHARS);
-      stdout = next.value;
-      if (next.truncated) stdoutTruncated = true;
-      const combined = lineRemainder + text;
-      const parts = combined.split(/\r?\n/);
-      const tail = parts.pop() ?? '';
-      lineRemainder = tail.length > MAX_LINE_REMAINDER_CHARS
-        ? safeSliceTail(tail, MAX_LINE_REMAINDER_CHARS)
-        : tail;
-      for (const line of parts) emitLine(line);
+      readStdout(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (settled) return;
+      if (settled || stopping) return;
       const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
       stderr = appendBounded(stderr, text, MAX_STDERR_CHARS).value;
     });
@@ -858,24 +873,27 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
 
     child.on('close', (code, sig) => {
       if (settled) return;
-      const trailingStdout = stdoutDecoder.end();
+      closed = true;
+      readStdout();
       const trailingStderr = stderrDecoder.end();
-      if (trailingStdout) {
-        const next = appendBounded(stdout, trailingStdout, MAX_STDOUT_CHARS);
-        stdout = next.value;
-        if (next.truncated) stdoutTruncated = true;
-        lineRemainder = appendBounded(lineRemainder, trailingStdout, MAX_LINE_REMAINDER_CHARS).value;
-      }
       if (trailingStderr) {
         stderr = appendBounded(stderr, trailingStderr, MAX_STDERR_CHARS).value;
       }
-      if (lineRemainder.trim()) emitLine(lineRemainder);
       settled = true;
       cleanup();
+      if (stopping) {
+        // A POSIX grandchild can ignore TERM and close its own stdio, so close
+        // alone need not mean that every member of our private group exited.
+        if (process.platform !== 'win32' && child.pid) {
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
+        }
+        rejectRun(stopping);
+        return;
+      }
       const durationMs = Date.now() - startedAt;
-      const parsed = isCodex ? parseCodexExecJsonl(stdout) : parseAgyJsonOutput(stdout);
-      const resolvedThreadId = parsed.threadId ?? streamedThreadId ?? request.resumeThreadId;
-      const resolvedUsage = parsed.usage ?? streamedUsage;
+      const parsed = capture.get();
+      const resolvedThreadId = parsed.threadId ?? request.resumeThreadId;
+      const resolvedUsage = parsed.usage;
 
       if (parsed.error) {
         rejectRun(new Error(`Local agent ${request.agent} failed: ${parsed.error}`));
@@ -888,19 +906,9 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
         ));
         return;
       }
-      const resolvedResponse = parsed.response ?? streamedFinalResponse;
+      const resolvedResponse = parsed.response;
       if (resolvedResponse === undefined) {
-        const fallback = stdout.trim();
-        if (!stdoutTruncated && fallback && !fallback.startsWith('{')) {
-          resolveRun({
-            response: fallback,
-            durationMs,
-            ...(resolvedThreadId !== undefined ? { threadId: resolvedThreadId } : {}),
-            ...(resolvedUsage !== undefined ? { usage: resolvedUsage } : {}),
-          });
-          return;
-        }
-        rejectRun(new Error(`Local agent ${request.agent} completed without a text response${timedOut ? ' (timed out)' : ''}`));
+        rejectRun(new Error(`Local agent ${request.agent} completed without a text response`));
         return;
       }
       resolveRun({

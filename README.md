@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-2.4.0-547DAE?style=flat-square" alt="Version 2.4.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -20,7 +20,7 @@
 
 <p>
   <a href="#-why-dsh-team-router">Why Use It</a> ·
-  <a href="#️-new-in-v240-local-cli-agent-orchestration-codex--agy">Local Agents (v2.4.0)</a> ·
+  <a href="#local-cli-agents">Local Agents</a> ·
   <a href="#fixed-rules-smart-selection-and-legacy-required-review">Smart Selection</a> ·
   <a href="#-quick-start-in-3-steps">Quick Start</a> ·
   <a href="#-how-it-works">How It Works</a> ·
@@ -54,7 +54,9 @@ Different model providers and local CLI subscriptions shine at different jobs, y
 
 ---
 
-## 🖥️ New in v2.4.0: Local CLI Agent Orchestration (Codex / AGY)
+<a id="local-cli-agents"></a>
+
+## Local CLI agents: Codex and AGY
 
 Many developers already subscribe to local **Codex CLI** or **Antigravity (`agy`)**. Starting in **v2.4.0**, `dsh-team-router` brings them into DSH as first-class teammates—sharing your routing preferences, streaming live progress into the UI, supporting multi-turn follow-ups, and isolating code edits in Git worktrees so you always review the diff before merging.
 
@@ -71,13 +73,13 @@ Every `local_agent_delegate` run is visible across DSH Web in real time:
 - **Native chat tool cards**: Display the chosen CLI, model & reasoning effort, category, read-only/worktree policy, reviewer badge, and live phase—with a one-click **Watch live ↗ / Open session ↗** button.
 - **Session Panel "Local Agents" section**: Tracks running and recent runs for the current session with progress counts, `wt` worktree tags, and a one-click **Stop** button (Unix process-group termination that cleanly stops descendant processes).
 - **Right-sidebar live session view (SSE)**: Powered by `GET /api/team-router/local-agents/runs/stream` using **Server-Sent Events** (with automatic reconnect backoff and snapshot fallback), streaming collapsible thinking blocks, tool commands (`CMD`), inputs/outputs (`IN` / `OUT`), Markdown responses, duration, and token totals.
-- **DSH Background Jobs integration**: Pass `run_in_background: true` for long-running work—returns a `jobId` immediately and hooks into DSH's `job_output` / `job_kill` lifecycle without blocking the chat.
+- **Plugin-managed background runs**: Pass `run_in_background: true` for long-running work—returns `{ status: "background", runId, turn }` immediately without creating a DSH Background Job (no duplicate entries in Background Jobs; normal DSH jobs remain unchanged). When a background turn finishes, the main session receives a best-effort in-process completion notification once; use `local_agent_result({ run_id, turn, offset? })` to re-read retained turn results (long results paginate at up to ~12 Ki UTF-16 units per page via `nextOffset`), or `local_agent_cancel({ run_id, turn })` to stop a specific turn without accidentally killing a newer round.
 
 ### 3. Multi-Turn Follow-Ups & Atomic Restart Persistence
 - **Multi-turn resume**: Native support for `codex exec resume <threadId>` and `agy --resume <conversation_id>`:
-  - **Follow up directly in the right sidebar**: Once a run settles, a follow-up input box appears at the bottom of the session view (`Enter` to send, `Shift+Enter` for newline), appending each round into the same live thread;
+  - **Follow up directly in the right sidebar**: Once a run settles, a follow-up input box appears at the bottom of the session view (`Enter` to send, `Shift+Enter` for newline), appending each round into the same live thread (the owning session must be open; manual follow-ups do not wake it);
   - **Programmatic resume**: The lead agent can call `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` to continue an existing thread.
-- **Survives DSH restarts**: Run snapshots and full transcripts are atomically written via temp-file rename to `~/.dsh/storages/team-router/local-agent-runs.json`. After a DSH restart, historical sessions reload automatically and any interrupted live runs settle safely as `killed` (`Interrupted by DSH restart`).
+- **Survives DSH restarts**: Bounded run snapshots and transcript previews are atomically written via temp-file rename to `~/.dsh/storages/team-router/local-agent-runs.json`. After a DSH restart, historical sessions reload automatically and any interrupted live runs settle safely as `killed` (`Interrupted by DSH restart`). Historical turn results can be re-read via `local_agent_result` once persisted to disk (the result store retains up to the latest 32 finished turns per run and targets 40 runs globally, never evicting active work; previously finished legacy runs remain viewable).
 
 ### 4. Isolated Git Worktree Editing + Diff / Merge / Discard Loop
 Local agents run **read-only by default (`allowWrite: false`)**. When you want Codex or AGY to safely edit files and run checks without touching your main working tree:
@@ -91,8 +93,12 @@ Local agents run **read-only by default (`allowWrite: false`)**. When you want C
 
 | Tool | Key Arguments | Purpose |
 |---|---|---|
-| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category?`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description?` | Delegate a task to a local CLI agent; omit `agent` to auto-select the best ready CLI and model |
+| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | Delegate a task to a local CLI agent (or continue via `resume_run_id`); `run_in_background: true` returns `{ status: "background", runId, turn }` without using DSH jobs |
+| `local_agent_result` | `run_id`, `turn`, `offset?` | Re-read a persisted local agent turn result (supports optional `offset` pagination, up to ~12 Ki UTF-16 units per page; pass returned `nextOffset` as `offset` to continue) |
+| `local_agent_cancel` | `run_id`, `turn` | Stop a specific running local agent turn without accidentally cancelling another turn |
 | `local_agent_status` | `refresh?` (`boolean`) | Probe and return local Codex / AGY paths, sign-in status, live models, and active settings |
+
+> **Optional top-level execution settings (`localAgentExecution`)**: Alongside `routing`, the plugin accepts optional top-level `localAgentExecution.maxConcurrentPerSession` (default `10`) and `localAgentExecution.wakeOnResult` (default `true`; set to `false` to enqueue completion notices into the main session's inbox without proactively waking it). On a persistence failure, the result stays readable in the current process with a warning; it may not survive a restart.
 
 <details>
 <summary><strong>V3 Config Example: <code>routing.localAgents</code> (click to expand)</strong></summary>
@@ -159,13 +165,13 @@ To return to Fixed rules manually, remove `smart` (or `reviewed`) while keeping 
 ### Step 1: Install or Upgrade the Plugin
 
 **DSH Web (Recommended)**
-1. Go to **Plugins → Add plugin**, enter `dsh-team-router@2.4.0`, then install and enable it (existing users can upgrade directly).
-2. Restart DSH and refresh the browser tab (v2.4.0 adds new server-side SSE and Git worktree routes).
+1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.0.0`, then install and enable it.
+2. If DSH requests a restart, restart it and refresh the browser tab.
 
 **CLI Install** (replace `web` if you use another profile):
 
 ```bash
-dsh plugin --profile web add dsh-team-router@2.4.0
+dsh plugin --profile web add dsh-team-router@3.0.0
 ```
 
 > Open **Plugins → Team task routing → Configure** or **Settings → Team task routing**. Three tabs appear at the top: **Model routing (DSH subagents)**, **Local agents**, and **Model capability atlas**.
@@ -184,6 +190,7 @@ dsh plugin --profile web add dsh-team-router@2.4.0
 
 > [!IMPORTANT]
 > **Compatibility & Upgrade Notes**
+> - **Breaking change in 3.0.0:** New local background runs return `runId` and `turn`, not `jobId`. Replace `job_output(jobId)` and `job_kill(jobId)` for those runs with `local_agent_result({ run_id: runId, turn })` and `local_agent_cancel({ run_id: runId, turn })`. Existing V3 routing settings need no migration. Ordinary DSH jobs and historical job records are unchanged.
 > - **Smooth upgrade from 2.3.x → 2.4.0**: Existing V3 `routing` configs require zero migration. When `localAgents` is omitted, safe defaults apply automatically (`dsh-first`, Codex & AGY discovery enabled, read-only, 600s timeout).
 > - **Host target**: Built for DSH **`0.2.3-alpha.4`** on **Node.js 24+** (using host-shared React 19 in Web). Legacy V1/V2 configurations are no longer migrated.
 

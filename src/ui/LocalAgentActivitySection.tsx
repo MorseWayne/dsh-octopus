@@ -252,7 +252,7 @@ export interface LocalAgentActivitySectionProps {
 export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
   const { runs, cancelRun } = useLocalAgentRuns(sessionId);
   const [unfolded, setUnfolded] = React.useState(false);
-  const [stoppingIds, setStoppingIds] = React.useState<Record<string, boolean>>({});
+  const [stoppingIds, setStoppingIds] = React.useState<Record<string, number>>({});
   const [now, setNow] = React.useState(() => Date.now());
 
   const hasLive = runs.some(r => isLocalAgentRunLive(r.phase));
@@ -268,11 +268,11 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
       const keys = Object.keys(prev);
       if (keys.length === 0) return prev;
       let changed = false;
-      const next: Record<string, boolean> = {};
+      const next: Record<string, number> = {};
       for (const id of keys) {
         const match = runs.find(r => r.runId === id);
-        if (match && isLocalAgentRunLive(match.phase)) {
-          next[id] = true;
+        if (match && (match.turns ?? 1) === prev[id] && isLocalAgentRunLive(match.phase)) {
+          next[id] = match.turns ?? 1;
         } else {
           changed = true;
         }
@@ -292,11 +292,12 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
     }
   };
 
-  const stopRun = (runId: string) => {
-    setStoppingIds(prev => ({ ...prev, [runId]: true }));
-    void cancelRun(runId).then(ok => {
+  const stopRun = (runId: string, turn: number) => {
+    setStoppingIds(prev => ({ ...prev, [runId]: turn }));
+    void cancelRun(runId, turn).then(ok => {
       if (!ok) {
         setStoppingIds(prev => {
+          if (prev[runId] !== turn) return prev;
           const next = { ...prev };
           delete next[runId];
           return next;
@@ -313,7 +314,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
         const duration = formatRunDuration(elapsedMs);
         const tooltip = buildRowTooltip(run, duration, t);
-        const stopping = stoppingIds[run.runId] === true;
+        const stopping = stoppingIds[run.runId] === (run.turns ?? 1);
 
         return (
           <div key={run.runId} className="dtr-la-row">
@@ -343,7 +344,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
                 title={t('localAgentsStop')}
                 aria-label={t('localAgentsStop')}
                 disabled={stopping}
-                onClick={() => stopRun(run.runId)}
+                onClick={() => stopRun(run.runId, run.turns ?? 1)}
               >
                 <StopIcon />
               </button>
@@ -449,7 +450,7 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                     title={t('localAgentsStop')}
                     onClick={e => {
                       e.stopPropagation();
-                      void cancelRun(run.runId);
+                      void cancelRun(run.runId, run.turns ?? 1);
                     }}
                   >
                     <StopIcon />

@@ -134,6 +134,7 @@ export class TeamRouter {
       root: a => this.isLiveRoot(a),
     }, {
       stateDir,
+      policy: configuration.localAgentExecution,
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });

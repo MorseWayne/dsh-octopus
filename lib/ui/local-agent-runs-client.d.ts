@@ -22,7 +22,7 @@ export declare function fetchLocalAgentRunDetail(runId: string, signal?: AbortSi
     notFound?: boolean;
     error?: string;
 }>;
-export declare function cancelLocalAgentRun(runId: string, reason?: string): Promise<boolean>;
+export declare function cancelLocalAgentRun(runId: string, turn: number): Promise<boolean>;
 export declare function resumeLocalAgentRun(runId: string, prompt: string): Promise<{
     ok: true;
     turn: number;
@@ -67,7 +67,7 @@ export declare function useLocalAgentRuns(sessionId?: string): {
     loading: boolean;
     error?: string;
     refresh: () => void;
-    cancelRun: (runId: string) => Promise<boolean>;
+    cancelRun: (runId: string, turn: number) => Promise<boolean>;
 };
 export interface LocalAgentRunDetailState {
     run?: LocalAgentRunSnapshot;

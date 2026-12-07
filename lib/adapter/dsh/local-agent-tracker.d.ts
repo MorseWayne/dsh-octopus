@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type LocalAgentDiffResponse, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
+import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeResult } from './local-agent-worktree.ts';
+export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 export interface StartTrackedRunInput {
     sessionId?: string;
     callId?: string;
@@ -67,6 +69,7 @@ export declare class LocalAgentRunTracker {
     private readonly pendingNotifyTimers;
     private readonly storagePath;
     private persistTimer;
+    private indexWarning;
     constructor(options?: {
         storagePath?: string;
     });
@@ -98,8 +101,10 @@ export declare class LocalAgentRunTracker {
         usage?: Record<string, unknown>;
         response?: string;
         error?: string;
-    }): void;
-    cancel(runId: string, reason?: string): 'requested' | 'already-finished' | 'not-found';
+    }, expectedTurn?: number): LocalAgentTurnResult | undefined;
+    turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined;
+    private withIndexWarning;
+    cancel(runId: string, reason?: string, expectedTurn?: number): 'requested' | 'already-finished' | 'not-found' | 'turn-mismatch';
     get(runId: string, includeDetail?: boolean): LocalAgentRunSnapshot | undefined;
     list(sessionId?: string): LocalAgentRunSnapshot[];
     private prune;

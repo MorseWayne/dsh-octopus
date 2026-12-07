@@ -30,7 +30,6 @@ import {
   parseCodexExecJsonl,
   parseCodexStreamLine,
 } from '../src/adapter/dsh/local-agent-executor.ts';
-import type { DshJobHandle, DshJobHooks, DshJobOutcome, DshJobRegistry, DshJobSpec, DshJobView } from '../src/adapter/dsh/local-agent-jobs.ts';
 import {
   presentLocalAgentDelegateCall,
   presentLocalAgentDelegateResult,
@@ -682,11 +681,11 @@ test('tool presentation formats readable call and result cards for status, foreg
     isError: false,
     content: [{
       type: 'text',
-      text: JSON.stringify({ status: 'background', jobId: 'local-agent-abc', runId: 'lar-1', category: 'scout', description: 'Check repo', readOnly: true }),
+      text: JSON.stringify({ status: 'background', runId: 'lar-1', turn: 2, category: 'scout', description: 'Check repo', readOnly: true }),
     }],
   });
-  assert.match(bgCard?.title ?? '', /background · local-agent-abc/);
-  assert.match((bgCard?.content?.[0] as { text?: string })?.text ?? '', /job_output/);
+  assert.match(bgCard?.title ?? '', /background · lar-1 · turn 2/);
+  assert.match((bgCard?.content?.[0] as { text?: string })?.text ?? '', /local_agent_result/);
 
   const doneCard = presentLocalAgentDelegateResult({ category: 'scout' }, {
     isError: false,
@@ -710,156 +709,101 @@ test('tool presentation formats readable call and result cards for status, foreg
   assert.match((doneCard?.content?.[0] as { text?: string })?.text ?? '', /All good\./);
 });
 
-test('local_agent_delegate integrates with ctx.jobs for foreground streaming and background async execution', async () => {
+test('local CLI turns use one roster, route results to the owner and isolate follow-ups', { timeout: 15000 }, async () => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
     const cfg = createDefaultRoutingConfig();
-    cfg.localAgents = {
-      ...createDefaultLocalAgentsConfig(),
-      priority: 'local-first',
-    };
-    const discovery = new LocalAgentDiscovery({
-      probeFn: async id => sampleStatuses().find(s => s.id === id)!,
-    });
+    cfg.localAgents = createDefaultLocalAgentsConfig();
+    const discovery = new LocalAgentDiscovery({ probeFn: async id => sampleStatuses().find(s => s.id === id)! });
     await discovery.probeAll(cfg.localAgents);
-
-    // Lightweight in-memory mock of DSH's ctx.jobs registry.
-    interface MockJobRecord {
-      view: DshJobView;
-      hooks: DshJobHooks;
-      logs: string[];
-      progressHistory: string[];
-      outcome?: DshJobOutcome;
-      removed: boolean;
-    }
-    const jobRecords = new Map<string, MockJobRecord>();
-    let seq = 0;
-    const mockJobs: DshJobRegistry = {
-      start(spec: DshJobSpec): string {
-        const id = `${spec.kind}-${++seq}`;
-        const view: DshJobView = {
-          id,
-          kind: spec.kind,
-          label: spec.label,
-          status: 'running',
-          startedAt: Date.now(),
-        };
-        const logs: string[] = [];
-        const progressHistory: string[] = [];
-        const handle: DshJobHandle = {
-          id,
-          append(text) { logs.push(text); },
-          updateProgress(line) {
-            progressHistory.push(line);
-            (view as { progress?: string }).progress = line;
-          },
-        };
-        const hooks = spec.run(handle);
-        const rec: MockJobRecord = { view, hooks, logs, progressHistory, removed: false };
-        jobRecords.set(id, rec);
-        void hooks.done.then(outcome => {
-          rec.outcome = outcome;
-          (view as { status: DshJobView['status'] }).status = outcome.status;
-          (view as { detail?: string }).detail = outcome.detail;
-          (view as { finishedAt?: number }).finishedAt = Date.now();
-        });
-        return id;
-      },
-      async wait(id: string): Promise<DshJobView> {
-        const rec = jobRecords.get(id);
-        if (!rec) throw new Error('unknown job');
-        await rec.hooks.done;
-        return { ...rec.view };
-      },
-      kill(id: string, _caller, reason?: string) {
-        const rec = jobRecords.get(id);
-        if (!rec || rec.view.status !== 'running') return 'already-finished';
-        (rec.view as { status: DshJobView['status'] }).status = 'stopping';
-        rec.hooks.cancel(reason);
-        return 'requested';
-      },
-      remove(id: string) {
-        const rec = jobRecords.get(id);
-        if (rec) rec.removed = true;
-      },
-    };
+    const jobs: string[] = [];
     const origGet = h.ctx.get.bind(h.ctx);
-    (h.ctx as unknown as { get(key: string): unknown }).get = (key: string) =>
-      key === 'jobs' ? mockJobs : origGet(key as never);
+    (h.ctx as unknown as { get(key: string): unknown }).get = (key: string) => key === 'jobs'
+      ? { start: () => { jobs.push('start'); throw new Error('Native registry must not be used'); }, wait() {}, kill() {}, remove() {} }
+      : origGet(key as never);
 
-    let releaseBg: (() => void) | undefined;
-    const router = new TeamRouter(
-      h.ctx,
-      { routing: createVolatile(cfg), stateDir: `${h.directory}/local-jobs` } as never,
-      {
-        localAgentDiscovery: discovery,
-        localAgentRunner: async req => {
-          req.onEvent?.({ kind: 'thinking', summary: 'Analyzing target files' });
-          req.onEvent?.({ kind: 'tool', summary: 'Running command: ls' });
-          if (req.prompt.includes('HOLD_BG')) {
-            await new Promise<void>((resolve, reject) => {
-              releaseBg = resolve;
-              req.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
-            });
-          }
-          return { response: 'Streamed OK', durationMs: 320, threadId: 'thr-job', usage: { total_tokens: 99 } };
-        },
+    const gates = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+    const long = '分'.repeat(12 * 1024 - 1) + '🚀后半段';
+    const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: `${h.directory}/local-runs`,
+      localAgentExecution: { maxConcurrentPerSession: 1, wakeOnResult: true } } as never, {
+      localAgentDiscovery: discovery,
+      localAgentRunner: async req => {
+        req.onEvent?.({ kind: 'tool', summary: 'Inspecting the project' });
+        for (const [key, gate] of gates) if (req.prompt.includes(key)) {
+          req.signal.throwIfAborted();
+          const onAbort = () => gate.reject(req.signal.reason);
+          req.signal.addEventListener('abort', onAbort, { once: true });
+          try { await gate.promise; } finally { req.signal.removeEventListener('abort', onAbort); }
+        }
+        if (req.prompt.includes('FAIL_NOW')) throw new Error('CLI failed deliberately');
+        return { response: req.prompt.includes('LONG_ANSWER') ? long : `Answer ${req.turnIndex}`, durationMs: 25, threadId: 'thread-test' };
       },
-    );
+    });
     await router.start();
-    const root = await h.lead('local-jobs-root');
+    const owner = await h.lead('local-owner');
+    const other = await h.lead('other-owner');
+    const notices = (agent: typeof owner) => agent.session.ownEvents().flatMap(e =>
+      e.type === 'user/message' && e.data.source.kind === 'team-router-local-result' ? [e.data] : []);
+    const args = { agent: 'codex', category: 'scout', description: 'inspect', prompt: 'initial' };
+    type Receipt = { status: string; runId: string; turn: number; response?: string };
+    const delegate = (extra: Record<string, unknown> = {}) => h.tool<Receipt>(owner, 'local_agent_delegate', { ...args, ...extra });
+    const terminal = async (runId: string, turn: number) => {
+      if (!router.localAgents.tracker.turnResult(runId, turn)) {
+        await new Promise<void>(resolve => {
+          const off = router.localAgents.tracker.subscribe(() => {
+            if (router.localAgents.tracker.turnResult(runId, turn)) { off(); resolve(); }
+          });
+        });
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await h.idle(owner);
+    };
+    const first = await delegate();
+    assert.equal(first.response, 'Answer 1');
+    assert.equal(first.turn, 1);
+    assert.equal('jobId' in first, false);
+    assert.deepEqual(notices(owner), []);
 
-    // 1) Foreground execution registers job, streams progress, removes settled job, keeps tracker history.
-    const fgRes = await h.tool<{ status: string; runId: string; jobId: string; response: string }>(
-      root,
-      'local_agent_delegate',
-      {
-        category: 'scout',
-        description: 'Foreground streamed task',
-        prompt: 'Inspect repo',
-      },
-    );
-    assert.equal(fgRes.status, 'completed');
-    assert.equal(fgRes.response, 'Streamed OK');
-    assert.equal(fgRes.jobId, 'local-agent-1');
-    const fgJob = jobRecords.get('local-agent-1')!;
-    assert.equal(fgJob.removed, true);
-    assert.ok(fgJob.logs.some(line => line.includes('Analyzing target files')));
-    assert.ok(fgJob.progressHistory.some(line => line.includes('Running command: ls')));
-    const trackedFg = router.localAgents.tracker.get(fgRes.runId);
-    assert.equal(trackedFg?.phase, 'completed');
-    assert.ok(trackedFg?.events.some(e => e.kind === 'tool' && e.summary.includes('ls')));
+    const gate = Promise.withResolvers<void>(); gates.set('WAIT_LONG', gate);
+    const bg = await delegate({ run_in_background: true, prompt: 'WAIT_LONG LONG_ANSWER' });
+    assert.equal(bg.status, 'background'); assert.equal(bg.turn, 1); assert.ok(!('jobId' in bg));
+    const key = { run_id: bg.runId, turn: 1 };
+    assert.match((await h.tool<Receipt>(owner, 'local_agent_result', key)).status, /selecting|running/);
+    await assert.rejects(delegate(), /limit reached/);
+    for (const name of ['local_agent_result', 'local_agent_cancel']) await assert.rejects(h.tool(other, name, key), /not found in this session/);
+    gate.resolve(); await terminal(bg.runId, 1);
+    assert.equal(notices(owner).length, 1); assert.equal(notices(other).length, 0);
+    assert.match(JSON.stringify(notices(owner)[0]?.content), /local_agent_result/);
+    assert.ok(!JSON.stringify(notices(owner)[0]?.content).includes(long));
 
-    // 2) Background execution returns immediately with jobId, stays live, then completes cleanly.
-    const bgRes = await h.tool<{ status: string; jobId: string; runId: string }>(
-      root,
-      'local_agent_delegate',
-      {
-        category: 'scout',
-        description: 'Background async task',
-        prompt: 'HOLD_BG inspect async',
-        run_in_background: true,
-      },
-    );
-    assert.equal(bgRes.status, 'background');
-    assert.equal(bgRes.jobId, 'local-agent-2');
+    const ui = await router.localAgents.resumeRunFromUi(bg.runId, 'From the sidebar');
+    assert.deepEqual(ui, { ok: true, runId: bg.runId, turn: 2 }); await terminal(bg.runId, 2);
+    assert.equal(notices(owner).length, 1, 'manual sidebar turn does not wake parent');
+    const read = (turn: number, offset = 0) => h.tool<{ response: string; nextOffset?: number }>(owner, 'local_agent_result', { ...key, turn, offset });
+    const page = await read(1); assert.ok(page.nextOffset); assert.equal(page.response + (await read(1, page.nextOffset)).response, long);
+    assert.equal((await read(2)).response, 'Answer 2');
+    await assert.rejects(h.tool(other, 'local_agent_delegate', { ...args, resume_run_id: bg.runId }), /not found/);
 
-    for (let i = 0; i < 30 && !releaseBg; i++) await new Promise(r => setTimeout(r, 10));
-    assert.ok(releaseBg, 'background runner should have started');
-    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.phase, 'running');
-    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.canCancel, true);
+    gates.set('WAIT_CANCEL', Promise.withResolvers<void>());
+    const third = await delegate({ resume_run_id: bg.runId, prompt: 'WAIT_CANCEL', run_in_background: true });
+    assert.equal(third.turn, 3); assert.equal(third.runId, bg.runId);
+    await assert.rejects(h.tool(owner, 'local_agent_cancel', key), /current turn/);
+    await assert.rejects(delegate({ resume_run_id: bg.runId }), /currently active/);
+    assert.equal((await h.tool<Receipt>(owner, 'local_agent_cancel', { ...key, turn: 3 })).status, 'requested');
+    await terminal(bg.runId, 3); assert.equal(router.localAgents.tracker.turnResult(bg.runId, 3)?.status, 'killed');
+    const failed = await delegate({ prompt: 'FAIL_NOW', run_in_background: true }); await terminal(failed.runId, 1);
+    assert.equal(router.localAgents.tracker.turnResult(failed.runId, 1)?.status, 'failed');
+    assert.equal(notices(owner).length, 3);
+    assert.deepEqual(jobs, [], 'no native jobs registered for foreground, background, or resume');
 
-    releaseBg!();
-    const bgView = await mockJobs.wait(bgRes.jobId, 5_000, root.id);
-    assert.equal(bgView.status, 'completed');
-    const bgJob = jobRecords.get(bgRes.jobId)!;
-    assert.equal(bgJob.removed, false);
-    assert.ok(bgJob.outcome?.result && JSON.parse(bgJob.outcome.result).response === 'Streamed OK');
-    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.phase, 'completed');
-  } finally {
-    await h.close();
-  }
+    gates.set('WAIT_DISPOSE', Promise.withResolvers<void>());
+    const stopping = await delegate({ prompt: 'WAIT_DISPOSE', run_in_background: true, resume_run_id: bg.runId });
+    router.localAgents.forget(owner);
+    await terminal(stopping.runId, stopping.turn);
+    assert.equal(router.localAgents.tracker.turnResult(stopping.runId, stopping.turn)?.status, 'killed');
+    assert.equal(notices(owner).length, 3, 'teardown must not wake the old owner');
+  } finally { await h.close(); }
 });
 
 test('P0: tracker persists runs across restart and reconciles interrupted live runs', () => {

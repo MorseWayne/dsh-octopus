@@ -91,17 +91,17 @@ src/
 | T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 | T17 | `agentTeams.getTask` 提供当前修订、负责人、依赖是否就绪和写范围警告；这些事实由宿主管理，不从执行历史反推。 | [team-task.ts](<../src/adapter/dsh/team-task.ts>) | 🟢 | — |
 | T18 | `connection.fetch` 本机 Agent API 路由（状态探活、运行列表/详情、SSE 实时推流、取消、多轮续聊、Worktree Diff/Merge/Discard）与客户端 `sessionActivities` / `sidebarRight` / `tool.call.toolview` 槽位。 | [local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[client.tsx](<../src/ui/client.tsx>) | 🟡 | — |
-| T19 | `workingDirectory` 与 DSH 后台任务注册表（`jobs`），用于本机 Agent 异步后台运行与任务生命周期同步。 | [local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>)、[local-agent-jobs.ts](<../src/adapter/dsh/local-agent-jobs.ts>) | 🟡 | — |
+| T19 | `workingDirectory` 与根会话收件箱/通知投递，用于解析工作目录及在本机 Agent 后台轮次结束时向主会话发送进程内尽力完成通知（不再接入 DSH `jobs` 注册表，普通 DSH job 行为保持不变）。 | [local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>) | 🟡 | — |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 
 ## 本机 CLI Agent 协同（Codex / AGY）
 
-v2.4.0 起，插件通过独立的 `local_agent_delegate` 与 `local_agent_status` 工具为本机已安装的 **Codex CLI** 与 **Antigravity（`agy`）** 提供受控协同能力，并严格与原生 DSH 子助手隔离：
+插件通过独立的 `local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_status` 工具为本机已安装的 **Codex CLI** 与 **Antigravity（`agy`）** 提供受控协同能力，并严格与原生 DSH 子助手及 DSH `jobs` 隔离：
 
 - **发现与选模（[local-agent-discovery.ts](<../src/adapter/dsh/local-agent-discovery.ts>)、[local-agents.ts](<../src/core/local-agents.ts>)）**：按需探活本地二进制、版本、登录态与实时可用模型/推理档位；复用「模型路由」中的偏好与可选 API 裁判，并支持增量例外规则（对话单次指定 > 类别例外 > Agent 全局例外 > 自动能力排序）。
-- **执行与多轮续聊（[local-agent-executor.ts](<../src/adapter/dsh/local-agent-executor.ts>)）**：将 Codex JSONL / AGY stream-json 事件归一化为统一 `transcript` 流，支持 Codex `exec resume <threadId>` 与 AGY `--resume <conversation_id>` 多轮续聊、Unix 进程组级终止与 UTF-16 代理对安全文本截断。
-- **SSE 推流与持久化（[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)）**：通过 `GET /api/team-router/local-agents/runs/stream` 向前端推送零延迟实时快照，并采用临时文件原子重命名落盘到 `<stateDir>/local-agent-runs.json`；服务重启时自动加载历史并把中断的活跃任务收敛为 `killed`。
+- **执行、后台通知与按轮控制（[local-agent-executor.ts](<../src/adapter/dsh/local-agent-executor.ts>)、[local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>)）**：将 Codex JSONL / AGY stream-json 事件归一化为统一 `transcript` 流，支持 Codex `exec resume <threadId>` 与 AGY `--resume <conversation_id>` 多轮续聊、Unix 进程组级终止与 UTF-16 代理对安全文本截断。本机 Agent **不使用 DSH `jobs`**（普通 DSH job 保持不变，也不在「后台任务」重复展示）：`run_in_background: true` 立即返回 `{ status: 'background', runId, turn }`，完成后在进程内尽力向主会话发送一次完成通知；主会话通过 `local_agent_result({ run_id, turn, offset? })` 按轮重读保留的结果（长结果每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读），通过 `local_agent_cancel({ run_id, turn })` 停止指定轮次避免误杀，续跑仍用 `local_agent_delegate({ resume_run_id })`。右侧栏手动 UI 续聊不会唤醒主会话。插件顶层支持可选 `localAgentExecution.maxConcurrentPerSession`（默认 `10`）与 `localAgentExecution.wakeOnResult`（默认 `true`；`false` 时只排入收件箱不主动唤醒）。
+- **SSE 推流与持久化（[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)）**：通过 `GET /api/team-router/local-agents/runs/stream` 向前端推送零延迟实时快照，并采用临时文件原子重命名落盘到 `<stateDir>/local-agent-runs.json`；服务重启时自动加载历史并把中断的活跃任务收敛为 `killed`。重启后，仅已落盘的历史结果支持 `local_agent_result` 重读；结果库每 run 保留最近 32 个结束轮次、全局目标 40 条 run，不淘汰活跃任务，已结束的旧 run 仍可正常查看。
 - **Git Worktree 隔离闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>)）**：默认保持只读边界；传入 `worktree: true` 时创建隔离分支 `team-router/<runId>` 与独立工作树，支持含未跟踪文件的完整 Unified Diff、自动提交合并（冲突时自动 `git merge --abort` 保留隔离分支）与丢弃清理。
 - **仍属范围之外**：Cursor 等外部 IDE 或桥接内部私有再委派循环仍不由本插件管控；独立的 DSH provider 插件在目录中可见也不等于具备会话授权或可担任裁判（如 Codex 订阅路线仍不作为 API 裁判）。
 
