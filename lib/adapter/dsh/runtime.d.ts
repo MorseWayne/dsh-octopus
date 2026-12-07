@@ -2,6 +2,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 import { NativeTeams } from './native-team.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
+import { type LocalAgentDiscovery } from './local-agent-discovery.ts';
+import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
 import { Config } from './config.ts';
 import { REMINDER_SOURCE } from '../../core/native-subagent.ts';
@@ -25,11 +27,14 @@ export declare class TeamRouter {
     private readonly active;
     private stopped;
     private readonly reviewed;
+    readonly localAgents: LocalAgentTools;
     private readonly ctx;
     private readonly configuration;
     constructor(ctx: Context, configuration: Config, dependencies?: {
-        coverage: ReviewedCoverage;
-        cards: readonly ModelEvidence[];
+        coverage?: ReviewedCoverage;
+        cards?: readonly ModelEvidence[];
+        localAgentDiscovery?: LocalAgentDiscovery;
+        localAgentRunner?: LocalAgentRunner;
     });
     private caller;
     private preflight;

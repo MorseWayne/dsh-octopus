@@ -1,0 +1,418 @@
+import * as React from 'react';
+import { BUILTINS, BUILTIN_IDS } from '../core/categories.ts';
+import {
+  LOCAL_AGENT_IDS,
+  LOCAL_AGENT_LABELS,
+  LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
+  LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
+  MAX_LOCAL_AGENT_EXCEPTIONS,
+  effectiveLocalAgentsConfig,
+  type LocalAgentException,
+  type LocalAgentId,
+  type LocalAgentModelEntry,
+  type LocalAgentPriority,
+  type LocalAgentStatus,
+  type LocalAgentsConfig,
+} from '../core/local-agents.ts';
+import { Icon } from './ModelPicker.tsx';
+import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
+import { fetchLocalAgentStatuses } from './local-agent-status.ts';
+import type { RoutingDraft } from './routing-editor.ts';
+import type { Translate } from './settings-copy.ts';
+
+interface LocalAgentsPanelProps {
+  t: Translate;
+  locale: 'en' | 'zh';
+  draft: RoutingDraft;
+  disabled: boolean;
+  instance: string;
+  onChange: (next: LocalAgentsConfig) => void;
+}
+
+const PREFERENCE_COPY = {
+  balanced: 'smartPrefBalancedShort',
+  quality: 'smartPrefQualityShort',
+  speed: 'smartPrefSpeedShort',
+  cost: 'smartPrefCostShort',
+} as const;
+
+export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode {
+  const localCfg = React.useMemo(() => effectiveLocalAgentsConfig(draft.localAgents), [draft.localAgents]);
+  const [statuses, setStatuses] = React.useState<LocalAgentStatus[] | undefined>(undefined);
+  const [busy, setBusy] = React.useState(false);
+  const [probeError, setProbeError] = React.useState<string | undefined>(undefined);
+  const [timeoutText, setTimeoutText] = React.useState(String(localCfg.timeoutSeconds));
+  const abortRef = React.useRef<AbortController | undefined>(undefined);
+
+  React.useEffect(() => {
+    setTimeoutText(String(localCfg.timeoutSeconds));
+  }, [localCfg.timeoutSeconds]);
+
+  const runProbe = React.useCallback((refresh: boolean) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBusy(true);
+    setProbeError(undefined);
+    void fetchLocalAgentStatuses({ refresh, signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return;
+      setBusy(false);
+      if (result.ok) {
+        setStatuses(result.agents);
+      } else {
+        setProbeError(result.error ?? 'unavailable');
+      }
+    });
+  }, []);
+
+  React.useEffect(() => {
+    runProbe(false);
+    return () => abortRef.current?.abort();
+  }, [runProbe]);
+
+  const statusById = React.useMemo(
+    () => new Map<LocalAgentId, LocalAgentStatus>((statuses ?? []).map(s => [s.id, s])),
+    [statuses],
+  );
+
+  const scopeOptions = React.useMemo(() => {
+    const items: Array<{ id: string; label: string }> = [{ id: '*', label: t('localAgentsScopeAll') }];
+    for (const id of BUILTIN_IDS) {
+      if (draft.builtins[id]?.enabled) {
+        items.push({ id, label: BUILTINS[id][locale].name });
+      }
+    }
+    for (const custom of draft.custom) {
+      if (custom.enabled) {
+        items.push({ id: custom.id, label: custom.name || custom.id });
+      }
+    }
+    return items;
+  }, [draft.builtins, draft.custom, locale, t]);
+
+  const duplicateKeys = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rule of localCfg.exceptions) {
+      const key = `${rule.agent}:${rule.scope}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
+  }, [localCfg.exceptions]);
+
+  const sharedPref = draft.reviewed?.priority ?? draft.preference ?? 'balanced';
+  const sharedReviewer = draft.smart?.reviewer ?? draft.reviewed?.reviewer;
+  const reviewerLabel = sharedReviewer ? sharedReviewer.model : t('localAgentsNoReviewer');
+
+  const update = (patch: Partial<LocalAgentsConfig>) => {
+    onChange({ ...localCfg, ...patch });
+  };
+
+  const setPriority = (priority: LocalAgentPriority) => {
+    if (priority !== localCfg.priority) update({ priority });
+  };
+
+  const toggleAgent = (id: LocalAgentId) => {
+    update({
+      agents: {
+        ...localCfg.agents,
+        [id]: { ...localCfg.agents[id], enabled: !localCfg.agents[id].enabled },
+      },
+    });
+  };
+
+  const setAgentCommand = (id: LocalAgentId, value: string) => {
+    const trimmed = value.trim();
+    const current = localCfg.agents[id];
+    const nextEntry = trimmed ? { enabled: current.enabled, command: trimmed } : { enabled: current.enabled };
+    update({ agents: { ...localCfg.agents, [id]: nextEntry } });
+  };
+
+  const modelsFor = (id: LocalAgentId): LocalAgentModelEntry[] => statusById.get(id)?.models ?? [];
+
+  const addException = () => {
+    if (localCfg.exceptions.length >= MAX_LOCAL_AGENT_EXCEPTIONS) return;
+    const taken = new Set(localCfg.exceptions.map(r => `${r.agent}:${r.scope}`));
+    const preferredAgents: LocalAgentId[] = [
+      ...LOCAL_AGENT_IDS.filter(id => localCfg.agents[id].enabled && (statusById.get(id)?.models.length ?? 0) > 0),
+      ...LOCAL_AGENT_IDS,
+    ];
+    let chosenAgent: LocalAgentId = preferredAgents[0] ?? 'codex';
+    let chosenScope = scopeOptions[1]?.id ?? '*';
+    outer: for (const agentId of new Set(preferredAgents)) {
+      for (const scopeOpt of [scopeOptions[1], ...scopeOptions].filter((x): x is { id: string; label: string } => Boolean(x))) {
+        if (!taken.has(`${agentId}:${scopeOpt.id}`)) {
+          chosenAgent = agentId;
+          chosenScope = scopeOpt.id;
+          break outer;
+        }
+      }
+    }
+    const firstModel = modelsFor(chosenAgent)[0];
+    const nextRule: LocalAgentException = {
+      agent: chosenAgent,
+      scope: chosenScope,
+      model: firstModel?.id ?? (chosenAgent === 'codex' ? 'gpt-6.2-sol' : 'gemini-4-neon'),
+      ...(firstModel?.defaultEffort ? { effort: firstModel.defaultEffort } : {}),
+    };
+    update({ exceptions: [...localCfg.exceptions, nextRule] });
+  };
+
+  const updateException = (index: number, next: LocalAgentException) => {
+    const rows = [...localCfg.exceptions];
+    rows[index] = next;
+    update({ exceptions: rows });
+  };
+
+  const removeException = (index: number) => {
+    update({ exceptions: localCfg.exceptions.filter((_, i) => i !== index) });
+  };
+
+  return <div className="dtr-local-pane">
+    {draft.reviewed && <p className="dtr-warning" role="status">{t('localAgentsStrictBlocked')}</p>}
+    {probeError && <p className="dtr-muted dtr-warning" role="status">{t('localAgentsProbeUnavailable', { error: probeError })}</p>}
+
+    {/* 1. Priority switch: DSH subagents first vs Local CLI agents first */}
+    <fieldset disabled={disabled}>
+      <section className="dtr-section" style={{ marginBlockStart: 0 }} aria-labelledby={`${instance}-local-priority`}>
+        <h3 id={`${instance}-local-priority`}>{t('localAgentsPriorityLabel')}</h3>
+        <div role="radiogroup" aria-labelledby={`${instance}-local-priority`} className="dtr-local-priority-grid">
+          {([
+            { id: 'dsh-first', title: t('localAgentsPriorityDsh'), note: t('localAgentsPriorityDshHint') },
+            { id: 'local-first', title: t('localAgentsPriorityLocal'), note: t('localAgentsPriorityLocalHint') },
+          ] as const).map(opt => {
+            const active = localCfg.priority === opt.id;
+            return <button key={opt.id} type="button" role="radio" aria-checked={active} className="dtr-mode"
+              onClick={() => setPriority(opt.id)}>
+              <span className="dtr-mode-title">{opt.title}</span>
+              {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
+              <span className="dtr-mode-copy">{opt.note}</span>
+            </button>;
+          })}
+        </div>
+        <p className="dtr-summary-bar" role="status">
+          <Icon name="info" />
+          <span>{t('localAgentsSharedHint', { preference: t(PREFERENCE_COPY[sharedPref]), reviewer: reviewerLabel })}</span>
+        </p>
+      </section>
+    </fieldset>
+
+    {/* 2. Local CLI agent status cards */}
+    <section className="dtr-section" aria-labelledby={`${instance}-local-cards`}>
+      <div className="dtr-local-cards-head">
+        <h3 id={`${instance}-local-cards`}>{t('localAgentsTitle')}</h3>
+        <button type="button" disabled={busy} onClick={() => runProbe(true)}>
+          {busy ? t('localAgentsRefreshing') : t('localAgentsRefresh')}
+        </button>
+      </div>
+      <div className="dtr-local-grid">
+        {LOCAL_AGENT_IDS.map(id => {
+          const entry = localCfg.agents[id];
+          const status = statusById.get(id);
+          const ruleCount = localCfg.exceptions.filter(r => r.agent === id).length;
+          const badge = !entry.enabled
+            ? { label: t('localAgentsStatusDisabled'), cls: 'dtr-pill-muted' }
+            : busy && !status
+              ? { label: t('localAgentsStatusLoading'), cls: 'dtr-pill-muted' }
+              : !status && probeError
+                ? { label: t('localAgentsStatusDisconnected'), cls: 'dtr-pill-warn' }
+                : status?.available
+                  ? { label: t('localAgentsStatusReady'), cls: 'dtr-pill-success' }
+                  : status?.command
+                    ? { label: t('localAgentsStatusError'), cls: 'dtr-pill-warn' }
+                    : { label: t('localAgentsStatusMissing'), cls: 'dtr-pill-muted' };
+
+          const cardClass = !entry.enabled
+            ? 'dtr-local-card dtr-local-card-off'
+            : status?.available
+              ? 'dtr-local-card dtr-local-card-ready'
+              : 'dtr-local-card';
+
+          return <article key={id} className={cardClass}>
+            <div className="dtr-local-card-head">
+              <div className="dtr-local-card-title">
+                <h4>{LOCAL_AGENT_LABELS[id]}</h4>
+                <span className={`dtr-pill ${badge.cls}`}>{badge.label}</span>
+                {status?.version && <span className="dtr-muted">v{status.version}</span>}
+              </div>
+              <button type="button" role="switch" aria-checked={entry.enabled}
+                aria-label={t('localAgentsEnableToggle', { agent: LOCAL_AGENT_LABELS[id] })}
+                className="dtr-switch dtr-switch-sm" disabled={disabled}
+                onClick={() => toggleAgent(id)} />
+            </div>
+            <div className="dtr-local-card-meta">
+              {status?.available ? (
+                <span>
+                  {status.signedIn === true ? `${t('localAgentsSignedIn')} · ` : ''}
+                  {t('localAgentsModelsCount', { count: status.models.length })}
+                </span>
+              ) : status?.error ? (
+                <span className="dtr-text-warn">{status.error}</span>
+              ) : !status && probeError ? (
+                <span className="dtr-text-warn">{t('localAgentsStatusDisconnected')} ({probeError})</span>
+              ) : (
+                <span>{busy ? t('localAgentsStatusLoading') : t('localAgentsStatusMissing')}</span>
+              )}
+              <span>
+                {ruleCount > 0
+                  ? t('localAgentsStrategyExceptions', { count: ruleCount })
+                  : t('localAgentsStrategyAuto')}
+              </span>
+            </div>
+          </article>;
+        })}
+      </div>
+    </section>
+
+    {/* 3. Incremental model exception rules */}
+    <fieldset disabled={disabled}>
+      <section className="dtr-section" aria-labelledby={`${instance}-local-exceptions`}>
+        <div className="dtr-local-cards-head">
+          <div className="dtr-stack">
+            <div className="dtr-inline">
+              <h3 id={`${instance}-local-exceptions`}>{t('localAgentsExceptionsTitle')}</h3>
+              {localCfg.exceptions.length > 0 && <span className="dtr-pill dtr-pill-brand">{localCfg.exceptions.length}</span>}
+            </div>
+            <p className="dtr-muted">{t('localAgentsExceptionsPriority')}</p>
+          </div>
+          <button type="button" disabled={disabled || localCfg.exceptions.length >= MAX_LOCAL_AGENT_EXCEPTIONS} onClick={addException}>
+            {t('localAgentsAddException')}
+          </button>
+        </div>
+
+        {duplicateKeys.size > 0 && <p role="alert" className="dtr-error">{t('localAgentsDuplicateRule')}</p>}
+
+        {localCfg.exceptions.length === 0 ? (
+          <div className="dtr-exception-empty">
+            <p className="dtr-muted">{t('localAgentsExceptionsEmpty')}</p>
+          </div>
+        ) : (
+          <div className="dtr-exception-list">
+            {localCfg.exceptions.map((rule, index) => {
+              const liveModels = modelsFor(rule.agent);
+              const matchedModel = liveModels.find(m => m.id === rule.model);
+              const efforts = matchedModel?.efforts ?? [];
+              const isDup = duplicateKeys.has(`${rule.agent}:${rule.scope}`);
+              const scopeInList = scopeOptions.some(opt => opt.id === rule.scope);
+
+              return <div key={`${rule.agent}-${rule.scope}-${index}`} className={`dtr-exception-row${isDup ? ' dtr-exception-row-dup' : ''}`}>
+                <select aria-label={t('localAgentsAgentLabel')} value={rule.agent} onChange={e => {
+                  const nextAgent = e.currentTarget.value as LocalAgentId;
+                  const first = modelsFor(nextAgent)[0];
+                  updateException(index, {
+                    agent: nextAgent,
+                    scope: rule.scope,
+                    model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : 'gemini-4-neon'),
+                    ...(first?.defaultEffort ? { effort: first.defaultEffort } : {}),
+                  });
+                }}>
+                  {LOCAL_AGENT_IDS.map(id => <option key={id} value={id}>{LOCAL_AGENT_LABELS[id]}</option>)}
+                </select>
+
+                <select aria-label={t('localAgentsScopeLabel')} value={rule.scope} onChange={e => {
+                  updateException(index, { ...rule, scope: e.currentTarget.value });
+                }}>
+                  {!scopeInList && <option value={rule.scope}>{rule.scope}</option>}
+                  {scopeOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+                </select>
+
+                {liveModels.length > 0 ? (
+                  <select aria-label={t('localAgentsModelLabel')} value={rule.model} onChange={e => {
+                    const nextModelId = e.currentTarget.value;
+                    const found = liveModels.find(m => m.id === nextModelId);
+                    const nextEffort = found?.efforts.length
+                      ? (rule.effort && found.efforts.includes(rule.effort) ? rule.effort : found.defaultEffort ?? found.efforts[0])
+                      : undefined;
+                    updateException(index, {
+                      agent: rule.agent,
+                      scope: rule.scope,
+                      model: nextModelId,
+                      ...(nextEffort ? { effort: nextEffort } : {}),
+                    });
+                  }}>
+                    {!matchedModel && <option value={rule.model}>{t('localAgentsModelNotLive', { model: rule.model })}</option>}
+                    {liveModels.map(m => <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>)}
+                  </select>
+                ) : (
+                  <input type="text" aria-label={t('localAgentsModelLabel')} value={rule.model}
+                    onChange={e => updateException(index, { ...rule, model: e.currentTarget.value })} />
+                )}
+
+                <select aria-label={t('localAgentsEffortLabel')} value={rule.effort ?? ''}
+                  disabled={disabled || (liveModels.length > 0 && matchedModel !== undefined && efforts.length === 0)}
+                  onChange={e => {
+                    const val = e.currentTarget.value;
+                    const { effort: _prev, ...rest } = rule;
+                    updateException(index, val ? { ...rest, effort: val } : rest);
+                  }}>
+                  <option value="">{t('localAgentsEffortDefault')}</option>
+                  {rule.effort && efforts.length > 0 && !efforts.includes(rule.effort) && <option value={rule.effort}>{rule.effort}</option>}
+                  {(efforts.length > 0 ? efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(level => (
+                    <option key={level} value={level}>{level}</option>
+                  ))}
+                </select>
+
+                <button type="button" className="dtr-icon-button dtr-danger-button"
+                  aria-label={t('localAgentsRemoveException')} title={t('localAgentsRemoveException')}
+                  onClick={() => removeException(index)}>
+                  ✕
+                </button>
+              </div>;
+            })}
+          </div>
+        )}
+      </section>
+    </fieldset>
+
+    {/* 4. Collapsible advanced settings */}
+    <details className="dtr-section dtr-card dtr-advanced">
+      <summary>
+        {t('localAgentsAdvancedSummary', {
+          writeState: t(localCfg.allowWrite ? 'localAgentsWriteOn' : 'localAgentsWriteOff'),
+          timeout: localCfg.timeoutSeconds,
+        })}
+      </summary>
+      <div className="dtr-advanced-body">
+        <div className="dtr-toggle-row">
+          <div>
+            <strong id={`${instance}-local-write`}>{t('localAgentsAllowWrite')}</strong>
+            <p id={`${instance}-local-write-hint`} className="dtr-muted">{t('localAgentsAllowWriteHint')}</p>
+          </div>
+          <button type="button" role="switch" aria-checked={localCfg.allowWrite}
+            aria-labelledby={`${instance}-local-write`} aria-describedby={`${instance}-local-write-hint`}
+            className="dtr-switch" disabled={disabled}
+            onClick={() => update({ allowWrite: !localCfg.allowWrite })} />
+        </div>
+
+        <label className="dtr-field dtr-history">
+          {t('localAgentsTimeout')}
+          <input type="number" min={LOCAL_AGENT_MIN_TIMEOUT_SECONDS} max={LOCAL_AGENT_MAX_TIMEOUT_SECONDS} step={10}
+            disabled={disabled} value={timeoutText}
+            onChange={e => {
+              const raw = e.currentTarget.value;
+              setTimeoutText(raw);
+              const parsed = Number(raw);
+              if (raw.trim() !== '' && Number.isSafeInteger(parsed)) {
+                update({ timeoutSeconds: parsed });
+              }
+            }} />
+        </label>
+
+        <div className="dtr-local-paths-grid">
+          {LOCAL_AGENT_IDS.map(id => {
+            const detected = statusById.get(id)?.command;
+            return <label key={id} className="dtr-field">
+              {t('localAgentsCommandPath', { agent: LOCAL_AGENT_LABELS[id] })}
+              <input type="text" disabled={disabled}
+                value={localCfg.agents[id].command ?? ''}
+                placeholder={detected ? t('localAgentsCommandAuto', { detected }) : t('localAgentsCommandAutoNone')}
+                onChange={e => setAgentCommand(id, e.currentTarget.value)} />
+            </label>;
+          })}
+        </div>
+      </div>
+    </details>
+
+    {/* 5. Live and recent runs */}
+    <LocalAgentRunsCard t={t} />
+  </div>;
+}

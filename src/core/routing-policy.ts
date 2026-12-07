@@ -1,5 +1,6 @@
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
+import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
 
@@ -43,6 +44,8 @@ export interface RoutingConfig {
   preference?: ReviewedPolicy['priority'];
   /** Omitted: legacy research pool. []: no candidates. Dormant for fixed dispatch. */
   candidatePool?: CandidatePoolEntry[];
+  /** Optional local CLI agent routing settings (Codex / AGY). Omitted keeps default auto-detect behavior. */
+  localAgents?: LocalAgentsConfig;
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Partial<Record<BuiltinId, BuiltinOverride>>;
@@ -165,12 +168,13 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): RoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result = baseConfig({});
   const parsePriority = (v: unknown, path: string): ReviewedPolicy['priority'] =>
     v === 'balanced' || v === 'quality' || v === 'cost' || v === 'speed' ? v : fail(path, 'invalid priority');
   if (source.candidatePool !== undefined) result.candidatePool = parseCandidatePool(source.candidatePool);
+  if (Object.hasOwn(source, 'localAgents') && source.localAgents !== undefined) result.localAgents = parseLocalAgentsConfig(source.localAgents);
   if (Object.hasOwn(source, 'preference')) result.preference = parsePriority(source.preference, 'routing.preference');
   if (Object.hasOwn(source, 'smart')) {
     if (Object.hasOwn(source, 'reviewed')) fail('routing.smart', 'cannot coexist with reviewed');

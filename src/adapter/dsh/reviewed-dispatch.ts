@@ -163,6 +163,37 @@ function exactAbstention(text:string):boolean {
   } catch {return false;}
 }
 
+export interface ShortlistReviewOutcome {
+  candidate: Candidate;
+  verdict: ReturnType<typeof checkedVerdict>['verdict'];
+}
+
+/** Reuses the existing reviewer protocol to review a bounded candidate shortlist. */
+export async function reviewShortlist(
+  ctx: Pick<Context, 'llm'>,
+  reviewer: Readonly<{ provider: string; model: string }>,
+  ranked: readonly Candidate[],
+  category: string,
+  scenario: Scenario,
+  priority: 'balanced' | 'quality' | 'cost' | 'speed',
+  signal: AbortSignal,
+): Promise<ShortlistReviewOutcome> {
+  const deadline = AbortSignal.timeout(20_000);
+  const window = AbortSignal.any([signal, deadline]);
+  window.throwIfAborted();
+  const models = await bounded(window, ctx.llm.listModels(reviewer.provider));
+  if (!models.some(m => m.id === reviewer.model)) {
+    throw new PreparationRefused('Authorized reviewer is absent from its provider catalog');
+  }
+  const call = await bounded(window, ctx.llm.prepareCall({ provider: reviewer.provider, model: reviewer.model, maxTokens: reviewMaxTokens }, window));
+  if (call.config.provider !== reviewer.provider || call.config.model !== reviewer.model || call.config.maxTokens !== reviewMaxTokens || call.config.stop !== undefined) {
+    throw new PreparationRefused('Prepared reviewer route or response controls differ from the authorized request');
+  }
+  const payload = reviewerPayload(ranked, category, scenario, priority);
+  const text = await bounded(window, reviewText(call.stream(reviewRequest(call.config, payload, window)), window));
+  return checkedVerdict(text, ranked, category, scenario);
+}
+
 export interface ReviewerProbeResult {
   /** prepareCall returned the requested single-use call, not proof of upstream delivery. */
   prepared:boolean;

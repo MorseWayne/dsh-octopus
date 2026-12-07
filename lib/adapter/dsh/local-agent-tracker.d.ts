@@ -1,0 +1,149 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { type LocalAgentDiffResponse, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import type { LocalAgentId } from '../../core/local-agents.ts';
+import type { WorktreeMergeResult } from './local-agent-worktree.ts';
+export interface StartTrackedRunInput {
+    sessionId?: string;
+    callId?: string;
+    background: boolean;
+    category: string;
+    description: string;
+    prompt?: string;
+    readOnly: boolean;
+    cwd?: string;
+    worktree?: LocalAgentWorktreeInfo;
+    agent?: LocalAgentId;
+    agentLabel?: string;
+    model?: string;
+    effort?: string | null;
+    cliModel?: string;
+    cliEffort?: string;
+}
+export interface LocalAgentTrackerChange {
+    type: 'upsert' | 'delete';
+    runId: string;
+    sessionId?: string;
+}
+export interface LocalAgentRouteActions {
+    resume?: (runId: string, prompt: string) => Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    diff?: (runId: string) => Promise<{
+        ok: true;
+        diff: LocalAgentDiffResponse;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    merge?: (runId: string) => Promise<{
+        ok: true;
+        result: WorktreeMergeResult;
+        run?: LocalAgentRunSnapshot;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+        conflict?: boolean;
+    }>;
+    discard?: (runId: string) => Promise<{
+        ok: true;
+        run?: LocalAgentRunSnapshot;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+}
+export declare class LocalAgentRunTracker {
+    private readonly records;
+    private readonly listeners;
+    private readonly pendingNotifyTimers;
+    private readonly storagePath;
+    private persistTimer;
+    constructor(options?: {
+        storagePath?: string;
+    });
+    subscribe(listener: (change: LocalAgentTrackerChange) => void): () => void;
+    private emitChange;
+    private dispatchChange;
+    private schedulePersist;
+    flushToDisk(): void;
+    private loadFromDisk;
+    start(input: StartTrackedRunInput): string;
+    prepareResume(runId: string, prompt: string): {
+        turn: number;
+        snapshot: LocalAgentRunSnapshot;
+    } | undefined;
+    setCancel(runId: string, cancel: ((reason?: string) => void) | undefined): void;
+    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'threadId' | 'usage'>> & {
+        review?: LocalAgentRunReviewInfo;
+        worktree?: LocalAgentWorktreeInfo;
+    }): void;
+    updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined;
+    setPhase(runId: string, phase: LocalAgentRunPhase, phaseDetail?: string, recordEvent?: boolean): void;
+    upsertTranscript(runId: string, item: LocalAgentTranscriptItem): void;
+    appendEvent(runId: string, kind: LocalAgentRunEventKind, summary: string, detail?: string): void;
+    finish(runId: string, outcome: {
+        phase: 'completed' | 'failed' | 'killed';
+        phaseDetail?: string;
+        durationMs?: number;
+        threadId?: string;
+        usage?: Record<string, unknown>;
+        response?: string;
+        error?: string;
+    }): void;
+    cancel(runId: string, reason?: string): 'requested' | 'already-finished' | 'not-found';
+    get(runId: string, includeDetail?: boolean): LocalAgentRunSnapshot | undefined;
+    list(sessionId?: string): LocalAgentRunSnapshot[];
+    private prune;
+}
+export declare function localAgentRunsRoute(tracker: LocalAgentRunTracker): {
+    path: string;
+    methods: readonly ["GET"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentStreamRoute(tracker: LocalAgentRunTracker): {
+    path: string;
+    methods: readonly ["GET"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentCancelRoute(tracker: LocalAgentRunTracker): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentResumeRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentDiffRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["GET"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentMergeRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentDiscardRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function installLocalAgentRunRoutes(ctx: Context, tracker: LocalAgentRunTracker, actions?: LocalAgentRouteActions): void;

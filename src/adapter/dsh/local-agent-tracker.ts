@@ -1,0 +1,999 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { Context } from '@deepseek-ai/cordis';
+import {
+  LOCAL_AGENT_CANCEL_PATH,
+  LOCAL_AGENT_DIFF_PATH,
+  LOCAL_AGENT_DISCARD_PATH,
+  LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_RESUME_PATH,
+  LOCAL_AGENT_RUNS_PATH,
+  LOCAL_AGENT_STREAM_PATH,
+  canResumeLocalAgentRun,
+  isLocalAgentRunLive,
+  safeSlice,
+  truncateRunText,
+  type LocalAgentDiffResponse,
+  type LocalAgentRunEvent,
+  type LocalAgentRunEventKind,
+  type LocalAgentRunPhase,
+  type LocalAgentRunReviewInfo,
+  type LocalAgentRunSnapshot,
+  type LocalAgentTranscriptItem,
+  type LocalAgentWorktreeInfo,
+} from '../../core/local-agent-runs.ts';
+import type { LocalAgentId } from '../../core/local-agents.ts';
+import type { WorktreeMergeResult } from './local-agent-worktree.ts';
+import { hostPackageSources } from './reviewed-coverage.ts';
+
+const MAX_RETAINED_RUNS = 40;
+const MAX_EVENTS_PER_RUN = 60;
+const MAX_TRANSCRIPT_ITEMS = 240;
+const MAX_PROMPT_CHARS = 64 * 1024;
+const MAX_RESPONSE_CHARS = 256 * 1024;
+const MAX_RESPONSE_PREVIEW_CHARS = 1200;
+const MAX_EVENT_SUMMARY_CHARS = 180;
+const MAX_EVENT_DETAIL_CHARS = 500;
+const PERSIST_DEBOUNCE_MS = 350;
+const STREAM_NOTIFY_THROTTLE_MS = 80;
+const SSE_HEARTBEAT_MS = 20_000;
+const noStore = { 'cache-control': 'no-store' };
+
+interface MutableRunRecord {
+  snapshot: LocalAgentRunSnapshot;
+  transcript: LocalAgentTranscriptItem[];
+  prompt?: string;
+  response?: string;
+  nextSeq: number;
+  cancelling?: boolean;
+  cancel?: ((reason?: string) => void) | undefined;
+}
+
+interface PersistedRunsEnvelope {
+  version: 1;
+  savedAt: number;
+  runs: LocalAgentRunSnapshot[];
+}
+
+export interface StartTrackedRunInput {
+  sessionId?: string;
+  callId?: string;
+  background: boolean;
+  category: string;
+  description: string;
+  prompt?: string;
+  readOnly: boolean;
+  cwd?: string;
+  worktree?: LocalAgentWorktreeInfo;
+  agent?: LocalAgentId;
+  agentLabel?: string;
+  model?: string;
+  effort?: string | null;
+  cliModel?: string;
+  cliEffort?: string;
+}
+
+export interface LocalAgentTrackerChange {
+  type: 'upsert' | 'delete';
+  runId: string;
+  sessionId?: string;
+}
+
+export interface LocalAgentRouteActions {
+  resume?: (runId: string, prompt: string) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
+  diff?: (runId: string) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
+  merge?: (runId: string) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
+  discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
+}
+
+function clipBounded(text: string, limit: number): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  if (normalized.length <= limit) return normalized;
+  return `${safeSlice(normalized, limit)}\n… (truncated)`;
+}
+
+function deepCloneJson<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value)) as T;
+    } catch {
+      return value;
+    }
+  }
+}
+
+function settleTranscriptItems(transcript: LocalAgentTranscriptItem[], phase: 'completed' | 'failed' | 'killed'): void {
+  for (const entry of transcript) {
+    if ((entry.kind === 'message' || entry.kind === 'thinking') && entry.streaming) {
+      entry.streaming = false;
+    } else if (entry.kind === 'tool' && entry.status === 'running') {
+      entry.status = phase === 'completed' ? 'completed' : 'failed';
+    }
+  }
+}
+
+export class LocalAgentRunTracker {
+  private readonly records = new Map<string, MutableRunRecord>();
+  private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
+  private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly storagePath: string | undefined;
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(options?: { storagePath?: string }) {
+    if (options?.storagePath) {
+      this.storagePath = options.storagePath;
+      this.loadFromDisk();
+    }
+  }
+
+  subscribe(listener: (change: LocalAgentTrackerChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(change: LocalAgentTrackerChange, immediate = false): void {
+    if (immediate) {
+      const existing = this.pendingNotifyTimers.get(change.runId);
+      if (existing) {
+        clearTimeout(existing);
+        this.pendingNotifyTimers.delete(change.runId);
+      }
+      this.dispatchChange(change);
+      return;
+    }
+    if (this.pendingNotifyTimers.has(change.runId)) return;
+    const timer = setTimeout(() => {
+      this.pendingNotifyTimers.delete(change.runId);
+      this.dispatchChange(change);
+    }, STREAM_NOTIFY_THROTTLE_MS);
+    timer.unref();
+    this.pendingNotifyTimers.set(change.runId, timer);
+  }
+
+  private dispatchChange(change: LocalAgentTrackerChange): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(change);
+      } catch { /* subscriber errors must not break tracker */ }
+    }
+  }
+
+  private schedulePersist(immediate = false): void {
+    if (!this.storagePath) return;
+    if (immediate) {
+      if (this.persistTimer) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = undefined;
+      }
+      this.flushToDisk();
+      return;
+    }
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      this.flushToDisk();
+    }, PERSIST_DEBOUNCE_MS);
+    this.persistTimer.unref();
+  }
+
+  flushToDisk(): void {
+    if (!this.storagePath) return;
+    try {
+      mkdirSync(dirname(this.storagePath), { recursive: true });
+      const runs = [...this.records.values()].map(rec => cloneSnapshot(rec, true));
+      const payload: PersistedRunsEnvelope = {
+        version: 1,
+        savedAt: Date.now(),
+        runs,
+      };
+      const tmpPath = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      renameSync(tmpPath, this.storagePath);
+    } catch { /* persistence failures must never crash runtime */ }
+  }
+
+  private loadFromDisk(): void {
+    if (!this.storagePath || !existsSync(this.storagePath)) return;
+    try {
+      const raw = readFileSync(this.storagePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedRunsEnvelope>;
+      if (!parsed || !Array.isArray(parsed.runs)) return;
+      const now = Date.now();
+      let reconciledAny = false;
+      for (const item of parsed.runs) {
+        if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
+        const transcript: LocalAgentTranscriptItem[] = Array.isArray(item.transcript)
+          ? item.transcript.map(entry => ({ ...entry }))
+          : [];
+        const events: LocalAgentRunEvent[] = Array.isArray(item.events)
+          ? item.events.map(e => ({ ...e }))
+          : [];
+        const wasLive = isLocalAgentRunLive(item.phase);
+        const phase: LocalAgentRunPhase = wasLive ? 'killed' : item.phase;
+        if (wasLive) {
+          reconciledAny = true;
+          settleTranscriptItems(transcript, 'killed');
+          transcript.push({
+            id: `phase-restart-${now}`,
+            kind: 'status',
+            at: now,
+            title: 'Interrupted by DSH restart',
+            tone: 'warning',
+          });
+        }
+        const nextSeq = events.reduce((max, e) => Math.max(max, typeof e.seq === 'number' ? e.seq + 1 : 1), 1);
+        const snapshot: LocalAgentRunSnapshot = {
+          ...item,
+          phase,
+          ...(wasLive ? {
+            phaseDetail: 'Interrupted by DSH restart',
+            finishedAt: item.updatedAt || now,
+            durationMs: Math.max(0, (item.updatedAt || now) - (item.startedAt || now)),
+          } : {}),
+          events,
+          canCancel: false,
+          canResume: canResumeLocalAgentRun({
+            phase,
+            ...(item.threadId ? { threadId: item.threadId } : {}),
+            ...(item.agent ? { agent: item.agent } : {}),
+            ...(item.worktree ? { worktree: item.worktree } : {}),
+          }),
+        };
+        delete snapshot.transcript;
+        delete snapshot.prompt;
+        delete snapshot.response;
+
+        this.records.set(item.runId, {
+          snapshot,
+          transcript,
+          ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
+          ...(typeof item.response === 'string' ? { response: item.response } : {}),
+          nextSeq,
+        });
+      }
+      this.prune();
+      if (reconciledAny) {
+        this.flushToDisk();
+      }
+    } catch { /* ignore corrupted persistence file */ }
+  }
+
+  start(input: StartTrackedRunInput): string {
+    const now = Date.now();
+    const runId = `lar-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const clippedPrompt = input.prompt ? clipBounded(input.prompt, MAX_PROMPT_CHARS) : undefined;
+    const snapshot: LocalAgentRunSnapshot = {
+      runId,
+      ...(input.callId ? { callId: input.callId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      background: input.background,
+      category: input.category,
+      description: truncateRunText(input.description, 200),
+      ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.agentLabel ? { agentLabel: input.agentLabel } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.cliModel ? { cliModel: input.cliModel } : {}),
+      ...(input.cliEffort ? { cliEffort: input.cliEffort } : {}),
+      readOnly: input.readOnly,
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.worktree ? { worktree: { ...input.worktree } } : {}),
+      phase: 'selecting',
+      phaseDetail: 'Probing local CLI agents…',
+      startedAt: now,
+      updatedAt: now,
+      turns: 1,
+      events: [{
+        seq: 1,
+        at: now,
+        kind: 'phase',
+        summary: 'Probing local CLI agents & selecting model',
+      }],
+      canCancel: false,
+      canResume: false,
+    };
+    const transcript: LocalAgentTranscriptItem[] = [
+      ...(clippedPrompt ? [{
+        id: 'user-turn-1',
+        kind: 'user' as const,
+        at: now,
+        text: clippedPrompt,
+        turn: 1,
+      }] : []),
+      {
+        id: 'phase-selecting',
+        kind: 'status',
+        at: now,
+        title: 'Probing local CLI agents & selecting model',
+        tone: 'info',
+      },
+    ];
+    this.records.set(runId, {
+      snapshot,
+      transcript,
+      ...(clippedPrompt !== undefined ? { prompt: clippedPrompt } : {}),
+      nextSeq: 2,
+    });
+    this.prune();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(snapshot.sessionId ? { sessionId: snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(true);
+    return runId;
+  }
+
+  prepareResume(runId: string, prompt: string): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+    const rec = this.records.get(runId);
+    if (!rec) return undefined;
+    if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
+    const now = Date.now();
+    const nextTurn = (rec.snapshot.turns ?? 1) + 1;
+    const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
+    rec.snapshot.turns = nextTurn;
+    rec.snapshot.phase = 'running';
+    rec.snapshot.phaseDetail = `Resuming session (turn ${nextTurn})…`;
+    rec.snapshot.updatedAt = now;
+    delete rec.snapshot.finishedAt;
+    delete rec.snapshot.error;
+    rec.cancelling = false;
+    rec.snapshot.canCancel = Boolean(rec.cancel);
+    rec.snapshot.canResume = false;
+    rec.transcript.push({
+      id: `user-turn-${nextTurn}`,
+      kind: 'user',
+      at: now,
+      text: clippedPrompt,
+      turn: nextTurn,
+    });
+    if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
+      rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
+    }
+    this.appendEvent(runId, 'phase', `Follow-up prompt (turn ${nextTurn})`);
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(true);
+    return { turn: nextTurn, snapshot: cloneSnapshot(rec, true) };
+  }
+
+  setCancel(runId: string, cancel: ((reason?: string) => void) | undefined): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    rec.cancel = cancel;
+    rec.snapshot.canCancel = Boolean(cancel) && isLocalAgentRunLive(rec.snapshot.phase);
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+  }
+
+  updateMeta(
+    runId: string,
+    patch: Partial<Pick<
+      LocalAgentRunSnapshot,
+      'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'threadId' | 'usage'
+    >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
+  ): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    Object.assign(rec.snapshot, patch);
+    if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
+    rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    });
+    this.schedulePersist(Boolean(patch.worktree));
+  }
+
+  updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
+    const rec = this.records.get(runId);
+    if (!rec) return undefined;
+    rec.snapshot.worktree = { ...worktree };
+    rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(true);
+    return cloneSnapshot(rec, true);
+  }
+
+  setPhase(runId: string, phase: LocalAgentRunPhase, phaseDetail?: string, recordEvent = true): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    const now = Date.now();
+    rec.snapshot.phase = phase;
+    if (phaseDetail !== undefined) rec.snapshot.phaseDetail = truncateRunText(phaseDetail, MAX_EVENT_SUMMARY_CHARS);
+    rec.snapshot.updatedAt = now;
+    rec.snapshot.canCancel = Boolean(rec.cancel) && isLocalAgentRunLive(phase);
+    rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
+    if (recordEvent && phaseDetail) {
+      this.appendEvent(runId, 'phase', phaseDetail);
+      this.upsertTranscript(runId, {
+        id: `phase-${phase}`,
+        kind: 'status',
+        at: now,
+        title: phaseDetail,
+        tone: phase === 'failed' ? 'error' : phase === 'killed' ? 'warning' : 'info',
+      });
+    }
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(true);
+  }
+
+  upsertTranscript(runId: string, item: LocalAgentTranscriptItem): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    const normalizedItem: LocalAgentTranscriptItem = item.kind === 'message'
+      ? { ...item, text: clipBounded(item.text, MAX_RESPONSE_CHARS) }
+      : { ...item };
+
+    const idx = rec.transcript.findIndex(existing => existing.id === normalizedItem.id);
+    if (idx >= 0) {
+      const prev = rec.transcript[idx]!;
+      if (prev.kind === 'tool' && normalizedItem.kind === 'tool') {
+        rec.transcript[idx] = {
+          ...prev,
+          ...normalizedItem,
+          startedAt: prev.startedAt,
+          ...(normalizedItem.input !== undefined ? { input: normalizedItem.input } : prev.input !== undefined ? { input: prev.input } : {}),
+          ...(normalizedItem.command !== undefined ? { command: normalizedItem.command } : prev.command !== undefined ? { command: prev.command } : {}),
+          ...(normalizedItem.output !== undefined ? { output: normalizedItem.output } : prev.output !== undefined ? { output: prev.output } : {}),
+          ...(normalizedItem.summary !== undefined ? { summary: normalizedItem.summary } : prev.summary !== undefined ? { summary: prev.summary } : {}),
+        };
+      } else if (prev.kind === 'thinking' && normalizedItem.kind === 'thinking') {
+        rec.transcript[idx] = {
+          ...prev,
+          ...normalizedItem,
+          startedAt: prev.startedAt,
+          text: normalizedItem.text || prev.text,
+        };
+      } else if (prev.kind === 'message' && normalizedItem.kind === 'message') {
+        rec.transcript[idx] = {
+          ...prev,
+          ...normalizedItem,
+          startedAt: prev.startedAt,
+          text: normalizedItem.text || prev.text,
+        };
+      } else {
+        rec.transcript[idx] = normalizedItem;
+      }
+    } else {
+      rec.transcript.push(normalizedItem);
+      if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
+        rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
+      }
+    }
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    });
+    this.schedulePersist(false);
+  }
+
+  appendEvent(runId: string, kind: LocalAgentRunEventKind, summary: string, detail?: string): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    const cleanSummary = truncateRunText(summary, MAX_EVENT_SUMMARY_CHARS);
+    if (!cleanSummary) return;
+    const now = Date.now();
+    const cleanDetail = detail ? truncateRunText(detail, MAX_EVENT_DETAIL_CHARS) : undefined;
+    const last = rec.snapshot.events[rec.snapshot.events.length - 1];
+    if (last && kind === 'message' && last.kind === 'message') {
+      last.at = now;
+      last.summary = cleanSummary;
+      if (cleanDetail !== undefined) last.detail = cleanDetail;
+    } else {
+      const event: LocalAgentRunEvent = {
+        seq: rec.nextSeq++,
+        at: now,
+        kind,
+        summary: cleanSummary,
+        ...(cleanDetail !== undefined ? { detail: cleanDetail } : {}),
+      };
+      rec.snapshot.events.push(event);
+      if (rec.snapshot.events.length > MAX_EVENTS_PER_RUN) {
+        rec.snapshot.events.splice(0, rec.snapshot.events.length - MAX_EVENTS_PER_RUN);
+      }
+    }
+    rec.snapshot.phaseDetail = cleanSummary;
+    rec.snapshot.updatedAt = now;
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    });
+  }
+
+  finish(
+    runId: string,
+    outcome: {
+      phase: 'completed' | 'failed' | 'killed';
+      phaseDetail?: string;
+      durationMs?: number;
+      threadId?: string;
+      usage?: Record<string, unknown>;
+      response?: string;
+      error?: string;
+    },
+  ): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    const now = Date.now();
+    rec.snapshot.phase = outcome.phase;
+    rec.snapshot.finishedAt = now;
+    rec.snapshot.updatedAt = now;
+    rec.snapshot.durationMs = outcome.durationMs ?? Math.max(0, now - rec.snapshot.startedAt);
+    rec.snapshot.canCancel = false;
+    rec.cancelling = false;
+    rec.cancel = undefined;
+    if (outcome.phaseDetail !== undefined) {
+      rec.snapshot.phaseDetail = truncateRunText(outcome.phaseDetail, MAX_EVENT_SUMMARY_CHARS);
+    }
+    if (outcome.threadId) rec.snapshot.threadId = outcome.threadId;
+    if (outcome.usage) rec.snapshot.usage = outcome.usage;
+    rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
+
+    // Always converge any lingering streaming/running transcript entries (even when response is present).
+    settleTranscriptItems(rec.transcript, outcome.phase);
+
+    if (outcome.response !== undefined) {
+      rec.response = clipBounded(outcome.response, MAX_RESPONSE_CHARS);
+      rec.snapshot.responsePreview = truncateRunText(outcome.response, MAX_RESPONSE_PREVIEW_CHARS);
+      let matchedFinal = false;
+      for (let i = rec.transcript.length - 1; i >= 0; i--) {
+        const entry = rec.transcript[i]!;
+        if (entry.kind === 'user') break; // Only match against the current turn's messages.
+        if (entry.kind === 'message' && entry.text.trim() === outcome.response.trim()) {
+          matchedFinal = true;
+          break;
+        }
+      }
+      if (!matchedFinal && outcome.response.trim()) {
+        const turnSuffix = (rec.snapshot.turns ?? 1) > 1 ? `-t${rec.snapshot.turns}` : '';
+        this.upsertTranscript(runId, {
+          id: `final-response${turnSuffix}`,
+          kind: 'message',
+          startedAt: now,
+          updatedAt: now,
+          text: rec.response,
+          streaming: false,
+        });
+      }
+    }
+
+    if (outcome.error !== undefined) {
+      rec.snapshot.error = truncateRunText(outcome.error, MAX_EVENT_DETAIL_CHARS);
+      this.appendEvent(runId, 'error', outcome.error);
+      this.upsertTranscript(runId, {
+        id: `phase-outcome-${now}`,
+        kind: 'status',
+        at: now,
+        title: outcome.phase === 'killed' ? 'Stopped' : 'Failed',
+        detail: outcome.error,
+        tone: outcome.phase === 'killed' ? 'warning' : 'error',
+      });
+    } else if (outcome.phase === 'completed') {
+      this.appendEvent(runId, 'phase', outcome.phaseDetail ?? 'Completed');
+    } else if (outcome.phase === 'killed') {
+      this.appendEvent(runId, 'phase', outcome.phaseDetail ?? 'Stopped');
+    }
+
+    this.prune();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(true);
+  }
+
+  cancel(runId: string, reason = 'Cancelled from UI'): 'requested' | 'already-finished' | 'not-found' {
+    const rec = this.records.get(runId);
+    if (!rec) return 'not-found';
+    if (!isLocalAgentRunLive(rec.snapshot.phase)) return 'already-finished';
+    if (!rec.cancel) return 'already-finished';
+    if (rec.cancelling) return 'requested';
+    rec.cancelling = true;
+    const now = Date.now();
+    this.appendEvent(runId, 'phase', `Stopping (${reason})`);
+    this.upsertTranscript(runId, {
+      id: `phase-stopping-${now}`,
+      kind: 'status',
+      at: now,
+      title: `Stopping (${reason})`,
+      tone: 'warning',
+    });
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    try {
+      rec.cancel(reason);
+    } catch { /* ignore producer cancel errors */ }
+    return 'requested';
+  }
+
+  get(runId: string, includeDetail = true): LocalAgentRunSnapshot | undefined {
+    const rec = this.records.get(runId);
+    return rec ? cloneSnapshot(rec, includeDetail) : undefined;
+  }
+
+  list(sessionId?: string): LocalAgentRunSnapshot[] {
+    const items: LocalAgentRunSnapshot[] = [];
+    for (const rec of this.records.values()) {
+      if (sessionId && rec.snapshot.sessionId !== sessionId) continue;
+      items.push(cloneSnapshot(rec, false));
+    }
+    items.sort((a, b) => {
+      const aLive = isLocalAgentRunLive(a.phase);
+      const bLive = isLocalAgentRunLive(b.phase);
+      if (aLive !== bLive) return aLive ? -1 : 1;
+      if (aLive) return b.startedAt - a.startedAt;
+      return (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt);
+    });
+    return items;
+  }
+
+  private prune(): void {
+    if (this.records.size <= MAX_RETAINED_RUNS) return;
+    const settled = [...this.records.values()]
+      .filter(rec => !isLocalAgentRunLive(rec.snapshot.phase))
+      .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
+    while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
+      const oldest = settled.shift()!;
+      this.records.delete(oldest.snapshot.runId);
+      this.emitChange({
+        type: 'delete',
+        runId: oldest.snapshot.runId,
+        ...(oldest.snapshot.sessionId ? { sessionId: oldest.snapshot.sessionId } : {}),
+      }, true);
+    }
+  }
+}
+
+function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {
+  const snapshot = rec.snapshot;
+  return {
+    ...snapshot,
+    ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
+    ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
+    ...(snapshot.worktree ? { worktree: { ...snapshot.worktree } } : {}),
+    canResume: canResumeLocalAgentRun(snapshot),
+    events: snapshot.events.map(e => ({ ...e })),
+    ...(includeDetail ? {
+      ...(rec.prompt !== undefined ? { prompt: rec.prompt } : {}),
+      ...(rec.response !== undefined ? { response: rec.response } : {}),
+      transcript: rec.transcript.map(item => ({ ...item })),
+    } : {}),
+  };
+}
+
+export function localAgentRunsRoute(tracker: LocalAgentRunTracker) {
+  return {
+    path: `/${LOCAL_AGENT_RUNS_PATH}`,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'GET') {
+        return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      const params = new URL(request.url).searchParams;
+      const runId = params.get('runId')?.trim();
+      if (runId) {
+        const run = tracker.get(runId, true);
+        if (!run) {
+          return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
+        }
+        return Response.json({ run }, { headers: noStore });
+      }
+      const sessionId = params.get('sessionId')?.trim() || undefined;
+      return Response.json({ runs: tracker.list(sessionId) }, { headers: noStore });
+    },
+  };
+}
+
+export function localAgentStreamRoute(tracker: LocalAgentRunTracker) {
+  return {
+    path: `/${LOCAL_AGENT_STREAM_PATH}`,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'GET') {
+        return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      const params = new URL(request.url).searchParams;
+      const runId = params.get('runId')?.trim() || undefined;
+      const sessionId = params.get('sessionId')?.trim() || undefined;
+
+      if (runId && !tracker.get(runId, false)) {
+        return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
+      }
+
+      const encoder = new TextEncoder();
+      let unsubscribe: (() => void) | undefined;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let closed = false;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            if (unsubscribe) {
+              unsubscribe();
+              unsubscribe = undefined;
+            }
+            if (heartbeat) {
+              clearInterval(heartbeat);
+              heartbeat = undefined;
+            }
+            request.signal.removeEventListener('abort', onAbort);
+          };
+
+          const send = (event: string, data: unknown) => {
+            if (closed) return;
+            try {
+              const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+              controller.enqueue(encoder.encode(payload));
+            } catch {
+              cleanup();
+            }
+          };
+
+          const onAbort = () => {
+            cleanup();
+            try { controller.close(); } catch { /* already closed */ }
+          };
+
+          request.signal.addEventListener('abort', onAbort, { once: true });
+
+          // Initial full snapshot immediately on connect.
+          if (runId) {
+            const run = tracker.get(runId, true);
+            if (!run) {
+              send('not_found', { runId });
+              onAbort();
+              return;
+            }
+            send('snapshot', { run });
+          } else {
+            send('snapshot', { runs: tracker.list(sessionId) });
+          }
+
+          unsubscribe = tracker.subscribe((change) => {
+            if (closed) return;
+            if (runId) {
+              if (change.runId !== runId) return;
+              if (change.type === 'delete') {
+                send('not_found', { runId });
+                return;
+              }
+              const run = tracker.get(runId, true);
+              if (run) send('update', { run });
+              return;
+            }
+            if (sessionId && change.sessionId && change.sessionId !== sessionId) return;
+            send('snapshot', { runs: tracker.list(sessionId) });
+          });
+
+          heartbeat = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(': ping\n\n'));
+            } catch {
+              cleanup();
+            }
+          }, SSE_HEARTBEAT_MS);
+          heartbeat.unref();
+        },
+        cancel() {
+          closed = true;
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = undefined;
+          }
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = undefined;
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-store',
+          'x-accel-buffering': 'no',
+        },
+      });
+    },
+  };
+}
+
+export function localAgentCancelRoute(tracker: LocalAgentRunTracker) {
+  return {
+    path: `/${LOCAL_AGENT_CANCEL_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST') {
+        return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as { runId?: unknown; reason?: unknown };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) {
+          return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        }
+        const reason = typeof body?.reason === 'string' && body.reason.trim()
+          ? body.reason.trim().slice(0, 120)
+          : 'Stopped by user';
+        const outcome = tracker.cancel(runId, reason);
+        return Response.json(
+          { ok: outcome === 'requested' || outcome === 'already-finished', status: outcome },
+          { status: outcome === 'not-found' ? 404 : 200, headers: noStore },
+        );
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_RESUME_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.resume) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as { runId?: unknown; prompt?: unknown };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        if (!prompt) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
+        const result = await actions.resume(runId, prompt);
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+        }
+        return Response.json(result, { headers: noStore });
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentDiffRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_DIFF_PATH}`,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'GET' || !actions.diff) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      const runId = new URL(request.url).searchParams.get('runId')?.trim() ?? '';
+      if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+      const result = await actions.diff(runId);
+      if (!result.ok) {
+        return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+      }
+      return Response.json(result.diff, { headers: noStore });
+    },
+  };
+}
+
+export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_MERGE_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.merge) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as { runId?: unknown };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        const result = await actions.merge(runId);
+        if (!result.ok) {
+          return Response.json(
+            { ok: false, error: result.error, ...(result.conflict ? { conflict: true } : {}) },
+            { status: result.status, headers: noStore },
+          );
+        }
+        return Response.json(result, { headers: noStore });
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_DISCARD_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.discard) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as { runId?: unknown };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        const result = await actions.discard(runId);
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+        }
+        return Response.json(result, { headers: noStore });
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function installLocalAgentRunRoutes(
+  ctx: Context,
+  tracker: LocalAgentRunTracker,
+  actions: LocalAgentRouteActions = {},
+): void {
+  const pkg = '@deepseek-ai/dsh-client-connection';
+  for (const req of hostPackageSources(ctx)) {
+    try { req(pkg); break; } catch { /* host may not expose web connection service */ }
+  }
+  ctx.inject(['connection'], (child) => {
+    const connection = child.get('connection') as {
+      fetch?: { register?(route: unknown): () => unknown };
+    } | undefined;
+    if (!connection?.fetch?.register) return;
+    const disposers: Array<(() => unknown) | undefined> = [
+      connection.fetch.register(localAgentRunsRoute(tracker)),
+      connection.fetch.register(localAgentStreamRoute(tracker)),
+      connection.fetch.register(localAgentCancelRoute(tracker)),
+      ...(actions.resume ? [connection.fetch.register(localAgentResumeRoute(actions))] : []),
+      ...(actions.diff ? [connection.fetch.register(localAgentDiffRoute(actions))] : []),
+      ...(actions.merge ? [connection.fetch.register(localAgentMergeRoute(actions))] : []),
+      ...(actions.discard ? [connection.fetch.register(localAgentDiscardRoute(actions))] : []),
+    ];
+    child.effect(() => () => {
+      tracker.flushToDisk();
+      for (const dispose of disposers) {
+        if (typeof dispose === 'function') void dispose();
+      }
+    }, 'teamRouter.localAgentRunRoutes');
+  });
+}

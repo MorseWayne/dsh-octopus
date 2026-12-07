@@ -1,0 +1,54 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import { type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
+import { type LocalAgentId, type LocalAgentsConfig } from '../../core/local-agents.ts';
+import type { RoutingConfig } from '../../core/routing-policy.ts';
+import { LocalAgentDiscovery } from './local-agent-discovery.ts';
+import { type LocalAgentExecutionRequest, type LocalAgentExecutionResult } from './local-agent-executor.ts';
+import { LocalAgentRunTracker, type LocalAgentRouteActions } from './local-agent-tracker.ts';
+export declare const LOCAL_AGENT_DELEGATE_TOOL = "local_agent_delegate";
+export declare const LOCAL_AGENT_STATUS_TOOL = "local_agent_status";
+export declare const LOCAL_AGENT_JOB_KIND = "local-agent";
+export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
+interface LocalAgentAccess {
+    config(): RoutingConfig;
+    root(agent: Agent): boolean;
+}
+export declare function presentLocalAgentStatusCall(args: unknown): ToolCallView;
+export declare function presentLocalAgentStatusResult(_args: unknown, result: ToolResult): ToolResultView | undefined;
+export declare function presentLocalAgentDelegateCall(args: unknown): ToolCallView;
+export declare function presentLocalAgentDelegateResult(args: unknown, result: ToolResult): ToolResultView | undefined;
+export declare class LocalAgentTools {
+    private readonly ctx;
+    private readonly access;
+    readonly discovery: LocalAgentDiscovery;
+    readonly tracker: LocalAgentRunTracker;
+    private readonly runner;
+    private readonly worktreeBaseDir;
+    private readonly registry;
+    private readonly lifetime;
+    constructor(ctx: Context, access: LocalAgentAccess, dependencies?: {
+        stateDir?: string;
+        discovery?: LocalAgentDiscovery;
+        runner?: LocalAgentRunner;
+        tracker?: LocalAgentRunTracker;
+    });
+    private executeResumedTurn;
+    /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
+    resumeRunFromUi(runId: string, prompt: string): Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    routeActions(): LocalAgentRouteActions;
+    activeAgents(): LocalAgentId[];
+    localConfig(): LocalAgentsConfig;
+    forget(agent: Agent): void;
+    refresh(agent: Agent): void;
+    install(): void;
+}
+export {};

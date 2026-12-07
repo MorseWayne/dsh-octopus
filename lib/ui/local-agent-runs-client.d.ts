@@ -1,0 +1,89 @@
+import { type LocalAgentDiffResponse, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
+export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
+export declare const LOCAL_AGENT_RUN_ADDRESS_PREFIX = "dsh-resource://local-agent/run/";
+export declare function localAgentRunAddress(runId: string): string;
+export declare function parseLocalAgentRunAddress(value: string): string | undefined;
+type OpenRunHandler = (runId: string) => void;
+export declare function registerLocalAgentSidebarOpener(opener: OpenRunHandler | undefined): () => void;
+export declare function canOpenLocalAgentRunInSidebar(): boolean;
+export declare function openLocalAgentRunInSidebar(runId: string): boolean;
+export declare function localAgentRunsUrl(baseHref: string, origin: string, query?: string | {
+    sessionId?: string;
+    runId?: string;
+}): URL | undefined;
+export declare function localAgentCancelUrl(baseHref: string, origin: string): URL | undefined;
+export declare function fetchLocalAgentRuns(sessionId?: string, signal?: AbortSignal): Promise<{
+    runs: LocalAgentRunSnapshot[];
+    error?: string;
+}>;
+export declare function fetchLocalAgentRunDetail(runId: string, signal?: AbortSignal): Promise<{
+    run?: LocalAgentRunSnapshot;
+    notFound?: boolean;
+    error?: string;
+}>;
+export declare function cancelLocalAgentRun(runId: string, reason?: string): Promise<boolean>;
+export declare function resumeLocalAgentRun(runId: string, prompt: string): Promise<{
+    ok: true;
+    turn: number;
+} | {
+    ok: false;
+    error: string;
+}>;
+export declare function fetchLocalAgentDiff(runId: string, signal?: AbortSignal): Promise<{
+    ok: true;
+    diff: LocalAgentDiffResponse;
+} | {
+    ok: false;
+    error: string;
+}>;
+export declare function mergeLocalAgentWorktree(runId: string): Promise<{
+    ok: true;
+    message: string;
+    run?: LocalAgentRunSnapshot;
+} | {
+    ok: false;
+    conflict?: boolean;
+    error: string;
+}>;
+export declare function discardLocalAgentWorktree(runId: string): Promise<{
+    ok: true;
+    run?: LocalAgentRunSnapshot;
+} | {
+    ok: false;
+    error: string;
+}>;
+export interface LocalAgentRunsState {
+    runs: readonly LocalAgentRunSnapshot[];
+    loading: boolean;
+    error?: string;
+}
+export declare function observeLocalAgentRunsList(sessionId?: string): {
+    getSnapshot: () => LocalAgentRunsState;
+    subscribe: (listener: () => void) => () => void;
+};
+export declare function useLocalAgentRuns(sessionId?: string): {
+    runs: readonly LocalAgentRunSnapshot[];
+    loading: boolean;
+    error?: string;
+    refresh: () => void;
+    cancelRun: (runId: string) => Promise<boolean>;
+};
+export interface LocalAgentRunDetailState {
+    run?: LocalAgentRunSnapshot;
+    loading: boolean;
+    notFound: boolean;
+    error?: string;
+}
+export declare function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
+    refresh: () => void;
+    cancel: () => Promise<boolean>;
+    resume: (prompt: string) => Promise<{
+        ok: true;
+        turn: number;
+    } | {
+        ok: false;
+        error: string;
+    }>;
+};
+export {};

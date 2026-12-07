@@ -1,0 +1,1134 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createVolatile } from '@deepseek-ai/cosmokit';
+import { safeSlice } from '../src/core/local-agent-runs.ts';
+import {
+  buildLocalAgentsGuidance,
+  createDefaultLocalAgentsConfig,
+  parseAgyModelsOutput,
+  parseCodexModelList,
+  parseLocalAgentsConfig,
+  resolveCliModelInvocation,
+  selectLocalAgentTarget,
+  type LocalAgentStatus,
+} from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { scenarioSchema } from '../src/core/reviewed-routing.ts';
+import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
+import {
+  buildAgyPrintArgs,
+  buildCodexExecArgs,
+  createAgyStreamParserState,
+  parseAgyJsonOutput,
+  parseAgyStreamLine,
+  parseCodexExecJsonl,
+  parseCodexStreamLine,
+} from '../src/adapter/dsh/local-agent-executor.ts';
+import type { DshJobHandle, DshJobHooks, DshJobOutcome, DshJobRegistry, DshJobSpec, DshJobView } from '../src/adapter/dsh/local-agent-jobs.ts';
+import {
+  presentLocalAgentDelegateCall,
+  presentLocalAgentDelegateResult,
+  presentLocalAgentStatusCall,
+  presentLocalAgentStatusResult,
+} from '../src/adapter/dsh/local-agent-tools.ts';
+import {
+  LocalAgentRunTracker,
+  localAgentCancelRoute,
+  localAgentResumeRoute,
+  localAgentRunsRoute,
+  localAgentStreamRoute,
+} from '../src/adapter/dsh/local-agent-tracker.ts';
+import {
+  createLocalAgentWorktree,
+  discardLocalAgentWorktree,
+  getLocalAgentWorktreeDiff,
+  mergeLocalAgentWorktree,
+} from '../src/adapter/dsh/local-agent-worktree.ts';
+import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
+import { localAgentsEn, localAgentsZh } from '../src/ui/local-agents-copy.ts';
+import {
+  localAgentCancelUrl,
+  localAgentRunAddress,
+  localAgentRunsUrl,
+  parseLocalAgentRunAddress,
+} from '../src/ui/local-agent-runs-client.ts';
+import { localAgentStatusUrl } from '../src/ui/local-agent-status.ts';
+import { RoutingEditor, type RoutingForm, type RoutingFormSnapshot } from '../src/ui/routing-editor.ts';
+import type { ModelAuthorizationForm } from '../src/ui/model-grants.ts';
+import { NativeHarness } from './helpers.ts';
+
+const SAMPLE_AGY_MODELS = `Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+`;
+
+const SAMPLE_CODEX_LIST = {
+  data: [
+    {
+      id: 'gpt-6.2-sol',
+      displayName: 'GPT-6.2-Sol',
+      hidden: false,
+      isDefault: true,
+      defaultReasoningEffort: 'low',
+      inputModalities: ['text', 'image'],
+      supportedReasoningEfforts: [
+        { reasoningEffort: 'low' },
+        { reasoningEffort: 'medium' },
+        { reasoningEffort: 'high' },
+        { reasoningEffort: 'xhigh' },
+        { reasoningEffort: 'max' },
+        { reasoningEffort: 'ultra' },
+      ],
+    },
+    {
+      id: 'gpt-6.2-astra',
+      displayName: 'GPT-6.2-Astra',
+      hidden: false,
+      isDefault: false,
+      defaultReasoningEffort: 'low',
+      inputModalities: ['text', 'image'],
+      supportedReasoningEfforts: [
+        { reasoningEffort: 'low' },
+        { reasoningEffort: 'medium' },
+        { reasoningEffort: 'high' },
+        { reasoningEffort: 'xhigh' },
+        { reasoningEffort: 'max' },
+      ],
+    },
+    {
+      id: 'hidden-internal',
+      displayName: 'Hidden',
+      hidden: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    },
+  ],
+};
+
+function sampleStatuses(): LocalAgentStatus[] {
+  return [
+    {
+      id: 'codex',
+      label: 'Codex CLI',
+      enabled: true,
+      available: true,
+      command: '/usr/local/bin/codex',
+      version: '0.174.0',
+      signedIn: true,
+      models: parseCodexModelList(SAMPLE_CODEX_LIST),
+      probedAt: Date.now(),
+    },
+    {
+      id: 'agy',
+      label: 'Antigravity (AGY)',
+      enabled: true,
+      available: true,
+      command: '/usr/local/bin/agy',
+      version: '1.5.25',
+      signedIn: true,
+      models: parseAgyModelsOutput(SAMPLE_AGY_MODELS),
+      probedAt: Date.now(),
+    },
+  ];
+}
+
+test('localAgents config schema validates cleanly and preserves legacy fingerprints when omitted', () => {
+  const legacy = createDefaultRoutingConfig();
+  const legacyFp = routingConfigFingerprint(legacy);
+  assert.equal(parseRoutingConfig(legacy).localAgents, undefined);
+  assert.equal(routingConfigFingerprint(parseRoutingConfig(legacy)), legacyFp);
+
+  const parsed = parseLocalAgentsConfig({
+    priority: 'local-first',
+    agents: {
+      codex: { enabled: true, command: '/home/u/.local/bin/codex' },
+      agy: { enabled: false },
+    },
+    exceptions: [
+      { agent: 'codex', scope: '*', model: 'gpt-6.2-sol', effort: 'medium' },
+      { agent: 'codex', scope: 'code-review', model: 'gpt-6.2-astra', effort: 'high' },
+    ],
+    allowWrite: true,
+    timeoutSeconds: 900,
+  });
+  assert.equal(parsed.priority, 'local-first');
+  assert.equal(parsed.allowWrite, true);
+  assert.equal(parsed.timeoutSeconds, 900);
+  assert.equal(parsed.agents.agy.enabled, false);
+  assert.equal(parsed.exceptions.length, 2);
+
+  assert.throws(() => parseLocalAgentsConfig({
+    exceptions: [
+      { agent: 'codex', scope: 'code-review', model: 'gpt-6.2-astra' },
+      { agent: 'codex', scope: 'code-review', model: 'gpt-6.2-sol' },
+    ],
+  }), /duplicate exception/);
+  assert.throws(() => parseLocalAgentsConfig({ timeoutSeconds: 5 }), /timeoutSeconds/);
+  assert.throws(() => parseLocalAgentsConfig({ priority: 'invalid' }), /priority/);
+});
+
+test('parses AGY variant models and Codex app-server model/list accurately', () => {
+  const agyModels = parseAgyModelsOutput(SAMPLE_AGY_MODELS);
+  const neon = agyModels.find(m => m.id === 'gemini-4-neon');
+  assert.ok(neon);
+  assert.equal(neon.label, 'Gemini 4 Neon');
+  assert.deepEqual(neon.efforts, ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(resolveCliModelInvocation(neon, 'xhigh'), { cliModel: 'gemini-4-neon-xhigh' });
+
+  const opus = agyModels.find(m => m.id === 'claude-opus-5-5');
+  assert.ok(opus);
+  assert.deepEqual(opus.efforts, ['low', 'medium', 'high']);
+  assert.deepEqual(resolveCliModelInvocation(opus, 'high'), { cliModel: 'claude-opus-5-5-high' });
+
+  const orch = agyModels.find(m => m.id === 'gemini-pro-orchestrator-neon');
+  assert.ok(orch);
+  assert.deepEqual(orch.efforts, []);
+  assert.deepEqual(resolveCliModelInvocation(orch), { cliModel: 'gemini-pro-orchestrator-neon' });
+
+  const codexModels = parseCodexModelList(SAMPLE_CODEX_LIST);
+  assert.deepEqual(codexModels.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra']);
+  assert.deepEqual(resolveCliModelInvocation(codexModels[0]!, 'high'), { cliModel: 'gpt-6.2-sol', cliEffort: 'high' });
+});
+
+test('4-tier local agent selection honors priority: one-time > category exception > agent exception > Plan C auto', () => {
+  const statuses = sampleStatuses();
+  const baseCfg = createDefaultLocalAgentsConfig();
+  const reviewScenario = scenarioSchema.parse({ workload: 'repository-code', depth: 'complex' });
+  const frontendScenario = scenarioSchema.parse({ workload: 'visual', depth: 'complex' });
+
+  // Tier 4: Automatic selection for Codex code-review (complex) -> picks a top measured model
+  const autoCodex = selectLocalAgentTarget(baseCfg, statuses, {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'balanced',
+  });
+  assert.equal(autoCodex.agent, 'codex');
+  assert.equal(autoCodex.selectionMode, 'auto-ranked');
+  assert.equal(autoCodex.model, 'gpt-6.2-astra');
+  assert.ok(autoCodex.candidates && autoCodex.candidates.length > 1);
+
+  // Tier 4 cross-agent: visual-engineering selects across both Codex & AGY
+  const autoCross = selectLocalAgentTarget(baseCfg, statuses, {
+    category: 'visual-engineering',
+    scenario: frontendScenario,
+    priority: 'quality',
+  });
+  assert.equal(autoCross.selectionMode, 'auto-ranked');
+  assert.ok(['codex', 'agy'].includes(autoCross.agent));
+
+  // Tier 3: Agent-wide exception overrides automatic selection
+  const withGlobal = {
+    ...baseCfg,
+    exceptions: [{ agent: 'codex' as const, scope: '*', model: 'gpt-6.2-sol', effort: 'medium' }],
+  };
+  const hitGlobal = selectLocalAgentTarget(withGlobal, statuses, {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'quality',
+  });
+  assert.equal(hitGlobal.selectionMode, 'exception-agent');
+  assert.equal(hitGlobal.model, 'gpt-6.2-sol');
+  assert.equal(hitGlobal.effort, 'medium');
+
+  // Tier 2: Category exception overrides agent-wide exception
+  const withCategory = {
+    ...withGlobal,
+    exceptions: [
+      ...withGlobal.exceptions,
+      { agent: 'codex' as const, scope: 'code-review', model: 'gpt-6.2-astra', effort: 'high' },
+    ],
+  };
+  const hitCategory = selectLocalAgentTarget(withCategory, statuses, {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'quality',
+  });
+  assert.equal(hitCategory.selectionMode, 'exception-category');
+  assert.equal(hitCategory.model, 'gpt-6.2-astra');
+  assert.equal(hitCategory.effort, 'high');
+
+  // Tier 1: One-time request overrides everything (including AGY variant ID parsing)
+  const hitOnce = selectLocalAgentTarget(withCategory, statuses, {
+    agent: 'agy',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'balanced',
+    requestedModel: 'gemini-4-neon-xhigh',
+  });
+  assert.equal(hitOnce.selectionMode, 'requested-once');
+  assert.equal(hitOnce.agent, 'agy');
+  assert.equal(hitOnce.model, 'gemini-4-neon');
+  assert.equal(hitOnce.effort, 'xhigh');
+  assert.equal(hitOnce.cliModel, 'gemini-4-neon-xhigh');
+
+  // Disabled or unavailable explicitly requested agent never falls back to the other agent
+  const codexDisabled = { ...baseCfg, agents: { codex: { enabled: false }, agy: { enabled: true } } };
+  assert.throws(() => selectLocalAgentTarget(codexDisabled, statuses, {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'balanced',
+  }), /disabled.*No fallback/);
+
+  // Deterministic fallback when live models are unknown to capability-atlas
+  const unknownStatuses: LocalAgentStatus[] = [{
+    id: 'codex',
+    label: 'Codex CLI',
+    enabled: true,
+    available: true,
+    command: '/usr/local/bin/codex',
+    models: [{ id: 'future-unlisted-model', label: 'Future', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true }],
+    probedAt: Date.now(),
+  }];
+  const fallback = selectLocalAgentTarget(baseCfg, unknownStatuses, {
+    agent: 'codex',
+    category: 'code-review',
+    scenario: reviewScenario,
+    priority: 'balanced',
+  });
+  assert.equal(fallback.selectionMode, 'fallback-default');
+  assert.equal(fallback.model, 'future-unlisted-model');
+  assert.equal(fallback.effort, 'high');
+});
+
+test('CLI arg builders enforce read-only vs write modes and parsers extract structured outputs', () => {
+  const codexRo = buildCodexExecArgs({ cliModel: 'gpt-6.2-astra', cliEffort: 'high', allowWrite: false, cwd: '/repo' });
+  assert.ok(codexRo.includes('--sandbox'));
+  assert.equal(codexRo[codexRo.indexOf('--sandbox') + 1], 'read-only');
+  assert.ok(codexRo.includes('model_reasoning_effort="high"'));
+
+  const codexRw = buildCodexExecArgs({ cliModel: 'gpt-6.2-astra', allowWrite: true, cwd: '/repo' });
+  assert.equal(codexRw[codexRw.indexOf('--sandbox') + 1], 'workspace-write');
+
+  const agyRo = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: false, prompt: 'Inspect files' });
+  assert.ok(agyRo.includes('--mode'));
+  assert.equal(agyRo[agyRo.indexOf('--mode') + 1], 'plan');
+  assert.ok(agyRo.includes('--sandbox'));
+  assert.ok(!agyRo.includes('--dangerously-skip-permissions'));
+  assert.ok(agyRo.includes('--print=Inspect files'));
+
+  const agyRw = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: true, prompt: 'Edit files' });
+  assert.equal(agyRw[agyRw.indexOf('--mode') + 1], 'accept-edits');
+  assert.ok(agyRw.includes('--dangerously-skip-permissions'));
+
+  const codexParsed = parseCodexExecJsonl([
+    '{"type":"thread.started","thread_id":"thr-1"}',
+    '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Draft note"}}',
+    '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Final answer"}}',
+    '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}',
+  ].join('\n'));
+  assert.equal(codexParsed.threadId, 'thr-1');
+  assert.equal(codexParsed.response, 'Final answer');
+  assert.deepEqual(codexParsed.usage, { input_tokens: 100, output_tokens: 20 });
+
+  const agyParsed = parseAgyJsonOutput('some banner\n{"conversation_id":"c-1","status":"SUCCESS","response":"Done\\n","usage":{"total_tokens":50}}');
+  assert.equal(agyParsed.threadId, 'c-1');
+  assert.equal(agyParsed.response, 'Done');
+  assert.deepEqual(agyParsed.usage, { total_tokens: 50 });
+});
+
+test('discovery caches probes, supports forced refresh, and exposes no-store JSON status route', async () => {
+  let probeCalls = 0;
+  const discovery = new LocalAgentDiscovery({
+    ttlMs: 60_000,
+    probeFn: async id => {
+      probeCalls++;
+      return sampleStatuses().find(s => s.id === id)!;
+    },
+  });
+  const cfg = createDefaultLocalAgentsConfig();
+  const first = await discovery.probeAll(cfg);
+  assert.equal(first.length, 2);
+  assert.equal(probeCalls, 2);
+
+  await discovery.probeAll(cfg);
+  assert.equal(probeCalls, 2);
+
+  await discovery.probeAll(cfg, { forceRefresh: true });
+  assert.equal(probeCalls, 4);
+
+  const route = localAgentStatusRoute(() => cfg, discovery);
+  const res = await route.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/status?refresh=1'));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const body = await res.json() as { agents: LocalAgentStatus[] };
+  assert.equal(body.agents.length, 2);
+  assert.equal(probeCalls, 6);
+});
+
+test('local_agent_status and local_agent_delegate integrate with TeamRouter, read-only boundary, and reviewer switching', async () => {
+  const h = await NativeHarness.create();
+  try {
+    await h.unloadRouter();
+    const cfg = createDefaultRoutingConfig();
+    cfg.preference = 'balanced';
+    cfg.smart = { mode: 'best-effort', reviewer: { provider: 'offline', model: 'review', allowScenarioData: true } };
+    cfg.candidatePool = [];
+    cfg.localAgents = {
+      priority: 'local-first',
+      agents: { codex: { enabled: true }, agy: { enabled: true } },
+      exceptions: [],
+      allowWrite: false,
+      timeoutSeconds: 120,
+    };
+
+    const executed: Array<{ agent: string; cliModel: string; cliEffort?: string; allowWrite: boolean; prompt: string }> = [];
+    const discovery = new LocalAgentDiscovery({
+      probeFn: async id => sampleStatuses().find(s => s.id === id)!,
+    });
+    await discovery.probeAll(cfg.localAgents);
+
+    const router = new TeamRouter(
+      h.ctx,
+      { routing: createVolatile(cfg), stateDir: `${h.directory}/local-routes` } as never,
+      {
+        localAgentDiscovery: discovery,
+        localAgentRunner: async req => {
+          executed.push({
+            agent: req.agent,
+            cliModel: req.cliModel,
+            ...(req.cliEffort ? { cliEffort: req.cliEffort } : {}),
+            allowWrite: req.allowWrite,
+            prompt: req.prompt,
+          });
+          return { response: `OK from ${req.agent}:${req.cliModel}`, durationMs: 42, threadId: 't-local' };
+        },
+      },
+    );
+    await router.start();
+    const root = await h.lead('local-root');
+
+    // Prompt section reflects local-first priority and read-only boundary
+    const assembly = await h.ctx.systemPrompt.assemble({ scope: root, agent: root });
+    const localSection = assembly.sections.find(s => s.name === 'team-router:local-agents')?.text ?? '';
+    assert.match(localSection, /local-first/);
+    assert.match(localSection, /read-only/i);
+
+    const status = await h.tool<{ priority: string; agents: Array<{ id: string; available: boolean }> }>(root, 'local_agent_status');
+    assert.equal(status.priority, 'local-first');
+    assert.equal(status.agents.filter(a => a.available).length, 2);
+
+    // Reviewer approves top nominee
+    h.adapter.reviewerReply = '{"decision":"approve"}';
+    const result = await h.tool<{
+      status: string;
+      agent: string;
+      model: string;
+      readOnly: boolean;
+      selectionMode: string;
+      review: { status: string; decision: { decision: string } };
+      response: string;
+    }>(root, 'local_agent_delegate', {
+      category: 'code-review',
+      description: 'Review diff',
+      prompt: 'Inspect the patch and report issues.',
+      workload: 'repository-code',
+      depth: 'complex',
+      agent: 'codex',
+    });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.agent, 'codex');
+    assert.equal(result.readOnly, true);
+    assert.equal(result.selectionMode, 'auto-ranked');
+    assert.equal(result.review.status, 'reviewed');
+    assert.equal(result.review.decision.decision, 'approve');
+    assert.match(executed[0]!.prompt, /READ-ONLY/);
+    assert.equal(executed[0]!.allowWrite, false);
+
+    // Guidance builder separates dsh-first vs local-first cleanly
+    assert.match(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), ['codex']), /dsh-first/);
+    assert.equal(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), []), '');
+
+    router.stop();
+  } finally {
+    await h.close();
+  }
+});
+
+test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingEditor saves localAgents without DSH catalog', async () => {
+  assert.equal(
+    localAgentStatusUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', true)?.href,
+    'http://127.0.0.1:3080/api/team-router/local-agents/status?refresh=1',
+  );
+  assert.equal(localAgentStatusUrl('http://evil.example/settings', 'http://127.0.0.1:3080'), undefined);
+
+  assert.deepEqual(Object.keys(localAgentsEn).sort(), Object.keys(localAgentsZh).sort());
+
+  let savedValue = { routing: createDefaultRoutingConfig() };
+  let revision = 1;
+  const listeners = new Set<() => void>();
+  const form: RoutingForm = {
+    getSnapshot: (): RoutingFormSnapshot => ({ status: 'ready', value: savedValue, revision, writable: true }),
+    subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+    mutate: async ops => {
+      for (const op of ops) if (op.op === 'set' && op.path[0] === 'routing') savedValue = { routing: op.value };
+      revision++;
+      for (const fn of listeners) fn();
+      return true;
+    },
+  };
+  let grantWrites = 0;
+  const grants: ModelAuthorizationForm = {
+    getSnapshot: () => ({ status: 'ready', value: { enabled: true, allowedModels: [] }, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => { grantWrites++; return true; },
+  };
+
+  const editor = new RoutingEditor(form, grants);
+  const initial = editor.getSnapshot();
+  assert.ok(initial.draft);
+  editor.edit({
+    ...initial.draft,
+    localAgents: {
+      ...createDefaultLocalAgentsConfig(),
+      priority: 'local-first',
+      exceptions: [{ agent: 'codex', scope: 'code-review', model: 'gpt-6.2-astra', effort: 'high' }],
+    },
+  }, initial.revision);
+  assert.equal(editor.getSnapshot().dirty, true);
+  const ok = await editor.save({ catalogReady: false });
+  assert.equal(ok, true);
+  assert.equal(grantWrites, 0);
+  assert.equal(savedValue.routing.localAgents?.priority, 'local-first');
+  assert.equal(savedValue.routing.localAgents?.exceptions.length, 1);
+  editor.dispose();
+});
+
+test('streaming parsers handle Codex JSONL and AGY stream-json events incrementally', () => {
+  const agyArgs = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: false, prompt: 'Check repo' });
+  assert.equal(agyArgs[agyArgs.indexOf('--output-format') + 1], 'stream-json');
+
+  assert.equal(parseCodexStreamLine('{"type":"thread.started","thread_id":"t-9"}')?.threadId, 't-9');
+  const cmdEvt = parseCodexStreamLine('{"type":"item.completed","item":{"id":"cmd-1","type":"command_execution","command":"git status","exit_code":0,"aggregated_output":"clean"}}');
+  assert.equal(cmdEvt?.kind, 'tool');
+  assert.match(cmdEvt?.summary ?? '', /git status.*exit 0/);
+  assert.equal(cmdEvt?.detail, 'clean');
+  assert.equal(cmdEvt?.transcript?.kind, 'tool');
+  if (cmdEvt?.transcript?.kind === 'tool') {
+    assert.equal(cmdEvt.transcript.command, 'git status');
+    assert.equal(cmdEvt.transcript.exitCode, 0);
+    assert.equal(cmdEvt.transcript.output, 'clean');
+    assert.equal(cmdEvt.transcript.status, 'completed');
+  }
+
+  const thinkEvt = parseCodexStreamLine('{"type":"item.completed","item":{"id":"r-1","type":"reasoning","text":"Checking imports"}}');
+  assert.equal(thinkEvt?.kind, 'thinking');
+  assert.match(thinkEvt?.summary ?? '', /Checking imports/);
+  assert.equal(thinkEvt?.transcript?.kind, 'thinking');
+
+  const agyState = createAgyStreamParserState();
+  const agyLines = [
+    '{"event":"init","conversation_id":"conv-42","init":{"model":"gemini-4-neon"}}',
+    '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}',
+    '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"}}}}',
+    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"},"output":"89 lines"}}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"All checks pass\\n","usage":{"total_tokens":320}}}',
+    '{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"All checks pass\\n","usage":{"total_tokens":320}}}',
+  ];
+  const parsedEvents = agyLines.map(line => parseAgyStreamLine(line, agyState)).filter(Boolean);
+  assert.equal(parsedEvents.length, 5);
+  assert.equal(parsedEvents[0]?.threadId, 'conv-42');
+  assert.equal(parsedEvents[1]?.kind, 'tool');
+  assert.equal(parsedEvents[2]?.kind, 'tool');
+  if (parsedEvents[2]?.transcript?.kind === 'tool') {
+    assert.equal(parsedEvents[2].transcript.id, 'agy-step-1');
+    assert.equal(parsedEvents[2].transcript.toolName, 'read_file');
+    assert.equal(parsedEvents[2].transcript.summary, '/repo/package.json');
+    assert.equal(parsedEvents[2].transcript.output, '89 lines');
+    assert.equal(parsedEvents[2].transcript.status, 'completed');
+  }
+  assert.equal(parsedEvents[3]?.kind, 'message');
+  assert.equal(parsedEvents[4]?.kind, 'phase');
+
+  const agyFinal = parseAgyJsonOutput(agyLines.join('\n'));
+  assert.equal(agyFinal.threadId, 'conv-42');
+  assert.equal(agyFinal.response, 'All checks pass');
+  assert.deepEqual(agyFinal.usage, { total_tokens: 320 });
+});
+
+test('LocalAgentRunTracker tracks live steps, filters by sessionId, and exposes HTTP list/cancel routes', async () => {
+  const tracker = new LocalAgentRunTracker();
+  let cancelledWith: string | undefined;
+  const runA = tracker.start({
+    sessionId: 'sess-a',
+    background: true,
+    category: 'code-review',
+    description: 'Review auth middleware',
+    prompt: 'Inspect auth middleware carefully',
+    readOnly: true,
+  });
+  tracker.setCancel(runA, reason => { cancelledWith = reason; });
+  tracker.updateMeta(runA, { agent: 'codex', agentLabel: 'Codex CLI', model: 'gpt-6.2-sol', effort: 'medium' });
+  tracker.upsertTranscript(runA, {
+    id: 'cmd-1',
+    kind: 'tool',
+    startedAt: 100,
+    updatedAt: 100,
+    toolName: 'bash',
+    title: 'Shell command',
+    command: 'git diff',
+    status: 'running',
+  });
+  tracker.upsertTranscript(runA, {
+    id: 'cmd-1',
+    kind: 'tool',
+    startedAt: 200,
+    updatedAt: 200,
+    toolName: 'bash',
+    title: 'Shell command',
+    output: 'diff --git a/a.ts b/a.ts',
+    exitCode: 0,
+    status: 'completed',
+  });
+  tracker.appendEvent(runA, 'tool', 'Running command: git diff');
+
+  const runB = tracker.start({
+    sessionId: 'sess-b',
+    background: false,
+    category: 'scout',
+    description: 'Scan docs',
+    readOnly: true,
+  });
+  tracker.finish(runB, { phase: 'completed', durationMs: 1200, response: 'Found 3 files' });
+
+  const listRoute = localAgentRunsRoute(tracker);
+  const resAll = await listRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs'));
+  const allBody = await resAll.json() as { runs: { runId: string; phase: string }[] };
+  assert.equal(allBody.runs.length, 2);
+  assert.equal(allBody.runs[0]?.runId, runA);
+
+  const resFiltered = await listRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs?sessionId=sess-b'));
+  const filteredBody = await resFiltered.json() as { runs: { runId: string; responsePreview?: string }[] };
+  assert.equal(filteredBody.runs.length, 1);
+  assert.equal(filteredBody.runs[0]?.runId, runB);
+  assert.equal(filteredBody.runs[0]?.responsePreview, 'Found 3 files');
+
+  const cancelRoute = localAgentCancelRoute(tracker);
+  const cancelRes = await cancelRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs/cancel', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runId: runA, reason: 'User pressed Stop' }),
+  }));
+  const cancelBody = await cancelRes.json() as { ok: boolean; status: string };
+  assert.equal(cancelBody.ok, true);
+  assert.equal(cancelBody.status, 'requested');
+  assert.equal(cancelledWith, 'User pressed Stop');
+
+  const resDetail = await listRoute.fetch(new Request(`http://127.0.0.1/api/team-router/local-agents/runs?runId=${runA}`));
+  assert.equal(resDetail.status, 200);
+  const detailBody = await resDetail.json() as { run: { runId: string; prompt?: string; transcript?: { id: string; kind: string; command?: string; output?: string; startedAt?: number }[] } };
+  assert.equal(detailBody.run.runId, runA);
+  assert.equal(detailBody.run.prompt, 'Inspect auth middleware carefully');
+  const cmdItem = detailBody.run.transcript?.find(item => item.id === 'cmd-1');
+  assert.equal(cmdItem?.command, 'git diff');
+  assert.equal(cmdItem?.output, 'diff --git a/a.ts b/a.ts');
+  assert.equal(cmdItem?.startedAt, 100);
+
+  assert.equal(
+    localAgentRunsUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', 'sess-a')?.href,
+    'http://127.0.0.1:3080/api/team-router/local-agents/runs?sessionId=sess-a',
+  );
+  assert.equal(
+    localAgentRunsUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', { runId: 'lar-abc' })?.href,
+    'http://127.0.0.1:3080/api/team-router/local-agents/runs?runId=lar-abc',
+  );
+  assert.equal(parseLocalAgentRunAddress(localAgentRunAddress('lar-xyz')), 'lar-xyz');
+  assert.equal(parseLocalAgentRunAddress('dsh-resource://file/foo'), undefined);
+  assert.equal(
+    localAgentCancelUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080')?.href,
+    'http://127.0.0.1:3080/api/team-router/local-agents/runs/cancel',
+  );
+  assert.equal(localAgentRunsUrl('http://evil.example/chat', 'http://127.0.0.1:3080'), undefined);
+});
+
+test('tool presentation formats readable call and result cards for status, foreground, and background runs', () => {
+  assert.equal(presentLocalAgentStatusCall({ refresh: true }).title, 'Refresh local CLI agents');
+  const statusCard = presentLocalAgentStatusResult({}, {
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        priority: 'local-first',
+        allowWrite: false,
+        agents: [{ id: 'codex', label: 'Codex CLI', enabled: true, available: true, version: '0.174.0', models: [{ id: 'gpt-6.2-sol' }] }],
+      }),
+    }],
+  });
+  assert.equal(statusCard?.card, 'generic');
+  assert.match(statusCard?.title ?? '', /local-first/);
+  assert.match((statusCard?.content?.[0] as { text?: string })?.text ?? '', /Codex CLI/);
+
+  const callView = presentLocalAgentDelegateCall({ agent: 'codex', category: 'scout', description: 'Check package.json', run_in_background: true });
+  assert.equal(callView.card, 'generic');
+  assert.match(callView.title, /Codex CLI · scout \[bg\]: Check package\.json/);
+
+  const bgCard = presentLocalAgentDelegateResult({ category: 'scout' }, {
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({ status: 'background', jobId: 'local-agent-abc', runId: 'lar-1', category: 'scout', description: 'Check repo', readOnly: true }),
+    }],
+  });
+  assert.match(bgCard?.title ?? '', /background · local-agent-abc/);
+  assert.match((bgCard?.content?.[0] as { text?: string })?.text ?? '', /job_output/);
+
+  const doneCard = presentLocalAgentDelegateResult({ category: 'scout' }, {
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        status: 'completed',
+        agentLabel: 'Codex CLI',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        category: 'scout',
+        readOnly: true,
+        durationMs: 4200,
+        review: { status: 'reviewed', reviewer: 'aisub2api/gpt-6.1-sol', decision: { decision: 'approve' } },
+        usage: { input_tokens: 1000, output_tokens: 200 },
+        response: 'All good.',
+      }),
+    }],
+  });
+  assert.match(doneCard?.title ?? '', /Codex CLI · gpt-6\.2-sol \(medium\) · 4\.2s/);
+  assert.match((doneCard?.content?.[0] as { text?: string })?.text ?? '', /All good\./);
+});
+
+test('local_agent_delegate integrates with ctx.jobs for foreground streaming and background async execution', async () => {
+  const h = await NativeHarness.create();
+  try {
+    await h.unloadRouter();
+    const cfg = createDefaultRoutingConfig();
+    cfg.localAgents = {
+      ...createDefaultLocalAgentsConfig(),
+      priority: 'local-first',
+    };
+    const discovery = new LocalAgentDiscovery({
+      probeFn: async id => sampleStatuses().find(s => s.id === id)!,
+    });
+    await discovery.probeAll(cfg.localAgents);
+
+    // Lightweight in-memory mock of DSH's ctx.jobs registry.
+    interface MockJobRecord {
+      view: DshJobView;
+      hooks: DshJobHooks;
+      logs: string[];
+      progressHistory: string[];
+      outcome?: DshJobOutcome;
+      removed: boolean;
+    }
+    const jobRecords = new Map<string, MockJobRecord>();
+    let seq = 0;
+    const mockJobs: DshJobRegistry = {
+      start(spec: DshJobSpec): string {
+        const id = `${spec.kind}-${++seq}`;
+        const view: DshJobView = {
+          id,
+          kind: spec.kind,
+          label: spec.label,
+          status: 'running',
+          startedAt: Date.now(),
+        };
+        const logs: string[] = [];
+        const progressHistory: string[] = [];
+        const handle: DshJobHandle = {
+          id,
+          append(text) { logs.push(text); },
+          updateProgress(line) {
+            progressHistory.push(line);
+            (view as { progress?: string }).progress = line;
+          },
+        };
+        const hooks = spec.run(handle);
+        const rec: MockJobRecord = { view, hooks, logs, progressHistory, removed: false };
+        jobRecords.set(id, rec);
+        void hooks.done.then(outcome => {
+          rec.outcome = outcome;
+          (view as { status: DshJobView['status'] }).status = outcome.status;
+          (view as { detail?: string }).detail = outcome.detail;
+          (view as { finishedAt?: number }).finishedAt = Date.now();
+        });
+        return id;
+      },
+      async wait(id: string): Promise<DshJobView> {
+        const rec = jobRecords.get(id);
+        if (!rec) throw new Error('unknown job');
+        await rec.hooks.done;
+        return { ...rec.view };
+      },
+      kill(id: string, _caller, reason?: string) {
+        const rec = jobRecords.get(id);
+        if (!rec || rec.view.status !== 'running') return 'already-finished';
+        (rec.view as { status: DshJobView['status'] }).status = 'stopping';
+        rec.hooks.cancel(reason);
+        return 'requested';
+      },
+      remove(id: string) {
+        const rec = jobRecords.get(id);
+        if (rec) rec.removed = true;
+      },
+    };
+    const origGet = h.ctx.get.bind(h.ctx);
+    (h.ctx as unknown as { get(key: string): unknown }).get = (key: string) =>
+      key === 'jobs' ? mockJobs : origGet(key as never);
+
+    let releaseBg: (() => void) | undefined;
+    const router = new TeamRouter(
+      h.ctx,
+      { routing: createVolatile(cfg), stateDir: `${h.directory}/local-jobs` } as never,
+      {
+        localAgentDiscovery: discovery,
+        localAgentRunner: async req => {
+          req.onEvent?.({ kind: 'thinking', summary: 'Analyzing target files' });
+          req.onEvent?.({ kind: 'tool', summary: 'Running command: ls' });
+          if (req.prompt.includes('HOLD_BG')) {
+            await new Promise<void>((resolve, reject) => {
+              releaseBg = resolve;
+              req.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+            });
+          }
+          return { response: 'Streamed OK', durationMs: 320, threadId: 'thr-job', usage: { total_tokens: 99 } };
+        },
+      },
+    );
+    await router.start();
+    const root = await h.lead('local-jobs-root');
+
+    // 1) Foreground execution registers job, streams progress, removes settled job, keeps tracker history.
+    const fgRes = await h.tool<{ status: string; runId: string; jobId: string; response: string }>(
+      root,
+      'local_agent_delegate',
+      {
+        category: 'scout',
+        description: 'Foreground streamed task',
+        prompt: 'Inspect repo',
+      },
+    );
+    assert.equal(fgRes.status, 'completed');
+    assert.equal(fgRes.response, 'Streamed OK');
+    assert.equal(fgRes.jobId, 'local-agent-1');
+    const fgJob = jobRecords.get('local-agent-1')!;
+    assert.equal(fgJob.removed, true);
+    assert.ok(fgJob.logs.some(line => line.includes('Analyzing target files')));
+    assert.ok(fgJob.progressHistory.some(line => line.includes('Running command: ls')));
+    const trackedFg = router.localAgents.tracker.get(fgRes.runId);
+    assert.equal(trackedFg?.phase, 'completed');
+    assert.ok(trackedFg?.events.some(e => e.kind === 'tool' && e.summary.includes('ls')));
+
+    // 2) Background execution returns immediately with jobId, stays live, then completes cleanly.
+    const bgRes = await h.tool<{ status: string; jobId: string; runId: string }>(
+      root,
+      'local_agent_delegate',
+      {
+        category: 'scout',
+        description: 'Background async task',
+        prompt: 'HOLD_BG inspect async',
+        run_in_background: true,
+      },
+    );
+    assert.equal(bgRes.status, 'background');
+    assert.equal(bgRes.jobId, 'local-agent-2');
+
+    for (let i = 0; i < 30 && !releaseBg; i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(releaseBg, 'background runner should have started');
+    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.phase, 'running');
+    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.canCancel, true);
+
+    releaseBg!();
+    const bgView = await mockJobs.wait(bgRes.jobId, 5_000, root.id);
+    assert.equal(bgView.status, 'completed');
+    const bgJob = jobRecords.get(bgRes.jobId)!;
+    assert.equal(bgJob.removed, false);
+    assert.ok(bgJob.outcome?.result && JSON.parse(bgJob.outcome.result).response === 'Streamed OK');
+    assert.equal(router.localAgents.tracker.get(bgRes.runId)?.phase, 'completed');
+  } finally {
+    await h.close();
+  }
+});
+
+test('P0: tracker persists runs across restart and reconciles interrupted live runs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-la-persist-'));
+  const storagePath = join(dir, 'local-agent-runs.json');
+  try {
+    const first = new LocalAgentRunTracker({ storagePath });
+    const doneId = first.start({
+      sessionId: 'sess-p0',
+      background: false,
+      category: 'code-review',
+      description: 'Persisted completed review',
+      prompt: 'Review auth module',
+      readOnly: true,
+      agent: 'codex',
+      agentLabel: 'Codex CLI',
+      model: 'gpt-6.2-astra',
+      cliModel: 'gpt-6.2-astra',
+    });
+    first.upsertTranscript(doneId, {
+      id: 'tool-lingering',
+      kind: 'tool',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      toolName: 'bash',
+      title: 'bash',
+      command: 'git status',
+      status: 'running',
+    });
+    first.finish(doneId, {
+      phase: 'completed',
+      durationMs: 1200,
+      threadId: 'thr-persist-1',
+      response: 'All checks look good.',
+    });
+
+    // Verify AGY review fix: finish() with response also settles lingering running tool items.
+    const settledDone = first.get(doneId, true)!;
+    const lingeringTool = settledDone.transcript?.find(item => item.id === 'tool-lingering');
+    assert.equal(lingeringTool?.kind === 'tool' ? lingeringTool.status : undefined, 'completed');
+    assert.equal(settledDone.canResume, true);
+
+    const liveId = first.start({
+      sessionId: 'sess-p0',
+      background: true,
+      category: 'scout',
+      description: 'In-flight run during restart',
+      prompt: 'Inspect repo',
+      readOnly: true,
+      agent: 'agy',
+      agentLabel: 'Antigravity (AGY)',
+    });
+    first.setPhase(liveId, 'running', 'Scanning files');
+    first.upsertTranscript(liveId, {
+      id: 'tool-inflight',
+      kind: 'tool',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      toolName: 'read_file',
+      title: 'read_file',
+      status: 'running',
+    });
+    first.flushToDisk();
+
+    // Simulate a DSH restart with a fresh tracker pointing at the same file.
+    const reloaded = new LocalAgentRunTracker({ storagePath });
+    const restoredDone = reloaded.get(doneId, true);
+    assert.ok(restoredDone);
+    assert.equal(restoredDone.phase, 'completed');
+    assert.equal(restoredDone.threadId, 'thr-persist-1');
+    assert.equal(restoredDone.response, 'All checks look good.');
+    assert.equal(restoredDone.canResume, true);
+
+    const restoredLive = reloaded.get(liveId, true);
+    assert.ok(restoredLive);
+    assert.equal(restoredLive.phase, 'killed');
+    assert.match(restoredLive.phaseDetail ?? '', /restart/i);
+    assert.equal(restoredLive.canCancel, false);
+    const settledTool = restoredLive.transcript?.find(item => item.id === 'tool-inflight');
+    assert.equal(settledTool?.kind === 'tool' ? settledTool.status : undefined, 'failed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0: CLI resume args, prepareResume turns, cancel dedup, and surrogate-safe slicing', async () => {
+  // Initial Codex exec must NOT pass --ephemeral so codex exec resume can reload the session.
+  const initialCodex = buildCodexExecArgs({
+    cliModel: 'gpt-6.2-astra',
+    cliEffort: 'medium',
+    allowWrite: false,
+    cwd: '/tmp/repo',
+  });
+  assert.ok(!initialCodex.includes('--ephemeral'));
+
+  const resumedCodex = buildCodexExecArgs({
+    cliModel: 'gpt-6.2-astra',
+    cliEffort: 'high',
+    allowWrite: true,
+    cwd: '/tmp/repo',
+    resumeThreadId: 'thr-abc-123',
+  });
+  assert.equal(resumedCodex[0], 'exec');
+  assert.equal(resumedCodex[1], 'resume');
+  assert.ok(resumedCodex.includes('thr-abc-123'));
+  assert.ok(resumedCodex.includes('sandbox_mode="workspace-write"'));
+
+  const resumedAgy = buildAgyPrintArgs({
+    cliModel: 'gemini-4-neon-high',
+    allowWrite: false,
+    prompt: 'Follow up question',
+    resumeThreadId: 'conv-xyz-999',
+  });
+  assert.equal(resumedAgy[0], '--resume');
+  assert.equal(resumedAgy[1], 'conv-xyz-999');
+
+  // Surrogate pair safety: 'a🚀b' has length 4 (🚀 is surrogate pair at indices 1..2).
+  assert.equal(safeSlice('a🚀b', 2), 'a');
+  assert.equal(safeSlice('a🚀b', 3), 'a🚀');
+
+  // Multi-turn prepareResume + cancel deduplication + resume HTTP route.
+  const tracker = new LocalAgentRunTracker();
+  const runId = tracker.start({
+    sessionId: 'sess-resume',
+    background: false,
+    category: 'scout',
+    description: 'Multi-turn test',
+    prompt: 'Turn 1 prompt',
+    readOnly: true,
+    agent: 'codex',
+    agentLabel: 'Codex CLI',
+    model: 'gpt-6.2-astra',
+    cliModel: 'gpt-6.2-astra',
+  });
+
+  let cancelCount = 0;
+  tracker.setCancel(runId, () => { cancelCount += 1; });
+  assert.equal(tracker.cancel(runId, 'stop once'), 'requested');
+  assert.equal(tracker.cancel(runId, 'stop twice'), 'requested');
+  assert.equal(cancelCount, 1);
+
+  tracker.finish(runId, {
+    phase: 'completed',
+    threadId: 'thr-multi-1',
+    response: 'Turn 1 answer',
+  });
+  const resumed = tracker.prepareResume(runId, 'Turn 2 follow-up');
+  assert.ok(resumed);
+  assert.equal(resumed.turn, 2);
+  assert.equal(resumed.snapshot.phase, 'running');
+  assert.ok(resumed.snapshot.transcript?.some(item => item.kind === 'user' && item.turn === 2 && item.text === 'Turn 2 follow-up'));
+
+  const resumeRoute = localAgentResumeRoute({
+    resume: async (id, prompt) => ({ ok: true, runId: id, turn: prompt.length > 0 ? 3 : 0 }),
+  });
+  const okRes = await resumeRoute.fetch(new Request('http://dsh.local/api/team-router/local-agents/runs/resume', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runId, prompt: 'Turn 3 question' }),
+  }));
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json() as { ok: boolean; turn: number };
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.turn, 3);
+});
+
+test('P1: SSE stream route pushes initial snapshot, live updates, and returns 404 for unknown runs', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const runId = tracker.start({
+    sessionId: 'sess-sse',
+    background: false,
+    category: 'scout',
+    description: 'SSE live task',
+    prompt: 'Stream test',
+    readOnly: true,
+  });
+
+  const streamRoute = localAgentStreamRoute(tracker);
+
+  // Unknown runId returns 404 immediately.
+  const notFoundRes = await streamRoute.fetch(new Request('http://dsh.local/api/team-router/local-agents/runs/stream?runId=lar-missing'));
+  assert.equal(notFoundRes.status, 404);
+
+  const ac = new AbortController();
+  const res = await streamRoute.fetch(new Request(
+    `http://dsh.local/api/team-router/local-agents/runs/stream?runId=${runId}`,
+    { signal: ac.signal },
+  ));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+
+  // First chunk should be initial snapshot.
+  const firstChunk = await reader.read();
+  assert.equal(firstChunk.done, false);
+  const firstText = decoder.decode(firstChunk.value);
+  assert.match(firstText, /event: snapshot/);
+  assert.match(firstText, new RegExp(runId));
+
+  // Trigger a live completion and verify update event streams immediately.
+  tracker.finish(runId, { phase: 'completed', response: 'Done via SSE', threadId: 'thr-sse' });
+  const secondChunk = await reader.read();
+  assert.equal(secondChunk.done, false);
+  const secondText = decoder.decode(secondChunk.value);
+  assert.match(secondText, /event: update/);
+  assert.match(secondText, /Done via SSE/);
+
+  ac.abort();
+  await reader.cancel();
+});
+
+test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict safety, and discard', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-la-wt-repo-'));
+  const worktreeBase = join(root, '.worktrees');
+  const repoDir = join(root, 'repo');
+  const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString('utf8');
+
+  try {
+    execFileSync('mkdir', ['-p', repoDir]);
+    git(repoDir, ['init']);
+    git(repoDir, ['config', 'user.name', 'Test User']);
+    git(repoDir, ['config', 'user.email', 'test@example.com']);
+    writeFileSync(join(repoDir, 'hello.txt'), 'line 1\nline 2\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'initial']);
+
+    // 1) Create worktree, modify tracked file + add untracked file, inspect diff, merge cleanly.
+    const wt1 = await createLocalAgentWorktree(repoDir, 'lar-wt-1', worktreeBase);
+    assert.equal(wt1.status, 'active');
+    assert.ok(existsSync(wt1.path));
+
+    writeFileSync(join(wt1.path, 'hello.txt'), 'line 1\nline 2 edited\n', 'utf8');
+    writeFileSync(join(wt1.path, 'added.ts'), 'export const ok = true;\n', 'utf8');
+    // Main repo remains completely untouched before merge!
+    assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'line 1\nline 2\n');
+    assert.equal(existsSync(join(repoDir, 'added.ts')), false);
+
+    const diff1 = await getLocalAgentWorktreeDiff('lar-wt-1', wt1);
+    assert.equal(diff1.hasChanges, true);
+    assert.equal(diff1.files.length, 2);
+    assert.ok(diff1.files.some(f => f.path === 'hello.txt' && f.status === 'modified'));
+    assert.ok(diff1.files.some(f => f.path === 'added.ts' && f.status === 'untracked' && f.additions === 1));
+    assert.match(diff1.diff, /line 2 edited/);
+    assert.match(diff1.diff, /export const ok = true;/);
+
+    const merged = await mergeLocalAgentWorktree('lar-wt-1', wt1);
+    assert.equal(merged.ok, true);
+    assert.equal(merged.filesChanged, 2);
+    assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'line 1\nline 2 edited\n');
+    assert.equal(readFileSync(join(repoDir, 'added.ts'), 'utf8'), 'export const ok = true;\n');
+    assert.equal(existsSync(wt1.path), false);
+
+    // 2) Conflict safety: incompatible edits on main and worktree abort cleanly and keep worktree intact.
+    const wt2 = await createLocalAgentWorktree(repoDir, 'lar-wt-2', worktreeBase);
+    writeFileSync(join(repoDir, 'hello.txt'), 'main branch version\n', 'utf8');
+    git(repoDir, ['add', 'hello.txt']);
+    git(repoDir, ['commit', '-m', 'main change']);
+
+    writeFileSync(join(wt2.path, 'hello.txt'), 'worktree branch version\n', 'utf8');
+    const conflictRes = await mergeLocalAgentWorktree('lar-wt-2', wt2);
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.conflict, true);
+    // Main repo must remain clean (merge aborted) and worktree preserved for inspection/discard.
+    assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'main branch version\n');
+    assert.equal(existsSync(wt2.path), true);
+
+    // 3) Discard cleans up worktree and branch.
+    await discardLocalAgentWorktree(wt2);
+    assert.equal(existsSync(wt2.path), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

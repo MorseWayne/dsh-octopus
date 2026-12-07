@@ -1,4 +1,5 @@
 import type { BuiltinId } from '../core/categories.ts';
+import { type LocalAgentsConfig } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import type { Binding, RoutingBehavior, RoutingConfig, Target } from '../core/routing-policy.ts';
 import type { ModelAuthorizationForm, Route } from './model-grants.ts';
@@ -44,6 +45,7 @@ export interface RoutingDraft {
     preference?: NonNullable<RoutingConfig['preference']>;
     reviewed?: NonNullable<RoutingConfig['reviewed']>;
     smart?: SmartDraft;
+    localAgents?: LocalAgentsConfig;
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -51,7 +53,7 @@ export interface RoutingDraft {
     historyLimit: string;
 }
 export type RoutingSection = 'default' | BuiltinId | string;
-export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
+export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'localAgents' | 'id' | 'name' | 'purpose' | 'avoid';
 export type RoutingIssueReason = 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure' | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
 export interface RoutingValidationIssue {
     section: RoutingSection;

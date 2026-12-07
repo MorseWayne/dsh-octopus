@@ -21,6 +21,10 @@ import { ReviewedDispatcher, REVIEWED_HINT, SMART_TOOL } from './reviewed-dispat
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 import { installActivationPreflight } from './activation-preflight.ts';
 import { installReviewedReadiness } from './reviewed-readiness.ts';
+import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-agent-discovery.ts';
+import { installLocalAgentRunRoutes } from './local-agent-tracker.ts';
+import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
+import { buildLocalAgentsGuidance, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
 import type { Target } from '../../core/routing-policy.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
@@ -104,20 +108,35 @@ export class TeamRouter {
   private readonly active = new Map<string, ActiveExecution>();
   private stopped = false;
   private readonly reviewed: ReviewedDispatcher;
+  readonly localAgents: LocalAgentTools;
   private readonly ctx: Context;
   private readonly configuration: Config;
-  constructor(ctx: Context, configuration: Config, dependencies?: {coverage:ReviewedCoverage;cards:readonly ModelEvidence[]}) {
+  constructor(ctx: Context, configuration: Config, dependencies?: {
+    coverage?: ReviewedCoverage;
+    cards?: readonly ModelEvidence[];
+    localAgentDiscovery?: LocalAgentDiscovery;
+    localAgentRunner?: LocalAgentRunner;
+  }) {
     this.ctx = ctx;
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
-    this.store = new ExecutionStore(configuration.stateDir === undefined
+    const stateDir = configuration.stateDir === undefined
       ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
-      : resolve(configuration.stateDir));
+      : resolve(configuration.stateDir);
+    this.store = new ExecutionStore(stateDir);
     this.tasks = new TeamTasks(ctx, this.store);
     this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
       teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx),
       checkTeamTask: (a, id, revision) => { this.caller(a, true); return this.tasks.check(a, id, revision).revision; },
     },dependencies?.coverage,dependencies?.cards);
+    this.localAgents = new LocalAgentTools(ctx, {
+      config: () => readRoutingConfig(configuration),
+      root: a => this.isLiveRoot(a),
+    }, {
+      stateDir,
+      ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
+      ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
+    });
   }
   private caller(agent: Agent | undefined, leadOnly = false) {
     if (this.stopped || agent === undefined) throw new PreparationRefused('A live native Agent Teams caller is required');
@@ -250,6 +269,7 @@ export class TeamRouter {
   private install(agent: Agent): void {
     if (this.stopped) return;
     this.reviewed.refresh(agent);
+    this.localAgents.refresh(agent);
     const membership = this.teams.tryMembership(agent);
     if (this.registrations.has(agent)) {
       if (membership && (membership.role === 'lead') === this.ownedTeamTools.has(agent)) return;
@@ -397,6 +417,7 @@ export class TeamRouter {
   async start(): Promise<void> {
     // Legacy hosts keep V3 unaffected. Required mode refuses the root step without alpha.4 coverage.
     if (typeof this.ctx.tools.guard === 'function') this.reviewed.install();
+    this.localAgents.install();
     this.ctx.inject(['systemPrompt'], child => {
       let order = FALLBACK_SECTION_ORDER;
       try {
@@ -409,6 +430,19 @@ export class TeamRouter {
         interpolate: false,
         text: ({ agent, modelSelection }) => this.renderPromptGuidance(agent, modelSelection),
       }), 'teamRouter.systemPrompt');
+      child.effect(() => child.systemPrompt.section({
+        name: 'team-router:local-agents',
+        order,
+        interpolate: false,
+        text: ({ agent }) => {
+          if (this.stopped || !agent || !this.isLiveRoot(agent)) return '';
+          let config: ReturnType<typeof readRoutingConfig>;
+          try { config = readRoutingConfig(this.configuration); } catch { return ''; }
+          if (!config.behavior.guidance || config.reviewed) return '';
+          const ready = this.localAgents.activeAgents();
+          return buildLocalAgentsGuidance(effectiveLocalAgentsConfig(config.localAgents), ready);
+        },
+      }), 'teamRouter.localAgentsPrompt');
       // Independent of role, grants and routing tools: this also applies to children without a route table.
       child.effect(() => child.systemPrompt.section({
         name: 'team-router:read-window', order, interpolate: false,
@@ -470,9 +504,12 @@ export class TeamRouter {
     });
     this.ctx.on('agent/created', ({ agent }) => { this.install(agent); return undefined; });
     this.ctx.on('subagent/start', info => { const agent = this.ctx.agents.get(info.id); if (agent) this.install(agent); });
-    this.ctx.on('agent/disposed', ({ agent }) => { this.reviewed.forget(agent); this.release(agent); });
+    this.ctx.on('agent/disposed', ({ agent }) => { this.reviewed.forget(agent); this.localAgents.forget(agent); this.release(agent); });
     this.ctx.on('loader/volatile-update', () => {
-      for (const agent of this.ctx.agents.list()) this.reviewed.refresh(agent);
+      for (const agent of this.ctx.agents.list()) {
+        this.reviewed.refresh(agent);
+        this.localAgents.refresh(agent);
+      }
     });
     this.ctx.on('session/event', (session, event) => {
       if (String(event.type) === 'agent-preset/selected') {
@@ -501,6 +538,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   installConfigValidation(ctx);
   installReviewedReadiness(ctx);
   installActivationPreflight(ctx);
+  installLocalAgentStatusRoute(ctx, () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents), router.localAgents.discovery);
+  installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'teamRouter.settingsPresentation');
   });

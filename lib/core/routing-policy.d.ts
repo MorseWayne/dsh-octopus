@@ -1,4 +1,5 @@
 import type { BuiltinId } from './categories.ts';
+import { type LocalAgentsConfig } from './local-agents.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
 export declare const DELEGATION_MODES: readonly ["passive", "specialist-first", "orchestrator"];
 export type DelegationMode = typeof DELEGATION_MODES[number];
@@ -55,6 +56,8 @@ export interface RoutingConfig {
     preference?: ReviewedPolicy['priority'];
     /** Omitted: legacy research pool. []: no candidates. Dormant for fixed dispatch. */
     candidatePool?: CandidatePoolEntry[];
+    /** Optional local CLI agent routing settings (Codex / AGY). Omitted keeps default auto-detect behavior. */
+    localAgents?: LocalAgentsConfig;
     defaultTarget: Target;
     behavior: RoutingBehavior;
     builtins: Partial<Record<BuiltinId, BuiltinOverride>>;

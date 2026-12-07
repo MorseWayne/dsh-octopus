@@ -1,0 +1,689 @@
+import { atlasForRoute } from './capability-atlas.ts';
+import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
+import { PreparationRefused } from './dispatch-receipt.ts';
+import { MODEL_BENCHMARKS, MODEL_EVIDENCE, type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
+import { tupleKey, type Candidate, type LiveCapability, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
+import { rankSmartCandidates, smartCardsForRoute } from './smart-evidence.ts';
+
+export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy'] as const);
+export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+
+export const LOCAL_AGENT_PRIORITIES = Object.freeze(['dsh-first', 'local-first'] as const);
+export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
+
+export const LOCAL_AGENT_STATUS_PATH = 'api/team-router/local-agents/status';
+export const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
+export const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
+export const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
+export const MAX_LOCAL_AGENT_EXCEPTIONS = 64;
+
+export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
+  codex: 'Codex CLI',
+  agy: 'Antigravity (AGY)',
+});
+
+/** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
+export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> = Object.freeze({
+  codex: 'openai-codex',
+  agy: 'antigravity-acp',
+});
+
+export interface LocalAgentEntryConfig {
+  enabled: boolean;
+  /** Optional explicit executable path; omitted means auto-detect. */
+  command?: string;
+}
+
+export interface LocalAgentException {
+  agent: LocalAgentId;
+  /** '*' applies to all tasks for that agent; otherwise an active category ID. */
+  scope: string;
+  /** Canonical model ID advertised by the local agent (e.g. gpt-6.2-astra, gemini-4-neon). */
+  model: string;
+  /** Optional reasoning effort level (e.g. low, medium, high, xhigh, max). */
+  effort?: string;
+}
+
+export interface LocalAgentsConfig {
+  priority: LocalAgentPriority;
+  agents: Record<LocalAgentId, LocalAgentEntryConfig>;
+  exceptions: LocalAgentException[];
+  allowWrite: boolean;
+  timeoutSeconds: number;
+}
+
+export interface LocalAgentModelEntry {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort?: string;
+  /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
+  cliModelByEffort?: Record<string, string>;
+  /** Raw model ID passed to CLI when no variant mapping applies. */
+  cliModel?: string;
+  imageInput?: boolean;
+  isDefault?: boolean;
+}
+
+export interface LocalAgentStatus {
+  id: LocalAgentId;
+  label: string;
+  enabled: boolean;
+  available: boolean;
+  command?: string;
+  version?: string;
+  signedIn?: boolean;
+  error?: string;
+  models: LocalAgentModelEntry[];
+  probedAt: number;
+}
+
+export interface LocalAgentStatusResponse {
+  agents: LocalAgentStatus[];
+}
+
+export function isLocalAgentId(value: unknown): value is LocalAgentId {
+  return value === 'codex' || value === 'agy';
+}
+
+export function isLocalAgentPriority(value: unknown): value is LocalAgentPriority {
+  return value === 'dsh-first' || value === 'local-first';
+}
+
+export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
+  return {
+    priority: 'dsh-first',
+    agents: {
+      codex: { enabled: true },
+      agy: { enabled: true },
+    },
+    exceptions: [],
+    allowWrite: false,
+    timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
+  };
+}
+
+export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig {
+  return localAgents ?? createDefaultLocalAgentsConfig();
+}
+
+const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const UNSAFE_TEXT = /[\p{Cc}\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const KNOWN_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_SUFFIX_RE = /^(.+?)(?:-|::|:)(none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+const DISPLAY_EFFORT_SUFFIX_RE = /\s*\((?:none|minimal|low|medium|high|xhigh|max|ultra)\)\s*$/i;
+
+function fail(path: string, message: string): never {
+  throw new TypeError(`${path}: ${message}`);
+}
+
+function ownRecord(value: unknown, path: string, allowed: readonly string[]): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) fail(path, 'must be a plain object');
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype) fail(path, 'must be a plain object');
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string') fail(path, 'symbol fields are not allowed');
+    if (UNSAFE_KEYS.has(key)) fail(path, `unsafe key ${JSON.stringify(key)}`);
+    if (!allowed.includes(key)) fail(`${path}.${key}`, 'unknown field');
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !Object.hasOwn(desc, 'value')) fail(`${path}.${key}`, 'must be an own data property');
+    out[key] = desc.value;
+  }
+  return out;
+}
+
+function cleanText(value: unknown, limit: number, path: string): string {
+  if (typeof value !== 'string' || UNSAFE_TEXT.test(value)) fail(path, 'must be single-line text with no control characters');
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || [...trimmed].length > limit) fail(path, `must have 1–${limit} characters`);
+  return trimmed;
+}
+
+function parseScope(value: unknown, path: string): string {
+  const scope = cleanText(value, 64, path);
+  if (scope === '*') return scope;
+  if (isBuiltinId(scope) || (scope.length >= 8 && scope.length <= 40 && CUSTOM_ID_PATTERN.test(scope) && !/[^a-z0-9-]/.test(scope))) {
+    return scope;
+  }
+  fail(path, 'must be "*" or a valid category ID');
+}
+
+export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
+  const src = ownRecord(input, basePath, ['priority', 'agents', 'exceptions', 'allowWrite', 'timeoutSeconds']);
+  const defaults = createDefaultLocalAgentsConfig();
+
+  let priority: LocalAgentPriority = defaults.priority;
+  if (Object.hasOwn(src, 'priority')) {
+    if (!isLocalAgentPriority(src.priority)) fail(`${basePath}.priority`, `expected ${LOCAL_AGENT_PRIORITIES.join(' or ')}`);
+    priority = src.priority;
+  }
+
+  const agents: Record<LocalAgentId, LocalAgentEntryConfig> = {
+    codex: { ...defaults.agents.codex },
+    agy: { ...defaults.agents.agy },
+  };
+  if (Object.hasOwn(src, 'agents')) {
+    const rawAgents = ownRecord(src.agents, `${basePath}.agents`, LOCAL_AGENT_IDS);
+    for (const id of LOCAL_AGENT_IDS) {
+      if (!Object.hasOwn(rawAgents, id)) continue;
+      const entryPath = `${basePath}.agents.${id}`;
+      const entry = ownRecord(rawAgents[id], entryPath, ['enabled', 'command']);
+      if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
+      const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
+      if (Object.hasOwn(entry, 'command') && entry.command !== undefined) {
+        parsed.command = cleanText(entry.command, 512, `${entryPath}.command`);
+      }
+      agents[id] = parsed;
+    }
+  }
+
+  const exceptions: LocalAgentException[] = [];
+  if (Object.hasOwn(src, 'exceptions')) {
+    const rawList = src.exceptions;
+    if (!Array.isArray(rawList) || Object.getPrototypeOf(rawList) !== Array.prototype) {
+      fail(`${basePath}.exceptions`, 'must be a plain array');
+    }
+    if (rawList.length > MAX_LOCAL_AGENT_EXCEPTIONS) {
+      fail(`${basePath}.exceptions`, `must contain at most ${MAX_LOCAL_AGENT_EXCEPTIONS} rows`);
+    }
+    const seen = new Set<string>();
+    for (let i = 0; i < rawList.length; i++) {
+      const rowPath = `${basePath}.exceptions[${i}]`;
+      const row = ownRecord(rawList[i], rowPath, ['agent', 'scope', 'model', 'effort']);
+      if (!isLocalAgentId(row.agent)) fail(`${rowPath}.agent`, `expected ${LOCAL_AGENT_IDS.join(' or ')}`);
+      const scope = parseScope(row.scope, `${rowPath}.scope`);
+      const model = cleanText(row.model, 128, `${rowPath}.model`);
+      const key = `${row.agent}:${scope}`;
+      if (seen.has(key)) fail(rowPath, `duplicate exception for ${row.agent} (${scope})`);
+      seen.add(key);
+      const parsed: LocalAgentException = { agent: row.agent, scope, model };
+      if (Object.hasOwn(row, 'effort') && row.effort !== undefined) {
+        parsed.effort = cleanText(row.effort, 48, `${rowPath}.effort`);
+      }
+      exceptions.push(parsed);
+    }
+    exceptions.sort((a, b) => (a.agent === b.agent ? a.scope.localeCompare(b.scope, 'en') : a.agent.localeCompare(b.agent, 'en')));
+  }
+
+  let allowWrite = defaults.allowWrite;
+  if (Object.hasOwn(src, 'allowWrite')) {
+    if (typeof src.allowWrite !== 'boolean') fail(`${basePath}.allowWrite`, 'must be a boolean');
+    allowWrite = src.allowWrite;
+  }
+
+  let timeoutSeconds = defaults.timeoutSeconds;
+  if (Object.hasOwn(src, 'timeoutSeconds')) {
+    const v = src.timeoutSeconds;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || v > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {
+      fail(`${basePath}.timeoutSeconds`, `must be a safe integer from ${LOCAL_AGENT_MIN_TIMEOUT_SECONDS} to ${LOCAL_AGENT_MAX_TIMEOUT_SECONDS}`);
+    }
+    timeoutSeconds = v;
+  }
+
+  return { priority, agents, exceptions, allowWrite, timeoutSeconds };
+}
+
+export function sortEfforts(efforts: Iterable<string>): string[] {
+  const unique = [...new Set([...efforts].map(e => e.trim()).filter(Boolean))];
+  return unique.sort((a, b) => {
+    const ia = (KNOWN_EFFORTS as readonly string[]).indexOf(a.toLowerCase());
+    const ib = (KNOWN_EFFORTS as readonly string[]).indexOf(b.toLowerCase());
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.localeCompare(b, 'en');
+  });
+}
+
+/**
+ * Parses `agy models` stdout into canonical model entries with grouped effort variants.
+ * Example line: `gemini-4-neon-high\tGemini 4 Neon (High)` -> id `gemini-4-neon`, effort `high`, cliModel `gemini-4-neon-high`.
+ */
+export function parseAgyModelsOutput(stdout: string): LocalAgentModelEntry[] {
+  const byId = new Map<string, {
+    id: string;
+    label: string;
+    efforts: Set<string>;
+    cliModelByEffort: Record<string, string>;
+    cliModel?: string;
+    hasVariant: boolean;
+  }>();
+  const order: string[] = [];
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('\t')) continue;
+    const [rawIdPart, ...labelParts] = line.split('\t');
+    const rawId = rawIdPart?.trim() ?? '';
+    const rawLabel = labelParts.join('\t').trim();
+    if (!rawId || /\s/.test(rawId)) continue;
+
+    const match = EFFORT_SUFFIX_RE.exec(rawId);
+    if (match) {
+      const baseId = match[1]!;
+      const effort = match[2]!.toLowerCase();
+      const baseLabel = rawLabel ? rawLabel.replace(DISPLAY_EFFORT_SUFFIX_RE, '').trim() || rawLabel : baseId;
+      let group = byId.get(baseId);
+      if (!group) {
+        group = { id: baseId, label: baseLabel, efforts: new Set(), cliModelByEffort: {}, hasVariant: true };
+        byId.set(baseId, group);
+        order.push(baseId);
+      }
+      group.efforts.add(effort);
+      group.cliModelByEffort[effort] = rawId;
+    } else {
+      let group = byId.get(rawId);
+      if (!group) {
+        group = { id: rawId, label: rawLabel || rawId, efforts: new Set(), cliModelByEffort: {}, cliModel: rawId, hasVariant: false };
+        byId.set(rawId, group);
+        order.push(rawId);
+      } else {
+        group.cliModel = rawId;
+      }
+    }
+  }
+
+  return order.map(id => {
+    const g = byId.get(id)!;
+    const efforts = sortEfforts(g.efforts);
+    const atlas = atlasForRoute('antigravity-acp', id);
+    const defaultEffort = efforts.includes('high') ? 'high' : efforts.includes('medium') ? 'medium' : efforts[0];
+    return {
+      id: g.id,
+      label: g.label,
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(g.hasVariant ? { cliModelByEffort: g.cliModelByEffort } : {}),
+      ...(g.cliModel ? { cliModel: g.cliModel } : {}),
+      ...(atlas?.image === true ? { imageInput: true } : {}),
+    };
+  });
+}
+
+/** Parses `codex app-server` `model/list` JSON-RPC result into canonical model entries. */
+export function parseCodexModelList(result: unknown): LocalAgentModelEntry[] {
+  const data = typeof result === 'object' && result !== null && 'data' in result && Array.isArray((result as { data: unknown }).data)
+    ? (result as { data: unknown[] }).data
+    : Array.isArray(result) ? result : [];
+
+  const parsed: Array<LocalAgentModelEntry & { hidden: boolean }> = [];
+  for (const item of data) {
+    if (typeof item !== 'object' || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const id = typeof row.id === 'string' ? row.id.trim() : typeof row.model === 'string' ? row.model.trim() : '';
+    if (!id) continue;
+    const label = typeof row.displayName === 'string' && row.displayName.trim() ? row.displayName.trim() : id;
+    const rawEfforts = Array.isArray(row.supportedReasoningEfforts)
+      ? row.supportedReasoningEfforts
+        .map(e => (typeof e === 'string' ? e : typeof e === 'object' && e !== null && typeof (e as { reasoningEffort?: unknown }).reasoningEffort === 'string'
+          ? (e as { reasoningEffort: string }).reasoningEffort : ''))
+        .filter(Boolean)
+      : [];
+    const efforts = sortEfforts(rawEfforts);
+    const defaultEffort = typeof row.defaultReasoningEffort === 'string' && row.defaultReasoningEffort.trim()
+      ? row.defaultReasoningEffort.trim()
+      : efforts[0];
+    const imageInput = Array.isArray(row.inputModalities) && row.inputModalities.includes('image');
+    const isDefault = row.isDefault === true;
+    const hidden = row.hidden === true;
+    parsed.push({
+      id,
+      label,
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      cliModel: id,
+      ...(imageInput ? { imageInput: true } : {}),
+      ...(isDefault ? { isDefault: true } : {}),
+      hidden,
+    });
+  }
+
+  const visible = parsed.filter(item => !item.hidden);
+  const finalRows = visible.length > 0 ? visible : parsed;
+  return finalRows.map(({ hidden: _hidden, ...entry }) => entry);
+}
+
+export function pickEffortForDepth(entry: LocalAgentModelEntry, depth: 'routine' | 'complex'): string | undefined {
+  if (entry.efforts.length === 0) return undefined;
+  const preferred = depth === 'complex'
+    ? ['high', 'xhigh', 'medium', 'max', 'low']
+    : ['medium', 'high', 'low', 'xhigh'];
+  for (const level of preferred) {
+    if (entry.efforts.includes(level)) return level;
+  }
+  return entry.defaultEffort ?? entry.efforts[0];
+}
+
+export function resolveCliModelInvocation(entry: LocalAgentModelEntry, effort?: string): { cliModel: string; cliEffort?: string } {
+  if (entry.cliModelByEffort) {
+    const chosenEffort = effort ?? entry.defaultEffort ?? entry.efforts[0];
+    if (chosenEffort && entry.cliModelByEffort[chosenEffort]) {
+      return { cliModel: entry.cliModelByEffort[chosenEffort]! };
+    }
+    const firstVariant = Object.values(entry.cliModelByEffort)[0];
+    if (firstVariant) return { cliModel: firstVariant };
+  }
+  return {
+    cliModel: entry.cliModel ?? entry.id,
+    ...(effort ? { cliEffort: effort } : {}),
+  };
+}
+
+export type LocalAgentSelectionMode =
+  | 'requested-once'
+  | 'exception-category'
+  | 'exception-agent'
+  | 'auto-ranked'
+  | 'fallback-default';
+
+export interface LocalAgentSelectionRequest {
+  /** Explicit local agent requested by the user/caller; omitted means auto-choose across enabled ready local agents. */
+  agent?: LocalAgentId;
+  /** Active category ID (builtin or custom). */
+  category: string;
+  /** Scenario attributes shared with smart routing. */
+  scenario: Scenario;
+  /** Optimization priority inherited from Routing settings. */
+  priority: RankingPolicy['priority'];
+  /** Optional one-time model override explicitly named by the user. */
+  requestedModel?: string;
+  /** Optional one-time reasoning effort override explicitly named by the user. */
+  requestedEffort?: string;
+}
+
+export interface LocalAgentCandidateRef {
+  agent: LocalAgentId;
+  entry: LocalAgentModelEntry;
+  effort?: string;
+}
+
+export interface LocalAgentSelectionResult {
+  agent: LocalAgentId;
+  model: string;
+  effort?: string;
+  cliModel: string;
+  cliEffort?: string;
+  selectionMode: LocalAgentSelectionMode;
+  candidates?: readonly Candidate[];
+  candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
+}
+
+function findModelInAgent(status: LocalAgentStatus, modelQuery: string): { entry: LocalAgentModelEntry; impliedEffort?: string } | undefined {
+  const exact = status.models.find(m => m.id === modelQuery || m.cliModel === modelQuery);
+  if (exact) return { entry: exact };
+  for (const m of status.models) {
+    if (!m.cliModelByEffort) continue;
+    for (const [effort, variantId] of Object.entries(m.cliModelByEffort)) {
+      if (variantId === modelQuery) return { entry: m, impliedEffort: effort };
+    }
+  }
+  return undefined;
+}
+
+function buildResult(
+  agent: LocalAgentId,
+  entry: LocalAgentModelEntry,
+  effort: string | undefined,
+  selectionMode: LocalAgentSelectionMode,
+  extras?: Pick<LocalAgentSelectionResult, 'candidates' | 'candidateMap'>,
+): LocalAgentSelectionResult {
+  const { cliModel, cliEffort } = resolveCliModelInvocation(entry, effort);
+  return {
+    agent,
+    model: entry.id,
+    ...(effort ? { effort } : {}),
+    cliModel,
+    ...(cliEffort ? { cliEffort } : {}),
+    selectionMode,
+    ...extras,
+  };
+}
+
+function validateExceptionAgainstStatus(
+  exception: LocalAgentException,
+  status: LocalAgentStatus,
+  depth: 'routine' | 'complex',
+): { entry: LocalAgentModelEntry; effort?: string } {
+  const matched = findModelInAgent(status, exception.model);
+  if (!matched) {
+    throw new PreparationRefused(
+      `Local agent exception for ${status.label} (${exception.scope}) specifies model "${exception.model}", which is not in the live available model list. Update or remove that exception in Local Agents settings.`,
+    );
+  }
+  const effort = exception.effort ?? matched.impliedEffort ?? pickEffortForDepth(matched.entry, depth);
+  if (effort !== undefined && matched.entry.efforts.length > 0 && !matched.entry.efforts.includes(effort)) {
+    throw new PreparationRefused(
+      `Local agent exception for ${status.label} (${exception.scope}) specifies effort "${effort}" for "${matched.entry.id}", which is not advertised live (${matched.entry.efforts.join(', ')}).`,
+    );
+  }
+  return { entry: matched.entry, ...(effort !== undefined ? { effort } : {}) };
+}
+
+function rankPoolAcrossLocalAgents(
+  entries: ReadonlyArray<{ agent: LocalAgentId; entry: LocalAgentModelEntry; allowedEfforts?: readonly string[] }>,
+  priority: RankingPolicy['priority'],
+  categoryForRank: string,
+  scenario: Scenario,
+  baseEvidence: readonly ModelEvidence[],
+  benchmarks: readonly PublicModelBenchmark[],
+): { ranked: Candidate[]; map: Map<string, LocalAgentCandidateRef> } {
+  const cards: ModelEvidence[] = [];
+  const caps = new Map<string, LiveCapability>();
+  const map = new Map<string, LocalAgentCandidateRef>();
+
+  for (const { agent, entry, allowedEfforts } of entries) {
+    const atlasProvider = LOCAL_AGENT_ATLAS_PROVIDER[agent];
+    const localProvider = `local:${agent}`;
+    const rawEfforts = allowedEfforts
+      ? allowedEfforts.filter(e => entry.efforts.length === 0 || entry.efforts.includes(e))
+      : entry.efforts.length > 0 ? entry.efforts : ['default'];
+    // Exclude experimental CLI-only 'ultra' from automatic benchmark matching unless explicitly requested.
+    const liveEfforts = rawEfforts.filter(e => e !== 'ultra');
+    if (liveEfforts.length === 0) continue;
+
+    const routeCards = smartCardsForRoute(atlasProvider, entry.id, liveEfforts, baseEvidence, benchmarks);
+    const atlas = atlasForRoute(atlasProvider, entry.id);
+    for (const card of routeCards) {
+      if (card.retired) continue;
+      const localCard: ModelEvidence = { ...card, provider: localProvider };
+      const key = tupleKey(localCard);
+      if (caps.has(key)) continue;
+      caps.set(key, {
+        efforts: liveEfforts,
+        image: entry.imageInput === true || atlas?.image === true,
+        contextTokens: card.contextTokens ?? atlas?.context ?? null,
+      });
+      cards.push(localCard);
+      map.set(key, {
+        agent,
+        entry,
+        ...(entry.efforts.length > 0 && entry.efforts.includes(card.effort) ? { effort: card.effort } : {}),
+      });
+    }
+  }
+
+  const ranked = rankSmartCandidates(cards, caps, { priority }, categoryForRank, scenario);
+  return { ranked, map };
+}
+
+/**
+ * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
+ * 1. Explicit one-time request (requestedModel / requestedEffort)
+ * 2. Exact category exception rule (agent + category)
+ * 3. Agent-wide exception rule (agent + '*')
+ * 4. Automatic capability-library ranking (reusing smart-evidence) with deterministic fallback.
+ */
+export function selectLocalAgentTarget(
+  config: LocalAgentsConfig,
+  statuses: readonly LocalAgentStatus[],
+  request: LocalAgentSelectionRequest,
+  dependencies?: { cards?: readonly ModelEvidence[]; benchmarks?: readonly PublicModelBenchmark[] },
+): LocalAgentSelectionResult {
+  const baseCards = dependencies?.cards ?? MODEL_EVIDENCE;
+  const baseBenchmarks = dependencies?.benchmarks ?? MODEL_BENCHMARKS;
+  const categoryForRank = isBuiltinId(request.category) ? request.category : 'custom';
+
+  const statusById = new Map<LocalAgentId, LocalAgentStatus>(statuses.map(s => [s.id, s]));
+  let eligible: LocalAgentStatus[];
+
+  if (request.agent) {
+    const cfg = config.agents[request.agent];
+    if (!cfg.enabled) {
+      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} is disabled in Local Agents settings. No fallback to another agent was attempted.`);
+    }
+    const status = statusById.get(request.agent);
+    if (!status || !status.available) {
+      const detail = status?.error ? ` (${status.error})` : '';
+      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} is currently unavailable${detail}. No fallback to another agent was attempted.`);
+    }
+    if (status.models.length === 0) {
+      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} reported no available models. Check its login status and try refreshing.`);
+    }
+    eligible = [status];
+  } else {
+    eligible = LOCAL_AGENT_IDS
+      .filter(id => config.agents[id].enabled)
+      .map(id => statusById.get(id))
+      .filter((s): s is LocalAgentStatus => Boolean(s && s.available && s.models.length > 0));
+    if (eligible.length === 0) {
+      throw new PreparationRefused('No enabled local CLI agent (Codex or AGY) is currently ready with available models.');
+    }
+  }
+
+  // Tier 1: Explicit one-time model override
+  if (request.requestedModel) {
+    const matches: Array<{ status: LocalAgentStatus; entry: LocalAgentModelEntry; impliedEffort?: string }> = [];
+    for (const status of eligible) {
+      const found = findModelInAgent(status, request.requestedModel);
+      if (found) matches.push({ status, ...found });
+    }
+    if (matches.length === 0) {
+      const scopeLabel = request.agent ? LOCAL_AGENT_LABELS[request.agent] : 'any ready local agent';
+      throw new PreparationRefused(`Requested model "${request.requestedModel}" is not available on ${scopeLabel}.`);
+    }
+    if (matches.length > 1) {
+      throw new PreparationRefused(`Requested model "${request.requestedModel}" matched multiple local agents (${matches.map(m => m.status.id).join(', ')}); specify agent explicitly.`);
+    }
+    const { status, entry, impliedEffort } = matches[0]!;
+    if (request.requestedEffort && impliedEffort && request.requestedEffort !== impliedEffort) {
+      throw new PreparationRefused(`Requested effort "${request.requestedEffort}" conflicts with model variant "${request.requestedModel}".`);
+    }
+    const effort = request.requestedEffort ?? impliedEffort ?? pickEffortForDepth(entry, request.scenario.depth);
+    if (effort !== undefined && entry.efforts.length > 0 && !entry.efforts.includes(effort)) {
+      throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${entry.id}" on ${status.label} (available: ${entry.efforts.join(', ')}).`);
+    }
+    return buildResult(status.id, entry, effort, 'requested-once');
+  }
+
+  const findException = (agent: LocalAgentId, scope: string) =>
+    config.exceptions.find(e => e.agent === agent && e.scope === scope);
+
+  // Tier 2: Category-specific exception rules
+  const categoryExceptions = eligible
+    .map(status => ({ status, rule: findException(status.id, request.category) }))
+    .filter((item): item is { status: LocalAgentStatus; rule: LocalAgentException } => item.rule !== undefined);
+
+  if (categoryExceptions.length === 1) {
+    const { status, rule } = categoryExceptions[0]!;
+    const resolved = validateExceptionAgainstStatus(rule, status, request.scenario.depth);
+    const effort = request.requestedEffort ?? resolved.effort;
+    if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
+      throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
+    }
+    return buildResult(status.id, resolved.entry, effort, 'exception-category');
+  }
+  if (categoryExceptions.length > 1) {
+    // Both agents define an exception for this exact category: compare only those pinned exceptions.
+    const pinnedPool = categoryExceptions.map(({ status, rule }) => {
+      const resolved = validateExceptionAgainstStatus(rule, status, request.scenario.depth);
+      const effort = request.requestedEffort ?? resolved.effort;
+      return { agent: status.id, entry: resolved.entry, ...(effort ? { allowedEfforts: [effort] } : {}) };
+    });
+    const { ranked, map } = rankPoolAcrossLocalAgents(pinnedPool, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
+    if (ranked.length > 0) {
+      const top = map.get(tupleKey(ranked[0]!.card))!;
+      return buildResult(top.agent, top.entry, top.effort, 'exception-category', { candidates: ranked, candidateMap: map });
+    }
+    const first = pinnedPool[0]!;
+    return buildResult(first.agent, first.entry, first.allowedEfforts?.[0], 'exception-category');
+  }
+
+  // Tier 3: Agent-wide ('*') exception rules
+  if (eligible.length === 1) {
+    const status = eligible[0]!;
+    const globalRule = findException(status.id, '*');
+    if (globalRule) {
+      const resolved = validateExceptionAgainstStatus(globalRule, status, request.scenario.depth);
+      const effort = request.requestedEffort ?? resolved.effort;
+      if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
+        throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
+      }
+      return buildResult(status.id, resolved.entry, effort, 'exception-agent');
+    }
+  }
+
+  // Tier 4: Automatic Plan C ranking (respecting any per-agent '*' exception as that agent's single pinned candidate)
+  const poolEntries: Array<{ agent: LocalAgentId; entry: LocalAgentModelEntry; allowedEfforts?: readonly string[] }> = [];
+  for (const status of eligible) {
+    const globalRule = findException(status.id, '*');
+    if (globalRule) {
+      const resolved = validateExceptionAgainstStatus(globalRule, status, request.scenario.depth);
+      const effort = request.requestedEffort ?? resolved.effort;
+      poolEntries.push({ agent: status.id, entry: resolved.entry, ...(effort ? { allowedEfforts: [effort] } : {}) });
+    } else {
+      for (const entry of status.models) {
+        if (request.requestedEffort !== undefined && entry.efforts.length > 0 && !entry.efforts.includes(request.requestedEffort)) {
+          continue;
+        }
+        poolEntries.push({
+          agent: status.id,
+          entry,
+          ...(request.requestedEffort !== undefined ? { allowedEfforts: [request.requestedEffort] } : {}),
+        });
+      }
+    }
+  }
+
+  if (poolEntries.length === 0) {
+    throw new PreparationRefused(`No available model supports the requested effort "${request.requestedEffort}".`);
+  }
+
+  const { ranked, map } = rankPoolAcrossLocalAgents(poolEntries, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
+  if (ranked.length > 0) {
+    const top = map.get(tupleKey(ranked[0]!.card))!;
+    return buildResult(top.agent, top.entry, top.effort, 'auto-ranked', { candidates: ranked, candidateMap: map });
+  }
+
+  // Deterministic fallback when no live model matches capability-atlas entries (never fabricate scores).
+  const preferredEntry = poolEntries.find(p => p.entry.isDefault) ?? poolEntries[0]!;
+  const fallbackEffort = preferredEntry.allowedEfforts?.[0] ?? pickEffortForDepth(preferredEntry.entry, request.scenario.depth);
+  return buildResult(preferredEntry.agent, preferredEntry.entry, fallbackEffort, 'fallback-default');
+}
+
+/** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */
+export function buildLocalAgentsGuidance(
+  config: LocalAgentsConfig,
+  readyAgents: readonly LocalAgentId[],
+): string {
+  if (readyAgents.length === 0) return '';
+  const list = readyAgents.join(', ');
+  const writeBoundary = config.allowWrite
+    ? 'Workspace writes are enabled for local agents (pass `worktree: true` for isolated Git branch edits with UI diff/merge).'
+    : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
+  if (config.priority === 'local-first') {
+    return [
+      `[team-router: local-agents (${list}) · local-first]`,
+      `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; pass \`run_in_background: true\` for async jobs, \`worktree: true\` for isolated branch edits, or \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
+      'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming Codex, AGY, or DSH subagents directly.',
+    ].join('\n');
+  }
+  return [
+    `[team-router: local-agents (${list}) · dsh-first]`,
+    `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names Codex or AGY (pass \`agent\`; omit model/effort for automatic selection; supports \`run_in_background: true\`, \`worktree: true\`, and \`resume_run_id\`). ${writeBoundary}`,
+  ].join('\n');
+}
+
+export function isKnownScope(scope: string, customIds: readonly string[]): boolean {
+  return scope === '*' || (BUILTIN_IDS as readonly string[]).includes(scope) || customIds.includes(scope);
+}

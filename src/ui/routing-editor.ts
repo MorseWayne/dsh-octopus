@@ -3,6 +3,10 @@ import {
   generateCustomCategoryId, isBuiltinId,
 } from '../core/categories.ts';
 import type { BuiltinId } from '../core/categories.ts';
+import {
+  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
+  type LocalAgentsConfig,
+} from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import {
   createDefaultRoutingConfig, parseCandidatePool, parseRoutingConfig, routingConfigFingerprint,
@@ -54,6 +58,7 @@ export interface RoutingDraft {
   preference?: NonNullable<RoutingConfig['preference']>;
   reviewed?: NonNullable<RoutingConfig['reviewed']>;
   smart?: SmartDraft;
+  localAgents?: LocalAgentsConfig;
   defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Record<BuiltinId, BuiltinDraftEntry>;
@@ -62,7 +67,7 @@ export interface RoutingDraft {
 }
 
 export type RoutingSection = 'default' | BuiltinId | string;
-export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'id' | 'name' | 'purpose' | 'avoid';
+export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'localAgents' | 'id' | 'name' | 'purpose' | 'avoid';
 export type RoutingIssueReason =
   | 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure'
   | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
@@ -136,6 +141,7 @@ export function routingConfigToDraft(input: unknown, persistedCustomIds?: Readon
     ...(config.preference ? {preference:config.preference} : {}),
     ...(config.reviewed ? {reviewed:structuredClone(config.reviewed)} : {}),
     ...(config.smart ? {smart:structuredClone(config.smart)} : {}),
+    ...(config.localAgents ? {localAgents:structuredClone(config.localAgents)} : {}),
     builtins,
     custom,
     historyLimit: String(config.historyLimit),
@@ -169,6 +175,7 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     ...(draft.preference ? {preference:draft.preference} : {}),
     ...(draft.reviewed ? {reviewed:draft.reviewed} : {}),
     ...(draft.smart ? { smart: draft.smart.reviewer ? { mode: 'best-effort', reviewer: draft.smart.reviewer } : { mode: 'best-effort' } } : {}),
+    ...(draft.localAgents ? { localAgents: draft.localAgents } : {}),
     builtins,
     custom,
     historyLimit: draft.historyLimit.trim() === '' ? NaN : Number(draft.historyLimit),
@@ -306,6 +313,24 @@ export function routingDraftIssue(
     }
   }
 
+  if (draft.localAgents) {
+    const t = draft.localAgents.timeoutSeconds;
+    if (!Number.isSafeInteger(t) || t < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || t > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {
+      return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Timeout must be ${LOCAL_AGENT_MIN_TIMEOUT_SECONDS}–${LOCAL_AGENT_MAX_TIMEOUT_SECONDS}s` };
+    }
+    const seen = new Set<string>();
+    for (const rule of draft.localAgents.exceptions) {
+      if (!rule.model.trim()) {
+        return { section: 'default', field: 'localAgents', reason: 'required' };
+      }
+      const key = `${rule.agent}:${rule.scope}`;
+      if (seen.has(key)) {
+        return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Duplicate exception for ${rule.agent} (${rule.scope})` };
+      }
+      seen.add(key);
+    }
+  }
+
   try { routingDraftToConfig(draft); }
   catch (error) {
     return { section: 'default', field: 'model', reason: 'structure', detail: error instanceof Error ? error.message : String(error) };
@@ -314,11 +339,14 @@ export function routingDraftIssue(
 }
 
 function sameEffectiveActiveTargets(a: RoutingConfig, b: RoutingConfig): boolean {
-  const stripBehavior = (config: RoutingConfig) => routingConfigFingerprint({
-    ...config,
-    behavior: { guidance: true, delegationMode: 'passive', strict: false },
-  });
-  return stripBehavior(a) === stripBehavior(b);
+  const strip = (config: RoutingConfig) => {
+    const { localAgents: _la, ...rest } = config;
+    return routingConfigFingerprint({
+      ...rest,
+      behavior: { guidance: true, delegationMode: 'passive', strict: false },
+    });
+  };
+  return strip(a) === strip(b);
 }
 
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */

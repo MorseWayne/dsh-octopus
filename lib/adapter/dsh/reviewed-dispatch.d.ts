@@ -4,6 +4,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type ModelEvidence } from '../../core/model-evidence.ts';
 import { type RoutingConfig } from '../../core/routing-policy.ts';
+import { type Candidate, type Scenario } from '../../core/reviewed-routing.ts';
 import { type AuthorizedRoute } from './authorization.ts';
 import { type ReviewedCoverage } from './reviewed-coverage.ts';
 declare module '@deepseek-ai/dsh-llm' {
@@ -24,6 +25,25 @@ interface Access {
     grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
 export declare function bounded<T>(signal: AbortSignal, promise: Promise<T>): Promise<T>;
+declare function checkedVerdict(text: string, ranked: readonly Candidate[], category: string, scenario: Scenario): {
+    candidate: Candidate;
+    verdict: {
+        decision: "approve";
+    } | {
+        decision: "switch";
+        id: string;
+        reason: "quality" | "cost" | "speed" | "task-fit";
+    };
+};
+export interface ShortlistReviewOutcome {
+    candidate: Candidate;
+    verdict: ReturnType<typeof checkedVerdict>['verdict'];
+}
+/** Reuses the existing reviewer protocol to review a bounded candidate shortlist. */
+export declare function reviewShortlist(ctx: Pick<Context, 'llm'>, reviewer: Readonly<{
+    provider: string;
+    model: string;
+}>, ranked: readonly Candidate[], category: string, scenario: Scenario, priority: 'balanced' | 'quality' | 'cost' | 'speed', signal: AbortSignal): Promise<ShortlistReviewOutcome>;
 export interface ReviewerProbeResult {
     /** prepareCall returned the requested single-use call, not proof of upstream delivery. */
     prepared: boolean;

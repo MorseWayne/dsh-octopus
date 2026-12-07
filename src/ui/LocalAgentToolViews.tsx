@@ -1,0 +1,570 @@
+import * as React from 'react';
+import {
+  formatRunDuration,
+  isLocalAgentRunLive,
+  summarizeRunTokens,
+  type LocalAgentRunSnapshot,
+} from '../core/local-agent-runs.ts';
+import { LOCAL_AGENT_LABELS, isLocalAgentId } from '../core/local-agents.ts';
+import {
+  canOpenLocalAgentRunInSidebar,
+  openLocalAgentRunInSidebar,
+  useLocalAgentRuns,
+} from './local-agent-runs-client.ts';
+import { SimpleMarkdown } from './SimpleMarkdown.tsx';
+import type { Translate } from './settings-copy.ts';
+
+const TOOL_VIEW_STYLES = `
+.dtr-tv {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.dtr-tv-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 0;
+  color: var(--dsw-alias-label-tertiary, #888);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+}
+.dtr-tv-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dtr-tv-toggle:hover {
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dtr-tv-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.dtr-tv-title {
+  flex: none;
+  color: var(--dsw-alias-label-secondary, inherit);
+  font-weight: 450;
+}
+.dtr-tv-sep {
+  flex: none;
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-caption, currentColor);
+  margin: 0 2px;
+}
+.dtr-tv-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dtr-tv-summary[data-state="error"] {
+  color: var(--dsw-alias-state-error-primary, #e5534b);
+}
+.dtr-tv-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary, #888);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dtr-tv-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--dsw-radius-xs, 4px);
+  border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, inherit);
+  font-size: 11.5px;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dtr-tv-open-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dtr-tv-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  transition: transform 120ms ease;
+}
+.dtr-tv-chev[data-open="1"] { transform: rotate(90deg); }
+.dtr-tv-card {
+  margin: 4px 0 6px 22px;
+  border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
+  border-radius: var(--dsw-radius-lg, 10px);
+  background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,.06));
+  overflow: hidden;
+}
+.dtr-tv-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 9px 14px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, inherit);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+}
+.dtr-tv-fact-k {
+  color: var(--dsw-alias-label-tertiary, #888);
+  margin-right: 4px;
+}
+.dtr-tv-body {
+  padding: 12px 14px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.dtr-tv-prompt {
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary, #888);
+}
+.dtr-tv-prompt summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--dsw-alias-label-secondary, inherit);
+}
+.dtr-tv-prompt-text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary, inherit);
+}
+.dtr-tv-error {
+  padding: 10px 14px;
+  color: var(--dsw-alias-state-error-primary, #e5534b);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dtr-tv-status-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+}
+.dtr-tv-agent-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.dtr-tv-agent-models {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #888);
+  margin-top: 2px;
+  line-height: 1.45;
+}
+.dtr-tv-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  background: var(--dsw-alias-label-tertiary, #888);
+}
+.dtr-tv-dot[data-state="ongoing"] {
+  background: var(--dsw-alias-brand-primary, #58a6ff);
+  animation: dtr-tv-pulse 1.5s ease-in-out infinite;
+}
+.dtr-tv-dot[data-state="done"] { background: var(--dsw-alias-state-success-primary, #3fb950); }
+.dtr-tv-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary, #e5534b); }
+.dtr-tv-dot[data-state="warning"] { background: var(--dsw-alias-state-warn-label, #d29922); }
+@keyframes dtr-tv-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+`;
+
+export interface ToolCallSlotProps {
+  t: Translate;
+  sessionId?: string;
+  phase: 'preparing' | 'start' | 'result';
+  block: {
+    id?: string;
+    callId?: string;
+    argsRaw?: string;
+    args?: { text?(key: string): string | undefined };
+    call?: { id?: string; callId?: string; argsRaw?: string; name?: string } | null;
+    content?: readonly { type: string; text?: string }[];
+    isError?: boolean;
+    error?: { name?: string; code?: string; message?: string };
+  };
+  useDisclosure: () => { expanded: boolean; toggle: () => void };
+  openFile?: (path: string, options?: { line?: number }) => void;
+}
+
+function parseJsonObject(raw?: string): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch { /* ignore partial/invalid json */ }
+  return undefined;
+}
+
+function readBlockArgs(props: ToolCallSlotProps): Record<string, unknown> {
+  if (props.phase === 'result') {
+    return parseJsonObject(props.block.call?.argsRaw) ?? {};
+  }
+  if (props.phase === 'start') {
+    return parseJsonObject(props.block.argsRaw) ?? {};
+  }
+  const desc = props.block.args?.text?.('description');
+  const cat = props.block.args?.text?.('category');
+  return {
+    ...(desc ? { description: desc } : {}),
+    ...(cat ? { category: cat } : {}),
+  };
+}
+
+function readResultText(props: ToolCallSlotProps): string | undefined {
+  if (props.phase !== 'result' || !Array.isArray(props.block.content)) return undefined;
+  const texts = props.block.content
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text);
+  if (texts.length > 0) return texts.join('\n');
+  if (props.block.error?.message) return props.block.error.message;
+  if (props.block.error?.name) return `${props.block.error.name}: ${props.block.error.code ?? ''}`;
+  return undefined;
+}
+
+function TerminalGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
+      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M4.75 6.25L7 8.25L4.75 10.25M8.25 10.25H11.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ChevronSvg({ open }: { open: boolean }) {
+  return (
+    <span className="dtr-tv-chev" data-open={open ? '1' : '0'} aria-hidden>
+      <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+        <path d="M4.5 2.5L8 6L4.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </span>
+  );
+}
+
+function findMatchingRun(
+  runs: readonly LocalAgentRunSnapshot[],
+  runId: string | undefined,
+  callId: string | undefined,
+  description: string | undefined,
+  running: boolean,
+): LocalAgentRunSnapshot | undefined {
+  if (runId) {
+    return runs.find(r => r.runId === runId);
+  }
+  if (callId) {
+    const byCall = runs.find(r => r.callId === callId);
+    if (byCall) return byCall;
+  }
+  if (!description) return undefined;
+  const trimmed = description.trim();
+  if (!trimmed) return undefined;
+  // Never fall back to an unrelated active run; only match when description uniquely identifies one run.
+  const candidates = running
+    ? runs.filter(r => isLocalAgentRunLive(r.phase) && r.description.trim() === trimmed)
+    : runs.filter(r => r.description.trim() === trimmed);
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
+  const { t, sessionId, phase, block, useDisclosure, openFile } = props;
+  const { expanded, toggle } = useDisclosure();
+  const { runs } = useLocalAgentRuns(sessionId);
+
+  const args = readBlockArgs(props);
+  const rawResult = readResultText(props);
+  const data = parseJsonObject(rawResult);
+  const isError = phase === 'result' && block.isError === true;
+
+  const description = typeof data?.description === 'string' && data.description.trim()
+    ? data.description.trim()
+    : typeof args.description === 'string' && args.description.trim()
+      ? args.description.trim()
+      : '';
+  const resultRunId = typeof data?.runId === 'string'
+    ? data.runId
+    : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
+  const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
+  const runningCall = phase === 'preparing' || phase === 'start';
+  const liveRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
+  const effectiveRunId = resultRunId ?? liveRun?.runId;
+
+  const status = typeof data?.status === 'string' ? data.status : undefined;
+  const isBackground = status === 'background' || args.run_in_background === true;
+  const effectiveLive = runningCall || (liveRun ? isLocalAgentRunLive(liveRun.phase) : false);
+
+  const agentId = (typeof data?.agent === 'string' && isLocalAgentId(data.agent) ? data.agent : undefined)
+    ?? liveRun?.agent
+    ?? (typeof args.agent === 'string' && isLocalAgentId(args.agent) ? args.agent : undefined);
+  const agentLabel = (typeof data?.agentLabel === 'string' ? data.agentLabel : undefined)
+    ?? liveRun?.agentLabel
+    ?? (agentId ? LOCAL_AGENT_LABELS[agentId] : t('localAgentsPanelSectionTitle'));
+  const model = (typeof data?.model === 'string' ? data.model : undefined)
+    ?? liveRun?.model
+    ?? (typeof args.model === 'string' ? args.model : undefined);
+  const effort = (typeof data?.effort === 'string' && data.effort ? data.effort : undefined)
+    ?? (liveRun?.effort ?? undefined)
+    ?? (typeof args.effort === 'string' ? args.effort : undefined);
+  const category = (typeof data?.category === 'string' ? data.category : undefined)
+    ?? liveRun?.category
+    ?? (typeof args.category === 'string' ? args.category : undefined);
+  const readOnly = typeof data?.readOnly === 'boolean'
+    ? data.readOnly
+    : liveRun ? liveRun.readOnly : true;
+  const durationMs = typeof data?.durationMs === 'number'
+    ? data.durationMs
+    : liveRun?.durationMs;
+  const usage = (typeof data?.usage === 'object' && data.usage !== null
+    ? data.usage as Record<string, unknown>
+    : undefined) ?? liveRun?.usage;
+  const tokensText = summarizeRunTokens(usage);
+  const reviewObj = (typeof data?.review === 'object' && data.review !== null
+    ? data.review as Record<string, unknown>
+    : undefined) ?? (liveRun?.review as Record<string, unknown> | undefined);
+  const reviewReviewer = typeof reviewObj?.reviewer === 'string' ? reviewObj.reviewer : undefined;
+  const reviewVerdict = reviewObj?.status === 'reviewed'
+    ? (typeof (reviewObj.decision as { decision?: unknown } | undefined)?.decision === 'string'
+      ? String((reviewObj.decision as { decision: string }).decision)
+      : 'approve')
+    : undefined;
+  const jobId = (typeof data?.jobId === 'string' ? data.jobId : undefined) ?? liveRun?.jobId;
+  const responseText = typeof data?.response === 'string' ? data.response : undefined;
+  const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
+
+  const dotState = isError || liveRun?.phase === 'failed'
+    ? 'error'
+    : liveRun?.phase === 'killed'
+      ? 'warning'
+      : effectiveLive
+        ? 'ongoing'
+        : 'done';
+
+  const summary = isError
+    ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
+    : description || (category ?? t('localAgentsPanelSectionTitle'));
+  const trailingMeta = [
+    model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
+    durationMs !== undefined ? formatRunDuration(durationMs) : (effectiveLive ? t('localAgentsPhaseRunning') : ''),
+  ].filter(Boolean).join(' · ');
+
+  const canOpen = Boolean(effectiveRunId && canOpenLocalAgentRunInSidebar());
+
+  return (
+    <div className="dtr-tv">
+      <style>{TOOL_VIEW_STYLES}</style>
+      <div className="dtr-tv-head">
+        <button
+          type="button"
+          className="dtr-tv-toggle"
+          aria-expanded={expanded}
+          onClick={toggle}
+        >
+          <span className="dtr-tv-icon"><TerminalGlyph /></span>
+          <span className="dtr-tv-dot" data-state={dotState} />
+          <span className="dtr-tv-title">{agentLabel}</span>
+          {summary && <>
+            <span className="dtr-tv-sep" aria-hidden />
+            <span className="dtr-tv-summary" data-state={isError ? 'error' : undefined}>{summary}</span>
+          </>}
+          {trailingMeta && <span className="dtr-tv-meta">{trailingMeta}</span>}
+          <ChevronSvg open={expanded} />
+        </button>
+        {canOpen && effectiveRunId && (
+          <button
+            type="button"
+            className="dtr-tv-open-btn"
+            onClick={() => openLocalAgentRunInSidebar(effectiveRunId)}
+          >
+            {effectiveLive ? t('localAgentsWatchLive') : t('localAgentsViewSession')}
+          </button>
+        )}
+      </div>
+
+      {expanded && (
+        <div className="dtr-tv-card">
+          <div className="dtr-tv-facts">
+            <span><span className="dtr-tv-fact-k">{t('localAgentsFactAgent')}</span>{agentLabel}</span>
+            {model && (
+              <span>
+                <span className="dtr-tv-fact-k">{t('localAgentsFactModel')}</span>
+                {model}{effort ? ` (${effort})` : ''}
+              </span>
+            )}
+            {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
+            <span>
+              <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
+              {readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
+              {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
+            </span>
+            {reviewVerdict && (
+              <span>
+                <span className="dtr-tv-fact-k">{t('localAgentsFactReview')}</span>
+                {reviewVerdict}{reviewReviewer ? ` (${reviewReviewer})` : ''}
+              </span>
+            )}
+            {tokensText && <span><span className="dtr-tv-fact-k">Token</span>{tokensText}</span>}
+            {jobId && <span><span className="dtr-tv-fact-k">Job</span><code>{jobId}</code></span>}
+          </div>
+
+          {isError ? (
+            <div className="dtr-tv-error">{rawResult ?? t('localAgentsPhaseFailed')}</div>
+          ) : responseText ? (
+            <div className="dtr-tv-body">
+              <SimpleMarkdown text={responseText} onOpenFile={openFile} />
+            </div>
+          ) : isBackground ? (
+            <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary, inherit)' }}>
+              {liveRun && !isLocalAgentRunLive(liveRun.phase)
+                ? (liveRun.responsePreview
+                  ? <SimpleMarkdown text={liveRun.responsePreview} onOpenFile={openFile} />
+                  : <div>{liveRun.phaseDetail ?? t('localAgentsPhaseCompleted')}</div>)
+                : <div>{liveRun?.phaseDetail ?? t('localAgentsBackgroundHint')}</div>}
+            </div>
+          ) : runningCall ? (
+            <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-tertiary, #888)' }}>
+              {liveRun?.phaseDetail ?? t('localAgentsPhaseRunning')}
+            </div>
+          ) : null}
+
+          {promptText && (
+            <details className="dtr-tv-prompt">
+              <summary>{t('localAgentsPromptLabel')}</summary>
+              <div className="dtr-tv-prompt-text">{promptText}</div>
+            </details>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
+  const { t, phase, block, useDisclosure } = props;
+  const { expanded, toggle } = useDisclosure();
+  const rawResult = readResultText(props);
+  const data = parseJsonObject(rawResult);
+  const isError = phase === 'result' && block.isError === true;
+  const running = phase === 'preparing' || phase === 'start';
+
+  const priority = typeof data?.priority === 'string' ? data.priority : undefined;
+  const allowWrite = data?.allowWrite === true;
+  const agents = Array.isArray(data?.agents) ? data.agents as Record<string, unknown>[] : [];
+  const readyLabels = agents
+    .filter(a => a.enabled !== false && a.available === true)
+    .map(a => `${typeof a.label === 'string' ? a.label : String(a.id)} ✓`);
+  const summary = isError
+    ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
+    : running
+      ? t('localAgentsChecking')
+      : [priority, ...readyLabels].filter(Boolean).join(' · ');
+
+  return (
+    <div className="dtr-tv">
+      <style>{TOOL_VIEW_STYLES}</style>
+      <div className="dtr-tv-head">
+        <button
+          type="button"
+          className="dtr-tv-toggle"
+          aria-expanded={expanded}
+          onClick={toggle}
+        >
+          <span className="dtr-tv-icon"><TerminalGlyph /></span>
+          <span className="dtr-tv-dot" data-state={isError ? 'error' : running ? 'ongoing' : 'done'} />
+          <span className="dtr-tv-title">{t('localAgentsStatusTitle')}</span>
+          {summary && <>
+            <span className="dtr-tv-sep" aria-hidden />
+            <span className="dtr-tv-summary" data-state={isError ? 'error' : undefined}>{summary}</span>
+          </>}
+          <ChevronSvg open={expanded} />
+        </button>
+      </div>
+
+      {expanded && (
+        <div className="dtr-tv-card">
+          {isError ? (
+            <div className="dtr-tv-error">{rawResult}</div>
+          ) : data ? (
+            <>
+              <div className="dtr-tv-facts">
+                {priority && <span><span className="dtr-tv-fact-k">{t('localAgentsPriorityLabel')}</span>{priority}</span>}
+                <span>
+                  <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
+                  {allowWrite ? t('localAgentsWriteTag') : t('localAgentsReadOnlyTag')}
+                </span>
+              </div>
+              <div className="dtr-tv-status-grid">
+                {agents.map((agent, idx) => {
+                  const id = String(agent.id ?? idx);
+                  const label = typeof agent.label === 'string' ? agent.label : id;
+                  const version = typeof agent.version === 'string' ? `v${agent.version}` : '';
+                  const enabled = agent.enabled !== false;
+                  const available = agent.available === true;
+                  const models = Array.isArray(agent.models) ? agent.models as Record<string, unknown>[] : [];
+                  const state = !enabled ? t('localAgentsDisabled') : available ? t('localAgentsReady') : t('localAgentsUnavailable');
+                  return (
+                    <div key={id}>
+                      <div className="dtr-tv-agent-line">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span className="dtr-tv-dot" data-state={!enabled ? 'warning' : available ? 'done' : 'error'} />
+                          <strong>{label}</strong>
+                          {version && <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)', fontSize: 11.5 }}>{version}</span>}
+                        </span>
+                        <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)', fontSize: 12 }}>
+                          {state}{available ? ` · ${models.length}` : ''}
+                        </span>
+                      </div>
+                      {models.length > 0 && (
+                        <div className="dtr-tv-agent-models">
+                          {models.map(m => String(m.label ?? m.id)).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}

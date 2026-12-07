@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { types } from 'node:util';
@@ -46,6 +47,12 @@ export function hostPackageSources(ctx: Context) {
   const profile = ctx.get?.('profileContext') as {installAnchor?: string} | undefined;
   if (profile?.installAnchor && isAbsolute(profile.installAnchor)) sources.push(createRequire(profile.installAnchor));
   if (process.env.DSH_INSTALL_DIR) sources.push(createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json')));
+  if (process.argv[1]) {
+    try {
+      const entry = realpathSync(process.argv[1]);
+      if (isAbsolute(entry)) sources.push(createRequire(entry));
+    } catch { /* Non-filesystem or synthetic argv[1] entry. */ }
+  }
   return sources;
 }
 

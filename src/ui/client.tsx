@@ -36,6 +36,20 @@ import { selectedModelPairs } from './pool-selection.ts';
 import { CandidatePoolPanel } from './CandidatePoolPanel.tsx';
 import { describeSelection } from './selection-status.ts';
 import { TaskPreview } from './EvidencePanel.tsx';
+import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
+import { LocalAgentActivityBadge, LocalAgentActivitySection } from './LocalAgentActivitySection.tsx';
+import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
+import { LocalAgentDelegateToolView, LocalAgentStatusToolView } from './LocalAgentToolViews.tsx';
+import {
+  LOCAL_AGENT_RUN_ADDRESS_PREFIX,
+  LOCAL_AGENT_RUN_TAB_ID,
+  LOCAL_AGENT_RUN_TAB_KIND,
+  localAgentRunAddress,
+  observeLocalAgentRunsList,
+  parseLocalAgentRunAddress,
+  registerLocalAgentSidebarOpener,
+} from './local-agent-runs-client.ts';
+import { isLocalAgentRunLive } from '../core/local-agent-runs.ts';
 import { SmartControls } from './SmartControls.tsx';
 import { editorStyles } from './settings-styles.tsx';
 
@@ -62,7 +76,8 @@ interface ClientServices {
   };
   slots: {
     inject(key: string, register: () => () => void): () => void;
-    register(options: Record<string, unknown>, component: (props: { t: Translate }) => React.ReactNode): () => void;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    register(options: Record<string, unknown>, component: (props: any) => React.ReactNode): () => void;
   };
   get(key: 'pluginNavigation'): { openBundle(name: string): void } | undefined;
   remote: {
@@ -85,6 +100,7 @@ function fieldLabel(t: Translate, field: RoutingField): string {
     case 'effort': return t('effort');
     case 'reviewer': return t('fieldReviewer');
     case 'historyLimit': return t('historyLimit');
+    case 'localAgents': return t('fieldLocalAgents');
   }
 }
 
@@ -229,7 +245,7 @@ export function apply(ctx: Context): void {
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
     const draft = state.draft;
 
-    const [tab, setTab] = React.useState<'routing'|'atlas'>('routing');
+    const [tab, setTab] = React.useState<'routing'|'localAgents'|'atlas'>('routing');
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
@@ -435,14 +451,18 @@ export function apply(ctx: Context): void {
       {editorStyles}
       <div className="dtr-topbar">
         <div className="dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
+          const order = ['routing','localAgents','atlas'] as const;
           const keys=['ArrowLeft','ArrowRight','Home','End']; if(!keys.includes(e.key)) return;
-          e.preventDefault(); const next=e.key==='Home'?'routing':e.key==='End'?'atlas':tab==='atlas'?'routing':'atlas';
+          e.preventDefault();
+          const idx = order.indexOf(tab);
+          const next = e.key==='Home' ? order[0] : e.key==='End' ? order[order.length - 1]!
+            : order[(idx + (e.key==='ArrowRight' ? 1 : -1) + order.length) % order.length]!;
           setTab(next); document.getElementById(`${instance}-${next}-tab`)?.focus();
         }}>
-          {(['routing','atlas'] as const).map(key=>(
+          {(['routing','localAgents','atlas'] as const).map(key=>(
             <button type="button" role="tab" key={key} aria-selected={tab===key} tabIndex={tab===key?0:-1}
               id={`${instance}-${key}-tab`} aria-controls={`${instance}-${key}-pane`} onClick={()=>setTab(key)}>
-              {key==='atlas'?t('modelLibrary'):(locale==='zh'?'路由设置':'Routing settings')}
+              {key==='atlas'?t('modelLibrary'):key==='localAgents'?t('tabLocalAgents'):t('tabRouting')}
             </button>
           ))}
         </div>
@@ -464,6 +484,12 @@ export function apply(ctx: Context): void {
       </div>
 
       <section role="tabpanel" id={`${instance}-atlas-pane`} aria-labelledby={`${instance}-atlas-tab`} hidden={tab!=='atlas'}>{tab==='atlas'&&<CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/>}</section>
+      <section role="tabpanel" id={`${instance}-localAgents-pane`} aria-labelledby={`${instance}-localAgents-tab`} hidden={tab!=='localAgents'}>
+        {tab==='localAgents' && draft && <LocalAgentsPanel
+          t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
+          onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)}
+        />}
+      </section>
       <section role="tabpanel" id={`${instance}-routing-pane`} aria-labelledby={`${instance}-routing-tab`} hidden={tab!=='routing'}>
       {(host.status !== 'ready' || !host.writable || reviewerStatus) && <div className="dtr-host-notices">
         {host.status === 'loading' && <p role="status" className="dtr-muted">{t('loading')}</p>}
@@ -624,23 +650,25 @@ export function apply(ctx: Context): void {
         </details>
       </>}
 
-      <div className="dtr-feedback" aria-live="polite">
-        {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
-        {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
-          {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
-        </p>}
-        {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
-        {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
-        {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && state.error.kind !== 'grantFailed' && <p role="alert" className="dtr-error">
-          {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure)
-            : state.error.kind === 'refused' ? t('refused')
-              : state.error.kind === 'previewChanged' ? t('previewChanged')
-                : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}
-        </p>}
-      </div>
-
-      {saveBar}
       </section>
+      {tab !== 'atlas' && <>
+        <div className="dtr-feedback" aria-live="polite">
+          {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
+          {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
+            {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
+          </p>}
+          {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
+          {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
+          {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && state.error.kind !== 'grantFailed' && <p role="alert" className="dtr-error">
+            {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure)
+              : state.error.kind === 'refused' ? t('refused')
+                : state.error.kind === 'previewChanged' ? t('previewChanged')
+                  : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}
+          </p>}
+        </div>
+
+        {saveBar}
+      </>}
     </div>;
   }
 
@@ -653,6 +681,159 @@ export function apply(ctx: Context): void {
   ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('settings.section', () => client.slots.register({
     name: 'settings.section', id: 'team-router', order: 35, label: () => t('title'), locale: NS,
   }, Editor))), 'team-router: settings section');
+  ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
+    name: 'conversation.session.panel.section',
+    id: 'local-agents',
+    order: 220,
+    label: () => t('localAgentsPanelSectionTitle'),
+    locale: NS,
+  }, LocalAgentActivitySection)), 'team-router: local agents session panel section');
+  ctx.effect(() => client.slots.inject('conversation.session.panel.section.actions', () => client.slots.register({
+    name: 'conversation.session.panel.section.actions',
+    key: 'local-agents',
+    locale: NS,
+  }, LocalAgentActivityBadge)), 'team-router: local agents session panel actions');
+  ctx.effect(() => client.slots.inject('conversation.session.panel.activity.icon', () => client.slots.register({
+    name: 'conversation.session.panel.activity.icon',
+    key: 'local-agents',
+  }, () => (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
+      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M4.75 6.25L7 8.25L4.75 10.25M8.25 10.25H11.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ))), 'team-router: local agents activity icon');
+
+  // Keyed chat tool views: replace raw JSON cards for local_agent_delegate & local_agent_status.
+  ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
+    name: 'tool.call.toolview',
+    key: 'local_agent_delegate',
+    locale: NS,
+  }, LocalAgentDelegateToolView)), 'team-router: local_agent_delegate toolview');
+  ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
+    name: 'tool.call.toolview',
+    key: 'local_agent_status',
+    locale: NS,
+  }, LocalAgentStatusToolView)), 'team-router: local_agent_status toolview');
+
+  // Optional Session activity island source (keeps top status island synced with live local agent runs).
+  (ctx as unknown as {
+    inject(deps: string[], cb: (scope: Context) => void): void;
+  }).inject(['sessionActivities'], (scope) => {
+    const activities = (scope as unknown as {
+      sessionActivities: {
+        registerSource(source: {
+          id: string;
+          title: () => string;
+          observe: (sessionId: string) => {
+            getSnapshot: () => readonly { id: string; status: 'running' | 'done' | 'failed' }[];
+            subscribe: (listener: () => void) => () => void;
+          };
+        }): () => void;
+      };
+    }).sessionActivities;
+    scope.effect(() => activities.registerSource({
+      id: 'local-agents',
+      title: () => t('localAgentsPanelSectionTitle'),
+      observe: (sessionId) => {
+        const listObs = observeLocalAgentRunsList(sessionId);
+        let cachedRuns: unknown;
+        let cachedItems: readonly { id: string; status: 'running' | 'done' | 'failed' }[] = [];
+        return {
+          getSnapshot: () => {
+            const snap = listObs.getSnapshot();
+            if (snap.runs !== cachedRuns) {
+              cachedRuns = snap.runs;
+              cachedItems = snap.runs.map(run => ({
+                id: run.runId,
+                status: isLocalAgentRunLive(run.phase)
+                  ? 'running'
+                  : run.phase === 'failed'
+                    ? 'failed'
+                    : 'done',
+              }));
+            }
+            return cachedItems;
+          },
+          subscribe: listObs.subscribe,
+        };
+      },
+    }), 'team-router: local agents activity source');
+  });
+
+  // Optional Right-Sidebar live session viewer tab (opens full real-time Codex / AGY transcript like Subagent SidebarChat).
+  (ctx as unknown as {
+    inject(deps: string[], cb: (scope: Context) => void): void;
+  }).inject(['resources', 'sidebarRight', 'sidebarRightTabs'], (scope) => {
+    const svc = scope as unknown as {
+      resources: {
+        register(provider: {
+          protocol: string;
+          open(address: string, ctx: { signal: AbortSignal }): AsyncGenerator<{ ok: true; value: { runId: string } }>;
+        }): () => void;
+      };
+      sidebarRight: {
+        openResource(address: string, options?: { kind?: string; preferNewPane?: boolean }): void;
+      };
+      sidebarRightTabs: {
+        register(def: {
+          id: string;
+          kind: string;
+          patterns: readonly string[];
+          priority: 'extension';
+          canOpen: (address: string) => boolean;
+          title: (address: string) => string;
+        }): () => void;
+      };
+    };
+
+    scope.effect(() => svc.resources.register({
+      protocol: 'local-agent',
+      async *open(resourceAddress, { signal }) {
+        const runId = parseLocalAgentRunAddress(resourceAddress);
+        if (!runId) throw new Error(`team-router: invalid local-agent resource address "${resourceAddress}"`);
+        if (signal.aborted) return;
+        yield { ok: true, value: { runId } };
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return; }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    }), 'team-router: local-agent resource provider');
+
+    scope.effect(() => svc.sidebarRightTabs.register({
+      id: LOCAL_AGENT_RUN_TAB_ID,
+      kind: LOCAL_AGENT_RUN_TAB_KIND,
+      patterns: [`${LOCAL_AGENT_RUN_ADDRESS_PREFIX}**`],
+      priority: 'extension',
+      canOpen: address => parseLocalAgentRunAddress(address) !== undefined,
+      title: address => {
+        const runId = parseLocalAgentRunAddress(address);
+        if (!runId) return t('localAgentsPanelSectionTitle');
+        const all = observeLocalAgentRunsList(undefined).getSnapshot().runs;
+        const match = all.find(r => r.runId === runId);
+        return match?.description || t('localAgentsPanelSectionTitle');
+      },
+    }), 'team-router: local-agent sidebar tab definition');
+
+    scope.effect(() => registerLocalAgentSidebarOpener((runId) => {
+      svc.sidebarRight.openResource(localAgentRunAddress(runId), {
+        kind: LOCAL_AGENT_RUN_TAB_KIND,
+        preferNewPane: true,
+      });
+    }), 'team-router: local-agent sidebar opener');
+
+    scope.effect(() => client.slots.inject('sidebar.right.pane.tab', () => client.slots.register({
+      name: 'sidebar.right.pane.tab',
+      key: LOCAL_AGENT_RUN_TAB_ID,
+      locale: NS,
+    }, LocalAgentSessionView)), 'team-router: local-agent sidebar tab body');
+
+    scope.effect(() => client.slots.inject('sidebar.right.pane.tab.title', () => client.slots.register({
+      name: 'sidebar.right.pane.tab.title',
+      key: LOCAL_AGENT_RUN_TAB_ID,
+      locale: NS,
+    }, LocalAgentSessionTabTitle)), 'team-router: local-agent sidebar tab title');
+  });
 }
 
 function previewTarget(target: Target, t: Translate): string {

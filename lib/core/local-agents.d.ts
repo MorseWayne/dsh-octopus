@@ -1,0 +1,124 @@
+import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
+import { type Candidate, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
+export declare const LOCAL_AGENT_IDS: readonly ["codex", "agy"];
+export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+export declare const LOCAL_AGENT_PRIORITIES: readonly ["dsh-first", "local-first"];
+export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
+export declare const LOCAL_AGENT_STATUS_PATH = "api/team-router/local-agents/status";
+export declare const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
+export declare const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
+export declare const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
+export declare const MAX_LOCAL_AGENT_EXCEPTIONS = 64;
+export declare const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>>;
+/** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
+export declare const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>>;
+export interface LocalAgentEntryConfig {
+    enabled: boolean;
+    /** Optional explicit executable path; omitted means auto-detect. */
+    command?: string;
+}
+export interface LocalAgentException {
+    agent: LocalAgentId;
+    /** '*' applies to all tasks for that agent; otherwise an active category ID. */
+    scope: string;
+    /** Canonical model ID advertised by the local agent (e.g. gpt-6.2-astra, gemini-4-neon). */
+    model: string;
+    /** Optional reasoning effort level (e.g. low, medium, high, xhigh, max). */
+    effort?: string;
+}
+export interface LocalAgentsConfig {
+    priority: LocalAgentPriority;
+    agents: Record<LocalAgentId, LocalAgentEntryConfig>;
+    exceptions: LocalAgentException[];
+    allowWrite: boolean;
+    timeoutSeconds: number;
+}
+export interface LocalAgentModelEntry {
+    id: string;
+    label: string;
+    efforts: string[];
+    defaultEffort?: string;
+    /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
+    cliModelByEffort?: Record<string, string>;
+    /** Raw model ID passed to CLI when no variant mapping applies. */
+    cliModel?: string;
+    imageInput?: boolean;
+    isDefault?: boolean;
+}
+export interface LocalAgentStatus {
+    id: LocalAgentId;
+    label: string;
+    enabled: boolean;
+    available: boolean;
+    command?: string;
+    version?: string;
+    signedIn?: boolean;
+    error?: string;
+    models: LocalAgentModelEntry[];
+    probedAt: number;
+}
+export interface LocalAgentStatusResponse {
+    agents: LocalAgentStatus[];
+}
+export declare function isLocalAgentId(value: unknown): value is LocalAgentId;
+export declare function isLocalAgentPriority(value: unknown): value is LocalAgentPriority;
+export declare function createDefaultLocalAgentsConfig(): LocalAgentsConfig;
+export declare function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig;
+export declare function parseLocalAgentsConfig(input: unknown, basePath?: string): LocalAgentsConfig;
+export declare function sortEfforts(efforts: Iterable<string>): string[];
+/**
+ * Parses `agy models` stdout into canonical model entries with grouped effort variants.
+ * Example line: `gemini-4-neon-high\tGemini 4 Neon (High)` -> id `gemini-4-neon`, effort `high`, cliModel `gemini-4-neon-high`.
+ */
+export declare function parseAgyModelsOutput(stdout: string): LocalAgentModelEntry[];
+/** Parses `codex app-server` `model/list` JSON-RPC result into canonical model entries. */
+export declare function parseCodexModelList(result: unknown): LocalAgentModelEntry[];
+export declare function pickEffortForDepth(entry: LocalAgentModelEntry, depth: 'routine' | 'complex'): string | undefined;
+export declare function resolveCliModelInvocation(entry: LocalAgentModelEntry, effort?: string): {
+    cliModel: string;
+    cliEffort?: string;
+};
+export type LocalAgentSelectionMode = 'requested-once' | 'exception-category' | 'exception-agent' | 'auto-ranked' | 'fallback-default';
+export interface LocalAgentSelectionRequest {
+    /** Explicit local agent requested by the user/caller; omitted means auto-choose across enabled ready local agents. */
+    agent?: LocalAgentId;
+    /** Active category ID (builtin or custom). */
+    category: string;
+    /** Scenario attributes shared with smart routing. */
+    scenario: Scenario;
+    /** Optimization priority inherited from Routing settings. */
+    priority: RankingPolicy['priority'];
+    /** Optional one-time model override explicitly named by the user. */
+    requestedModel?: string;
+    /** Optional one-time reasoning effort override explicitly named by the user. */
+    requestedEffort?: string;
+}
+export interface LocalAgentCandidateRef {
+    agent: LocalAgentId;
+    entry: LocalAgentModelEntry;
+    effort?: string;
+}
+export interface LocalAgentSelectionResult {
+    agent: LocalAgentId;
+    model: string;
+    effort?: string;
+    cliModel: string;
+    cliEffort?: string;
+    selectionMode: LocalAgentSelectionMode;
+    candidates?: readonly Candidate[];
+    candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
+}
+/**
+ * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
+ * 1. Explicit one-time request (requestedModel / requestedEffort)
+ * 2. Exact category exception rule (agent + category)
+ * 3. Agent-wide exception rule (agent + '*')
+ * 4. Automatic capability-library ranking (reusing smart-evidence) with deterministic fallback.
+ */
+export declare function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[], request: LocalAgentSelectionRequest, dependencies?: {
+    cards?: readonly ModelEvidence[];
+    benchmarks?: readonly PublicModelBenchmark[];
+}): LocalAgentSelectionResult;
+/** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */
+export declare function buildLocalAgentsGuidance(config: LocalAgentsConfig, readyAgents: readonly LocalAgentId[]): string;
+export declare function isKnownScope(scope: string, customIds: readonly string[]): boolean;

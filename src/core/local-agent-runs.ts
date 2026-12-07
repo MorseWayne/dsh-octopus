@@ -1,0 +1,206 @@
+import type { LocalAgentId } from './local-agents.ts';
+
+/** Owner-only read/stream/control routes for live and recent local agent runs. */
+export const LOCAL_AGENT_RUNS_PATH = 'api/team-router/local-agents/runs';
+export const LOCAL_AGENT_STREAM_PATH = 'api/team-router/local-agents/runs/stream';
+export const LOCAL_AGENT_CANCEL_PATH = 'api/team-router/local-agents/runs/cancel';
+export const LOCAL_AGENT_RESUME_PATH = 'api/team-router/local-agents/runs/resume';
+export const LOCAL_AGENT_DIFF_PATH = 'api/team-router/local-agents/runs/diff';
+export const LOCAL_AGENT_MERGE_PATH = 'api/team-router/local-agents/runs/merge';
+export const LOCAL_AGENT_DISCARD_PATH = 'api/team-router/local-agents/runs/discard';
+
+export type LocalAgentRunPhase =
+  | 'selecting'
+  | 'reviewing'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'killed';
+
+export type LocalAgentRunEventKind = 'phase' | 'thinking' | 'tool' | 'message' | 'error';
+
+export interface LocalAgentRunEvent {
+  seq: number;
+  at: number;
+  kind: LocalAgentRunEventKind;
+  summary: string;
+  detail?: string;
+}
+
+export interface LocalAgentWorktreeInfo {
+  path: string;
+  branch: string;
+  baseBranch: string;
+  baseCommit: string;
+  repoRoot: string;
+  status: 'active' | 'merged' | 'discarded';
+  mergedAt?: number;
+  discardedAt?: number;
+  mergeCommit?: string;
+}
+
+export interface LocalAgentDiffFile {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+  additions: number;
+  deletions: number;
+}
+
+export interface LocalAgentDiffResponse {
+  runId: string;
+  worktree: LocalAgentWorktreeInfo;
+  files: LocalAgentDiffFile[];
+  diff: string;
+  truncated: boolean;
+  hasChanges: boolean;
+}
+
+export type LocalAgentTranscriptItem =
+  | {
+    id: string;
+    kind: 'user';
+    at: number;
+    text: string;
+    turn?: number;
+  }
+  | {
+    id: string;
+    kind: 'status';
+    at: number;
+    title: string;
+    detail?: string;
+    tone?: 'neutral' | 'info' | 'success' | 'warning' | 'error';
+  }
+  | {
+    id: string;
+    kind: 'thinking';
+    startedAt: number;
+    updatedAt: number;
+    title?: string;
+    text: string;
+    streaming?: boolean;
+    durationMs?: number;
+  }
+  | {
+    id: string;
+    kind: 'tool';
+    startedAt: number;
+    updatedAt: number;
+    toolName: string;
+    title: string;
+    summary?: string;
+    command?: string;
+    input?: string;
+    output?: string;
+    exitCode?: number;
+    durationMs?: number;
+    status: 'running' | 'completed' | 'failed';
+  }
+  | {
+    id: string;
+    kind: 'message';
+    startedAt: number;
+    updatedAt: number;
+    text: string;
+    streaming?: boolean;
+    durationMs?: number;
+  };
+
+export interface LocalAgentRunReviewInfo {
+  status: string;
+  reviewer?: string;
+  decision?: unknown;
+  candidates?: number;
+  reason?: string;
+}
+
+export interface LocalAgentRunSnapshot {
+  runId: string;
+  callId?: string;
+  jobId?: string;
+  sessionId?: string;
+  background: boolean;
+  category: string;
+  description: string;
+  prompt?: string;
+  agent?: LocalAgentId;
+  agentLabel?: string;
+  model?: string;
+  effort?: string | null;
+  cliModel?: string;
+  cliEffort?: string;
+  selectionMode?: string;
+  readOnly: boolean;
+  cwd?: string;
+  worktree?: LocalAgentWorktreeInfo;
+  phase: LocalAgentRunPhase;
+  phaseDetail?: string;
+  review?: LocalAgentRunReviewInfo;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  turns?: number;
+  threadId?: string;
+  usage?: Record<string, unknown>;
+  error?: string;
+  responsePreview?: string;
+  response?: string;
+  events: LocalAgentRunEvent[];
+  transcript?: LocalAgentTranscriptItem[];
+  canCancel: boolean;
+  canResume?: boolean;
+}
+
+export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {
+  return phase === 'selecting' || phase === 'reviewing' || phase === 'running';
+}
+
+export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
+  if (isLocalAgentRunLive(snapshot.phase)) return false;
+  if (!snapshot.threadId || !snapshot.agent) return false;
+  if (snapshot.worktree && snapshot.worktree.status !== 'active') return false;
+  return true;
+}
+
+/** Slice a string without splitting a UTF-16 surrogate pair at the boundary. */
+export function safeSlice(value: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (value.length <= maxChars) return value;
+  const code = value.charCodeAt(maxChars - 1);
+  // High surrogate (0xD800–0xDBFF) at the cut boundary would become an orphan.
+  const end = code >= 0xd800 && code <= 0xdbff ? maxChars - 1 : maxChars;
+  return value.slice(0, Math.max(0, end));
+}
+
+export function truncateRunText(value: string, maxChars: number): string {
+  const normalized = value.replace(/\r\n/g, '\n').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${safeSlice(normalized, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+export function summarizeRunTokens(usage?: Record<string, unknown>): string | undefined {
+  if (!usage) return undefined;
+  const num = (key: string): number | undefined => {
+    const raw = usage[key];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+  };
+  const total = num('total_tokens');
+  const input = num('input_tokens');
+  const output = num('output_tokens');
+  const sum = total ?? (input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined);
+  if (sum === undefined || sum <= 0) return undefined;
+  if (sum >= 1_000_000) return `${(sum / 1_000_000).toFixed(1)}M tok`;
+  if (sum >= 1_000) return `${(sum / 1_000).toFixed(1)}k tok`;
+  return `${sum} tok`;
+}
+
+export function formatRunDuration(ms: number): string {
+  const safe = Math.max(0, Math.floor(ms));
+  if (safe < 1_000) return `${safe}ms`;
+  const totalSec = Math.floor(safe / 1_000);
+  if (totalSec < 60) return `${(safe / 1_000).toFixed(safe < 10_000 ? 1 : 0)}s`;
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  return `${minutes}m ${seconds}s`;
+}

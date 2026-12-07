@@ -1,0 +1,139 @@
+import type { LocalAgentId } from './local-agents.ts';
+/** Owner-only read/stream/control routes for live and recent local agent runs. */
+export declare const LOCAL_AGENT_RUNS_PATH = "api/team-router/local-agents/runs";
+export declare const LOCAL_AGENT_STREAM_PATH = "api/team-router/local-agents/runs/stream";
+export declare const LOCAL_AGENT_CANCEL_PATH = "api/team-router/local-agents/runs/cancel";
+export declare const LOCAL_AGENT_RESUME_PATH = "api/team-router/local-agents/runs/resume";
+export declare const LOCAL_AGENT_DIFF_PATH = "api/team-router/local-agents/runs/diff";
+export declare const LOCAL_AGENT_MERGE_PATH = "api/team-router/local-agents/runs/merge";
+export declare const LOCAL_AGENT_DISCARD_PATH = "api/team-router/local-agents/runs/discard";
+export type LocalAgentRunPhase = 'selecting' | 'reviewing' | 'running' | 'completed' | 'failed' | 'killed';
+export type LocalAgentRunEventKind = 'phase' | 'thinking' | 'tool' | 'message' | 'error';
+export interface LocalAgentRunEvent {
+    seq: number;
+    at: number;
+    kind: LocalAgentRunEventKind;
+    summary: string;
+    detail?: string;
+}
+export interface LocalAgentWorktreeInfo {
+    path: string;
+    branch: string;
+    baseBranch: string;
+    baseCommit: string;
+    repoRoot: string;
+    status: 'active' | 'merged' | 'discarded';
+    mergedAt?: number;
+    discardedAt?: number;
+    mergeCommit?: string;
+}
+export interface LocalAgentDiffFile {
+    path: string;
+    status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+    additions: number;
+    deletions: number;
+}
+export interface LocalAgentDiffResponse {
+    runId: string;
+    worktree: LocalAgentWorktreeInfo;
+    files: LocalAgentDiffFile[];
+    diff: string;
+    truncated: boolean;
+    hasChanges: boolean;
+}
+export type LocalAgentTranscriptItem = {
+    id: string;
+    kind: 'user';
+    at: number;
+    text: string;
+    turn?: number;
+} | {
+    id: string;
+    kind: 'status';
+    at: number;
+    title: string;
+    detail?: string;
+    tone?: 'neutral' | 'info' | 'success' | 'warning' | 'error';
+} | {
+    id: string;
+    kind: 'thinking';
+    startedAt: number;
+    updatedAt: number;
+    title?: string;
+    text: string;
+    streaming?: boolean;
+    durationMs?: number;
+} | {
+    id: string;
+    kind: 'tool';
+    startedAt: number;
+    updatedAt: number;
+    toolName: string;
+    title: string;
+    summary?: string;
+    command?: string;
+    input?: string;
+    output?: string;
+    exitCode?: number;
+    durationMs?: number;
+    status: 'running' | 'completed' | 'failed';
+} | {
+    id: string;
+    kind: 'message';
+    startedAt: number;
+    updatedAt: number;
+    text: string;
+    streaming?: boolean;
+    durationMs?: number;
+};
+export interface LocalAgentRunReviewInfo {
+    status: string;
+    reviewer?: string;
+    decision?: unknown;
+    candidates?: number;
+    reason?: string;
+}
+export interface LocalAgentRunSnapshot {
+    runId: string;
+    callId?: string;
+    jobId?: string;
+    sessionId?: string;
+    background: boolean;
+    category: string;
+    description: string;
+    prompt?: string;
+    agent?: LocalAgentId;
+    agentLabel?: string;
+    model?: string;
+    effort?: string | null;
+    cliModel?: string;
+    cliEffort?: string;
+    selectionMode?: string;
+    readOnly: boolean;
+    cwd?: string;
+    worktree?: LocalAgentWorktreeInfo;
+    phase: LocalAgentRunPhase;
+    phaseDetail?: string;
+    review?: LocalAgentRunReviewInfo;
+    startedAt: number;
+    updatedAt: number;
+    finishedAt?: number;
+    durationMs?: number;
+    turns?: number;
+    threadId?: string;
+    usage?: Record<string, unknown>;
+    error?: string;
+    responsePreview?: string;
+    response?: string;
+    events: LocalAgentRunEvent[];
+    transcript?: LocalAgentTranscriptItem[];
+    canCancel: boolean;
+    canResume?: boolean;
+}
+export declare function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean;
+export declare function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean;
+/** Slice a string without splitting a UTF-16 surrogate pair at the boundary. */
+export declare function safeSlice(value: string, maxChars: number): string;
+export declare function truncateRunText(value: string, maxChars: number): string;
+export declare function summarizeRunTokens(usage?: Record<string, unknown>): string | undefined;
+export declare function formatRunDuration(ms: number): string;

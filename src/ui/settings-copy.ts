@@ -1,9 +1,10 @@
 import {poolEn,poolZh} from './pool-copy.ts';
 import {smartEn,smartZh} from './smart-copy.ts';
+import {localAgentsEn,localAgentsZh} from './local-agents-copy.ts';
 export const NS = 'teamRouter';
 
 export const en = {
-  ...smartEn, ...poolEn,
+  ...smartEn, ...poolEn, ...localAgentsEn,
   draftBindings: 'After saving: {state}. Until then the saved rules still apply.',
   language: 'en', title: 'Team task routing',
   description: 'Choose how the assistant delegates tasks and which models each active category uses.',
@@ -80,7 +81,7 @@ type Key = keyof typeof en;
 export type Translate = (key: Key, params?: Record<string, string | number>) => string;
 
 export const zh: Record<Key, string> = {
-  ...smartZh, ...poolZh,
+  ...smartZh, ...poolZh, ...localAgentsZh,
   draftBindings: '保存后：{state}。保存前仍沿用原规则。',
   language: 'zh', title: '团队任务路由',
   description: '设置主助手的委派方式，以及各个已启用类别使用的模型。',

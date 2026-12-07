@@ -54,9 +54,9 @@
 ```text
 src/
 ├─ index.ts          Cordis 入口：薄导出 adapter/dsh/runtime 及公共委派模式类型/常量
-├─ core/             与宿主无关：13 内置类与 4 模板、V3 策略解析、浏览器安全活跃注册表、推荐、委派、提示渲染与严格校验、独立历史存储
-├─ adapter/dsh/      DSH 运行时接线：团队识别、授权投影、配置校验、系统提示、pre-step 与 pre-execute 钩子、动态团队工具与子智能体启动
-└─ ui/               设置页（DSH Web 客户端插件）：V3 编辑器状态、4 分组折叠视图、自定义类别编辑器与模型授权同步
+├─ core/             与宿主无关：13 内置类与 4 模板、V3 策略解析、浏览器安全活跃注册表、推荐、委派、提示渲染、严格校验、独立历史存储、本机 Agent 纯选模与运行态快照模型
+├─ adapter/dsh/      DSH 运行时接线：团队识别、授权投影、配置校验、系统提示、pre-step 与 pre-execute 钩子、动态团队工具、本机 CLI 探测/执行/SSE 追踪/磁盘持久化/Worktree 管理
+└─ ui/               DSH Web 客户端插件：V3 编辑器状态、本机 Agent 配置页、能力库、聊天气泡工具卡片、会话面板活动区与右侧栏 SSE 实时会话/Diff 视图
 ```
 
 依赖方向只能向下：`adapter → core`、`ui → core`。[layering.test.ts](<../test/layering.test.ts>) 强制以下规则：
@@ -90,12 +90,20 @@ src/
 | T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.4 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
 | T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 | T17 | `agentTeams.getTask` 提供当前修订、负责人、依赖是否就绪和写范围警告；这些事实由宿主管理，不从执行历史反推。 | [team-task.ts](<../src/adapter/dsh/team-task.ts>) | 🟢 | — |
+| T18 | `connection.fetch` 本机 Agent API 路由（状态探活、运行列表/详情、SSE 实时推流、取消、多轮续聊、Worktree Diff/Merge/Discard）与客户端 `sessionActivities` / `sidebarRight` / `tool.call.toolview` 槽位。 | [local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[client.tsx](<../src/ui/client.tsx>) | 🟡 | — |
+| T19 | `workingDirectory` 与 DSH 后台任务注册表（`jobs`），用于本机 Agent 异步后台运行与任务生命周期同步。 | [local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>)、[local-agent-jobs.ts](<../src/adapter/dsh/local-agent-jobs.ts>) | 🟡 | — |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 
-## 范围之外：外部执行器
+## 本机 CLI Agent 协同（Codex / AGY）
 
-Codex、agy、Cursor 等外部 Agent 的内部执行（权限根、递归限制、整树取消、不重放）属于**执行器**问题，不属于路由问题。旧外部执行器占位字段已移除。独立的 DSH provider 插件可以公开某条候选子模型路线；即使能显示在目录中，也不等于适配器暴露了合格档位和能力，或具备当前会话授权，更不等于该路线能做裁判。对当前实现，Codex 订阅可以作为合格的子模型路线，但宿主不能核实其裁判接入身份，因此不作为裁判；独立复核不得擅自换到其他计费渠道。
+v2.4.0 起，插件通过独立的 `local_agent_delegate` 与 `local_agent_status` 工具为本机已安装的 **Codex CLI** 与 **Antigravity（`agy`）** 提供受控协同能力，并严格与原生 DSH 子助手隔离：
+
+- **发现与选模（[local-agent-discovery.ts](<../src/adapter/dsh/local-agent-discovery.ts>)、[local-agents.ts](<../src/core/local-agents.ts>)）**：按需探活本地二进制、版本、登录态与实时可用模型/推理档位；复用「模型路由」中的偏好与可选 API 裁判，并支持增量例外规则（对话单次指定 > 类别例外 > Agent 全局例外 > 自动能力排序）。
+- **执行与多轮续聊（[local-agent-executor.ts](<../src/adapter/dsh/local-agent-executor.ts>)）**：将 Codex JSONL / AGY stream-json 事件归一化为统一 `transcript` 流，支持 Codex `exec resume <threadId>` 与 AGY `--resume <conversation_id>` 多轮续聊、Unix 进程组级终止与 UTF-16 代理对安全文本截断。
+- **SSE 推流与持久化（[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)）**：通过 `GET /api/team-router/local-agents/runs/stream` 向前端推送零延迟实时快照，并采用临时文件原子重命名落盘到 `<stateDir>/local-agent-runs.json`；服务重启时自动加载历史并把中断的活跃任务收敛为 `killed`。
+- **Git Worktree 隔离闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>)）**：默认保持只读边界；传入 `worktree: true` 时创建隔离分支 `team-router/<runId>` 与独立工作树，支持含未跟踪文件的完整 Unified Diff、自动提交合并（冲突时自动 `git merge --abort` 保留隔离分支）与丢弃清理。
+- **仍属范围之外**：Cursor 等外部 IDE 或桥接内部私有再委派循环仍不由本插件管控；独立的 DSH provider 插件在目录中可见也不等于具备会话授权或可担任裁判（如 Codex 订阅路线仍不作为 API 裁判）。
 
 ## 宿主兼容性验证
 

@@ -1,0 +1,744 @@
+import * as React from 'react';
+import {
+  LOCAL_AGENT_CANCEL_PATH,
+  LOCAL_AGENT_DIFF_PATH,
+  LOCAL_AGENT_DISCARD_PATH,
+  LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_RESUME_PATH,
+  LOCAL_AGENT_RUNS_PATH,
+  LOCAL_AGENT_STREAM_PATH,
+  isLocalAgentRunLive,
+  type LocalAgentDiffResponse,
+  type LocalAgentRunSnapshot,
+} from '../core/local-agent-runs.ts';
+
+export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
+export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
+export const LOCAL_AGENT_RUN_ADDRESS_PREFIX = 'dsh-resource://local-agent/run/';
+
+export function localAgentRunAddress(runId: string): string {
+  return `${LOCAL_AGENT_RUN_ADDRESS_PREFIX}${encodeURIComponent(runId)}`;
+}
+
+export function parseLocalAgentRunAddress(value: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'dsh-resource:' || url.hostname.toLowerCase() !== 'local-agent') return undefined;
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts.length !== 2 || parts[0] !== 'run') return undefined;
+  try {
+    const runId = decodeURIComponent(parts[1]!).trim();
+    return runId || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type OpenRunHandler = (runId: string) => void;
+let sidebarOpener: OpenRunHandler | undefined;
+
+export function registerLocalAgentSidebarOpener(opener: OpenRunHandler | undefined): () => void {
+  sidebarOpener = opener;
+  return () => {
+    if (sidebarOpener === opener) sidebarOpener = undefined;
+  };
+}
+
+export function canOpenLocalAgentRunInSidebar(): boolean {
+  return sidebarOpener !== undefined;
+}
+
+export function openLocalAgentRunInSidebar(runId: string): boolean {
+  if (!sidebarOpener || !runId) return false;
+  try {
+    sidebarOpener(runId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildRouteUrls(
+  pathname: string,
+  query?: { sessionId?: string; runId?: string },
+): { primary?: URL; fallback?: URL } {
+  if (typeof window === 'undefined') return {};
+  const origin = window.location.origin;
+  const baseHref = typeof document !== 'undefined' && document.baseURI ? document.baseURI : window.location.href;
+  const applyQuery = (url: URL) => {
+    if (query?.runId) url.searchParams.set('runId', query.runId);
+    else if (query?.sessionId) url.searchParams.set('sessionId', query.sessionId);
+    return url;
+  };
+  let primary: URL | undefined;
+  let fallback: URL | undefined;
+  try {
+    const u = applyQuery(new URL(pathname, baseHref));
+    if (u.origin === origin) primary = u;
+  } catch { /* ignore */ }
+  try {
+    const u = applyQuery(new URL(`/${pathname}`, origin));
+    if (u.origin === origin) fallback = u;
+  } catch { /* ignore */ }
+  return {
+    ...(primary ? { primary } : {}),
+    ...(fallback ? { fallback } : {}),
+  };
+}
+
+export function localAgentRunsUrl(
+  baseHref: string,
+  origin: string,
+  query?: string | { sessionId?: string; runId?: string },
+): URL | undefined {
+  try {
+    const url = new URL(LOCAL_AGENT_RUNS_PATH, baseHref);
+    if (typeof query === 'string') {
+      if (query) url.searchParams.set('sessionId', query);
+    } else if (query?.runId) {
+      url.searchParams.set('runId', query.runId);
+    } else if (query?.sessionId) {
+      url.searchParams.set('sessionId', query.sessionId);
+    }
+    return url.origin === origin ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function localAgentCancelUrl(baseHref: string, origin: string): URL | undefined {
+  try {
+    const url = new URL(LOCAL_AGENT_CANCEL_PATH, baseHref);
+    return url.origin === origin ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchWithFallback(
+  pathname: string,
+  init: RequestInit,
+  query?: { sessionId?: string; runId?: string },
+): Promise<Response | undefined> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return undefined;
+  const { primary, fallback } = buildRouteUrls(pathname, query);
+  const target = primary ?? fallback;
+  if (!target) return undefined;
+  let res = await fetch(target.toString(), init);
+  if (res.status === 404 && fallback && fallback.toString() !== target.toString()) {
+    res = await fetch(fallback.toString(), init);
+  }
+  return res;
+}
+
+export async function fetchLocalAgentRuns(
+  sessionId?: string,
+  signal?: AbortSignal,
+): Promise<{ runs: LocalAgentRunSnapshot[]; error?: string }> {
+  try {
+    const res = await fetchWithFallback(
+      LOCAL_AGENT_RUNS_PATH,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+      sessionId ? { sessionId } : undefined,
+    );
+    if (!res) return { runs: [], error: 'unavailable' };
+    if (!res.ok) return { runs: [], error: `HTTP ${res.status}` };
+    const body = await res.json() as { runs?: unknown };
+    const runs = Array.isArray(body?.runs) ? body.runs as LocalAgentRunSnapshot[] : [];
+    return { runs };
+  } catch (err) {
+    if (signal?.aborted) return { runs: [] };
+    return { runs: [], error: err instanceof Error ? err.message : 'fetch_failed' };
+  }
+}
+
+export async function fetchLocalAgentRunDetail(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ run?: LocalAgentRunSnapshot; notFound?: boolean; error?: string }> {
+  try {
+    const res = await fetchWithFallback(
+      LOCAL_AGENT_RUNS_PATH,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+      { runId },
+    );
+    if (!res) return { error: 'unavailable' };
+    if (res.status === 404) return { notFound: true };
+    if (!res.ok) return { error: `HTTP ${res.status}` };
+    const body = await res.json() as { run?: unknown };
+    if (body && typeof body.run === 'object' && body.run !== null) {
+      return { run: body.run as LocalAgentRunSnapshot };
+    }
+    return { notFound: true };
+  } catch (err) {
+    if (signal?.aborted) return {};
+    return { error: err instanceof Error ? err.message : 'fetch_failed' };
+  }
+}
+
+export async function cancelLocalAgentRun(runId: string, reason?: string): Promise<boolean> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_CANCEL_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId, ...(reason ? { reason } : {}) }),
+      cache: 'no-store',
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function resumeLocalAgentRun(
+  runId: string,
+  prompt: string,
+): Promise<{ ok: true; turn: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_RESUME_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId, prompt }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as { ok?: boolean; turn?: number; error?: string };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    }
+    return { ok: true, turn: typeof body.turn === 'number' ? body.turn : 2 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
+  }
+}
+
+export async function fetchLocalAgentDiff(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(
+      LOCAL_AGENT_DIFF_PATH,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+      { runId },
+    );
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as LocalAgentDiffResponse & { error?: string };
+    if (!res.ok) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    return { ok: true, diff: body };
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, error: 'aborted' };
+    return { ok: false, error: err instanceof Error ? err.message : 'fetch_failed' };
+  }
+}
+
+export async function mergeLocalAgentWorktree(
+  runId: string,
+): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | { ok: false; conflict?: boolean; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_MERGE_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as {
+      ok?: boolean;
+      error?: string;
+      conflict?: boolean;
+      result?: { message?: string };
+      run?: LocalAgentRunSnapshot;
+    };
+    if (!res.ok || body.ok === false) {
+      return {
+        ok: false,
+        ...(body.conflict ? { conflict: true } : {}),
+        error: body.error ?? `HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      message: body.result?.message ?? 'Merged worktree changes.',
+      ...(body.run ? { run: body.run } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'merge_failed' };
+  }
+}
+
+export async function discardLocalAgentWorktree(
+  runId: string,
+): Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_DISCARD_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; run?: LocalAgentRunSnapshot };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    }
+    return { ok: true, ...(body.run ? { run: body.run } : {}) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'discard_failed' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SSE reader helper (fetch ReadableStream with clean abort + 404 detection)
+// ---------------------------------------------------------------------------
+
+interface SseCallbacks {
+  onEvent: (event: string, data: unknown) => void;
+  onNotFound?: () => void;
+  onError?: (err: string) => void;
+}
+
+async function consumeLocalAgentSse(
+  query: { sessionId?: string; runId?: string } | undefined,
+  signal: AbortSignal,
+  callbacks: SseCallbacks,
+): Promise<'not_found' | 'ended' | 'error'> {
+  try {
+    const res = await fetchWithFallback(
+      LOCAL_AGENT_STREAM_PATH,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'text/event-stream' },
+        cache: 'no-store',
+        signal,
+      },
+      query,
+    );
+    if (!res) return 'error';
+    if (res.status === 404) {
+      callbacks.onNotFound?.();
+      return 'not_found';
+    }
+    if (!res.ok || !res.body) {
+      callbacks.onError?.(`HTTP ${res.status}`);
+      return 'error';
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    let dataLines: string[] = [];
+
+    const dispatchBlock = () => {
+      if (dataLines.length === 0) {
+        currentEvent = 'message';
+        return;
+      }
+      const rawData = dataLines.join('\n');
+      const evtName = currentEvent;
+      currentEvent = 'message';
+      dataLines = [];
+      try {
+        callbacks.onEvent(evtName, JSON.parse(rawData));
+      } catch {
+        callbacks.onEvent(evtName, rawData);
+      }
+    };
+
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line === '') {
+            dispatchBlock();
+          } else if (line.startsWith(':')) {
+            // heartbeat comment
+          } else if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim() || 'message';
+          } else if (line.startsWith('data:')) {
+            const rest = line.slice(5);
+            dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest);
+          }
+        }
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    return 'ended';
+  } catch (err) {
+    if (signal.aborted) return 'ended';
+    callbacks.onError?.(err instanceof Error ? err.message : 'stream_error');
+    return 'error';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared reference-counted list store (SSE primary + polling fallback)
+// ---------------------------------------------------------------------------
+
+export interface LocalAgentRunsState {
+  runs: readonly LocalAgentRunSnapshot[];
+  loading: boolean;
+  error?: string;
+}
+
+const EMPTY_RUNS: readonly LocalAgentRunSnapshot[] = [];
+
+class RunsListChannel {
+  private readonly sessionId: string | undefined;
+  private readonly listeners = new Set<() => void>();
+  private state: LocalAgentRunsState = { runs: EMPTY_RUNS, loading: true };
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private controller: AbortController | undefined;
+  private visibilityListener: (() => void) | undefined;
+  private active = false;
+  private consecutiveFailures = 0;
+
+  constructor(sessionId?: string) {
+    this.sessionId = sessionId;
+  }
+
+  getSnapshot = (): LocalAgentRunsState => this.state;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    if (!this.active) this.start();
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) this.stop();
+    };
+  };
+
+  refresh = (): void => {
+    if (!this.active) return;
+    void this.fetchOnce();
+  };
+
+  private emit(next: LocalAgentRunsState): void {
+    this.state = next;
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* ignore subscriber errors */ }
+    }
+  }
+
+  private start(): void {
+    this.active = true;
+    this.consecutiveFailures = 0;
+    if (typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (!document.hidden && this.active) {
+          void this.fetchOnce();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+    void this.connectLoop();
+  }
+
+  private stop(): void {
+    this.active = false;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.controller) {
+      this.controller.abort();
+      this.controller = undefined;
+    }
+    if (this.visibilityListener && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = undefined;
+    }
+  }
+
+  private async fetchOnce(): Promise<void> {
+    if (!this.active) return;
+    const res = await fetchLocalAgentRuns(this.sessionId);
+    if (!this.active) return;
+    if (res.error) {
+      this.emit({
+        runs: this.state.runs,
+        loading: false,
+        error: res.error,
+      });
+      return;
+    }
+    this.emit({ runs: res.runs, loading: false });
+  }
+
+  private async connectLoop(): Promise<void> {
+    if (!this.active) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.controller) this.controller.abort();
+    const ctrl = new AbortController();
+    this.controller = ctrl;
+
+    const outcome = await consumeLocalAgentSse(
+      this.sessionId ? { sessionId: this.sessionId } : undefined,
+      ctrl.signal,
+      {
+        onEvent: (event, data) => {
+          if (!this.active) return;
+          if (event === 'snapshot' && data && typeof data === 'object' && Array.isArray((data as { runs?: unknown }).runs)) {
+            this.consecutiveFailures = 0;
+            this.emit({
+              runs: (data as { runs: LocalAgentRunSnapshot[] }).runs,
+              loading: false,
+            });
+          }
+        },
+      },
+    );
+
+    if (!this.active || ctrl.signal.aborted) return;
+
+    // Stream closed or errored: fall back to a snapshot fetch, then reconnect with bounded backoff.
+    this.consecutiveFailures = outcome === 'error' ? this.consecutiveFailures + 1 : 0;
+    await this.fetchOnce();
+    if (!this.active) return;
+    const delayMs = outcome === 'error'
+      ? Math.min(8_000, 1_000 * Math.pow(1.6, Math.min(this.consecutiveFailures, 5)))
+      : 1_500;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.connectLoop();
+    }, delayMs);
+  }
+}
+
+const listChannels = new Map<string, RunsListChannel>();
+
+function getListChannel(sessionId?: string): RunsListChannel {
+  const key = sessionId ?? '__all__';
+  let channel = listChannels.get(key);
+  if (!channel) {
+    channel = new RunsListChannel(sessionId);
+    listChannels.set(key, channel);
+  }
+  return channel;
+}
+
+export function observeLocalAgentRunsList(sessionId?: string): {
+  getSnapshot: () => LocalAgentRunsState;
+  subscribe: (listener: () => void) => () => void;
+} {
+  const channel = getListChannel(sessionId);
+  return {
+    getSnapshot: channel.getSnapshot,
+    subscribe: channel.subscribe,
+  };
+}
+
+export function useLocalAgentRuns(sessionId?: string): {
+  runs: readonly LocalAgentRunSnapshot[];
+  loading: boolean;
+  error?: string;
+  refresh: () => void;
+  cancelRun: (runId: string) => Promise<boolean>;
+} {
+  const channel = React.useMemo(() => getListChannel(sessionId), [sessionId]);
+  const snapshot = React.useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
+
+  const cancelRun = React.useCallback(async (runId: string) => {
+    const ok = await cancelLocalAgentRun(runId);
+    if (ok) channel.refresh();
+    return ok;
+  }, [channel]);
+
+  return {
+    runs: snapshot.runs,
+    loading: snapshot.loading,
+    ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+    refresh: channel.refresh,
+    cancelRun,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Single-run full detail hook (SSE real-time stream + immediate 404 stop)
+// ---------------------------------------------------------------------------
+
+export interface LocalAgentRunDetailState {
+  run?: LocalAgentRunSnapshot;
+  loading: boolean;
+  notFound: boolean;
+  error?: string;
+}
+
+export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
+  refresh: () => void;
+  cancel: () => Promise<boolean>;
+  resume: (prompt: string) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
+} {
+  const [state, setState] = React.useState<LocalAgentRunDetailState>({
+    loading: Boolean(runId),
+    notFound: false,
+  });
+  const reconnectRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => {
+    if (!runId) {
+      setState({ loading: false, notFound: true });
+      return;
+    }
+    let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let controller: AbortController | undefined;
+    let consecutiveFailures = 0;
+
+    setState(prev => (prev.run?.runId === runId ? prev : { loading: true, notFound: false }));
+
+    const stopTimers = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+      if (controller) {
+        controller.abort();
+        controller = undefined;
+      }
+    };
+
+    const connect = async () => {
+      if (disposed) return;
+      stopTimers();
+      const ctrl = new AbortController();
+      controller = ctrl;
+
+      let sawNotFound = false;
+      const outcome = await consumeLocalAgentSse({ runId }, ctrl.signal, {
+        onNotFound: () => {
+          sawNotFound = true;
+          if (disposed) return;
+          // Confirmed 404: clear any cached snapshot and stop retrying immediately.
+          setState({ loading: false, notFound: true });
+        },
+        onEvent: (event, data) => {
+          if (disposed) return;
+          if (event === 'not_found') {
+            sawNotFound = true;
+            setState({ loading: false, notFound: true });
+            ctrl.abort();
+            return;
+          }
+          if ((event === 'snapshot' || event === 'update') && data && typeof data === 'object') {
+            const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
+            if (nextRun) {
+              consecutiveFailures = 0;
+              setState({ run: nextRun, loading: false, notFound: false });
+            }
+          }
+        },
+      });
+
+      if (disposed || sawNotFound || outcome === 'not_found') return;
+
+      // Fallback single fetch on disconnect; if 404 stop cleanly, else reconnect SSE.
+      const res = await fetchLocalAgentRunDetail(runId);
+      if (disposed) return;
+      if (res.notFound) {
+        setState({ loading: false, notFound: true });
+        return;
+      }
+      if (res.run) {
+        setState({ run: res.run, loading: false, notFound: false });
+      } else if (res.error) {
+        const errText = res.error;
+        setState(prev => ({
+          ...(prev.run ? { run: prev.run } : {}),
+          loading: false,
+          notFound: false,
+          error: errText,
+        }));
+      }
+
+      consecutiveFailures = outcome === 'error' ? consecutiveFailures + 1 : 0;
+      const delayMs = Math.min(6_000, 900 * Math.pow(1.5, Math.min(consecutiveFailures, 5)));
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void connect();
+      }, delayMs);
+    };
+
+    reconnectRef.current = () => {
+      void fetchLocalAgentRunDetail(runId).then(res => {
+        if (disposed) return;
+        if (res.notFound) {
+          stopTimers();
+          setState({ loading: false, notFound: true });
+          return;
+        }
+        if (res.run) {
+          setState({ run: res.run, loading: false, notFound: false });
+        }
+      });
+    };
+
+    void connect();
+    return () => {
+      disposed = true;
+      reconnectRef.current = null;
+      stopTimers();
+    };
+  }, [runId]);
+
+  const refresh = React.useCallback(() => {
+    reconnectRef.current?.();
+  }, []);
+
+  const cancel = React.useCallback(async () => {
+    if (!runId) return false;
+    const ok = await cancelLocalAgentRun(runId);
+    if (ok) reconnectRef.current?.();
+    return ok;
+  }, [runId]);
+
+  const resume = React.useCallback(async (prompt: string) => {
+    if (!runId) return { ok: false as const, error: 'missing_run_id' };
+    const result = await resumeLocalAgentRun(runId, prompt);
+    if (result.ok) reconnectRef.current?.();
+    return result;
+  }, [runId]);
+
+  return {
+    ...state,
+    refresh,
+    cancel,
+    resume,
+  };
+}

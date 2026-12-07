@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "团队任务路由",
-    "description": "打开配置可预览不同任务的选模结果、浏览模型能力库，并设置质量、成本与速度偏好。智能路由默认关闭；启用前会预览影响，旧固定规则可恢复。浏览不调用模型，也不授予权限。",
+    "description": "按任务交付物自动为 DSH 原生子助手、Agent Teams 与本机 CLI Agent（Codex / AGY）选模与协作：支持 13 类内置分工与自定义扩展、公开基准驱动的智能选模与可选 API 裁判，v2.4.0 重磅新增本机 Agent 自动探活、SSE 实时会话观测、右侧栏多轮追问续聊、重启持久化，以及自动 Git Worktree 隔离编辑与 Diff/合并闭环。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
