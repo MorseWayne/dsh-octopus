@@ -1,7 +1,7 @@
 {
   "name": "dsh-team-router",
-  "version": "3.2.0",
-  "description": "Task-category model routing, evidence-backed smart selection, and local CLI agent orchestration (Codex / AGY) with live SSE viewer, multi-turn resume, and Git worktree diff/merge for DeepSeek Harness.",
+  "version": "3.3.0",
+  "description": "Task-based DSH routing with dirty-workspace Git worktrees, an authenticated plugin/MCP capability bridge, structured Codex/AGY protocols, and evidence-backed smart model selection.",
   "keywords": [
     "dsh-plugin",
     "dsh",

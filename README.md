@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.2.0-547DAE?style=flat-square" alt="Version 3.2.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square" alt="Version 3.3.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -15,7 +15,7 @@
 
 <p>
   <strong>Unified task-category routing for DeepSeek Harness (DSH) native subagents, Agent Teams, and local CLI agents (Codex / AGY).</strong><br />
-  Use a visual specialist for UI work, a deep reasoner for tricky bugs, and delegate heavy tasks to local Codex / AGY with live SSE streaming, multi-turn follow-ups, and Git worktree Diff/Merge—all inside one session.
+  v3.3.0 makes dirty workspaces safe to isolate, lends DSH skills and MCP capabilities to local agents for one turn, and connects routing, live collaboration, and review through native structured protocols.
 </p>
 
 <p>
@@ -34,87 +34,93 @@
 
 ## 💡 Why `dsh-team-router`?
 
-Different model providers and local CLI subscriptions shine at different jobs, yet manually switching sessions, copy-pasting terminal output, or juggling subagent allowlists breaks your flow. `dsh-team-router` turns **"which model or local agent should handle this task?"** into a clean, observable, and reversible workflow:
+Different model providers and local CLI subscriptions shine at different jobs. The daily friction is usually elsewhere: context gets lost at handoff, a dirty checkout is invisible to a fresh worktree, permissions are configured twice, and a finished change is hard to review safely. `dsh-team-router` puts deliverable-based routing, temporary host capabilities, live observation, and reversible merge control in the same DSH session.
 
-| Before | With `dsh-team-router` |
+| Common friction | The v3.3.0 answer |
 |---|---|
-| One model does everything—UI polish, debugging, docs, and architecture | **Route by deliverable**: each task automatically matches its specialist model or local agent |
-| Using local Codex / AGY subscriptions means jumping to another terminal, copy-pasting results, and worrying about dirtying your main branch | **Native inside DSH**: auto-discovery, live SSE thinking & tool logs, right-sidebar follow-ups, and **isolated Git worktree editing with Unified Diff & one-click Merge** |
-| Switching subagent models requires manual allowlist updates in system settings | **Save-to-grant**: saving candidates in the plugin automatically syncs DSH subagent grants |
-| Too many categories bloat prompts and confuse the lead model | **Same-model grouping** compacts prompts automatically, with optional **strict validation** to block drift |
-| Fixed categories do not fit domain-specific workflows | **Up to 8 custom categories**, plus 4 built-in scenario templates ready in one click |
+| The checkout already has staged, unstaged, or untracked work, while a normal worktree starts at `HEAD` | **Dirty-workspace baseline sync**: capture the existing workspace inside the isolated branch as `baselineCommit`, then show and merge only the agent's delta |
+| Codex / AGY need a second configuration for skills, memory, and external MCP | **Per-turn capability bridge**: lend selected DSH capabilities through an authenticated loopback MCP gateway, then tear it down |
+| CLI text wrappers make system rules, resume, steering, and sandbox policy fragile | **Structured dual protocol**: Codex uses `app-server` JSON-RPC and AGY uses `agy acp`, each through its native control surface |
 
-### ✨ Highlights
+## 🆕 v3.3.0 Release Spotlight
 
-- **🆕 Native Local CLI Agent Orchestration (Codex / AGY)**: Live CLI, model & **quota/rate-limit discovery** with automatic quota-aware routing; right-sidebar **SSE live viewer** with **automatic step folding**, **changed-files summary**, **queued follow-ups & mid-run steering**, **per-turn model/effort switching**, **one-click cross-agent handoff**, and **background unread/chime alerts**; **`worktree: true` isolated Git worktrees** with automatic `.worktreeinclude` / shared-directory setup, **line-anchored Diff annotations**, **Merge/Squash** commits, and one-click agent conflict resolution.
-- **Evidence-Backed Smart Selection + Optional API Reviewer**: Maintain a per-channel candidate pool ranked by public benchmarks, documented capabilities, and task constraints; browse specs offline in the **Model capability atlas**; optionally attach an independent API reviewer.
-- **13 Built-In Categories + Up to 8 Custom Categories**: Four work groups (Product & Engineering, Quality & Delivery, Analysis & Communication, General & Fallback), one-click **All 13 / Compact 7** toggle, and 4 starter templates.
-- **3 Delegation Modes + Strict Validation + Structured Receipts**: Switch effortlessly between **Passive**, **Specialist-first**, and **Orchestrator**; structured dispatch receipts and Agent Teams `taskId` coordination prevent duplicate dispatches.
-- **Safe Defaults Out of the Box**: Starts with primary-model inheritance, Passive mode, and Smart routing off. Local agents default to **DSH subagents first** and **read-only mode** so nothing mutates your workspace without explicit intent.
+### 1. Dirty-workspace isolation that preserves the real starting point
 
----
+Delegation usually happens mid-iteration, not after a ceremonial clean commit. The main checkout may contain staged and unstaged edits, newly created files, deletions, mode changes, symlinks, binaries, or paths with spaces and Unicode. A standard `git worktree` branches from `HEAD` and leaves that context behind, so the local agent starts blind and its result is difficult to merge back into the still-dirty workspace.
+
+When v3.3.0 creates `team-router/<runId>`, it first scans the repository with read-only Git queries and then records the current scene as an internal `baselineCommit` inside the isolated branch. The snapshot covers tracked staged/unstaged changes, additions and deletions, executable permissions, symlinks, binary files, path edge cases, force-added ignored files, file↔directory transitions, and non-ignored untracked files. The main repository's `.git/index` is not rewritten; the relevant read queries use `--no-optional-locks`. Only after the baseline is committed does the manager link `sharedDirs` and copy `.worktreeinclude` secrets or run `setupCommand`. Submodules, embedded `.git` repositories, and files over the 256 MiB copy budget are skipped with UI warnings, while the sidebar reports **`{count} uncommitted files synced`**.
+
+That baseline creates three practical differences:
+
+- **Pure agent-only Diff**: the UI compares against `baselineCommit` and parses `-z` output safely, so it shows exactly what the agent changed—not the user's pre-existing pile of edits.
+- **Merge into a dirty checkout**: the manager emits a binary-capable `baselineCommit..agentHead` delta and runs `git apply --check --binary` first. If the main checkout is still uncommitted, only the agent delta is written back; the main index and the user's unfinished work are left alone.
+- **Merge after the main checkout moved on**: if the user committed or stashed meanwhile, the delta applies and commits onto the current `HEAD`. It does not resurrect stashed files or turn previously untracked files into false `add/add` conflicts. If concurrent edits conflict, the merge stops before applying the delta and preserves the isolated worktree intact.
+
+The worktree is therefore more than a temporary branch: it separates the user's baseline from the agent's contribution. Review, annotations, and merge operate on the contribution only, even when delegation starts in the middle of an untidy working session.
+
+### 2. A per-run DSH capability bridge with runtime plugin/MCP clustering
+
+Users have already configured skills, Mnemon memory, web/image readers, and external MCP servers in DSH. Recreating those settings for every local CLI wastes time and creates a second permission surface. For each local-agent turn, v3.3.0 starts an MCP gateway on `127.0.0.1` with an ephemeral random port and a 32-byte Bearer token (256-bit). Codex connects through the automatic Stdio MCP proxy; AGY uses HTTP MCP when advertised and the same Stdio fallback otherwise. At turn end, the server, active calls, and token are disposed together.
+
+The selection UI is not a static tool bundle. It keeps only two universal built-in presets at the top—**DSH Skills** and **Built-in Web/Image Readers**—then discovers and groups the rest from the live DSH runtime:
+
+- **DSH Built-in Extensions**: host tools actually provided by DSH;
+- **Each installed DSH plugin**: the plugin's own `locale/{zh,en}.json` and `package.json` title/description supply its label, such as `dsh-mnemon`, `dsh-timeline`, Feishu, or Notion; uninstalled plugins never appear;
+- **Each connected MCP server**: grouped by its real server name rather than an invented catch-all category.
+
+Every group supports **Add group / Remove group**, with expandable per-tool selection. Large groups fall back to `dsh_discover_tools` / `dsh_call_tool` on demand. Recursive delegation, duplicate local file/terminal tools, and Mnemon mutation or memory-write tools are hard-filtered. A separate toggle controls whether whitelisted extension tools are exposed to read-only `scout` / `code-review` runs. The result is a smallest-necessary, auditable capability grant for one turn—not a permanent second CLI configuration.
+
+### 3. Native structured Codex/AGY engines, plus Codex Fast 2x
+
+v3.3.0 keeps routing policy out of the user's first prompt and delivers it through each CLI's protocol layer:
+
+- **Codex `app-server` JSON-RPC 2.0**: DSH rules arrive as native `developerInstructions`; threads support `thread/resume`; an active turn can receive `turn/steer` or `turn/interrupt`; every turn declares a `read-only` or `workspace-write` sandbox. Codex Fast Mode is configured with `codex.fastMode` (the `service_tier: "priority"` setting is sent to app-server as `serviceTier: "priority"`) and can be overridden per call with `fast: true/false`. For models that advertise it, that is the **Fast 2x priority tier**; otherwise the engine degrades cleanly.
+- **AGY `agy acp` persistent protocol**: system rules use `_meta.antigravity.systemPrompt.append` when available; native `session/resume` / `session/load` provide multi-turn recovery; `session/request_permission` evaluates paths, commands, MCP origin, and write policy one request at a time. Read-only `scout` / `code-review` runs can approve permitted bridge MCP calls while rejecting out-of-scope writes and dangerous operations, with a resilient history fallback when the protocol cannot resume directly.
+
+The two channels share DSH routing and live observability without pretending their protocols are identical. System delivery, resume, steering, cancellation, sandboxing, and permissions stay native to Codex or AGY, which makes state and failure modes easier to explain when a CLI or capability connection changes.
 
 <a id="local-cli-agents"></a>
 
-## Local CLI agents: Codex and AGY
+## Local CLI agents: observability and collaboration
 
-Many developers already subscribe to local **Codex CLI** or **Antigravity (`agy`)**. Starting in **v2.4.0**, `dsh-team-router` brings them into DSH as first-class teammates—sharing your routing preferences, streaming live progress into the UI, supporting multi-turn follow-ups, and isolating code edits in Git worktrees so you always review the diff before merging.
+The three optimizations above fix the workspace, capability, and protocol boundaries. A compact collaboration loop makes them useful every day:
 
-### 1. Zero-Config Discovery, Quota Awareness & Unified Smart Selection
-- **Live probing & quota tracking**: Open the **Local agents** tab in Settings (or invoke `local_agent_status`) to automatically detect local `codex` and `agy` binaries, versions, sign-in state, live models/efforts, and current **subscription quota / rate limits** (`codex` rate limits + credits balance; `agy -p /usage`), with automatic `AGY_CLI_DISABLE_AUTO_UPDATE=true` stability protection. When auto-selecting across multiple ready local agents, tight or exhausted quota is automatically deprioritized while explicit user requests are always honored.
-- **Two channel priorities**:
-  - **`dsh-first` (default)**: Unnamed delegations stay on DSH subagents; local Codex / AGY runs only when explicitly named in chat.
-  - **`local-first`**: Unnamed new delegations automatically prefer ready local Codex / AGY (ideal for read-only reviews, debugging investigations, and scouting). Direct workspace edits stay on DSH while read-only mode is active unless `worktree: true` is used.
-- **Shared preferences & incremental exceptions**: Automatically reuses your quality/cost/speed preference and optional API reviewer from **Model routing**. Need a fixed model for a specific agent or category? Add an incremental exception rule:
-  > Precedence: **one-time chat request > category exception > agent-wide exception > automatic capability ranking**
+- **Zero-config discovery and quota awareness**: detect Codex / AGY paths, versions, sign-in state, live models/efforts, and quota/rate limits; automatic selection avoids tight or exhausted CLIs while explicit user requests win.
+- **Background execution without DSH Job clutter**: `local_agent_delegate` returns `{ status: "background", runId, turn }` by default. Stall notices are non-destructive; use `local_agent_result` for paged results and `local_agent_cancel` to stop one turn precisely.
+- **Right-sidebar SSE viewer**: chat cards, the Session Panel, and the sidebar share live state. Intermediate steps fold automatically; completion unread badges and an optional chime keep long work visible. Follow-ups can queue or steer immediately, switch model/effort, resume, or hand off to another local agent.
+- **Reviewable environments and persistence**: `.worktreeinclude`, `sharedDirs`, and `setupCommand` prepare isolated environments; line-level Diff notes can be sent back in one revision. Run snapshots are atomically persisted, history returns after a DSH restart, and in-flight runs settle as `killed` instead of leaving zombies.
 
-### 2. Full-Pipeline Live SSE Observability
-Every `local_agent_delegate` run is visible across DSH Web in real time:
-- **Native chat tool cards**: Display the chosen CLI, model & reasoning effort, category, read-only/worktree policy, reviewer badge, and live phase—with a one-click **Watch live ↗ / Open session ↗** button.
-- **Session Panel "Local Agents" section**: Tracks running and recent runs for the current session with progress counts, `wt` worktree tags, **unread completion badges** (plus an optional subtle completion chime toggle), and a one-click **Stop** button (Unix process-group termination that cleanly stops descendant processes).
-- **Right-sidebar live session view (SSE)**: Powered by `GET /api/team-router/local-agents/runs/stream` using **Server-Sent Events** (with automatic reconnect backoff and snapshot fallback), streaming collapsible thinking blocks, tool commands (`CMD`), inputs/outputs (`IN` / `OUT`), Markdown responses, duration, and token totals. Settled runs of 2+ intermediate steps automatically fold into a compact summary row, with a changed-files summary strip at the end of worktree runs.
-- **Plugin-managed background runs (default)**: `local_agent_delegate` runs in the background by default and returns `{ status: "background", runId, turn }` immediately without creating a DSH Background Job (explicit `run_in_background: false` waits synchronously and auto-detaches to background after 90s to avoid MCP timeouts). When a turn finishes—or goes silent past the stall threshold (3 min model wait / 5 min quiet tool)—the main session receives a non-destructive notice; use `local_agent_result({ run_id, turn, offset? })` to re-read retained turn results (long results paginate at up to ~12 Ki UTF-16 units per page via `nextOffset`), or `local_agent_cancel({ run_id, turn })` to stop a specific turn without accidentally killing a newer round.
+### Tool and configuration reference
 
-### 3. Multi-Turn Follow-Ups, Queue & Steer, Cross-Agent Handoff & Persistence
-- **Multi-turn resume with model switching**: Native support for `codex exec resume <threadId>` and `agy --resume <conversation_id>`, with per-turn model & reasoning effort selectors in the right sidebar (`Enter` to send, `Shift+Enter` for newline; manual follow-ups do not wake the main session), or programmatic resume via `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })`.
-- **Queue follow-ups & mid-run steering**: While an agent is running, type the next instruction to **Queue** it (`Enter`, auto-drains on completion and auto-pauses on failure) or **Steer now** (`Ctrl/Cmd+Enter`) to stop the current turn and redirect immediately.
-- **One-click cross-agent handoff**: Hand off any settled run to another local agent (e.g. AGY investigation → Codex implementation) with an automatic findings summary and optional transfer of the active isolated worktree.
-- **Survives DSH restarts**: Bounded run snapshots and transcript previews are atomically written via temp-file rename to `~/.dsh/storages/team-router/local-agent-runs.json`. After a DSH restart, historical sessions reload automatically and any interrupted live runs settle safely as `killed` (`Interrupted by DSH restart`). Historical turn results can be re-read via `local_agent_result` once persisted to disk (the result store retains up to the latest 32 finished turns per run and targets 40 runs globally, never evicting active work; previously finished legacy runs remain viewable).
-
-### 4. Isolated Git Worktree Editing + Annotated Diff / Merge Loop
-Local agents run **read-only by default (`allowWrite: false`)** (or configure three-tier **File write policy**: `read-only`, `worktree`, or `workspace-write`). When Codex or AGY runs in an isolated worktree:
-1. **Isolated branch & automatic environment prep**: Creates a dedicated `team-router/<runId>` branch and worktree, automatically copies gitignored local files listed in `.worktreeinclude` (such as `.env`), symlinks configured **shared ignored directories** (e.g. `node_modules`, `.cache`), and optionally runs a configured **worktree setup command**—while keeping all ignored/linked items out of diffs and commits.
-2. **Line-anchored Diff annotations**: Click **View Diff** to inspect tracked and untracked changes with line numbers and per-file filtering. Click any diff line to leave inline review notes, then click **Send N notes to agent** to batch all file/line/code notes into a single revision follow-up.
-3. **Merge / Squash, conflict protection & Discard**:
-   - **Merge to main branch**: Choose **Merge commit** or **Squash commit** with an optional custom commit message. If a conflict occurs, the main working tree is rolled back cleanly (`git merge --abort` / `git reset --merge`), the isolated branch is preserved, and a one-click **Let agent resolve conflicts** button lets the agent resolve conflicts inside the worktree.
-   - **Discard changes**: Cleanly unlinks shared symlinks and removes the isolated branch and temporary worktree directory.
-
-### Tool & Configuration Reference
-
-| Tool | Key Arguments | Purpose |
+| Tool | Key arguments | Purpose |
 |---|---|---|
-| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | Delegate a task to a local CLI agent (or continue via `resume_run_id`); runs in the background by default and returns `{ status: "background", runId, turn }` without using DSH jobs |
-| `local_agent_result` | `run_id`, `turn`, `offset?` | Re-read a persisted local agent turn result (supports optional `offset` pagination, up to ~12 Ki UTF-16 units per page; pass returned `nextOffset` as `offset` to continue) |
-| `local_agent_cancel` | `run_id`, `turn` | Stop a specific running local agent turn without accidentally cancelling another turn |
-| `local_agent_status` | `refresh?` (`boolean`) | Probe and return local Codex / AGY paths, sign-in status, live models, and active settings |
+| `local_agent_delegate` | `prompt`, `description`, `category`, `agent?`, `model?`, `effort?`, `fast?`, `worktree?`, `resume_run_id?`, `run_in_background?`, `cwd?` | Delegate or resume Codex / AGY; background by default, with one-time Codex Fast override and isolated worktree edits |
+| `local_agent_result` | `run_id`, `turn`, `offset?` | Read a retained turn with pagination |
+| `local_agent_cancel` | `run_id`, `turn` | Stop only the specified turn |
+| `local_agent_status` | `refresh?` | Inspect CLIs, models, quota, and active policy |
 
-> **Optional top-level execution settings (`localAgentExecution`)**: Alongside `routing`, the plugin accepts optional top-level `localAgentExecution.maxConcurrentPerSession` (default `10`) and `localAgentExecution.wakeOnResult` (default `true`; set to `false` to enqueue completion notices into the main session's inbox without proactively waking it). On a persistence failure, the result stays readable in the current process with a warning; it may not survive a restart.
+Configure the Codex Fast default and the capability bridge together under `routing.localAgents`. `allowedTools` should contain tool names discovered from the live runtime:
 
 <details>
-<summary><strong>V3 Config Example: <code>routing.localAgents</code> (click to expand)</strong></summary>
+<summary><strong>V3 config: local agents, Fast Mode, and hostCapabilities</strong></summary>
 
 ```json
 {
   "localAgents": {
-    "priority": "local-first",
+    "priority": "dsh-first",
     "agents": {
-      "codex": { "enabled": true },
+      "codex": { "enabled": true, "fastMode": true },
       "agy": { "enabled": true }
     },
-    "exceptions": [
-      { "agent": "codex", "scope": "code-review", "model": "gpt-5.4", "effort": "high" }
-    ],
-    "allowWrite": false,
+    "hostCapabilities": {
+      "enabled": true,
+      "mnemonReadOnly": true,
+      "skills": true,
+      "readOnlyHelpers": true,
+      "allowedTools": ["mcp__example__read"],
+      "allowWhitelistInReadOnly": false
+    },
+    "writePolicy": "read-only",
     "timeoutSeconds": 600
   }
 }
@@ -122,111 +128,65 @@ Local agents run **read-only by default (`allowWrite: false`)** (or configure th
 
 </details>
 
-> [!NOTE]
-> **Local Agent Boundaries**
-> - **Agent Teams board tasks (`taskId`) and conversation forks (`subagent_fork`) always stay on native DSH subagents.**
-> - Local agents automatically pause while legacy strict required review (`routing.reviewed.mode: required`) is active in Model routing.
-> - Explicit user requests naming Codex, AGY, DSH subagents, or a specific model always take top priority.
+> `allowWhitelistInReadOnly` independently controls extra whitelist tools in read-only `scout` / `code-review`; built-in read-only presets and unsafe-tool filtering remain enforced by the plugin.
 
----
+> [!NOTE]
+> **Local agent boundaries**
+> - Agent Teams board tasks (`taskId`) and conversation forks (`subagent_fork`) always stay on native DSH subagents.
+> - Local agents pause while legacy required review (`routing.reviewed.mode: required`) is active.
+> - Explicit requests naming Codex, AGY, DSH subagents, or a specific model always take priority.
 
 ## Fixed Rules, Smart Selection, and Legacy Required Review
 
-**Fixed rules remain the default.** Switch between **Fixed rules** and **Smart selection** under **Model routing (DSH subagents)** and save your draft. Smart selection (`routing.smart.mode: best-effort`) only picks models for new delegations initiated through `smart_subagent`—it never switches the lead model, never hijacks other delegation entry points, and does not affect existing subagent `send_message` continuations. Your fixed bindings and candidate settings are preserved when switching back. Fixed-rule **strict validation** only checks whether native `subagent` calls match your active bindings; it is not a toggle for Smart selection or the API reviewer.
+**Fixed rules remain the default.** Switch between Fixed rules and Smart selection under Model routing. Smart selection (`routing.smart.mode: best-effort`) only serves new `smart_subagent` delegations; it never changes the lead model or takes over existing subagent continuations.
 
-### Configuring Smart Selection
-
-1. **Curate your candidate pool** by **DSH provider and model ID**. Identical model names from different providers stay distinct. Newly added models automatically expose all eligible live reasoning efforts declared by the catalog; legacy pinned efforts remain intact unless explicitly switched to all efforts. Enabling Smart selection with no selected models starts as an **explicit empty pool**—it never silently falls back to a built-in list or the full catalog.
-2. **API reviewer is optional.** Without a reviewer, local capability ranking nominates the top eligible candidate directly with zero extra calls. To enable independent review, select a separate API route from the catalog and accept the data/cost disclosure. Once configured, at most one review call runs when eligible candidates exist; the reviewer may approve, pick another eligible candidate, or decline. If it declines, times out, returns invalid output, or is unavailable, **no dispatch occurs**—the plugin never bypasses review or silently switches channels/efforts.
-3. **Saving candidates grants subagent access.** Checking and saving a candidate automatically grants that `(provider, model)` pair to DSH subagents in the active profile. Unchecking removes it from the pool without revoking existing system grants. Changing preferences or the reviewer alone does not grant candidates. Open sessions pick up updated grants on their next selection.
-
-Candidates must satisfy the intersection of your selected pool, live session grants, live catalog capabilities/efforts, task requirements, and the [evidence rules](docs/model-evidence.zh-CN.md). When comparable public benchmarks exist, candidates are ranked by benchmark fit; when measurements are absent, explicitly mapped product specs and task fit provide qualitative evidence without fabricating scores. The **Preview** action runs locally on your draft without calling any model or incurring charges, and does not prove live session authorization. If no eligible candidate exists, dispatch stops cleanly without calling a reviewer or falling back to another entry point.
-
-**Runtime boundaries:** Managed dispatch requires a verified native DSH `0.2.3-alpha.4` execution chain. Normal root sessions require an admitted, unshadowed native model-selecting `subagent` tool; Team Leads use the plugin's managed Team dispatch path. Both require verified `NativeToolRegistry` and `spawn` backends—tool-environment-wrapped registries are not supported in this version. Mixed ACP profiles or busy sibling sessions do not block saving Smart selection, though saving does not guarantee every root session has the required tools; internal subagents spawned inside external bridges are not governed by this pool. When submission status is unconfirmed, inspect existing subagents first rather than blindly replaying.
-
-**One-shot override (`requestedTarget`)**: Users can request a specific `(provider, model, reasoningEffort)` for a single `smart_subagent` call. It applies only to that invocation, must already belong to the task's eligible set, requires host confirmation, and still passes through the configured reviewer if present—without altering your saved pool or fixed rules.
-
-### Legacy Required Review
-
-Existing `routing.reviewed.mode: required` configurations continue to run on `reviewed_subagent` and are **never auto-migrated**. This legacy mode enforces profile-wide host bypass guards checking the primary model, reviewer, full provider set, and idle root sessions. Switching away warns you before saving and does not carry over legacy reviewer consent. `smart` and `reviewed` are mutually exclusive.
-
-**Raw V3 config snippet** (inside `routing`, starting with an empty pool and no reviewer):
-
-```json
-{"smart":{"mode":"best-effort"},"candidatePool":[]}
-```
-
-To return to Fixed rules manually, remove `smart` (or `reviewed`) while keeping your category bindings. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
-
----
+- Curate candidates by DSH provider and model ID. A candidate must satisfy current grants, live catalog efforts, task constraints, and evidence rules. Comparable benchmarks lead when available; otherwise use documented product capabilities and task fit without inventing scores.
+- An API reviewer is optional. Without one, local evidence ranking nominates directly. With one, at most one review runs; decline, timeout, invalid output, or unavailability means **no dispatch**, never a silent channel or effort fallback.
+- Saving candidates syncs DSH subagent grants; unchecking does not revoke existing system grants. Preview is local, free, and not proof that a live session has the required tools.
+- Existing `routing.reviewed.mode: required` configurations are not auto-migrated. They keep using `reviewed_subagent`, are mutually exclusive with `smart`, and warn before a switch ends the legacy guarantee.
 
 ## 🚀 Quick Start in 3 Steps
 
-### Step 1: Install or Upgrade the Plugin
+### Step 1: Install or upgrade
 
-**DSH Web (Recommended)**
-1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.2.0`, then install and enable it.
-2. If DSH requests a restart, restart it and refresh the browser tab.
+**DSH Web (recommended)**: go to **Plugins → Add plugin**, enter `dsh-team-router@3.3.0`, install and enable it. Restart DSH and refresh if requested.
 
-**CLI Install** (replace `web` if you use another profile):
+**CLI** (replace `web` with another profile when needed):
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.2.0
+dsh plugin --profile web add dsh-team-router@3.3.0
 ```
 
-> Open **Plugins → Team task routing → Configure** or **Settings → Team task routing**. Three tabs appear at the top: **Model routing (DSH subagents)**, **Local agents**, and **Model capability atlas**.
+Open **Plugins → Team task routing → Configure** or **Settings → Team task routing** to see Model routing, Local agents, and Model capability atlas.
 
-### Step 2: Choose Routing Mode & Local Agent Channel
+### Step 2: Choose routing and local-agent policy
 
-1. **Model routing**: Keep **Fixed rules** for explicit category-to-model bindings, or switch to **Smart selection** and pick candidates (API reviewer optional). Test your draft anytime with **Preview**.
-2. **Local agents**: Switch to the **Local agents** tab to verify auto-detected Codex / AGY status and live models. Choose **DSH subagents first** or **Local CLI agents first**, add optional model exception rules, and keep read-only mode on (using `worktree: true` on demand for safe code edits).
-3. **Save**: Confirm and save your draft.
+1. Keep Fixed rules, or curate a candidate pool for Smart selection; add an independent reviewer only when needed.
+2. Confirm Codex / AGY discovery in Local agents. Keep read-only as the default and pass `worktree: true` when an agent should edit code safely.
+3. Enable Skills and Web/Image Readers in the capability bridge, then add extra tools by their live plugin/MCP groups and save.
 
-> If legacy candidates are missing DSH grants, click **Sync model grants** directly in Settings. If a provider is not yet connected, connect the provider first.
+### Step 3: Collaborate in any session
 
-### Step 3: Collaborate Naturally in Any Session
-
-- Fixed rules run via native model-selecting `subagent` (or Team fallback); Smart selection runs via `smart_subagent`; local CLI tasks run via `local_agent_delegate`—click any tool card or Session Panel item to stream live output, follow up, or review and merge a Worktree diff in the right sidebar.
+Fixed rules use native `subagent` or the Team fallback, Smart selection uses `smart_subagent`, and local tasks use `local_agent_delegate`. Open any tool card or Session Panel item to stream, resume, annotate, and merge.
 
 > [!IMPORTANT]
-> **Compatibility & Upgrade Notes**
-> - **Breaking change in 3.0.0:** New local background runs return `runId` and `turn`, not `jobId`. Replace `job_output(jobId)` and `job_kill(jobId)` for those runs with `local_agent_result({ run_id: runId, turn })` and `local_agent_cancel({ run_id: runId, turn })`. Existing V3 routing settings need no migration. Ordinary DSH jobs and historical job records are unchanged.
-> - **Smooth upgrade from 2.3.x → 2.4.0**: Existing V3 `routing` configs require zero migration. When `localAgents` is omitted, safe defaults apply automatically (`dsh-first`, Codex & AGY discovery enabled, read-only, 600s timeout).
-> - **Host target**: Built for DSH **`0.2.3-alpha.4`** on **Node.js 24+** (using host-shared React 19 in Web). Legacy V1/V2 configurations are no longer migrated.
-
-> [!NOTE]
-> **Scope**: `dsh-team-router` coordinates DSH native subagents, Agent Teams, and managed local Codex / AGY executions invoked through `local_agent_delegate`. It does not intercept external IDEs (such as Cursor) or internal delegation loops inside third-party bridges.
-
----
+> **Upgrade notes**
+> - Since v3.0.0, new local background runs use `runId` + `turn`, not `jobId`; use `local_agent_result` / `local_agent_cancel` to read and stop them.
+> - Existing V3 routing config upgrades to v3.3.0 without migration. Omitting `localAgents` keeps the safe defaults: DSH-first, Codex and AGY discovery, read-only, and a 600-second timeout.
+> - The host target is DSH **`0.2.3-alpha.4`** on Node.js 24+; legacy V1/V2 configuration is not migrated.
 
 ## 🔀 How It Works
 
-The plugin follows a simple rule: **give the lead clear deliverable-based guidance without silently overriding tool calls**, driven by a single immutable active registry:
+The plugin gives the lead clear deliverable-based guidance without silently overriding tool calls. One active category registry drives native DSH dispatch, Smart selection, and local agents:
 
 <p align="center">
   <img src="docs/images/routing-flow.en.svg" alt="dsh-team-router routing workflow" width="100%" />
 </p>
 
-- **Direct in DSH Web**: Official presets ship with native model-selecting `subagent` enabled, so cross-provider routing works without turning on Agent Teams. Mixed work defaults to one best-fit specialist end to end and splits only when interfaces are clean and independently verifiable.
-- **Weigh delegation before spawning**: If the answer is right in front of the lead, handle it directly. Delegate only when specialist capability, independent review, or parallel verifiable work beats handoff overhead.
-- **Reuse existing owners on follow-ups**: Continue DSH subagents with `send_message` and local agents via `resume_run_id` or the right-sidebar follow-up box rather than spawning redundant workers.
-- **Clean phase handoffs**: When an investigation phase accumulates huge logs but conclusions and acceptance criteria are clear, hand a concise brief to a fresh implementer instead of forking noisy history—only after verifying no in-flight edits remain.
-- **Concise handoffs**: Report conclusions, key evidence, and open gaps first; report only deltas on follow-ups, never dropping failures, blockers, or side effects.
-- **Same-model grouping & reminder deduplication**: Fixed-rule proactive reminders group categories sharing the exact `(provider, model, reasoningEffort)` tuple and refresh only when changed or every 6 user turns.
-- **Optional strict validation (`strict: true`)**: Blocks native `subagent` calls that deviate from active fixed rules; exits cleanly if all categories are disabled.
-
-### Reading Managed Dispatch Receipts
-
-| Receipt | Next Step |
-|---|---|
-| `accepted` | Continue other independent work or end the turn to wait for completion. **Accepted does not mean verified.** |
-| `not_started` | Inspect the reason (existing owner, unmet dependency, grant or selection refusal). Never bypass via another tool. |
-| `unconfirmed` | Check existing subagents, messages, and workspace changes; keep status unknown instead of duplicating work. |
-| `accepted_with_error` | Inspect the referenced execution rather than spawning a second worker blindly. |
-
-When coordinating on an **Agent Teams board**, pass the board `taskId` (e.g. `task-3`) to the active managed tool and check ownership or execution attempts with `team_route_status({ taskId: "task-3" })` or `executionId`. Routing checks complement—but do not replace—workspace coordination or lead verification.
-
----
+- Decide whether delegation is worth the handoff before selecting an owner; specialist capability, independent review, or parallel verification should pay for the transfer.
+- Reuse the existing owner for follow-ups: `send_message` for DSH subagents, `resume_run_id` or the sidebar for local agents.
+- Fixed-rule reminders group the exact `(provider, model, reasoningEffort)` tuple; optional `strict: true` blocks native `subagent` calls that drift from fixed bindings.
+- Managed receipts—`accepted`, `not_started`, `unconfirmed`, and `accepted_with_error`—tell the lead what to inspect next. `accepted` means received, not verified; `unconfirmed` means check before replaying.
 
 ## 🧩 Task Taxonomy: 13 Built-In Categories + Custom Extensions
 
@@ -234,53 +194,16 @@ When coordinating on an **Agent Teams board**, pass the board `taskId` (e.g. `ta
   <img src="docs/images/categories-overview.en.svg" alt="13 built-in categories and 4 custom category templates" width="100%" />
 </p>
 
-> Uncustomized categories start collapsed in Settings to keep the interface clean.
+The settings page offers one-click **All 13 / Compact 7** switching and keeps uncustomized categories collapsed.
 
-### 1. Product & Engineering
-
-| Category ID | Focus & Acceptance Criteria | Compact 7 |
+| Work group | Built-in categories | Compact 7 |
 |---|---|:---:|
-| `visual-engineering` | Page layout, styling, animation, and verifiable visual/interactive quality | ✓ |
-| `frontend-engineering` | Client components, state management, caching, routing, and rendering performance | |
-| `backend-data` | Server APIs, persistence, transaction consistency, and data pipelines | |
-| `deep` | Cross-module end-to-end engineering delivery that cannot be cleanly split | ✓ |
+| Product & Engineering | `visual-engineering`, `frontend-engineering`, `backend-data`, `deep` | `visual-engineering`, `deep` |
+| Quality & Delivery | `debugging`, `code-review`, `verification-automation` | — |
+| Analysis & Communication | `ultrabrain`, `artistry`, `writing`, `scout` | `ultrabrain`, `artistry`, `writing` |
+| General & Fallback | `quick`, `unspecified` | `quick`, `unspecified` |
 
-### 2. Quality & Delivery
-
-| Category ID | Focus & Acceptance Criteria | Compact 7 |
-|---|---|:---:|
-| `debugging` | Reproduce failures, prove root cause with evidence, apply minimal fix & regression checks | |
-| `code-review` | Read-only review of changes with `path:line` risks, severity, and concrete evidence | |
-| `verification-automation` | Repeatable automated tests, CI, build, release, and rollback automation | |
-
-### 3. Analysis & Communication
-
-| Category ID | Focus & Acceptance Criteria | Compact 7 |
-|---|---|:---:|
-| `ultrabrain` | Hard architecture, algorithms, and multi-option trade-off reasoning | ✓ |
-| `artistry` | Distinct creative directions and conceptual exploration | ✓ |
-| `writing` | Reader-facing technical docs, guides, summaries, and structured prose | ✓ |
-| `scout` | Read-only cross-file call chains, environment configs, log errors, and doc citations with blind spots noted | |
-
-Read a single known file directly. Use `scout` only when broad unknowns make an independent evidence brief worthwhile; `scout` never edits files, runs mutating commands, or makes final architecture calls.
-
-### 4. General & Fallback (On-Demand Only)
-
-| Category ID | Focus & Acceptance Criteria | Compact 7 |
-|---|---|:---:|
-| `quick` | Small, well-defined, easy-to-verify edits or lookups | ✓ |
-| `unspecified` | Last-resort fallback when nothing above fits | ✓ |
-
-### ✨ Custom Categories (Up to 8)
-
-Add up to 8 custom categories in Settings by writing plain-language **"when to pick"** and **"when to avoid"** notes. IDs lock as `custom-...` on first save while display names stay editable; new categories start passive so you can verify accuracy first. Four one-click templates ship built in:
-
-- **`custom-evidence-check` — Evidence Check**: Cross-verify specific claims (e.g. API contracts) with supporting, contradicting, and unverified citations.
-- **`custom-security-audit` — Defensive Security Audit**: Identify risk locations, impact boundaries, evidence, and mitigations.
-- **`custom-data-eval` — Data & Model Evaluation**: Deliver experiment conclusions, confidence bounds, or evaluation metrics.
-- **`custom-safe-migration` — Safe Behavior Migration**: Cross-module refactors verified by behavior invariants, compatibility windows, and rollback plans.
-
----
+`scout` is read-only reconnaissance for call chains, configs, logs, and citations; read a known file directly and let the owning category make complex decisions. Add up to 8 custom categories; IDs lock as `custom-...` on first save. Four starter templates cover Evidence Check, Defensive Security Audit, Data & Model Evaluation, and Behavior-Preserving Migration.
 
 ## 🎚️ Choosing a Delegation Mode
 
@@ -288,34 +211,30 @@ Add up to 8 custom categories in Settings by writing plain-language **"when to p
   <img src="docs/images/delegation-modes.en.svg" alt="3 delegation modes: Passive, Specialist-first, Orchestrator" width="100%" />
 </p>
 
-- **Just trying it out** → Stay on **Passive (`passive`)** (default).
-- **Daily engineering driver** → Choose **Specialist-first (`specialist-first`)**: delegate substantive specialist work, answer quick questions directly.
-- **Large structured projects** → Choose **Orchestrator (`orchestrator`)**, optionally paired with **Strict validation (`strict`)**. The lead focuses on scoping, delegation, and verification without ever switching the lead's own model or enabling Teams automatically.
+- **Passive (`passive`)**: the default; delegate only when the handoff is clearly useful.
+- **Specialist-first (`specialist-first`)**: the daily engineering setting; delegate substantive specialist work and answer small questions directly.
+- **Orchestrator (`orchestrator`)**: for structured projects; the lead scopes, delegates, and verifies, optionally with `strict`, without switching its own model or enabling Teams automatically.
 
-> These three modes tune fixed-rule delegation guidance—not Smart selection or the API reviewer. Explicit user requests to answer or edit directly always win.
-
----
+These modes tune fixed-rule delegation guidance, not Smart selection or the API reviewer. Explicit user instructions to answer or edit directly always win.
 
 ## 🛠️ Development & References
 
-### Local Commands
+### Local commands
 
 ```bash
 npm ci --ignore-scripts            # Install locked dependencies
-npm run check                      # Typecheck + full test suite + client/server build
-node scripts/test-ui-settings.mjs  # Optional: offline Chromium UI flow verification via local DSH Web
+npm run check                      # Typecheck, test, and build
+node scripts/test-ui-settings.mjs  # Optional offline DSH Web settings flow
 npm pack --ignore-scripts          # Build an installable tarball
 ```
 
-### Three-Layer Architecture
+### Three-layer architecture
 
-Strict layering is enforced automatically by [layering.test.ts](test/layering.test.ts):
+- `src/core` — categories, routing policy, model evidence, and pure local-agent selection
+- `src/adapter/dsh` — DSH wiring, CLI discovery/execution/SSE, capability bridge, persistence, and Git Worktree
+- `src/ui` — settings, grant diagnostics, Local Agents panels, Diff review, and live session view
 
-- `src/core` — Host-independent category taxonomy, V3 routing policy, active registry, model evidence, and pure local-agent selection/snapshot logic
-- `src/adapter/dsh` — DSH runtime wiring, hooks, dynamic Team tools, local CLI discovery/executor/SSE tracker, disk persistence, and Git worktree manager
-- `src/ui` — DSH Web client plugin: settings editor, model picker, grant diagnostics, Local Agents panel, chat tool cards, Session Panel activity section, and right-sidebar SSE session/diff viewer
-
-### Related Docs
+### Related docs
 
 - [Chinese README (简体中文说明)](README.zh.md)
 - [V3 Config Example](examples/router.patch.yml)
@@ -326,11 +245,10 @@ Strict layering is enforced automatically by [layering.test.ts](test/layering.te
 - [MIT License](LICENSE)
 
 <details>
-<summary><strong>Maintainer Release & Multi-Host CI Policy (click to expand)</strong></summary>
+<summary><strong>Maintainer release & multi-host CI policy (click to expand)</strong></summary>
 
-- [GitHub Actions release workflow](.github/workflows/publish.yml) runs full verification on PRs and pushes to `main` without publishing.
-- CI builds once and installs the **exact packed tarball** into every DSH host version declared in `engines.dsh`, running the full compatibility suite before any release is allowed.
-- A daily [Host Canary workflow](.github/workflows/host-canary.yml) probes the latest DSH version on npm for early breakage warnings without blocking releases.
-- Pushing a stable `vX.Y.Z` tag on `main` whose version matches both `package.json` and `package-lock.json` publishes the verified tarball to npm `latest` via OIDC.
+- [GitHub Actions release workflow](.github/workflows/publish.yml) runs full verification on PRs and `main` pushes without publishing.
+- CI installs the same packed tarball into every DSH host version declared in `engines.dsh` and runs the compatibility suite.
+- A stable `vX.Y.Z` tag publishes to npm `latest` through OIDC only when the tag matches both `package.json` and `package-lock.json`.
 
 </details>

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Team task routing",
-    "description": "Task-based model routing, evidence-backed smart selection, and native local CLI agent orchestration (Codex / AGY) for DeepSeek Harness: 13 built-in + custom categories, optional API reviewer, live CLI discovery, SSE session viewer with right-sidebar follow-ups, restart persistence, and isolated Git worktree diff/merge workflow.",
+    "description": "v3.3.0 task-based DSH routing with dirty-workspace Git worktrees, an authenticated plugin/MCP capability bridge, structured Codex/AGY protocols with Codex Fast mode, and evidence-backed smart model selection.",
     "detail": "docs/DETAIL.md"
   }
 }

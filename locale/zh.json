@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "团队任务路由",
-    "description": "按任务交付物自动为 DSH 原生子助手、Agent Teams 与本机 CLI Agent（Codex / AGY）选模与协作：支持 13 类内置分工与自定义扩展、公开基准驱动的智能选模与可选 API 裁判，v2.4.0 重磅新增本机 Agent 自动探活、SSE 实时会话观测、右侧栏多轮追问续聊、重启持久化，以及自动 Git Worktree 隔离编辑与 Diff/合并闭环。",
+    "description": "v3.3.0：脏工作区也能安全隔离的 Git Worktree、按轮鉴权的 DSH 插件/MCP 能力桥、Codex/AGY 双原生结构化协议与 Fast 档，并以任务类别驱动证据型智能选模。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

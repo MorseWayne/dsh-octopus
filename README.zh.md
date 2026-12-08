@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.2.0-547DAE?style=flat-square" alt="Version 3.2.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square" alt="Version 3.3.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -15,7 +15,7 @@
 
 <p>
   <strong>统一调度 DeepSeek Harness（DSH）原生子智能体、Agent Teams 与本机 CLI Agent（Codex / AGY）。</strong><br />
-  画界面用视觉强的，排 Bug 用推理稳的，重活还能派给本机 Codex / AGY 实时观察、多轮续聊、隔离分支改代码——配好一次，一个会话里各司其职。
+  v3.3.0 让脏工作区也能安全隔离，让 DSH 的技能、记忆与 MCP 能力按轮借给本机 Agent，并用原生结构化协议把实时协同、选模与验收接成一条链。
 </p>
 
 <p>
@@ -34,87 +34,93 @@
 
 ## 💡 为什么用它？
 
-不同厂商的模型与本机订阅的 CLI Agent 各有强项，但手动切换终端、来回复制上下文、漏配权限既打断思路又难以验收。`dsh-team-router` 把 **“什么活交给哪个模型 / 哪个本机 Agent”** 变成一套清爽、可观测、可回滚的协作闭环：
+模型和本机 CLI Agent 各有所长，但真正打断开发节奏的往往不是“没有一个更强的模型”，而是交接时丢上下文、脏工作区看不全、权限要重复配置，以及改完后无法把结果安全地验收回来。`dsh-team-router` 把按交付物选人、借用宿主能力、实时观察和可回滚合并放进同一个 DSH 会话。
 
-| 以前的做法 | 装上 `dsh-team-router` 之后 |
+| 常见卡点 | v3.3.0 的解决方式 |
 |---|---|
-| 全程只用一个模型，画页面、排 Bug、写文档全混着干 | **按交付物自动分流**：不同任务自动匹配对应专长模型或本机 Agent |
-| 想用本机 Codex / AGY 订阅得另开终端，干完活还得手动拷结果、怕改坏主分支 | **原生融入 DSH 会话**：自动探活选模、SSE 实时看思维链与命令输出、右侧栏直接追问续聊，支持 **自动 Git Worktree 隔离改代码 + Diff 一键合并** |
-| 想换模型得反复切会话、手动折腾子智能体白名单 | **勾选并保存即授权**：在插件里保存候选名单即可补齐 DSH 子助手权限，不必再到系统设置勾一次 |
-| 类别一多就刷屏占上下文，模型还容易跑偏 | **同模型自动合并瘦身**，还支持开启**严格校验**防止乱选模型 |
-| 业务里有专属场景，固定分类不够用 | **支持最多 8 个自定义类别**，内置 4 张高频模板卡一键起步 |
+| 工作到一半已有 staged/unstaged/untracked 改动，标准 Worktree 从 `HEAD` 开始，看不到当前现场 | **脏工作区基线同步**：先把主工作区现场固化为隔离分支内的 `baselineCommit`，Agent 只看到并修改自己的增量 |
+| 本机 Codex / AGY 需要重新配置技能、记忆和外部 MCP | **按轮能力桥**：用临时鉴权 loopback MCP 借用已选择的 DSH 能力，轮次结束即销毁 |
+| CLI 文本包装难以可靠传系统规则、续聊、插话和沙箱策略 | **双原生结构化协议**：Codex 走 `app-server` JSON-RPC，AGY 走 `agy acp`，并保留各自的原生控制面 |
 
-### ✨ 核心亮点
+## 🆕 v3.3.0 发布亮点
 
-- **🆕 本机 CLI Agent 原生协同（Codex / AGY）**：自动探测本机 CLI、实时模型与**订阅额度/限流**（自动避让快撞限流的通道）；右侧栏 **SSE 实时会话**支持**过程步骤自动折叠**、**改动汇总条**、**运行中待发队列与立刻打断纠偏**、**续聊临时换模型/档位**、**一键跨 Agent 交接**与**后台完成未读/提示音提醒**；隔离 Git Worktree 自动带入 `.worktreeinclude` / 共享忽略目录与初始化命令，并支持 **Diff 行级批注一键打包发回修改**、**普通/Squash 合并**与**冲突一键交给 Agent 解算**。
-- **证据驱动的智能选模 + 可选 API 裁判**：按 DSH 渠道与型号维护候选池，结合公开基准与产品规格自动提名，支持离线浏览「模型能力库」和可选独立裁判把关。
-- **13 个内置专长类别 + 最多 8 个自定义类别**：涵盖产品实现、质量交付、分析表达、通用兜底 4 大工作组，支持 **「全部 13 类 / 精简 7 类」** 快捷切换与 4 张高频模板卡一键起步。
-- **3 档委派力度 + 严格校验 + 可靠回执**：从零打扰的「被动路由」到「专长优先」「主助手统筹」随时切换；结构化派单回执与 Team 看板 `taskId` 协同，不盲目重派。
-- **开箱友好，绝不越权**：默认继承主模型、被动模式、关闭智能选模；本机 Agent 默认 **DSH 优先** 且 **只读边界**，不会在未授权时私自派单或修改工作区。
+### 1. 脏工作区也能无缝隔离：基线同步、纯净 Diff、双态安全合并
 
----
+真实开发中，委派通常发生在“代码还没整理好”的中途：用户的修改可能已暂存、尚未暂存、刚创建但未跟踪，甚至包含二进制、软链接、权限位变化或带空格和 Unicode 的路径。普通 `git worktree` 只从 `HEAD` 分叉，会把这些上下文留在主目录；Agent 既看不见现场，结果也很难合回一个仍然脏着的工作区。
+
+v3.3.0 创建 `team-router/<runId>` 时，先用只读 Git 查询扫描主仓库现场，再在隔离分支内提交一个内部 `baselineCommit`。扫描覆盖 tracked 的 staged/unstaged 改动、增删、执行权限、软链接、二进制、路径边界、强制加入的 ignored 文件、文件↔目录转换，以及未被忽略的 untracked 文件；主仓库的 `.git/index` 不被改写，相关查询使用 `--no-optional-locks`。基线完成后才处理 `.worktreeinclude` 私密文件、`sharedDirs` 共享目录软链接和可选 `setupCommand`。子模块、内嵌 `.git` 仓库和超过 256 MiB 总预算的文件会安全跳过，并在界面留下警告；成功同步的数量会显示为 **「已同步 N 个未提交文件」**。
+
+这带来三个日常工作上的关键差异：
+
+- **纯净增量 Diff**：Diff 以 `baselineCommit` 为基准，并用 `-z` 解析路径，因此右侧栏只显示本轮 Agent 的新增、删除和修改，不会把用户原先几十个未提交文件混成“Agent 改动”。
+- **脏工作区合并**：先生成支持二进制的 `baselineCommit..agentHead` delta，再用 `git apply --check --binary` 预检。主工作区仍有用户未提交内容时，只写回 Agent 的增量，不碰 index，也不提前提交用户的工作。
+- **净工作区或并行整理也安全**：如果主工作区期间已提交或 stash，增量会直接应用并提交到当前 `HEAD`；不会把被 stash 的文件重新带回来，也不会因原先的 untracked 文件制造虚假的 `add/add` 冲突。并发编辑若与增量冲突，合并会在落盘前停止并保留完整隔离分支。
+
+换句话说，Worktree 不再是假设“主目录干净”才可靠的临时分支，而是把委派发生前的现场与委派产生的结果明确分成两层：用户的 baseline 留在用户手里，Agent 的 delta 才进入审阅和合并流程。
+
+### 2. DSH 宿主能力跨进程桥接：每轮鉴权、运行时聚类、按需白名单
+
+用户已经在 DSH 里配置过技能、Mnemon 记忆、网页/图片读取器和外部 MCP；让本机 Agent 再配置一遍既浪费时间，也容易产生两套权限。v3.3.0 为每一轮本机执行启动一个监听 `127.0.0.1` 随机端口的 MCP gateway，用 32 字节随机 Bearer token（256-bit）鉴权。Codex 通过自动 Stdio MCP proxy 接入，AGY 在支持时走 HTTP MCP，否则使用同一 Stdio 回退；轮次结束时服务器、活动请求和令牌一起清理。
+
+能力选择不是一份静态“工具大礼包”：设置页只保留两个通用内置开关——**DSH Skills** 与 **Built-in Web/Image Readers**；其下的扩展清单每次从当前 DSH 运行时发现并聚类：
+
+- **DSH Built-in Extensions**：宿主实际提供的 DSH 内置工具；
+- **每个实际安装的 DSH 插件**：读取该插件自己的 `locale/{zh,en}.json` 与 `package.json` 标题/描述，例如 `dsh-mnemon`、`dsh-timeline`、飞书或 Notion；未安装的插件不会凭空出现；
+- **每个已连接的 MCP 服务**：按真实 server 名称分组，而不是把不同来源塞进一个人为类别。
+
+每组都支持 **「整组添加 / 移除本组」**，展开后可逐工具勾选；工具过多时自动变成 `dsh_discover_tools` / `dsh_call_tool` 的按需发现。递归委派、重复的本地文件/终端工具，以及 Mnemon 的写入、记忆修改和删除工具会被硬过滤；另有独立开关决定白名单扩展工具是否能进入只读 `scout` / `code-review` 运行。这样，Agent 获得的是本轮、最小、可审计的宿主能力，而不是一套永久的 CLI 配置。
+
+### 3. Codex 与 AGY 双原生结构化协议：系统规则干净传递，Codex Fast 2x 随手切换
+
+v3.3.0 不再把关键控制信息挤进用户的第一句 prompt，而是把它交给 CLI 自己的协议层：
+
+- **Codex `app-server` JSON-RPC 2.0**：路由与宿主规则通过原生 `developerInstructions` 传递；线程支持 `thread/resume`，运行中可用 `turn/steer` 插话、`turn/interrupt` 取消；每轮明确 `read-only` 或 `workspace-write` 沙箱。Codex Fast Mode 在设置里通过 `codex.fastMode` 配置（默认服务档位以 `service_tier: "priority"` 表示，发送到 app-server 时对应 `serviceTier: "priority"`），调用时可用 `fast: true/false` 一次覆盖；支持的模型即为 **Fast 2x 优先速度档**，不支持时会平稳跳过。
+- **AGY `agy acp` 持久协议**：系统规则优先放进 `_meta.antigravity.systemPrompt.append`，支持原生 `session/resume` / `session/load` 多轮恢复；`session/request_permission` 按路径、命令、MCP 来源和读写策略逐次判定，在 `scout` / `code-review` 只读沙箱中自动放行允许的桥接 MCP 调用，同时严格拒绝越界写入与危险操作，协议能力不足时保留历史回退路径。
+
+两条通道共享同一套 DSH 任务路由和实时观测，但不强行抹平差异：系统指令、续聊、插话、取消、沙箱和权限都由各自的原生协议表达，因而更容易在 CLI 升级、权限询问或连接异常时给出可解释的状态。
 
 <a id="local-cli-agents"></a>
 
-## 本机 CLI Agent：Codex 与 AGY
+## 本机 Agent：可观测与多轮协同闭环
 
-很多开发者同时订阅了本机的 **Codex CLI** 或 **Antigravity（`agy`）**。从 **v2.4.0** 开始，`dsh-team-router` 不再把它们留在会话之外，而是以一等公民的方式接入 DSH：统一选模、全链路可视化、支持多轮续聊，并且用 Git Worktree 把“让外部 CLI 写代码”变成**先看 Diff、确认再合入**的安全闭环。
+上面的三项优化解决“现场、能力、协议”三类基础问题；日常使用再由一组轻量的协同能力把它们串起来：
 
-### 1. 零配置自动探活、额度联动 + 混合智能选模
-- **实时探测与额度感知**：打开设置页 **「本机 Agent」** 标签页（或由主助手调用 `local_agent_status`），自动探测本机 `codex` / `agy` 可执行文件路径、版本、登录状态、实时可用模型/档位与**当前订阅额度/限流**（Codex 限额与余额、`agy -p /usage`），并在启动 `agy` 时自动禁掉后台静默自更新（`AGY_CLI_DISABLE_AUTO_UPDATE=true`）。多 Agent 自动选模时会自动避让额度紧张或用尽的一方，口头点名时仍优先听从用户指令。
-- **两档通道优先级**：
-  - **`dsh-first`（默认）**：未点名的委派继续走 DSH 子助手；仅在对话中明确提到 Codex / AGY 时调用本机 Agent。
-  - **`local-first`**：未点名的新委派自动优先选择就绪的本机 Codex / AGY（读研、审查、诊断等只读任务极省 API 费用；默认只读状态下需要直接改主工作区的任务仍留给 DSH 子助手，或显式走隔离 Worktree）。
-- **统一偏好与增量例外**：本机 Agent 自动复用 **「模型路由」** 里的质量/成本/速度偏好与可选 API 裁判，无需重复配置；若想把某类任务固定给特定模型，可按 **Agent 全局** 或 **任务类别** 添加增量例外规则：
-  > 生效优先级：**对话中单次明确指定 > 类别例外规则 > Agent 全局例外 > 自动能力证据选模**
-
-### 2. 全链路 SSE 实时可视化观测（不再黑盒盲等）
-每次调用 `local_agent_delegate` 时，全过程在 DSH Web 界面实时可见：
-- **聊天气泡原生工具卡片**：直接展示所选 CLI、模型与推理档位、任务类别、读写/Worktree 策略、裁判徽章与实时阶段；点击 **「实时观看 ↗ / 打开会话 ↗」** 即可拉起右侧栏。
-- **左侧会话面板「本机 Agent」活动区块**：汇总当前会话所有运行中与历史任务，展示实时计数、Worktree（`wt`）标记、**后台完成未读徽章**（设置页附可选轻提示音开关）与快捷 **「停止」** 按钮（Unix 进程组级安全终止，同时清理子孙进程）。
-- **右侧栏独立实时会话视图（SSE 推流）**：服务端通过 `GET /api/team-router/local-agents/runs/stream` 以 **Server-Sent Events** 零延迟推送实时事件（断线自动退避重连 + 快照兜底），原生呈现可折叠思维链、工具命令（`CMD`）与输入输出（`IN`/`OUT`）、Markdown 回复、耗时与 Token 统计。已完成的 2 步以上中间过程自动折叠为一行摘要，隔离分支任务结尾附带改动汇总卡片直达 Diff。
-- **插件自管执行（默认后台）与静默/完成通知**：`local_agent_delegate` 默认以后台方式启动并立即返回 `{ status: "background", runId, turn }`，不占用 DSH 后台任务（显式传 `run_in_background: false` 时前台等待，超过 90 秒自动无损转后台以避开调用超时）。轮次完成或长时间静默无进展（模型静默 3 分钟 / 工具静默 5 分钟）时自动向主会话发送通知（静默仅提醒不强杀）；主会话可通过 `local_agent_result({ run_id, turn, offset? })` 按轮重读保留的结果（长结果每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读），或通过 `local_agent_cancel({ run_id, turn })` 精确停止指定轮次避免误杀。
-
-### 3. 多轮追问、运行中排队/插话、跨 Agent 交接 + 磁盘持久化
-- **多轮续聊与临时换模**：原生对接 Codex `codex exec resume <threadId>` 与 AGY `agy --resume <conversation_id>`，右侧栏续聊支持临时切换模型与思考档位（`Enter` 发送、`Shift+Enter` 换行，手动追问不会唤醒主会话），主助手也可通过 `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` 续跑。
-- **干活中先排队或立刻打断纠偏**：运行期间输入框持续可用——按 `Enter` 加入**待发队列**（正常结束后自动续发，异常或停止时自动暂停防错上加错），按 `Ctrl/Cmd+Enter` 或点 **「立刻插话」** 直接停掉当前轮次并马上接上纠偏指令。
-- **一键跨 Agent 交接**：任务结束后可点顶栏 **「交接给其他 Agent」**，自动打包上一轮结论摘要交给另一个本机 Agent 接着干，并支持一键沿用当前活跃的隔离分支（旧会话标记为「已交接」防误合并）。
-- **重启后的历史**：会话快照与限长的过程记录采用**临时文件原子重命名**持久化到 `~/.dsh/storages/team-router/local-agent-runs.json`。DSH 服务重启后历史会话与记录自动恢复，重启时正在运行的任务会自动收敛为 `killed`（`Interrupted by DSH restart`），不留僵尸状态。重启后只有已落盘的历史结果才可经 `local_agent_result` 重读（结果库每 run 保留最近 32 个结束轮次、全局目标 40 条 run，不淘汰活跃任务；已结束的旧 run 仍可查看）。
-
-### 4. 自动 Git Worktree 隔离编辑 + Diff 行级批注 / 合并安全闭环
-本机 Agent 默认运行在**只读边界（`allowWrite: false`）**（也支持三档**文件写入策略**：只读 / 隔离分支 / 直接写工作区）。当 Codex 或 AGY 在隔离分支工作时：
-1. **自动创建隔离分支与环境准备**：自动在临时隔离目录创建 `team-router/<runId>` 分支；自动识别项目根目录 `.worktreeinclude` 安全复制 `.env` 等忽略文件，支持在高级设置配置**共享忽略目录**（如 `node_modules, .cache` 软链进隔离区）与可选**初始化命令**，且忽略/软链项绝不污染 Diff 与提交历史。
-2. **右侧栏 Diff 行级批注一键打包发回修改**：点击 **「查看 Diff」** 按文件查看含行号的改动（含未跟踪新文件），点击任意代码行即可写批注，审阅完点 **「打包发给它修改」** 一键按「文件 + 行号 + 原代码 + 意见」发回当前 Agent 一轮改完。
-3. **普通/Squash 合并、冲突自解与丢弃**：
-   - **合并到主分支**：支持选择**普通合并**或**压缩为单条提交（Squash）**并自定义提交说明；若遇冲突自动回滚保护主工作区并保留隔离分支，同时提供 **「交给它自己解冲突」** 按钮让本机 Agent 在隔离区解完再合；
-   - **丢弃改动**：安全解除共享软链并清理隔离分支与临时目录。
+- **零配置探活与额度联动**：自动发现 Codex / AGY 的路径、版本、登录态、实时模型/档位和额度/限流；自动选模会避开 quota 紧张或耗尽的 CLI，明确点名仍以用户要求为准。
+- **后台执行但不制造 DSH Job 噪音**：`local_agent_delegate` 默认返回 `{ status: "background", runId, turn }`，长时间静默只提醒不强杀；用 `local_agent_result` 分页读回结果，用 `local_agent_cancel` 精确停止某一轮。
+- **右侧栏实时 SSE**：聊天卡片、Session Panel 和右侧栏共享运行状态；中间步骤自动折叠，完成有未读徽章和可选提示音，追问可以排队或立即 steer，续聊时可换模型/思考档位，也可一键交接给另一名 Agent。
+- **环境准备与可审阅结果**：`.worktreeinclude`、`sharedDirs`、`setupCommand` 负责隔离环境；Diff 支持逐行批注并一次性发回 Agent。运行快照采用原子落盘，DSH 重启后可恢复历史，重启中的任务会收敛为 `killed`，不留下僵尸状态。
 
 ### 常用工具与配置参考
 
 | 工具 | 关键参数 | 说明 |
 |---|---|---|
-| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | 委派任务给本机 CLI Agent（或通过 `resume_run_id` 续跑）；默认后台启动并返回 `{ status: "background", runId, turn }`，不使用 DSH job |
-| `local_agent_result` | `run_id`, `turn`, `offset?` | 按轮重读保留的本机 Agent 结果（支持可选 `offset` 分页，每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读） |
-| `local_agent_cancel` | `run_id`, `turn` | 停止指定运行中的本机 Agent 轮次，避免误杀其他轮次 |
-| `local_agent_status` | `refresh?` (`boolean`) | 检测并返回本机 Codex / AGY 的安装路径、登录态、实时模型清单与当前策略 |
+| `local_agent_delegate` | `prompt`, `description`, `category`, `agent?`, `model?`, `effort?`, `fast?`, `worktree?`, `resume_run_id?`, `run_in_background?`, `cwd?` | 委派或续跑 Codex / AGY；默认后台执行，`fast?` 是 Codex Fast 的单次覆盖，`worktree?` 开启隔离分支 |
+| `local_agent_result` | `run_id`, `turn`, `offset?` | 按轮分页读取已保留结果 |
+| `local_agent_cancel` | `run_id`, `turn` | 只停止指定运行轮次 |
+| `local_agent_status` | `refresh?` | 查看 CLI、模型、额度和当前策略 |
 
-> **插件顶层可选执行配置（`localAgentExecution`）**：与 `routing` 同级，支持可选配置 `localAgentExecution.maxConcurrentPerSession`（默认 `10`）与 `localAgentExecution.wakeOnResult`（默认 `true`；设为 `false` 时仅排入主会话收件箱而不主动唤醒）。写盘失败会有提示；结果在当前进程中仍可读取，但可能无法跨重启保留。
+`routing.localAgents` 可同时配置 Codex Fast 默认值与宿主能力桥；`allowedTools` 应填写设置页运行时发现的真实工具名：
 
 <details>
-<summary><strong>V3 配置示例：<code>routing.localAgents</code>（点击展开）</strong></summary>
+<summary><strong>V3 配置示例：本机 Agent、Fast Mode 与 hostCapabilities</strong></summary>
 
 ```json
 {
   "localAgents": {
-    "priority": "local-first",
+    "priority": "dsh-first",
     "agents": {
-      "codex": { "enabled": true },
+      "codex": { "enabled": true, "fastMode": true },
       "agy": { "enabled": true }
     },
-    "exceptions": [
-      { "agent": "codex", "scope": "code-review", "model": "gpt-5.4", "effort": "high" }
-    ],
-    "allowWrite": false,
+    "hostCapabilities": {
+      "enabled": true,
+      "mnemonReadOnly": true,
+      "skills": true,
+      "readOnlyHelpers": true,
+      "allowedTools": ["mcp__example__read"],
+      "allowWhitelistInReadOnly": false
+    },
+    "writePolicy": "read-only",
     "timeoutSeconds": 600
   }
 }
@@ -122,119 +128,67 @@
 
 </details>
 
-> [!NOTE]
-> **本机 Agent 边界说明**
-> - **Team 看板任务（`taskId`）与会话分叉（`subagent_fork`）始终保留在 DSH 原生子助手**，不转交本机 CLI。
-> - 当「模型路由」处于**旧版强制复核模式（`routing.reviewed.mode: required`）**时，本机 Agent 通道自动暂停。
-> - 在对话中明确点名 Codex、AGY、DSH 子助手或特定模型时，始终优先尊重用户指令。
+> `allowWhitelistInReadOnly` 是额外白名单进入只读 `scout` / `code-review` 的独立开关；内置只读能力与危险工具过滤仍由插件策略控制。
 
----
+> [!NOTE]
+> **边界说明**
+> - Agent Teams 看板任务（`taskId`）和会话分叉（`subagent_fork`）始终留在 DSH 原生子助手，不转交本机 CLI。
+> - 旧版强制复核 `routing.reviewed.mode: required` 活跃时，本机 Agent 通道会暂停。
+> - 对话中明确点名 Codex、AGY、DSH 子助手或具体模型时，始终优先尊重用户指令。
 
 ## 固定规则、智能选模与旧版强制复核
 
-**默认仍是固定规则。** 在设置页 **「模型路由（DSH 子助手）」** 切换「固定规则」或「智能选模」，再保存草稿。智能选模（`routing.smart.mode: best-effort`）只为经 `smart_subagent` 发起的新委派选模，不切换主模型、不接管其他委派入口，也不影响已有子助手的 `send_message` 或续跑。固定规则和候选设置都会保留，切回固定规则即可恢复使用原绑定。固定规则的「严格校验」只是校验原生调用是否匹配绑定，不是智能选模或裁判复核开关。
+**固定规则仍是默认。** 在「模型路由（DSH 子助手）」中选择固定规则或智能选模。智能选模（`routing.smart.mode: best-effort`）只服务于 `smart_subagent` 的新委派，不切换主模型，也不接管已有子助手的续跑。
 
-### 配置智能选模
-
-1. 在「参与路由的模型」中按 **DSH 渠道和型号**选候选。同名型号按渠道区分；新加入的型号自动使用其实时声明的全部合格推理档位，旧有指定档位保持原样，也可以显式转为全部档位。首次启用且未选候选时是**显式空名单**；清空也不会回退到内置名单或整份目录。
-2. **API 裁判可选。** 不配置裁判时无需调用裁判，算法直接提名合格目标。要加裁判，需从目录选择单独的 API 路线并同意数据与费用说明，再加入草稿；移除裁判不会关闭智能选模。配置裁判后，有候选才发出至多一次复核；裁判只能同意、在合格范围内改选或弃选。如果拒绝、弃选、超时、返回无效结果或裁判当时不可用，**本次不派单**，不跳过复核、不换裁判、不另选渠道或档位。
-3. **勾选并保存候选模型，即授权当前配置中的 DSH 子助手使用它。** 取消勾选只移出候选池，不撤销已有系统授权。只修改偏好或裁判不会给候选模型补授权；裁判同意仍单独处理。已打开的会话在下一次选择时读取最新授权。
-
-候选必须同时满足所选名单、当前会话授权、实时目录与档位、任务能力及[证据规则](docs/model-evidence.zh-CN.md)。有可比的公开基准时按基准和任务匹配排序；缺少相应测量时，已明确映射的产品规格和任务适配可以提供定性依据，不虚构跑分。未知渠道或缺少证据的型号仍可保留在名单中，不代表可以提名。预览是本地算法示例，使用页面草稿，不调用模型、不扣费，不证明当前会话授权或真实派单可用。若没有合格候选，不询问裁判、不降档、不换入口重试。
-
-**运行边界：** 新增托管入口依赖当前受支持的原生执行链（目标宿主为 DSH 0.2.3-alpha.4）。普通根会话要求工具集中有已准入、未遮蔽的原生 model-selecting `subagent`；Team Lead 走插件的受管 Team 委派，保留执行记录和取消。两者都需要经核实的工具注册表和 `spawn` 后端。当前版本不支持由 tool-environment 包装的注册表，包括选择本机的情况。混合 ACP 配置或其他根会话忙碌不阻止保存智能选模，但保存成功并不证明某个根会话具备托管工具和运行能力；桥接内部另开的子代理不受此名单控制。不可核实，就报告而不是换另一个入口。当宿主可能已接单但结果未知时，先检查现有子助手，不自动重放。
-
-**单次指定**：用户可明确提出此次使用的渠道、型号及推理档位。`smart_subagent.requestedTarget` 仅对本次调用生效：精确组合必须本来就在本任务合格集合内，还要宿主单次批准，以及已配置裁判时通过复核；不会改名单、固定规则或长期偏好。旧版强制复核用对应的 `reviewed_subagent.requestedTarget`。
-
-### 识别旧版强制复核
-
-已有 `routing.reviewed.mode: required` 的配置继续走 `reviewed_subagent`，**不会自动迁移**。它针对同一 profile 的根会话使用更严格的宿主级防绕行门槛，会核验主模型、裁判、整组连接与已加载根会话的空闲状态；不兼容的父路径可能连普通根步骤也无法运行。仅在理解范围、且使用经支持的原生 API 配置时保留它。切换到固定或智能选模前，界面会提示旧保证将终止；确认及保存后才生效，原裁判同意不会带入新模式。`smart` 与 `reviewed` 不能同时存在。旧版的 `useAutomaticPool` 只属于旧强制复核，不是启用新模式的方法。
-
-**原始配置示例**（写在现有 V3 `routing` 对象内，此例初始不选候选、不设裁判）：
-
-```json
-{"smart":{"mode":"best-effort"},"candidatePool":[]}
-```
-
-要手动切回固定规则，移除 `smart`（若仍是旧强制复核则移除 `reviewed`），保留固定绑定。可通过[架构说明](docs/ARCHITECTURE.md#固定规则智能选模与旧版强制复核)区分两条受管路径及授权边界。
-
----
+- 按 DSH 渠道和型号维护候选池；候选必须同时满足当前授权、实时目录、推理档位、任务能力和证据规则。可比基准优先，缺少测量时只使用明确的产品规格与任务适配，不虚构分数。
+- API 裁判完全可选。未配置时由本地能力排序直接提名；配置后最多复核一次，拒绝、弃选、超时、无效或不可用都意味着**本次不派单**，不会偷偷换渠道、降档或绕过复核。
+- 勾选并保存候选会同步 DSH 子助手授权；取消候选不会撤销既有系统授权。预览只运行本地算法，不调用模型、不扣费，也不证明真实会话已经具备派单工具。
+- 已有 `routing.reviewed.mode: required` 的旧配置不会自动迁移；它与 `smart` 互斥，继续使用 `reviewed_subagent`，切换前会明确提示旧保证终止。
 
 ## 🚀 3 步快速上手
 
 ### 第 1 步：安装或升级插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@3.2.0`，点击安装并启用。
-2. 如果 DSH 提示需要重启，请重启并刷新页面。
 
-**命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
+在 **插件 → 添加插件** 输入 `dsh-team-router@3.3.0`，安装并启用；若 DSH 要求重启，重启后刷新页面。
+
+**命令行安装**（以下以 `web` profile 为例）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.2.0
+dsh plugin --profile web add dsh-team-router@3.3.0
 ```
 
-> 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部提供 **「模型路由（DSH 子助手）」**、**「本机 Agent」** 和 **「模型能力库」** 三个标签页。
+打开 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由**，即可看到「模型路由（DSH 子助手）」「本机 Agent」「模型能力库」三个视图。
 
-### 第 2 步：选定路由模式与本机 Agent 通道
+### 第 2 步：选择路由与本机 Agent 策略
 
-1. **配置模型路由**：想保留类别与默认模型绑定，选「固定规则」（「严格校验」仍是独立设置）；想让插件从自选名单按任务挑模型，选「智能选模」并添加候选（API 裁判可选）。可用「试选一个任务」预览当前草稿提名结果。
-2. **按需启用本机 Agent**：切到 **「本机 Agent」** 标签页，查看自动探测到的 Codex / AGY 状态与实时模型列表；按需切换「DSH 子助手优先 / 本机 Agent 优先」、添加类别例外规则，或在高级设置里调整超时时间与写权限（推荐保持默认只读，写代码时让主助手按需传 `worktree: true`）。
-3. **保存生效**：页面区分已保存模式与草稿，确认后保存即可。
+1. 在模型路由中保留固定规则，或选候选池启用智能选模；需要时再配置独立 API 裁判。
+2. 在本机 Agent 页确认 Codex / AGY 探活结果；保持只读默认值，只有要让 Agent 改代码时才传 `worktree: true` 或切换 Worktree 写入策略。
+3. 在「宿主能力桥」中打开 Skills、Web/Image Readers，并按实际插件/MCP 来源添加额外工具；保存配置。
 
-> 如果旧名单缺少授权，可直接点击「补齐模型授权」。保存配置成功但授权失败时，页面会提示重试，不用重新选模型；渠道未接入则需先接入渠道，补授权不能代替接入。
+### 第 3 步：在会话中协同
 
-### 第 3 步：在会话中自然协同
-
-- 固定规则由有选模能力的原生 `subagent` 或团队兜底执行；智能选模由兼容根会话中的 `smart_subagent` 执行；本机 CLI 任务由 `local_agent_delegate` 执行，点击卡片或会话面板即可在右侧栏实时观察、多轮续聊或审阅 Worktree Diff。
-- 授权变化对已打开会话的下一次选择生效。设置能保存、预览能提名和真实派单是不同的检查点；请以该会话实际可用的宿主工具和派单结果为准。
+固定规则走原生 `subagent` 或 Team 兜底，智能选模走 `smart_subagent`，本机任务走 `local_agent_delegate`。点击工具卡片或 Session Panel 项即可实时查看、续聊、审阅 Diff 并合并。
 
 > [!IMPORTANT]
-> **版本兼容与升级说明**
-> - **3.0.0 不兼容变更**：新发起的本机后台任务返回 `runId` 和 `turn`，不再返回 `jobId`。旧脚本应将这类任务的 `job_output(jobId)` 和 `job_kill(jobId)` 分别改为 `local_agent_result({ run_id: runId, turn })` 和 `local_agent_cancel({ run_id: runId, turn })`。已有 V3 路由配置无需迁移；普通 DSH 后台任务及历史作业记录不变。
-> - **2.3.x → 2.4.0 平滑升级**：已有 V3 `routing` 配置零改动即可升级；`localAgents` 未配置时自动采用安全默认值（DSH 优先、Codex & AGY 自动探测启用、只读模式、超时 600s）。
-> - **宿主兼容范围**：插件 3.2.0 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。不迁移旧 V1/V2 配置。
-
-> [!NOTE]
-> **边界说明**：本插件为 DSH 原生子智能体、Agent Teams 以及通过 `local_agent_delegate` 受控启动的本机 Codex / AGY 提供统一选模、观测与 Worktree 隔离协作，不干预 Cursor 等外部 IDE 或桥接内部私有的再委派流程。受管 DSH 子模型可以来自独立的 provider 插件，但在宿主目录中出现只表示可发现；还须满足实际工具、档位、任务能力和会话授权（详见[架构说明](docs/ARCHITECTURE.md#本机-cli-agent-协同codex--agy)）。
-
----
+> **升级说明**
+> - v3.0.0 起新的本机后台任务使用 `runId` + `turn`，不再使用 `jobId`；用 `local_agent_result` / `local_agent_cancel` 读取和停止。
+> - 从旧 V3 配置升级到 v3.3.0 无需迁移；未配置 `localAgents` 时仍采用 DSH 优先、自动探测、只读和 600 秒超时的安全默认。
+> - 兼容目标为 DSH **`0.2.3-alpha.4`** 与 Node.js 24+；旧 V1/V2 配置不迁移。
 
 ## 🔀 工作原理
 
-插件始终遵循**“按主要交付物给主助手清晰指引，不越权代调工具”**的原则，同一份不可变的活跃类别清单驱动全链路：
+插件按主要交付物给主助手清晰指引，不越权代调工具；同一份活跃类别注册表驱动 DSH 原生委派、智能选模和本机 Agent：
 
 <p align="center">
   <img src="docs/images/routing-flow.svg" alt="dsh-team-router 路由工作原理图" width="100%" />
 </p>
 
-- **DSH Web 原生直通**：官方预设默认开启原生 `subagent` 选模能力，无需开启团队协作即可跨厂商分工；混合任务默认由最关键的单一专长模型端到端完成，只在接口明确、可独立验收时拆单。
-- **先判断值不值得派，再选人**：如果答案就在手头材料里，自己查一下比交代背景、等回复再验收更直接，就自己做。只有专长、独立复核或可并行验收的工作能带来具体收益，而且值得这次交接，才考虑委派；仅仅匹配某个类别不算理由。例如「解释这条配置」通常直接答，「独立复核这次权限变更」则有另找一人的价值。这一步由主助手判断，不会为决定派不派而另调一次模型。
-- **追问优先找原负责人**：「再核一个反例」或仍依赖上轮实验细节时，DSH 子助手用 `send_message` 续原人，本机 Agent 用 `resume_run_id` 或右侧栏直接续聊；会话长或助手已空闲，都不是单独换人的理由。新交付物、独立复核、原负责人不合适或不能续聊时，仍可另派。
-- **阶段切换时可以轻装接手**：例如排查阶段留下了大量日志，根因、证据位置和验收条件已经交清，接下来还要多轮实施。只有旧历史很长且大多不再需要、已有交接够用、后续还有多轮工作时，才考虑为同一交付物开一个全新的子会话，而不是 `fork` 或复制整段历史。先确认旧人没有在途修改；送达或执行结果不明就先核实。只把目标、已做的改动、证据位置、约束和下一步验收交给一位接手人，不专门唤醒旧人再写一遍摘要。
-- **交接只说有用的信息**：首次报结论、关键证据和未解决项；追问只说哪些结论、证据或问题有变化。失败、阻塞和已经造成的改动不能漏，用户要的完整交付物照常给。这里是给模型的分工指引，不是自动合并会话，也不会截断消息。
-- **固定规则的同模合并与提示去重**：主动模式的主会话提醒按完整的 `(provider, model, reasoningEffort)` 三元组合并类别，并基于可见历史去重；内容不变时仅在首轮与每满 6 轮刷新。智能选模的根会话用受管入口提示，不展示这些已暂停的固定规则。
-- **固定规则的可选严格校验（`strict: true`）**：拦截不匹配活跃固定规则的原生 `subagent` 调用。继承类不允许自行填入任意显式模型；类别全部停用时插件退出此项拦截。它不等于旧强制复核，也不改变智能选模的派单条件。
-- **固定规则的授权与兜底**：授权可读且仍有可继承类别时，按规则可省略模型三参使用宿主默认；`authorization-unavailable` 表示无法读取授权，不是某个模型被拒。没有可选模工具时，Team Lead 可用 `team_route_delegate` 执行固定规则；智能与旧强制复核分别用各自的托管入口，不能偷用旧工具兜底。`team_route_status` 可查询团队类别与执行历史。
-
-### 派单后怎么继续？
-
-看托管派单回执，不用根据一条报错猜要不要重派：
-
-| 回执 | 下一步 |
-|---|---|
-| `accepted`（已接单） | 有别的独立工作就继续；否则结束本轮等通知。**接单不等于验收通过。** |
-| `not_started`（本次未启动） | 看原因：已有负责人就联系原人，依赖未好就暂缓，授权或选模失败就报告原因。不换入口绕过。 |
-| `unconfirmed`（是否接单不明） | 核对已有子助手、消息或实际改动；不能确认就保留“未知”，不要再派一份。 |
-| `accepted_with_error`（已接单，后续出错） | 查回执指向的那次执行；不要因为外层工具报错就另开一个人。 |
-
-**已有 Team 任务时**，将它的 `taskId`（例如 `task-3`）传给当前模式的托管入口。追问时用 `team_route_status({taskId:"task-3"})` 看任务的**当前负责人**和最近一次执行人；核查某次旧单用 `executionId`。已有负责人就用 `send_message` 续原人，不把旧回报当作新负责人的验收结果。没有共享任务时不必建单，也不用填 `taskId`。
-
-例如，“找出导出失败的原因”和“核对客户端重试条件”可以分头只读排查；“修改共享重试逻辑”只交给一个人。把先后顺序和预计要改的目录记在宿主任务板上，再发起关联派单。路由检查不代替文件锁，子助手正常结束也不会替主助手把任务标成验收通过。宿主原生 `subagent` 仍按自身契约运行，不产生此插件的短回执。
-
-**遇到长期未知的关联派单**：按 `executionId` 查该次记录，结合原生子会话、消息和工作区改动核实。能确认原人可继续，就续原人。插件不会仅因超时、重启或修改任务标题，就自动解除对同一任务及重叠写范围的保护；仍无法排除旧人会写文件时，不在同一工作区重派。
-
----
+- 先判断是否值得交接：只有专长、独立复核或可并行验收能抵消交接成本时才委派。
+- 追问优先续原负责人：DSH 用 `send_message`，本机 Agent 用 `resume_run_id` 或右侧栏续聊，避免重复上下文。
+- 固定规则按完整 `(provider, model, reasoningEffort)` 合并同模提示；可选 `strict: true` 拦截偏离固定绑定的原生 `subagent` 调用。
+- 托管回执 `accepted`、`not_started`、`unconfirmed`、`accepted_with_error` 指示下一步；`accepted` 只表示接单，不表示验收通过，`unconfirmed` 时先核查再决定是否继续。
 
 ## 🧩 分工全景：13 个内置类别 + 自定义扩展
 
@@ -242,53 +196,16 @@ dsh plugin --profile web add dsh-team-router@3.2.0
   <img src="docs/images/categories-overview.svg" alt="13 个内置类别与 4 张自定义场景模板全景图" width="100%" />
 </p>
 
-> 下表为**手动选模参考**（并非「预览推荐配置」的运行时优先序）。未自定义的类别在设置页默认折叠，界面清爽不累眼。
+设置页支持 **全部 13 类 / 精简 7 类** 快捷切换；未自定义的类别默认折叠。
 
-### 1. 产品与工程实现
+| 工作组 | 内置类别 | 精简 7 类 |
+|---|---|:---:|
+| 产品与工程 | `visual-engineering`、`frontend-engineering`、`backend-data`、`deep` | `visual-engineering`、`deep` |
+| 质量与交付 | `debugging`、`code-review`、`verification-automation` | — |
+| 分析与表达 | `ultrabrain`、`artistry`、`writing`、`scout` | `ultrabrain`、`artistry`、`writing` |
+| 通用与兜底 | `quick`、`unspecified` | `quick`、`unspecified` |
 
-| 类别 ID | 中文名 | 验收重点 | 精简 7 类 |
-|---|---|---|:---:|
-| `visual-engineering` | 视觉与交互 | 页面布局、样式、动画与可验证的交互视觉效果 | ✓ |
-| `frontend-engineering` | 前端工程 | 客户端组件、状态管理、缓存、路由与渲染性能 | |
-| `backend-data` | 后端与数据 | 服务端接口、持久化、事务一致性与数据管道 | |
-| `deep` | 综合工程实施 | 不可独立拆交的跨模块工程实施与端到端验证 | ✓ |
-
-### 2. 质量与交付
-
-| 类别 ID | 中文名 | 验收重点 | 精简 7 类 |
-|---|---|---|:---:|
-| `debugging` | 故障诊断 | 复现故障、定位根因证据，并按要求做最小修复与回归 | |
-| `code-review` | 代码审查 | 只读审阅改动，给出带文件位置、级别与证据的风险清单 | |
-| `verification-automation` | 验证与交付自动化 | 可重复运行的自动化测试、CI、构建、发布与回滚机制 | |
-
-### 3. 分析与表达
-
-| 类别 ID | 中文名 | 验收重点 | 精简 7 类 |
-|---|---|---|:---:|
-| `ultrabrain` | 架构与困难推理 | 困难架构、算法与多方案对比决策依据 | ✓ |
-| `artistry` | 创意探索 | 提出多种差异明显的创意方向与取舍 | ✓ |
-| `writing` | 技术写作 | 面向读者的技术文档、手册、总结与结构化文字 | ✓ |
-| `scout` | 信息侦察 | 跨文件调用链、环境配置、长日志关键报错或文档出处：只读摘录 `path:line`、URL 或命令输出，标出盲区 | |
-
-单个已知文件或值直接读取。只有前情广且未知、证据清单能独立验收时，才考虑由 `scout` 为主责模型摸底；范围已清楚或与主责同模时，直接让主责端到端完成。`scout` 不改代码、不运行会改变状态的命令，也不拍板复杂根因或架构决策。证据摘要通常控制在约 5 KiB 内；证据不足或需要超长时说明原因，不为了缩短而省略权限阻塞或反证。
-
-### 4. 通用与兜底（不参与主动委派）
-
-| 类别 ID | 中文名 | 验收重点 | 精简 7 类 |
-|---|---|---|:---:|
-| `quick` | 定向小任务 | 做法明确、范围小、验收简单的修改或信息提取 | ✓ |
-| `unspecified` | 通用兜底 | 确实不属于上述任何活跃类别的最后选择 | ✓ |
-
-### ✨ 自定义类别（最多 8 个）
-
-在设置页可自由新增最多 8 个自定义类别，填写「什么时候选它」与「什么时候别选它」两句大白话即可上手。首次保存后锁定 `custom-...` ID，展示名随时可改；新建默认关闭主动派单，验证分类准确后再按需开启。插件还自带 **4 张一键场景模板卡**：
-
-- **`custom-evidence-check` 证据核验**：针对具体主张（如某版本的 API 契约）交叉核验，列出有出处的支持、矛盾和未证实之处；只搜集事实则选 `scout`。
-- **`custom-security-audit` 防御性安全审计**：输出风险位置、受影响边界、证据与缓解建议。
-- **`custom-data-eval` 数据与模型评测**：交付实验分析结论、置信边界或评测指标设计。
-- **`custom-safe-migration` 行为保持的重构迁移**：跨模块迁移，验收行为不变量、兼容窗口与回滚方案。
-
----
+其中 `scout` 只读摸底调用链、配置、日志和文档出处；已知文件直接读，复杂决策交给主责类别。最多可添加 8 个自定义类别，ID 在首次保存后固定为 `custom-...`；四张模板卡为证据核验、防御性安全审计、数据与模型评测、行为保持的重构迁移。
 
 ## 🎚️ 3 种委派模式怎么选？
 
@@ -296,48 +213,43 @@ dsh plugin --profile web add dsh-team-router@3.2.0
   <img src="docs/images/delegation-modes.svg" alt="3 种委派模式对比：被动路由、专长优先、主助手统筹" width="100%" />
 </p>
 
-- **刚装上先试试手感** → 保持默认的 **被动路由（`passive`）**。
-- **日常主力开发推荐** → 选 **专长优先（`specialist-first`）**，大活派给专长模型，小问题直接秒答。
-- **复杂工程强分工** → 选 **主助手统筹（`orchestrator`）**，可按需开启 **严格校验（`strict`）**。主助手负责分工和验收：匹配专长且值得委派的实质工作必须交给子助手，否则直接做；该模式不会自动切换主助手模型，也不会自动开启团队看板。
+- **被动路由（`passive`）**：默认，主助手只在明确值得交接时派单。
+- **专长优先（`specialist-first`）**：日常开发主力，把实质专长工作交给子助手，简单问题直接回答。
+- **主助手统筹（`orchestrator`）**：复杂项目由主助手拆解、派单和验收，可配 `strict`；不会自动切换主模型或开启 Teams。
 
-> 这三档决定固定规则下的委派指引力度，不是智能选模或裁判开关。明确要求主助手自己回答或修改时，照用户要求执行；桥接是否可调用宿主选模工具，以实际连接和工具集为准。
-
----
+这三档只调整固定规则下的委派指引，不是智能选模或 API 裁判开关；用户明确要求主助手直接回答或修改时始终优先照做。
 
 ## 🛠️ 开发与参考
 
 ### 本地开发命令
 
 ```bash
-npm ci --ignore-scripts     # 安装依赖
-npm run check               # 类型检查 + 全量测试 + 构建产物
-node scripts/test-ui-settings.mjs  # 可选：使用本机 DSH Web/Chromium，离线验证操作流程及面板宽度；不读写个人配置
-npm pack --ignore-scripts   # 生成本地安装包
+npm ci --ignore-scripts     # 安装锁定依赖
+npm run check               # 类型检查、全量测试与构建
+node scripts/test-ui-settings.mjs  # 可选：离线验证 DSH Web 设置流程
+npm pack --ignore-scripts   # 生成安装包
 ```
 
 ### 三层代码结构
 
-源码严格分为三层，[layering.test.ts](test/layering.test.ts) 会在测试时自动拦截越层引用：
-
-- `src/core` — 与宿主无关的类别定义、V3 路由策略、活跃注册表、能力证据与本机 Agent 纯选模/快照模型
-- `src/adapter/dsh` — DSH 运行时接线、钩子、动态团队工具、本机 CLI 探测/执行/SSE 追踪与 Git Worktree 管理（DSH 升级时只需维护此层）
-- `src/ui` — 设置页交互、模型选择器、授权诊断面板、本机 Agent 管理页、聊天气泡工具卡片、会话面板列表与右侧栏实时会话视图
+- `src/core` — 类别、路由策略、能力证据和本机 Agent 纯选模逻辑
+- `src/adapter/dsh` — DSH 接线、CLI 探测/执行/SSE、能力桥、持久化与 Git Worktree
+- `src/ui` — 设置页、授权诊断、本机 Agent 面板、Diff 与实时会话视图
 
 ### 相关文档
 
 - [V3 配置示例](examples/router.patch.yml)
 - [架构说明与宿主触点清单](docs/ARCHITECTURE.md)
-- [希望 DSH 提供的上游扩展点提案](docs/UPSTREAM_PROPOSAL.md)
-- [1.0.0 实施方案](docs/IMPLEMENTATION_PLAN.md)
+- [上游扩展点提案](docs/UPSTREAM_PROPOSAL.md)
+- [实施方案](docs/IMPLEMENTATION_PLAN.md)
 - [实现与验证状态](docs/IMPLEMENTATION_STATUS.md)
 - [MIT 许可证](LICENSE)
 
 <details>
 <summary><strong>维护者发布与多版本 CI 策略（点击展开）</strong></summary>
 
-- [GitHub Actions 发布流水线](.github/workflows/publish.yml) 在面向 `main` 的 PR 和 `main` 推送上运行完整验证，不触发发布。
-- CI 只构建一次，把**同一份安装包**独立安装到 `engines.dsh` 列出的每个 DSH 版本中分别跑完整兼容测试；任一版本失败即拒绝发布。
-- 另有每日定时运行的 [宿主预警任务](.github/workflows/host-canary.yml)，使用同一份构建对 npm 上最新的 DSH 版本执行全量验证，仅预警、不阻塞发布。
-- 当推送与 `package.json`、`package-lock.json` 版本一致的 `vX.Y.Z` 稳定版标签且该提交位于 `main` 上时，CI 才会将已验证的安装包发布到 npm `latest`。
+- [GitHub Actions 发布流水线](.github/workflows/publish.yml) 在 PR 和 `main` 推送上运行完整验证，不直接发布。
+- CI 将同一份安装包安装到 `engines.dsh` 列出的宿主版本并运行兼容性套件。
+- 稳定 `vX.Y.Z` tag 只有在版本同时匹配 `package.json` 与 `package-lock.json` 时才会通过 OIDC 发布到 npm `latest`。
 
 </details>
