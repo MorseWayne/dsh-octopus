@@ -1,5 +1,12 @@
 import * as React from 'react';
 import {
+  buildConflictResolutionPrompt,
+  formatDiffAnnotationsPrompt,
+  parseUnifiedDiff,
+  type DiffAnnotation,
+  type ParsedDiffLine,
+} from '../core/diff-annotations.ts';
+import {
   formatRunDuration,
   isLocalAgentRunLive,
   summarizeRunTokens,
@@ -7,6 +14,7 @@ import {
   type LocalAgentRunSnapshot,
   type LocalAgentTranscriptItem,
   type LocalAgentWorktreeInfo,
+  type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
 import { LOCAL_AGENT_LABELS } from '../core/local-agents.ts';
 import {
@@ -395,31 +403,104 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-wt-msg[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #e5534b); }
 .dtr-sv-wt-msg[data-tone="success"] { color: var(--dsw-alias-state-success-primary, #3fb950); }
 .dtr-sv-diff-panel {
-  max-height: 320px;
+  max-height: 420px;
   overflow: auto;
   border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
   border-radius: var(--dsw-radius-md, 8px);
   background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,.08));
 }
+.dtr-sv-diff-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
+  background: var(--dsw-alias-bg-surface, rgba(24,24,28,.96));
+  font-size: 11.5px;
+}
 .dtr-sv-diff-files {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 4px 6px;
   padding: 6px 10px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18));
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11px;
 }
+.dtr-sv-diff-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 0.5px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.dtr-sv-diff-file-chip:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+}
+.dtr-sv-diff-file-chip[data-active="1"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 14%, transparent);
+  color: var(--dsw-alias-brand-primary, #58a6ff);
+}
 .dtr-sv-diff-code {
   margin: 0;
-  padding: 6px 0;
+  padding: 4px 0;
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
   line-height: 1.45;
 }
 .dtr-sv-diff-line {
-  padding: 0 10px;
+  display: flex;
+  align-items: stretch;
+  padding: 0 10px 0 4px;
   white-space: pre;
+}
+.dtr-sv-diff-line[data-annotatable="1"] {
+  cursor: pointer;
+}
+.dtr-sv-diff-line[data-annotatable="1"]:hover {
+  outline: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 35%, transparent);
+}
+.dtr-sv-diff-gutter {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 50px;
+  padding-right: 8px;
+  color: var(--dsw-alias-label-caption, #888);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.dtr-sv-diff-plus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.25;
+  color: var(--dsw-alias-brand-primary, #58a6ff);
+}
+.dtr-sv-diff-line[data-annotatable="1"]:hover .dtr-sv-diff-plus {
+  opacity: 1;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 16%, transparent);
+}
+.dtr-sv-diff-text {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .dtr-sv-diff-line[data-kind="add"] {
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 14%, transparent);
@@ -436,6 +517,70 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-diff-line[data-kind="meta"] {
   color: var(--dsw-alias-label-tertiary, #888);
   font-weight: 600;
+}
+.dtr-sv-note-box {
+  margin: 4px 10px 6px 54px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 42%, transparent);
+  background: var(--dsw-alias-bg-surface, rgba(24,24,28,.9));
+  font-family: inherit;
+  font-size: 12px;
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dtr-sv-note-card {
+  margin: 3px 10px 5px 54px;
+  padding: 6px 9px;
+  border-left: 2.5px solid var(--dsw-alias-brand-primary, #58a6ff);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 9%, transparent);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: normal;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dtr-sv-note-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--dsw-alias-label-primary, inherit);
+  line-height: 1.45;
+}
+.dtr-sv-note-actions {
+  display: inline-flex;
+  gap: 6px;
+  flex: none;
+}
+.dtr-sv-merge-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  background: var(--dsw-alias-bg-surface, transparent);
+}
+.dtr-sv-merge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.dtr-sv-merge-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: var(--dsw-alias-label-primary, inherit);
+  font: inherit;
+  font-size: 12px;
 }
 .dtr-sv-composer {
   flex: none;
@@ -618,21 +763,32 @@ function WorktreePanel({
   runId,
   worktree,
   live,
+  canResume,
   t,
   onMutated,
+  onSendFollowUp,
 }: {
   runId: string;
   worktree: LocalAgentWorktreeInfo;
   live: boolean;
+  canResume: boolean;
   t: Translate;
   onMutated: () => void;
+  onSendFollowUp: (prompt: string) => Promise<{ ok: true } | { ok: false; error: string }>;
 }) {
   const [diffOpen, setDiffOpen] = React.useState(false);
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const [confirmAction, setConfirmAction] = React.useState<'merge' | 'discard' | null>(null);
-  const [busyAction, setBusyAction] = React.useState<'merge' | 'discard' | null>(null);
-  const [feedback, setFeedback] = React.useState<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null);
+  const [mergeStrategy, setMergeStrategy] = React.useState<LocalAgentWorktreeMergeStrategy>('merge');
+  const [commitMessage, setCommitMessage] = React.useState('');
+  const [busyAction, setBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
+  const [feedback, setFeedback] = React.useState<{ tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean } | null>(null);
+  const [selectedFile, setSelectedFile] = React.useState<string | null>(null);
+  const [annotations, setAnnotations] = React.useState<DiffAnnotation[]>([]);
+  const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
+  const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = React.useState('');
 
   const loadDiff = React.useCallback(async () => {
     if (worktree.status !== 'active') return;
@@ -652,6 +808,15 @@ function WorktreePanel({
     }
   }, [live, worktree.status, loadDiff]);
 
+  const parsedFiles = React.useMemo(
+    () => (diffData?.diff ? parseUnifiedDiff(diffData.diff) : []),
+    [diffData?.diff],
+  );
+  const visibleFiles = React.useMemo(
+    () => (selectedFile ? parsedFiles.filter(f => f.path === selectedFile) : parsedFiles),
+    [parsedFiles, selectedFile],
+  );
+
   const totalAdd = diffData ? diffData.files.reduce((sum, f) => sum + f.additions, 0) : 0;
   const totalDel = diffData ? diffData.files.reduce((sum, f) => sum + f.deletions, 0) : 0;
 
@@ -664,15 +829,19 @@ function WorktreePanel({
   const handleMerge = async () => {
     setBusyAction('merge');
     setFeedback(null);
-    const res = await mergeLocalAgentWorktree(runId);
+    const res = await mergeLocalAgentWorktree(runId, {
+      strategy: mergeStrategy,
+      ...(commitMessage.trim() ? { commitMessage: commitMessage.trim() } : {}),
+    });
     setBusyAction(null);
     setConfirmAction(null);
     if (res.ok) {
       setFeedback({ tone: 'success', text: res.message });
       setDiffOpen(false);
+      setAnnotations([]);
       onMutated();
     } else {
-      setFeedback({ tone: 'error', text: res.error });
+      setFeedback({ tone: 'error', text: res.error, ...(res.conflict ? { conflict: true } : {}) });
     }
   };
 
@@ -685,17 +854,90 @@ function WorktreePanel({
     if (res.ok) {
       setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
       setDiffOpen(false);
+      setAnnotations([]);
       onMutated();
     } else {
       setFeedback({ tone: 'error', text: res.error });
     }
   };
 
+  const handleResolveConflict = async () => {
+    if (!canResume || busyAction) return;
+    setBusyAction('resolve');
+    const prompt = buildConflictResolutionPrompt(worktree.branch, worktree.baseBranch, feedback?.text);
+    const res = await onSendFollowUp(prompt);
+    setBusyAction(null);
+    if (res.ok) {
+      setFeedback({ tone: 'info', text: t('localAgentsWorktreeResolvingConflict') });
+      setDiffOpen(false);
+    } else {
+      setFeedback({ tone: 'error', text: res.error });
+    }
+  };
+
+  const openEditorForLine = (line: ParsedDiffLine, existing?: DiffAnnotation) => {
+    if (!line.annotatable) return;
+    setEditingLine(line);
+    setEditingNoteId(existing?.id ?? null);
+    setNoteDraft(existing?.note ?? '');
+  };
+
+  const saveCurrentNote = () => {
+    const trimmed = noteDraft.trim();
+    if (!editingLine || !trimmed) return;
+    const lineNum = editingLine.kind === 'del' ? editingLine.oldLine : (editingLine.newLine ?? editingLine.oldLine);
+    const side: 'new' | 'old' = editingLine.kind === 'del' ? 'old' : 'new';
+    const nextItem: DiffAnnotation = {
+      id: editingNoteId ?? `${editingLine.id}-${Date.now()}`,
+      file: editingLine.file,
+      ...(lineNum !== undefined ? { line: lineNum } : {}),
+      side,
+      code: editingLine.text.replace(/^[+\- ]/, ''),
+      note: trimmed,
+    };
+    setAnnotations(prev => (
+      editingNoteId
+        ? prev.map(item => (item.id === editingNoteId ? nextItem : item))
+        : [...prev, nextItem]
+    ));
+    setEditingLine(null);
+    setEditingNoteId(null);
+    setNoteDraft('');
+  };
+
+  const handleSendAnnotations = async () => {
+    if (!canResume || annotations.length === 0 || busyAction) return;
+    const prompt = formatDiffAnnotationsPrompt(annotations, worktree.branch);
+    if (!prompt) return;
+    setBusyAction('notes');
+    const res = await onSendFollowUp(prompt);
+    setBusyAction(null);
+    if (res.ok) {
+      setAnnotations([]);
+      setEditingLine(null);
+      setEditingNoteId(null);
+      setNoteDraft('');
+      setDiffOpen(false);
+    } else {
+      setFeedback({ tone: 'error', text: res.error });
+    }
+  };
+
+  const setupChips: string[] = [];
+  if (worktree.setup?.linked.length) setupChips.push(`linked: ${worktree.setup.linked.join(', ')}`);
+  if (worktree.setup?.copied.length) setupChips.push(`copied: ${worktree.setup.copied.join(', ')}`);
+  if (worktree.setup?.setupRan) setupChips.push('setup');
+
   return (
     <div className="dtr-sv-wt-bar">
       <div className="dtr-sv-wt-row">
         <span className="dtr-sv-pill">{statusLabel}</span>
         <span className="dtr-sv-wt-branch" title={worktree.path}>{worktree.branch}</span>
+        {setupChips.length > 0 && (
+          <span className="dtr-sv-pill" title={worktree.setup?.warnings?.join('\n') || setupChips.join(' · ')}>
+            {setupChips.join(' · ')}
+          </span>
+        )}
         {worktree.status === 'active' && diffData && (
           <span className="dtr-sv-wt-stats">
             <span>{diffData.hasChanges ? t('localAgentsWorktreeFilesCount', { count: diffData.files.length }) : t('localAgentsWorktreeNoChanges')}</span>
@@ -720,26 +962,7 @@ function WorktreePanel({
                   ? t('localAgentsWorktreeHideDiff')
                   : t('localAgentsWorktreeShowDiff')}
             </button>
-            {!live && confirmAction === 'merge' ? (
-              <>
-                <button
-                  type="button"
-                  className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={busyAction !== null}
-                  onClick={() => { void handleMerge(); }}
-                >
-                  {t('localAgentsWorktreeConfirmMerge')}
-                </button>
-                <button
-                  type="button"
-                  className="dtr-sv-btn"
-                  disabled={busyAction !== null}
-                  onClick={() => setConfirmAction(null)}
-                >
-                  {t('localAgentsWorktreeCancel')}
-                </button>
-              </>
-            ) : !live && confirmAction === 'discard' ? (
+            {!live && confirmAction === 'discard' ? (
               <>
                 <button
                   type="button"
@@ -758,7 +981,7 @@ function WorktreePanel({
                   {t('localAgentsWorktreeCancel')}
                 </button>
               </>
-            ) : !live ? (
+            ) : !live && confirmAction !== 'merge' ? (
               <>
                 <button
                   type="button"
@@ -782,42 +1005,249 @@ function WorktreePanel({
         )}
       </div>
 
+      {!live && worktree.status === 'active' && confirmAction === 'merge' && (
+        <div className="dtr-sv-merge-panel">
+          <div className="dtr-sv-merge-row">
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+              <input
+                type="radio"
+                name={`dtr-merge-${runId}`}
+                checked={mergeStrategy === 'merge'}
+                onChange={() => setMergeStrategy('merge')}
+              />
+              {t('localAgentsWorktreeMergeStrategyMerge')}
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+              <input
+                type="radio"
+                name={`dtr-merge-${runId}`}
+                checked={mergeStrategy === 'squash'}
+                onChange={() => setMergeStrategy('squash')}
+              />
+              {t('localAgentsWorktreeMergeStrategySquash')}
+            </label>
+          </div>
+          <div className="dtr-sv-merge-row">
+            <input
+              type="text"
+              className="dtr-sv-merge-input"
+              value={commitMessage}
+              disabled={busyAction !== null}
+              placeholder={t('localAgentsWorktreeCommitPlaceholder')}
+              onChange={e => setCommitMessage(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={busyAction !== null}
+              onClick={() => { void handleMerge(); }}
+            >
+              {t('localAgentsWorktreeConfirmMerge')}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={busyAction !== null}
+              onClick={() => setConfirmAction(null)}
+            >
+              {t('localAgentsWorktreeCancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {feedback && (
-        <div className="dtr-sv-wt-msg" data-tone={feedback.tone}>{feedback.text}</div>
+        <div className="dtr-sv-wt-row">
+          <div className="dtr-sv-wt-msg" data-tone={feedback.tone} style={{ flex: '1 1 auto' }}>
+            {feedback.text}
+          </div>
+          {feedback.conflict && canResume && !live && worktree.status === 'active' && (
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={busyAction !== null}
+              onClick={() => { void handleResolveConflict(); }}
+            >
+              {busyAction === 'resolve'
+                ? t('localAgentsWorktreeResolvingConflict')
+                : t('localAgentsWorktreeResolveConflict')}
+            </button>
+          )}
+        </div>
       )}
 
       {diffOpen && diffData && (
         <div className="dtr-sv-diff-panel">
-          {diffData.files.length > 0 && (
-            <div className="dtr-sv-diff-files">
-              {diffData.files.map(file => (
-                <span key={file.path}>
-                  <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
-                  {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
-                  {file.deletions > 0 && <span className="dtr-sv-del"> -{file.deletions}</span>}
-                </span>
-              ))}
+          {diffData.hasChanges && (
+            <div className="dtr-sv-diff-toolbar">
+              <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)' }}>
+                {t('localAgentsDiffAnnotateHint')}
+              </span>
+              {annotations.length > 0 && (
+                <div className="dtr-sv-wt-actions" style={{ marginLeft: 0 }}>
+                  <button
+                    type="button"
+                    className="dtr-sv-btn dtr-sv-btn-primary"
+                    disabled={!canResume || live || busyAction !== null}
+                    onClick={() => { void handleSendAnnotations(); }}
+                  >
+                    {busyAction === 'notes'
+                      ? t('localAgentsDiffSendingNotes')
+                      : annotations.length === 1
+                        ? t('localAgentsDiffSendNotesSingle')
+                        : t('localAgentsDiffSendNotes', { count: annotations.length })}
+                  </button>
+                  <button
+                    type="button"
+                    className="dtr-sv-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      setAnnotations([]);
+                      setEditingLine(null);
+                      setEditingNoteId(null);
+                      setNoteDraft('');
+                    }}
+                  >
+                    {t('localAgentsDiffClearNotes')}
+                  </button>
+                </div>
+              )}
             </div>
           )}
-          {diffData.diff ? (
-            <pre className="dtr-sv-diff-code">
-              {diffData.diff.split('\n').map((line, idx) => {
-                const kind = line.startsWith('@@')
-                  ? 'hunk'
-                  : line.startsWith('diff --git') || line.startsWith('--- ') || line.startsWith('+++ ')
-                    ? 'meta'
-                    : line.startsWith('+')
-                      ? 'add'
-                      : line.startsWith('-')
-                        ? 'del'
-                        : 'ctx';
+
+          {diffData.files.length > 0 && (
+            <div className="dtr-sv-diff-files">
+              {diffData.files.length > 1 && (
+                <button
+                  type="button"
+                  className="dtr-sv-diff-file-chip"
+                  data-active={selectedFile === null ? '1' : '0'}
+                  onClick={() => setSelectedFile(null)}
+                >
+                  {t('localAgentsDiffAllFiles')} ({diffData.files.length})
+                </button>
+              )}
+              {diffData.files.map(file => {
+                const noteCount = annotations.filter(a => a.file === file.path).length;
                 return (
-                  <div key={idx} className="dtr-sv-diff-line" data-kind={kind}>
-                    {line || ' '}
-                  </div>
+                  <button
+                    key={file.path}
+                    type="button"
+                    className="dtr-sv-diff-file-chip"
+                    data-active={selectedFile === file.path ? '1' : '0'}
+                    onClick={() => setSelectedFile(prev => (prev === file.path ? null : file.path))}
+                  >
+                    <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
+                    {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
+                    {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+                    {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
+                  </button>
                 );
               })}
-            </pre>
+            </div>
+          )}
+
+          {visibleFiles.length > 0 ? (
+            <div className="dtr-sv-diff-code">
+              {visibleFiles.map(file => (
+                <React.Fragment key={file.path}>
+                  {file.lines.map(line => {
+                    const lineNum = line.kind === 'del' ? line.oldLine : (line.newLine ?? line.oldLine);
+                    const lineSide: 'new' | 'old' = line.kind === 'del' ? 'old' : 'new';
+                    const attachedNotes = line.annotatable
+                      ? annotations.filter(a => a.file === line.file && a.line === lineNum && a.side === lineSide)
+                      : [];
+                    const isEditing = editingLine?.id === line.id;
+                    return (
+                      <React.Fragment key={line.id}>
+                        <div
+                          className="dtr-sv-diff-line"
+                          data-kind={line.kind}
+                          data-annotatable={line.annotatable ? '1' : '0'}
+                          title={line.annotatable ? t('localAgentsDiffAddNote') : undefined}
+                          onClick={() => {
+                            if (line.annotatable) openEditorForLine(line);
+                          }}
+                        >
+                          <span className="dtr-sv-diff-gutter">
+                            <span className="dtr-sv-diff-plus">{line.annotatable ? '+' : ''}</span>
+                            <span>{lineNum ?? ''}</span>
+                          </span>
+                          <span className="dtr-sv-diff-text">{line.text || ' '}</span>
+                        </div>
+
+                        {attachedNotes.map(note => (
+                          <div key={note.id} className="dtr-sv-note-card">
+                            <div className="dtr-sv-note-text">{note.note}</div>
+                            <div className="dtr-sv-note-actions">
+                              <button
+                                type="button"
+                                className="dtr-sv-btn"
+                                onClick={() => openEditorForLine(line, note)}
+                              >
+                                {t('localAgentsDiffEditNote')}
+                              </button>
+                              <button
+                                type="button"
+                                className="dtr-sv-btn dtr-sv-btn-danger"
+                                onClick={() => setAnnotations(prev => prev.filter(a => a.id !== note.id))}
+                              >
+                                {t('localAgentsDiffDeleteNote')}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+
+                        {isEditing && (
+                          <div className="dtr-sv-note-box">
+                            <textarea
+                              className="dtr-sv-textarea"
+                              rows={2}
+                              autoFocus
+                              value={noteDraft}
+                              placeholder={t('localAgentsDiffNotePlaceholder')}
+                              onChange={e => setNoteDraft(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  saveCurrentNote();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingLine(null);
+                                  setEditingNoteId(null);
+                                  setNoteDraft('');
+                                }
+                              }}
+                            />
+                            <div className="dtr-sv-wt-actions" style={{ marginLeft: 0 }}>
+                              <button
+                                type="button"
+                                className="dtr-sv-btn dtr-sv-btn-primary"
+                                disabled={!noteDraft.trim()}
+                                onClick={saveCurrentNote}
+                              >
+                                {t('localAgentsDiffSaveNote')}
+                              </button>
+                              <button
+                                type="button"
+                                className="dtr-sv-btn"
+                                onClick={() => {
+                                  setEditingLine(null);
+                                  setEditingNoteId(null);
+                                  setNoteDraft('');
+                                }}
+                              >
+                                {t('localAgentsWorktreeCancel')}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </React.Fragment>
+              ))}
+            </div>
           ) : (
             <div className="dtr-sv-wt-msg" style={{ padding: '8px 10px' }}>{t('localAgentsWorktreeNoChanges')}</div>
           )}
@@ -975,8 +1405,19 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           runId={run.runId}
           worktree={run.worktree}
           live={live}
+          canResume={Boolean(run.canResume)}
           t={t}
           onMutated={refresh}
+          onSendFollowUp={async (promptText) => {
+            pinnedRef.current = true;
+            setResumeError(null);
+            const res = await resume(promptText);
+            if (!res.ok) {
+              setResumeError(res.error);
+              return { ok: false, error: res.error };
+            }
+            return { ok: true };
+          }}
         />
       )}
 

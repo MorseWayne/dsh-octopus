@@ -16,6 +16,13 @@ export interface LocalAgentRunEvent {
     summary: string;
     detail?: string;
 }
+export type LocalAgentWorktreeMergeStrategy = 'merge' | 'squash';
+export interface LocalAgentWorktreeSetupSummary {
+    copied: string[];
+    linked: string[];
+    setupRan?: boolean;
+    warnings?: string[];
+}
 export interface LocalAgentWorktreeInfo {
     path: string;
     branch: string;
@@ -26,6 +33,8 @@ export interface LocalAgentWorktreeInfo {
     mergedAt?: number;
     discardedAt?: number;
     mergeCommit?: string;
+    mergeStrategy?: LocalAgentWorktreeMergeStrategy;
+    setup?: LocalAgentWorktreeSetupSummary;
 }
 export interface LocalAgentDiffFile {
     path: string;

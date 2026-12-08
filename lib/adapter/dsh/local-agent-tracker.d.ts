@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type LocalAgentDiffResponse, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
-import type { WorktreeMergeResult } from './local-agent-worktree.ts';
+import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 export interface StartTrackedRunInput {
     sessionId?: string;
@@ -44,7 +44,7 @@ export interface LocalAgentRouteActions {
         status: number;
         error: string;
     }>;
-    merge?: (runId: string) => Promise<{
+    merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{
         ok: true;
         result: WorktreeMergeResult;
         run?: LocalAgentRunSnapshot;

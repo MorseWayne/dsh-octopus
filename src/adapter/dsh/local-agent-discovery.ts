@@ -90,11 +90,24 @@ export function envWithBinaryDir(command: string, baseEnv: NodeJS.ProcessEnv = p
   return { ...baseEnv, PATH: [dir, ...parts].join(delimiter) };
 }
 
-async function readVersion(command: string, signal?: AbortSignal): Promise<string | undefined> {
+export function envForLocalAgent(
+  id: LocalAgentId,
+  command: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env = envWithBinaryDir(command, baseEnv);
+  if (id === 'agy') {
+    // Prevent AGY CLI from silently replacing itself mid-probe or mid-run.
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+  }
+  return env;
+}
+
+async function readVersion(id: LocalAgentId, command: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
     const { stdout, stderr } = await execFileAsync(command, ['--version'], {
       timeout: VERSION_TIMEOUT_MS,
-      env: envWithBinaryDir(command),
+      env: envForLocalAgent(id, command),
       ...(signal ? { signal } : {}),
     });
     const text = (stdout || stderr).trim().split(/\r?\n/)[0]?.trim() ?? '';
@@ -255,7 +268,7 @@ async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ 
     const { stdout, stderr } = await execFileAsync(command, ['models'], {
       timeout: AGY_PROBE_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
-      env: envWithBinaryDir(command),
+      env: envForLocalAgent('agy', command),
       ...(signal ? { signal } : {}),
     });
     const combined = `${stdout}\n${stderr}`;
@@ -297,7 +310,7 @@ export async function probeSingleLocalAgent(
     return { ...base, available: false, models: [], ...(resolved.error ? { error: resolved.error } : {}) };
   }
   const command = resolved.command;
-  const versionPromise = readVersion(command, signal);
+  const versionPromise = readVersion(id, command, signal);
 
   if (id === 'codex') {
     try {

@@ -1,4 +1,4 @@
-import { type LocalAgentDiffResponse, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
+import { type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
 export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
 export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
 export declare const LOCAL_AGENT_RUN_ADDRESS_PREFIX = "dsh-resource://local-agent/run/";
@@ -37,7 +37,10 @@ export declare function fetchLocalAgentDiff(runId: string, signal?: AbortSignal)
     ok: false;
     error: string;
 }>;
-export declare function mergeLocalAgentWorktree(runId: string): Promise<{
+export declare function mergeLocalAgentWorktree(runId: string, options?: {
+    strategy?: LocalAgentWorktreeMergeStrategy;
+    commitMessage?: string;
+}): Promise<{
     ok: true;
     message: string;
     run?: LocalAgentRunSnapshot;

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
-import { envWithBinaryDir } from './local-agent-discovery.ts';
+import { envForLocalAgent } from './local-agent-discovery.ts';
 
 export interface LocalAgentStreamEvent {
   kind: LocalAgentRunEventKind;
@@ -756,7 +756,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
 
     const child = spawn(request.command, args, {
       cwd: request.cwd,
-      env: envWithBinaryDir(request.command),
+      env: envForLocalAgent(request.agent, request.command),
       stdio: [isCodex ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,

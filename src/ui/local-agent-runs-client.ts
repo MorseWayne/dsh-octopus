@@ -10,6 +10,7 @@ import {
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentRunSnapshot,
+  type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
@@ -258,13 +259,18 @@ export async function fetchLocalAgentDiff(
 
 export async function mergeLocalAgentWorktree(
   runId: string,
+  options?: { strategy?: LocalAgentWorktreeMergeStrategy; commitMessage?: string },
 ): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | { ok: false; conflict?: boolean; error: string }> {
   try {
     const res = await fetchWithFallback(LOCAL_AGENT_MERGE_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ runId }),
+      body: JSON.stringify({
+        runId,
+        ...(options?.strategy ? { strategy: options.strategy } : {}),
+        ...(options?.commitMessage?.trim() ? { commitMessage: options.commitMessage.trim() } : {}),
+      }),
       cache: 'no-store',
     });
     if (!res) return { ok: false, error: 'unavailable' };

@@ -24,7 +24,7 @@ import {
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
-import type { WorktreeMergeResult } from './local-agent-worktree.ts';
+import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 import { hostPackageSources } from './reviewed-coverage.ts';
 
 export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
@@ -87,7 +87,7 @@ export interface LocalAgentTrackerChange {
 export interface LocalAgentRouteActions {
   resume?: (runId: string, prompt: string) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   diff?: (runId: string) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
-  merge?: (runId: string) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
+  merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
 }
 
@@ -738,7 +738,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...snapshot,
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
-    ...(snapshot.worktree ? { worktree: { ...snapshot.worktree } } : {}),
+    ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
     canResume: canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
@@ -983,10 +983,15 @@ export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown };
+        const body = await request.json() as { runId?: unknown; strategy?: unknown; commitMessage?: unknown };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-        const result = await actions.merge(runId);
+        const strategy = body?.strategy === 'squash' ? 'squash' : body?.strategy === 'merge' ? 'merge' : undefined;
+        const commitMessage = typeof body?.commitMessage === 'string' ? body.commitMessage : undefined;
+        const options: WorktreeMergeOptions | undefined = (strategy || commitMessage !== undefined)
+          ? { ...(strategy ? { strategy } : {}), ...(commitMessage !== undefined ? { commitMessage } : {}) }
+          : undefined;
+        const result = await actions.merge(runId, options);
         if (!result.ok) {
           return Response.json(
             { ok: false, error: result.error, ...(result.conflict ? { conflict: true } : {}) },

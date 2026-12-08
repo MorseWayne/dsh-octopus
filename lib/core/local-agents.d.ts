@@ -13,6 +13,8 @@ export declare const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export declare const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
 export declare const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
 export declare const MAX_LOCAL_AGENT_EXCEPTIONS = 64;
+export declare const MAX_WORKTREE_SHARED_DIRS = 32;
+export declare const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
 export declare const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>>;
 /** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
 export declare const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>>;
@@ -39,6 +41,10 @@ export interface LocalAgentsConfig {
     /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
     writePolicy?: LocalAgentWritePolicy;
     timeoutSeconds: number;
+    /** Optional repository-relative gitignored directories to symlink into new isolated worktrees (e.g. node_modules, .cache). */
+    worktreeSharedDirs?: string[];
+    /** Optional setup command executed inside newly created isolated worktrees. */
+    worktreeSetupCommand?: string;
 }
 export interface LocalAgentModelEntry {
     id: string;
@@ -74,6 +80,7 @@ export declare function effectiveLocalAgentWritePolicy(config: Pick<LocalAgentsC
 export declare function shouldAutoWorktree(writePolicy: LocalAgentWritePolicy, categoryId: string, explicitWorktree?: boolean): boolean;
 export declare function createDefaultLocalAgentsConfig(): LocalAgentsConfig;
 export declare function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig;
+export declare function normalizeWorktreeRelativePath(raw: string): string | undefined;
 export declare function parseLocalAgentsConfig(input: unknown, basePath?: string): LocalAgentsConfig;
 export declare function sortEfforts(efforts: Iterable<string>): string[];
 /**

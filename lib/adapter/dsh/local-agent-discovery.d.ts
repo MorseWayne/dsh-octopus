@@ -6,6 +6,7 @@ export declare function resolveLocalAgentCommand(id: LocalAgentId, configuredCom
     error?: string;
 };
 export declare function envWithBinaryDir(command: string, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+export declare function envForLocalAgent(id: LocalAgentId, command: string, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 export declare function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal): Promise<LocalAgentStatus>;
 export type LocalAgentProbeFn = (id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal) => Promise<LocalAgentStatus>;
 export declare class LocalAgentDiscovery {

@@ -1,7 +1,19 @@
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
@@ -9,13 +21,33 @@ import {
   type LocalAgentDiffFile,
   type LocalAgentDiffResponse,
   type LocalAgentWorktreeInfo,
+  type LocalAgentWorktreeMergeStrategy,
+  type LocalAgentWorktreeSetupSummary,
 } from '../../core/local-agent-runs.ts';
+import { normalizeWorktreeRelativePath } from '../../core/local-agents.ts';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_DIFF_CHARS = 180_000;
 const MAX_UNTRACKED_FILE_BYTES = 128 * 1024;
 const GIT_TIMEOUT_MS = 20_000;
+const SETUP_COMMAND_TIMEOUT_MS = 120_000;
+const MAX_WORKTREEINCLUDE_BYTES = 256 * 1024;
+const MAX_WORKTREEINCLUDE_ENTRIES = 1_000;
+const MAX_COPY_TOTAL_BYTES = 256 * 1024 * 1024; // 256 MiB per worktree
+const MAX_COPY_TOTAL_ENTRIES = 10_000;
+const MAX_COMMIT_MESSAGE_CHARS = 500;
+
+export interface WorktreeCreateOptions {
+  worktreeBaseDir?: string;
+  sharedDirs?: readonly string[];
+  setupCommand?: string;
+}
+
+export interface WorktreeMergeOptions {
+  strategy?: LocalAgentWorktreeMergeStrategy;
+  commitMessage?: string;
+}
 
 async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   const result = await execFileAsync('git', args, {
@@ -30,16 +62,301 @@ async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; st
   };
 }
 
+function runGitCheckIgnore(repoRoot: string, candidates: readonly string[]): Promise<Set<string>> {
+  if (candidates.length === 0) return Promise.resolve(new Set());
+  return new Promise<Set<string>>((resolveSet) => {
+    const child = spawn('git', ['check-ignore', '--stdin', '-z'], {
+      cwd: repoRoot,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      resolveSet(new Set());
+    }, GIT_TIMEOUT_MS);
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolveSet(new Set());
+    });
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.on('close', () => {
+      clearTimeout(timer);
+      const out = Buffer.concat(chunks).toString('utf8');
+      const ignored = new Set<string>();
+      for (const entry of out.split('\0')) {
+        if (entry) ignored.add(entry);
+      }
+      resolveSet(ignored);
+    });
+    try {
+      child.stdin.on('error', () => { /* ignore */ });
+      child.stdin.end(`${candidates.join('\0')}\0`);
+    } catch {
+      clearTimeout(timer);
+      resolveSet(new Set());
+    }
+  });
+}
+
 function sanitizeWorktreeId(runId: string): string {
   const cleaned = runId.replace(/[^a-zA-Z0-9._-]/g, '-');
   return cleaned || `run-${Date.now()}`;
 }
 
+export function parseWorktreeIncludeFile(repoRoot: string): string[] {
+  const includeFile = join(repoRoot, '.worktreeinclude');
+  if (!existsSync(includeFile)) return [];
+  let stat;
+  try {
+    stat = statSync(includeFile);
+  } catch {
+    return [];
+  }
+  if (!stat.isFile() || stat.size > MAX_WORKTREEINCLUDE_BYTES) return [];
+
+  let content: string;
+  try {
+    content = readFileSync(includeFile, 'utf8');
+  } catch {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const normalized = normalizeWorktreeRelativePath(trimmed);
+    if (!normalized) continue;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      entries.push(normalized);
+      if (entries.length >= MAX_WORKTREEINCLUDE_ENTRIES) break;
+    }
+  }
+  return entries;
+}
+
+function isWithinRoot(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}${sep}`);
+}
+
+interface CopyBudget {
+  bytes: number;
+  entries: number;
+}
+
+function measureCopySource(
+  sourcePath: string,
+  budget: CopyBudget,
+  isTopLevel: boolean,
+): { ok: true } | { ok: false; reason: string } {
+  const lst = isTopLevel ? statSync(sourcePath) : lstatSync(sourcePath);
+  budget.entries += 1;
+  if (budget.entries > MAX_COPY_TOTAL_ENTRIES) {
+    return { ok: false, reason: `exceeds entry budget (${MAX_COPY_TOTAL_ENTRIES})` };
+  }
+  if (!isTopLevel && lst.isSymbolicLink()) {
+    return { ok: true };
+  }
+  if (lst.isFile()) {
+    budget.bytes += lst.size;
+    if (budget.bytes > MAX_COPY_TOTAL_BYTES) {
+      return { ok: false, reason: `exceeds copy budget (${Math.round(MAX_COPY_TOTAL_BYTES / (1024 * 1024))} MiB)` };
+    }
+    return { ok: true };
+  }
+  if (lst.isDirectory()) {
+    for (const name of readdirSync(sourcePath)) {
+      const child = measureCopySource(join(sourcePath, name), budget, false);
+      if (!child.ok) return child;
+    }
+  }
+  return { ok: true };
+}
+
+function copyTree(sourcePath: string, destPath: string, isTopLevel: boolean): void {
+  const lst = isTopLevel ? statSync(sourcePath) : lstatSync(sourcePath);
+  if (!isTopLevel && lst.isSymbolicLink()) {
+    const target = readlinkSync(sourcePath);
+    mkdirSync(dirname(destPath), { recursive: true });
+    symlinkSync(target, destPath);
+    return;
+  }
+  if (lst.isFile()) {
+    mkdirSync(dirname(destPath), { recursive: true });
+    copyFileSync(sourcePath, destPath);
+    return;
+  }
+  if (lst.isDirectory()) {
+    mkdirSync(destPath, { recursive: true });
+    for (const name of readdirSync(sourcePath)) {
+      copyTree(join(sourcePath, name), join(destPath, name), false);
+    }
+  }
+}
+
+async function runSetupCommand(
+  worktreePath: string,
+  repoRoot: string,
+  branch: string,
+  command: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  return new Promise((resolveCmd) => {
+    const isWin = process.platform === 'win32';
+    const shell = isWin ? (process.env.COMSPEC || 'cmd.exe') : (process.env.SHELL || '/bin/bash');
+    const args = isWin ? ['/d', '/s', '/c', command] : ['-lc', command];
+    const child = spawn(shell, args, {
+      cwd: worktreePath,
+      env: {
+        ...process.env,
+        TEAM_ROUTER_ROOT_PATH: repoRoot,
+        TEAM_ROUTER_WORKTREE_PATH: worktreePath,
+        TEAM_ROUTER_WORKTREE_BRANCH: branch,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let outputTail = '';
+    let settled = false;
+    const appendTail = (chunk: Buffer | string) => {
+      outputTail = (outputTail + String(chunk)).slice(-1200);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      resolveCmd({ ok: false, error: `Worktree setup command timed out after ${Math.round(SETUP_COMMAND_TIMEOUT_MS / 1000)}s` });
+    }, SETUP_COMMAND_TIMEOUT_MS);
+    child.stdout?.on('data', appendTail);
+    child.stderr?.on('data', appendTail);
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveCmd({ ok: false, error: `Failed to run worktree setup command: ${err.message}` });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolveCmd({ ok: true });
+      } else {
+        const tail = outputTail.trim().split(/\r?\n/).slice(-3).join(' | ');
+        resolveCmd({
+          ok: false,
+          error: `Worktree setup command exited with code ${code ?? 'unknown'}${tail ? `: ${safeSlice(tail, 240)}` : ''}`,
+        });
+      }
+    });
+  });
+}
+
+async function prepareWorktreeEnvironment(
+  repoRoot: string,
+  worktreePath: string,
+  branch: string,
+  options?: Pick<WorktreeCreateOptions, 'sharedDirs' | 'setupCommand'>,
+): Promise<LocalAgentWorktreeSetupSummary | undefined> {
+  const sharedCandidates: string[] = [];
+  const sharedSeen = new Set<string>();
+  for (const raw of options?.sharedDirs ?? []) {
+    const norm = normalizeWorktreeRelativePath(raw);
+    if (norm && !sharedSeen.has(norm)) {
+      sharedSeen.add(norm);
+      sharedCandidates.push(norm);
+    }
+  }
+  const includeCandidates = parseWorktreeIncludeFile(repoRoot);
+  const allCandidates = [...new Set([...sharedCandidates, ...includeCandidates])];
+  const ignoredSet = allCandidates.length > 0 ? await runGitCheckIgnore(repoRoot, allCandidates) : new Set<string>();
+
+  const linked: string[] = [];
+  const copied: string[] = [];
+  const warnings: string[] = [];
+  const applied = new Set<string>();
+
+  // 1) Shared ignored directories (symlinks/junctions) applied first.
+  for (const relPath of sharedCandidates) {
+    if (!ignoredSet.has(relPath)) continue;
+    const src = join(repoRoot, relPath);
+    const dst = join(worktreePath, relPath);
+    if (!isWithinRoot(repoRoot, src) || !isWithinRoot(worktreePath, dst)) continue;
+    if (!existsSync(src) || existsSync(dst)) continue;
+    try {
+      const st = statSync(src);
+      if (!st.isDirectory()) continue;
+      const realSrc = realpathSync(src);
+      mkdirSync(dirname(dst), { recursive: true });
+      symlinkSync(realSrc, dst, process.platform === 'win32' ? 'junction' : 'dir');
+      linked.push(relPath);
+      applied.add(relPath);
+    } catch (err) {
+      warnings.push(`Could not link shared directory "${relPath}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 2) Private copies from .worktreeinclude (only existing gitignored files/dirs).
+  const budget: CopyBudget = { bytes: 0, entries: 0 };
+  for (const relPath of includeCandidates) {
+    if (applied.has(relPath)) continue;
+    if (!ignoredSet.has(relPath)) continue;
+    const src = join(repoRoot, relPath);
+    const dst = join(worktreePath, relPath);
+    if (!isWithinRoot(repoRoot, src) || !isWithinRoot(worktreePath, dst)) continue;
+    if (!existsSync(src) || existsSync(dst)) continue;
+    try {
+      const checkBudget: CopyBudget = { ...budget };
+      const measured = measureCopySource(src, checkBudget, true);
+      if (!measured.ok) {
+        warnings.push(`Skipped .worktreeinclude entry "${relPath}" (${measured.reason})`);
+        continue;
+      }
+      copyTree(src, dst, true);
+      budget.bytes = checkBudget.bytes;
+      budget.entries = checkBudget.entries;
+      copied.push(relPath);
+      applied.add(relPath);
+    } catch (err) {
+      warnings.push(`Could not copy "${relPath}" from .worktreeinclude: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 3) Optional user-configured worktree setup command.
+  let setupRan = false;
+  const setupCmd = options?.setupCommand?.trim();
+  if (setupCmd) {
+    setupRan = true;
+    const res = await runSetupCommand(worktreePath, repoRoot, branch, setupCmd);
+    if (!res.ok) {
+      warnings.push(res.error);
+    }
+  }
+
+  if (linked.length === 0 && copied.length === 0 && !setupRan && warnings.length === 0) {
+    return undefined;
+  }
+  return {
+    copied,
+    linked,
+    ...(setupRan ? { setupRan: true } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+}
+
 export async function createLocalAgentWorktree(
   cwd: string,
   runId: string,
-  worktreeBaseDir?: string,
+  baseOrOptions?: string | WorktreeCreateOptions,
 ): Promise<LocalAgentWorktreeInfo> {
+  const options: WorktreeCreateOptions = typeof baseOrOptions === 'string'
+    ? { worktreeBaseDir: baseOrOptions }
+    : (baseOrOptions ?? {});
+
   let repoRoot: string;
   let baseCommit: string;
   let baseBranch: string;
@@ -57,7 +374,7 @@ export async function createLocalAgentWorktree(
   }
 
   const safeId = sanitizeWorktreeId(runId);
-  const rootDir = resolve(worktreeBaseDir ?? join(tmpdir(), 'dsh-team-router-worktrees'));
+  const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-team-router-worktrees'));
   mkdirSync(rootDir, { recursive: true });
   const worktreePath = join(rootDir, safeId);
   const branch = `team-router/${safeId}`;
@@ -73,6 +390,8 @@ export async function createLocalAgentWorktree(
     throw new PreparationRefused(`Failed to create isolated Git worktree "${branch}": ${detail}`);
   }
 
+  const setup = await prepareWorktreeEnvironment(repoRoot, worktreePath, branch, options);
+
   return {
     path: worktreePath,
     branch,
@@ -80,6 +399,7 @@ export async function createLocalAgentWorktree(
     baseCommit,
     repoRoot,
     status: 'active',
+    ...(setup ? { setup } : {}),
   };
 }
 
@@ -122,6 +442,22 @@ function parseNameStatusCode(code: string): LocalAgentDiffFile['status'] {
   return 'modified';
 }
 
+function activeLinkedSymlinks(info: LocalAgentWorktreeInfo): Set<string> {
+  const result = new Set<string>();
+  for (const relPath of info.setup?.linked ?? []) {
+    const full = join(info.path, relPath);
+    try {
+      if (lstatSync(full).isSymbolicLink()) result.add(relPath);
+    } catch { /* ignore */ }
+  }
+  return result;
+}
+
+function gitPathspecWithExcludes(excludes: Iterable<string>): string[] {
+  const specs = [...excludes].map(p => `:(exclude)${p}`);
+  return specs.length > 0 ? ['--', '.', ...specs] : [];
+}
+
 export async function getLocalAgentWorktreeDiff(
   runId: string,
   info: LocalAgentWorktreeInfo,
@@ -137,6 +473,7 @@ export async function getLocalAgentWorktreeDiff(
     };
   }
 
+  const linkedSymlinks = activeLinkedSymlinks(info);
   const fileMap = new Map<string, LocalAgentDiffFile>();
 
   // 1) Tracked changes (committed on the worktree branch + staged/unstaged in worktree) vs baseCommit.
@@ -179,10 +516,10 @@ export async function getLocalAgentWorktreeDiff(
     patchChunks.push(trackedDiffRes.stdout);
   }
 
-  // 2) Untracked files created inside the worktree.
+  // 2) Untracked files created inside the worktree (skip linked shared directory symlinks).
   for (const line of untrackedRes.stdout.split('\n')) {
     const relPath = line.trim();
-    if (!relPath) continue;
+    if (!relPath || linkedSymlinks.has(relPath)) continue;
     const { additions, patch } = buildUntrackedDiff(info.path, relPath);
     fileMap.set(relPath, {
       path: relPath,
@@ -215,6 +552,7 @@ export interface WorktreeMergeResult {
   conflict?: boolean;
   filesChanged: number;
   commit?: string;
+  strategy?: LocalAgentWorktreeMergeStrategy;
   message: string;
 }
 
@@ -227,9 +565,16 @@ async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
   return ['-c', 'user.name=DSH Team Router', '-c', 'user.email=team-router@local'];
 }
 
+function normalizeCommitMessage(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '').replace(/\r\n/g, '\n').trim();
+  if (!cleaned) return fallback;
+  return safeSlice(cleaned, MAX_COMMIT_MESSAGE_CHARS).trim() || fallback;
+}
+
 export async function mergeLocalAgentWorktree(
   runId: string,
   info: LocalAgentWorktreeInfo,
+  options?: WorktreeMergeOptions,
 ): Promise<WorktreeMergeResult> {
   if (info.status !== 'active') {
     return { ok: false, filesChanged: 0, message: `Worktree is already ${info.status}.` };
@@ -238,36 +583,79 @@ export async function mergeLocalAgentWorktree(
     return { ok: false, filesChanged: 0, message: 'Worktree directory no longer exists on disk.' };
   }
 
+  const strategy: LocalAgentWorktreeMergeStrategy = options?.strategy === 'squash' ? 'squash' : 'merge';
+  const defaultMsg = `team-router: local agent changes (${runId})`;
+  const commitMessage = normalizeCommitMessage(options?.commitMessage, defaultMsg);
+  const hasCustomMessage = Boolean(options?.commitMessage?.trim());
+
   const diffPreview = await getLocalAgentWorktreeDiff(runId, info);
   if (!diffPreview.hasChanges) {
     await discardLocalAgentWorktree(info);
-    return { ok: true, filesChanged: 0, message: 'No changes to merge; cleaned up empty worktree.' };
+    return { ok: true, filesChanged: 0, strategy, message: 'No changes to merge; cleaned up empty worktree.' };
   }
 
   const authorFlags = await ensureGitAuthorFlags(info.repoRoot);
 
-  // Stage and commit any dirty working tree changes inside the isolated worktree branch.
-  const dirtyStatus = (await runGit(info.path, ['status', '--porcelain'])).stdout.trim();
+  // Stage and commit any dirty working tree changes inside the isolated worktree branch,
+  // excluding linked shared-directory symlinks so they never leak into Git history.
+  const linkedExcludes = gitPathspecWithExcludes(activeLinkedSymlinks(info));
+  const dirtyStatus = (await runGit(info.path, ['status', '--porcelain', ...linkedExcludes])).stdout.trim();
   if (dirtyStatus) {
-    await runGit(info.path, ['add', '-A']);
+    await runGit(info.path, ['add', '-A', ...linkedExcludes]);
     await runGit(info.path, [
       ...authorFlags,
       'commit',
-      '-m', `team-router: local agent changes (${runId})`,
+      '-m', commitMessage,
     ]);
   }
 
   // Merge the temporary branch into the main repository's current HEAD.
   try {
-    await runGit(info.repoRoot, [
-      ...authorFlags,
-      'merge',
-      '--no-edit',
-      info.branch,
-    ]);
+    if (strategy === 'squash') {
+      // Guard: refuse squash merge if main checkout already has staged or unstaged edits to tracked files
+      // so rollback never clobbers the user's own work.
+      const mainDirty = (await runGit(info.repoRoot, ['status', '--porcelain', '--untracked-files=no'])).stdout.trim();
+      if (mainDirty) {
+        return {
+          ok: false,
+          conflict: true,
+          filesChanged: diffPreview.files.length,
+          strategy,
+          message: `Squash merge stopped because the main working tree has uncommitted tracked changes. Commit or stash them first; worktree "${info.branch}" was preserved.`,
+        };
+      }
+      await runGit(info.repoRoot, ['merge', '--squash', info.branch]);
+      const stagedAfterSquash = (await runGit(info.repoRoot, ['diff', '--cached', '--name-only'])).stdout.trim();
+      if (stagedAfterSquash) {
+        await runGit(info.repoRoot, [
+          ...authorFlags,
+          'commit',
+          '-m', commitMessage,
+        ]);
+      }
+    } else if (hasCustomMessage) {
+      await runGit(info.repoRoot, [
+        ...authorFlags,
+        'merge',
+        '--no-ff',
+        '-m', commitMessage,
+        info.branch,
+      ]);
+    } else {
+      await runGit(info.repoRoot, [
+        ...authorFlags,
+        'merge',
+        '--no-edit',
+        info.branch,
+      ]);
+    }
   } catch (err) {
     // Abort conflicted merge immediately so main working tree stays clean.
-    try { await runGit(info.repoRoot, ['merge', '--abort']); } catch { /* not in merge state */ }
+    if (strategy === 'squash') {
+      try { await runGit(info.repoRoot, ['reset', '--merge']); } catch { /* ignore */ }
+    } else {
+      try { await runGit(info.repoRoot, ['merge', '--abort']); } catch { /* not in merge state */ }
+    }
     const errObj = err as { message?: string; stdout?: string | Buffer; stderr?: string | Buffer };
     const combinedOutput = [
       errObj?.message ?? String(err),
@@ -280,6 +668,7 @@ export async function mergeLocalAgentWorktree(
       ok: false,
       conflict,
       filesChanged: diffPreview.files.length,
+      strategy,
       message: conflict
         ? `Merge stopped due to conflicts or dirty files in the main working tree. Worktree "${info.branch}" was preserved.${conflictLine ? ` (${conflictLine})` : ''}`
         : `Merge failed: ${combinedOutput.split('\n')[0]}`,
@@ -292,15 +681,21 @@ export async function mergeLocalAgentWorktree(
   } catch { /* ignore */ }
 
   await discardLocalAgentWorktree(info);
+  const verb = strategy === 'squash' ? 'Squash-merged' : 'Merged';
   return {
     ok: true,
     filesChanged: diffPreview.files.length,
+    strategy,
     ...(mergeCommit ? { commit: mergeCommit } : {}),
-    message: `Merged ${diffPreview.files.length} changed file${diffPreview.files.length === 1 ? '' : 's'} from ${info.branch}.`,
+    message: `${verb} ${diffPreview.files.length} changed file${diffPreview.files.length === 1 ? '' : 's'} from ${info.branch}.`,
   };
 }
 
 export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo): Promise<void> {
+  // Unlink any shared directory symlinks first so cleanup never touches target contents.
+  for (const relPath of activeLinkedSymlinks(info)) {
+    try { rmSync(join(info.path, relPath), { force: true }); } catch { /* ignore */ }
+  }
   try {
     if (existsSync(info.path)) {
       await runGit(info.repoRoot, ['worktree', 'remove', '--force', info.path]);

@@ -6,8 +6,11 @@ import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
   MAX_LOCAL_AGENT_EXCEPTIONS,
+  MAX_WORKTREE_SETUP_COMMAND_CHARS,
+  MAX_WORKTREE_SHARED_DIRS,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
+  normalizeWorktreeRelativePath,
   type LocalAgentException,
   type LocalAgentId,
   type LocalAgentModelEntry,
@@ -44,11 +47,21 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
   const [busy, setBusy] = React.useState(false);
   const [probeError, setProbeError] = React.useState<string | undefined>(undefined);
   const [timeoutText, setTimeoutText] = React.useState(String(localCfg.timeoutSeconds));
+  const [sharedDirsText, setSharedDirsText] = React.useState(() => (localCfg.worktreeSharedDirs ?? []).join(', '));
+  const [setupCommandText, setSetupCommandText] = React.useState(() => localCfg.worktreeSetupCommand ?? '');
   const abortRef = React.useRef<AbortController | undefined>(undefined);
 
   React.useEffect(() => {
     setTimeoutText(String(localCfg.timeoutSeconds));
   }, [localCfg.timeoutSeconds]);
+
+  React.useEffect(() => {
+    setSharedDirsText((localCfg.worktreeSharedDirs ?? []).join(', '));
+  }, [localCfg.worktreeSharedDirs]);
+
+  React.useEffect(() => {
+    setSetupCommandText(localCfg.worktreeSetupCommand ?? '');
+  }, [localCfg.worktreeSetupCommand]);
 
   const runProbe = React.useCallback((refresh: boolean) => {
     abortRef.current?.abort();
@@ -434,6 +447,41 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
             </label>;
           })}
         </div>
+
+        <label className="dtr-field">
+          {t('localAgentsWorktreeSharedDirs')}
+          <input type="text" disabled={disabled}
+            value={sharedDirsText}
+            placeholder={t('localAgentsWorktreeSharedDirsPlaceholder')}
+            onChange={e => {
+              const raw = e.currentTarget.value;
+              setSharedDirsText(raw);
+              const parsed = raw
+                .split(/[,\n]/)
+                .map(s => normalizeWorktreeRelativePath(s))
+                .filter((s): s is string => Boolean(s));
+              const deduped = [...new Set(parsed)].slice(0, MAX_WORKTREE_SHARED_DIRS);
+              const { worktreeSharedDirs: _prev, ...rest } = localCfg;
+              onChange(deduped.length > 0 ? { ...rest, worktreeSharedDirs: deduped } : rest);
+            }} />
+          <span className="dtr-muted">{t('localAgentsWorktreeSharedDirsHint')}</span>
+        </label>
+
+        <label className="dtr-field">
+          {t('localAgentsWorktreeSetupCommand')}
+          <input type="text" disabled={disabled}
+            maxLength={MAX_WORKTREE_SETUP_COMMAND_CHARS}
+            value={setupCommandText}
+            placeholder={t('localAgentsWorktreeSetupCommandPlaceholder')}
+            onChange={e => {
+              const raw = e.currentTarget.value;
+              setSetupCommandText(raw);
+              const trimmed = raw.trim();
+              const { worktreeSetupCommand: _prev, ...rest } = localCfg;
+              onChange(trimmed ? { ...rest, worktreeSetupCommand: trimmed } : rest);
+            }} />
+          <span className="dtr-muted">{t('localAgentsWorktreeSetupCommandHint')}</span>
+        </label>
       </div>
     </details>
 
