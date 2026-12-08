@@ -174,13 +174,14 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
         ...createDefaultLocalAgentsConfig(),
         priority: 'local-first',
         writePolicy: 'worktree',
+        agents: { codex: { enabled: true, command: process.execPath }, agy: { enabled: false } },
       };
       const status: LocalAgentStatus = {
         id: 'codex',
         label: 'Codex CLI',
         enabled: true,
         available: true,
-        command: '/usr/local/bin/codex',
+        command: process.execPath,
         signedIn: true,
         probedAt: Date.now(),
         models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['high'], defaultEffort: 'high', cliModel: 'gpt-6.2-sol' }],
