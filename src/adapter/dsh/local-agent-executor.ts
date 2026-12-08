@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
+import { runAgyAcpTurn, type AgyAcpMcpServerSpec } from './local-agent-acp.ts';
+import { runCodexRpcTask, type CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { envForLocalAgent } from './local-agent-discovery.ts';
 
 export interface LocalAgentStreamEvent {
@@ -14,12 +16,28 @@ export interface LocalAgentStreamEvent {
   transcript?: LocalAgentTranscriptItem;
 }
 
+export interface LocalAgentBridgeBinding {
+  readonly serverName: string;
+  toAcpMcpServer(options?: { preferHttp?: boolean; name?: string }): AgyAcpMcpServerSpec;
+  toCodexServerConfig(): Record<string, unknown>;
+}
+
+export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+
 export interface LocalAgentExecutionRequest {
   agent: LocalAgentId;
   command: string;
   cliModel: string;
   cliEffort?: string;
   prompt: string;
+  /** Separate system/developer instructions delivered via structured protocol channels. */
+  systemInstructions?: string;
+  /** Policy change notice prepended on thread resume when instructions changed mid-thread. */
+  policyUpdateNotice?: string;
+  /** Prior session summary prefix (WITHOUT the current prompt) used if a resumed thread expired on disk. */
+  fallbackHistoryContext?: string;
+  /** Complete fallback prompt (including prior turn summary and current prompt) if supplied directly. */
+  fallbackHistoryPrompt?: string;
   cwd: string;
   allowWrite: boolean;
   timeoutMs: number;
@@ -28,6 +46,14 @@ export interface LocalAgentExecutionRequest {
   resumeThreadId?: string;
   /** 1-based turn index so resumed turns generate distinct transcript item IDs. */
   turnIndex?: number;
+  /** Codex Fast Mode preference (`true` = priority, `false` = default standard speed, `undefined` = inherit). */
+  fastMode?: boolean;
+  /** Whether the selected Codex model advertises the `priority` service tier. */
+  modelSupportsFastTier?: boolean;
+  /** Optional per-turn DSH loopback MCP capability bridge. */
+  capabilityBridge?: LocalAgentBridgeBinding;
+  /** Optional live turn control handle (Codex `turn/steer` / `turn/interrupt`). */
+  onLiveControl?: (control: CodexLiveTurnHandle | undefined) => void;
   onEvent?: (event: LocalAgentStreamEvent) => void;
 }
 
@@ -36,6 +62,9 @@ export interface LocalAgentExecutionResult {
   durationMs: number;
   threadId?: string;
   usage?: Record<string, unknown>;
+  continuationMode?: LocalAgentContinuationMode;
+  fastApplied?: boolean;
+  systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions';
 }
 
 const MAX_STDERR_CHARS = 16 * 1024;
@@ -1124,4 +1153,91 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
       });
     });
   });
+}
+
+/**
+ * Structured protocol executor driving Codex via `codex app-server` and Antigravity via `agy acp`,
+ * supporting per-run DSH loopback MCP capability bridging, Codex Fast Mode (`priority`/`default`),
+ * fine-grained read-only/worktree sandboxing, live steering, and transparent resume continuation.
+ */
+export async function runStructuredLocalAgentTask(
+  request: LocalAgentExecutionRequest,
+): Promise<LocalAgentExecutionResult> {
+  if (request.agent === 'codex') {
+    const bridge = request.capabilityBridge;
+    const codexFallbackPrompt = request.fallbackHistoryPrompt
+      ?? (request.fallbackHistoryContext
+        ? `${request.fallbackHistoryContext}\n\n[Follow-up Request]\n${request.prompt}`
+        : undefined);
+    try {
+      const outcome = await runCodexRpcTask({
+        command: request.command,
+        cliModel: request.cliModel,
+        ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
+        prompt: request.prompt,
+        ...(request.systemInstructions ? { developerInstructions: request.systemInstructions } : {}),
+        ...(request.policyUpdateNotice ? { policyUpdateNotice: request.policyUpdateNotice } : {}),
+        ...(codexFallbackPrompt ? { fallbackHistoryPrompt: codexFallbackPrompt } : {}),
+        cwd: request.cwd,
+        allowWrite: request.allowWrite,
+        timeoutMs: request.timeoutMs,
+        signal: request.signal,
+        ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
+        ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
+        ...(request.fastMode !== undefined ? { fastMode: request.fastMode } : {}),
+        ...(request.modelSupportsFastTier !== undefined ? { modelSupportsFastTier: request.modelSupportsFastTier } : {}),
+        ...(bridge ? { bridgeServerName: bridge.serverName, bridgeServerConfig: bridge.toCodexServerConfig() } : {}),
+        ...(request.onLiveControl ? { onHandleReady: handle => request.onLiveControl?.(handle) } : {}),
+        ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+      });
+      const continuationMode: LocalAgentContinuationMode = outcome.continuationMode === 'resumed'
+        ? 'resumed_thread'
+        : outcome.continuationMode === 'restarted_with_history'
+          ? 'restarted_with_history'
+          : 'new_thread';
+      return {
+        response: outcome.response,
+        durationMs: outcome.durationMs,
+        threadId: outcome.threadId,
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+        continuationMode,
+        fastApplied: outcome.fastApplied,
+        ...(request.systemInstructions ? { systemDelivery: 'developer_instructions' } : {}),
+      };
+    } finally {
+      request.onLiveControl?.(undefined);
+    }
+  }
+
+  const bridge = request.capabilityBridge;
+  const agyFallbackPrefix = request.fallbackHistoryContext ?? request.fallbackHistoryPrompt;
+  const outcome = await runAgyAcpTurn({
+    command: request.command,
+    cliModel: request.cliModel,
+    ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
+    prompt: request.prompt,
+    ...(request.systemInstructions ? { systemInstructions: request.systemInstructions } : {}),
+    ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
+    cwd: request.cwd,
+    allowWrite: request.allowWrite,
+    timeoutMs: request.timeoutMs,
+    signal: request.signal,
+    ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
+    ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
+    ...(bridge
+      ? {
+        bridgeServerName: bridge.serverName,
+        resolveMcpServers: ({ mcpHttp }) => [bridge.toAcpMcpServer({ preferHttp: mcpHttp })],
+      }
+      : {}),
+    ...(request.onEvent ? { onEvent: request.onEvent } : {}),
+  });
+  return {
+    response: outcome.response,
+    durationMs: outcome.durationMs,
+    ...(outcome.threadId ? { threadId: outcome.threadId } : {}),
+    ...(outcome.usage ? { usage: outcome.usage } : {}),
+    continuationMode: outcome.continuationMode,
+    ...(outcome.systemDelivery ? { systemDelivery: outcome.systemDelivery } : {}),
+  };
 }

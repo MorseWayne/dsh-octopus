@@ -1,5 +1,7 @@
 import { type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
+import { type AgyAcpMcpServerSpec } from './local-agent-acp.ts';
+import { type CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 export interface LocalAgentStreamEvent {
     kind: LocalAgentRunEventKind;
     summary: string;
@@ -9,12 +11,29 @@ export interface LocalAgentStreamEvent {
     /** Optional rich transcript block (created or updated in place by `id`). */
     transcript?: LocalAgentTranscriptItem;
 }
+export interface LocalAgentBridgeBinding {
+    readonly serverName: string;
+    toAcpMcpServer(options?: {
+        preferHttp?: boolean;
+        name?: string;
+    }): AgyAcpMcpServerSpec;
+    toCodexServerConfig(): Record<string, unknown>;
+}
+export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
 export interface LocalAgentExecutionRequest {
     agent: LocalAgentId;
     command: string;
     cliModel: string;
     cliEffort?: string;
     prompt: string;
+    /** Separate system/developer instructions delivered via structured protocol channels. */
+    systemInstructions?: string;
+    /** Policy change notice prepended on thread resume when instructions changed mid-thread. */
+    policyUpdateNotice?: string;
+    /** Prior session summary prefix (WITHOUT the current prompt) used if a resumed thread expired on disk. */
+    fallbackHistoryContext?: string;
+    /** Complete fallback prompt (including prior turn summary and current prompt) if supplied directly. */
+    fallbackHistoryPrompt?: string;
     cwd: string;
     allowWrite: boolean;
     timeoutMs: number;
@@ -23,6 +42,14 @@ export interface LocalAgentExecutionRequest {
     resumeThreadId?: string;
     /** 1-based turn index so resumed turns generate distinct transcript item IDs. */
     turnIndex?: number;
+    /** Codex Fast Mode preference (`true` = priority, `false` = default standard speed, `undefined` = inherit). */
+    fastMode?: boolean;
+    /** Whether the selected Codex model advertises the `priority` service tier. */
+    modelSupportsFastTier?: boolean;
+    /** Optional per-turn DSH loopback MCP capability bridge. */
+    capabilityBridge?: LocalAgentBridgeBinding;
+    /** Optional live turn control handle (Codex `turn/steer` / `turn/interrupt`). */
+    onLiveControl?: (control: CodexLiveTurnHandle | undefined) => void;
     onEvent?: (event: LocalAgentStreamEvent) => void;
 }
 export interface LocalAgentExecutionResult {
@@ -30,6 +57,9 @@ export interface LocalAgentExecutionResult {
     durationMs: number;
     threadId?: string;
     usage?: Record<string, unknown>;
+    continuationMode?: LocalAgentContinuationMode;
+    fastApplied?: boolean;
+    systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions';
 }
 export declare function buildCodexExecArgs(request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'cwd' | 'resumeThreadId'>): string[];
 export declare function buildAgyReadOnlySettings(): Record<string, unknown>;
@@ -54,4 +84,10 @@ interface ParsedOutput {
 export declare function parseCodexExecJsonl(stdout: string): ParsedOutput;
 export declare function parseAgyJsonOutput(stdout: string): ParsedOutput;
 export declare function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
+/**
+ * Structured protocol executor driving Codex via `codex app-server` and Antigravity via `agy acp`,
+ * supporting per-run DSH loopback MCP capability bridging, Codex Fast Mode (`priority`/`default`),
+ * fine-grained read-only/worktree sandboxing, live steering, and transparent resume continuation.
+ */
+export declare function runStructuredLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 export {};

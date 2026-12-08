@@ -1,12 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
-import { type LocalAgentId, type LocalAgentsConfig } from '../../core/local-agents.ts';
+import { type HostToolCatalogItem, type LocalAgentId, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { type LocalAgentExecutionRequest, type LocalAgentExecutionResult } from './local-agent-executor.ts';
 import { type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
 import { LocalAgentRunTracker, type LocalAgentHandoffRequest, type LocalAgentQueueRequest, type LocalAgentResumeOptions, type LocalAgentRouteActions } from './local-agent-tracker.ts';
+import type { ReviewedCoverage } from './reviewed-coverage.ts';
 export declare const LOCAL_AGENT_DELEGATE_TOOL = "local_agent_delegate";
 export declare const LOCAL_AGENT_STATUS_TOOL = "local_agent_status";
 export declare const LOCAL_AGENT_RESULT_TOOL = "local_agent_result";
@@ -30,14 +31,20 @@ export declare class LocalAgentTools {
     private readonly registry;
     private readonly lifetime;
     private readonly driver;
+    private readonly coverage;
     private readonly pendingSteers;
+    private readonly liveControls;
     constructor(ctx: Context, access: LocalAgentAccess, dependencies?: {
         stateDir?: string;
         discovery?: LocalAgentDiscovery;
         runner?: LocalAgentRunner;
         tracker?: LocalAgentRunTracker;
         policy?: LocalExecutionPolicy;
+        coverage?: ReviewedCoverage;
     });
+    listShareableHostTools(preferredOwner?: Agent): HostToolCatalogItem[];
+    private resolveCodexFastOptions;
+    private withTurnCapabilityBridge;
     private launchManagedTurn;
     private afterTurnSettled;
     private executeResumedTurn;

@@ -9,6 +9,8 @@ import { safeSlice } from '../src/core/local-agent-runs.ts';
 import {
   buildLocalAgentsGuidance,
   createDefaultLocalAgentsConfig,
+  createDefaultHostCapabilitiesConfig,
+  MAX_ALLOWED_HOST_TOOLS,
   effectiveLocalAgentWritePolicy,
   parseAgyModelsOutput,
   parseCodexModelList,
@@ -179,6 +181,42 @@ test('localAgents config schema validates cleanly and preserves legacy fingerpri
   }), /duplicate exception/);
   assert.throws(() => parseLocalAgentsConfig({ timeoutSeconds: 5 }), /timeoutSeconds/);
   assert.throws(() => parseLocalAgentsConfig({ priority: 'invalid' }), /priority/);
+});
+
+test('normalizes host capabilities and preserves explicit Fast Mode for either CLI', () => {
+  const legacy = parseLocalAgentsConfig({});
+  assert.ok(!Object.hasOwn(legacy, 'hostCapabilities'));
+  assert.ok(!Object.hasOwn(legacy.agents.codex, 'fastMode'));
+  const defaults = createDefaultHostCapabilitiesConfig();
+  const cfg = parseLocalAgentsConfig({
+    hostCapabilities: { ...defaults, skills: false, allowedTools: ['z.saved', 'a', 'z.saved'] },
+    agents: { codex: { enabled: true, fastMode: false }, agy: { enabled: false, fastMode: true } },
+  });
+  assert.deepEqual(cfg.hostCapabilities, { ...defaults, skills: false, allowedTools: ['a', 'z.saved'] });
+  assert.equal(cfg.agents.codex.fastMode, false);
+  assert.equal(cfg.agents.agy.fastMode, true);
+  assert.deepEqual(parseRoutingConfig({ ...createDefaultRoutingConfig(), localAgents: cfg }).localAgents, cfg);
+  for (const id of ['codex', 'agy']) {
+    assert.throws(() => parseLocalAgentsConfig({ agents: { [id]: { enabled: true, fastMode: 'false' } } }), /fastMode/);
+  }
+  for (const key of ['enabled', 'mnemonReadOnly', 'skills', 'readOnlyHelpers', 'allowWhitelistInReadOnly']) {
+    assert.throws(() => parseLocalAgentsConfig({ hostCapabilities: { ...defaults, [key]: 1 } }), /boolean/);
+  }
+  for (const allowedTools of [null, 'tool', [''], [' leading-space'], ['a'.repeat(129)], [2], new Array(1),
+    Object.assign(['a'], { extra: 'bad' }), Array(MAX_ALLOWED_HOST_TOOLS + 1).fill('x')]) {
+    assert.throws(() => parseLocalAgentsConfig({ hostCapabilities: { ...defaults, allowedTools } }), /allowedTools/);
+  }
+  assert.throws(() => parseLocalAgentsConfig({ hostCapabilities: { ...defaults, extra: true } }), /unknown field/);
+});
+
+test('parses nonempty Codex service tiers without adding fields to legacy model rows', () => {
+  const [withTiers, legacy] = parseCodexModelList([
+    { id: 'new', serviceTiers: ['standard', { id: ' priority ' }, 'priority', '', null, { id: 7 }], defaultServiceTier: ' priority ' },
+    { id: 'old', serviceTiers: [null, {}], defaultServiceTier: '   ' },
+  ]);
+  assert.deepEqual(withTiers?.serviceTiers, ['standard', 'priority']);
+  assert.equal(withTiers?.defaultServiceTier, 'priority');
+  assert.ok(legacy && !Object.hasOwn(legacy, 'serviceTiers') && !Object.hasOwn(legacy, 'defaultServiceTier'));
 });
 
 test('parses AGY variant models and Codex app-server model/list accurately', () => {
@@ -535,6 +573,8 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
     localAgents: {
       ...createDefaultLocalAgentsConfig(),
       priority: 'local-first',
+      agents: { codex: { enabled: true, fastMode: false }, agy: { enabled: true } },
+      hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['saved.unloaded'] },
       exceptions: [{ agent: 'codex', scope: 'code-review', model: 'gpt-6.2-astra', effort: 'high' }],
     },
   }, initial.revision);
@@ -543,6 +583,8 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
   assert.equal(ok, true);
   assert.equal(grantWrites, 0);
   assert.equal(savedValue.routing.localAgents?.priority, 'local-first');
+  assert.equal(savedValue.routing.localAgents?.agents.codex.fastMode, false);
+  assert.deepEqual(savedValue.routing.localAgents?.hostCapabilities?.allowedTools, ['saved.unloaded']);
   assert.equal(savedValue.routing.localAgents?.exceptions.length, 1);
   editor.dispose();
 });

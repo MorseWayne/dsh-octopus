@@ -18,7 +18,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { NativeTeams } from './native-team.ts';
 import { ReviewedDispatcher, REVIEWED_HINT, SMART_TOOL } from './reviewed-dispatch.ts';
-import type { ReviewedCoverage } from './reviewed-coverage.ts';
+import { alpha4Coverage, type ReviewedCoverage } from './reviewed-coverage.ts';
 import { installActivationPreflight } from './activation-preflight.ts';
 import { installReviewedReadiness } from './reviewed-readiness.ts';
 import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-agent-discovery.ts';
@@ -125,16 +125,18 @@ export class TeamRouter {
       : resolve(configuration.stateDir);
     this.store = new ExecutionStore(stateDir);
     this.tasks = new TeamTasks(ctx, this.store);
+    const effectiveCoverage = dependencies?.coverage ?? alpha4Coverage(ctx);
     this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
       teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx),
       checkTeamTask: (a, id, revision) => { this.caller(a, true); return this.tasks.check(a, id, revision).revision; },
-    },dependencies?.coverage,dependencies?.cards);
+    },effectiveCoverage,dependencies?.cards);
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
       stateDir,
       policy: configuration.localAgentExecution,
+      coverage: effectiveCoverage,
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
@@ -561,7 +563,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   installConfigValidation(ctx);
   installReviewedReadiness(ctx);
   installActivationPreflight(ctx);
-  installLocalAgentStatusRoute(ctx, () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents), router.localAgents.discovery);
+  installLocalAgentStatusRoute(
+    ctx,
+    () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),
+    router.localAgents.discovery,
+    () => router.localAgents.listShareableHostTools(),
+  );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'teamRouter.settingsPresentation');

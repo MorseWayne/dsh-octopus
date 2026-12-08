@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
+import { type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 export declare function candidateBinaryPaths(id: LocalAgentId, env?: NodeJS.ProcessEnv): string[];
 export declare function resolveLocalAgentCommand(id: LocalAgentId, configuredCommand?: string, env?: NodeJS.ProcessEnv): {
     command?: string;
@@ -38,4 +38,10 @@ export declare function localAgentStatusRoute(getConfig: () => LocalAgentsConfig
     requestBody: "buffered";
     fetch(request: Request): Promise<Response>;
 };
-export declare function installLocalAgentStatusRoute(ctx: Context, getConfig: () => LocalAgentsConfig, discovery: LocalAgentDiscovery): void;
+export declare function localAgentHostToolsRoute(listTools: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>): {
+    path: string;
+    methods: readonly ["GET"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function installLocalAgentStatusRoute(ctx: Context, getConfig: () => LocalAgentsConfig, discovery: LocalAgentDiscovery, listHostTools?: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>): void;

@@ -1,9 +1,12 @@
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
+import { HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import { MODEL_BENCHMARKS, MODEL_EVIDENCE, type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
 import { tupleKey, type Candidate, type LiveCapability, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
 import { rankSmartCandidates, smartCardsForRoute } from './smart-evidence.ts';
+
+export * from './host-tool-policy.ts';
 
 export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy'] as const);
 export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
@@ -38,6 +41,7 @@ export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> 
 
 export interface LocalAgentEntryConfig {
   enabled: boolean;
+  fastMode?: boolean;
   /** Optional explicit executable path; omitted means auto-detect. */
   command?: string;
 }
@@ -53,6 +57,7 @@ export interface LocalAgentException {
 }
 
 export interface LocalAgentsConfig {
+  hostCapabilities?: LocalAgentHostCapabilitiesConfig;
   priority: LocalAgentPriority;
   agents: Record<LocalAgentId, LocalAgentEntryConfig>;
   exceptions: LocalAgentException[];
@@ -72,6 +77,8 @@ export interface LocalAgentModelEntry {
   label: string;
   efforts: string[];
   defaultEffort?: string;
+  serviceTiers?: string[];
+  defaultServiceTier?: string;
   /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
   cliModelByEffort?: Record<string, string>;
   /** Raw model ID passed to CLI when no variant mapping applies. */
@@ -111,6 +118,7 @@ export interface LocalAgentStatus {
   signedIn?: boolean;
   error?: string;
   models: LocalAgentModelEntry[];
+  defaultServiceTier?: string;
   quota?: LocalAgentQuotaInfo;
   probedAt: number;
 }
@@ -225,8 +233,34 @@ export function normalizeWorktreeRelativePath(raw: string): string | undefined {
   return segments.join('/');
 }
 
+function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapabilitiesConfig {
+  const src = ownRecord(input, path, ['enabled', 'mnemonReadOnly', 'skills', 'readOnlyHelpers', 'allowWhitelistInReadOnly', 'allowedTools']);
+  const flag = (key: string): boolean => {
+    const value = src[key];
+    if (typeof value !== 'boolean') fail(`${path}.${key}`, 'must be a boolean');
+    return value;
+  };
+  const tools = src.allowedTools;
+  const listPath = `${path}.allowedTools`;
+  if (!Array.isArray(tools) || Object.getPrototypeOf(tools) !== Array.prototype) fail(listPath, 'must be a plain array');
+  if (tools.length > MAX_ALLOWED_HOST_TOOLS) fail(listPath, `must contain at most ${MAX_ALLOWED_HOST_TOOLS} entries`);
+  if (Reflect.ownKeys(tools).length !== tools.length + 1) fail(listPath, 'must contain only indexed tool names');
+  const names = new Set<string>();
+  for (let i = 0; i < tools.length; i++) {
+    const name: unknown = Object.getOwnPropertyDescriptor(tools, i)?.value;
+    if (typeof name !== 'string' || !HOST_TOOL_NAME_RE.test(name)) fail(`${listPath}[${i}]`, 'invalid tool name');
+    names.add(name);
+  }
+  return {
+    enabled: flag('enabled'), mnemonReadOnly: flag('mnemonReadOnly'), skills: flag('skills'),
+    readOnlyHelpers: flag('readOnlyHelpers'), allowWhitelistInReadOnly: flag('allowWhitelistInReadOnly'),
+    allowedTools: [...names].sort(),
+  };
+}
+
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
   const src = ownRecord(input, basePath, [
+    'hostCapabilities',
     'priority',
     'agents',
     'exceptions',
@@ -253,9 +287,13 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     for (const id of LOCAL_AGENT_IDS) {
       if (!Object.hasOwn(rawAgents, id)) continue;
       const entryPath = `${basePath}.agents.${id}`;
-      const entry = ownRecord(rawAgents[id], entryPath, ['enabled', 'command']);
+      const entry = ownRecord(rawAgents[id], entryPath, ['enabled', 'command', 'fastMode']);
       if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
       const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
+      if (Object.hasOwn(entry, 'fastMode')) {
+        if (typeof entry.fastMode !== 'boolean') fail(`${entryPath}.fastMode`, 'must be a boolean');
+        parsed.fastMode = entry.fastMode;
+      }
       if (Object.hasOwn(entry, 'command') && entry.command !== undefined) {
         parsed.command = cleanText(entry.command, 512, `${entryPath}.command`);
       }
@@ -357,6 +395,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
 
   return {
     priority,
+    ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,
     exceptions,
     allowWrite,
@@ -464,6 +503,14 @@ export function parseCodexModelList(result: unknown): LocalAgentModelEntry[] {
         .filter(Boolean)
       : [];
     const efforts = sortEfforts(rawEfforts);
+    const serviceTiers = new Set<string>();
+    if (Array.isArray(row.serviceTiers)) {
+      for (const tier of row.serviceTiers) {
+        const id: unknown = typeof tier === 'string' ? tier : tier?.id;
+        if (typeof id === 'string' && id.trim()) serviceTiers.add(id.trim());
+      }
+    }
+    const defaultServiceTier = typeof row.defaultServiceTier === 'string' ? row.defaultServiceTier.trim() : '';
     const defaultEffort = typeof row.defaultReasoningEffort === 'string' && row.defaultReasoningEffort.trim()
       ? row.defaultReasoningEffort.trim()
       : efforts[0];
@@ -476,6 +523,8 @@ export function parseCodexModelList(result: unknown): LocalAgentModelEntry[] {
       efforts,
       ...(defaultEffort ? { defaultEffort } : {}),
       cliModel: id,
+      ...(serviceTiers.size ? { serviceTiers: [...serviceTiers] } : {}),
+      ...(defaultServiceTier ? { defaultServiceTier } : {}),
       ...(imageInput ? { imageInput: true } : {}),
       ...(isDefault ? { isDefault: true } : {}),
       hidden,

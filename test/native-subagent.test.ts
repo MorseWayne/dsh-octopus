@@ -33,7 +33,7 @@ function assertRelayPolicy(output: string) {
   assert.ok(relay);
   assert.match(relay, /^Relay \(fresh `subagent`, not fork\) only if heavy mostly irrelevant history \+ usable brief \+ likely multi-turn phase\./);
   assert.match(relay, /No summary-only wakeup\. Confirm old owner\/writes settled; pass goal\/done\/evidence refs\/constraints\/next check/);
-  assert.match(output, /Reuse fit owner: host `send_message` = delegation, even idle\/approved implementation\/small asks\/needed history/);
+  assert.match(output, /Follow up with fit owner via `send_message`, even idle\/approved implementation\/small asks\/needed history/);
   assert.doesNotMatch(output.replace(relay, ''), /(?:not|never|no) (?:`?subagent_)?fork\b/i, 'Independent forks are not forbidden');
 }
 
@@ -44,13 +44,11 @@ function assertValueFirst(output: string, mode: RoutingBehavior['delegationMode'
     return;
   }
   const firstLine = output.split('\n')[0]!;
+  assert.match(firstLine, /Direct only: 1-step answers, 1-2 file reads, tiny edits or user says "do it yourself"/);
   if (mode === 'orchestrator') {
-    assert.match(firstLine, /Delegate substantive work by default \(plan, parallelize, verify\/summarize\)\. Direct only: trivial 1-step tasks or explicit user request\./);
-    assert.ok(output.indexOf('Delegate substantive work') < output.indexOf('One owner/deliverable'));
+    assert.match(firstLine, /Delegate substantive work by default: one owner, whole task/);
   } else {
-    assert.match(firstLine, /Direct: simple\/known\/requested\/unclear gain\./);
-    assert.match(firstLine, /If expertise\/review\/parallel work beats brief\/wait\/check costs: delegate; verify\/summarize\./);
-    assert.ok(output.indexOf('costs:') < output.indexOf('One owner/deliverable'));
+    assert.match(firstLine, /Delegate a whole deliverable to one fit specialist/);
   }
   assert.doesNotMatch(firstLine, /`send_message`|`subagent`|\("offline"/);
 }
@@ -637,7 +635,10 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.match(inheritGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
     const inheritReminder = buildNativeSubagentReminder(inheritOnly, rootCtx);
     assert.match(inheritReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
-    assert.match(inheritReminder, /resume_run_id/);
+    for (const output of [inheritGuide, inheritReminder]) {
+      assert.match(output, /one owner, whole task/);
+      assert.match(output, /Continue fit owners: local `resume_run_id`, DSH `send_message`/);
+    }
 
     const withExplicit = mixed({ delegationMode: 'orchestrator' });
     withExplicit.localAgents = inheritOnly.localAgents;

@@ -21,6 +21,7 @@ import {
 import {
   LOCAL_AGENT_IDS,
   LOCAL_AGENT_LABELS,
+  effectiveHostCapabilitiesConfig,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
   findModelInAgent,
@@ -30,14 +31,19 @@ import {
   resolveCliModelInvocation,
   selectLocalAgentTarget,
   shouldAutoWorktree,
+  type HostToolCatalogItem,
   type LocalAgentId,
+  type LocalAgentStatus,
   type LocalAgentsConfig,
 } from '../../core/local-agents.ts';
 import { scenarioSchema, tupleKey, workloads, focuses } from '../../core/reviewed-routing.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
+import { listShareableHostToolsCatalog, startLocalAgentCapabilityBridge } from './local-agent-bridge.ts';
+import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import {
-  runLocalAgentTask,
+  runStructuredLocalAgentTask,
+  type LocalAgentBridgeBinding,
   type LocalAgentExecutionRequest,
   type LocalAgentExecutionResult,
 } from './local-agent-executor.ts';
@@ -55,6 +61,7 @@ import {
   getLocalAgentWorktreeDiff,
   mergeLocalAgentWorktree,
 } from './local-agent-worktree.ts';
+import type { ReviewedCoverage } from './reviewed-coverage.ts';
 import { reviewShortlist } from './reviewed-dispatch.ts';
 
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
@@ -177,6 +184,7 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
     ...(typeof input.agent === 'string' ? { agent: input.agent } : {}),
     ...(typeof input.model === 'string' ? { model: input.model } : {}),
     ...(typeof input.effort === 'string' ? { effort: input.effort } : {}),
+    ...(typeof input.fast === 'boolean' ? { fast: input.fast } : {}),
     ...(typeof input.workload === 'string' ? { workload: input.workload } : {}),
     ...(typeof input.depth === 'string' ? { depth: input.depth } : {}),
     ...(typeof input.run_in_background === 'boolean' ? { run_in_background: input.run_in_background } : {}),
@@ -266,7 +274,9 @@ export class LocalAgentTools {
   private readonly registry = new AgentToolRegistry();
   private readonly lifetime = new AbortController();
   private readonly driver: LocalAgentTurnDriver;
+  private readonly coverage: ReviewedCoverage | undefined;
   private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string }>();
+  private readonly liveControls = new Map<string, CodexLiveTurnHandle>();
 
   constructor(
     ctx: Context,
@@ -277,6 +287,7 @@ export class LocalAgentTools {
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
       policy?: LocalExecutionPolicy;
+      coverage?: ReviewedCoverage;
     },
   ) {
     this.ctx = ctx;
@@ -285,9 +296,81 @@ export class LocalAgentTools {
     const storagePath = dependencies?.stateDir ? join(dependencies.stateDir, 'local-agent-runs.json') : undefined;
     this.worktreeBaseDir = dependencies?.stateDir ? join(dependencies.stateDir, 'worktrees') : undefined;
     this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker(storagePath ? { storagePath } : undefined);
-    this.runner = dependencies?.runner ?? runLocalAgentTask;
+    this.runner = dependencies?.runner ?? runStructuredLocalAgentTask;
+    this.coverage = dependencies?.coverage;
     this.driver = new LocalAgentTurnDriver(this.tracker, owner => this.access.root(owner),
       dependencies?.policy ?? {}, text => this.ctx.logger.warn(text));
+  }
+
+  listShareableHostTools(preferredOwner?: Agent): HostToolCatalogItem[] {
+    if (typeof this.ctx.tools?.getAll !== 'function') return [];
+    const owner = preferredOwner
+      ?? (typeof this.ctx.agents?.list === 'function'
+        ? this.ctx.agents.list().find(candidate => this.access.root(candidate))
+        : undefined);
+    try {
+      const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
+      return listShareableHostToolsCatalog(this.ctx, owner, auditedRoot);
+    } catch {
+      return [];
+    }
+  }
+
+  private resolveCodexFastOptions(
+    agentId: LocalAgentId,
+    localCfg: LocalAgentsConfig,
+    chosenStatus: LocalAgentStatus | undefined,
+    modelId: string,
+    explicitFast?: boolean,
+  ): { fastMode?: boolean; modelSupportsFastTier?: boolean } {
+    if (agentId !== 'codex') return {};
+    const fastMode = explicitFast !== undefined ? explicitFast : localCfg.agents.codex.fastMode;
+    const catalogHasTiers = Boolean(chosenStatus?.models.some(m => Array.isArray(m.serviceTiers)));
+    const matched = chosenStatus ? findModelInAgent(chosenStatus, modelId)?.entry : undefined;
+    const modelSupportsFastTier = catalogHasTiers
+      ? Boolean(matched?.serviceTiers?.includes('priority'))
+      : undefined;
+    return {
+      ...(fastMode !== undefined ? { fastMode } : {}),
+      ...(modelSupportsFastTier !== undefined ? { modelSupportsFastTier } : {}),
+    };
+  }
+
+  private async withTurnCapabilityBridge<T>(
+    owner: Agent | undefined,
+    localCfg: LocalAgentsConfig,
+    cwd: string,
+    readOnlyRun: boolean,
+    fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined) => Promise<T>,
+  ): Promise<T> {
+    const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
+    if (!policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
+      return await fn(undefined, undefined);
+    }
+    let bridge: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>> | undefined;
+    try {
+      const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
+      bridge = await startLocalAgentCapabilityBridge({
+        ctx: this.ctx,
+        ...(owner ? { agent: owner } : {}),
+        cwd,
+        ...(auditedRoot ? { auditedRoot } : {}),
+        policy,
+        readOnlyRun,
+      });
+    } catch (err) {
+      this.ctx.logger?.warn?.(`Could not start per-run DSH capability bridge: ${err instanceof Error ? err.message : String(err)}`);
+      return await fn(undefined, undefined);
+    }
+    if (bridge.listedToolsCount === 0) {
+      await bridge.dispose().catch(() => {});
+      return await fn(undefined, undefined);
+    }
+    try {
+      return await fn(bridge, bridge.buildCapabilityPromptSupplement());
+    } finally {
+      await bridge.dispose().catch(() => {});
+    }
   }
 
   private launchManagedTurn(
@@ -424,46 +507,81 @@ export class LocalAgentTools {
     const wrappedPrompt = effectiveAllowWrite
       ? prompt
       : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
+    const boundaryLine = existing.worktree?.status === 'active'
+      ? WORKTREE_BOUNDARY
+      : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
+    const policyChanged = Boolean(existing.readOnly) === effectiveAllowWrite;
+    const priorCommitted = turn > 1 ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
+    const priorDetail = !priorCommitted ? this.tracker.get(runId, true) : undefined;
+    const priorAnswer = priorCommitted ?? priorDetail?.response ?? priorDetail?.responsePreview;
+    const fallbackHistoryContext = priorAnswer
+      ? `[Previous Session Context]\nTask: ${existing.description}\nPrior assistant report:\n${truncateRunText(priorAnswer, 8_000)}`
+      : undefined;
+    const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
+    const fastOpts = this.resolveCodexFastOptions(existing.agent, localCfg, chosenStatus, displayModel, options?.fast);
 
     const label = `${LOCAL_AGENT_LABELS[existing.agent]} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
     this.driver.noteActivity(runId, { kind: 'phase', summary: label });
 
     runSignal.throwIfAborted();
-    const execution = await this.runner({
-      agent: existing.agent,
-      command: chosenStatus.command,
-      cliModel,
-      ...(cliEffort ? { cliEffort } : {}),
-      prompt: wrappedPrompt,
-      cwd: effectiveCwd,
-      allowWrite: effectiveAllowWrite,
-      timeoutMs: localCfg.timeoutSeconds * 1000,
-      signal: runSignal,
-      resumeThreadId: existing.threadId,
-      turnIndex: turn,
-      onEvent: event => {
-        this.driver.noteActivity(runId, {
-          kind: event.kind,
-          summary: event.summary,
-          ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-        });
-        if (event.threadId || event.usage) {
-          this.tracker.updateMeta(runId, {
-            ...(event.threadId ? { threadId: event.threadId } : {}),
-            ...(event.usage ? { usage: event.usage } : {}),
+    const execution = await this.withTurnCapabilityBridge(owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+      const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
+      const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
+      return await this.runner({
+        agent: existing.agent!,
+        command: chosenStatus.command!,
+        cliModel,
+        ...(cliEffort ? { cliEffort } : {}),
+        prompt: wrappedPrompt,
+        ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
+        ...(policyUpdateNotice ? { policyUpdateNotice } : {}),
+        ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
+        cwd: effectiveCwd,
+        allowWrite: effectiveAllowWrite,
+        timeoutMs: localCfg.timeoutSeconds * 1000,
+        signal: runSignal,
+        resumeThreadId: existing.threadId!,
+        turnIndex: turn,
+        ...fastOpts,
+        ...(bridge ? { capabilityBridge: bridge } : {}),
+        onLiveControl: ctrl => {
+          if (ctrl) this.liveControls.set(runId, ctrl);
+          else this.liveControls.delete(runId);
+        },
+        onEvent: event => {
+          this.driver.noteActivity(runId, {
+            kind: event.kind,
+            summary: event.summary,
+            ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
           });
-        }
-        if (event.transcript) {
-          this.tracker.upsertTranscript(runId, event.transcript);
-        }
-        this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-      },
+          if (event.threadId || event.usage) {
+            this.tracker.updateMeta(runId, {
+              ...(event.threadId ? { threadId: event.threadId } : {}),
+              ...(event.usage ? { usage: event.usage } : {}),
+            });
+          }
+          if (event.transcript) {
+            this.tracker.upsertTranscript(runId, event.transcript);
+          }
+          this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
+        },
+      });
     });
+
+    if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
+      this.tracker.updateMeta(runId, {
+        ...(execution.threadId ? { threadId: execution.threadId } : {}),
+        ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
+        ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
+      });
+    }
 
     const latest = this.tracker.get(runId, false);
     return {
       status: 'completed', runId, resumed: true, turn,
+      continuationMode: execution.continuationMode ?? 'resumed_thread',
+      ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
       agent: existing.agent,
       agentLabel: LOCAL_AGENT_LABELS[existing.agent],
       model: displayModel,
@@ -577,8 +695,31 @@ export class LocalAgentTools {
       if (!started.ok) return started;
       return { ok: true, runId, steered: true, turn: started.turn };
     }
+    const observedTurn = existing.turns;
+    if (!req.model && !req.effort) {
+      const liveControl = this.liveControls.get(runId);
+      if (liveControl && await liveControl.steer(promptText)) {
+        const now = Date.now();
+        this.tracker.upsertTranscript(runId, {
+          id: `steer-${now}`,
+          kind: 'user',
+          at: now,
+          text: promptText,
+          ...(observedTurn ? { turn: observedTurn } : {}),
+        });
+        this.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
+        return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
+      }
+      const afterSteer = this.tracker.get(runId, false);
+      if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
+      if (!isLocalAgentRunLive(afterSteer.phase)) {
+        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+        if (!started.ok) return started;
+        return { ok: true, runId, steered: true, turn: started.turn };
+      }
+    }
     this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt });
-    this.tracker.cancel(runId, 'Steered by user');
+    this.tracker.cancel(runId, 'Steered by user', observedTurn);
     return { ok: true, runId, steered: true };
   }
 
@@ -699,9 +840,11 @@ export class LocalAgentTools {
       });
     }
 
-    const fullPrompt = transferredWorktree
-      ? `${WORKTREE_BOUNDARY}\n\n${handoffPrompt}`
-      : (effectiveAllowWrite ? handoffPrompt : `${READ_ONLY_BOUNDARY}\n\n${handoffPrompt}`);
+    const boundaryLine = transferredWorktree
+      ? WORKTREE_BOUNDARY
+      : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
+    const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${handoffPrompt}` : handoffPrompt;
+    const fastOpts = this.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel);
 
     const targetCommand = targetStatus.command;
     void this.launchManagedTurn(owner, newRunId, 1, false, async (runSignal) => {
@@ -712,39 +855,57 @@ export class LocalAgentTools {
         `${LOCAL_AGENT_LABELS[req.targetAgent]} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
       );
       runSignal.throwIfAborted();
-      const execution = await this.runner({
-        agent: req.targetAgent,
-        command: targetCommand,
-        cliModel,
-        ...(cliEffort ? { cliEffort } : {}),
-        prompt: fullPrompt,
-        cwd: effectiveCwd,
-        allowWrite: effectiveAllowWrite,
-        timeoutMs: localCfg.timeoutSeconds * 1000,
-        signal: runSignal,
-        turnIndex: 1,
-        onEvent: event => {
-          this.driver.noteActivity(newRunId, {
-            kind: event.kind,
-            summary: event.summary,
-            ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-          });
-          if (event.threadId || event.usage) {
-            this.tracker.updateMeta(newRunId, {
-              ...(event.threadId ? { threadId: event.threadId } : {}),
-              ...(event.usage ? { usage: event.usage } : {}),
+      const execution = await this.withTurnCapabilityBridge(owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+        const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
+        return await this.runner({
+          agent: req.targetAgent,
+          command: targetCommand,
+          cliModel,
+          ...(cliEffort ? { cliEffort } : {}),
+          prompt: fullPrompt,
+          ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
+          cwd: effectiveCwd,
+          allowWrite: effectiveAllowWrite,
+          timeoutMs: localCfg.timeoutSeconds * 1000,
+          signal: runSignal,
+          turnIndex: 1,
+          ...fastOpts,
+          ...(bridge ? { capabilityBridge: bridge } : {}),
+          onLiveControl: ctrl => {
+            if (ctrl) this.liveControls.set(newRunId, ctrl);
+            else this.liveControls.delete(newRunId);
+          },
+          onEvent: event => {
+            this.driver.noteActivity(newRunId, {
+              kind: event.kind,
+              summary: event.summary,
+              ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
             });
-          }
-          if (event.transcript) {
-            this.tracker.upsertTranscript(newRunId, event.transcript);
-          }
-          this.tracker.appendEvent(newRunId, event.kind, event.summary, event.detail);
-        },
+            if (event.threadId || event.usage) {
+              this.tracker.updateMeta(newRunId, {
+                ...(event.threadId ? { threadId: event.threadId } : {}),
+                ...(event.usage ? { usage: event.usage } : {}),
+              });
+            }
+            if (event.transcript) {
+              this.tracker.upsertTranscript(newRunId, event.transcript);
+            }
+            this.tracker.appendEvent(newRunId, event.kind, event.summary, event.detail);
+          },
+        });
       });
+      if (execution.continuationMode || execution.fastApplied !== undefined) {
+        this.tracker.updateMeta(newRunId, {
+          ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
+          ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
+        });
+      }
       return {
         turn: 1,
         status: 'completed',
         runId: newRunId,
+        continuationMode: execution.continuationMode ?? 'new_thread',
+        ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
         agent: req.targetAgent,
         agentLabel: LOCAL_AGENT_LABELS[req.targetAgent],
         model: chosenModel,
@@ -955,9 +1116,17 @@ export class LocalAgentTools {
             available: s.available,
             version: s.version ?? null,
             signedIn: s.signedIn ?? null,
+            defaultServiceTier: s.defaultServiceTier ?? null,
+            fastMode: localCfg.agents[s.id].fastMode ?? null,
             quota: s.quota ?? null,
             error: s.error ?? null,
-            models: s.models.map(m => ({ id: m.id, label: m.label, efforts: m.efforts, defaultEffort: m.defaultEffort ?? null })),
+            models: s.models.map(m => ({
+              id: m.id,
+              label: m.label,
+              efforts: m.efforts,
+              defaultEffort: m.defaultEffort ?? null,
+              ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {}),
+            })),
           })),
         }));
       },
@@ -976,6 +1145,7 @@ export class LocalAgentTools {
         agent: { type: 'string', enum: [...LOCAL_AGENT_IDS], description: 'Optional explicit local agent (codex or agy). Omit to auto-select across ready enabled local agents.' },
         model: { type: 'string', description: 'Optional one-time model override explicitly requested by the user.' },
         effort: { type: 'string', description: 'Optional one-time reasoning effort override explicitly requested by the user.' },
+        fast: { type: 'boolean', description: 'Optional one-time Codex Fast Mode override (true enables priority 2x speed tier when supported by the model; false forces standard speed).' },
         cwd: { type: 'string', description: 'Optional working directory; defaults to the current session working directory.' },
         worktree: { type: 'boolean', description: 'Set true to run inside an isolated Git worktree branch (enables safe workspace edits with UI diff/merge/discard without touching the main working tree).' },
         resume_run_id: { type: 'string', description: 'Optional existing runId to continue in the same CLI thread/conversation instead of starting a new session.' },
@@ -1017,6 +1187,7 @@ export class LocalAgentTools {
         const requestedAgent = args.agent as LocalAgentId | undefined;
         const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
         const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
+        const explicitFast = typeof args.fast === 'boolean' ? args.fast : undefined;
         const explicitWorktree = typeof args.worktree === 'boolean' ? args.worktree : undefined;
         const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
         const requestedWorktree = shouldAutoWorktree(writePolicy, cat.id, explicitWorktree);
@@ -1051,8 +1222,12 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);
           }
           const resumeTurn = prepared.turn;
-          const resumeOpts = (requestedModel || requestedEffort)
-            ? { ...(requestedModel ? { model: requestedModel } : {}), ...(requestedEffort ? { effort: requestedEffort } : {}) }
+          const resumeOpts = (requestedModel || requestedEffort || explicitFast !== undefined)
+            ? {
+              ...(requestedModel ? { model: requestedModel } : {}),
+              ...(requestedEffort ? { effort: requestedEffort } : {}),
+              ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
+            }
             : undefined;
           const done = this.launchManagedTurn(caller, resumeRunId, resumeTurn, runInBackground,
             signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal, resumeOpts), runInBackground ? undefined : exec.signal);
@@ -1086,68 +1261,7 @@ export class LocalAgentTools {
 
         // Both modes use the same runner and tracker; neither registers a native job.
         const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
-          let effectiveCwd = baseCwd;
-          let useWorktree = requestedWorktree;
-          let effectiveAllowWrite = initialAllowWrite;
-          let worktreeInfo: LocalAgentWorktreeInfo | undefined;
-          if (useWorktree) {
-            const wtLabel = 'Creating isolated Git worktree…';
-            this.tracker.setPhase(runId, 'selecting', wtLabel, false);
-            try {
-              worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, {
-                ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
-                ...(localCfg.worktreeSharedDirs ? { sharedDirs: localCfg.worktreeSharedDirs } : {}),
-                ...(localCfg.worktreeSetupCommand ? { setupCommand: localCfg.worktreeSetupCommand } : {}),
-              });
-              effectiveCwd = worktreeInfo.path;
-              this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
-              const setupParts: string[] = [];
-              if (worktreeInfo.setup?.linked.length) setupParts.push(`linked: ${worktreeInfo.setup.linked.join(', ')}`);
-              if (worktreeInfo.setup?.copied.length) setupParts.push(`copied: ${worktreeInfo.setup.copied.join(', ')}`);
-              if (worktreeInfo.setup?.setupRan) setupParts.push('setup ran');
-              const detailText = setupParts.length > 0 ? `${worktreeInfo.path} (${setupParts.join(' · ')})` : worktreeInfo.path;
-              this.tracker.upsertTranscript(runId, {
-                id: 'worktree-created',
-                kind: 'status',
-                at: Date.now(),
-                title: `Isolated Git worktree ready (${worktreeInfo.branch})`,
-                detail: detailText,
-                tone: 'info',
-              });
-              if (worktreeInfo.setup?.warnings?.length) {
-                this.tracker.upsertTranscript(runId, {
-                  id: 'worktree-setup-warning',
-                  kind: 'status',
-                  at: Date.now(),
-                  title: 'Worktree environment setup warnings',
-                  detail: worktreeInfo.setup.warnings.join(' | '),
-                  tone: 'warning',
-                });
-              }
-            } catch (err) {
-              const reason = err instanceof Error ? err.message : String(err);
-              if (autoWorktree && /requires a Git repository/i.test(reason)) {
-                useWorktree = false;
-                effectiveAllowWrite = false;
-                this.tracker.updateMeta(runId, { readOnly: true });
-                this.tracker.upsertTranscript(runId, {
-                  id: 'worktree-fallback',
-                  kind: 'status',
-                  at: Date.now(),
-                  title: 'Not a Git repository — running read-only instead of auto-worktree',
-                  detail: baseCwd,
-                  tone: 'warning',
-                });
-              } else {
-                throw err;
-              }
-            }
-          }
-
-          const fullPrompt = useWorktree
-            ? `${WORKTREE_BOUNDARY}\n\n${categoryPrompt}`
-            : (effectiveAllowWrite ? categoryPrompt : `${READ_ONLY_BOUNDARY}\n\n${categoryPrompt}`);
-
+          // 1) Zero-side-effect preflight: probe & select target BEFORE creating any Git worktree branch.
           runSignal.throwIfAborted();
           const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
           const selection = selectLocalAgentTarget(localCfg, statuses, {
@@ -1268,45 +1382,130 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Resolved local agent ${LOCAL_AGENT_LABELS[finalAgent]} has no executable path.`);
           }
 
+          // 2) Create isolated Git worktree ONLY after preflight succeeds.
+          let effectiveCwd = baseCwd;
+          let useWorktree = requestedWorktree;
+          let effectiveAllowWrite = initialAllowWrite;
+          let worktreeInfo: LocalAgentWorktreeInfo | undefined;
+          if (useWorktree) {
+            const wtLabel = 'Creating isolated Git worktree…';
+            this.tracker.setPhase(runId, 'selecting', wtLabel, false);
+            try {
+              worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, {
+                ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
+                ...(localCfg.worktreeSharedDirs ? { sharedDirs: localCfg.worktreeSharedDirs } : {}),
+                ...(localCfg.worktreeSetupCommand ? { setupCommand: localCfg.worktreeSetupCommand } : {}),
+              });
+              effectiveCwd = worktreeInfo.path;
+              this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
+              const setupParts: string[] = [];
+              if (worktreeInfo.setup?.linked.length) setupParts.push(`linked: ${worktreeInfo.setup.linked.join(', ')}`);
+              if (worktreeInfo.setup?.copied.length) setupParts.push(`copied: ${worktreeInfo.setup.copied.join(', ')}`);
+              if (worktreeInfo.setup?.setupRan) setupParts.push('setup ran');
+              const detailText = setupParts.length > 0 ? `${worktreeInfo.path} (${setupParts.join(' · ')})` : worktreeInfo.path;
+              this.tracker.upsertTranscript(runId, {
+                id: 'worktree-created',
+                kind: 'status',
+                at: Date.now(),
+                title: `Isolated Git worktree ready (${worktreeInfo.branch})`,
+                detail: detailText,
+                tone: 'info',
+              });
+              if (worktreeInfo.setup?.warnings?.length) {
+                this.tracker.upsertTranscript(runId, {
+                  id: 'worktree-setup-warning',
+                  kind: 'status',
+                  at: Date.now(),
+                  title: 'Worktree environment setup warnings',
+                  detail: worktreeInfo.setup.warnings.join(' | '),
+                  tone: 'warning',
+                });
+              }
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              if (autoWorktree && /requires a Git repository/i.test(reason)) {
+                useWorktree = false;
+                effectiveAllowWrite = false;
+                this.tracker.updateMeta(runId, { readOnly: true });
+                this.tracker.upsertTranscript(runId, {
+                  id: 'worktree-fallback',
+                  kind: 'status',
+                  at: Date.now(),
+                  title: 'Not a Git repository — running read-only instead of auto-worktree',
+                  detail: baseCwd,
+                  tone: 'warning',
+                });
+              } else {
+                throw err;
+              }
+            }
+          }
+
+          const boundaryLine = useWorktree
+            ? WORKTREE_BOUNDARY
+            : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
+          const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${categoryPrompt}` : categoryPrompt;
+          const fastOpts = this.resolveCodexFastOptions(finalAgent, localCfg, chosenStatus, finalModel, explicitFast);
+
           const runningLabel = `${LOCAL_AGENT_LABELS[finalAgent]} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''} running…`;
           this.tracker.setPhase(runId, 'running', runningLabel);
           this.driver.noteActivity(runId, { kind: 'phase', summary: runningLabel });
 
           runSignal.throwIfAborted();
-          const execution = await this.runner({
-            agent: finalAgent,
-            command: chosenStatus.command,
-            cliModel: finalCliModel,
-            ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
-            prompt: fullPrompt,
-            cwd: effectiveCwd,
-            allowWrite: effectiveAllowWrite,
-            timeoutMs: localCfg.timeoutSeconds * 1000,
-            signal: runSignal,
-            turnIndex: 1,
-            onEvent: event => {
-              this.driver.noteActivity(runId, {
-                kind: event.kind,
-                summary: event.summary,
-                ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-              });
-              if (event.threadId || event.usage) {
-                this.tracker.updateMeta(runId, {
-                  ...(event.threadId ? { threadId: event.threadId } : {}),
-                  ...(event.usage ? { usage: event.usage } : {}),
+          const execution = await this.withTurnCapabilityBridge(caller, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+            const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
+            return await this.runner({
+              agent: finalAgent,
+              command: chosenStatus.command!,
+              cliModel: finalCliModel,
+              ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
+              prompt: fullPrompt,
+              ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
+              cwd: effectiveCwd,
+              allowWrite: effectiveAllowWrite,
+              timeoutMs: localCfg.timeoutSeconds * 1000,
+              signal: runSignal,
+              turnIndex: 1,
+              ...fastOpts,
+              ...(bridge ? { capabilityBridge: bridge } : {}),
+              onLiveControl: ctrl => {
+                if (ctrl) this.liveControls.set(runId, ctrl);
+                else this.liveControls.delete(runId);
+              },
+              onEvent: event => {
+                this.driver.noteActivity(runId, {
+                  kind: event.kind,
+                  summary: event.summary,
+                  ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
                 });
-              }
-              if (event.transcript) {
-                this.tracker.upsertTranscript(runId, event.transcript);
-              }
-              this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-            },
+                if (event.threadId || event.usage) {
+                  this.tracker.updateMeta(runId, {
+                    ...(event.threadId ? { threadId: event.threadId } : {}),
+                    ...(event.usage ? { usage: event.usage } : {}),
+                  });
+                }
+                if (event.transcript) {
+                  this.tracker.upsertTranscript(runId, event.transcript);
+                }
+                this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
+              },
+            });
           });
+
+          if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
+            this.tracker.updateMeta(runId, {
+              ...(execution.threadId ? { threadId: execution.threadId } : {}),
+              ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
+              ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
+            });
+          }
 
           return {
             turn: 1,
             status: 'completed',
             runId,
+            continuationMode: execution.continuationMode ?? 'new_thread',
+            ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
             agent: finalAgent,
             agentLabel: LOCAL_AGENT_LABELS[finalAgent],
             model: finalModel,

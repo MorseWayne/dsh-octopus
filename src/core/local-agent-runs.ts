@@ -173,6 +173,8 @@ export interface LocalAgentRunSnapshot {
   queuedPrompts?: LocalAgentQueuedPrompt[];
   queuePaused?: boolean;
   handoffFromRunId?: string;
+  continuationMode?: 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+  fastApplied?: boolean;
   canCancel: boolean;
   canResume?: boolean;
 }

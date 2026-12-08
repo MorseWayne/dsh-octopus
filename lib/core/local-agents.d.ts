@@ -1,5 +1,7 @@
+import { type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
 import { type Candidate, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
+export * from './host-tool-policy.ts';
 export declare const LOCAL_AGENT_IDS: readonly ["codex", "agy"];
 export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
 export declare const LOCAL_AGENT_PRIORITIES: readonly ["dsh-first", "local-first"];
@@ -20,6 +22,7 @@ export declare const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>>;
 export declare const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>>;
 export interface LocalAgentEntryConfig {
     enabled: boolean;
+    fastMode?: boolean;
     /** Optional explicit executable path; omitted means auto-detect. */
     command?: string;
 }
@@ -33,6 +36,7 @@ export interface LocalAgentException {
     effort?: string;
 }
 export interface LocalAgentsConfig {
+    hostCapabilities?: LocalAgentHostCapabilitiesConfig;
     priority: LocalAgentPriority;
     agents: Record<LocalAgentId, LocalAgentEntryConfig>;
     exceptions: LocalAgentException[];
@@ -51,6 +55,8 @@ export interface LocalAgentModelEntry {
     label: string;
     efforts: string[];
     defaultEffort?: string;
+    serviceTiers?: string[];
+    defaultServiceTier?: string;
     /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
     cliModelByEffort?: Record<string, string>;
     /** Raw model ID passed to CLI when no variant mapping applies. */
@@ -86,6 +92,7 @@ export interface LocalAgentStatus {
     signedIn?: boolean;
     error?: string;
     models: LocalAgentModelEntry[];
+    defaultServiceTier?: string;
     quota?: LocalAgentQuotaInfo;
     probedAt: number;
 }

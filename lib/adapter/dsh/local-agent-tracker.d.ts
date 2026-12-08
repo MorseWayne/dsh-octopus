@@ -30,6 +30,7 @@ export interface LocalAgentTrackerChange {
 export interface LocalAgentResumeOptions {
     model?: string;
     effort?: string;
+    fast?: boolean;
 }
 export interface LocalAgentQueueRequest {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
@@ -124,7 +125,7 @@ export declare class LocalAgentRunTracker {
         snapshot: LocalAgentRunSnapshot;
     } | undefined;
     setCancel(runId: string, cancel: ((reason?: string) => void) | undefined): void;
-    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage'>> & {
+    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'>> & {
         review?: LocalAgentRunReviewInfo;
         worktree?: LocalAgentWorktreeInfo;
     }): void;

@@ -5,6 +5,7 @@ import { dirname, delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import {
+  LOCAL_AGENT_HOST_TOOLS_PATH,
   LOCAL_AGENT_IDS,
   LOCAL_AGENT_LABELS,
   LOCAL_AGENT_STATUS_PATH,
@@ -12,6 +13,7 @@ import {
   parseAgyUsageOutput,
   parseCodexModelList,
   parseCodexRateLimits,
+  type HostToolCatalogItem,
   type LocalAgentId,
   type LocalAgentModelEntry,
   type LocalAgentQuotaInfo,
@@ -94,12 +96,23 @@ export function envWithBinaryDir(command: string, baseEnv: NodeJS.ProcessEnv = p
   return { ...baseEnv, PATH: [dir, ...parts].join(delimiter) };
 }
 
+function ensureLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
+  const existing = (env.NO_PROXY ?? env.no_proxy ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  for (const host of ['127.0.0.1', 'localhost']) {
+    if (!existing.includes(host)) existing.push(host);
+  }
+  const combined = existing.join(',');
+  env.NO_PROXY = combined;
+  env.no_proxy = combined;
+}
+
 export function envForLocalAgent(
   id: LocalAgentId,
   command: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env = envWithBinaryDir(command, baseEnv);
+  ensureLoopbackNoProxy(env);
   if (id === 'agy') {
     // Prevent AGY CLI from silently replacing itself mid-probe or mid-run.
     env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
@@ -126,7 +139,16 @@ interface CodexProbeOutput {
   models: LocalAgentModelEntry[];
   signedIn?: boolean;
   quota?: LocalAgentQuotaInfo;
+  defaultServiceTier?: string;
   error?: string;
+}
+
+function readServiceTierFromConfigResult(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const cfg = (result as { config?: unknown }).config;
+  if (!cfg || typeof cfg !== 'object') return undefined;
+  const tier = (cfg as { service_tier?: unknown }).service_tier;
+  return typeof tier === 'string' && tier.trim() ? tier.trim() : undefined;
 }
 
 async function probeCodexAppServer(command: string, signal?: AbortSignal): Promise<CodexProbeOutput> {
@@ -142,8 +164,10 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     let modelsResult: LocalAgentModelEntry[] | undefined;
     let signedIn: boolean | undefined;
     let quotaResult: LocalAgentQuotaInfo | undefined;
+    let defaultServiceTier: string | undefined;
     let accountDone = false;
     let quotaDone = false;
+    let configDone = false;
     let accountTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
@@ -181,20 +205,22 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
 
     const maybeFinish = () => {
       if (modelsResult === undefined) return;
-      if (accountDone && quotaDone) {
+      if (accountDone && quotaDone && configDone) {
         finish({
           models: modelsResult,
           ...(signedIn !== undefined ? { signedIn } : {}),
           ...(quotaResult ? { quota: quotaResult } : {}),
+          ...(defaultServiceTier ? { defaultServiceTier } : {}),
           ...(signedIn === false ? { error: 'Codex CLI is not signed in' } : {}),
         });
       } else if (!accountTimer) {
-        // Don't wait long for account/read or rateLimits/read once model/list is already complete.
+        // Don't wait long for account/read, rateLimits/read, or config/read once model/list is already complete.
         accountTimer = setTimeout(() => {
           finish({
             models: modelsResult!,
             ...(signedIn !== undefined ? { signedIn } : modelsResult!.length > 0 ? { signedIn: true } : {}),
             ...(quotaResult ? { quota: quotaResult } : {}),
+            ...(defaultServiceTier ? { defaultServiceTier } : {}),
           });
         }, 900);
       }
@@ -212,6 +238,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
           models: modelsResult,
           ...(signedIn !== undefined ? { signedIn } : {}),
           ...(quotaResult ? { quota: quotaResult } : {}),
+          ...(defaultServiceTier ? { defaultServiceTier } : {}),
         });
       } else {
         fail(new Error(`codex app-server exited before listing models${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`));
@@ -240,6 +267,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
             child.stdin.write(`${JSON.stringify({ id: 2, method: 'model/list', params: {} })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 3, method: 'account/read', params: { refreshToken: false } })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 4, method: 'account/rateLimits/read', params: {} })}\n`);
+            child.stdin.write(`${JSON.stringify({ id: 5, method: 'config/read', params: {} })}\n`);
           } catch (err) {
             fail(err instanceof Error ? err : new Error(String(err)));
             return;
@@ -265,6 +293,12 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
           quotaDone = true;
           if (!msg.error && msg.result !== undefined) {
             quotaResult = parseCodexRateLimits(msg.result);
+          }
+          maybeFinish();
+        } else if (msg.id === 5) {
+          configDone = true;
+          if (!msg.error && msg.result !== undefined) {
+            defaultServiceTier = readServiceTierFromConfigResult(msg.result);
           }
           maybeFinish();
         }
@@ -359,6 +393,7 @@ export async function probeSingleLocalAgent(
         ...(version ? { version } : {}),
         ...(probe.signedIn !== undefined ? { signedIn: probe.signedIn } : {}),
         ...(probe.quota ? { quota: probe.quota } : {}),
+        ...(probe.defaultServiceTier ? { defaultServiceTier: probe.defaultServiceTier } : {}),
         ...(probe.error ? { error: probe.error } : (!available ? { error: 'Codex CLI reported no available models' } : {})),
         models: probe.models,
       };
@@ -494,6 +529,30 @@ export function localAgentStatusRoute(
   };
 }
 
+export function localAgentHostToolsRoute(
+  listTools: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>,
+) {
+  return {
+    path: `/${LOCAL_AGENT_HOST_TOOLS_PATH}`,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'GET') {
+        return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      try {
+        const tools = await listTools();
+        return Response.json({ tools }, { headers: noStore });
+      } catch (error) {
+        return Response.json(
+          { error: error instanceof Error ? error.message : 'catalog_unavailable', tools: [] },
+          { status: 500, headers: noStore },
+        );
+      }
+    },
+  };
+}
+
 type ExactOwnerConnection = { fetch: { register(route: ReturnType<typeof localAgentStatusRoute>): () => Promise<void> } };
 
 function verifiedOwnerConnection(ctx: Context, value: unknown): ExactOwnerConnection | undefined {
@@ -515,12 +574,19 @@ export function installLocalAgentStatusRoute(
   ctx: Context,
   getConfig: () => LocalAgentsConfig,
   discovery: LocalAgentDiscovery,
+  listHostTools?: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>,
 ): void {
   ctx.inject(['connection'], child => {
     const connection = verifiedOwnerConnection(child, child.get('connection'));
-    const dispose = connection?.fetch.register(localAgentStatusRoute(getConfig, discovery));
-    if (typeof dispose === 'function') {
-      child.effect(() => () => { void dispose(); }, 'teamRouter.localAgentStatusRoute');
+    const disposeStatus = connection?.fetch.register(localAgentStatusRoute(getConfig, discovery));
+    if (typeof disposeStatus === 'function') {
+      child.effect(() => () => { void disposeStatus(); }, 'teamRouter.localAgentStatusRoute');
+    }
+    if (listHostTools) {
+      const disposeHostTools = connection?.fetch.register(localAgentHostToolsRoute(listHostTools) as never);
+      if (typeof disposeHostTools === 'function') {
+        child.effect(() => () => { void disposeHostTools(); }, 'teamRouter.localAgentHostToolsRoute');
+      }
     }
   });
 }

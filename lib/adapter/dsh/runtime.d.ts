@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 import { NativeTeams } from './native-team.ts';
-import type { ReviewedCoverage } from './reviewed-coverage.ts';
+import { type ReviewedCoverage } from './reviewed-coverage.ts';
 import { type LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';

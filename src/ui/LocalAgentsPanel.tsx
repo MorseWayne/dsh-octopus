@@ -20,6 +20,7 @@ import {
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import { Icon } from './ModelPicker.tsx';
+import { HostCapabilitiesSection } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import type { RoutingDraft } from './routing-editor.ts';
@@ -145,8 +146,8 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
 
   const setAgentCommand = (id: LocalAgentId, value: string) => {
     const trimmed = value.trim();
-    const current = localCfg.agents[id];
-    const nextEntry = trimmed ? { enabled: current.enabled, command: trimmed } : { enabled: current.enabled };
+    const { command: _previous, ...current } = localCfg.agents[id];
+    const nextEntry = trimmed ? { ...current, command: trimmed } : current;
     update({ agents: { ...localCfg.agents, [id]: nextEntry } });
   };
 
@@ -251,6 +252,7 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
         {LOCAL_AGENT_IDS.map(id => {
           const entry = localCfg.agents[id];
           const status = statusById.get(id);
+          const effectiveFast = entry.fastMode ?? (status?.defaultServiceTier === 'priority');
           const ruleCount = localCfg.exceptions.filter(r => r.agent === id).length;
           const badge = !entry.enabled
             ? { label: t('localAgentsStatusDisabled'), cls: 'dtr-pill-muted' }
@@ -314,6 +316,18 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
                   : t('localAgentsStrategyAuto')}
               </span>
             </div>
+            {id === 'codex' && <div className="dtr-local-fast dtr-local-card-head">
+              <div className="dtr-stack">
+                <strong id={`${instance}-fast-mode`}>{t('localAgentsFastMode')}</strong>
+                <span className="dtr-muted">{t('localAgentsFastModeSpeed')}</span>
+                {status && <span className="dtr-muted">{t('localAgentsPriorityModels', {
+                  count: status.models.filter(model => model.serviceTiers?.includes('priority')).length,
+                })}</span>}
+              </div>
+              <button type="button" role="switch" aria-labelledby={`${instance}-fast-mode`}
+                aria-checked={effectiveFast} disabled={disabled} className="dtr-switch dtr-switch-sm"
+                onClick={() => update({ agents: { ...localCfg.agents, codex: { ...entry, fastMode: !effectiveFast } } })} />
+            </div>}
           </article>;
         })}
       </div>
@@ -418,6 +432,9 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
         )}
       </section>
     </fieldset>
+
+    <HostCapabilitiesSection config={localCfg.hostCapabilities} disabled={disabled} t={t} locale={locale}
+      onChange={hostCapabilities => update({ hostCapabilities })} />
 
     {/* 4. Collapsible advanced settings */}
     <details className="dtr-section dtr-card dtr-advanced">
