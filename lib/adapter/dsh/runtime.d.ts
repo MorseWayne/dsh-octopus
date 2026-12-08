@@ -44,6 +44,7 @@ export declare class TeamRouter {
     private isLiveRoot;
     private sessionAuthorization;
     private guidanceState;
+    private localPromptContext;
     private renderPromptGuidance;
     start(): Promise<void>;
     stop(): void;

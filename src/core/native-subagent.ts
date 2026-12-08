@@ -1,12 +1,22 @@
 import { resolveActiveRegistry } from './active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from './active-registry.ts';
 import { isBuiltinId, type BuiltinId } from './categories.ts';
+import {
+  effectiveLocalAgentsConfig,
+  localAgentWritePolicySummary,
+  type LocalAgentId,
+  type LocalAgentWritePolicy,
+} from './local-agents.ts';
 import type { RoutingConfig } from './routing-policy.ts';
 import { HANDOFF } from './handoff.ts';
 import { CATEGORY_METADATA_BOUNDARY, promptString } from './prompt-metadata.ts';
 
 export interface RoutePair { readonly provider: string; readonly model: string }
 export interface ExplicitNativeRoute extends RoutePair { readonly reasoningEffort?: string }
+export interface LocalAgentsPromptContext {
+  readonly readyAgents: readonly LocalAgentId[];
+  readonly writePolicy: LocalAgentWritePolicy;
+}
 export interface SessionRouteContext {
   /** undefined: no filter; null: parent pair only; list: exact Session grants. */
   readonly authorizedRoutes?: readonly RoutePair[] | null;
@@ -14,6 +24,7 @@ export interface SessionRouteContext {
   readonly authorizationUnavailable?: boolean;
   readonly parentRoute?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string | undefined };
   readonly isRoot?: boolean;
+  readonly localAgents?: LocalAgentsPromptContext;
 }
 interface CategoryIdentity { readonly category: string; readonly entry: ActiveCategory }
 export type ResolvedCategoryRoute = CategoryIdentity & (
@@ -81,12 +92,30 @@ const BRIEF = 'Scope, checks, stop/hand-back criteria.';
 const RECEIPT = 'Check unclear receipt/final & effects via child/files/messages before retry/sign-off.';
 const SCOUT_HINT = 'Broad unknowns? May scout read-only. Clear scope/same model: owner.';
 const WAIT_GUIDANCE = 'After delegation, continue independent work if available. If only waiting remains, briefly say what is pending and end the turn; child completion wakes you automatically. Never poll with `wait_agent` or `list_agents`. Only if the result is required in this turn, call `wait_agent` once with `timeout_ms` ≥ 180000.';
+const WAIT_GUIDANCE_LOCAL = 'After delegation, continue independent work if available. If only waiting remains, briefly say what is pending and end the turn; completion wakes you automatically. Never poll with `wait_agent`, `list_agents`, or repeated `local_agent_result`. Only if a DSH subagent result is required in this turn, call `wait_agent` once with `timeout_ms` ≥ 180000.';
 const WAIT_REMINDER = 'Only waiting? Say what is pending and end the turn; completion wakes you. No `wait_agent`/`list_agents` polling. Same-turn result required: one `wait_agent`, `timeout_ms` ≥ 180000.';
+const WAIT_REMINDER_LOCAL = 'Only waiting? Say what is pending and end the turn; completion wakes you. No polling. Same-turn DSH result required: one `wait_agent`, `timeout_ms` ≥ 180000.';
+
+function isLocalFirstActive(config: RoutingConfig, local?: LocalAgentsPromptContext): local is LocalAgentsPromptContext {
+  return Boolean(
+    local
+    && local.readyAgents.length > 0
+    && !config.reviewed
+    && effectiveLocalAgentsConfig(config.localAgents).priority === 'local-first',
+  );
+}
+
+function localFirstLine(local: LocalAgentsPromptContext, dshFallback: string): string {
+  const ready = local.readyAgents.join(', ');
+  const write = localAgentWritePolicySummary(local.writePolicy);
+  return `Local-first (${ready}; ${write}): omit \`agent\` to auto-select, runs in the background by default, and use \`resume_run_id\` to continue an existing local thread. Use ${dshFallback} for Team \`taskId\`, forks, or explicit DSH requests.`;
+}
 
 // Inherited routes still allow delegation, even when there is no route table to show.
-function withRootWait(text: string, session?: SessionRouteContext): string {
+function withRootWait(text: string, session?: SessionRouteContext, localFirst = false): string {
   if (session?.isRoot !== true) return text;
-  return text ? `${text}\n${WAIT_GUIDANCE}` : WAIT_GUIDANCE;
+  const wait = localFirst ? WAIT_GUIDANCE_LOCAL : WAIT_GUIDANCE;
+  return text ? `${text}\n${wait}` : wait;
 }
 function tuple({ provider, model, reasoningEffort }: ExplicitNativeRoute): string {
   return `(${promptString(provider)}, ${promptString(model)}${reasoningEffort === undefined ? '' : `, ${promptString(reasoningEffort)}`})`;
@@ -97,12 +126,18 @@ function specialistGroups(config: RoutingConfig, plan: SessionRoutingPlan, sessi
     .map(({ route, entries }) => ({ route, entries: entries.filter(({ entry }) => entry.proactive) }))
     .filter(({ entries }) => entries.length > 0);
 }
-function scoutHint(groups: readonly SessionRouteGroup[]): string[] {
+function scoutHint(groups: readonly SessionRouteGroup[], localFirst = false, hasLocalScout = false): string[] {
+  if (localFirst && hasLocalScout) {
+    return ['Broad unknowns? Delegate read-only `scout` via `local_agent_delegate` to isolate heavy exploration; read single known files directly.'];
+  }
   return groups.some(({ entries }) => entries.some(({ category }) => category === 'scout')) ? [SCOUT_HINT] : [];
 }
-function proactiveInstruction(mode: 'specialist-first' | 'orchestrator'): string {
-  const action = mode === 'orchestrator' ? 'must delegate' : 'delegate';
-  return `Direct: simple/known/requested/unclear gain. If expertise/review/parallel work beats brief/wait/check costs: ${action}; verify/summarize.`;
+function proactiveInstruction(mode: 'specialist-first' | 'orchestrator', localFirst = false): string {
+  const via = localFirst ? ' via `local_agent_delegate`' : '';
+  if (mode === 'orchestrator') {
+    return `Delegate substantive work by default${via} (plan, parallelize, verify/summarize). Direct only: trivial 1-step tasks or explicit user request.`;
+  }
+  return `Direct: simple/known/requested/unclear gain. If expertise/review/parallel work beats brief/wait/check costs: delegate${via}; verify/summarize.`;
 }
 function formatRoutes(plan: SessionRoutingPlan, showBuiltinPurpose: boolean, proactive?: ReadonlySet<string>): string[] {
   const labels = (entries: readonly ResolvedCategoryRoute[]) => entries.map(({ entry }) => {
@@ -135,13 +170,38 @@ function guidancePlan(config: RoutingConfig, session?: SessionRouteContext): str
 export function buildNativeSubagentGuidance(config: RoutingConfig, session?: SessionRouteContext): string {
   const plan = guidancePlan(config, session);
   if (typeof plan === 'string') return plan;
-  if (!plan.explicitRoutes.length) return withRootWait(plan.entries.some(e => e.mode === 'unauthorized')
-    ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${LIVE_GRANT_HINT}` : '', session);
   const mode = config.behavior.delegationMode;
+  const localFirst = session?.isRoot === true && isLocalFirstActive(config, session.localAgents)
+    ? session.localAgents
+    : undefined;
+  if (!plan.explicitRoutes.length) {
+    const unauthorizedNote = plan.entries.some(e => e.mode === 'unauthorized')
+      ? `${NO_AUTHORIZED_ROUTES} New assignments: Omit provider/model/reasoning_effort on host \`subagent\` for host defaults or a compatible parent model. ${LIVE_GRANT_HINT}`
+      : '';
+    if (localFirst && mode !== 'passive') {
+      const proactiveEntries = plan.entries.filter(({ entry }) => entry.proactive);
+      if (proactiveEntries.length > 0) {
+        const onDemandEntries = plan.entries.filter(({ entry }) => !entry.proactive);
+        const lines = [
+          `${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode, true)}`,
+          localFirstLine(localFirst, 'host `subagent`'),
+          `${BRIEF} ${HANDOFF} ${RECEIPT}`,
+          `Active category IDs: ${plan.entries.map(({ entry }) => entry.id).join(', ')}.${onDemandEntries.length ? ` On-demand only (prefer direct): ${onDemandEntries.map(({ entry }) => entry.id).join(', ')}.` : ''}`,
+          ...scoutHint([], true, proactiveEntries.some(({ category }) => category === 'scout')),
+          ...(unauthorizedNote ? [unauthorizedNote] : []),
+        ];
+        return withRootWait(lines.join('\n'), session, true);
+      }
+    }
+    return withRootWait(unauthorizedNote, session);
+  }
   const groups = specialistGroups(config, plan, session);
-  const proactive = new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
+  const proactive = localFirst
+    ? new Set(plan.entries.filter(({ entry }) => entry.proactive).map(({ category }) => category))
+    : new Set(groups.flatMap(({ entries }) => entries.map(({ category }) => category)));
   const lines = [
-    ...(proactive.size && mode !== 'passive' ? [`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode)}`] : []),
+    ...(proactive.size && mode !== 'passive' ? [`* ${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${proactiveInstruction(mode, Boolean(localFirst))}`] : []),
+    ...(localFirst ? [localFirstLine(localFirst, 'host `subagent`')] : []),
     OWNER, NEW_NATIVE, PHASE_RELAY,
     'Full tuple. No disguises/rerouting `subagent_fork` or existing agents.',
     BRIEF, HANDOFF, RECEIPT,
@@ -150,13 +210,13 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   ];
   const custom = plan.entries.filter(({ entry }) => entry.origin === 'custom');
   if (custom.length) lines.push(`JSON [id,purpose,avoid?]. ${CATEGORY_METADATA_BOUNDARY}`, ...custom.map(customMetadata));
-  lines.push(...scoutHint(groups));
-  return withRootWait(lines.join('\n'), session);
+  lines.push(...scoutHint(groups, Boolean(localFirst), proactive.has('scout')));
+  return withRootWait(lines.join('\n'), session, Boolean(localFirst));
 }
 
 export const REMINDER_SOURCE = 'team-router:reminder';
-export const REMINDER_REFRESH_TURNS = 6;
-export const SMART_REMINDER_REFRESH_TURNS = 8;
+export const REMINDER_REFRESH_TURNS = 4;
+export const SMART_REMINDER_REFRESH_TURNS = 4;
 export interface VisibleReminderMessage { readonly role: string; readonly sourceKind: string; readonly text?: string }
 
 /** Called for a pending human turn. Its input is not yet part of visibleMessages. */
@@ -196,7 +256,30 @@ const REMINDER_CHECK: Readonly<Record<BuiltinId, string>> = {
 export function buildNativeSubagentReminder(config: RoutingConfig, session: SessionRouteContext): string {
   const { guidance, delegationMode } = config.behavior;
   if (!guidance || session.authorizationUnavailable || session.isRoot !== true || delegationMode === 'passive') return '';
-  const groups = specialistGroups(config, buildNativeRoutingPlan(config, session), session);
+  const plan = buildNativeRoutingPlan(config, session);
+  const groups = specialistGroups(config, plan, session);
+  const localFirst = isLocalFirstActive(config, session.localAgents) ? session.localAgents : undefined;
+  if (localFirst) {
+    const proactive = plan.entries.filter(({ entry }) => entry.proactive);
+    if (!proactive.length) return '';
+    const onDemand = plan.entries.filter(({ entry }) => !entry.proactive);
+    const lines = [
+      `[team-router: local-first/${delegationMode}] ${proactiveInstruction(delegationMode, true)}`,
+      localFirstLine(localFirst, 'host `subagent` (`send_message` to reuse)'),
+      WAIT_REMINDER_LOCAL,
+      `Proactive categories: ${proactive.map(({ entry }) => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(({ entry }) => entry.id).join(', ')})` : ''}.`,
+    ];
+    if (groups.length > 0) {
+      lines.push(
+        `DSH specialist routes (provider,model,reasoning_effort; omit missing effort). ${CATEGORY_METADATA_BOUNDARY}`,
+        ...groups.flatMap(({ route, entries }) => [
+          tuple(route),
+          ...entries.map(({ entry }) => `${entry.id}: ${isBuiltinId(entry.id) ? REMINDER_CHECK[entry.id] : promptString(entry.shortPurposeEn)}`),
+        ]),
+      );
+    }
+    return lines.join('\n');
+  }
   if (!groups.length) return '';
   return [
     `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
@@ -211,21 +294,24 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
 
 const SMART_CONTRACT = 'For plugin-managed new delegations use `smart_subagent` with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
 
-function smartProactiveInstruction(mode: 'specialist-first' | 'orchestrator'): string {
-  const action = mode === 'orchestrator' ? 'proactively delegate via `smart_subagent`' : 'delegate via `smart_subagent`';
-  return `Direct: simple, small, known, or directly requested work. If specialist capability, independent review, parallel independent work, or broad read-only scouting beats brief/wait/check costs: ${action}; verify and summarize.`;
+function smartProactiveInstruction(mode: 'specialist-first' | 'orchestrator', localFirst = false): string {
+  const primaryTool = localFirst ? '`local_agent_delegate`' : '`smart_subagent`';
+  if (mode === 'orchestrator') {
+    return `Delegate substantive work by default via ${primaryTool} (plan, parallelize independent work, verify and summarize). Direct only: trivial 1-step answers, reading 1-2 known files, tiny obvious edits, or explicit user request.`;
+  }
+  return `Direct: simple, small, known, or directly requested work. If specialist capability, independent review, parallel independent work, or broad read-only scouting beats brief/wait/check costs: delegate via ${primaryTool}; verify and summarize.`;
 }
 
-function smartRunnableCategories(config: RoutingConfig, entries: readonly ActiveCategory[]) {
+function smartRunnableCategories(config: RoutingConfig, entries: readonly ActiveCategory[], localFirst = false) {
   const hasSmartPool = Boolean(config.smart?.reviewer) && (config.candidatePool?.length ?? 0) > 0;
-  const runnable = entries.filter(entry => entry.bindingSource === 'category' || hasSmartPool);
+  const runnable = localFirst ? entries : entries.filter(entry => entry.bindingSource === 'category' || hasSmartPool);
   return {
     proactive: runnable.filter(entry => entry.proactive),
     onDemand: runnable.filter(entry => !entry.proactive),
   };
 }
 
-export function buildSmartSubagentGuidance(config: RoutingConfig): string {
+export function buildSmartSubagentGuidance(config: RoutingConfig, local?: LocalAgentsPromptContext): string {
   const entries = resolveActiveRegistry(config).entries;
   const smartIds = entries.filter(entry => entry.bindingSource === 'default').map(entry => entry.id);
   const fixedIds = entries.filter(entry => entry.bindingSource === 'category').map(entry => entry.id);
@@ -233,19 +319,30 @@ export function buildSmartSubagentGuidance(config: RoutingConfig): string {
     ? `Independent review is required (${config.smart.reviewer.provider}/${config.smart.reviewer.model}) for smart-routed categories.`
     : 'Smart routing requires a reviewer model to be selected in Team Router settings before smart-routed categories can run.';
   const mode = config.behavior.delegationMode;
-  const { proactive, onDemand } = smartRunnableCategories(config, entries);
+  const localFirst = isLocalFirstActive(config, local) ? local : undefined;
+  const { proactive, onDemand } = smartRunnableCategories(config, entries, Boolean(localFirst));
   const lines: string[] = [];
   if (config.behavior.guidance && mode !== 'passive' && proactive.length > 0) {
-    lines.push(`${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${smartProactiveInstruction(mode)}`);
-    lines.push('One owner/deliverable, not keywords. Reuse fit existing agents via `send_message` (counts as delegation; read-only stays read-only). Only open a new `smart_subagent` for parallel/separately testable work, independent review, or an unfit/unresumable owner—never split trivial serial steps.');
+    lines.push(`${mode === 'orchestrator' ? 'Orchestrator' : 'Specialist-first'}: ${smartProactiveInstruction(mode, Boolean(localFirst))}`);
+    if (localFirst) {
+      lines.push('One owner/deliverable, not keywords. Reuse fit existing local runs via `local_agent_delegate` (`resume_run_id`) and DSH subagents via `send_message` (read-only stays read-only). Only start a new run for parallel/separately testable work, independent review, or an unfit/unresumable owner—never split trivial serial steps.');
+    } else {
+      lines.push('One owner/deliverable, not keywords. Reuse fit existing agents via `send_message` (counts as delegation; read-only stays read-only). Only open a new `smart_subagent` for parallel/separately testable work, independent review, or an unfit/unresumable owner—never split trivial serial steps.');
+    }
     lines.push(`${BRIEF} ${HANDOFF} ${RECEIPT}`);
     if (proactive.some(entry => entry.id === 'scout')) {
-      lines.push('Broad unknowns? May delegate read-only `scout` via `smart_subagent` to isolate heavy exploration; read single known files directly.');
+      lines.push(localFirst
+        ? 'Broad unknowns? Delegate read-only `scout` via `local_agent_delegate` to isolate heavy exploration; read single known files directly.'
+        : 'Broad unknowns? May delegate read-only `scout` via `smart_subagent` to isolate heavy exploration; read single known files directly.');
     }
   }
   // The runtime calls the smart builders only for the live root.
-  if (config.behavior.guidance) lines.push(WAIT_GUIDANCE);
-  lines.push(`${SMART_CONTRACT} ${reviewerNote}`);
+  if (config.behavior.guidance) lines.push(localFirst ? WAIT_GUIDANCE_LOCAL : WAIT_GUIDANCE);
+  if (localFirst) {
+    lines.push(`${localFirstLine(localFirst, '`smart_subagent`')} Do not bypass plugin routing with raw \`subagent\`. ${reviewerNote}`);
+  } else {
+    lines.push(`${SMART_CONTRACT} ${reviewerNote}`);
+  }
   const activePart = `Active category IDs: ${entries.map(entry => entry.id).join(', ')}.`;
   const smartPart = smartIds.length ? ` Smart-routed: ${smartIds.join(', ')}.` : '';
   const fixedPart = fixedIds.length ? ` Fixed-preference category IDs (honored directly): ${fixedIds.join(', ')}.` : '';
@@ -264,14 +361,23 @@ export function buildSmartSubagentGuidance(config: RoutingConfig): string {
   return lines.join('\n');
 }
 
-export function buildSmartSubagentReminder(config: RoutingConfig): string {
+export function buildSmartSubagentReminder(config: RoutingConfig, local?: LocalAgentsPromptContext): string {
   const { guidance, delegationMode } = config.behavior;
   if (!config.smart || !guidance || delegationMode === 'passive') return '';
   const entries = resolveActiveRegistry(config).entries;
-  const { proactive, onDemand } = smartRunnableCategories(config, entries);
+  const localFirst = isLocalFirstActive(config, local) ? local : undefined;
+  const { proactive, onDemand } = smartRunnableCategories(config, entries, Boolean(localFirst));
   if (!proactive.length) return '';
+  if (localFirst) {
+    return [
+      `[team-router: local-first/${delegationMode}] ${smartProactiveInstruction(delegationMode, true)}`,
+      `${localFirstLine(localFirst, '`smart_subagent`/`send_message`')} Never fall back to raw \`subagent\`.`,
+      WAIT_REMINDER_LOCAL,
+      `Proactive categories: ${proactive.map(entry => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(entry => entry.id).join(', ')})` : ''}.`,
+    ].join('\n');
+  }
   return [
-    `[team-router: smart/${delegationMode}] ${smartProactiveInstruction(delegationMode)}`,
+    `[team-router: smart/${delegationMode}] ${smartProactiveInstruction(delegationMode, false)}`,
     'Reuse fit existing agents via `send_message` instead of spawning duplicates. Do not fall back to raw `subagent` if `smart_subagent` fails.',
     WAIT_REMINDER,
     `Proactive categories: ${proactive.map(entry => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(entry => entry.id).join(', ')})` : ''}.`,

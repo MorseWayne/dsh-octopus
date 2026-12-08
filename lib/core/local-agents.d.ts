@@ -168,6 +168,10 @@ export declare function selectLocalAgentTarget(config: LocalAgentsConfig, status
     cards?: readonly ModelEvidence[];
     benchmarks?: readonly PublicModelBenchmark[];
 }): LocalAgentSelectionResult;
+/** Concise write-policy summary reused across local-first guidance and reminders. */
+export declare function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string;
 /** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */
-export declare function buildLocalAgentsGuidance(config: LocalAgentsConfig, readyAgents: readonly LocalAgentId[]): string;
+export declare function buildLocalAgentsGuidance(config: LocalAgentsConfig, readyAgents: readonly LocalAgentId[], options?: {
+    compact?: boolean;
+}): string;
 export declare function isKnownScope(scope: string, customIds: readonly string[]): boolean;

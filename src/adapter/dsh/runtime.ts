@@ -24,7 +24,7 @@ import { installReviewedReadiness } from './reviewed-readiness.ts';
 import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { installLocalAgentRunRoutes } from './local-agent-tracker.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
-import { buildLocalAgentsGuidance, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
+import { buildLocalAgentsGuidance, effectiveLocalAgentWritePolicy, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
 import type { Target } from '../../core/routing-policy.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
@@ -33,7 +33,7 @@ import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.
 import { DIAGNOSTICS, buildCategoryPrompt, outcomeState, validateDelegateArgs } from '../../core/delegation.ts';
 import type { DelegateArgs } from '../../core/delegation.ts';
 import { REMINDER_REFRESH_TURNS, REMINDER_SOURCE, SMART_REMINDER_REFRESH_TURNS, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildSmartSubagentGuidance, buildSmartSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
-import type { SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
+import type { LocalAgentsPromptContext, SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
 import { liveAuthorization, assertAuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
@@ -385,16 +385,27 @@ export class TeamRouter {
     if (config.behavior.guidance) return { config, authorization: this.sessionAuthorization() };
     return undefined;
   }
+  private localPromptContext(config: ReturnType<typeof readRoutingConfig>): LocalAgentsPromptContext | undefined {
+    if (config.reviewed) return undefined;
+    const readyAgents = this.localAgents.activeAgents();
+    if (readyAgents.length === 0) return undefined;
+    const localCfg = effectiveLocalAgentsConfig(config.localAgents);
+    return {
+      readyAgents,
+      writePolicy: effectiveLocalAgentWritePolicy(localCfg),
+    };
+  }
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
     if (this.stopped || agent === undefined || this.ctx.agents.get(agent.id) !== agent) return '';
     const current = readRoutingConfig(this.configuration);
+    const localAgents = this.localPromptContext(current);
     const forTeamTask = (base: string, tool: string) => {
       if (!base || !current.behavior.guidance || !this.ownedTeamTools.has(agent) || !this.reviewed.liveAgentTool(agent, tool)) return base;
       return `${base}\nExisting Team task: pass taskId to ${tool}; team_route_status finds its current owner. Separate write scopes; verify the deliverable.`;
     };
     if (current.smart && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
-      return forTeamTask(buildSmartSubagentGuidance(current), SMART_TOOL);
+      return forTeamTask(buildSmartSubagentGuidance(current, localAgents), SMART_TOOL);
     }
     if (current.reviewed && this.isLiveRoot(agent)) {
       const pool = current.reviewed.useAutomaticPool ? 'Saved category/default model bindings are dormant; use the authorized automatic pool.' : 'Respect saved model bindings.';
@@ -402,10 +413,12 @@ export class TeamRouter {
     }
     const state = this.guidanceState(agent);
     if (state === undefined) return '';
+    const isRoot = this.isLiveRoot(agent);
     const session: SessionRouteContext = {
       ...state.authorization,
       parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent),
-      isRoot: this.isLiveRoot(agent),
+      isRoot,
+      ...(isRoot && localAgents ? { localAgents } : {}),
     };
     if (toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))) {
       return forTeamTask(buildNativeSubagentGuidance(state.config, session), 'team_route_delegate');
@@ -441,7 +454,14 @@ export class TeamRouter {
           try { config = readRoutingConfig(this.configuration); } catch { return ''; }
           if (!config.behavior.guidance || config.reviewed) return '';
           const ready = this.localAgents.activeAgents();
-          return buildLocalAgentsGuidance(effectiveLocalAgentsConfig(config.localAgents), ready);
+          const localCfg = effectiveLocalAgentsConfig(config.localAgents);
+          const unifiedInPolicy = localCfg.priority === 'local-first'
+            && ready.length > 0
+            && (Boolean(config.smart && typeof this.ctx.tools.guard === 'function')
+              || (config.behavior.delegationMode !== 'passive'
+                && toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))
+                && resolveActiveRegistry(config).entries.some(entry => entry.proactive)));
+          return buildLocalAgentsGuidance(localCfg, ready, { compact: unifiedInPolicy });
         },
       }), 'teamRouter.localAgentsPrompt');
       // Independent of role, grants and routing tools: this also applies to children without a route table.
@@ -466,11 +486,12 @@ export class TeamRouter {
         || !this.isLiveRoot(agent) || !decision.messages.some(message => message.source.kind === 'user')) return decision;
       const state = this.guidanceState(agent);
       if (state === undefined || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
+      const localAgents = this.localPromptContext(state.config);
       let text = '';
       let refreshTurns = REMINDER_REFRESH_TURNS;
       if (state.config.smart) {
         if (typeof this.ctx.tools.guard !== 'function') return decision;
-        text = buildSmartSubagentReminder(state.config);
+        text = buildSmartSubagentReminder(state.config, localAgents);
         refreshTurns = SMART_REMINDER_REFRESH_TURNS;
       } else {
         // Do not gate on the unnamespaced tool's presence: a provider bridge
@@ -478,6 +499,7 @@ export class TeamRouter {
         text = buildNativeSubagentReminder(state.config, {
           ...state.authorization,
           parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent), isRoot: true,
+          ...(localAgents ? { localAgents } : {}),
         });
       }
       if (text === '' || !shouldEmitNativeSubagentReminder(text, visibleReminderHistory(agent), refreshTurns)) return decision;

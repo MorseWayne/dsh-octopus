@@ -15,6 +15,18 @@ declare module '@deepseek-ai/dsh-llm' {
 export interface LocalExecutionPolicy {
   maxConcurrentPerSession?: number;
   wakeOnResult?: boolean;
+  /** Max ms an explicit foreground call (`run_in_background: false`) waits before auto-detaching to background (default 90_000; 0 disables). */
+  foregroundDetachMs?: number;
+  /** Max ms of silence while waiting on the model before emitting a non-destructive stall notice (default 180_000; 0 disables). */
+  modelWaitStallMs?: number;
+  /** Max ms of silence while a tool is running before emitting a non-destructive stall notice (default 300_000; 0 disables). */
+  toolQuietStallMs?: number;
+}
+
+export interface LocalTurnActivity {
+  kind?: string;
+  summary?: string;
+  toolStatus?: 'running' | 'completed' | 'failed';
 }
 
 export interface CompletedLocalTurn extends Record<string, unknown> {
@@ -24,6 +36,9 @@ export interface CompletedLocalTurn extends Record<string, unknown> {
 
 const INLINE_BYTES = 4096;
 const RESULT_PAGE_CHARS = 12 * 1024;
+export const DEFAULT_FOREGROUND_DETACH_MS = 90_000;
+export const DEFAULT_MODEL_WAIT_STALL_MS = 3 * 60_000;
+export const DEFAULT_TOOL_QUIET_STALL_MS = 5 * 60_000;
 
 /** The continuation offset is a JS string offset, never the middle of a surrogate pair. */
 export function resultPage(result: LocalAgentTurnResult, offset: number) {
@@ -41,7 +56,21 @@ export function resultPage(result: LocalAgentTurnResult, offset: number) {
   return { ...result, [field]: text, ...(next < body.length ? { nextOffset: next } : {}) };
 }
 
-type ActiveTurn = { owner: Agent; abort: AbortController; done: Promise<unknown>; released: boolean };
+type ActiveTurn = {
+  owner: Agent;
+  runId: string;
+  turn: number;
+  notify: boolean;
+  abort: AbortController;
+  done: Promise<unknown>;
+  released: boolean;
+  settled: boolean;
+  lastActivityAt: number;
+  activeTool?: string | undefined;
+  stallReported: boolean;
+  stallTimer?: ReturnType<typeof setTimeout> | undefined;
+  detachForeground?: (() => void) | undefined;
+};
 
 /** Owns CLI turns, not native DSH jobs. Admission and opening a tracker turn are synchronous. */
 export class LocalAgentTurnDriver {
@@ -70,39 +99,247 @@ export class LocalAgentTurnDriver {
 
   launch(owner: Agent, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal) {
     const abort = new AbortController();
-    const signal = foreground ? AbortSignal.any([abort.signal, foreground]) : abort.signal;
-    const entry: ActiveTurn = { owner, abort, released: false, done: Promise.resolve() };
+    const onForegroundAbort = () => abort.abort(foreground?.reason ?? new Error('Foreground caller cancelled'));
+    if (foreground) {
+      if (foreground.aborted) {
+        onForegroundAbort();
+      } else {
+        foreground.addEventListener('abort', onForegroundAbort, { once: true });
+      }
+    }
+    const detachForeground = () => {
+      if (foreground) foreground.removeEventListener('abort', onForegroundAbort);
+    };
+    const entry: ActiveTurn = {
+      owner,
+      runId,
+      turn,
+      notify,
+      abort,
+      done: Promise.resolve(),
+      released: false,
+      settled: false,
+      lastActivityAt: Date.now(),
+      stallReported: false,
+      detachForeground,
+    };
     this.active.set(runId, entry);
     this.tracker.setCancel(runId, reason => abort.abort(new Error(reason ?? 'Stopped')));
+    if (notify) this.armStallTimer(entry);
     // Defer work until the handle and the teardown promise are both installed.
     const done = Promise.resolve().then(async () => {
       let payload: CompletedLocalTurn;
       try {
-        signal.throwIfAborted();
-        payload = await work(signal);
-        signal.throwIfAborted();
+        abort.signal.throwIfAborted();
+        payload = await work(abort.signal);
+        abort.signal.throwIfAborted();
       } catch (err) {
-        const cause = signal.aborted ? signal.reason : err;
+        entry.settled = true;
+        this.clearStallTimer(entry);
+        const cause = abort.signal.aborted ? abort.signal.reason : err;
         const message = cause instanceof Error ? cause.message : String(cause);
         const saved = this.tracker.finish(runId, {
-          phase: signal.aborted ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 140),
+          phase: abort.signal.aborted ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 140),
         }, turn);
-        if (notify && saved) this.deliver(entry, saved);
+        if (entry.notify && saved) this.deliver(entry, saved);
         throw err;
       }
+      entry.settled = true;
+      this.clearStallTimer(entry);
       const saved = this.tracker.finish(runId, {
         phase: 'completed', phaseDetail: `Turn ${turn} completed in ${formatRunDuration(payload.durationMs)}`,
         durationMs: payload.durationMs, response: payload.response,
         ...(payload.threadId ? { threadId: payload.threadId } : {}), ...(payload.usage ? { usage: payload.usage } : {}),
       }, turn);
-      if (notify && saved) this.deliver(entry, saved);
+      if (entry.notify && saved) this.deliver(entry, saved);
       if (saved?.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
       return payload;
-    }).finally(() => { if (this.active.get(runId) === entry) this.active.delete(runId); });
+    }).finally(() => {
+      entry.settled = true;
+      entry.detachForeground?.();
+      entry.detachForeground = undefined;
+      this.clearStallTimer(entry);
+      if (this.active.get(runId) === entry) this.active.delete(runId);
+    });
     entry.done = done;
     // Foreground callers receive the rejection; detached callers receive the terminal record/notice.
     void done.catch(() => {});
     return done;
+  }
+
+  /** Promotes an in-flight foreground turn to background without aborting it. Returns false if already settled. */
+  detach(runId: string): boolean {
+    const entry = this.active.get(runId);
+    if (!entry || entry.settled || entry.released || this.closed) return false;
+    entry.detachForeground?.();
+    entry.detachForeground = undefined;
+    entry.notify = true;
+    this.tracker.updateMeta(runId, { background: true });
+    this.tracker.upsertTranscript(runId, {
+      id: `detached-t${entry.turn}`,
+      kind: 'status',
+      at: Date.now(),
+      title: 'Moved to background; results will arrive automatically on completion',
+      tone: 'info',
+    });
+    this.armStallTimer(entry);
+    return true;
+  }
+
+  /** Waits for a foreground turn up to `foregroundDetachMs`, auto-detaching to background if still running. */
+  waitOrDetach<R>(
+    runId: string,
+    done: Promise<CompletedLocalTurn>,
+    makeDetachedReceipt: () => R,
+  ): Promise<CompletedLocalTurn | R> {
+    const detachMs = this.policy.foregroundDetachMs ?? DEFAULT_FOREGROUND_DETACH_MS;
+    if (detachMs <= 0) return done;
+    return new Promise<CompletedLocalTurn | R>((resolve, reject) => {
+      let resolved = false;
+      const timer = setTimeout(() => {
+        if (resolved) return;
+        if (this.detach(runId)) {
+          resolved = true;
+          resolve(makeDetachedReceipt());
+        }
+      }, detachMs);
+      timer.unref?.();
+      done.then(
+        val => {
+          clearTimeout(timer);
+          if (!resolved) {
+            resolved = true;
+            resolve(val);
+          }
+        },
+        err => {
+          clearTimeout(timer);
+          if (!resolved) {
+            resolved = true;
+            reject(err);
+          }
+        },
+      );
+    });
+  }
+
+  /** Records live activity from a running CLI turn, resetting the stall watchdog. */
+  noteActivity(runId: string, activity?: LocalTurnActivity): void {
+    const entry = this.active.get(runId);
+    if (!entry || entry.settled) return;
+    entry.lastActivityAt = Date.now();
+    if (activity?.kind === 'tool') {
+      if (activity.toolStatus === 'running') {
+        entry.activeTool = activity.summary ? truncateRunText(activity.summary, 140) : 'tool';
+      } else if (activity.toolStatus === 'completed' || activity.toolStatus === 'failed') {
+        entry.activeTool = undefined;
+      }
+    } else if (activity?.kind === 'phase') {
+      entry.activeTool = undefined;
+    }
+    if (entry.stallReported) {
+      entry.stallReported = false;
+      this.tracker.upsertTranscript(runId, {
+        id: `stall-t${entry.turn}`,
+        kind: 'status',
+        at: entry.lastActivityAt,
+        title: 'Activity resumed',
+        tone: 'info',
+      });
+    }
+    if (entry.notify) this.armStallTimer(entry);
+  }
+
+  private stallLimitMs(entry: ActiveTurn): number {
+    return entry.activeTool
+      ? (this.policy.toolQuietStallMs ?? DEFAULT_TOOL_QUIET_STALL_MS)
+      : (this.policy.modelWaitStallMs ?? DEFAULT_MODEL_WAIT_STALL_MS);
+  }
+
+  private clearStallTimer(entry: ActiveTurn): void {
+    if (entry.stallTimer !== undefined) {
+      clearTimeout(entry.stallTimer);
+      entry.stallTimer = undefined;
+    }
+  }
+
+  private armStallTimer(entry: ActiveTurn): void {
+    this.clearStallTimer(entry);
+    if (this.closed || entry.settled || entry.released || !entry.notify || entry.stallReported) return;
+    const limit = this.stallLimitMs(entry);
+    if (limit <= 0) return;
+    const elapsed = Date.now() - entry.lastActivityAt;
+    const delay = Math.max(0, limit - elapsed);
+    const timer = setTimeout(() => {
+      entry.stallTimer = undefined;
+      this.onStallTimeout(entry);
+    }, delay);
+    timer.unref?.();
+    entry.stallTimer = timer;
+  }
+
+  private onStallTimeout(entry: ActiveTurn): void {
+    if (this.closed || entry.settled || entry.released || !entry.notify || entry.stallReported) return;
+    if (this.active.get(entry.runId) !== entry) return;
+    const limit = this.stallLimitMs(entry);
+    if (limit <= 0) return;
+    const elapsed = Date.now() - entry.lastActivityAt;
+    if (elapsed < limit) {
+      this.armStallTimer(entry);
+      return;
+    }
+    entry.stallReported = true;
+    const kind = entry.activeTool ? 'tool-quiet' : 'waiting';
+    const silentSeconds = Math.max(1, Math.round(elapsed / 1000));
+    const durationText = formatRunDuration(elapsed);
+    const title = entry.activeTool
+      ? `No output from ${entry.activeTool} for ${durationText} (still running)`
+      : `No new output for ${durationText} (still running)`;
+    const detail = 'Nothing was stopped; waiting for progress or explicit cancellation.';
+    this.tracker.appendEvent(entry.runId, 'phase', title, detail);
+    this.tracker.upsertTranscript(entry.runId, {
+      id: `stall-t${entry.turn}`,
+      kind: 'status',
+      at: Date.now(),
+      title,
+      detail,
+      tone: 'warning',
+    });
+    this.deliverStall(entry, kind, silentSeconds, durationText);
+  }
+
+  private deliverStall(
+    entry: ActiveTurn,
+    kind: 'waiting' | 'tool-quiet',
+    silentSeconds: number,
+    durationText: string,
+  ): void {
+    if (this.closed || entry.released || !this.live(entry.owner)) return;
+    const { runId, turn, activeTool } = entry;
+    const summary = `Local agent ${runId}, turn ${turn}: stalled (${kind}, ${durationText} quiet)`;
+    const detail = activeTool
+      ? `Local agent ${runId} (turn ${turn}) has shown no output from ${activeTool} for ${durationText}. It is still running; nothing was stopped. Use local_agent_result to inspect or local_agent_cancel to stop it.`
+      : `Local agent ${runId} (turn ${turn}) has made no new progress for ${durationText}. It is still running; nothing was stopped. Use local_agent_result to inspect or local_agent_cancel to stop it.`;
+    const message = createUserMessage({
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          type: 'stall',
+          runId,
+          turn,
+          status: 'running',
+          kind,
+          silentSeconds,
+          ...(activeTool ? { tool: activeTool } : {}),
+          message: detail,
+        }),
+      }],
+      source: { kind: 'team-router-local-result', form: 'notice', summary, runId, turn },
+    });
+    try {
+      if (entry.owner.status === 'idle' && this.policy.wakeOnResult !== false) entry.owner.followup(message);
+      else entry.owner.inject(message);
+    } catch { this.warn(`${summary}; could not enqueue stall notice.`); }
   }
 
   private deliver(entry: ActiveTurn, result: LocalAgentTurnResult): void {
@@ -127,6 +364,7 @@ export class LocalAgentTurnDriver {
   release(owner: Agent): void {
     for (const entry of this.active.values()) if (entry.owner === owner) {
       entry.released = true;
+      this.clearStallTimer(entry);
       entry.abort.abort(new Error('Local agent owner disposed'));
     }
   }
@@ -134,7 +372,10 @@ export class LocalAgentTurnDriver {
   async dispose(): Promise<void> {
     this.closed = true;
     const pending = [...this.active.values()];
-    for (const entry of pending) entry.abort.abort(new Error('Team Router unloaded'));
+    for (const entry of pending) {
+      this.clearStallTimer(entry);
+      entry.abort.abort(new Error('Team Router unloaded'));
+    }
     await Promise.allSettled(pending.map(entry => entry.done));
   }
 }

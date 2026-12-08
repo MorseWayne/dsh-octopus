@@ -124,7 +124,7 @@ export declare class LocalAgentRunTracker {
         snapshot: LocalAgentRunSnapshot;
     } | undefined;
     setCancel(runId: string, cancel: ((reason?: string) => void) | undefined): void;
-    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage'>> & {
+    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage'>> & {
         review?: LocalAgentRunReviewInfo;
         worktree?: LocalAgentWorktreeInfo;
     }): void;

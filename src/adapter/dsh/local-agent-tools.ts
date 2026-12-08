@@ -167,7 +167,7 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
   const description = typeof input.description === 'string' && input.description.trim()
     ? truncateRunText(input.description, 88)
     : '';
-  const bg = input.run_in_background === true ? ' [bg]' : '';
+  const bg = input.run_in_background !== false ? ' [bg]' : '';
   const title = description
     ? `${agent} · ${category}${bg}: ${description}`
     : `${agent} · ${category}${bg}`;
@@ -179,7 +179,7 @@ export function presentLocalAgentDelegateCall(args: unknown): ToolCallView {
     ...(typeof input.effort === 'string' ? { effort: input.effort } : {}),
     ...(typeof input.workload === 'string' ? { workload: input.workload } : {}),
     ...(typeof input.depth === 'string' ? { depth: input.depth } : {}),
-    ...(input.run_in_background === true ? { run_in_background: true } : {}),
+    ...(typeof input.run_in_background === 'boolean' ? { run_in_background: input.run_in_background } : {}),
     ...(typeof input.description === 'string' ? { description: input.description } : {}),
   };
   return {
@@ -209,12 +209,15 @@ export function presentLocalAgentDelegateResult(args: unknown, result: ToolResul
     const turn = typeof data.turn === 'number' ? data.turn : 1;
     const runId = typeof data.runId === 'string' ? data.runId : '';
     const desc = typeof data.description === 'string' ? data.description : '';
+    const detached = data.detached === true;
     const lines = [
-      `Started local agent \`${runId}\`, turn ${turn}.`,
+      detached
+        ? `Moved local agent \`${runId}\`, turn ${turn} to the background to avoid blocking.`
+        : `Started local agent \`${runId}\`, turn ${turn}.`,
       `- **Category:** \`${category}\` · **Mode:** ${readOnly ? 'read-only' : 'workspace-write'}`,
       ...(desc ? [`- **Task:** ${desc}`] : []),
       '- Live progress and steps are streaming in the Session Panel (**Local Agents**).',
-      '- Results arrive automatically. Use `local_agent_result` to read this turn or `local_agent_cancel` to stop it.',
+      '- Results and stall notices arrive automatically. Use `local_agent_result` to read this turn or `local_agent_cancel` to stop it.',
     ];
     return {
       card: 'generic',
@@ -424,6 +427,7 @@ export class LocalAgentTools {
 
     const label = `${LOCAL_AGENT_LABELS[existing.agent]} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
+    this.driver.noteActivity(runId, { kind: 'phase', summary: label });
 
     runSignal.throwIfAborted();
     const execution = await this.runner({
@@ -439,6 +443,11 @@ export class LocalAgentTools {
       resumeThreadId: existing.threadId,
       turnIndex: turn,
       onEvent: event => {
+        this.driver.noteActivity(runId, {
+          kind: event.kind,
+          summary: event.summary,
+          ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
+        });
         if (event.threadId || event.usage) {
           this.tracker.updateMeta(runId, {
             ...(event.threadId ? { threadId: event.threadId } : {}),
@@ -715,6 +724,11 @@ export class LocalAgentTools {
         signal: runSignal,
         turnIndex: 1,
         onEvent: event => {
+          this.driver.noteActivity(newRunId, {
+            kind: event.kind,
+            summary: event.summary,
+            ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
+          });
           if (event.threadId || event.usage) {
             this.tracker.updateMeta(newRunId, {
               ...(event.threadId ? { threadId: event.threadId } : {}),
@@ -951,7 +965,7 @@ export class LocalAgentTools {
 
     this.registry.register(defineTool({
       name: LOCAL_AGENT_DELEGATE_TOOL,
-      description: 'Delegate a self-contained task to a local CLI agent (Codex or AGY), or continue an existing local agent session via resume_run_id. Automatically selects the best model and effort from live CLI catalogs using saved exception rules, capability evidence, and optional reviewer approval unless overridden. Supports run_in_background for async execution and worktree: true for isolated Git branch edits with UI diff/merge.',
+      description: 'Delegate a self-contained task to a local CLI agent (Codex or AGY), or continue an existing local agent session via resume_run_id. Automatically selects the best model and effort from live CLI catalogs using saved exception rules, capability evidence, and optional reviewer approval unless overridden. Runs in the background by default (returning runId and turn immediately with automatic completion and stall notices), and supports worktree: true for isolated Git branch edits with UI diff/merge.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active task category ID (e.g. code-review, debugging, scout, deep, frontend-engineering).' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints, and acceptance criteria (or follow-up prompt when resume_run_id is provided).' },
@@ -965,7 +979,7 @@ export class LocalAgentTools {
         cwd: { type: 'string', description: 'Optional working directory; defaults to the current session working directory.' },
         worktree: { type: 'boolean', description: 'Set true to run inside an isolated Git worktree branch (enables safe workspace edits with UI diff/merge/discard without touching the main working tree).' },
         resume_run_id: { type: 'string', description: 'Optional existing runId to continue in the same CLI thread/conversation instead of starting a new session.' },
-        run_in_background: { type: 'boolean', description: 'Return runId and turn immediately; the owning session receives a completion notice. Read that turn with local_agent_result or stop it with local_agent_cancel.' },
+        run_in_background: { type: 'boolean', description: 'Defaults to true (returns runId and turn immediately; completion and stall notices are delivered to this session). Pass false only to wait synchronously for a short task (auto-detaches to background after 90s).' },
       },
       output: jsonOutput,
       isConcurrencySafe: () => true,
@@ -1010,7 +1024,7 @@ export class LocalAgentTools {
         const resumeRunId = typeof args.resume_run_id === 'string' && args.resume_run_id.trim()
           ? args.resume_run_id.trim()
           : undefined;
-        const runInBackground = args.run_in_background === true;
+        const runInBackground = args.run_in_background !== false;
 
         const scenario = scenarioSchema.parse({
           workload: typeof args.workload === 'string' ? args.workload : 'repository-code',
@@ -1042,13 +1056,14 @@ export class LocalAgentTools {
             : undefined;
           const done = this.launchManagedTurn(caller, resumeRunId, resumeTurn, runInBackground,
             signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal, resumeOpts), runInBackground ? undefined : exec.signal);
-          if (!runInBackground) return await done;
-          return JSON.parse(JSON.stringify({
-            status: 'background', resumed: true, turn: resumeTurn, runId: resumeRunId,
+          const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
+            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId,
             category: existing.category, description, readOnly: existing.readOnly,
             ...(existing.worktree ? { worktree: existing.worktree } : {}),
             ...(existing.agent ? { agent: existing.agent, agentLabel: existing.agentLabel ?? LOCAL_AGENT_LABELS[existing.agent] } : {}),
           }));
+          if (!runInBackground) return await this.driver.waitOrDetach(resumeRunId, done, () => bgReceipt(true));
+          return bgReceipt();
         }
 
         const initialAllowWrite = requestedWorktree ? true : writePolicy === 'workspace-write';
@@ -1255,6 +1270,7 @@ export class LocalAgentTools {
 
           const runningLabel = `${LOCAL_AGENT_LABELS[finalAgent]} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''} running…`;
           this.tracker.setPhase(runId, 'running', runningLabel);
+          this.driver.noteActivity(runId, { kind: 'phase', summary: runningLabel });
 
           runSignal.throwIfAborted();
           const execution = await this.runner({
@@ -1269,6 +1285,11 @@ export class LocalAgentTools {
             signal: runSignal,
             turnIndex: 1,
             onEvent: event => {
+              this.driver.noteActivity(runId, {
+                kind: event.kind,
+                summary: event.summary,
+                ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
+              });
               if (event.threadId || event.usage) {
                 this.tracker.updateMeta(runId, {
                   ...(event.threadId ? { threadId: event.threadId } : {}),
@@ -1304,12 +1325,19 @@ export class LocalAgentTools {
         };
 
         const done = this.launchManagedTurn(caller, runId, 1, runInBackground, executePipeline, runInBackground ? undefined : exec.signal);
-        if (!runInBackground) return await done;
-        return JSON.parse(JSON.stringify({
-          status: 'background', runId, turn: 1, category: cat.id, description, readOnly: !initialAllowWrite,
-          ...(requestedWorktree ? { worktreeRequested: true } : {}),
-          ...(requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {}),
-        }));
+        const bgReceipt = (detached = false) => {
+          const snap = this.tracker.get(runId, false);
+          return JSON.parse(JSON.stringify({
+            status: 'background', ...(detached ? { detached: true } : {}), runId, turn: 1, category: cat.id, description,
+            readOnly: snap ? snap.readOnly : !initialAllowWrite,
+            ...(requestedWorktree ? { worktreeRequested: true } : {}),
+            ...(snap?.agent
+              ? { agent: snap.agent, agentLabel: snap.agentLabel ?? LOCAL_AGENT_LABELS[snap.agent] }
+              : (requestedAgent ? { agent: requestedAgent, agentLabel: LOCAL_AGENT_LABELS[requestedAgent] } : {})),
+          }));
+        };
+        if (!runInBackground) return await this.driver.waitOrDetach(runId, done, () => bgReceipt(true));
+        return bgReceipt();
       },
     }));
 

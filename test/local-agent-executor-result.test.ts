@@ -131,4 +131,82 @@ test('protocol helper compatibility and structured failures', () => {
   assert.equal(parseCodexExecJsonl('{"type":"turn.failed","error":{"message":"oops"}}').error, 'oops');
   assert.match(parseCodexExecJsonl('{"type":"turn.failed","error":{"message":""}}').error!, /failed/);
   assert.equal(parseAgyJsonOutput('{"event":"result","result":{"status":"ERROR"}}').error, 'AGY exited with status ERROR');
+  assert.equal(
+    parseAgyJsonOutput('{"event":"result","result":{"status":"ERROR","error":{"message":"Nested boom"}}}').error,
+    'Nested boom',
+  );
+  assert.equal(
+    parseAgyJsonOutput('{"event":"error","error":{"detail":"Stream aborted"}}\n{"event":"result","result":{"status":"ERROR"}}').error,
+    'AGY exited with status ERROR: Stream aborted',
+  );
+  assert.equal(
+    parseAgyJsonOutput('{"event":"error","message":"Top-level failure"}').error,
+    'Top-level failure',
+  );
+});
+
+test('AGY delivers prompts via stream-json stdin and rejects premature failure after a failed tool', posix, async t => {
+  const stdinEcho = mock(t, 'agy', `
+    let buf = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { buf += chunk; });
+    process.stdin.on('end', () => {
+      const msg = JSON.parse(buf.trim());
+      emit({ event: 'init', conversation_id: 'c-stdin' });
+      emit({ event: 'result', result: { status: 'SUCCESS', response: 'got:' + msg.message.content[0].text } });
+    });
+  `);
+  stdinEcho.prompt = '/slash-leading prompt via stdin';
+  const echoed = await runLocalAgentTask(stdinEcho);
+  assert.equal(echoed.response, 'got:/slash-leading prompt via stdin');
+  assert.equal(echoed.threadId, 'c-stdin');
+
+  // Premature termination right after a failed tool must not return the pre-tool preamble as success.
+  const premature = mock(t, 'agy', `
+    emit({ event: 'init', conversation_id: 'c-premature' });
+    emit({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'I will first inspect git status.\\n' } });
+    emit({ event: 'step_update', step_update: { step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', error: { message: 'Permission denied' } } } });
+    emit({ event: 'result', result: { status: 'SUCCESS', response: 'I will first inspect git status.\\n' } });
+  `);
+  await assert.rejects(runLocalAgentTask(premature), /run_command.*Permission denied/);
+
+  // Recovery after a denied tool succeeds normally when a follow-up agent_response arrives.
+  const recovered = mock(t, 'agy', `
+    emit({ event: 'init', conversation_id: 'c-recovered' });
+    emit({ event: 'step_update', step_update: { step_index: 1, state: 'ERROR', step_type: 'tool', tool_name: 'write_file', tool_info: { name: 'write_file', error: { message: 'Denied' } } } });
+    emit({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Write was blocked as expected; review complete.' } });
+    emit({ event: 'result', result: { status: 'SUCCESS', response: 'Write was blocked as expected; review complete.' } });
+  `);
+  assert.equal((await runLocalAgentTask(recovered)).response, 'Write was blocked as expected; review complete.');
+
+  // Provider/executor failure notices emitted as text with SUCCESS are rejected, while normal prose mentioning ⚠ is kept.
+  const providerErr = parseAgyJsonOutput(
+    '{"event":"result","result":{"status":"SUCCESS","response":"\\u26a0 agent executor error: Error 500, Message: backend unavailable\\n"}}',
+  );
+  assert.match(providerErr.error ?? '', /agent executor error/);
+  assert.equal(providerErr.response, undefined);
+
+  const normalProse = parseAgyJsonOutput(
+    '{"event":"result","result":{"status":"SUCCESS","response":"\\u26a0 Note on edge cases:\\n\\nEverything else looks solid.\\n"}}',
+  );
+  assert.equal(normalProse.error, undefined);
+  assert.match(normalProse.response ?? '', /Everything else looks solid/);
+
+  // Headless auto-denied actions without a follow-up answer fail explicitly with the denied action names.
+  const deniedEmpty = parseAgyJsonOutput([
+    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"I will run git diff.\\n"}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}',
+    '{"event":"result","result":{"status":"SUCCESS","response":"I will run git diff.\\n","denied_actions":[{"action":"command","display_name":"Bash"}]}}',
+  ].join('\n'));
+  assert.match(deniedEmpty.error ?? '', /denied actions: command \(Bash\)/);
+  assert.equal(deniedEmpty.response, undefined);
+
+  // Multi-step delta fallback keeps only the latest agent_response step instead of concatenating pre-tool drafts.
+  const latestDelta = parseAgyJsonOutput([
+    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Checking files...\\n"}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}',
+    '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Final verdict: LGTM\\n"}}',
+    '{"event":"result","result":{"status":"SUCCESS","response":""}}',
+  ].join('\n'));
+  assert.equal(latestDelta.response, 'Final verdict: LGTM');
 });

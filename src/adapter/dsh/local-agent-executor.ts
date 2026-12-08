@@ -150,18 +150,81 @@ export function buildCodexExecArgs(
   ];
 }
 
+const AGY_READ_ONLY_DENY_RULES = [
+  'write_file(*)',
+  'unsandboxed(*)',
+  'mcp(*)',
+  'execute_url(*)',
+  'download_url(*)',
+  'command(rm)',
+  'command(mv)',
+  'command(cp)',
+  'command(touch)',
+  'command(mkdir)',
+  'command(rmdir)',
+  'command(chmod)',
+  'command(chown)',
+  'command(ln)',
+  'command(tee)',
+  'command(truncate)',
+  'command(dd)',
+  'command(install)',
+  'command(git add)',
+  'command(git commit)',
+  'command(git push)',
+  'command(git checkout)',
+  'command(git switch)',
+  'command(git reset)',
+  'command(git revert)',
+  'command(git clean)',
+  'command(git merge)',
+  'command(git rebase)',
+  'command(git cherry-pick)',
+  'command(git stash)',
+  'command(git apply)',
+  'command(git am)',
+  'command(git pull)',
+  'command(npm install)',
+  'command(npm ci)',
+  'command(pnpm install)',
+  'command(pnpm add)',
+  'command(yarn add)',
+  'command(yarn install)',
+] as const;
+
+export function buildAgyReadOnlySettings(): Record<string, unknown> {
+  return {
+    agentMode: '',
+    toolPermission: 'proceed-in-sandbox',
+    enableTerminalSandbox: true,
+    allowNonWorkspaceAccess: false,
+    disableSlashCommands: true,
+    permissions: {
+      deny: [...AGY_READ_ONLY_DENY_RULES],
+    },
+  };
+}
+
+export function buildAgyStreamInput(prompt: string): string {
+  return `${JSON.stringify({
+    event: 'user',
+    message: { role: 'user', content: [{ type: 'text', text: prompt }] },
+  })}\n`;
+}
+
 export function buildAgyPrintArgs(
-  request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'prompt' | 'resumeThreadId'>,
+  request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'resumeThreadId'> & { prompt?: string },
 ): string[] {
   return [
     ...(request.resumeThreadId ? ['--resume', request.resumeThreadId] : []),
+    '--print=',
+    '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--model', request.cliModel,
     ...(request.cliEffort ? ['--effort', request.cliEffort] : []),
     ...(request.allowWrite
-      ? ['--mode', 'accept-edits', '--dangerously-skip-permissions']
-      : ['--mode', 'plan', '--sandbox']),
-    `--print=${request.prompt}`,
+      ? ['--mode', 'accept-edits', '--dangerously-skip-permissions', '--disable-slash-commands']
+      : ['--sandbox', '--disable-slash-commands', '--settings', JSON.stringify(buildAgyReadOnlySettings())]),
   ];
 }
 
@@ -454,7 +517,7 @@ function agyStreamEvent(parsed: Record<string, unknown>, state: AgyStreamParserS
       ? step.usage as Record<string, unknown>
       : undefined;
 
-    if (stepType === 'user_input') return undefined;
+    if (stepType === 'user_input' || stepType === 'system_message') return undefined;
 
     if (thinkingDelta) {
       const prev = state.thinkingByStep.get(stepIndex) ?? '';
@@ -570,7 +633,8 @@ function agyStreamEvent(parsed: Record<string, unknown>, state: AgyStreamParserS
       const params = toolInfo?.parameters ?? step.parameters ?? step.arguments;
       const paramSummary = summarizeToolParameters(toolName, params);
       const input = formatStructuredPayload(params);
-      const output = formatStructuredPayload(toolInfo?.output ?? step.output ?? (textDelta || undefined));
+      const errorPayload = toolInfo?.error ?? step.error;
+      const output = formatStructuredPayload(toolInfo?.output ?? step.output ?? errorPayload ?? (textDelta || undefined));
       const upperState = stepState.toUpperCase();
       const status: 'running' | 'completed' | 'failed' = upperState === 'ERROR' || upperState === 'FAILED'
         ? 'failed'
@@ -600,6 +664,21 @@ function agyStreamEvent(parsed: Record<string, unknown>, state: AgyStreamParserS
       };
     }
   }
+  if (eventName === 'error') {
+    const errText = extractErrorText(parsed.error) ?? extractErrorText(parsed.message) ?? 'AGY reported an error';
+    return {
+      kind: 'error',
+      summary: firstLine(errText),
+      transcript: {
+        id: `agy-error-${now}`,
+        kind: 'status',
+        at: now,
+        title: 'AGY error',
+        detail: clipText(errText),
+        tone: 'error',
+      },
+    };
+  }
   if (eventName === 'result' && typeof parsed.result === 'object' && parsed.result !== null) {
     const result = parsed.result as Record<string, unknown>;
     const status = typeof result.status === 'string' ? result.status : '';
@@ -607,17 +686,18 @@ function agyStreamEvent(parsed: Record<string, unknown>, state: AgyStreamParserS
     const usage = typeof result.usage === 'object' && result.usage !== null
       ? result.usage as Record<string, unknown>
       : undefined;
-    if (typeof result.error === 'string' && result.error.trim()) {
+    const resultError = extractErrorText(result.error);
+    if (resultError) {
       return {
         kind: 'error',
-        summary: firstLine(result.error),
+        summary: firstLine(resultError),
         ...(convId ? { threadId: convId } : {}),
         transcript: {
           id: `agy-error-${now}`,
           kind: 'status',
           at: now,
           title: 'AGY error',
-          detail: clipText(result.error),
+          detail: clipText(resultError),
           tone: 'error',
         },
       };
@@ -639,8 +719,45 @@ interface ParsedOutput {
   error?: string;
 }
 
+const MAX_ERROR_EXTRACT_DEPTH = 16;
+const MAX_ERROR_EXTRACT_VISITS = 64;
+const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
+const AGY_GOOGLE_RPC_ERROR = /^\u26a0 (?:CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code (?:[45]\d{2}|[1-9]|1[0-6])\)(?::(?: |$|\r?\n)|$)/;
+const AGY_EXECUTOR_OR_REQUEST_ERROR = /^\u26a0 (?:(?:agent executor error|failed to construct executor|request failed \(code [45]\d{2}\)|request failed with status [45]\d{2}):(?: |$|\r?\n)|request failed with empty body \(code [45]\d{2}\)$)/;
+const AGY_NETWORK_ISSUE_NOTICE = '\u26a0 There was a network issue connecting to the server, please try again.';
+
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function extractErrorText(root: unknown): string | undefined {
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
+  const visited = new Set<object>();
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop()!;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed;
+      continue;
+    }
+    if (depth >= MAX_ERROR_EXTRACT_DEPTH || visited.size >= MAX_ERROR_EXTRACT_VISITS) continue;
+    const rec = object(value);
+    if (!rec || visited.has(rec)) continue;
+    visited.add(rec);
+    // Reverse priority so message is inspected before error, then detail.
+    if (rec.detail !== undefined) stack.push({ value: rec.detail, depth: depth + 1 });
+    if (rec.error !== undefined) stack.push({ value: rec.error, depth: depth + 1 });
+    if (rec.message !== undefined) stack.push({ value: rec.message, depth: depth + 1 });
+  }
+  return undefined;
+}
+
+function isAgyProviderFailureNotice(text: string): boolean {
+  const notice = text.trim();
+  if (!notice.startsWith('\u26a0 ') || BLANK_LINE.test(notice)) return false;
+  return notice === AGY_NETWORK_ISSUE_NOTICE
+    || AGY_GOOGLE_RPC_ERROR.test(notice)
+    || AGY_EXECUTOR_OR_REQUEST_ERROR.test(notice);
 }
 
 function checkResultSize(length: number): void {
@@ -651,7 +768,12 @@ function checkResultSize(length: number): void {
 class FinalOutput {
   private readonly data: ParsedOutput = {};
   private deltas = '';
+  private deltasStepIndex: number | undefined;
   private deltasSettled = false;
+  private streamError: string | undefined;
+  private lastStepWasTool = false;
+  private lastStepFailedTool: { name: string; detail?: string } | undefined;
+  private deniedActions: string[] = [];
 
   consume(agent: LocalAgentId, record: Record<string, unknown>): void {
     if (agent === 'codex') {
@@ -673,15 +795,55 @@ class FinalOutput {
     }
 
     if (record.event === 'init') this.agyMeta(record);
+    if (record.event === 'error') {
+      this.streamError = extractErrorText(record.error) ?? extractErrorText(record.message) ?? 'AGY reported an error';
+    }
     const step = object(record.step_update);
     if (record.event === 'step_update' && step) {
       this.agyMeta(step);
-      if (step.step_type === 'agent_response') {
+      const stepType = typeof step.step_type === 'string' ? step.step_type : '';
+      const stepState = typeof step.state === 'string' ? step.state.toUpperCase() : '';
+      if (stepType === 'agent_response') {
+        const stepIndex = typeof step.step_index === 'number' ? step.step_index : undefined;
+        if (stepIndex !== undefined && this.deltasStepIndex !== undefined && stepIndex !== this.deltasStepIndex) {
+          this.deltas = '';
+        }
+        if (stepIndex !== undefined) this.deltasStepIndex = stepIndex;
         if (typeof step.text_delta === 'string') {
           checkResultSize(this.deltas.length + step.text_delta.length);
           this.deltas += step.text_delta;
+          if (step.text_delta.trim()) {
+            this.lastStepWasTool = false;
+            this.lastStepFailedTool = undefined;
+          }
         }
-        this.deltasSettled = step.state === 'DONE';
+        this.deltasSettled = stepState === 'DONE';
+      } else if (
+        stepType
+        && stepType !== 'user_input'
+        && stepType !== 'system_message'
+        && !stepType.includes('think')
+        && !stepType.includes('reason')
+        && !stepType.includes('thought')
+      ) {
+        this.lastStepWasTool = true;
+        if (stepState === 'ERROR' || stepState === 'FAILED') {
+          const toolInfo = object(step.tool_info);
+          const name = typeof toolInfo?.name === 'string'
+            ? toolInfo.name
+            : typeof step.tool_name === 'string'
+              ? step.tool_name
+              : typeof step.name === 'string'
+                ? step.name
+                : stepType;
+          const detail = extractErrorText(toolInfo?.error)
+            ?? extractErrorText(step.error)
+            ?? extractErrorText(toolInfo?.output)
+            ?? extractErrorText(step.output);
+          this.lastStepFailedTool = { name, ...(detail ? { detail } : {}) };
+        } else if (stepState === 'DONE' || stepState === 'COMPLETED') {
+          this.lastStepFailedTool = undefined;
+        }
       }
     }
     // Older AGY emits a standalone result object instead of the stream wrapper.
@@ -689,11 +851,25 @@ class FinalOutput {
     const result = record.event === 'result' ? object(record.result) : legacyResult ? record : undefined;
     if (result) {
       this.agyMeta(result);
-      if (typeof result.error === 'string' && result.error.trim()) this.data.error = result.error;
+      const resultError = extractErrorText(result.error);
+      if (resultError) this.data.error = resultError;
       else if (typeof result.status === 'string' && result.status && result.status !== 'SUCCESS') {
-        this.data.error = `AGY exited with status ${result.status}`;
+        const detail = extractErrorText(result.message) ?? this.streamError;
+        this.data.error = detail ? `AGY exited with status ${result.status}: ${detail}` : `AGY exited with status ${result.status}`;
       }
       this.deltasSettled = true;
+      if (Array.isArray(result.denied_actions)) {
+        const labels: string[] = [];
+        for (const item of result.denied_actions) {
+          const rec = object(item);
+          if (!rec) continue;
+          const action = typeof rec.action === 'string' && rec.action.trim() ? rec.action.trim() : '';
+          const display = typeof rec.display_name === 'string' && rec.display_name.trim() ? rec.display_name.trim() : '';
+          const label = action && display && action !== display ? `${action} (${display})` : (action || display);
+          if (label) labels.push(label);
+        }
+        if (labels.length > 0) this.deniedActions = labels;
+      }
       this.setResponse(result.response);
     }
   }
@@ -711,8 +887,37 @@ class FinalOutput {
   }
 
   get(): ParsedOutput {
-    return this.data.response === undefined && this.deltasSettled && this.deltas.trim()
-      ? { ...this.data, response: this.deltas } : { ...this.data };
+    if (this.data.error) return { ...this.data };
+    const response = this.data.response !== undefined
+      ? this.data.response
+      : (this.deltasSettled && this.deltas.trim() ? this.deltas : undefined);
+    if (this.lastStepFailedTool) {
+      const { name, detail } = this.lastStepFailedTool;
+      const reason = `AGY ended immediately after tool "${name}" failed without a final response${detail ? `: ${firstLine(detail, 240)}` : ''}`;
+      return {
+        ...(this.data.threadId !== undefined ? { threadId: this.data.threadId } : {}),
+        ...(this.data.usage !== undefined ? { usage: this.data.usage } : {}),
+        error: reason,
+      };
+    }
+    if (this.deniedActions.length > 0 && (response === undefined || this.lastStepWasTool)) {
+      return {
+        ...(this.data.threadId !== undefined ? { threadId: this.data.threadId } : {}),
+        ...(this.data.usage !== undefined ? { usage: this.data.usage } : {}),
+        error: `AGY headless run was blocked by permission policy (denied actions: ${this.deniedActions.join(', ')})`,
+      };
+    }
+    if (response !== undefined && isAgyProviderFailureNotice(response)) {
+      return {
+        ...(this.data.threadId !== undefined ? { threadId: this.data.threadId } : {}),
+        ...(this.data.usage !== undefined ? { usage: this.data.usage } : {}),
+        error: response.trim().replace(/^\u26a0\s*/, ''),
+      };
+    }
+    if (response === undefined && this.streamError) {
+      return { ...this.data, error: this.streamError };
+    }
+    return response !== undefined ? { ...this.data, response } : { ...this.data };
   }
 }
 
@@ -757,7 +962,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
     const child = spawn(request.command, args, {
       cwd: request.cwd,
       env: envForLocalAgent(request.agent, request.command),
-      stdio: [isCodex ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
     });
@@ -866,9 +1071,9 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
       stderr = appendBounded(stderr, text, MAX_STDERR_CHARS).value;
     });
 
-    if (isCodex && child.stdin) {
+    if (child.stdin) {
       child.stdin.on('error', () => { /* exit/close handler reports real failure */ });
-      child.stdin.end(request.prompt);
+      child.stdin.end(isCodex ? request.prompt : buildAgyStreamInput(request.prompt));
     }
 
     child.on('close', (code, sig) => {

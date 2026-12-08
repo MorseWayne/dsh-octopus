@@ -19,7 +19,7 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
   }
   const reminders = (agent: Agent) => agent.session.deriveMessages().filter(m => m.source.kind === 'team-router:reminder');
 
-  it('only appends on turns 1 and 7; pre-step sees committed history, not the pending input', async t => {
+  it('only appends on turns 1 and 5; pre-step sees committed history, not the pending input', async t => {
     const h = await setup(); t.after(() => h.close());
     const root = await h.lead();
     const visibleHumanCounts: number[] = [];
@@ -35,16 +35,16 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
     assert.equal(first.role, 'user');
     assert.equal(first.content.length, 1);
     assert.equal(first.content[0]?.type, 'text');
-    for (let turn = 2; turn <= 6; turn++) {
+    for (let turn = 2; turn <= 4; turn++) {
       await h.drive(root, `turn ${turn}`, turn);
       assert.deepEqual(reminders(root).map(m => m.id), [first.id]);
     }
-    await h.drive(root, 'turn 7', 7);
+    await h.drive(root, 'turn 5', 5);
     const refreshed = reminders(root);
     assert.equal(refreshed.length, 2);
     assert.notEqual(refreshed[1]!.id, first.id);
     assert.deepEqual(refreshed[1]!.content, first.content);
-    assert.deepEqual(visibleHumanCounts, [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(visibleHumanCounts, [0, 1, 2, 3, 4]);
   });
 
   it('immediately appends a changed route table after a parent selection change', async t => {
@@ -83,7 +83,7 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
     it(`deduplicates inherited reminders on ${mode} without resetting their refresh interval`, async t => {
       const h = await setup(); t.after(() => h.close());
       const root = await h.lead();
-      for (let turn = 1; turn <= 5; turn++) await h.drive(root, `turn ${turn}`, turn);
+      for (let turn = 1; turn <= 3; turn++) await h.drive(root, `turn ${turn}`, turn);
       const [first] = reminders(root);
       assert.ok(first);
       let handle: AgentHandle;
@@ -104,7 +104,7 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
       h.handles.push(handle);
       await h.drive(handle.agent, 'first input on the reconstructed Agent');
       assert.deepEqual(reminders(handle.agent).map(m => m.id), [first.id]);
-      await h.drive(handle.agent, 'refresh on turn 7');
+      await h.drive(handle.agent, 'refresh on turn 5');
       const refreshed = reminders(handle.agent);
       assert.equal(refreshed.length, 2);
       assert.notEqual(refreshed[1]!.id, first.id);

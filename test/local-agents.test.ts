@@ -23,6 +23,8 @@ import { scenarioSchema } from '../src/core/reviewed-routing.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import {
   buildAgyPrintArgs,
+  buildAgyReadOnlySettings,
+  buildAgyStreamInput,
   buildCodexExecArgs,
   createAgyStreamParserState,
   parseAgyJsonOutput,
@@ -316,15 +318,50 @@ test('CLI arg builders enforce read-only vs write modes and parsers extract stru
   assert.equal(codexRw[codexRw.indexOf('--sandbox') + 1], 'workspace-write');
 
   const agyRo = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: false, prompt: 'Inspect files' });
-  assert.ok(agyRo.includes('--mode'));
-  assert.equal(agyRo[agyRo.indexOf('--mode') + 1], 'plan');
+  assert.ok(!agyRo.includes('--mode'), 'read-only AGY must not pass --mode plan');
+  assert.ok(agyRo.includes('--print='));
+  assert.equal(agyRo[agyRo.indexOf('--input-format') + 1], 'stream-json');
+  assert.equal(agyRo[agyRo.indexOf('--output-format') + 1], 'stream-json');
   assert.ok(agyRo.includes('--sandbox'));
+  assert.ok(agyRo.includes('--disable-slash-commands'));
   assert.ok(!agyRo.includes('--dangerously-skip-permissions'));
-  assert.ok(agyRo.includes('--print=Inspect files'));
+  assert.ok(!agyRo.some(arg => arg.includes('Inspect files')), 'AGY prompt must travel via stdin, not argv');
+  const roSettingsRaw = agyRo[agyRo.indexOf('--settings') + 1];
+  assert.ok(roSettingsRaw);
+  const roSettings = JSON.parse(roSettingsRaw) as {
+    agentMode?: unknown;
+    toolPermission?: unknown;
+    enableTerminalSandbox?: unknown;
+    allowNonWorkspaceAccess?: unknown;
+    disableSlashCommands?: unknown;
+    permissions?: { deny?: string[] };
+  };
+  assert.deepEqual(roSettings, buildAgyReadOnlySettings());
+  assert.equal(roSettings.agentMode, '');
+  assert.equal(roSettings.toolPermission, 'proceed-in-sandbox');
+  assert.equal(roSettings.enableTerminalSandbox, true);
+  assert.equal(roSettings.allowNonWorkspaceAccess, false);
+  assert.equal(roSettings.disableSlashCommands, true);
+  assert.ok(roSettings.permissions?.deny?.includes('write_file(*)'));
+  assert.ok(roSettings.permissions?.deny?.includes('unsandboxed(*)'));
+  assert.ok(roSettings.permissions?.deny?.includes('mcp(*)'));
+  assert.ok(roSettings.permissions?.deny?.includes('command(rm)'));
+  assert.ok(!roSettings.permissions?.deny?.includes('command(*)'));
+
+  const agyStdin = JSON.parse(buildAgyStreamInput('Inspect files').trim()) as {
+    event?: string;
+    message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
+  };
+  assert.equal(agyStdin.event, 'user');
+  assert.equal(agyStdin.message?.role, 'user');
+  assert.equal(agyStdin.message?.content?.[0]?.text, 'Inspect files');
 
   const agyRw = buildAgyPrintArgs({ cliModel: 'gemini-4-neon-high', allowWrite: true, prompt: 'Edit files' });
   assert.equal(agyRw[agyRw.indexOf('--mode') + 1], 'accept-edits');
   assert.ok(agyRw.includes('--dangerously-skip-permissions'));
+  assert.ok(agyRw.includes('--disable-slash-commands'));
+  assert.ok(agyRw.includes('--print='));
+  assert.ok(!agyRw.includes('--settings'));
 
   const codexParsed = parseCodexExecJsonl([
     '{"type":"thread.started","thread_id":"thr-1"}',
@@ -440,6 +477,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
       workload: 'repository-code',
       depth: 'complex',
       agent: 'codex',
+      run_in_background: false,
     });
     assert.equal(result.status, 'completed');
     assert.equal(result.agent, 'codex');
@@ -535,9 +573,10 @@ test('streaming parsers handle Codex JSONL and AGY stream-json events incrementa
   const agyLines = [
     '{"event":"init","conversation_id":"conv-42","init":{"model":"gemini-4-neon"}}',
     '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}',
-    '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"}}}}',
-    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"},"output":"89 lines"}}}',
-    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"All checks pass\\n","usage":{"total_tokens":320}}}',
+    '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"system_message"}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"}}}}',
+    '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/package.json"},"output":"89 lines"}}}',
+    '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"All checks pass\\n","usage":{"total_tokens":320}}}',
     '{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"All checks pass\\n","usage":{"total_tokens":320}}}',
   ];
   const parsedEvents = agyLines.map(line => parseAgyStreamLine(line, agyState)).filter(Boolean);
@@ -546,7 +585,7 @@ test('streaming parsers handle Codex JSONL and AGY stream-json events incrementa
   assert.equal(parsedEvents[1]?.kind, 'tool');
   assert.equal(parsedEvents[2]?.kind, 'tool');
   if (parsedEvents[2]?.transcript?.kind === 'tool') {
-    assert.equal(parsedEvents[2].transcript.id, 'agy-step-1');
+    assert.equal(parsedEvents[2].transcript.id, 'agy-step-2');
     assert.equal(parsedEvents[2].transcript.toolName, 'read_file');
     assert.equal(parsedEvents[2].transcript.summary, '/repo/package.json');
     assert.equal(parsedEvents[2].transcript.output, '89 lines');
@@ -554,6 +593,19 @@ test('streaming parsers handle Codex JSONL and AGY stream-json events incrementa
   }
   assert.equal(parsedEvents[3]?.kind, 'message');
   assert.equal(parsedEvents[4]?.kind, 'phase');
+
+  const toolErrEvt = parseAgyStreamLine(
+    '{"event":"step_update","step_update":{"step_index":4,"state":"ERROR","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/repo/a.ts"},"error":{"type":"TOOL_ERROR","message":"Permission denied for write_file"}}}}',
+    agyState,
+  );
+  assert.equal(toolErrEvt?.kind, 'tool');
+  if (toolErrEvt?.transcript?.kind === 'tool') {
+    assert.equal(toolErrEvt.transcript.status, 'failed');
+    assert.match(toolErrEvt.transcript.output ?? '', /Permission denied for write_file/);
+  }
+  const topErrEvt = parseAgyStreamLine('{"event":"error","error":{"message":"Quota exhausted"}}', agyState);
+  assert.equal(topErrEvt?.kind, 'error');
+  assert.match(topErrEvt?.summary ?? '', /Quota exhausted/);
 
   const agyFinal = parseAgyJsonOutput(agyLines.join('\n'));
   assert.equal(agyFinal.threadId, 'conv-42');
@@ -759,14 +811,15 @@ test('local CLI turns use one roster, route results to the owner and isolate fol
       await new Promise<void>(resolve => setImmediate(resolve));
       await h.idle(owner);
     };
-    const first = await delegate();
+    const first = await delegate({ run_in_background: false });
     assert.equal(first.response, 'Answer 1');
     assert.equal(first.turn, 1);
     assert.equal('jobId' in first, false);
     assert.deepEqual(notices(owner), []);
 
     const gate = Promise.withResolvers<void>(); gates.set('WAIT_LONG', gate);
-    const bg = await delegate({ run_in_background: true, prompt: 'WAIT_LONG LONG_ANSWER' });
+    // Omitting run_in_background runs in the background by default.
+    const bg = await delegate({ prompt: 'WAIT_LONG LONG_ANSWER' });
     assert.equal(bg.status, 'background'); assert.equal(bg.turn, 1); assert.ok(!('jobId' in bg));
     const key = { run_id: bg.runId, turn: 1 };
     assert.match((await h.tool<Receipt>(owner, 'local_agent_result', key)).status, /selecting|running/);
@@ -1125,6 +1178,14 @@ test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree ma
   assert.match(buildLocalAgentsGuidance(legacyRo, ['codex']), /read-only by default/i);
   assert.match(buildLocalAgentsGuidance(wtCfg, ['codex']), /automatically use isolated Git worktree/i);
   assert.match(buildLocalAgentsGuidance(directCfg, ['codex']), /Workspace writes are enabled/i);
+
+  // Compact mode keeps write/background contract without repeating the delegation priority preamble.
+  const localFirstWt = parseLocalAgentsConfig({ priority: 'local-first', writePolicy: 'worktree' });
+  const compactGuide = buildLocalAgentsGuidance(localFirstWt, ['codex', 'agy'], { compact: true });
+  assert.match(compactGuide, /\[team-router: local-agents \(codex, agy\) · local-first\]/);
+  assert.match(compactGuide, /automatically use isolated Git worktree/i);
+  assert.match(compactGuide, /Local runs execute in the background by default \(not DSH jobs\)/);
+  assert.doesNotMatch(compactGuide, /For unnamed new delegations, prefer/);
 });
 
 test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only categories, explicit false, and non-Git fallback)', async () => {
@@ -1183,6 +1244,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       prompt: 'Implement v2',
       agent: 'codex',
       cwd: repoDir,
+      run_in_background: false,
     });
     assert.equal(resAuto.readOnly, false);
     assert.ok(resAuto.worktree && typeof resAuto.worktree === 'object');
@@ -1200,6 +1262,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       prompt: 'Inspect index.ts',
       agent: 'codex',
       cwd: repoDir,
+      run_in_background: false,
     });
     assert.equal(resReview.readOnly, true);
     assert.equal(resReview.worktree, undefined);
@@ -1214,6 +1277,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       agent: 'codex',
       cwd: repoDir,
       worktree: false,
+      run_in_background: false,
     });
     assert.equal(resFalse.readOnly, true);
     assert.equal(resFalse.worktree, undefined);
@@ -1226,6 +1290,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       prompt: 'Check folder contents',
       agent: 'codex',
       cwd: nonGitDir,
+      run_in_background: false,
     });
     assert.equal(resPlain.readOnly, true);
     assert.equal(resPlain.worktree, undefined);
@@ -1238,5 +1303,87 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
   } finally {
     await h.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('local_agent_delegate auto-detaches slow foreground runs and emits non-destructive stall notices', { timeout: 15000 }, async () => {
+  const h = await NativeHarness.create();
+  try {
+    await h.unloadRouter();
+    const cfg = createDefaultRoutingConfig();
+    cfg.localAgents = createDefaultLocalAgentsConfig();
+    const discovery = new LocalAgentDiscovery({ probeFn: async id => sampleStatuses().find(s => s.id === id)! });
+    await discovery.probeAll(cfg.localAgents);
+
+    const gate = Promise.withResolvers<void>();
+    const router = new TeamRouter(
+      h.ctx,
+      {
+        routing: createVolatile(cfg),
+        stateDir: `${h.directory}/detach-stall-runs`,
+        localAgentExecution: {
+          wakeOnResult: true,
+          foregroundDetachMs: 40,
+          modelWaitStallMs: 50,
+          toolQuietStallMs: 80,
+        },
+      } as never,
+      {
+        localAgentDiscovery: discovery,
+        localAgentRunner: async req => {
+          await gate.promise;
+          return { response: 'Finished after detach and stall', durationMs: 120, threadId: 'thr-detach' };
+        },
+      },
+    );
+    await router.start();
+    const owner = await h.lead('detach-owner');
+    const notices = () => owner.session.ownEvents().flatMap(e =>
+      e.type === 'user/message' && e.data.source.kind === 'team-router-local-result'
+        ? [JSON.parse((e.data.content[0] as { text: string }).text) as Record<string, unknown>]
+        : []);
+
+    // Explicit run_in_background: false still auto-detaches after foregroundDetachMs instead of hanging.
+    const receipt = await h.tool<{ status: string; detached?: boolean; runId: string; turn: number }>(
+      owner,
+      'local_agent_delegate',
+      {
+        agent: 'codex',
+        category: 'scout',
+        description: 'Slow foreground task',
+        prompt: 'Analyze large repo',
+        run_in_background: false,
+      },
+    );
+    assert.equal(receipt.status, 'background');
+    assert.equal(receipt.detached, true);
+    assert.equal(receipt.turn, 1);
+
+    // Wait for non-destructive stall notice while task is still running.
+    await new Promise<void>(resolve => setTimeout(resolve, 110));
+    await h.idle(owner);
+    const stallNotices = notices().filter(n => n.type === 'stall');
+    assert.equal(stallNotices.length, 1);
+    assert.equal(stallNotices[0]?.runId, receipt.runId);
+    assert.equal(stallNotices[0]?.kind, 'waiting');
+    assert.equal(router.localAgents.tracker.get(receipt.runId, false)?.phase, 'running');
+
+    // Release gate: the task must still complete and deliver its result notice.
+    gate.resolve();
+    if (!router.localAgents.tracker.turnResult(receipt.runId, 1)) {
+      await new Promise<void>(resolve => {
+        const off = router.localAgents.tracker.subscribe(() => {
+          if (router.localAgents.tracker.turnResult(receipt.runId, 1)) { off(); resolve(); }
+        });
+      });
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await h.idle(owner);
+    const resultNotices = notices().filter(n => n.type === 'result');
+    assert.equal(resultNotices.length, 1);
+    assert.equal(resultNotices[0]?.status, 'completed');
+    assert.equal(resultNotices[0]?.body, 'Finished after detach and stall');
+  } finally {
+    await h.close();
   }
 });

@@ -32,7 +32,11 @@ export interface LocalAgentExecutionResult {
     usage?: Record<string, unknown>;
 }
 export declare function buildCodexExecArgs(request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'cwd' | 'resumeThreadId'>): string[];
-export declare function buildAgyPrintArgs(request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'prompt' | 'resumeThreadId'>): string[];
+export declare function buildAgyReadOnlySettings(): Record<string, unknown>;
+export declare function buildAgyStreamInput(prompt: string): string;
+export declare function buildAgyPrintArgs(request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'resumeThreadId'> & {
+    prompt?: string;
+}): string[];
 export declare function parseCodexStreamLine(rawLine: string): LocalAgentStreamEvent | undefined;
 export interface AgyStreamParserState {
     buffersByStep: Map<number, string>;

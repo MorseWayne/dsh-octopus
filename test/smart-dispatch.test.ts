@@ -582,8 +582,49 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   assert.ok(Buffer.byteLength(sfReminder, 'utf8') < 700 + 183, `smart reminder should stay compact, got ${Buffer.byteLength(sfReminder, 'utf8')} bytes`);
 
   const orch = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'orchestrator', strict: false } });
-  assert.match(buildSmartSubagentGuidance(orch), /^Orchestrator: .*proactively delegate via `smart_subagent`/);
-  assert.match(buildSmartSubagentReminder(orch), /^\[team-router: smart\/orchestrator\] .*proactively delegate via `smart_subagent`/);
+  assert.match(buildSmartSubagentGuidance(orch), /^Orchestrator: Delegate substantive work by default via `smart_subagent`/);
+  assert.match(buildSmartSubagentReminder(orch), /^\[team-router: smart\/orchestrator\] Delegate substantive work by default via `smart_subagent`/);
+
+  // Unified local-first guidance and reminders align with local_agent_delegate without contradicting smart_subagent.
+  const localFirstOrch = parseRoutingConfig({
+    ...orch,
+    localAgents: {
+      priority: 'local-first',
+      agents: { codex: { enabled: true }, agy: { enabled: true } },
+      exceptions: [],
+      allowWrite: false,
+      writePolicy: 'worktree',
+      timeoutSeconds: 600,
+    },
+  });
+  const localCtx = { readyAgents: ['codex', 'agy'] as const, writePolicy: 'worktree' as const };
+  const lfGuide = buildSmartSubagentGuidance(localFirstOrch, localCtx);
+  assert.match(lfGuide, /^Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
+  assert.match(lfGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
+  assert.match(lfGuide, /resume_run_id/);
+  assert.match(lfGuide, /Do not bypass plugin routing with raw `subagent`/);
+  assert.doesNotMatch(lfGuide, /do not fall back to a different tool/);
+
+  const lfReminder = buildSmartSubagentReminder(localFirstOrch, localCtx);
+  assert.match(lfReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
+  assert.match(lfReminder, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
+  assert.match(lfReminder, /resume_run_id/);
+  assert.match(lfReminder, /Never fall back to raw `subagent`/);
+  assert.ok(Buffer.byteLength(lfReminder, 'utf8') < 1024, `local-first smart reminder should stay compact, got ${Buffer.byteLength(lfReminder, 'utf8')} bytes`);
+
+  // When no local agents are ready, local-first falls back cleanly to smart_subagent.
+  const noReadyGuide = buildSmartSubagentGuidance(localFirstOrch, { readyAgents: [], writePolicy: 'worktree' });
+  assert.match(noReadyGuide, /^Orchestrator: Delegate substantive work by default via `smart_subagent`/);
+  assert.match(buildSmartSubagentReminder(localFirstOrch, { readyAgents: [], writePolicy: 'worktree' }), /^\[team-router: smart\/orchestrator\]/);
+
+  // Even without a configured smart pool/reviewer, local-first with ready local agents stays runnable.
+  const unrunnableWithLocal = parseRoutingConfig({
+    ...localFirstOrch,
+    smart: { mode: 'best-effort' },
+    builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } },
+    custom: [],
+  });
+  assert.match(buildSmartSubagentReminder(unrunnableWithLocal, localCtx), /^\[team-router: local-first\/orchestrator\]/);
 
   const passive = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'passive', strict: false } });
   assert.doesNotMatch(buildSmartSubagentGuidance(passive), /Specialist-first:|Orchestrator:|never split trivial/);
@@ -601,11 +642,11 @@ it('builds balanced smart-routing guidance and restrained periodic reminders acr
   const unrunnable = parseRoutingConfig({ ...sf, smart: { mode: 'best-effort' }, builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } }, custom: [] });
   assert.equal(buildSmartSubagentReminder(unrunnable), '');
 
-  assert.equal(SMART_REMINDER_REFRESH_TURNS, 8);
+  assert.equal(SMART_REMINDER_REFRESH_TURNS, 4);
   const history: Array<{ role: string; sourceKind: string; text?: string }> = [];
   for (let turn = 1; turn <= 10; turn++) {
     const emit = shouldEmitNativeSubagentReminder(sfReminder, history, SMART_REMINDER_REFRESH_TURNS);
-    assert.equal(emit, turn === 1 || turn === 9, `turn ${turn}`);
+    assert.equal(emit, turn === 1 || turn === 5 || turn === 9, `turn ${turn}`);
     history.push({ role: 'user', sourceKind: 'user' }, ...(emit ? [{ role: 'user', sourceKind: REMINDER_SOURCE, text: sfReminder }] : []), { role: 'assistant', sourceKind: 'model' });
   }
 

@@ -40,14 +40,18 @@ function assertRelayPolicy(output: string) {
 function assertValueFirst(output: string, mode: RoutingBehavior['delegationMode']) {
   assert.doesNotMatch(output, /delegate substantive matches/, 'A category match alone is insufficient');
   if (mode === 'passive') {
-    assert.doesNotMatch(output, /brief\/wait\/check costs: (?:must )?delegate/);
+    assert.doesNotMatch(output, /brief\/wait\/check costs: delegate|Delegate substantive work by default/);
     return;
   }
   const firstLine = output.split('\n')[0]!;
-  assert.match(firstLine, /Direct: simple\/known\/requested\/unclear gain\./);
-  assert.match(firstLine, /If expertise\/review\/parallel work beats brief\/wait\/check costs:/);
-  assert.match(firstLine, mode === 'orchestrator' ? /costs: must delegate; verify\/summarize/ : /costs: delegate; verify\/summarize/);
-  assert.ok(output.indexOf('costs:') < output.indexOf('One owner/deliverable'));
+  if (mode === 'orchestrator') {
+    assert.match(firstLine, /Delegate substantive work by default \(plan, parallelize, verify\/summarize\)\. Direct only: trivial 1-step tasks or explicit user request\./);
+    assert.ok(output.indexOf('Delegate substantive work') < output.indexOf('One owner/deliverable'));
+  } else {
+    assert.match(firstLine, /Direct: simple\/known\/requested\/unclear gain\./);
+    assert.match(firstLine, /If expertise\/review\/parallel work beats brief\/wait\/check costs: delegate; verify\/summarize\./);
+    assert.ok(output.indexOf('costs:') < output.indexOf('One owner/deliverable'));
+  }
   assert.doesNotMatch(firstLine, /`send_message`|`subagent`|\("offline"/);
 }
 
@@ -56,12 +60,12 @@ describe('near-field reminder on the committed message surface', () => {
   const reply = { role: 'assistant', sourceKind: 'model' };
   const notice = { role: 'user', sourceKind: 'team-router:reminder', text: 'Routes' };
 
-  it('emits on turns 1, 7, 13 and skips every intervening turn', () => {
-    assert.equal(REMINDER_REFRESH_TURNS, 6);
+  it('emits on turns 1, 5, 9, 13 and skips every intervening turn', () => {
+    assert.equal(REMINDER_REFRESH_TURNS, 4);
     const history: VisibleReminderMessage[] = [];
     for (let turn = 1; turn <= 13; turn++) {
       const send = shouldEmitNativeSubagentReminder(notice.text, history);
-      assert.equal(send, [1, 7, 13].includes(turn), `turn ${turn}`);
+      assert.equal(send, [1, 5, 9, 13].includes(turn), `turn ${turn}`);
       history.push(human, ...(send ? [notice] : []), reply);
     }
   });
@@ -562,7 +566,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const root = await h.lead('captured');
     const captured = route('strong', 'high');
     assert.doesNotMatch(await section(h, root) ?? '', /Orchestrator:/);
-    assert.match(await section(h, root, captured) ?? '', /^\* Orchestrator: Direct: [\s\S]*writing \(Documentation and prose\)\*/);
+    assert.match(await section(h, root, captured) ?? '', /^\* Orchestrator: Delegate substantive work by default[\s\S]*writing \(Documentation and prose\)\*/);
     root.model.select(captured);
     root.followup(createUserMessage({ content: text('Synthetic context.'), source: { kind: 'team-router:reminder', form: 'instructions' } }));
     await h.idle(root, 1);
@@ -613,5 +617,36 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
         else await between('before-fallback', 'suffix');
       } finally { mock.mock.restore(); await h.unloadRouter(); }
     }
+  });
+
+  it('aligns native-mode guidance and reminders with local-first (with or without explicit DSH routes)', () => {
+    const localAgents = { readyAgents: ['codex', 'agy'] as const, writePolicy: 'worktree' as const };
+    const inheritOnly = safeRouting();
+    inheritOnly.behavior.delegationMode = 'orchestrator';
+    inheritOnly.localAgents = {
+      priority: 'local-first',
+      agents: { codex: { enabled: true }, agy: { enabled: true } },
+      exceptions: [],
+      allowWrite: false,
+      writePolicy: 'worktree',
+      timeoutSeconds: 600,
+    };
+    const rootCtx = { isRoot: true, parentRoute: route('strong'), localAgents };
+    const inheritGuide = buildNativeSubagentGuidance(inheritOnly, rootCtx);
+    assert.match(inheritGuide, /^Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(inheritGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
+    const inheritReminder = buildNativeSubagentReminder(inheritOnly, rootCtx);
+    assert.match(inheritReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(inheritReminder, /resume_run_id/);
+
+    const withExplicit = mixed({ delegationMode: 'orchestrator' });
+    withExplicit.localAgents = inheritOnly.localAgents;
+    const explicitCtx = { isRoot: true, parentRoute: route('strong'), authorizedRoutes: [authorized('review'), authorized('fast')], localAgents };
+    const explicitGuide = buildNativeSubagentGuidance(withExplicit, explicitCtx);
+    assert.match(explicitGuide, /^\* Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(explicitGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
+    const explicitReminder = buildNativeSubagentReminder(withExplicit, explicitCtx);
+    assert.match(explicitReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(explicitReminder, /DSH specialist routes/);
   });
 });
