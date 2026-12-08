@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.1.0-547DAE?style=flat-square" alt="Version 3.1.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.2.0-547DAE?style=flat-square" alt="Version 3.2.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -73,7 +73,7 @@ Every `local_agent_delegate` run is visible across DSH Web in real time:
 - **Native chat tool cards**: Display the chosen CLI, model & reasoning effort, category, read-only/worktree policy, reviewer badge, and live phase—with a one-click **Watch live ↗ / Open session ↗** button.
 - **Session Panel "Local Agents" section**: Tracks running and recent runs for the current session with progress counts, `wt` worktree tags, **unread completion badges** (plus an optional subtle completion chime toggle), and a one-click **Stop** button (Unix process-group termination that cleanly stops descendant processes).
 - **Right-sidebar live session view (SSE)**: Powered by `GET /api/team-router/local-agents/runs/stream` using **Server-Sent Events** (with automatic reconnect backoff and snapshot fallback), streaming collapsible thinking blocks, tool commands (`CMD`), inputs/outputs (`IN` / `OUT`), Markdown responses, duration, and token totals. Settled runs of 2+ intermediate steps automatically fold into a compact summary row, with a changed-files summary strip at the end of worktree runs.
-- **Plugin-managed background runs**: Pass `run_in_background: true` for long-running work—returns `{ status: "background", runId, turn }` immediately without creating a DSH Background Job (no duplicate entries in Background Jobs; normal DSH jobs remain unchanged). When a background turn finishes, the main session receives a best-effort in-process completion notification once; use `local_agent_result({ run_id, turn, offset? })` to re-read retained turn results (long results paginate at up to ~12 Ki UTF-16 units per page via `nextOffset`), or `local_agent_cancel({ run_id, turn })` to stop a specific turn without accidentally killing a newer round.
+- **Plugin-managed background runs (default)**: `local_agent_delegate` runs in the background by default and returns `{ status: "background", runId, turn }` immediately without creating a DSH Background Job (explicit `run_in_background: false` waits synchronously and auto-detaches to background after 90s to avoid MCP timeouts). When a turn finishes—or goes silent past the stall threshold (3 min model wait / 5 min quiet tool)—the main session receives a non-destructive notice; use `local_agent_result({ run_id, turn, offset? })` to re-read retained turn results (long results paginate at up to ~12 Ki UTF-16 units per page via `nextOffset`), or `local_agent_cancel({ run_id, turn })` to stop a specific turn without accidentally killing a newer round.
 
 ### 3. Multi-Turn Follow-Ups, Queue & Steer, Cross-Agent Handoff & Persistence
 - **Multi-turn resume with model switching**: Native support for `codex exec resume <threadId>` and `agy --resume <conversation_id>`, with per-turn model & reasoning effort selectors in the right sidebar (`Enter` to send, `Shift+Enter` for newline; manual follow-ups do not wake the main session), or programmatic resume via `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })`.
@@ -93,7 +93,7 @@ Local agents run **read-only by default (`allowWrite: false`)** (or configure th
 
 | Tool | Key Arguments | Purpose |
 |---|---|---|
-| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | Delegate a task to a local CLI agent (or continue via `resume_run_id`); `run_in_background: true` returns `{ status: "background", runId, turn }` without using DSH jobs |
+| `local_agent_delegate` | `prompt`, `agent?` (`codex`\|`agy`), `category`, `model?`, `effort?`, `run_in_background?`, `worktree?`, `resume_run_id?`, `cwd?`, `description` | Delegate a task to a local CLI agent (or continue via `resume_run_id`); runs in the background by default and returns `{ status: "background", runId, turn }` without using DSH jobs |
 | `local_agent_result` | `run_id`, `turn`, `offset?` | Re-read a persisted local agent turn result (supports optional `offset` pagination, up to ~12 Ki UTF-16 units per page; pass returned `nextOffset` as `offset` to continue) |
 | `local_agent_cancel` | `run_id`, `turn` | Stop a specific running local agent turn without accidentally cancelling another turn |
 | `local_agent_status` | `refresh?` (`boolean`) | Probe and return local Codex / AGY paths, sign-in status, live models, and active settings |
@@ -165,13 +165,13 @@ To return to Fixed rules manually, remove `smart` (or `reviewed`) while keeping 
 ### Step 1: Install or Upgrade the Plugin
 
 **DSH Web (Recommended)**
-1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.1.0`, then install and enable it.
+1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.2.0`, then install and enable it.
 2. If DSH requests a restart, restart it and refresh the browser tab.
 
 **CLI Install** (replace `web` if you use another profile):
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.1.0
+dsh plugin --profile web add dsh-team-router@3.2.0
 ```
 
 > Open **Plugins → Team task routing → Configure** or **Settings → Team task routing**. Three tabs appear at the top: **Model routing (DSH subagents)**, **Local agents**, and **Model capability atlas**.
