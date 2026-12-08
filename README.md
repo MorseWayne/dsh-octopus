@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.1.0-547DAE?style=flat-square" alt="Version 3.1.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -46,7 +46,7 @@ Different model providers and local CLI subscriptions shine at different jobs, y
 
 ### ✨ Highlights
 
-- **🆕 Native Local CLI Agent Orchestration (Codex / AGY)**: Live CLI & model discovery, native chat tool cards, Session Panel activity tracker, **right-sidebar SSE live viewer**, **multi-turn thread resume**, **atomic disk persistence across restarts**, and **`worktree: true` isolated Git worktree editing with Unified Diff / Merge / Conflict rollback / Discard**.
+- **🆕 Native Local CLI Agent Orchestration (Codex / AGY)**: Live CLI, model & **quota/rate-limit discovery** with automatic quota-aware routing; right-sidebar **SSE live viewer** with **automatic step folding**, **changed-files summary**, **queued follow-ups & mid-run steering**, **per-turn model/effort switching**, **one-click cross-agent handoff**, and **background unread/chime alerts**; **`worktree: true` isolated Git worktrees** with automatic `.worktreeinclude` / shared-directory setup, **line-anchored Diff annotations**, **Merge/Squash** commits, and one-click agent conflict resolution.
 - **Evidence-Backed Smart Selection + Optional API Reviewer**: Maintain a per-channel candidate pool ranked by public benchmarks, documented capabilities, and task constraints; browse specs offline in the **Model capability atlas**; optionally attach an independent API reviewer.
 - **13 Built-In Categories + Up to 8 Custom Categories**: Four work groups (Product & Engineering, Quality & Delivery, Analysis & Communication, General & Fallback), one-click **All 13 / Compact 7** toggle, and 4 starter templates.
 - **3 Delegation Modes + Strict Validation + Structured Receipts**: Switch effortlessly between **Passive**, **Specialist-first**, and **Orchestrator**; structured dispatch receipts and Agent Teams `taskId` coordination prevent duplicate dispatches.
@@ -60,8 +60,8 @@ Different model providers and local CLI subscriptions shine at different jobs, y
 
 Many developers already subscribe to local **Codex CLI** or **Antigravity (`agy`)**. Starting in **v2.4.0**, `dsh-team-router` brings them into DSH as first-class teammates—sharing your routing preferences, streaming live progress into the UI, supporting multi-turn follow-ups, and isolating code edits in Git worktrees so you always review the diff before merging.
 
-### 1. Zero-Config Discovery & Unified Smart Selection
-- **Live probing**: Open the **Local agents** tab in Settings (or invoke `local_agent_status`) to automatically detect local `codex` and `agy` binaries, versions, sign-in state, and live models/efforts (custom executable paths are also supported under Advanced settings).
+### 1. Zero-Config Discovery, Quota Awareness & Unified Smart Selection
+- **Live probing & quota tracking**: Open the **Local agents** tab in Settings (or invoke `local_agent_status`) to automatically detect local `codex` and `agy` binaries, versions, sign-in state, live models/efforts, and current **subscription quota / rate limits** (`codex` rate limits + credits balance; `agy -p /usage`), with automatic `AGY_CLI_DISABLE_AUTO_UPDATE=true` stability protection. When auto-selecting across multiple ready local agents, tight or exhausted quota is automatically deprioritized while explicit user requests are always honored.
 - **Two channel priorities**:
   - **`dsh-first` (default)**: Unnamed delegations stay on DSH subagents; local Codex / AGY runs only when explicitly named in chat.
   - **`local-first`**: Unnamed new delegations automatically prefer ready local Codex / AGY (ideal for read-only reviews, debugging investigations, and scouting). Direct workspace edits stay on DSH while read-only mode is active unless `worktree: true` is used.
@@ -71,23 +71,23 @@ Many developers already subscribe to local **Codex CLI** or **Antigravity (`agy`
 ### 2. Full-Pipeline Live SSE Observability
 Every `local_agent_delegate` run is visible across DSH Web in real time:
 - **Native chat tool cards**: Display the chosen CLI, model & reasoning effort, category, read-only/worktree policy, reviewer badge, and live phase—with a one-click **Watch live ↗ / Open session ↗** button.
-- **Session Panel "Local Agents" section**: Tracks running and recent runs for the current session with progress counts, `wt` worktree tags, and a one-click **Stop** button (Unix process-group termination that cleanly stops descendant processes).
-- **Right-sidebar live session view (SSE)**: Powered by `GET /api/team-router/local-agents/runs/stream` using **Server-Sent Events** (with automatic reconnect backoff and snapshot fallback), streaming collapsible thinking blocks, tool commands (`CMD`), inputs/outputs (`IN` / `OUT`), Markdown responses, duration, and token totals.
+- **Session Panel "Local Agents" section**: Tracks running and recent runs for the current session with progress counts, `wt` worktree tags, **unread completion badges** (plus an optional subtle completion chime toggle), and a one-click **Stop** button (Unix process-group termination that cleanly stops descendant processes).
+- **Right-sidebar live session view (SSE)**: Powered by `GET /api/team-router/local-agents/runs/stream` using **Server-Sent Events** (with automatic reconnect backoff and snapshot fallback), streaming collapsible thinking blocks, tool commands (`CMD`), inputs/outputs (`IN` / `OUT`), Markdown responses, duration, and token totals. Settled runs of 2+ intermediate steps automatically fold into a compact summary row, with a changed-files summary strip at the end of worktree runs.
 - **Plugin-managed background runs**: Pass `run_in_background: true` for long-running work—returns `{ status: "background", runId, turn }` immediately without creating a DSH Background Job (no duplicate entries in Background Jobs; normal DSH jobs remain unchanged). When a background turn finishes, the main session receives a best-effort in-process completion notification once; use `local_agent_result({ run_id, turn, offset? })` to re-read retained turn results (long results paginate at up to ~12 Ki UTF-16 units per page via `nextOffset`), or `local_agent_cancel({ run_id, turn })` to stop a specific turn without accidentally killing a newer round.
 
-### 3. Multi-Turn Follow-Ups & Atomic Restart Persistence
-- **Multi-turn resume**: Native support for `codex exec resume <threadId>` and `agy --resume <conversation_id>`:
-  - **Follow up directly in the right sidebar**: Once a run settles, a follow-up input box appears at the bottom of the session view (`Enter` to send, `Shift+Enter` for newline), appending each round into the same live thread (the owning session must be open; manual follow-ups do not wake it);
-  - **Programmatic resume**: The lead agent can call `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` to continue an existing thread.
+### 3. Multi-Turn Follow-Ups, Queue & Steer, Cross-Agent Handoff & Persistence
+- **Multi-turn resume with model switching**: Native support for `codex exec resume <threadId>` and `agy --resume <conversation_id>`, with per-turn model & reasoning effort selectors in the right sidebar (`Enter` to send, `Shift+Enter` for newline; manual follow-ups do not wake the main session), or programmatic resume via `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })`.
+- **Queue follow-ups & mid-run steering**: While an agent is running, type the next instruction to **Queue** it (`Enter`, auto-drains on completion and auto-pauses on failure) or **Steer now** (`Ctrl/Cmd+Enter`) to stop the current turn and redirect immediately.
+- **One-click cross-agent handoff**: Hand off any settled run to another local agent (e.g. AGY investigation → Codex implementation) with an automatic findings summary and optional transfer of the active isolated worktree.
 - **Survives DSH restarts**: Bounded run snapshots and transcript previews are atomically written via temp-file rename to `~/.dsh/storages/team-router/local-agent-runs.json`. After a DSH restart, historical sessions reload automatically and any interrupted live runs settle safely as `killed` (`Interrupted by DSH restart`). Historical turn results can be re-read via `local_agent_result` once persisted to disk (the result store retains up to the latest 32 finished turns per run and targets 40 runs globally, never evicting active work; previously finished legacy runs remain viewable).
 
-### 4. Isolated Git Worktree Editing + Diff / Merge / Discard Loop
-Local agents run **read-only by default (`allowWrite: false`)**. When you want Codex or AGY to safely edit files and run checks without touching your main working tree:
-1. **Isolated branch creation**: Call `local_agent_delegate({ worktree: true, ... })` to create a dedicated branch `team-router/<runId>` and isolated worktree directory where writes are safely permitted.
-2. **Colorized Unified Diff in the sidebar**: When finished, a worktree banner displays changed file counts and line stats; click **View Diff** to inspect all changes—**including untracked new files**.
-3. **Two-step confirmed Merge or Discard**:
-   - **Merge to main branch**: Auto-commits worktree changes, merges into your main branch, and cleans up the worktree. **If a merge conflict occurs, it runs `git merge --abort` automatically to keep your main working tree clean while preserving the isolated branch for manual inspection.**
-   - **Discard changes**: Cleanly removes the isolated branch and temporary worktree directory.
+### 4. Isolated Git Worktree Editing + Annotated Diff / Merge Loop
+Local agents run **read-only by default (`allowWrite: false`)** (or configure three-tier **File write policy**: `read-only`, `worktree`, or `workspace-write`). When Codex or AGY runs in an isolated worktree:
+1. **Isolated branch & automatic environment prep**: Creates a dedicated `team-router/<runId>` branch and worktree, automatically copies gitignored local files listed in `.worktreeinclude` (such as `.env`), symlinks configured **shared ignored directories** (e.g. `node_modules`, `.cache`), and optionally runs a configured **worktree setup command**—while keeping all ignored/linked items out of diffs and commits.
+2. **Line-anchored Diff annotations**: Click **View Diff** to inspect tracked and untracked changes with line numbers and per-file filtering. Click any diff line to leave inline review notes, then click **Send N notes to agent** to batch all file/line/code notes into a single revision follow-up.
+3. **Merge / Squash, conflict protection & Discard**:
+   - **Merge to main branch**: Choose **Merge commit** or **Squash commit** with an optional custom commit message. If a conflict occurs, the main working tree is rolled back cleanly (`git merge --abort` / `git reset --merge`), the isolated branch is preserved, and a one-click **Let agent resolve conflicts** button lets the agent resolve conflicts inside the worktree.
+   - **Discard changes**: Cleanly unlinks shared symlinks and removes the isolated branch and temporary worktree directory.
 
 ### Tool & Configuration Reference
 
@@ -165,13 +165,13 @@ To return to Fixed rules manually, remove `smart` (or `reviewed`) while keeping 
 ### Step 1: Install or Upgrade the Plugin
 
 **DSH Web (Recommended)**
-1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.0.0`, then install and enable it.
+1. Go to **Plugins → Add plugin**, enter `dsh-team-router@3.1.0`, then install and enable it.
 2. If DSH requests a restart, restart it and refresh the browser tab.
 
 **CLI Install** (replace `web` if you use another profile):
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.0.0
+dsh plugin --profile web add dsh-team-router@3.1.0
 ```
 
 > Open **Plugins → Team task routing → Configure** or **Settings → Team task routing**. Three tabs appear at the top: **Model routing (DSH subagents)**, **Local agents**, and **Model capability atlas**.

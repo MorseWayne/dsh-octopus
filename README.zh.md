@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.1.0-547DAE?style=flat-square" alt="Version 3.1.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -46,7 +46,7 @@
 
 ### ✨ 核心亮点
 
-- **🆕 本机 CLI Agent 原生协同（Codex / AGY）**：自动探测本机 CLI 登录态与实时模型；原生聊天气泡卡片 + 左侧会话面板活动列表 + **右侧栏 SSE 实时会话视图**；支持 **多轮追问续聊**、**重启持久化**，以及 **`worktree: true` 自动 Git Worktree 隔离编辑 + Unified Diff 审阅 / 合并 / 冲突回滚保护**。
+- **🆕 本机 CLI Agent 原生协同（Codex / AGY）**：自动探测本机 CLI、实时模型与**订阅额度/限流**（自动避让快撞限流的通道）；右侧栏 **SSE 实时会话**支持**过程步骤自动折叠**、**改动汇总条**、**运行中待发队列与立刻打断纠偏**、**续聊临时换模型/档位**、**一键跨 Agent 交接**与**后台完成未读/提示音提醒**；隔离 Git Worktree 自动带入 `.worktreeinclude` / 共享忽略目录与初始化命令，并支持 **Diff 行级批注一键打包发回修改**、**普通/Squash 合并**与**冲突一键交给 Agent 解算**。
 - **证据驱动的智能选模 + 可选 API 裁判**：按 DSH 渠道与型号维护候选池，结合公开基准与产品规格自动提名，支持离线浏览「模型能力库」和可选独立裁判把关。
 - **13 个内置专长类别 + 最多 8 个自定义类别**：涵盖产品实现、质量交付、分析表达、通用兜底 4 大工作组，支持 **「全部 13 类 / 精简 7 类」** 快捷切换与 4 张高频模板卡一键起步。
 - **3 档委派力度 + 严格校验 + 可靠回执**：从零打扰的「被动路由」到「专长优先」「主助手统筹」随时切换；结构化派单回执与 Team 看板 `taskId` 协同，不盲目重派。
@@ -60,8 +60,8 @@
 
 很多开发者同时订阅了本机的 **Codex CLI** 或 **Antigravity（`agy`）**。从 **v2.4.0** 开始，`dsh-team-router` 不再把它们留在会话之外，而是以一等公民的方式接入 DSH：统一选模、全链路可视化、支持多轮续聊，并且用 Git Worktree 把“让外部 CLI 写代码”变成**先看 Diff、确认再合入**的安全闭环。
 
-### 1. 零配置自动探活 + 混合智能选模
-- **实时探测**：打开设置页 **「本机 Agent」** 标签页（或由主助手调用 `local_agent_status`），自动探测本机 `codex` / `agy` 可执行文件路径、版本、登录状态以及实时可用的模型与推理档位（也支持在高级设置里手工指定命令路径）。
+### 1. 零配置自动探活、额度联动 + 混合智能选模
+- **实时探测与额度感知**：打开设置页 **「本机 Agent」** 标签页（或由主助手调用 `local_agent_status`），自动探测本机 `codex` / `agy` 可执行文件路径、版本、登录状态、实时可用模型/档位与**当前订阅额度/限流**（Codex 限额与余额、`agy -p /usage`），并在启动 `agy` 时自动禁掉后台静默自更新（`AGY_CLI_DISABLE_AUTO_UPDATE=true`）。多 Agent 自动选模时会自动避让额度紧张或用尽的一方，口头点名时仍优先听从用户指令。
 - **两档通道优先级**：
   - **`dsh-first`（默认）**：未点名的委派继续走 DSH 子助手；仅在对话中明确提到 Codex / AGY 时调用本机 Agent。
   - **`local-first`**：未点名的新委派自动优先选择就绪的本机 Codex / AGY（读研、审查、诊断等只读任务极省 API 费用；默认只读状态下需要直接改主工作区的任务仍留给 DSH 子助手，或显式走隔离 Worktree）。
@@ -71,23 +71,23 @@
 ### 2. 全链路 SSE 实时可视化观测（不再黑盒盲等）
 每次调用 `local_agent_delegate` 时，全过程在 DSH Web 界面实时可见：
 - **聊天气泡原生工具卡片**：直接展示所选 CLI、模型与推理档位、任务类别、读写/Worktree 策略、裁判徽章与实时阶段；点击 **「实时观看 ↗ / 打开会话 ↗」** 即可拉起右侧栏。
-- **左侧会话面板「本机 Agent」活动区块**：汇总当前会话所有运行中与历史任务，展示实时计数、Worktree（`wt`）标记与快捷 **「停止」** 按钮（Unix 进程组级安全终止，同时清理子孙进程）。
-- **右侧栏独立实时会话视图（SSE 推流）**：服务端通过 `GET /api/team-router/local-agents/runs/stream` 以 **Server-Sent Events** 零延迟推送实时事件（断线自动退避重连 + 快照兜底），原生呈现可折叠思维链、工具命令（`CMD`）与输入输出（`IN`/`OUT`）、Markdown 回复、耗时与 Token 统计。
+- **左侧会话面板「本机 Agent」活动区块**：汇总当前会话所有运行中与历史任务，展示实时计数、Worktree（`wt`）标记、**后台完成未读徽章**（设置页附可选轻提示音开关）与快捷 **「停止」** 按钮（Unix 进程组级安全终止，同时清理子孙进程）。
+- **右侧栏独立实时会话视图（SSE 推流）**：服务端通过 `GET /api/team-router/local-agents/runs/stream` 以 **Server-Sent Events** 零延迟推送实时事件（断线自动退避重连 + 快照兜底），原生呈现可折叠思维链、工具命令（`CMD`）与输入输出（`IN`/`OUT`）、Markdown 回复、耗时与 Token 统计。已完成的 2 步以上中间过程自动折叠为一行摘要，隔离分支任务结尾附带改动汇总卡片直达 Diff。
 - **插件自管执行与完成通知**：支持传 `run_in_background: true`，长耗时任务立即返回 `{ status: "background", runId, turn }`，不再占用 DSH 后台任务（避免与「后台任务」双重展示，普通 DSH job 行为保持不变）。轮次结束后，进程内尽力向主会话发送一次完成通知；主会话可通过 `local_agent_result({ run_id, turn, offset? })` 按轮重读保留的结果（长结果每页最多约 12 Ki UTF-16 单元，返回 `nextOffset` 时传作 `offset` 继续读），或通过 `local_agent_cancel({ run_id, turn })` 精确停止指定轮次避免误杀。
 
-### 3. 多轮追问续聊 + 磁盘按轮保存
-- **多轮续聊**：原生对接 Codex `codex exec resume <threadId>` 与 AGY `agy --resume <conversation_id>`：
-  - **人在右侧栏直接追问**：任务完成后，右侧栏底部自动展示续聊输入框（`Enter` 发送、`Shift+Enter` 换行），每轮追问作为独立气泡无缝接入同一会话，完整保留前文上下文（需打开所属会话；手动追问不会唤醒主会话）；
-  - **主助手程序化续聊**：主助手调用 `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` 即可在同一线程上继续深挖或补做验证。
+### 3. 多轮追问、运行中排队/插话、跨 Agent 交接 + 磁盘持久化
+- **多轮续聊与临时换模**：原生对接 Codex `codex exec resume <threadId>` 与 AGY `agy --resume <conversation_id>`，右侧栏续聊支持临时切换模型与思考档位（`Enter` 发送、`Shift+Enter` 换行，手动追问不会唤醒主会话），主助手也可通过 `local_agent_delegate({ resume_run_id: "<runId>", prompt: "..." })` 续跑。
+- **干活中先排队或立刻打断纠偏**：运行期间输入框持续可用——按 `Enter` 加入**待发队列**（正常结束后自动续发，异常或停止时自动暂停防错上加错），按 `Ctrl/Cmd+Enter` 或点 **「立刻插话」** 直接停掉当前轮次并马上接上纠偏指令。
+- **一键跨 Agent 交接**：任务结束后可点顶栏 **「交接给其他 Agent」**，自动打包上一轮结论摘要交给另一个本机 Agent 接着干，并支持一键沿用当前活跃的隔离分支（旧会话标记为「已交接」防误合并）。
 - **重启后的历史**：会话快照与限长的过程记录采用**临时文件原子重命名**持久化到 `~/.dsh/storages/team-router/local-agent-runs.json`。DSH 服务重启后历史会话与记录自动恢复，重启时正在运行的任务会自动收敛为 `killed`（`Interrupted by DSH restart`），不留僵尸状态。重启后只有已落盘的历史结果才可经 `local_agent_result` 重读（结果库每 run 保留最近 32 个结束轮次、全局目标 40 条 run，不淘汰活跃任务；已结束的旧 run 仍可查看）。
 
-### 4. 自动 Git Worktree 隔离编辑 + Diff / Merge / Discard 安全闭环
-本机 Agent 默认运行在**只读边界（`allowWrite: false`）**。当你希望 Codex 或 AGY 动手改代码、跑测试，又不愿它们直接污染当前主工作区时：
-1. **自动创建隔离分支**：调用 `local_agent_delegate({ worktree: true, ... })`，插件自动在临时隔离目录创建独立分支 `team-router/<runId>`，仅在该隔离目录内放开写入权限，主工作区毫发无损。
-2. **右侧栏展开彩色 Unified Diff**：执行完成后，右侧栏顶部出现隔离分支状态条（显示变更文件数与增删行数），点击 **「查看 Diff」** 即可审查全部改动——**同时包含已跟踪修改与未跟踪新增文件**。
-3. **二次确认一键合入或丢弃**：
-   - 点击 **「合并到主分支」**：自动提交隔离分支改动、合入当前主分支并清理临时 worktree；**若与主工作区发生冲突，自动执行 `git merge --abort` 保持主工作区干净，并保留隔离分支供人工处理**；
-   - 点击 **「丢弃改动」**：安全移除隔离分支与临时 worktree，不留残余文件。
+### 4. 自动 Git Worktree 隔离编辑 + Diff 行级批注 / 合并安全闭环
+本机 Agent 默认运行在**只读边界（`allowWrite: false`）**（也支持三档**文件写入策略**：只读 / 隔离分支 / 直接写工作区）。当 Codex 或 AGY 在隔离分支工作时：
+1. **自动创建隔离分支与环境准备**：自动在临时隔离目录创建 `team-router/<runId>` 分支；自动识别项目根目录 `.worktreeinclude` 安全复制 `.env` 等忽略文件，支持在高级设置配置**共享忽略目录**（如 `node_modules, .cache` 软链进隔离区）与可选**初始化命令**，且忽略/软链项绝不污染 Diff 与提交历史。
+2. **右侧栏 Diff 行级批注一键打包发回修改**：点击 **「查看 Diff」** 按文件查看含行号的改动（含未跟踪新文件），点击任意代码行即可写批注，审阅完点 **「打包发给它修改」** 一键按「文件 + 行号 + 原代码 + 意见」发回当前 Agent 一轮改完。
+3. **普通/Squash 合并、冲突自解与丢弃**：
+   - **合并到主分支**：支持选择**普通合并**或**压缩为单条提交（Squash）**并自定义提交说明；若遇冲突自动回滚保护主工作区并保留隔离分支，同时提供 **「交给它自己解冲突」** 按钮让本机 Agent 在隔离区解完再合；
+   - **丢弃改动**：安全解除共享软链并清理隔离分支与临时目录。
 
 ### 常用工具与配置参考
 
@@ -165,13 +165,13 @@
 ### 第 1 步：安装或升级插件
 
 **DSH Web（推荐）**
-1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@3.0.0`，点击安装并启用。
+1. 打开 **插件 → 添加插件**，输入 `dsh-team-router@3.1.0`，点击安装并启用。
 2. 如果 DSH 提示需要重启，请重启并刷新页面。
 
 **命令行安装**（以下以 `web` profile 为例，使用其他 profile 请替换名称）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.0.0
+dsh plugin --profile web add dsh-team-router@3.1.0
 ```
 
 > 启用插件后，从 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由** 打开；顶部提供 **「模型路由（DSH 子助手）」**、**「本机 Agent」** 和 **「模型能力库」** 三个标签页。
@@ -193,7 +193,7 @@ dsh plugin --profile web add dsh-team-router@3.0.0
 > **版本兼容与升级说明**
 > - **3.0.0 不兼容变更**：新发起的本机后台任务返回 `runId` 和 `turn`，不再返回 `jobId`。旧脚本应将这类任务的 `job_output(jobId)` 和 `job_kill(jobId)` 分别改为 `local_agent_result({ run_id: runId, turn })` 和 `local_agent_cancel({ run_id: runId, turn })`。已有 V3 路由配置无需迁移；普通 DSH 后台任务及历史作业记录不变。
 > - **2.3.x → 2.4.0 平滑升级**：已有 V3 `routing` 配置零改动即可升级；`localAgents` 未配置时自动采用安全默认值（DSH 优先、Codex & AGY 自动探测启用、只读模式、超时 600s）。
-> - **宿主兼容范围**：插件 3.0.0 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。不迁移旧 V1/V2 配置。
+> - **宿主兼容范围**：插件 3.1.0 适配 DSH **`0.2.3-alpha.4`**（Node.js 24+），Web 使用宿主共享的 React 19。不迁移旧 V1/V2 配置。
 
 > [!NOTE]
 > **边界说明**：本插件为 DSH 原生子智能体、Agent Teams 以及通过 `local_agent_delegate` 受控启动的本机 Codex / AGY 提供统一选模、观测与 Worktree 隔离协作，不干预 Cursor 等外部 IDE 或桥接内部私有的再委派流程。受管 DSH 子模型可以来自独立的 provider 插件，但在宿主目录中出现只表示可发现；还须满足实际工具、档位、任务能力和会话授权（详见[架构说明](docs/ARCHITECTURE.md#本机-cli-agent-协同codex--agy)）。
