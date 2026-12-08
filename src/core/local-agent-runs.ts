@@ -43,6 +43,8 @@ export interface LocalAgentWorktreeInfo {
   branch: string;
   baseBranch: string;
   baseCommit: string;
+  baselineCommit?: string;
+  syncedDirtyFiles?: number;
   repoRoot: string;
   status: 'active' | 'merged' | 'discarded' | 'handed_off';
   mergedAt?: number;

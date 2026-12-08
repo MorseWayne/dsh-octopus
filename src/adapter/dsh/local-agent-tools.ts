@@ -1399,6 +1399,8 @@ export class LocalAgentTools {
               effectiveCwd = worktreeInfo.path;
               this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
               const setupParts: string[] = [];
+              const synced = worktreeInfo.syncedDirtyFiles ?? 0;
+              if (synced > 0) setupParts.push(`synced ${synced} uncommitted file${synced === 1 ? '' : 's'}`);
               if (worktreeInfo.setup?.linked.length) setupParts.push(`linked: ${worktreeInfo.setup.linked.join(', ')}`);
               if (worktreeInfo.setup?.copied.length) setupParts.push(`copied: ${worktreeInfo.setup.copied.join(', ')}`);
               if (worktreeInfo.setup?.setupRan) setupParts.push('setup ran');

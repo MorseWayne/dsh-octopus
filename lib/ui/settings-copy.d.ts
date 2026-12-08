@@ -319,6 +319,7 @@ export declare const en: {
     localAgentsWorktreeTag: string;
     localAgentsWorktreeActive: string;
     localAgentsWorktreeMerged: string;
+    localAgentsWorktreeSynced: string;
     localAgentsWorktreeDiscarded: string;
     localAgentsWorktreeFilesCount: string;
     localAgentsWorktreeNoChanges: string;

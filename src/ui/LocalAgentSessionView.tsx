@@ -1074,6 +1074,7 @@ function WorktreePanel({
   };
 
   const setupChips: string[] = [];
+  if (worktree.syncedDirtyFiles) setupChips.push(t('localAgentsWorktreeSynced', { count: worktree.syncedDirtyFiles }));
   if (worktree.setup?.linked.length) setupChips.push(`linked: ${worktree.setup.linked.join(', ')}`);
   if (worktree.setup?.copied.length) setupChips.push(`copied: ${worktree.setup.copied.join(', ')}`);
   if (worktree.setup?.setupRan) setupChips.push('setup');

@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import {
+  chmodSync,
+  mkdtempSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -286,7 +288,7 @@ async function prepareWorktreeEnvironment(
     const src = join(repoRoot, relPath);
     const dst = join(worktreePath, relPath);
     if (!isWithinRoot(repoRoot, src) || !isWithinRoot(worktreePath, dst)) continue;
-    if (!existsSync(src) || existsSync(dst)) continue;
+    if (hasNonDirectoryParent(worktreePath, dst) || !existsSync(src) || lstatSync(dst, { throwIfNoEntry: false })) continue;
     try {
       const st = statSync(src);
       if (!st.isDirectory()) continue;
@@ -308,7 +310,7 @@ async function prepareWorktreeEnvironment(
     const src = join(repoRoot, relPath);
     const dst = join(worktreePath, relPath);
     if (!isWithinRoot(repoRoot, src) || !isWithinRoot(worktreePath, dst)) continue;
-    if (!existsSync(src) || existsSync(dst)) continue;
+    if (hasNonDirectoryParent(worktreePath, dst) || !existsSync(src) || lstatSync(dst, { throwIfNoEntry: false })) continue;
     try {
       const checkBudget: CopyBudget = { ...budget };
       const measured = measureCopySource(src, checkBudget, true);
@@ -346,6 +348,97 @@ async function prepareWorktreeEnvironment(
     ...(setupRan ? { setupRan: true } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
+}
+
+function hasNonDirectoryParent(root: string, path: string): boolean {
+  const parent = dirname(path);
+  if (parent === root) return false;
+  if (hasNonDirectoryParent(root, parent)) return true;
+  const stat = lstatSync(parent, { throwIfNoEntry: false });
+  return Boolean(stat && !stat.isDirectory());
+}
+
+async function syncWorkspace(repoRoot: string, path: string, base: string, runId: string, warnings: string[]) {
+  const [tracked, untracked] = await Promise.all([
+    runGit(repoRoot, ['--no-optional-locks', 'diff', '--no-renames', '--name-only', '-z', base]),
+    runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const paths = [...new Set((tracked.stdout + untracked.stdout).split('\0').filter(Boolean))];
+  if (!paths.length) return {};
+  const gitlinks = new Set<string>();
+  for (const cwd of [repoRoot, path]) {
+    const index = await runGit(cwd, ['ls-files', '--stage', '-z']);
+    for (const entry of index.stdout.split('\0')) {
+      if (entry.startsWith('160000 ')) gitlinks.add(entry.slice(entry.indexOf('\t') + 1));
+    }
+  }
+  const trackedPaths = new Set(tracked.stdout.split('\0'));
+  let bytes = 0;
+  let copiedEntries = 0;
+  let syncedDirtyFiles = 0;
+  // Process tracked removals before untracked replacements (including directory/file transitions).
+  for (const rel of paths) {
+    const src = join(repoRoot, rel);
+    const dst = join(path, rel);
+    if (!isWithinRoot(repoRoot, src) || !isWithinRoot(path, dst) || rel.split('/').some(p => p.toLowerCase() === '.git')) continue;
+    if (rel.endsWith('/')) {
+      warnings.push(`Skipped workspace directory "${rel}" (possible embedded repository)`);
+      continue;
+    }
+    if ([...gitlinks].some(p => rel === p || rel.startsWith(p + '/') || p.startsWith(rel + '/')) ||
+        hasNonDirectoryParent(path, dst)) {
+      warnings.push(`Skipped workspace path "${rel}" (submodule or inaccessible parent)`);
+      continue;
+    }
+    let embedded = false;
+    for (let parent = dirname(src); parent !== repoRoot; parent = dirname(parent)) {
+      if (existsSync(join(parent, '.git'))) {
+        embedded = true;
+        break;
+      }
+    }
+    if (embedded) {
+      warnings.push(`Skipped workspace path "${rel}" inside an embedded repository`);
+      continue;
+    }
+    const stat = hasNonDirectoryParent(repoRoot, src) ? undefined : lstatSync(src, { throwIfNoEntry: false });
+    if (stat?.isDirectory() && (!lstatSync(dst, { throwIfNoEntry: false }) || existsSync(join(src, '.git')))) {
+      warnings.push(`Skipped workspace directory "${rel}" (possible embedded repository)`);
+      continue;
+    }
+    if (!stat || stat.isDirectory()) {
+      rmSync(dst, { recursive: true, force: true });
+    } else {
+      if (!stat.isSymbolicLink() && !stat.isFile()) {
+        warnings.push(`Skipped unsupported workspace file "${rel}"`);
+        continue;
+      }
+      if (copiedEntries >= MAX_COPY_TOTAL_ENTRIES || bytes + stat.size > MAX_COPY_TOTAL_BYTES) {
+        warnings.push(`Skipped workspace file "${rel}" (exceeds copy budget)`);
+        continue;
+      }
+      rmSync(dst, { recursive: true, force: true });
+      mkdirSync(dirname(dst), { recursive: true });
+      if (stat.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
+      else {
+        copyFileSync(src, dst);
+        chmodSync(dst, stat.mode);
+      }
+      copiedEntries++;
+      bytes += stat.size;
+    }
+    syncedDirtyFiles++;
+  }
+  // A force-added file can be tracked in the source index but ignored in this checkout.
+  const ignored = await runGit(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
+  for (const rel of ignored.stdout.split('\0')) {
+    if (!rel || !trackedPaths.has(rel)) continue;
+    await runGit(path, ['--literal-pathspecs', 'add', '-f', '--', rel]);
+  }
+  if (!(await runGit(path, ['status', '--porcelain', '-uall'])).stdout) return {};
+  await runGit(path, ['add', '-A']);
+  await runGit(path, [...await ensureGitAuthorFlags(repoRoot), 'commit', '-m', `team-router: sync uncommitted workspace baseline (${runId})`]);
+  return { baselineCommit: (await runGit(path, ['rev-parse', 'HEAD'])).stdout.trim(), syncedDirtyFiles };
 }
 
 export async function createLocalAgentWorktree(
@@ -390,7 +483,20 @@ export async function createLocalAgentWorktree(
     throw new PreparationRefused(`Failed to create isolated Git worktree "${branch}": ${detail}`);
   }
 
-  const setup = await prepareWorktreeEnvironment(repoRoot, worktreePath, branch, options);
+  const warnings: string[] = [];
+  let baseline;
+  let setup;
+  try {
+    baseline = await syncWorkspace(repoRoot, worktreePath, baseCommit, runId, warnings);
+    setup = await prepareWorktreeEnvironment(repoRoot, worktreePath, branch, options);
+    if (warnings.length) {
+      setup ??= { copied: [], linked: [] };
+      setup.warnings = [...warnings, ...(setup.warnings ?? [])];
+    }
+  } catch (err) {
+    await discardLocalAgentWorktree({ path: worktreePath, branch, repoRoot, baseCommit, baseBranch, status: 'active' });
+    throw err;
+  }
 
   return {
     path: worktreePath,
@@ -399,6 +505,7 @@ export async function createLocalAgentWorktree(
     baseCommit,
     repoRoot,
     status: 'active',
+    ...baseline,
     ...(setup ? { setup } : {}),
   };
 }
@@ -406,7 +513,10 @@ export async function createLocalAgentWorktree(
 function buildUntrackedDiff(worktreePath: string, relPath: string): { additions: number; patch: string } {
   const fullPath = join(worktreePath, relPath);
   try {
-    const stat = statSync(fullPath);
+    const stat = lstatSync(fullPath);
+    if (stat.isSymbolicLink()) {
+      return { additions: 1, patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 120000\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1 @@\n+${readlinkSync(fullPath)}\n` };
+    }
     if (!stat.isFile()) return { additions: 0, patch: '' };
     if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
       return {
@@ -474,35 +584,35 @@ export async function getLocalAgentWorktreeDiff(
   }
 
   const linkedSymlinks = activeLinkedSymlinks(info);
+  const diffBase = info.baselineCommit || info.baseCommit;
   const fileMap = new Map<string, LocalAgentDiffFile>();
 
   // 1) Tracked changes (committed on the worktree branch + staged/unstaged in worktree) vs baseCommit.
   const [nameStatusRes, numstatRes, trackedDiffRes, untrackedRes] = await Promise.all([
-    runGit(info.path, ['diff', '--name-status', info.baseCommit]),
-    runGit(info.path, ['diff', '--numstat', info.baseCommit]),
-    runGit(info.path, ['diff', info.baseCommit]),
-    runGit(info.path, ['ls-files', '--others', '--exclude-standard']),
+    runGit(info.path, ['diff', '--name-status', '-z', diffBase]),
+    runGit(info.path, ['diff', '--numstat', '-z', diffBase]),
+    runGit(info.path, ['diff', diffBase]),
+    runGit(info.path, ['ls-files', '--others', '--exclude-standard', '-z']),
   ]);
 
   const statusByPath = new Map<string, LocalAgentDiffFile['status']>();
-  for (const line of nameStatusRes.stdout.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split('\t');
-    const code = parts[0] ?? 'M';
-    const filePath = parts[parts.length - 1];
-    if (filePath) statusByPath.set(filePath, parseNameStatusCode(code));
+  const names = nameStatusRes.stdout.split('\0');
+  for (let i = 0; names[i];) {
+    const code = names[i++]!;
+    if (/^[RC]/.test(code)) i++; // old path
+    statusByPath.set(names[i++]!, parseNameStatusCode(code));
   }
 
-  for (const line of numstatRes.stdout.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split('\t');
-    if (parts.length < 3) continue;
-    const additions = parts[0] === '-' ? 0 : (Number.parseInt(parts[0] ?? '0', 10) || 0);
-    const deletions = parts[1] === '-' ? 0 : (Number.parseInt(parts[1] ?? '0', 10) || 0);
-    const filePath = parts.slice(2).join('\t');
-    if (!filePath) continue;
+  const stats = numstatRes.stdout.split('\0');
+  for (let i = 0; stats[i];) {
+    const [added, removed, ...parts] = stats[i++]!.split('\t');
+    let filePath = parts.join('\t');
+    if (!filePath) {
+      i++; // Rename/copy records are followed by the old and new names.
+      filePath = stats[i++]!;
+    }
+    const additions = Number(added) || 0;
+    const deletions = Number(removed) || 0;
     fileMap.set(filePath, {
       path: filePath,
       status: statusByPath.get(filePath) ?? 'modified',
@@ -517,8 +627,7 @@ export async function getLocalAgentWorktreeDiff(
   }
 
   // 2) Untracked files created inside the worktree (skip linked shared directory symlinks).
-  for (const line of untrackedRes.stdout.split('\n')) {
-    const relPath = line.trim();
+  for (const relPath of untrackedRes.stdout.split('\0')) {
     if (!relPath || linkedSymlinks.has(relPath)) continue;
     const { additions, patch } = buildUntrackedDiff(info.path, relPath);
     fileMap.set(relPath, {
@@ -607,6 +716,40 @@ export async function mergeLocalAgentWorktree(
       'commit',
       '-m', commitMessage,
     ]);
+  }
+
+  if (info.baselineCommit && info.baselineCommit !== info.baseCommit) {
+    const agentHead = (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim();
+    const dir = mkdtempSync(join(tmpdir(), 'team-router-patch-'));
+    const filesChanged = diffPreview.files.length;
+    try {
+      const patch = join(dir, 'agent.patch');
+      // Git writes the raw binary-capable patch directly to disk without a text conversion.
+      await runGit(info.path, ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--output', patch, info.baselineCommit, agentHead]);
+      const dirty = (await runGit(info.repoRoot, ['--no-optional-locks', 'status', '--porcelain', '-uall'])).stdout;
+      const args = ['--binary', '--whitespace=nowarn', patch];
+      try {
+        await runGit(info.repoRoot, ['apply', '--check', ...args]);
+        await runGit(info.repoRoot, ['apply', ...args]);
+      } catch (err) {
+        const detail = String((err as { stderr?: string }).stderr ?? '').trim();
+        return { ok: false, conflict: true, filesChanged, strategy,
+          message: `Merge stopped because concurrent changes in the main working tree conflict with the agent changes. Worktree "${info.branch}" was preserved.${detail ? ` (${detail})` : ''}` };
+      }
+      let commit;
+      if (!dirty) {
+        await runGit(info.repoRoot, ['add', '-A']);
+        if ((await runGit(info.repoRoot, ['diff', '--cached', '--name-only'])).stdout) {
+          await runGit(info.repoRoot, [...authorFlags, 'commit', '-m', commitMessage]);
+        }
+        commit = (await runGit(info.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim();
+      }
+      await discardLocalAgentWorktree(info);
+      return { ok: true, strategy, filesChanged, ...(commit ? { commit } : {}),
+        message: `Applied ${filesChanged} changed file(s) from ${info.branch} to the ${dirty ? 'uncommitted working tree' : 'main branch'}.` };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // Merge the temporary branch into the main repository's current HEAD.
