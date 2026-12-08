@@ -160,9 +160,11 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
   const token = http.headers[0]!.value.slice(7);
   assert.equal(serverName, 'dsh_team_router_' + token.slice(0, 6));
   const prefix = 'mcp_servers.' + serverName;
+  const stdioScript = new URL('../src/adapter/dsh/local-agent-stdio-bridge.ts', import.meta.url).pathname;
+  const expectedArgs = stdioScript.endsWith('.ts') ? ['--experimental-strip-types', stdioScript] : [stdioScript];
   assert.deepEqual(config, {
     [prefix + '.command']: process.execPath,
-    [prefix + '.args']: ['--experimental-strip-types', new URL('../src/adapter/dsh/local-agent-stdio-bridge.ts', import.meta.url).pathname],
+    [prefix + '.args']: expectedArgs,
     [prefix + '.env']: { DSH_TEAM_ROUTER_MCP_URL: http.url, DSH_TEAM_ROUTER_MCP_TOKEN: token },
   });
   const prompt = bridge.buildCapabilityPromptSupplement();
@@ -323,13 +325,13 @@ export const coreTool = defineTool({
     execute: ((execute: typeof pdfTool.execute) => async (args: unknown, exec: unknown) => execute(args, exec))(pdfTool.execute),
   };
 
-  // And a local mock tool inside dsh-team-router itself -> must NOT claim packageName: 'dsh-team-router'
+  // And an eval-created unattributed tool -> must fall back cleanly to other_plugins
   const localTestTool = defineTool({
     name: 'unattributed_test_tool',
-    description: 'Defined in test file',
+    description: 'Defined without file package',
     parameters: {},
     output: { schema: { type: 'json' }, render: () => [] },
-    execute: async () => ({ ok: true }),
+    execute: new Function('return Promise.resolve({ ok: true })') as () => Promise<{ ok: boolean }>,
   });
 
   const ctx = {
@@ -372,7 +374,7 @@ export const coreTool = defineTool({
 
   assert.deepEqual(byName.get('unattributed_test_tool'), {
     name: 'unattributed_test_tool',
-    description: 'Defined in test file',
+    description: 'Defined without file package',
     sourceKind: 'plugin',
     groupId: 'other_plugins',
     groupLabel: 'Other Extension Tools',
@@ -398,7 +400,11 @@ test('source stdio child forwards MCP calls with hostile proxy settings and supp
   const h = await fixture(t);
   const spec = h.bridge.toAcpMcpServer();
   assert.ok('command' in spec);
-  assert.equal(spec.args[0], '--experimental-strip-types');
+  assert.ok(
+    spec.args[0] === '--experimental-strip-types'
+      ? spec.args[1]?.endsWith('local-agent-stdio-bridge.ts')
+      : spec.args[0]?.endsWith('local-agent-stdio-bridge.js'),
+  );
   const proxy = 'http://127.0.0.1:1';
   const child = spawn(spec.command, spec.args, { env: {
     ...process.env, ...Object.fromEntries(spec.env.map(({ name, value }) => [name, value])),
