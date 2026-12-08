@@ -37,6 +37,8 @@ function makeTranslator(dict: Record<string, string>): Translate {
   };
 }
 
+const uiSourceBase = process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url).href;
+
 async function loadHostCapabilitiesSection(): Promise<
   (props: {
     config: LocalAgentHostCapabilitiesConfig | undefined;
@@ -47,7 +49,7 @@ async function loadHostCapabilitiesSection(): Promise<
     initialCatalog?: readonly HostToolCatalogItem[];
   }) => React.ReactNode
 > {
-  const entry = fileURLToPath(new URL('../src/ui/HostCapabilitiesSection.tsx', import.meta.url));
+  const entry = fileURLToPath(new URL('HostCapabilitiesSection.tsx', uiSourceBase));
   const bundled = await build({
     entryPoints: [entry],
     bundle: true,
@@ -375,7 +377,7 @@ test('HostCapabilitiesSection renders 2 universal presets, dynamic plugin/builti
 });
 
 test('CSS regression: host tool groups use natural flex flow without inner scrollbox or overflow clipping', () => {
-  const styles = readFileSync(fileURLToPath(new URL('../src/ui/settings-styles.tsx', import.meta.url)), 'utf8');
+  const styles = readFileSync(fileURLToPath(new URL('settings-styles.tsx', uiSourceBase)), 'utf8');
   const extractRule = (selector: string): string => {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const match = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(styles);

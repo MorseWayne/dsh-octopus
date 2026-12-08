@@ -160,13 +160,16 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
   const token = http.headers[0]!.value.slice(7);
   assert.equal(serverName, 'dsh_team_router_' + token.slice(0, 6));
   const prefix = 'mcp_servers.' + serverName;
-  const stdioScript = new URL('../src/adapter/dsh/local-agent-stdio-bridge.ts', import.meta.url).pathname;
-  const expectedArgs = stdioScript.endsWith('.ts') ? ['--experimental-strip-types', stdioScript] : [stdioScript];
-  assert.deepEqual(config, {
-    [prefix + '.command']: process.execPath,
-    [prefix + '.args']: expectedArgs,
-    [prefix + '.env']: { DSH_TEAM_ROUTER_MCP_URL: http.url, DSH_TEAM_ROUTER_MCP_TOKEN: token },
-  });
+  const actualArgs = config[prefix + '.args'] as string[];
+  assert.ok(
+    Array.isArray(actualArgs) && (
+      actualArgs[0] === '--experimental-strip-types'
+        ? actualArgs.length === 2 && actualArgs[1]?.endsWith('local-agent-stdio-bridge.ts')
+        : actualArgs.length === 1 && actualArgs[0]?.endsWith('local-agent-stdio-bridge.js')
+    ),
+  );
+  assert.equal(config[prefix + '.command'], process.execPath);
+  assert.deepEqual(config[prefix + '.env'], { DSH_TEAM_ROUTER_MCP_URL: http.url, DSH_TEAM_ROUTER_MCP_TOKEN: token });
   const prompt = bridge.buildCapabilityPromptSupplement();
   assert.ok(prompt.includes(serverName));
   assert.match(prompt, /- analyze — Inspect query plans/);
