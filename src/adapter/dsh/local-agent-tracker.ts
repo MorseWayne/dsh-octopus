@@ -5,7 +5,9 @@ import {
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
+  LOCAL_AGENT_HANDOFF_PATH,
   LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
   LOCAL_AGENT_STREAM_PATH,
@@ -14,6 +16,7 @@ import {
   safeSlice,
   truncateRunText,
   type LocalAgentDiffResponse,
+  type LocalAgentQueuedPrompt,
   type LocalAgentRunEvent,
   type LocalAgentRunEventKind,
   type LocalAgentRunPhase,
@@ -30,6 +33,7 @@ import { hostPackageSources } from './reviewed-coverage.ts';
 export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
 const MAX_RETAINED_RUNS = 40;
+const MAX_QUEUED_PROMPTS_PER_RUN = 20;
 const MAX_EVENTS_PER_RUN = 60;
 const MAX_TRANSCRIPT_ITEMS = 240;
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -70,6 +74,7 @@ export interface StartTrackedRunInput {
   readOnly: boolean;
   cwd?: string;
   worktree?: LocalAgentWorktreeInfo;
+  handoffFromRunId?: string;
   agent?: LocalAgentId;
   agentLabel?: string;
   model?: string;
@@ -84,8 +89,31 @@ export interface LocalAgentTrackerChange {
   sessionId?: string;
 }
 
+export interface LocalAgentResumeOptions {
+  model?: string;
+  effort?: string;
+}
+
+export interface LocalAgentQueueRequest {
+  action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+  itemId?: string;
+  prompt?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface LocalAgentHandoffRequest {
+  targetAgent: LocalAgentId;
+  model?: string;
+  effort?: string;
+  prompt?: string;
+  shareWorktree?: boolean;
+}
+
 export interface LocalAgentRouteActions {
-  resume?: (runId: string, prompt: string) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
+  resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
+  queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
+  handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   diff?: (runId: string) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
@@ -306,7 +334,8 @@ export class LocalAgentRunTracker {
       ...(input.cliEffort ? { cliEffort: input.cliEffort } : {}),
       readOnly: input.readOnly,
       ...(input.cwd ? { cwd: input.cwd } : {}),
-      ...(input.worktree ? { worktree: { ...input.worktree } } : {}),
+      ...(input.worktree ? { worktree: deepCloneJson(input.worktree) } : {}),
+      ...(input.handoffFromRunId ? { handoffFromRunId: input.handoffFromRunId } : {}),
       phase: 'selecting',
       phaseDetail: 'Probing local CLI agents…',
       startedAt: now,
@@ -658,6 +687,104 @@ export class LocalAgentRunTracker {
     return result && this.withIndexWarning(result);
   }
 
+  enqueuePrompt(
+    runId: string,
+    item: { prompt: string; model?: string; effort?: string },
+  ): LocalAgentQueuedPrompt | undefined {
+    const rec = this.records.get(runId);
+    if (!rec) return undefined;
+    const list = rec.snapshot.queuedPrompts ?? [];
+    if (list.length >= MAX_QUEUED_PROMPTS_PER_RUN) return undefined;
+    const entry: LocalAgentQueuedPrompt = {
+      id: `q-${randomUUID().slice(0, 8)}`,
+      prompt: clipBounded(item.prompt, MAX_PROMPT_CHARS),
+      createdAt: Date.now(),
+      ...(item.model ? { model: item.model } : {}),
+      ...(item.effort ? { effort: item.effort } : {}),
+    };
+    rec.snapshot.queuedPrompts = [...list, entry];
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(false);
+    return { ...entry };
+  }
+
+  removeQueuedPrompt(runId: string, itemId: string): boolean {
+    const rec = this.records.get(runId);
+    if (!rec || !rec.snapshot.queuedPrompts?.length) return false;
+    const next = rec.snapshot.queuedPrompts.filter(item => item.id !== itemId);
+    if (next.length === rec.snapshot.queuedPrompts.length) return false;
+    if (next.length > 0) {
+      rec.snapshot.queuedPrompts = next;
+    } else {
+      delete rec.snapshot.queuedPrompts;
+      delete rec.snapshot.queuePaused;
+    }
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(false);
+    return true;
+  }
+
+  clearQueuedPrompts(runId: string): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    delete rec.snapshot.queuedPrompts;
+    delete rec.snapshot.queuePaused;
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(false);
+  }
+
+  shiftQueuedPrompt(runId: string): LocalAgentQueuedPrompt | undefined {
+    const rec = this.records.get(runId);
+    if (!rec || !rec.snapshot.queuedPrompts?.length) return undefined;
+    const [head, ...rest] = rec.snapshot.queuedPrompts;
+    if (rest.length > 0) {
+      rec.snapshot.queuedPrompts = rest;
+    } else {
+      delete rec.snapshot.queuedPrompts;
+    }
+    delete rec.snapshot.queuePaused;
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(false);
+    return head ? { ...head } : undefined;
+  }
+
+  setQueuePaused(runId: string, paused: boolean): void {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    if (paused && rec.snapshot.queuedPrompts?.length) {
+      rec.snapshot.queuePaused = true;
+    } else {
+      delete rec.snapshot.queuePaused;
+    }
+    rec.snapshot.updatedAt = Date.now();
+    this.emitChange({
+      type: 'upsert',
+      runId,
+      ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
+    }, true);
+    this.schedulePersist(false);
+  }
+
   private withIndexWarning(result: LocalAgentTurnResult): LocalAgentTurnResult {
     if (!this.indexWarning) return result;
     return { ...result, persistenceWarning: [result.persistenceWarning, this.indexWarning].filter(Boolean).join(' ') };
@@ -739,6 +866,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
+    ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
     canResume: canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
@@ -936,12 +1064,106 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown; prompt?: unknown };
+        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
         if (!prompt) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
-        const result = await actions.resume(runId, prompt);
+        const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
+        const options = (model || effort) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : undefined;
+        const result = await actions.resume(runId, prompt, options);
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+        }
+        return Response.json(result, { headers: noStore });
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_QUEUE_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.queue) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as {
+          runId?: unknown;
+          action?: unknown;
+          itemId?: unknown;
+          prompt?: unknown;
+          model?: unknown;
+          effort?: unknown;
+        };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        const action = body?.action;
+        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        if (action !== 'enqueue' && action !== 'remove' && action !== 'clear' && action !== 'resume-queue' && action !== 'steer') {
+          return Response.json({ ok: false, error: 'invalid_action' }, { status: 400, headers: noStore });
+        }
+        const prompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined;
+        const itemId = typeof body?.itemId === 'string' && body.itemId.trim() ? body.itemId.trim() : undefined;
+        const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
+        const result = await actions.queue(runId, {
+          action,
+          ...(itemId ? { itemId } : {}),
+          ...(prompt ? { prompt } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        });
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+        }
+        return Response.json(result, { headers: noStore });
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_HANDOFF_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.handoff) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const body = await request.json() as {
+          runId?: unknown;
+          targetAgent?: unknown;
+          model?: unknown;
+          effort?: unknown;
+          prompt?: unknown;
+          shareWorktree?: unknown;
+        };
+        const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        if (body?.targetAgent !== 'codex' && body?.targetAgent !== 'agy') {
+          return Response.json({ ok: false, error: 'invalid_target_agent' }, { status: 400, headers: noStore });
+        }
+        const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
+        const prompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined;
+        const shareWorktree = body?.shareWorktree === true;
+        const result = await actions.handoff(runId, {
+          targetAgent: body.targetAgent,
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(prompt ? { prompt } : {}),
+          shareWorktree,
+        });
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }
@@ -1050,6 +1272,8 @@ export function installLocalAgentRunRoutes(
       connection.fetch.register(localAgentStreamRoute(tracker)),
       connection.fetch.register(localAgentCancelRoute(tracker)),
       ...(actions.resume ? [connection.fetch.register(localAgentResumeRoute(actions))] : []),
+      ...(actions.queue ? [connection.fetch.register(localAgentQueueRoute(actions))] : []),
+      ...(actions.handoff ? [connection.fetch.register(localAgentHandoffRoute(actions))] : []),
       ...(actions.diff ? [connection.fetch.register(localAgentDiffRoute(actions))] : []),
       ...(actions.merge ? [connection.fetch.register(localAgentMergeRoute(actions))] : []),
       ...(actions.discard ? [connection.fetch.register(localAgentDiscardRoute(actions))] : []),

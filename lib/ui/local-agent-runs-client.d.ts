@@ -1,4 +1,5 @@
 import { type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
+import type { LocalAgentId } from '../core/local-agents.ts';
 export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
 export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
 export declare const LOCAL_AGENT_RUN_ADDRESS_PREFIX = "dsh-resource://local-agent/run/";
@@ -23,8 +24,40 @@ export declare function fetchLocalAgentRunDetail(runId: string, signal?: AbortSi
     error?: string;
 }>;
 export declare function cancelLocalAgentRun(runId: string, turn: number): Promise<boolean>;
-export declare function resumeLocalAgentRun(runId: string, prompt: string): Promise<{
+export declare function resumeLocalAgentRun(runId: string, prompt: string, options?: {
+    model?: string;
+    effort?: string;
+}): Promise<{
     ok: true;
+    turn: number;
+} | {
+    ok: false;
+    error: string;
+}>;
+export declare function queueLocalAgentAction(runId: string, req: {
+    action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    itemId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+}): Promise<{
+    ok: true;
+    queued?: number;
+    steered?: boolean;
+    turn?: number;
+} | {
+    ok: false;
+    error: string;
+}>;
+export declare function handoffLocalAgentRun(runId: string, req: {
+    targetAgent: LocalAgentId;
+    model?: string;
+    effort?: string;
+    prompt?: string;
+    shareWorktree?: boolean;
+}): Promise<{
+    ok: true;
+    runId: string;
     turn: number;
 } | {
     ok: false;
@@ -81,8 +114,40 @@ export interface LocalAgentRunDetailState {
 export declare function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
     refresh: () => void;
     cancel: () => Promise<boolean>;
-    resume: (prompt: string) => Promise<{
+    resume: (prompt: string, options?: {
+        model?: string;
+        effort?: string;
+    }) => Promise<{
         ok: true;
+        turn: number;
+    } | {
+        ok: false;
+        error: string;
+    }>;
+    queueAction: (req: {
+        action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+        itemId?: string;
+        prompt?: string;
+        model?: string;
+        effort?: string;
+    }) => Promise<{
+        ok: true;
+        queued?: number;
+        steered?: boolean;
+        turn?: number;
+    } | {
+        ok: false;
+        error: string;
+    }>;
+    handoff: (req: {
+        targetAgent: LocalAgentId;
+        model?: string;
+        effort?: string;
+        prompt?: string;
+        shareWorktree?: boolean;
+    }) => Promise<{
+        ok: true;
+        runId: string;
         turn: number;
     } | {
         ok: false;

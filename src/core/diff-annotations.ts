@@ -257,3 +257,45 @@ export function buildConflictResolutionPrompt(
   ];
   return parts.join('\n');
 }
+
+export interface HandoffPromptInput {
+  sourceAgentLabel: string;
+  sourceModel?: string;
+  category: string;
+  description: string;
+  sourceResponse?: string;
+  worktreeBranch?: string;
+  extraInstructions?: string;
+}
+
+export function buildHandoffPrompt(input: HandoffPromptInput): string {
+  const MAX_SUMMARY_CHARS = 6_000;
+  const rawSummary = (input.sourceResponse ?? '').trim();
+  const clippedSummary = rawSummary.length > MAX_SUMMARY_CHARS
+    ? `${rawSummary.slice(0, MAX_SUMMARY_CHARS).trimEnd()}\n… (truncated from previous session)`
+    : rawSummary;
+
+  const lines: string[] = [
+    `You are taking over a task handed off from ${input.sourceAgentLabel}${input.sourceModel ? ` (${input.sourceModel})` : ''}.`,
+    `- **Original task:** ${input.description}`,
+    `- **Category:** \`${input.category}\``,
+    ...(input.worktreeBranch ? [`- **Shared isolated worktree branch:** \`${input.worktreeBranch}\` (existing edits from the previous agent are already in this working directory).`] : []),
+    '',
+  ];
+
+  if (clippedSummary) {
+    lines.push('### Previous Agent Summary / Findings');
+    lines.push(clippedSummary);
+    lines.push('');
+  }
+
+  if (input.extraInstructions?.trim()) {
+    lines.push('### Next Steps / User Instructions');
+    lines.push(input.extraInstructions.trim());
+    lines.push('');
+  } else {
+    lines.push('Continue from the previous agent’s state, verify any relevant files or changes, and complete the remaining work.');
+  }
+
+  return lines.join('\n');
+}

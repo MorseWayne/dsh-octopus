@@ -80,6 +80,27 @@ export interface LocalAgentModelEntry {
   isDefault?: boolean;
 }
 
+export type LocalAgentQuotaStatus = 'ok' | 'warning' | 'exhausted';
+
+export interface LocalAgentQuotaWindow {
+  group?: string;
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt?: number;
+}
+
+export interface LocalAgentQuotaInfo {
+  status: LocalAgentQuotaStatus;
+  tightestUsedPercent?: number;
+  resetsAt?: number;
+  planType?: string;
+  creditsBalance?: string;
+  ordinaryUsageAllowed?: boolean;
+  windows: LocalAgentQuotaWindow[];
+  probedAt: number;
+}
+
 export interface LocalAgentStatus {
   id: LocalAgentId;
   label: string;
@@ -90,6 +111,7 @@ export interface LocalAgentStatus {
   signedIn?: boolean;
   error?: string;
   models: LocalAgentModelEntry[];
+  quota?: LocalAgentQuotaInfo;
   probedAt: number;
 }
 
@@ -465,6 +487,173 @@ export function parseCodexModelList(result: unknown): LocalAgentModelEntry[] {
   return finalRows.map(({ hidden: _hidden, ...entry }) => entry);
 }
 
+const QUOTA_WARNING_PERCENT = 80;
+const QUOTA_EXHAUSTED_PERCENT = 100;
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Parses `agy -p /usage` TSV stdout into normalized quota windows.
+ * Example line: `Gemini Models\tFive Hour Limit Remaining\t94%\t2026-12-08T07:50:18Z`
+ */
+export function parseAgyUsageOutput(stdout: string, now = Date.now()): LocalAgentQuotaInfo | undefined {
+  const windows: LocalAgentQuotaWindow[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('\t')) continue;
+    const parts = line.split('\t').map(p => p.trim());
+    if (parts.length < 3) continue;
+    const group = parts[0] || undefined;
+    const label = parts[1] || '';
+    const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(parts[2] ?? '');
+    if (!label || !pctMatch) continue;
+    const parsedPct = Number.parseFloat(pctMatch[1]!);
+    if (!Number.isFinite(parsedPct)) continue;
+
+    const isRemaining = /remaining|left/i.test(label);
+    const remainingPercent = clampPercent(isRemaining ? parsedPct : 100 - parsedPct);
+    const usedPercent = clampPercent(100 - remainingPercent);
+    const resetsAt = parseTimestampMs(parts[3]);
+    windows.push({
+      ...(group ? { group } : {}),
+      label,
+      usedPercent,
+      remainingPercent,
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    });
+  }
+  if (windows.length === 0) return undefined;
+
+  let tightest = windows[0]!;
+  for (const w of windows) {
+    if (w.usedPercent > tightest.usedPercent) {
+      tightest = w;
+    } else if (w.usedPercent === tightest.usedPercent && w.resetsAt !== undefined && (tightest.resetsAt === undefined || w.resetsAt < tightest.resetsAt)) {
+      tightest = w;
+    }
+  }
+
+  const status: LocalAgentQuotaStatus = tightest.usedPercent >= QUOTA_EXHAUSTED_PERCENT
+    ? 'exhausted'
+    : tightest.usedPercent >= QUOTA_WARNING_PERCENT
+      ? 'warning'
+      : 'ok';
+
+  return {
+    status,
+    tightestUsedPercent: tightest.usedPercent,
+    ...(tightest.resetsAt !== undefined ? { resetsAt: tightest.resetsAt } : {}),
+    windows,
+    probedAt: now,
+  };
+}
+
+function formatCodexWindowLabel(durationMins: unknown, fallback: string): string {
+  if (typeof durationMins !== 'number' || !Number.isFinite(durationMins) || durationMins <= 0) return fallback;
+  if (durationMins >= 1440 && durationMins % 1440 === 0) {
+    const days = durationMins / 1440;
+    return days === 7 ? 'Weekly limit' : `${days}-day limit`;
+  }
+  if (durationMins >= 60 && durationMins % 60 === 0) {
+    return `${durationMins / 60}-hour limit`;
+  }
+  return `${durationMins}-min limit`;
+}
+
+/** Parses `codex app-server` `account/rateLimits/read` JSON-RPC result into normalized quota info. */
+export function parseCodexRateLimits(result: unknown, now = Date.now()): LocalAgentQuotaInfo | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const root = result as Record<string, unknown>;
+  const rl = (typeof root.rateLimits === 'object' && root.rateLimits !== null ? root.rateLimits : root) as Record<string, unknown>;
+  const windows: LocalAgentQuotaWindow[] = [];
+
+  const readWindow = (raw: unknown, fallbackLabel: string) => {
+    if (!raw || typeof raw !== 'object') return;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.usedPercent !== 'number' || !Number.isFinite(obj.usedPercent)) return;
+    const usedPercent = clampPercent(obj.usedPercent);
+    const remainingPercent = clampPercent(100 - usedPercent);
+    const resetsAt = parseTimestampMs(obj.resetsAt);
+    windows.push({
+      label: formatCodexWindowLabel(obj.windowDurationMins, fallbackLabel),
+      usedPercent,
+      remainingPercent,
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    });
+  };
+
+  readWindow(rl.primary, 'Primary limit');
+  readWindow(rl.secondary, 'Secondary limit');
+
+  const creditsObj = (typeof rl.credits === 'object' && rl.credits !== null ? rl.credits : undefined) as Record<string, unknown> | undefined;
+  const hasSpendableCredits = Boolean(
+    creditsObj?.hasCredits === true
+    && (creditsObj.unlimited === true || (typeof creditsObj.balance === 'string' && Number.parseFloat(creditsObj.balance) > 0) || (typeof creditsObj.balance === 'number' && creditsObj.balance > 0)),
+  );
+  const creditsBalance = typeof creditsObj?.balance === 'string' && creditsObj.balance.trim()
+    ? (Number.isFinite(Number.parseFloat(creditsObj.balance)) ? String(Math.round(Number.parseFloat(creditsObj.balance) * 100) / 100) : creditsObj.balance.trim())
+    : typeof creditsObj?.balance === 'number' && Number.isFinite(creditsObj.balance)
+      ? String(Math.round(creditsObj.balance * 100) / 100)
+      : undefined;
+  const planType = typeof rl.planType === 'string' && rl.planType.trim() ? rl.planType.trim() : undefined;
+  const ordinaryUsageAllowed = typeof root.ordinaryUsageAllowed === 'boolean' ? root.ordinaryUsageAllowed : undefined;
+  const limitReached = typeof rl.rateLimitReachedType === 'string' && rl.rateLimitReachedType.trim().length > 0;
+
+  if (windows.length === 0 && !planType && !creditsBalance && ordinaryUsageAllowed === undefined) {
+    return undefined;
+  }
+
+  let tightestUsedPercent: number | undefined;
+  let resetsAt: number | undefined;
+  for (const w of windows) {
+    if (tightestUsedPercent === undefined || w.usedPercent > tightestUsedPercent) {
+      tightestUsedPercent = w.usedPercent;
+      resetsAt = w.resetsAt;
+    } else if (w.usedPercent === tightestUsedPercent && w.resetsAt !== undefined && (resetsAt === undefined || w.resetsAt < resetsAt)) {
+      resetsAt = w.resetsAt;
+    }
+  }
+
+  const hitCap = (tightestUsedPercent !== undefined && tightestUsedPercent >= QUOTA_EXHAUSTED_PERCENT)
+    || limitReached
+    || ordinaryUsageAllowed === false;
+  const status: LocalAgentQuotaStatus = hitCap
+    ? (hasSpendableCredits ? 'warning' : 'exhausted')
+    : (tightestUsedPercent !== undefined && tightestUsedPercent >= QUOTA_WARNING_PERCENT)
+      ? 'warning'
+      : 'ok';
+
+  return {
+    status,
+    ...(tightestUsedPercent !== undefined ? { tightestUsedPercent } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(planType ? { planType } : {}),
+    ...(creditsBalance ? { creditsBalance } : {}),
+    ...(ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed } : {}),
+    windows,
+    probedAt: now,
+  };
+}
+
+export function localAgentQuotaTier(quota?: LocalAgentQuotaInfo): 0 | 1 | 2 {
+  if (!quota || quota.status === 'ok') return 0;
+  return quota.status === 'exhausted' ? 2 : 1;
+}
+
 export function pickEffortForDepth(entry: LocalAgentModelEntry, depth: 'routine' | 'complex'): string | undefined {
   if (entry.efforts.length === 0) return undefined;
   const preferred = depth === 'complex'
@@ -528,9 +717,10 @@ export interface LocalAgentSelectionResult {
   selectionMode: LocalAgentSelectionMode;
   candidates?: readonly Candidate[];
   candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
+  quotaAvoidedAgents?: readonly LocalAgentId[];
 }
 
-function findModelInAgent(status: LocalAgentStatus, modelQuery: string): { entry: LocalAgentModelEntry; impliedEffort?: string } | undefined {
+export function findModelInAgent(status: LocalAgentStatus, modelQuery: string): { entry: LocalAgentModelEntry; impliedEffort?: string } | undefined {
   const exact = status.models.find(m => m.id === modelQuery || m.cliModel === modelQuery);
   if (exact) return { entry: exact };
   for (const m of status.models) {
@@ -547,7 +737,7 @@ function buildResult(
   entry: LocalAgentModelEntry,
   effort: string | undefined,
   selectionMode: LocalAgentSelectionMode,
-  extras?: Pick<LocalAgentSelectionResult, 'candidates' | 'candidateMap'>,
+  extras?: Pick<LocalAgentSelectionResult, 'candidates' | 'candidateMap' | 'quotaAvoidedAgents'>,
 ): LocalAgentSelectionResult {
   const { cliModel, cliEffort } = resolveCliModelInvocation(entry, effort);
   return {
@@ -647,6 +837,7 @@ export function selectLocalAgentTarget(
 
   const statusById = new Map<LocalAgentId, LocalAgentStatus>(statuses.map(s => [s.id, s]));
   let eligible: LocalAgentStatus[];
+  let quotaAvoidedAgents: LocalAgentId[] = [];
 
   if (request.agent) {
     const cfg = config.agents[request.agent];
@@ -670,7 +861,17 @@ export function selectLocalAgentTarget(
     if (eligible.length === 0) {
       throw new PreparationRefused('No enabled local CLI agent (Codex or AGY) is currently ready with available models.');
     }
+    if (!request.requestedModel && eligible.length > 1) {
+      const minTier = Math.min(...eligible.map(s => localAgentQuotaTier(s.quota)));
+      const healthier = eligible.filter(s => localAgentQuotaTier(s.quota) === minTier);
+      const imageSatisfied = !request.scenario.image || healthier.some(s => s.models.some(m => m.imageInput === true));
+      if (healthier.length > 0 && healthier.length < eligible.length && imageSatisfied) {
+        quotaAvoidedAgents = eligible.filter(s => !healthier.includes(s)).map(s => s.id);
+        eligible = healthier;
+      }
+    }
   }
+  const quotaExtras = quotaAvoidedAgents.length > 0 ? { quotaAvoidedAgents } : undefined;
 
   // Tier 1: Explicit one-time model override
   if (request.requestedModel) {
@@ -712,7 +913,7 @@ export function selectLocalAgentTarget(
     if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
       throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
     }
-    return buildResult(status.id, resolved.entry, effort, 'exception-category');
+    return buildResult(status.id, resolved.entry, effort, 'exception-category', quotaExtras);
   }
   if (categoryExceptions.length > 1) {
     // Both agents define an exception for this exact category: compare only those pinned exceptions.
@@ -724,10 +925,10 @@ export function selectLocalAgentTarget(
     const { ranked, map } = rankPoolAcrossLocalAgents(pinnedPool, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
     if (ranked.length > 0) {
       const top = map.get(tupleKey(ranked[0]!.card))!;
-      return buildResult(top.agent, top.entry, top.effort, 'exception-category', { candidates: ranked, candidateMap: map });
+      return buildResult(top.agent, top.entry, top.effort, 'exception-category', { candidates: ranked, candidateMap: map, ...quotaExtras });
     }
     const first = pinnedPool[0]!;
-    return buildResult(first.agent, first.entry, first.allowedEfforts?.[0], 'exception-category');
+    return buildResult(first.agent, first.entry, first.allowedEfforts?.[0], 'exception-category', quotaExtras);
   }
 
   // Tier 3: Agent-wide ('*') exception rules
@@ -740,7 +941,7 @@ export function selectLocalAgentTarget(
       if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
         throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
       }
-      return buildResult(status.id, resolved.entry, effort, 'exception-agent');
+      return buildResult(status.id, resolved.entry, effort, 'exception-agent', quotaExtras);
     }
   }
 
@@ -773,13 +974,13 @@ export function selectLocalAgentTarget(
   const { ranked, map } = rankPoolAcrossLocalAgents(poolEntries, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
   if (ranked.length > 0) {
     const top = map.get(tupleKey(ranked[0]!.card))!;
-    return buildResult(top.agent, top.entry, top.effort, 'auto-ranked', { candidates: ranked, candidateMap: map });
+    return buildResult(top.agent, top.entry, top.effort, 'auto-ranked', { candidates: ranked, candidateMap: map, ...quotaExtras });
   }
 
   // Deterministic fallback when no live model matches capability-atlas entries (never fabricate scores).
   const preferredEntry = poolEntries.find(p => p.entry.isDefault) ?? poolEntries[0]!;
   const fallbackEffort = preferredEntry.allowedEfforts?.[0] ?? pickEffortForDepth(preferredEntry.entry, request.scenario.depth);
-  return buildResult(preferredEntry.agent, preferredEntry.entry, fallbackEffort, 'fallback-default');
+  return buildResult(preferredEntry.agent, preferredEntry.entry, fallbackEffort, 'fallback-default', quotaExtras);
 }
 
 /** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */

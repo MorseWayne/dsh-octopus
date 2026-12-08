@@ -6,7 +6,7 @@ import type { RoutingConfig } from '../../core/routing-policy.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { type LocalAgentExecutionRequest, type LocalAgentExecutionResult } from './local-agent-executor.ts';
 import { type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
-import { LocalAgentRunTracker, type LocalAgentRouteActions } from './local-agent-tracker.ts';
+import { LocalAgentRunTracker, type LocalAgentHandoffRequest, type LocalAgentQueueRequest, type LocalAgentResumeOptions, type LocalAgentRouteActions } from './local-agent-tracker.ts';
 export declare const LOCAL_AGENT_DELEGATE_TOOL = "local_agent_delegate";
 export declare const LOCAL_AGENT_STATUS_TOOL = "local_agent_status";
 export declare const LOCAL_AGENT_RESULT_TOOL = "local_agent_result";
@@ -30,6 +30,7 @@ export declare class LocalAgentTools {
     private readonly registry;
     private readonly lifetime;
     private readonly driver;
+    private readonly pendingSteers;
     constructor(ctx: Context, access: LocalAgentAccess, dependencies?: {
         stateDir?: string;
         discovery?: LocalAgentDiscovery;
@@ -37,9 +38,31 @@ export declare class LocalAgentTools {
         tracker?: LocalAgentRunTracker;
         policy?: LocalExecutionPolicy;
     });
+    private launchManagedTurn;
+    private afterTurnSettled;
     private executeResumedTurn;
     /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
-    resumeRunFromUi(runId: string, prompt: string): Promise<{
+    resumeRunFromUi(runId: string, prompt: string, options?: LocalAgentResumeOptions): Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    queueActionFromUi(runId: string, req: LocalAgentQueueRequest): Promise<{
+        ok: true;
+        runId: string;
+        queued?: number;
+        steered?: boolean;
+        turn?: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    handoffRunFromUi(sourceRunId: string, req: LocalAgentHandoffRequest): Promise<{
         ok: true;
         runId: string;
         turn: number;

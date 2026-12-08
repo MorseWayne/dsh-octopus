@@ -276,6 +276,19 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
                 <h4>{LOCAL_AGENT_LABELS[id]}</h4>
                 <span className={`dtr-pill ${badge.cls}`}>{badge.label}</span>
                 {status?.version && <span className="dtr-muted">v{status.version}</span>}
+                {status?.quota && (() => {
+                  const q = status.quota;
+                  const cls = q.status === 'exhausted' ? 'dtr-pill-err' : q.status === 'warning' ? 'dtr-pill-warn' : 'dtr-pill-ok';
+                  const label = q.status === 'exhausted'
+                    ? t('localAgentsQuotaExhausted')
+                    : (q.creditsBalance && (q.ordinaryUsageAllowed === false || (q.tightestUsedPercent ?? 0) >= 100))
+                      ? t('localAgentsQuotaCredits', { credits: q.creditsBalance })
+                      : q.status === 'warning'
+                        ? t('localAgentsQuotaWarn', { used: q.tightestUsedPercent ?? 80 })
+                        : t('localAgentsQuotaOk', { used: q.tightestUsedPercent ?? 0 });
+                  const titleLines = q.windows.map(w => `${w.group ? `${w.group} · ` : ''}${w.label}: ${w.usedPercent}% used (${w.remainingPercent}% left)${w.resetsAt ? ` · resets ${new Date(w.resetsAt).toLocaleString()}` : ''}`);
+                  return <span className={`dtr-pill ${cls}`} title={titleLines.join('\n') || label}>{label}</span>;
+                })()}
               </div>
               <button type="button" role="switch" aria-checked={entry.enabled}
                 aria-label={t('localAgentsEnableToggle', { agent: LOCAL_AGENT_LABELS[id] })}

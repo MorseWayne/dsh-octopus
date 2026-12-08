@@ -7,6 +7,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 import { isBuiltinId } from '../../core/categories.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
+import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
@@ -22,8 +23,10 @@ import {
   LOCAL_AGENT_LABELS,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
+  findModelInAgent,
   isLocalAgentId,
   isLocalAgentWritePolicy,
+  pickEffortForDepth,
   resolveCliModelInvocation,
   selectLocalAgentTarget,
   shouldAutoWorktree,
@@ -39,7 +42,13 @@ import {
   type LocalAgentExecutionResult,
 } from './local-agent-executor.ts';
 import { LocalAgentTurnDriver, resultPage, type CompletedLocalTurn, type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
-import { LocalAgentRunTracker, type LocalAgentRouteActions } from './local-agent-tracker.ts';
+import {
+  LocalAgentRunTracker,
+  type LocalAgentHandoffRequest,
+  type LocalAgentQueueRequest,
+  type LocalAgentResumeOptions,
+  type LocalAgentRouteActions,
+} from './local-agent-tracker.ts';
 import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,
@@ -254,6 +263,7 @@ export class LocalAgentTools {
   private readonly registry = new AgentToolRegistry();
   private readonly lifetime = new AbortController();
   private readonly driver: LocalAgentTurnDriver;
+  private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string }>();
 
   constructor(
     ctx: Context,
@@ -277,11 +287,83 @@ export class LocalAgentTools {
       dependencies?.policy ?? {}, text => this.ctx.logger.warn(text));
   }
 
+  private launchManagedTurn(
+    owner: Agent,
+    runId: string,
+    turn: number,
+    notify: boolean,
+    work: (signal: AbortSignal) => Promise<CompletedLocalTurn>,
+    foreground?: AbortSignal,
+  ): Promise<CompletedLocalTurn> {
+    const done = this.driver.launch(owner, runId, turn, notify, work, foreground);
+    void done.then(
+      () => this.afterTurnSettled(owner, runId, true),
+      () => this.afterTurnSettled(owner, runId, false),
+    );
+    return done;
+  }
+
+  private afterTurnSettled(owner: Agent, runId: string, succeeded: boolean): void {
+    if (this.lifetime.signal.aborted || !this.access.root(owner)) {
+      this.pendingSteers.delete(runId);
+      return;
+    }
+
+    // 1) A pending steer request takes priority right after the interrupted turn settles.
+    const steer = this.pendingSteers.get(runId);
+    if (steer) {
+      this.pendingSteers.delete(runId);
+      const latest = this.tracker.get(runId, false);
+      if (!latest || !canResumeLocalAgentRun(latest)) {
+        this.tracker.upsertTranscript(runId, {
+          id: `steer-skipped-${Date.now()}`,
+          kind: 'status',
+          at: Date.now(),
+          title: 'Could not steer run (session had not established a resumable thread yet)',
+          tone: 'warning',
+        });
+        return;
+      }
+      this.tracker.setQueuePaused(runId, false);
+      void this.resumeRunFromUi(runId, steer.prompt, {
+        ...(steer.model ? { model: steer.model } : {}),
+        ...(steer.effort ? { effort: steer.effort } : {}),
+      });
+      return;
+    }
+
+    const latest = this.tracker.get(runId, false);
+    if (!latest || !latest.queuedPrompts?.length) return;
+
+    // 2) On failure or manual stop, pause queued prompts so they never run blindly into an error.
+    if (!succeeded) {
+      this.tracker.setQueuePaused(runId, true);
+      this.tracker.upsertTranscript(runId, {
+        id: `queue-paused-${Date.now()}`,
+        kind: 'status',
+        at: Date.now(),
+        title: `Queued follow-ups paused (${latest.queuedPrompts.length} waiting)`,
+        tone: 'warning',
+      });
+      return;
+    }
+
+    // 3) On clean completion, auto-drain the next queued prompt if not paused.
+    if (latest.queuePaused || !canResumeLocalAgentRun(latest)) return;
+    const next = this.tracker.shiftQueuedPrompt(runId);
+    if (!next) return;
+    void this.resumeRunFromUi(runId, next.prompt, {
+      ...(next.model ? { model: next.model } : {}),
+      ...(next.effort ? { effort: next.effort } : {}),
+    });
+  }
+
   private async executeResumedTurn(
     runId: string,
     prompt: string,
     turn: number,
     runSignal: AbortSignal,
+    options?: LocalAgentResumeOptions,
   ): Promise<CompletedLocalTurn> {
     const existing = this.tracker.get(runId, false);
     if (!existing || !existing.agent || !existing.threadId) {
@@ -303,13 +385,44 @@ export class LocalAgentTools {
     const effectiveAllowWrite = existing.worktree?.status === 'active'
       ? true
       : !existing.readOnly;
-    const cliModel = existing.cliModel ?? existing.model ?? '';
-    const cliEffort = existing.cliEffort ?? (existing.effort ?? undefined);
+
+    let displayModel = existing.model ?? existing.cliModel ?? '';
+    let displayEffort: string | null = existing.effort ?? null;
+    let cliModel = existing.cliModel ?? existing.model ?? '';
+    let cliEffort = existing.cliEffort ?? (existing.effort ?? undefined);
+
+    if (options?.model || options?.effort) {
+      const targetModelQuery = options.model ?? displayModel;
+      const found = targetModelQuery ? findModelInAgent(chosenStatus, targetModelQuery) : undefined;
+      if (options.model && !found) {
+        throw new PreparationRefused(`Requested model "${options.model}" is not available on ${chosenStatus.label}.`);
+      }
+      if (found) {
+        const nextEffort = options.effort
+          ?? found.impliedEffort
+          ?? (displayEffort && found.entry.efforts.includes(displayEffort) ? displayEffort : found.entry.defaultEffort ?? found.entry.efforts[0]);
+        if (options.effort && found.entry.efforts.length > 0 && !found.entry.efforts.includes(options.effort)) {
+          throw new PreparationRefused(`Requested effort "${options.effort}" is not supported by "${found.entry.id}" on ${chosenStatus.label}.`);
+        }
+        const inv = resolveCliModelInvocation(found.entry, nextEffort);
+        displayModel = found.entry.id;
+        displayEffort = nextEffort ?? null;
+        cliModel = inv.cliModel;
+        cliEffort = inv.cliEffort;
+        this.tracker.updateMeta(runId, {
+          model: displayModel,
+          effort: displayEffort,
+          cliModel,
+          ...(cliEffort ? { cliEffort } : {}),
+        });
+      }
+    }
+
     const wrappedPrompt = effectiveAllowWrite
       ? prompt
       : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
 
-    const label = `${LOCAL_AGENT_LABELS[existing.agent]} · ${existing.model ?? cliModel} (turn ${turn}) running…`;
+    const label = `${LOCAL_AGENT_LABELS[existing.agent]} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
 
     runSignal.throwIfAborted();
@@ -344,8 +457,8 @@ export class LocalAgentTools {
       status: 'completed', runId, resumed: true, turn,
       agent: existing.agent,
       agentLabel: LOCAL_AGENT_LABELS[existing.agent],
-      model: existing.model ?? cliModel,
-      effort: existing.effort ?? null,
+      model: displayModel,
+      effort: displayEffort,
       cliModel,
       category: existing.category,
       readOnly: !effectiveAllowWrite,
@@ -361,6 +474,7 @@ export class LocalAgentTools {
   async resumeRunFromUi(
     runId: string,
     prompt: string,
+    options?: LocalAgentResumeOptions,
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
@@ -379,14 +493,268 @@ export class LocalAgentTools {
       return { ok: false, status: 409, error: 'Run could not enter resumed state' };
     }
 
-    void this.driver.launch(owner, runId, prepared.turn, false,
-      signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal));
+    void this.launchManagedTurn(owner, runId, prepared.turn, false,
+      signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, options));
     return { ok: true, runId, turn: prepared.turn };
+  }
+
+  async queueActionFromUi(
+    runId: string,
+    req: LocalAgentQueueRequest,
+  ): Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }> {
+    const existing = this.tracker.get(runId, false);
+    if (!existing) return { ok: false, status: 404, error: 'Run not found' };
+
+    if (req.action === 'remove') {
+      if (!req.itemId) return { ok: false, status: 400, error: 'Missing queued item ID' };
+      const removed = this.tracker.removeQueuedPrompt(runId, req.itemId);
+      if (!removed) return { ok: false, status: 404, error: 'Queued prompt not found' };
+      const latest = this.tracker.get(runId, false);
+      return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
+    }
+
+    if (req.action === 'clear') {
+      this.tracker.clearQueuedPrompts(runId);
+      return { ok: true, runId, queued: 0 };
+    }
+
+    if (req.action === 'resume-queue') {
+      this.tracker.setQueuePaused(runId, false);
+      if (isLocalAgentRunLive(existing.phase)) {
+        return { ok: true, runId, queued: existing.queuedPrompts?.length ?? 0 };
+      }
+      const next = this.tracker.shiftQueuedPrompt(runId);
+      if (!next) return { ok: true, runId, queued: 0 };
+      const started = await this.resumeRunFromUi(runId, next.prompt, {
+        ...(next.model ? { model: next.model } : {}),
+        ...(next.effort ? { effort: next.effort } : {}),
+      });
+      if (!started.ok) {
+        // Put the prompt back at the queue if launch failed.
+        this.tracker.enqueuePrompt(runId, {
+          prompt: next.prompt,
+          ...(next.model ? { model: next.model } : {}),
+          ...(next.effort ? { effort: next.effort } : {}),
+        });
+        this.tracker.setQueuePaused(runId, true);
+        return started;
+      }
+      return { ok: true, runId, turn: started.turn };
+    }
+
+    const promptText = req.prompt?.trim() ?? '';
+    if (!promptText) return { ok: false, status: 400, error: 'Prompt is required' };
+    const modelOpt = req.model ? { model: req.model } : {};
+    const effortOpt = req.effort ? { effort: req.effort } : {};
+
+    if (req.action === 'enqueue') {
+      if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
+        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+        if (!started.ok) return started;
+        return { ok: true, runId, turn: started.turn };
+      }
+      const added = this.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt });
+      if (!added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
+      const latest = this.tracker.get(runId, false);
+      return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
+    }
+
+    // action === 'steer'
+    if (req.itemId) {
+      this.tracker.removeQueuedPrompt(runId, req.itemId);
+    }
+    if (!isLocalAgentRunLive(existing.phase)) {
+      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+      if (!started.ok) return started;
+      return { ok: true, runId, steered: true, turn: started.turn };
+    }
+    this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt });
+    this.tracker.cancel(runId, 'Steered by user');
+    return { ok: true, runId, steered: true };
+  }
+
+  async handoffRunFromUi(
+    sourceRunId: string,
+    req: LocalAgentHandoffRequest,
+  ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
+    const source = this.tracker.get(sourceRunId, true);
+    if (!source) return { ok: false, status: 404, error: 'Source run not found' };
+    if (isLocalAgentRunLive(source.phase)) {
+      return { ok: false, status: 409, error: 'Wait for the current run to finish or stop it before handing off' };
+    }
+    const owner = source.sessionId ? this.ctx.agents.get(SessionId(source.sessionId)) : undefined;
+    if (!owner || !this.access.root(owner)) {
+      return { ok: false, status: 409, error: 'Open the owning session before handing off this run' };
+    }
+    const routing = this.access.config();
+    if (routing.reviewed) {
+      return { ok: false, status: 409, error: 'Local agent handoff is unavailable while strict reviewed routing is active' };
+    }
+    const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
+    if (!localCfg.agents[req.targetAgent].enabled) {
+      return { ok: false, status: 409, error: `${LOCAL_AGENT_LABELS[req.targetAgent]} is disabled in settings` };
+    }
+    try { this.driver.checkAdmission(owner); }
+    catch (err) { return { ok: false, status: 409, error: String(err) }; }
+
+    const statuses = await this.discovery.probeAll(localCfg, { signal: this.lifetime.signal });
+    const targetStatus = statuses.find(s => s.id === req.targetAgent);
+    if (!targetStatus?.available || !targetStatus.command || targetStatus.models.length === 0) {
+      return { ok: false, status: 409, error: targetStatus?.error || `${LOCAL_AGENT_LABELS[req.targetAgent]} is currently unavailable` };
+    }
+
+    let chosenModel: string;
+    let chosenEffort: string | undefined;
+    let cliModel: string;
+    let cliEffort: string | undefined;
+    let selectionMode: string;
+
+    if (req.model) {
+      const found = findModelInAgent(targetStatus, req.model);
+      if (!found) {
+        return { ok: false, status: 400, error: `Requested model "${req.model}" is not available on ${targetStatus.label}` };
+      }
+      const effort = req.effort ?? found.impliedEffort ?? pickEffortForDepth(found.entry, 'routine');
+      if (effort && found.entry.efforts.length > 0 && !found.entry.efforts.includes(effort)) {
+        return { ok: false, status: 400, error: `Effort "${effort}" is not supported by "${found.entry.id}"` };
+      }
+      const inv = resolveCliModelInvocation(found.entry, effort);
+      chosenModel = found.entry.id;
+      chosenEffort = effort;
+      cliModel = inv.cliModel;
+      cliEffort = inv.cliEffort;
+      selectionMode = 'requested-once';
+    } else {
+      const sel = selectLocalAgentTarget(localCfg, statuses, {
+        agent: req.targetAgent,
+        category: source.category,
+        scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
+        priority: routing.preference ?? 'balanced',
+        ...(req.effort ? { requestedEffort: req.effort } : {}),
+      });
+      chosenModel = sel.model;
+      chosenEffort = sel.effort;
+      cliModel = sel.cliModel;
+      cliEffort = sel.cliEffort;
+      selectionMode = sel.selectionMode;
+    }
+
+    const canTransferWorktree = Boolean(req.shareWorktree && source.worktree?.status === 'active');
+    const transferredWorktree: LocalAgentWorktreeInfo | undefined = canTransferWorktree && source.worktree
+      ? { ...source.worktree, status: 'active' }
+      : undefined;
+    const effectiveCwd = transferredWorktree ? transferredWorktree.path : (source.cwd ?? process.cwd());
+    const effectiveAllowWrite = transferredWorktree ? true : !source.readOnly;
+
+    const handoffPrompt = buildHandoffPrompt({
+      sourceAgentLabel: source.agentLabel ?? (source.agent ? LOCAL_AGENT_LABELS[source.agent] : 'Local Agent'),
+      ...(source.model ? { sourceModel: source.model } : {}),
+      category: source.category,
+      description: source.description,
+      ...(source.response ?? source.responsePreview ? { sourceResponse: source.response ?? source.responsePreview } : {}),
+      ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
+      ...(req.prompt ? { extraInstructions: req.prompt } : {}),
+    });
+
+    const newRunId = this.tracker.start({
+      sessionId: String(owner.id),
+      background: true,
+      category: source.category,
+      description: `[Handoff] ${source.description}`,
+      prompt: handoffPrompt,
+      readOnly: !effectiveAllowWrite,
+      cwd: effectiveCwd,
+      ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
+      handoffFromRunId: sourceRunId,
+      agent: req.targetAgent,
+      agentLabel: LOCAL_AGENT_LABELS[req.targetAgent],
+      model: chosenModel,
+      effort: chosenEffort ?? null,
+      cliModel,
+      ...(cliEffort ? { cliEffort } : {}),
+    });
+
+    if (canTransferWorktree && source.worktree) {
+      this.tracker.updateWorktree(sourceRunId, {
+        ...source.worktree,
+        status: 'handed_off',
+        handedOffToRunId: newRunId,
+      });
+      this.tracker.upsertTranscript(sourceRunId, {
+        id: `worktree-handed-off-${Date.now()}`,
+        kind: 'status',
+        at: Date.now(),
+        title: `Handed off worktree (${source.worktree.branch}) to ${LOCAL_AGENT_LABELS[req.targetAgent]}`,
+        detail: `run: ${newRunId}`,
+        tone: 'info',
+      });
+    }
+
+    const fullPrompt = transferredWorktree
+      ? `${WORKTREE_BOUNDARY}\n\n${handoffPrompt}`
+      : (effectiveAllowWrite ? handoffPrompt : `${READ_ONLY_BOUNDARY}\n\n${handoffPrompt}`);
+
+    const targetCommand = targetStatus.command;
+    void this.launchManagedTurn(owner, newRunId, 1, false, async (runSignal) => {
+      this.tracker.updateMeta(newRunId, { selectionMode });
+      this.tracker.setPhase(
+        newRunId,
+        'running',
+        `${LOCAL_AGENT_LABELS[req.targetAgent]} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
+      );
+      runSignal.throwIfAborted();
+      const execution = await this.runner({
+        agent: req.targetAgent,
+        command: targetCommand,
+        cliModel,
+        ...(cliEffort ? { cliEffort } : {}),
+        prompt: fullPrompt,
+        cwd: effectiveCwd,
+        allowWrite: effectiveAllowWrite,
+        timeoutMs: localCfg.timeoutSeconds * 1000,
+        signal: runSignal,
+        turnIndex: 1,
+        onEvent: event => {
+          if (event.threadId || event.usage) {
+            this.tracker.updateMeta(newRunId, {
+              ...(event.threadId ? { threadId: event.threadId } : {}),
+              ...(event.usage ? { usage: event.usage } : {}),
+            });
+          }
+          if (event.transcript) {
+            this.tracker.upsertTranscript(newRunId, event.transcript);
+          }
+          this.tracker.appendEvent(newRunId, event.kind, event.summary, event.detail);
+        },
+      });
+      return {
+        turn: 1,
+        status: 'completed',
+        runId: newRunId,
+        agent: req.targetAgent,
+        agentLabel: LOCAL_AGENT_LABELS[req.targetAgent],
+        model: chosenModel,
+        effort: chosenEffort ?? null,
+        cliModel,
+        selectionMode,
+        category: source.category,
+        readOnly: !effectiveAllowWrite,
+        ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
+        durationMs: execution.durationMs,
+        ...(execution.threadId ? { threadId: execution.threadId } : {}),
+        ...(execution.usage ? { usage: execution.usage } : {}),
+        response: execution.response,
+      };
+    });
+
+    return { ok: true, runId: newRunId, turn: 1 };
   }
 
   routeActions(): LocalAgentRouteActions {
     return {
-      resume: (runId, prompt) => this.resumeRunFromUi(runId, prompt),
+      resume: (runId, prompt, options) => this.resumeRunFromUi(runId, prompt, options),
+      queue: (runId, req) => this.queueActionFromUi(runId, req),
+      handoff: (runId, req) => this.handoffRunFromUi(runId, req),
       diff: async (runId) => {
         const run = this.tracker.get(runId, false);
         if (!run) return { ok: false, status: 404, error: 'Run not found' };
@@ -573,6 +941,7 @@ export class LocalAgentTools {
             available: s.available,
             version: s.version ?? null,
             signedIn: s.signedIn ?? null,
+            quota: s.quota ?? null,
             error: s.error ?? null,
             models: s.models.map(m => ({ id: m.id, label: m.label, efforts: m.efforts, defaultEffort: m.defaultEffort ?? null })),
           })),
@@ -668,8 +1037,11 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);
           }
           const resumeTurn = prepared.turn;
-          const done = this.driver.launch(caller, resumeRunId, resumeTurn, runInBackground,
-            signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal), runInBackground ? undefined : exec.signal);
+          const resumeOpts = (requestedModel || requestedEffort)
+            ? { ...(requestedModel ? { model: requestedModel } : {}), ...(requestedEffort ? { effort: requestedEffort } : {}) }
+            : undefined;
+          const done = this.launchManagedTurn(caller, resumeRunId, resumeTurn, runInBackground,
+            signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal, resumeOpts), runInBackground ? undefined : exec.signal);
           if (!runInBackground) return await done;
           return JSON.parse(JSON.stringify({
             status: 'background', resumed: true, turn: resumeTurn, runId: resumeRunId,
@@ -771,6 +1143,16 @@ export class LocalAgentTools {
             ...(requestedModel ? { requestedModel } : {}),
             ...(requestedEffort ? { requestedEffort } : {}),
           });
+
+          if (selection.quotaAvoidedAgents?.length) {
+            this.tracker.upsertTranscript(runId, {
+              id: 'quota-avoided',
+              kind: 'status',
+              at: Date.now(),
+              title: `Auto-routing avoided tight/exhausted quota (${selection.quotaAvoidedAgents.map(a => LOCAL_AGENT_LABELS[a]).join(', ')})`,
+              tone: 'info',
+            });
+          }
 
           let finalAgent = selection.agent;
           let finalModel = selection.model;
@@ -921,7 +1303,7 @@ export class LocalAgentTools {
           };
         };
 
-        const done = this.driver.launch(caller, runId, 1, runInBackground, executePipeline, runInBackground ? undefined : exec.signal);
+        const done = this.launchManagedTurn(caller, runId, 1, runInBackground, executePipeline, runInBackground ? undefined : exec.signal);
         if (!runInBackground) return await done;
         return JSON.parse(JSON.stringify({
           status: 'background', runId, turn: 1, category: cat.id, description, readOnly: !initialAllowWrite,

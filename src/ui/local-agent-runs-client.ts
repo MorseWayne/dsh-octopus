@@ -3,7 +3,9 @@ import {
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
+  LOCAL_AGENT_HANDOFF_PATH,
   LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
   LOCAL_AGENT_STREAM_PATH,
@@ -12,6 +14,7 @@ import {
   type LocalAgentRunSnapshot,
   type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
+import type { LocalAgentId } from '../core/local-agents.ts';
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
 export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
@@ -211,13 +214,19 @@ export async function cancelLocalAgentRun(runId: string, turn: number): Promise<
 export async function resumeLocalAgentRun(
   runId: string,
   prompt: string,
+  options?: { model?: string; effort?: string },
 ): Promise<{ ok: true; turn: number } | { ok: false; error: string }> {
   try {
     const res = await fetchWithFallback(LOCAL_AGENT_RESUME_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ runId, prompt }),
+      body: JSON.stringify({
+        runId,
+        prompt,
+        ...(options?.model ? { model: options.model } : {}),
+        ...(options?.effort ? { effort: options.effort } : {}),
+      }),
       cache: 'no-store',
     });
     if (!res) return { ok: false, error: 'unavailable' };
@@ -226,6 +235,80 @@ export async function resumeLocalAgentRun(
       return { ok: false, error: body.error ?? `HTTP ${res.status}` };
     }
     return { ok: true, turn: typeof body.turn === 'number' ? body.turn : 2 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
+  }
+}
+
+export async function queueLocalAgentAction(
+  runId: string,
+  req: {
+    action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    itemId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  },
+): Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_QUEUE_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId, ...req }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as {
+      ok?: boolean;
+      queued?: number;
+      steered?: boolean;
+      turn?: number;
+      error?: string;
+    };
+    if (!res.ok || body.ok === false) {
+      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      ...(typeof body.queued === 'number' ? { queued: body.queued } : {}),
+      ...(body.steered ? { steered: true } : {}),
+      ...(typeof body.turn === 'number' ? { turn: body.turn } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
+  }
+}
+
+export async function handoffLocalAgentRun(
+  runId: string,
+  req: {
+    targetAgent: LocalAgentId;
+    model?: string;
+    effort?: string;
+    prompt?: string;
+    shareWorktree?: boolean;
+  },
+): Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_HANDOFF_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId, ...req }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as {
+      ok?: boolean;
+      runId?: string;
+      turn?: number;
+      error?: string;
+    };
+    if (!res.ok || body.ok === false || !body.runId) {
+      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    }
+    return { ok: true, runId: body.runId, turn: typeof body.turn === 'number' ? body.turn : 1 };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
   }
@@ -609,7 +692,21 @@ export interface LocalAgentRunDetailState {
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
   refresh: () => void;
   cancel: () => Promise<boolean>;
-  resume: (prompt: string) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
+  resume: (prompt: string, options?: { model?: string; effort?: string }) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
+  queueAction: (req: {
+    action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    itemId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  }) => Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }>;
+  handoff: (req: {
+    targetAgent: LocalAgentId;
+    model?: string;
+    effort?: string;
+    prompt?: string;
+    shareWorktree?: boolean;
+  }) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }>;
 } {
   const [state, setState] = React.useState<LocalAgentRunDetailState>({
     loading: Boolean(runId),
@@ -734,9 +831,35 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     return ok;
   }, [runId, state.run]);
 
-  const resume = React.useCallback(async (prompt: string) => {
+  const resume = React.useCallback(async (prompt: string, options?: { model?: string; effort?: string }) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
-    const result = await resumeLocalAgentRun(runId, prompt);
+    const result = await resumeLocalAgentRun(runId, prompt, options);
+    if (result.ok) reconnectRef.current?.();
+    return result;
+  }, [runId]);
+
+  const queueAction = React.useCallback(async (req: {
+    action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    itemId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  }) => {
+    if (!runId) return { ok: false as const, error: 'missing_run_id' };
+    const result = await queueLocalAgentAction(runId, req);
+    if (result.ok) reconnectRef.current?.();
+    return result;
+  }, [runId]);
+
+  const handoff = React.useCallback(async (req: {
+    targetAgent: LocalAgentId;
+    model?: string;
+    effort?: string;
+    prompt?: string;
+    shareWorktree?: boolean;
+  }) => {
+    if (!runId) return { ok: false as const, error: 'missing_run_id' };
+    const result = await handoffLocalAgentRun(runId, req);
     if (result.ok) reconnectRef.current?.();
     return result;
   }, [runId]);
@@ -746,5 +869,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     refresh,
     cancel,
     resume,
+    queueAction,
+    handoff,
   };
 }

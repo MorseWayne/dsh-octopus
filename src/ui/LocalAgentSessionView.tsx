@@ -16,14 +16,21 @@ import {
   type LocalAgentWorktreeInfo,
   type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
-import { LOCAL_AGENT_LABELS } from '../core/local-agents.ts';
+import {
+  LOCAL_AGENT_IDS,
+  LOCAL_AGENT_LABELS,
+  type LocalAgentId,
+  type LocalAgentStatus,
+} from '../core/local-agents.ts';
 import {
   discardLocalAgentWorktree,
   fetchLocalAgentDiff,
   mergeLocalAgentWorktree,
+  openLocalAgentRunInSidebar,
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
+import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
 
@@ -582,6 +589,66 @@ const SESSION_VIEW_STYLES = `
   font: inherit;
   font-size: 12px;
 }
+.dtr-sv-select {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: var(--dsw-alias-label-primary, inherit);
+  font: inherit;
+  font-size: 11.5px;
+  max-width: 190px;
+}
+.dtr-sv-queue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.26));
+  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.07));
+  font-size: 12px;
+}
+.dtr-sv-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary, inherit);
+  font-weight: 500;
+}
+.dtr-sv-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-base, rgba(128,128,128,.06));
+}
+.dtr-sv-queue-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dtr-sv-composer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.dtr-sv-handoff-bar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 16px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 6%, transparent);
+  font-size: 12px;
+}
 .dtr-sv-composer {
   flex: none;
   display: flex;
@@ -824,7 +891,9 @@ function WorktreePanel({
     ? t('localAgentsWorktreeMerged')
     : worktree.status === 'discarded'
       ? t('localAgentsWorktreeDiscarded')
-      : t('localAgentsWorktreeActive');
+      : worktree.status === 'handed_off'
+        ? t('localAgentsWorktreeHandedOff')
+        : t('localAgentsWorktreeActive');
 
   const handleMerge = async () => {
     setBusyAction('merge');
@@ -944,6 +1013,17 @@ function WorktreePanel({
             {totalAdd > 0 && <span className="dtr-sv-add">+{totalAdd}</span>}
             {totalDel > 0 && <span className="dtr-sv-del">-{totalDel}</span>}
           </span>
+        )}
+        {worktree.status === 'handed_off' && worktree.handedOffToRunId && (
+          <div className="dtr-sv-wt-actions">
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              onClick={() => openLocalAgentRunInSidebar(worktree.handedOffToRunId!)}
+            >
+              {t('localAgentsWorktreeOpenHandoff')}
+            </button>
+          </div>
         )}
         {worktree.status === 'active' && (
           <div className="dtr-sv-wt-actions">
@@ -1273,20 +1353,51 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
 }
 
 function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
-  const { run, loading, notFound, error, refresh, cancel, resume } = useLocalAgentRunDetail(runId);
+  const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
   const [draft, setDraft] = React.useState('');
   const [sending, setSending] = React.useState(false);
+  const [steering, setSteering] = React.useState(false);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
+  const [agentStatuses, setAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
+  const [selectedModel, setSelectedModel] = React.useState('');
+  const [selectedEffort, setSelectedEffort] = React.useState('');
+  const [handoffOpen, setHandoffOpen] = React.useState(false);
+  const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('codex');
+  const [handoffModel, setHandoffModel] = React.useState('');
+  const [handoffEffort, setHandoffEffort] = React.useState('');
+  const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(true);
+  const [handoffNote, setHandoffNote] = React.useState('');
+  const [handoffBusy, setHandoffBusy] = React.useState(false);
+  const [handoffError, setHandoffError] = React.useState<string | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
 
   React.useEffect(() => {
+    const controller = new AbortController();
+    void fetchLocalAgentStatuses({ refresh: false, signal: controller.signal }).then(res => {
+      if (!controller.signal.aborted && res.ok) {
+        setAgentStatuses(res.agents);
+      }
+    });
+    return () => controller.abort();
+  }, []);
+
+  React.useEffect(() => {
+    if (!run?.agent) return;
+    const other = LOCAL_AGENT_IDS.find(id => id !== run.agent) ?? run.agent;
+    setHandoffTarget(other);
+    setHandoffModel('');
+    setHandoffEffort('');
+  }, [run?.agent]);
+
+  React.useEffect(() => {
     if (!live) {
       setStopping(false);
+      setSteering(false);
       return;
     }
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -1309,18 +1420,80 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
     pinnedRef.current = distance < 64;
   };
 
+  const overrideOptions = () => ({
+    ...(selectedModel ? { model: selectedModel } : {}),
+    ...(selectedEffort ? { effort: selectedEffort } : {}),
+  });
+
   const handleSendFollowUp = async () => {
     const text = draft.trim();
-    if (!text || sending || !run?.canResume) return;
+    if (!text || sending || steering) return;
+    if (live) {
+      setSending(true);
+      setResumeError(null);
+      const res = await queueAction({ action: 'enqueue', prompt: text, ...overrideOptions() });
+      setSending(false);
+      if (res.ok) {
+        setDraft('');
+      } else {
+        setResumeError(res.error);
+      }
+      return;
+    }
+    if (!run?.canResume) return;
     setSending(true);
     setResumeError(null);
     pinnedRef.current = true;
-    const res = await resume(text);
+    const res = await resume(text, overrideOptions());
     setSending(false);
     if (res.ok) {
       setDraft('');
     } else {
       setResumeError(res.error);
+    }
+  };
+
+  const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string) => {
+    const text = (overridePrompt ?? draft).trim();
+    if (!text || sending || steering) return;
+    setSteering(true);
+    setResumeError(null);
+    pinnedRef.current = true;
+    const opts = overridePrompt !== undefined
+      ? { ...(itemModel ? { model: itemModel } : {}), ...(itemEffort ? { effort: itemEffort } : {}) }
+      : overrideOptions();
+    const res = await queueAction({
+      action: 'steer',
+      prompt: text,
+      ...(itemId ? { itemId } : {}),
+      ...opts,
+    });
+    setSteering(false);
+    if (res.ok) {
+      if (overridePrompt === undefined) setDraft('');
+    } else {
+      setResumeError(res.error);
+    }
+  };
+
+  const handleConfirmHandoff = async () => {
+    if (!run || live || handoffBusy) return;
+    setHandoffBusy(true);
+    setHandoffError(null);
+    const res = await handoff({
+      targetAgent: handoffTarget,
+      ...(handoffModel ? { model: handoffModel } : {}),
+      ...(handoffEffort ? { effort: handoffEffort } : {}),
+      ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
+      shareWorktree: Boolean(run.worktree?.status === 'active' && handoffShareWorktree),
+    });
+    setHandoffBusy(false);
+    if (res.ok) {
+      setHandoffOpen(false);
+      setHandoffNote('');
+      openLocalAgentRunInSidebar(res.runId);
+    } else {
+      setHandoffError(res.error);
     }
   };
 
@@ -1354,6 +1527,19 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
   const transcript = run.transcript ?? [];
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
+  const currentAgentStatus = run.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
+  const currentAgentModels = currentAgentStatus?.models ?? [];
+  const activeModelId = selectedModel || run.model || '';
+  const activeModelEntry = currentAgentModels.find(m => m.id === activeModelId);
+  const currentEfforts = activeModelEntry?.efforts ?? [];
+
+  const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
+  const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
+  const handoffModels = handoffTargetStatus?.models ?? [];
+  const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
+  const handoffEfforts = handoffModelEntry?.efforts ?? [];
+  const queuedPrompts = run.queuedPrompts ?? [];
+  const showComposer = Boolean(run.canResume || live);
 
   return (
     <div className="dtr-sv">
@@ -1364,6 +1550,18 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           <span className="dtr-sv-dot" data-state={dotStateForRun(run.phase)} />
           <span className="dtr-sv-title" title={run.description}>{run.description}</span>
           <div className="dtr-sv-actions">
+            {!live && readyHandoffAgents.length > 0 && (
+              <button
+                type="button"
+                className="dtr-sv-btn"
+                onClick={() => {
+                  setHandoffOpen(v => !v);
+                  setHandoffError(null);
+                }}
+              >
+                {t('localAgentsHandoffBtn')}
+              </button>
+            )}
             {live && run.canCancel && (
               <button
                 type="button"
@@ -1399,6 +1597,96 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           )}
         </div>
       </div>
+
+      {handoffOpen && !live && (
+        <div className="dtr-sv-handoff-bar">
+          <div className="dtr-sv-wt-row" style={{ fontWeight: 500 }}>
+            <span>{t('localAgentsHandoffTitle')}</span>
+          </div>
+          <div className="dtr-sv-merge-row">
+            <select
+              className="dtr-sv-select"
+              aria-label={t('localAgentsHandoffTarget')}
+              value={handoffTarget}
+              onChange={e => {
+                setHandoffTarget(e.currentTarget.value as LocalAgentId);
+                setHandoffModel('');
+                setHandoffEffort('');
+              }}
+            >
+              {LOCAL_AGENT_IDS.map(id => (
+                <option key={id} value={id}>{LOCAL_AGENT_LABELS[id]}</option>
+              ))}
+            </select>
+
+            <select
+              className="dtr-sv-select"
+              aria-label={t('localAgentsModelLabel')}
+              value={handoffModel}
+              onChange={e => {
+                setHandoffModel(e.currentTarget.value);
+                setHandoffEffort('');
+              }}
+            >
+              <option value="">{t('localAgentsHandoffModelAuto')}</option>
+              {handoffModels.map(m => (
+                <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
+              ))}
+            </select>
+
+            {handoffModel && handoffEfforts.length > 0 && (
+              <select
+                className="dtr-sv-select"
+                aria-label={t('localAgentsEffortLabel')}
+                value={handoffEffort}
+                onChange={e => setHandoffEffort(e.currentTarget.value)}
+              >
+                <option value="">{t('localAgentsSwitchEffortKeep')}</option>
+                {handoffEfforts.map(level => <option key={level} value={level}>{level}</option>)}
+              </select>
+            )}
+          </div>
+
+          {run.worktree?.status === 'active' && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={handoffShareWorktree}
+                onChange={e => setHandoffShareWorktree(e.currentTarget.checked)}
+              />
+              {t('localAgentsHandoffShareWorktree')}
+            </label>
+          )}
+
+          <div className="dtr-sv-merge-row">
+            <input
+              type="text"
+              className="dtr-sv-merge-input"
+              value={handoffNote}
+              disabled={handoffBusy}
+              placeholder={t('localAgentsHandoffNotePlaceholder')}
+              onChange={e => setHandoffNote(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={handoffBusy}
+              onClick={() => { void handleConfirmHandoff(); }}
+            >
+              {handoffBusy ? t('localAgentsHandoffBusy') : t('localAgentsHandoffConfirm')}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={handoffBusy}
+              onClick={() => setHandoffOpen(false)}
+            >
+              {t('localAgentsWorktreeCancel')}
+            </button>
+          </div>
+          {handoffError && <div className="dtr-sv-wt-msg" data-tone="error">{handoffError}</div>}
+        </div>
+      )}
 
       {run.worktree && (
         <WorktreePanel
@@ -1466,32 +1754,147 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
         </div>
       </div>
 
-      {run.canResume ? (
+      {showComposer ? (
         <div className="dtr-sv-composer">
+          {queuedPrompts.length > 0 && (
+            <div className="dtr-sv-queue-strip">
+              <div className="dtr-sv-queue-head">
+                <span>
+                  {run.queuePaused
+                    ? t('localAgentsQueuePaused')
+                    : t('localAgentsQueueTitle', { count: queuedPrompts.length })}
+                </span>
+                <div className="dtr-sv-wt-actions" style={{ marginLeft: 0 }}>
+                  {run.queuePaused && (
+                    <button
+                      type="button"
+                      className="dtr-sv-btn dtr-sv-btn-primary"
+                      onClick={() => { void queueAction({ action: 'resume-queue' }); }}
+                    >
+                      {t('localAgentsQueueResume')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="dtr-sv-btn"
+                    onClick={() => { void queueAction({ action: 'clear' }); }}
+                  >
+                    {t('localAgentsQueueClear')}
+                  </button>
+                </div>
+              </div>
+              {queuedPrompts.map(item => (
+                <div key={item.id} className="dtr-sv-queue-item">
+                  <span className="dtr-sv-queue-text" title={item.prompt}>{item.prompt}</span>
+                  {(item.model || item.effort) && (
+                    <span className="dtr-sv-pill">
+                      {[item.model, item.effort].filter(Boolean).join(' · ')}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="dtr-sv-btn"
+                    disabled={steering}
+                    onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort); }}
+                  >
+                    {t('localAgentsQueueSteer')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dtr-sv-btn dtr-sv-btn-danger"
+                    aria-label={t('localAgentsDiffDeleteNote')}
+                    onClick={() => { void queueAction({ action: 'remove', itemId: item.id }); }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           {resumeError && <div className="dtr-sv-wt-msg" data-tone="error">{resumeError}</div>}
+
+          {currentAgentModels.length > 0 && (
+            <div className="dtr-sv-composer-controls">
+              <select
+                className="dtr-sv-select"
+                aria-label={t('localAgentsModelLabel')}
+                value={selectedModel}
+                onChange={e => {
+                  setSelectedModel(e.currentTarget.value);
+                  setSelectedEffort('');
+                }}
+              >
+                <option value="">{t('localAgentsSwitchModelKeep')}{run.model ? ` (${run.model})` : ''}</option>
+                {currentAgentModels.map(m => (
+                  <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
+                ))}
+              </select>
+              {currentEfforts.length > 0 && (
+                <select
+                  className="dtr-sv-select"
+                  aria-label={t('localAgentsEffortLabel')}
+                  value={selectedEffort}
+                  onChange={e => setSelectedEffort(e.currentTarget.value)}
+                >
+                  <option value="">{t('localAgentsSwitchEffortKeep')}{run.effort ? ` (${run.effort})` : ''}</option>
+                  {currentEfforts.map(level => <option key={level} value={level}>{level}</option>)}
+                </select>
+              )}
+            </div>
+          )}
+
           <div className="dtr-sv-composer-row">
             <textarea
               className="dtr-sv-textarea"
               rows={2}
               value={draft}
-              disabled={sending}
-              placeholder={t('localAgentsResumePlaceholder')}
+              disabled={sending || steering}
+              placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}
               onChange={e => setDraft(e.target.value)}
               onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  if (live) {
+                    void handleSteerNow();
+                  } else {
+                    void handleSendFollowUp();
+                  }
+                } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSendFollowUp();
                 }
               }}
             />
-            <button
-              type="button"
-              className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={sending || !draft.trim()}
-              onClick={() => { void handleSendFollowUp(); }}
-            >
-              {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}
-            </button>
+            {live ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <button
+                  type="button"
+                  className="dtr-sv-btn dtr-sv-btn-primary"
+                  disabled={sending || steering || !draft.trim()}
+                  onClick={() => { void handleSendFollowUp(); }}
+                >
+                  {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}
+                </button>
+                <button
+                  type="button"
+                  className="dtr-sv-btn"
+                  disabled={sending || steering || !draft.trim()}
+                  onClick={() => { void handleSteerNow(); }}
+                >
+                  {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="dtr-sv-btn dtr-sv-btn-primary"
+                disabled={sending || !draft.trim()}
+                onClick={() => { void handleSendFollowUp(); }}
+              >
+                {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}
+              </button>
+            )}
           </div>
         </div>
       ) : (

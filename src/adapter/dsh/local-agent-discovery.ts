@@ -9,9 +9,12 @@ import {
   LOCAL_AGENT_LABELS,
   LOCAL_AGENT_STATUS_PATH,
   parseAgyModelsOutput,
+  parseAgyUsageOutput,
   parseCodexModelList,
+  parseCodexRateLimits,
   type LocalAgentId,
   type LocalAgentModelEntry,
+  type LocalAgentQuotaInfo,
   type LocalAgentStatus,
   type LocalAgentsConfig,
 } from '../../core/local-agents.ts';
@@ -22,6 +25,7 @@ const CACHE_TTL_MS = 5 * 60_000;
 const VERSION_TIMEOUT_MS = 5_000;
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
 const AGY_PROBE_TIMEOUT_MS = 25_000;
+const AGY_USAGE_TIMEOUT_MS = 10_000;
 const noStore = { 'cache-control': 'no-store' };
 
 function isExecutable(filePath: string): boolean {
@@ -121,6 +125,7 @@ async function readVersion(id: LocalAgentId, command: string, signal?: AbortSign
 interface CodexProbeOutput {
   models: LocalAgentModelEntry[];
   signedIn?: boolean;
+  quota?: LocalAgentQuotaInfo;
   error?: string;
 }
 
@@ -136,7 +141,9 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     let stderrTail = '';
     let modelsResult: LocalAgentModelEntry[] | undefined;
     let signedIn: boolean | undefined;
+    let quotaResult: LocalAgentQuotaInfo | undefined;
     let accountDone = false;
+    let quotaDone = false;
     let accountTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
@@ -174,20 +181,22 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
 
     const maybeFinish = () => {
       if (modelsResult === undefined) return;
-      if (accountDone) {
+      if (accountDone && quotaDone) {
         finish({
           models: modelsResult,
           ...(signedIn !== undefined ? { signedIn } : {}),
+          ...(quotaResult ? { quota: quotaResult } : {}),
           ...(signedIn === false ? { error: 'Codex CLI is not signed in' } : {}),
         });
       } else if (!accountTimer) {
-        // Don't wait long for account/read once model/list is already complete.
+        // Don't wait long for account/read or rateLimits/read once model/list is already complete.
         accountTimer = setTimeout(() => {
           finish({
             models: modelsResult!,
             ...(signedIn !== undefined ? { signedIn } : modelsResult!.length > 0 ? { signedIn: true } : {}),
+            ...(quotaResult ? { quota: quotaResult } : {}),
           });
-        }, 800);
+        }, 900);
       }
     };
 
@@ -199,7 +208,11 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     child.on('close', () => {
       if (settled) return;
       if (modelsResult !== undefined) {
-        finish({ models: modelsResult, ...(signedIn !== undefined ? { signedIn } : {}) });
+        finish({
+          models: modelsResult,
+          ...(signedIn !== undefined ? { signedIn } : {}),
+          ...(quotaResult ? { quota: quotaResult } : {}),
+        });
       } else {
         fail(new Error(`codex app-server exited before listing models${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`));
       }
@@ -226,6 +239,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
             child.stdin.write(`${JSON.stringify({ method: 'initialized' })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 2, method: 'model/list', params: {} })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 3, method: 'account/read', params: { refreshToken: false } })}\n`);
+            child.stdin.write(`${JSON.stringify({ id: 4, method: 'account/rateLimits/read', params: {} })}\n`);
           } catch (err) {
             fail(err instanceof Error ? err : new Error(String(err)));
             return;
@@ -247,6 +261,12 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
             else if (res.account !== null && res.account !== undefined) signedIn = true;
           }
           maybeFinish();
+        } else if (msg.id === 4) {
+          quotaDone = true;
+          if (!msg.error && msg.result !== undefined) {
+            quotaResult = parseCodexRateLimits(msg.result);
+          }
+          maybeFinish();
         }
       }
     });
@@ -263,7 +283,22 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
   });
 }
 
-async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ models: LocalAgentModelEntry[]; signedIn?: boolean; error?: string }> {
+async function probeAgyUsage(command: string, signal?: AbortSignal): Promise<LocalAgentQuotaInfo | undefined> {
+  try {
+    const { stdout } = await execFileAsync(command, ['-p', '/usage'], {
+      timeout: AGY_USAGE_TIMEOUT_MS,
+      maxBuffer: 512 * 1024,
+      env: envForLocalAgent('agy', command),
+      ...(signal ? { signal } : {}),
+    });
+    return parseAgyUsageOutput(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ models: LocalAgentModelEntry[]; signedIn?: boolean; quota?: LocalAgentQuotaInfo; error?: string }> {
+  const usagePromise = probeAgyUsage(command, signal);
   try {
     const { stdout, stderr } = await execFileAsync(command, ['models'], {
       timeout: AGY_PROBE_TIMEOUT_MS,
@@ -279,7 +314,8 @@ async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ 
     if (models.length === 0) {
       return { models: [], error: stderr.trim() || 'AGY CLI returned no available models' };
     }
-    return { models, signedIn: true };
+    const quota = await usagePromise;
+    return { models, signedIn: true, ...(quota ? { quota } : {}) };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     const signedOut = /not authenticated|authentication required|sign in/i.test(detail);
@@ -322,6 +358,7 @@ export async function probeSingleLocalAgent(
         command,
         ...(version ? { version } : {}),
         ...(probe.signedIn !== undefined ? { signedIn: probe.signedIn } : {}),
+        ...(probe.quota ? { quota: probe.quota } : {}),
         ...(probe.error ? { error: probe.error } : (!available ? { error: 'Codex CLI reported no available models' } : {})),
         models: probe.models,
       };
@@ -346,6 +383,7 @@ export async function probeSingleLocalAgent(
     command,
     ...(version ? { version } : {}),
     ...(probe.signedIn !== undefined ? { signedIn: probe.signedIn } : {}),
+    ...(probe.quota ? { quota: probe.quota } : {}),
     ...(probe.error ? { error: probe.error } : {}),
     models: probe.models,
   };

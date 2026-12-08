@@ -58,6 +58,24 @@ export interface LocalAgentModelEntry {
     imageInput?: boolean;
     isDefault?: boolean;
 }
+export type LocalAgentQuotaStatus = 'ok' | 'warning' | 'exhausted';
+export interface LocalAgentQuotaWindow {
+    group?: string;
+    label: string;
+    usedPercent: number;
+    remainingPercent: number;
+    resetsAt?: number;
+}
+export interface LocalAgentQuotaInfo {
+    status: LocalAgentQuotaStatus;
+    tightestUsedPercent?: number;
+    resetsAt?: number;
+    planType?: string;
+    creditsBalance?: string;
+    ordinaryUsageAllowed?: boolean;
+    windows: LocalAgentQuotaWindow[];
+    probedAt: number;
+}
 export interface LocalAgentStatus {
     id: LocalAgentId;
     label: string;
@@ -68,6 +86,7 @@ export interface LocalAgentStatus {
     signedIn?: boolean;
     error?: string;
     models: LocalAgentModelEntry[];
+    quota?: LocalAgentQuotaInfo;
     probedAt: number;
 }
 export interface LocalAgentStatusResponse {
@@ -90,6 +109,14 @@ export declare function sortEfforts(efforts: Iterable<string>): string[];
 export declare function parseAgyModelsOutput(stdout: string): LocalAgentModelEntry[];
 /** Parses `codex app-server` `model/list` JSON-RPC result into canonical model entries. */
 export declare function parseCodexModelList(result: unknown): LocalAgentModelEntry[];
+/**
+ * Parses `agy -p /usage` TSV stdout into normalized quota windows.
+ * Example line: `Gemini Models\tFive Hour Limit Remaining\t94%\t2026-12-08T07:50:18Z`
+ */
+export declare function parseAgyUsageOutput(stdout: string, now?: number): LocalAgentQuotaInfo | undefined;
+/** Parses `codex app-server` `account/rateLimits/read` JSON-RPC result into normalized quota info. */
+export declare function parseCodexRateLimits(result: unknown, now?: number): LocalAgentQuotaInfo | undefined;
+export declare function localAgentQuotaTier(quota?: LocalAgentQuotaInfo): 0 | 1 | 2;
 export declare function pickEffortForDepth(entry: LocalAgentModelEntry, depth: 'routine' | 'complex'): string | undefined;
 export declare function resolveCliModelInvocation(entry: LocalAgentModelEntry, effort?: string): {
     cliModel: string;
@@ -124,7 +151,12 @@ export interface LocalAgentSelectionResult {
     selectionMode: LocalAgentSelectionMode;
     candidates?: readonly Candidate[];
     candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
+    quotaAvoidedAgents?: readonly LocalAgentId[];
 }
+export declare function findModelInAgent(status: LocalAgentStatus, modelQuery: string): {
+    entry: LocalAgentModelEntry;
+    impliedEffort?: string;
+} | undefined;
 /**
  * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
  * 1. Explicit one-time request (requestedModel / requestedEffort)

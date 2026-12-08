@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type LocalAgentDiffResponse, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import { type LocalAgentDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
@@ -14,6 +14,7 @@ export interface StartTrackedRunInput {
     readOnly: boolean;
     cwd?: string;
     worktree?: LocalAgentWorktreeInfo;
+    handoffFromRunId?: string;
     agent?: LocalAgentId;
     agentLabel?: string;
     model?: string;
@@ -26,8 +27,46 @@ export interface LocalAgentTrackerChange {
     runId: string;
     sessionId?: string;
 }
+export interface LocalAgentResumeOptions {
+    model?: string;
+    effort?: string;
+}
+export interface LocalAgentQueueRequest {
+    action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    itemId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+}
+export interface LocalAgentHandoffRequest {
+    targetAgent: LocalAgentId;
+    model?: string;
+    effort?: string;
+    prompt?: string;
+    shareWorktree?: boolean;
+}
 export interface LocalAgentRouteActions {
-    resume?: (runId: string, prompt: string) => Promise<{
+    resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{
+        ok: true;
+        runId: string;
+        queued?: number;
+        steered?: boolean;
+        turn?: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{
         ok: true;
         runId: string;
         turn: number;
@@ -103,6 +142,15 @@ export declare class LocalAgentRunTracker {
         error?: string;
     }, expectedTurn?: number): LocalAgentTurnResult | undefined;
     turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined;
+    enqueuePrompt(runId: string, item: {
+        prompt: string;
+        model?: string;
+        effort?: string;
+    }): LocalAgentQueuedPrompt | undefined;
+    removeQueuedPrompt(runId: string, itemId: string): boolean;
+    clearQueuedPrompts(runId: string): void;
+    shiftQueuedPrompt(runId: string): LocalAgentQueuedPrompt | undefined;
+    setQueuePaused(runId: string, paused: boolean): void;
     private withIndexWarning;
     cancel(runId: string, reason?: string, expectedTurn?: number): 'requested' | 'already-finished' | 'not-found' | 'turn-mismatch';
     get(runId: string, includeDetail?: boolean): LocalAgentRunSnapshot | undefined;
@@ -128,6 +176,18 @@ export declare function localAgentCancelRoute(tracker: LocalAgentRunTracker): {
     fetch(request: Request): Promise<Response>;
 };
 export declare function localAgentResumeRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentQueueRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentHandoffRoute(actions: LocalAgentRouteActions): {
     path: string;
     methods: readonly ["POST"];
     requestBody: "buffered";

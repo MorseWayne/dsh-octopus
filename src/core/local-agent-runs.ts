@@ -8,6 +8,8 @@ export const LOCAL_AGENT_RESUME_PATH = 'api/team-router/local-agents/runs/resume
 export const LOCAL_AGENT_DIFF_PATH = 'api/team-router/local-agents/runs/diff';
 export const LOCAL_AGENT_MERGE_PATH = 'api/team-router/local-agents/runs/merge';
 export const LOCAL_AGENT_DISCARD_PATH = 'api/team-router/local-agents/runs/discard';
+export const LOCAL_AGENT_QUEUE_PATH = 'api/team-router/local-agents/runs/queue';
+export const LOCAL_AGENT_HANDOFF_PATH = 'api/team-router/local-agents/runs/handoff';
 
 export type LocalAgentRunPhase =
   | 'selecting'
@@ -42,12 +44,21 @@ export interface LocalAgentWorktreeInfo {
   baseBranch: string;
   baseCommit: string;
   repoRoot: string;
-  status: 'active' | 'merged' | 'discarded';
+  status: 'active' | 'merged' | 'discarded' | 'handed_off';
   mergedAt?: number;
   discardedAt?: number;
+  handedOffToRunId?: string;
   mergeCommit?: string;
   mergeStrategy?: LocalAgentWorktreeMergeStrategy;
   setup?: LocalAgentWorktreeSetupSummary;
+}
+
+export interface LocalAgentQueuedPrompt {
+  id: string;
+  prompt: string;
+  createdAt: number;
+  model?: string;
+  effort?: string;
 }
 
 export interface LocalAgentDiffFile {
@@ -159,6 +170,9 @@ export interface LocalAgentRunSnapshot {
   response?: string;
   events: LocalAgentRunEvent[];
   transcript?: LocalAgentTranscriptItem[];
+  queuedPrompts?: LocalAgentQueuedPrompt[];
+  queuePaused?: boolean;
+  handoffFromRunId?: string;
   canCancel: boolean;
   canResume?: boolean;
 }
