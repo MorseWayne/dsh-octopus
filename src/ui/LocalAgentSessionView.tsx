@@ -23,6 +23,10 @@ import {
   type LocalAgentStatus,
 } from '../core/local-agents.ts';
 import {
+  groupTranscriptEntries,
+  type TranscriptStepGroup,
+} from '../core/transcript-folding.ts';
+import {
   discardLocalAgentWorktree,
   fetchLocalAgentDiff,
   mergeLocalAgentWorktree,
@@ -31,6 +35,7 @@ import {
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
+import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
 
@@ -649,6 +654,34 @@ const SESSION_VIEW_STYLES = `
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 6%, transparent);
   font-size: 12px;
 }
+.dtr-sv-stepgroup {
+  border-left: 1.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
+  padding-left: 6px;
+}
+.dtr-sv-stepgroup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px 10px;
+}
+.dtr-sv-changes-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.26));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 5%, transparent);
+  font-size: 12px;
+}
+.dtr-sv-changes-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .dtr-sv-composer {
   flex: none;
   display: flex;
@@ -789,6 +822,43 @@ function ToolItemRow({ item, t }: { item: Extract<LocalAgentTranscriptItem, { ki
   );
 }
 
+function StepGroupRow({ group, t }: { group: TranscriptStepGroup; t: Translate }) {
+  const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
+  const open = userExpanded !== null ? userExpanded : !group.defaultCollapsed;
+
+  const detailParts: string[] = [];
+  if (group.thinkingCount > 0) detailParts.push(t('localAgentsStepGroupThinking', { count: group.thinkingCount }));
+  if (group.toolCount > 0) detailParts.push(t('localAgentsStepGroupTools', { count: group.toolCount }));
+  if (group.failedToolCount > 0) detailParts.push(t('localAgentsStepGroupFailed', { count: group.failedToolCount }));
+  const dotState = group.hasRunning ? 'ongoing' : group.failedToolCount > 0 ? 'warning' : 'done';
+
+  return (
+    <div className="dtr-sv-stepgroup">
+      <button
+        type="button"
+        className="dtr-sv-row-btn"
+        aria-expanded={open}
+        onClick={() => setUserExpanded(!open)}
+      >
+        <ChevronSvg open={open} />
+        <span className="dtr-sv-dot" data-state={dotState} />
+        <span className="dtr-sv-row-title">
+          {t('localAgentsStepGroupSummary', { count: group.items.length, details: detailParts.join(' · ') })}
+        </span>
+      </button>
+      {open && (
+        <div className="dtr-sv-stepgroup-body">
+          {group.items.map(step => (
+            step.kind === 'thinking'
+              ? <ThinkingRow key={step.id} item={step} t={t} />
+              : <ToolItemRow key={step.id} item={step} t={t} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PromptBubble({ prompt, t }: { prompt: string; t: Translate }) {
   const isLong = prompt.length > 320 || prompt.split('\n').length > 5;
   const [expanded, setExpanded] = React.useState(!isLong);
@@ -834,6 +904,11 @@ function WorktreePanel({
   t,
   onMutated,
   onSendFollowUp,
+  diffOpen,
+  onDiffOpenChange,
+  selectedFile,
+  onSelectedFileChange,
+  onDiffLoaded,
 }: {
   runId: string;
   worktree: LocalAgentWorktreeInfo;
@@ -842,8 +917,12 @@ function WorktreePanel({
   t: Translate;
   onMutated: () => void;
   onSendFollowUp: (prompt: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  diffOpen: boolean;
+  onDiffOpenChange: (open: boolean) => void;
+  selectedFile: string | null;
+  onSelectedFileChange: (file: string | null) => void;
+  onDiffLoaded: (diff: LocalAgentDiffResponse | null) => void;
 }) {
-  const [diffOpen, setDiffOpen] = React.useState(false);
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const [confirmAction, setConfirmAction] = React.useState<'merge' | 'discard' | null>(null);
@@ -851,7 +930,6 @@ function WorktreePanel({
   const [commitMessage, setCommitMessage] = React.useState('');
   const [busyAction, setBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
   const [feedback, setFeedback] = React.useState<{ tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean } | null>(null);
-  const [selectedFile, setSelectedFile] = React.useState<string | null>(null);
   const [annotations, setAnnotations] = React.useState<DiffAnnotation[]>([]);
   const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
   const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
@@ -864,10 +942,11 @@ function WorktreePanel({
     setLoadingDiff(false);
     if (res.ok) {
       setDiffData(res.diff);
+      onDiffLoaded(res.diff);
     } else if (res.error !== 'aborted') {
       setFeedback({ tone: 'error', text: res.error });
     }
-  }, [runId, worktree.status]);
+  }, [runId, worktree.status, onDiffLoaded]);
 
   React.useEffect(() => {
     if (!live && worktree.status === 'active') {
@@ -906,7 +985,8 @@ function WorktreePanel({
     setConfirmAction(null);
     if (res.ok) {
       setFeedback({ tone: 'success', text: res.message });
-      setDiffOpen(false);
+      onDiffOpenChange(false);
+      onDiffLoaded(null);
       setAnnotations([]);
       onMutated();
     } else {
@@ -922,7 +1002,8 @@ function WorktreePanel({
     setConfirmAction(null);
     if (res.ok) {
       setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
-      setDiffOpen(false);
+      onDiffOpenChange(false);
+      onDiffLoaded(null);
       setAnnotations([]);
       onMutated();
     } else {
@@ -938,7 +1019,7 @@ function WorktreePanel({
     setBusyAction(null);
     if (res.ok) {
       setFeedback({ tone: 'info', text: t('localAgentsWorktreeResolvingConflict') });
-      setDiffOpen(false);
+      onDiffOpenChange(false);
     } else {
       setFeedback({ tone: 'error', text: res.error });
     }
@@ -986,7 +1067,7 @@ function WorktreePanel({
       setEditingLine(null);
       setEditingNoteId(null);
       setNoteDraft('');
-      setDiffOpen(false);
+      onDiffOpenChange(false);
     } else {
       setFeedback({ tone: 'error', text: res.error });
     }
@@ -1033,7 +1114,7 @@ function WorktreePanel({
               disabled={loadingDiff}
               onClick={() => {
                 if (!diffOpen) void loadDiff();
-                setDiffOpen(v => !v);
+                onDiffOpenChange(!diffOpen);
               }}
             >
               {loadingDiff
@@ -1202,7 +1283,7 @@ function WorktreePanel({
                   type="button"
                   className="dtr-sv-diff-file-chip"
                   data-active={selectedFile === null ? '1' : '0'}
-                  onClick={() => setSelectedFile(null)}
+                  onClick={() => onSelectedFileChange(null)}
                 >
                   {t('localAgentsDiffAllFiles')} ({diffData.files.length})
                 </button>
@@ -1215,7 +1296,7 @@ function WorktreePanel({
                     type="button"
                     className="dtr-sv-diff-file-chip"
                     data-active={selectedFile === file.path ? '1' : '0'}
-                    onClick={() => setSelectedFile(prev => (prev === file.path ? null : file.path))}
+                    onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}
                   >
                     <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
                     {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
@@ -1371,10 +1452,26 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
+  const [diffOpen, setDiffOpen] = React.useState(false);
+  const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
+  const [worktreeDiff, setWorktreeDiff] = React.useState<LocalAgentDiffResponse | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
+
+  React.useEffect(() => {
+    sharedLocalAgentUnread.setActiveRun(runId);
+    return () => {
+      sharedLocalAgentUnread.setActiveRun(null);
+    };
+  }, [runId]);
+
+  React.useEffect(() => {
+    if (run && !live) {
+      sharedLocalAgentUnread.markRead(run.runId, run.finishedAt ?? run.updatedAt);
+    }
+  }, [run, live]);
 
   React.useEffect(() => {
     const controller = new AbortController();
@@ -1497,6 +1594,12 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
     }
   };
 
+  const transcript = run?.transcript ?? [];
+  const groupedEntries = React.useMemo(
+    () => groupTranscriptEntries(transcript, live),
+    [transcript, live],
+  );
+
   if (loading && !run) {
     return (
       <div className="dtr-sv">
@@ -1524,7 +1627,6 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
       ? String((run.review.decision as { decision: string }).decision)
       : 'approve')
     : undefined;
-  const transcript = run.transcript ?? [];
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
   const currentAgentStatus = run.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
@@ -1696,6 +1798,11 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           canResume={Boolean(run.canResume)}
           t={t}
           onMutated={refresh}
+          diffOpen={diffOpen}
+          onDiffOpenChange={setDiffOpen}
+          selectedFile={selectedDiffFile}
+          onSelectedFileChange={setSelectedDiffFile}
+          onDiffLoaded={setWorktreeDiff}
           onSendFollowUp={async (promptText) => {
             pinnedRef.current = true;
             setResumeError(null);
@@ -1713,7 +1820,11 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
         {run.prompt && !hasUserItemInTranscript && <PromptBubble prompt={run.prompt} t={t} />}
 
         <div className="dtr-sv-stream">
-          {transcript.map(item => {
+          {groupedEntries.map(entry => {
+            if (entry.kind === 'step-group') {
+              return <StepGroupRow key={entry.id} group={entry} t={t} />;
+            }
+            const item = entry.item;
             if (item.kind === 'user') {
               return <PromptBubble key={item.id} prompt={item.text} t={t} />;
             }
@@ -1742,6 +1853,57 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           {!hasMessageInTranscript && (run.response ?? run.responsePreview) && (
             <div className="dtr-sv-msg">
               <SimpleMarkdown text={run.response ?? run.responsePreview ?? ''} />
+            </div>
+          )}
+
+          {!live && run.worktree?.status === 'active' && worktreeDiff?.hasChanges && (
+            <div className="dtr-sv-changes-card">
+              <div className="dtr-sv-changes-head">
+                <span className="dtr-sv-wt-stats">
+                  <strong>
+                    {worktreeDiff.files.length === 1
+                      ? t('localAgentsChangesSummarySingle')
+                      : t('localAgentsChangesSummaryTitle', { count: worktreeDiff.files.length })}
+                  </strong>
+                  {(() => {
+                    const add = worktreeDiff.files.reduce((s, f) => s + f.additions, 0);
+                    const del = worktreeDiff.files.reduce((s, f) => s + f.deletions, 0);
+                    return (
+                      <>
+                        {add > 0 && <span className="dtr-sv-add">+{add}</span>}
+                        {del > 0 && <span className="dtr-sv-del">-{del}</span>}
+                      </>
+                    );
+                  })()}
+                </span>
+                <button
+                  type="button"
+                  className="dtr-sv-btn dtr-sv-btn-primary"
+                  onClick={() => {
+                    setSelectedDiffFile(null);
+                    setDiffOpen(true);
+                  }}
+                >
+                  {t('localAgentsChangesSummaryOpen')}
+                </button>
+              </div>
+              <div className="dtr-sv-diff-files" style={{ padding: 0, borderBottom: 0 }}>
+                {worktreeDiff.files.slice(0, 8).map(file => (
+                  <button
+                    key={file.path}
+                    type="button"
+                    className="dtr-sv-diff-file-chip"
+                    onClick={() => {
+                      setSelectedDiffFile(file.path);
+                      setDiffOpen(true);
+                    }}
+                  >
+                    <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
+                    {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
+                    {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 

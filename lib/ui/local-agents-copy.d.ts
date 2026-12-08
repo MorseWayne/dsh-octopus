@@ -181,5 +181,17 @@ export declare const localAgentsEn: {
     localAgentsHandoffBusy: string;
     localAgentsWorktreeHandedOff: string;
     localAgentsWorktreeOpenHandoff: string;
+    localAgentsStepGroupSummary: string;
+    localAgentsStepGroupThinking: string;
+    localAgentsStepGroupTools: string;
+    localAgentsStepGroupFailed: string;
+    localAgentsChangesSummaryTitle: string;
+    localAgentsChangesSummarySingle: string;
+    localAgentsChangesSummaryOpen: string;
+    localAgentsUnreadBadge: string;
+    localAgentsProgressUnread: string;
+    localAgentsSoundOn: string;
+    localAgentsSoundOff: string;
+    localAgentsSoundTitle: string;
 };
 export declare const localAgentsZh: Record<keyof typeof localAgentsEn, string>;

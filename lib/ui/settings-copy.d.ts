@@ -326,6 +326,18 @@ export declare const en: {
     localAgentsHandoffBusy: string;
     localAgentsWorktreeHandedOff: string;
     localAgentsWorktreeOpenHandoff: string;
+    localAgentsStepGroupSummary: string;
+    localAgentsStepGroupThinking: string;
+    localAgentsStepGroupTools: string;
+    localAgentsStepGroupFailed: string;
+    localAgentsChangesSummaryTitle: string;
+    localAgentsChangesSummarySingle: string;
+    localAgentsChangesSummaryOpen: string;
+    localAgentsUnreadBadge: string;
+    localAgentsProgressUnread: string;
+    localAgentsSoundOn: string;
+    localAgentsSoundOff: string;
+    localAgentsSoundTitle: string;
     changeLegacyMode: string;
     discardChanges: string;
     reviewerMissing: string;

@@ -15,6 +15,7 @@ import {
   type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
+import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
 export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
@@ -537,6 +538,7 @@ class RunsListChannel {
 
   private emit(next: LocalAgentRunsState): void {
     this.state = next;
+    sharedLocalAgentUnread.observeRuns(next.runs);
     for (const listener of this.listeners) {
       try { listener(); } catch { /* ignore subscriber errors */ }
     }

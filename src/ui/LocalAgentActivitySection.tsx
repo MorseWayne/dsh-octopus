@@ -11,6 +11,7 @@ import {
   openLocalAgentRunInSidebar,
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
+import { useLocalAgentUnread } from './local-agent-unread.ts';
 import type { Translate } from './settings-copy.ts';
 
 const FOLD_LIMIT = 5;
@@ -63,6 +64,19 @@ const PANEL_STYLES = `
   border-radius: 3px;
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 14%, transparent);
   color: var(--dsw-alias-brand-primary, #58a6ff);
+}
+.dtr-la-unread-tag {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-brand-primary, #58a6ff);
+  color: #fff;
+}
+.dtr-la-row[data-unread="1"] .dtr-la-label {
+  font-weight: 600;
 }
 .dtr-la-dot-slot {
   display: inline-flex;
@@ -251,6 +265,7 @@ export interface LocalAgentActivitySectionProps {
 
 export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
   const { runs, cancelRun } = useLocalAgentRuns(sessionId);
+  const { unreadIds, markRead } = useLocalAgentUnread();
   const [unfolded, setUnfolded] = React.useState(false);
   const [stoppingIds, setStoppingIds] = React.useState<Record<string, number>>({});
   const [now, setNow] = React.useState(() => Date.now());
@@ -286,8 +301,9 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
   const foldable = runs.length > FOLD_LIMIT + 1;
   const shown = foldable && !unfolded ? runs.slice(0, FOLD_LIMIT) : runs;
 
-  const openRun = (runId: string) => {
-    if (openLocalAgentRunInSidebar(runId)) {
+  const openRun = (run: LocalAgentRunSnapshot) => {
+    markRead(run.runId, run.finishedAt ?? run.updatedAt);
+    if (openLocalAgentRunInSidebar(run.runId)) {
       dismissOverlay?.();
     }
   };
@@ -315,20 +331,24 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         const duration = formatRunDuration(elapsedMs);
         const tooltip = buildRowTooltip(run, duration, t);
         const stopping = stoppingIds[run.runId] === (run.turns ?? 1);
+        const unread = unreadIds.has(run.runId);
 
         return (
-          <div key={run.runId} className="dtr-la-row">
+          <div key={run.runId} className="dtr-la-row" data-unread={unread ? '1' : '0'}>
             <button
               type="button"
               className="dtr-la-row-main"
               title={tooltip}
               aria-label={`${run.description} (${duration})`}
-              onClick={() => openRun(run.runId)}
+              onClick={() => openRun(run)}
             >
               <span className="dtr-la-dot-slot">
                 <span className="dtr-la-dot" data-state={dotState(run.phase)} />
               </span>
               <span className="dtr-la-label">{run.description}</span>
+              {unread && (
+                <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
+              )}
               {run.worktree?.status === 'active' && (
                 <span className="dtr-la-wt-tag" title={run.worktree.branch}>wt</span>
               )}
@@ -369,16 +389,20 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
   const { runs } = useLocalAgentRuns(sessionId);
+  const { unreadIds } = useLocalAgentUnread();
   if (runs.length === 0) return null;
   let active = 0;
   let completed = 0;
   let failed = 0;
+  let unread = 0;
   for (const run of runs) {
+    if (unreadIds.has(run.runId)) unread++;
     if (isLocalAgentRunLive(run.phase)) active++;
     else if (run.phase === 'completed') completed++;
     else failed++;
   }
   const parts: string[] = [];
+  if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
   if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));
   if (failed > 0 && active === 0 && completed === 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
@@ -393,6 +417,7 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
 
 export function LocalAgentRunsCard({ t }: { t: Translate }) {
   const { runs, loading, refresh, cancelRun } = useLocalAgentRuns(undefined);
+  const { unreadIds, soundEnabled, setSoundEnabled, markRead } = useLocalAgentUnread();
   const [now, setNow] = React.useState(() => Date.now());
   const hasLive = runs.some(r => isLocalAgentRunLive(r.phase));
   const canOpen = canOpenLocalAgentRunInSidebar();
@@ -411,9 +436,19 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
           <strong style={{ fontSize: 13 }}>{t('localAgentsRunsTitle')}</strong>
           <p className="dtr-muted" style={{ margin: '2px 0 0', fontSize: 12 }}>{t('localAgentsRunsHint')}</p>
         </div>
-        <button type="button" className="dtr-btn" onClick={refresh} disabled={loading}>
-          {t('localAgentsRefresh')}
-        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <button
+            type="button"
+            className="dtr-btn"
+            title={t('localAgentsSoundTitle')}
+            onClick={() => setSoundEnabled(!soundEnabled)}
+          >
+            {soundEnabled ? t('localAgentsSoundOn') : t('localAgentsSoundOff')}
+          </button>
+          <button type="button" className="dtr-btn" onClick={refresh} disabled={loading}>
+            {t('localAgentsRefresh')}
+          </button>
+        </div>
       </div>
       {runs.length === 0 ? (
         <p className="dtr-muted" style={{ margin: '10px 0 0', fontSize: 12 }}>{t('localAgentsRunsEmpty')}</p>
@@ -433,15 +468,23 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                 key={run.runId}
                 className="dtr-la-settings-row"
                 style={{ cursor: canOpen ? 'pointer' : 'default' }}
-                onClick={() => { if (canOpen) openLocalAgentRunInSidebar(run.runId); }}
+                onClick={() => {
+                  markRead(run.runId, run.finishedAt ?? run.updatedAt);
+                  if (canOpen) openLocalAgentRunInSidebar(run.runId);
+                }}
               >
                 <span className="dtr-la-dot-slot">
                   <span className="dtr-la-dot" data-state={dotState(run.phase)} />
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="dtr-la-label">{run.description}</div>
+                  <div className="dtr-la-label" style={unreadIds.has(run.runId) ? { fontWeight: 600 } : undefined}>
+                    {run.description}
+                  </div>
                   {sub && <div className="dtr-la-settings-sub">{sub}</div>}
                 </div>
+                {unreadIds.has(run.runId) && (
+                  <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
+                )}
                 <span className="dtr-la-dur">{duration}</span>
                 {live && run.canCancel && (
                   <button
