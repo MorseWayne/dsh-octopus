@@ -195,7 +195,7 @@ async function configure(rpc: Rpc, sessionId: string, sessionObj: Dict, request:
 type ToolItem = Extract<LocalAgentTranscriptItem, { kind: 'tool' }>;
 type TextItem = Extract<LocalAgentTranscriptItem, { kind: 'thinking' | 'message' }>;
 
-function transcript(request: AgyAcpTurnRequest) {
+export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'onEvent'>) {
   const prefix = (request.turnIndex ?? 1) > 1 ? `t${request.turnIndex}-` : '';
   const tools = new Map<string, ToolItem>();
   const active = new Set<string>();
@@ -311,7 +311,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     cwd: workspace, env: envForLocalAgent('agy', request.command), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
-  const events = transcript(request);
+  const events = agyTranscript(request);
   let sessionId = '';
   let prompting = false;
   let promptId: number | undefined;

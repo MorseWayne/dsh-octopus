@@ -1,3 +1,4 @@
+import { copyFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 
 await build({
@@ -21,3 +22,5 @@ await build({
     throw new Error('Client bundle contains a non-baseline external import');
   }
 });
+
+await copyFile('src/adapter/engines/agy/mcp/bridge.mjs', 'lib/adapter/engines/agy/mcp/bridge.mjs');

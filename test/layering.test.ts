@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 // Source-only guard for the core / adapter / ui split. Host upgrades should only
 // ever require edits under src/adapter; see docs/ARCHITECTURE.md.
@@ -11,17 +12,27 @@ const src = fileURLToPath(new URL('../src/', import.meta.url));
 function files(dir: string): string[] {
   return readdirSync(dir).flatMap(name => {
     const path = join(dir, name);
-    return statSync(path).isDirectory() ? files(path) : /\.tsx?$/.test(name) ? [path] : [];
+    return statSync(path).isDirectory() ? files(path) : /\.(?:tsx?|mjs)$/.test(name) ? [path] : [];
   });
 }
 function imports(path: string): string[] {
-  const text = readFileSync(path, 'utf8');
-  return [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^'"]*?from\s+['"]([^'"]+)['"]/g)].map(match => match[1]!);
+  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
+  const result: string[] = [];
+  function visit(node: ts.Node) {
+    const spec = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
+      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0]
+      : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined;
+    if (spec && ts.isStringLiteral(spec)) result.push(spec.text);
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return result;
 }
 const layer = (path: string) => relative(src, path).split(/[\\/]/)[0]!;
 
 test('core never imports host packages, the adapter or the UI', () => {
   for (const file of files(join(src, 'core'))) {
+    assert.equal(dirname(file), join(src, 'core'));
     for (const specifier of imports(file)) {
       assert.ok(!specifier.startsWith('@deepseek-ai/'), `${relative(src, file)} imports host package ${specifier}`);
       assert.ok(specifier.startsWith('node:') || specifier === 'zod' || specifier.startsWith('./'),
@@ -49,4 +60,27 @@ test('host runtime packages are only imported by the DSH adapter (UI may use cli
       assert.ok(!runtimeHost.test(specifier), `${relative(src, file)} imports host runtime ${specifier}`);
     }
   }
+});
+
+test('AGY engine imports follow the sub-layer graph without cycles', () => {
+  const root = join(src, 'adapter/engines/agy');
+  const allowed: Record<string, string[]> = {
+    acp: [], mcp: ['acp'], runtime: ['acp'], provider: ['acp', 'runtime'], transport: ['runtime'],
+    'engine.ts': ['acp', 'mcp', 'runtime', 'provider', 'transport'],
+  };
+  const done = new Set<string>();
+  function visit(file: string, stack: string[]) {
+    assert.ok(!stack.includes(file), [...stack, file].map(p => relative(root, p)).join(' -> '));
+    if (done.has(file)) return;
+    const from = relative(root, file).split('/')[0]!;
+    for (const spec of imports(file).filter(spec => spec.startsWith('.'))) {
+      const target = resolve(dirname(file), spec);
+      if (dirname(target) === join(src, 'core')) continue;
+      const to = relative(root, target).split('/')[0]!;
+      assert.ok(to === from || allowed[from]?.includes(to), `${relative(root, file)} -> ${spec}`);
+      visit(target, [...stack, file]);
+    }
+    done.add(file);
+  }
+  files(root).forEach(file => visit(file, []));
 });

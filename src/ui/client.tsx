@@ -1,3 +1,4 @@
+import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { resolveActiveRegistry } from '../core/active-registry.ts';
@@ -162,6 +163,7 @@ function DelegationSettings({ t, id, mode, strict, summary, onMode, onToggleStri
 
 export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.models'];
 export function apply(ctx: Context): void {
+  registerAgyConsole(ctx as Parameters<typeof registerAgyConsole>[0]);
   const client = ctx as unknown as ClientServices;
   ctx.effect(() => client.locale.register(NS, { en, zh }), 'team-router: editor dictionaries');
   const form = client.configForms.get('team-router');

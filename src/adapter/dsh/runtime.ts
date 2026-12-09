@@ -1,4 +1,7 @@
-import type { AdapterOptions } from '../agents/registry.ts';
+import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
+import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
+import { createCodexAdapter } from '../agents/codex-adapter.ts';
+import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 /**
  * DSH host adapter: the ONLY place that wires routing onto DSH runtime services.
  * Every host touchpoint used here is inventoried in docs/ARCHITECTURE.md (T1–T15).
@@ -101,6 +104,7 @@ function teamReceiptFailure(cause: unknown, witness: SubmissionWitness): Dispatc
 }
 
 export class TeamRouter {
+  readonly agyEngine: AgyAcpEngine;
   readonly teams: NativeTeams;
   readonly store: ExecutionStore;
   private readonly tasks: TeamTasks;
@@ -124,6 +128,7 @@ export class TeamRouter {
     const stateDir = configuration.stateDir === undefined
       ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
       : resolve(configuration.stateDir);
+    this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, configuration.stateDir);
     this.store = new ExecutionStore(stateDir);
     this.tasks = new TeamTasks(ctx, this.store);
     const effectiveCoverage = dependencies?.coverage ?? alpha4Coverage(ctx);
@@ -135,7 +140,7 @@ export class TeamRouter {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
-      ...(dependencies?.adapterRegistry ? { adapterRegistry: dependencies.adapterRegistry } : {}),
+      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([createCodexAdapter(), createEmbeddedAgyAdapter(this.agyEngine)]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
       policy: configuration.localAgentExecution,

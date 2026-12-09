@@ -58,8 +58,9 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
     const bridge=new OfflineAdapter();
     bridge.listModels=async provider=>['strong',neon,'unresearched'].map(id=>({provider,id,name:id,inputModalities:['text' as const]}));
     bridge.efforts.set(neon,['low']); // No measured card at this exact effort; the public qualitative recipe is required.
+    await h.unloadRouter();
     const registration = h.ctx.llm.registerAdapter([acp],bridge);
-    await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
+    h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
     h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
       const coverage=alpha4Coverage(ctx);
       if(testReviewer) coverage.assertReviewer=provider=>{
@@ -667,8 +668,8 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   const bridge = new OfflineAdapter();
   bridge.listModels = async provider => ['strong', neon].map(id => ({ provider, id, name: id, inputModalities: ['text' as const] }));
   bridge.efforts.set(neon, ['low']);
-  h.ctx.llm.registerAdapter([acp], bridge);
   await h.unloadRouter();
+  h.ctx.llm.registerAdapter([acp], bridge);
   h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
 
   const runCodeEntry = defineTool({
@@ -986,6 +987,7 @@ for (const team of [false, true]) {
     const bridge = new OfflineAdapter();
     bridge.listModels = async provider => ['strong', neon].map(id => ({ provider, id, name: id, inputModalities: ['text' as const] }));
     bridge.efforts.set(neon, ['low']);
+    await h.unloadRouter();
     h.ctx.llm.registerAdapter([acp], bridge);
 
     // Provide minimal approval + permissionPresets services required by real experimental-auto-review.
@@ -1000,7 +1002,6 @@ for (const team of [false, true]) {
     }));
     h.fibers.push(await h.ctx.plugin(autoReviewPlugin));
 
-    await h.unloadRouter();
     h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
     h.routerFiber = await h.ctx.plugin({
       ...router,
@@ -1241,8 +1242,8 @@ for (const change of ['refreshed', 'removed'] as const) {
       return removed ? [] : baseList(provider);
     };
     bridge.efforts.set(neon, ['low']);
-    h.ctx.llm.registerAdapter([acp], bridge);
     await h.unloadRouter();
+    h.ctx.llm.registerAdapter([acp], bridge);
     h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
     h.routerFiber = await h.ctx.plugin({
       ...router,

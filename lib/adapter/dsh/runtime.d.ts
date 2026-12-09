@@ -1,4 +1,5 @@
-import type { AdapterOptions } from '../agents/registry.ts';
+import { type AgyAcpEngine } from '../engines/agy/engine.ts';
+import { type AdapterOptions } from '../agents/registry.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 import { NativeTeams } from './native-team.ts';
@@ -20,6 +21,7 @@ declare module '@deepseek-ai/dsh-llm' {
     }
 }
 export declare class TeamRouter {
+    readonly agyEngine: AgyAcpEngine;
     readonly teams: NativeTeams;
     readonly store: ExecutionStore;
     private readonly tasks;

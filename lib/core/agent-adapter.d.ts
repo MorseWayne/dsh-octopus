@@ -31,9 +31,9 @@ export declare const BUILTIN_AGENT_MANIFESTS: {
         readonly id: "agy";
         readonly label: "Antigravity (AGY)";
         readonly atlasProvider: "antigravity-acp";
-        readonly multiAccount: false;
+        readonly multiAccount: true;
         readonly quotaGranularity: "model-group";
-        readonly supportsStrictReadOnly: false;
+        readonly supportsStrictReadOnly: true;
         readonly supportsWorktreeConfinement: false;
         readonly supportsNativeResume: true;
         readonly supportsLiveSteer: false;

@@ -37,7 +37,7 @@ export declare class TeamTasks {
             executionId: string;
             taskRevision: number | null;
             category: string;
-            state: "unknown" | "cancelled" | "running" | "completed" | "failed" | "preparing" | "cancelling";
+            state: "unknown" | "running" | "failed" | "cancelled" | "completed" | "cancelling" | "preparing";
             executor: {
                 id: string;
                 name: string | null;

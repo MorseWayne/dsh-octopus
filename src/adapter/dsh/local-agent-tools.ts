@@ -336,7 +336,7 @@ export class LocalAgentTools {
 
   private agyTerminalOptions(agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) {
     if (agent !== 'agy') return {};
-    return { agyPermissionReview: localCfg.agyPermissionReview === true, agyLiveTerminalPolicy: () => {
+    return { ...(owner ? { parentAgent: owner } : {}), agyPermissionReview: localCfg.agyPermissionReview === true, agyLiveTerminalPolicy: () => {
       const routing = this.access.config();
       const current = effectiveLocalAgentsConfig(routing.localAgents);
       return { active: !this.lifetime.signal.aborted && !!owner && this.access.root(owner) && !routing.reviewed && current.agents.agy.enabled &&
@@ -575,6 +575,7 @@ export class LocalAgentTools {
       const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
       return await this.runner({
         agent: existing.agent!,
+        ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
         ...route,
         ...this.agyTerminalOptions(existing.agent!, owner, localCfg, existing.worktree?.status === 'active'),
         command: chosenStatus.command ?? '',
@@ -1153,6 +1154,7 @@ export class LocalAgentTools {
               quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : a.quotaState ?? a.quota?.status ?? 'unknown' })) } : {}),
             quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : s.quota?.status ?? 'unknown',
             quota: s.manifest?.quotaGranularity === 'none' ? null : s.quota ?? null,
+            ...(s.coInstallConflict ? { coInstallConflict: s.coInstallConflict } : {}),
             error: s.error ?? null,
             models: s.models.map(m => ({
               id: m.id,
@@ -1537,6 +1539,7 @@ export class LocalAgentTools {
             const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
             return await this.runner({
               agent: finalAgent,
+              ...(args.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
               ...route,
               command: chosenStatus.command ?? '',
               ...this.agyTerminalOptions(finalAgent, caller, localCfg, useWorktree),

@@ -19,20 +19,20 @@ export declare const workloads: readonly ["general", "repository-code", "termina
 export declare const focuses: readonly ["none", "interaction", "creative-direction", "explanation", "debugging", "cross-module", "verification", "data-contract", "discovery"];
 export declare const scenarioSchema: z.ZodObject<{
     focus: z.ZodDefault<z.ZodEnum<{
-        debugging: "debugging";
         none: "none";
+        verification: "verification";
+        discovery: "discovery";
+        debugging: "debugging";
         interaction: "interaction";
         "creative-direction": "creative-direction";
         explanation: "explanation";
         "cross-module": "cross-module";
-        verification: "verification";
         "data-contract": "data-contract";
-        discovery: "discovery";
     }>>;
     workload: z.ZodEnum<{
         general: "general";
-        "repository-code": "repository-code";
         terminal: "terminal";
+        "repository-code": "repository-code";
         visual: "visual";
         prose: "prose";
     }>;

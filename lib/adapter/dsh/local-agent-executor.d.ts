@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
@@ -23,6 +24,8 @@ export interface LocalAgentBridgeBinding {
 export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
 export interface LocalAgentExecutionRequest {
     agent: LocalAgentId;
+    parentAgent?: Agent;
+    requiresStrictReadOnly?: boolean;
     accountId?: string;
     routeSummary?: string;
     /** Empty for in-process adapters without an executable. */

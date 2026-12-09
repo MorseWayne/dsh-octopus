@@ -117,6 +117,7 @@ export interface LocalAgentQuotaInfo {
 }
 
 export interface LocalAgentStatus {
+  coInstallConflict?: { detected: true; owner: string; reason: string };
   manifest?: AgentCapabilityManifest;
   atlasProvider?: string;
   accounts?: readonly AgentAccountStatus[];

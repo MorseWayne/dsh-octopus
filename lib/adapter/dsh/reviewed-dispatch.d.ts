@@ -140,13 +140,13 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
-                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
+                focus: "none" | "verification" | "discovery" | "debugging" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "data-contract";
+                workload: "general" | "terminal" | "repository-code" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;
             };
-            priority: "quality" | "balanced" | "cost" | "speed";
+            priority: "balanced" | "quality" | "cost" | "speed";
             reviewer: null;
             mode: string;
             pool: string;
@@ -204,13 +204,13 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
-                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
+                focus: "none" | "verification" | "discovery" | "debugging" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "data-contract";
+                workload: "general" | "terminal" | "repository-code" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;
             };
-            priority: "quality" | "balanced" | "cost" | "speed";
+            priority: "balanced" | "quality" | "cost" | "speed";
         };
         status: "accepted";
         name: string;

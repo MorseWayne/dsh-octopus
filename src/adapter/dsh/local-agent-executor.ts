@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
@@ -28,6 +29,8 @@ export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'rest
 
 export interface LocalAgentExecutionRequest {
   agent: LocalAgentId;
+  parentAgent?: Agent;
+  requiresStrictReadOnly?: boolean;
   accountId?: string;
   routeSummary?: string;
   /** Empty for in-process adapters without an executable. */

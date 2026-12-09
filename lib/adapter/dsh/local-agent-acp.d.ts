@@ -1,4 +1,5 @@
-import { type LiveTerminalPolicy } from './agy-terminal-permission.ts';
+import { terminalFamily } from './agy-terminal-policy.ts';
+import { type LiveTerminalPolicy, type TerminalReply } from './agy-terminal-permission.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 export type AgyAcpMcpServerSpec = {
     name: string;
@@ -48,6 +49,7 @@ export interface AgyAcpTurnResult {
     continuationMode: 'new_thread' | 'resumed_thread' | 'restarted_with_history';
     systemDelivery?: 'meta_append' | 'prompt_prefix';
 }
+type Dict = Record<string, unknown>;
 type Policy = Pick<AgyAcpTurnRequest, 'allowWrite' | 'cwd' | 'bridgeServerName'>;
 type Decision = {
     outcome: {
@@ -58,5 +60,16 @@ type Decision = {
     };
 };
 export declare function evaluateAgyPermissionRequest(params: unknown, policy: Policy): Decision;
+export declare function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'onEvent'>): {
+    update: (data: Dict) => void;
+    finishText: () => void;
+    active: Set<string>;
+    readonly response: string;
+    readonly usage: Dict | undefined;
+    noteDenial(n: number, family: ReturnType<typeof terminalFamily>, reason: NonNullable<TerminalReply["denied"]>): void;
+    failureReceipt(): string | undefined;
+    init(sid: string): void;
+    warn(detail: string): void;
+};
 export declare function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpTurnResult>;
 export {};

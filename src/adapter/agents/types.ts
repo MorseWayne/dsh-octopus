@@ -4,6 +4,8 @@ import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../d
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
 export interface AgentAdapter {
   readonly manifest: AgentCapabilityManifest;
+  /** The adapter can report a configured account or engine diagnostic before locating a CLI. */
+  hasConfiguration?(): boolean;
   probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal }): Promise<LocalAgentStatus>;
   executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 }

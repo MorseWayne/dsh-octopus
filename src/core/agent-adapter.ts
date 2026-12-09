@@ -28,8 +28,8 @@ export const BUILTIN_AGENT_MANIFESTS = {
     supportsNativeResume: true, supportsLiveSteer: true, supportsMcpBridge: ['stdio'],
   },
   agy: {
-    id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: false,
-    quotaGranularity: 'model-group', supportsStrictReadOnly: false, supportsWorktreeConfinement: false,
+    id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: true,
+    quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: false,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
 } as const satisfies Record<string, AgentCapabilityManifest>;

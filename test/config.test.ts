@@ -16,7 +16,7 @@ const probe = {
 
 test('native schema exposes only one volatile value and keeps stateDir static', () => {
   const config = Config({ stateDir: '/static/router-state', unknownStaticField: { keep: true } });
-  assert.deepEqual(Object.keys(Config.dict!).sort(), ['localAgentExecution', 'routing', 'stateDir']);
+  assert.deepEqual(Object.keys(Config.dict!).sort(), ['agyAcp', 'localAgentExecution', 'routing', 'stateDir']);
   assert.throws(() => Config({ localAgentExecution: { maxConcurrentPerSession: 0 } }));
   assert.equal(Config({ localAgentExecution: { wakeOnResult: false } }).localAgentExecution.wakeOnResult, false);
   assert.equal(Config.dict!.routing!.meta.volatile, true);
