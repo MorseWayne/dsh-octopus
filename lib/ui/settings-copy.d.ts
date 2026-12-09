@@ -4,6 +4,7 @@ export declare const en: {
     language: string;
     title: string;
     octopusNavLabel: string;
+    octopusWorkbenchTitle: string;
     octopusTasks: string;
     octopusAgents: string;
     octopusRouting: string;

@@ -75,7 +75,7 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
   return (
     <section className="oct-launch">
       <style>{workbenchStyles}</style>
-      <h2>DSH Octopus</h2>
+      <h2>{t('title')}</h2>
       <p>
         {config.reviewed ? t('legacyMode') : config.smart ? t('octopusSmart') : t('octopusFixed')} ·{' '}
         {effectiveLocalAgentsConfig(config.localAgents).priority}
@@ -329,7 +329,7 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
       <style>{workbenchStyles}</style>
       <header className="oct-bar">
         <h1>
-          <OctopusIcon /> Octopus Workbench
+          <OctopusIcon /> {t('octopusWorkbenchTitle')}
         </h1>
         <button onClick={backToChat}>{t('octopusBack')}</button>
       </header>
