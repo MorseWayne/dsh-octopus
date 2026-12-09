@@ -937,14 +937,25 @@ function quotaTier(health: AgentQuotaHealth): number {
   return health === 'exhausted' ? 2 : health === 'warning' ? 1 : 0;
 }
 
-function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
-  pin: string | undefined, excluded: Exclusion[]): AccountChoice | undefined {
+export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
+  pin: string | undefined, requestedEffort: string | undefined, excluded: Exclusion[]): AccountChoice | undefined {
   if (!status.accounts && pin === undefined) return { quotaState: quotaForModel(manifest, model, status) };
   const matches = status.accounts?.filter(a => pin === undefined || a.accountId === pin) ?? [];
   if (!matches.length) excluded.push({ agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
     reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
   const available = [];
   for (const account of matches) {
+    let detail: string | undefined;
+    if (account.unsupportedModels?.includes(model.id) || (account.modelsComplete && !account.models?.includes(model.id))) {
+      detail = `${account.accountId} does not advertise ${model.id}.`;
+    } else if (requestedEffort && account.modelEfforts && Object.hasOwn(account.modelEfforts, model.id)
+      && !account.modelEfforts[model.id]!.includes(requestedEffort)) {
+      detail = `${account.accountId} does not support effort "${requestedEffort}" for ${model.id}.`;
+    }
+    if (detail) {
+      excluded.push({ agent: status.id, accountId: account.accountId, reason: 'model-mismatch', detail });
+      continue;
+    }
     const quotaState = quotaForModel(manifest, model, status, account);
     if (!account.signedIn || quotaState === 'exhausted') {
       excluded.push({ agent: status.id, accountId: account.accountId,
@@ -952,7 +963,8 @@ function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, ma
         detail: `${account.accountId} is ${account.signedIn ? 'exhausted' : 'signed out'} for ${model.id}.` });
     } else available.push({ account, quotaState });
   }
-  available.sort((a, b) => quotaTier(a.quotaState) - quotaTier(b.quotaState)
+  available.sort((a, b) => Number(!!b.account.models?.includes(model.id)) - Number(!!a.account.models?.includes(model.id))
+    || quotaTier(a.quotaState) - quotaTier(b.quotaState)
     || Number(!!b.account.preferred) - Number(!!a.account.preferred));
   const best = available[0];
   if (!best) return undefined;
@@ -1006,6 +1018,7 @@ function prepareCandidates(config: LocalAgentsConfig, statuses: readonly LocalAg
       exclude('model-mismatch', `Requested model "${pinnedModel}" is not available on ${status.label}.`);
       continue;
     }
+    const pinnedEffort = request.requestedEffort ?? (!request.requestedModel ? rule?.effort : undefined) ?? matched?.impliedEffort;
     for (const model of matched ? [matched.entry] : status.models) {
       if ((c?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(provider, model.id)?.image)) {
         exclude('missing-capability', `${model.id} lacks image input.`);
@@ -1015,7 +1028,7 @@ function prepareCandidates(config: LocalAgentsConfig, statuses: readonly LocalAg
         exclude('model-mismatch', `Requested effort "${request.requestedEffort}" is not supported by "${model.id}".`);
         continue;
       }
-      const choice = chooseAccount(status, model, manifest, request.accountId, excluded);
+      const choice = chooseAccount(status, model, manifest, request.accountId, pinnedEffort, excluded);
       if (choice) pool.push({ status, model, choice });
     }
   }
@@ -1035,7 +1048,13 @@ function prepareCandidates(config: LocalAgentsConfig, statuses: readonly LocalAg
       eligible.set(status.id, { ...status, models: [] });
       choices.set(status.id, new Map());
     }
-    eligible.get(status.id)!.models.push(model);
+    const account = status.accounts?.find(a => a.accountId === choice.accountId);
+    const supported = account?.modelEfforts;
+    const efforts = supported && Object.hasOwn(supported, model.id)
+      ? model.efforts.filter(e => supported[model.id]!.includes(e)) : model.efforts;
+    const narrowed = { ...model, efforts };
+    if (narrowed.defaultEffort && !efforts.includes(narrowed.defaultEffort)) delete narrowed.defaultEffort;
+    eligible.get(status.id)!.models.push(efforts.length === model.efforts.length ? model : narrowed);
     choices.get(status.id)!.set(model.id, choice);
   }
   return { eligible: [...eligible.values()], providers, choices, excluded,

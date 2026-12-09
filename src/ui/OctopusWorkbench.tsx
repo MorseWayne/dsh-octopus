@@ -6,16 +6,20 @@ import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
   type LocalAgentPreviewRequest,
+  type LocalAgentRunSnapshot,
+  formatRunDuration,
 } from '../core/local-agent-runs.ts';
 import { localStatusView } from './local-agent-status.ts';
 import { previewWorkbenchRoute, startWorkbenchRun, useLocalAgentRuns } from './local-agent-runs-client.ts';
-import { backToChat, openWorkbench, workbenchNavigation } from './octopus-navigation.ts';
+import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { AgyAcpSettingsSection } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel } from './octopus-labels.ts';
 import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
+import { formatCompactRelativeTime, groupWorkbenchRuns, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
+import { useLocalAgentUnread } from './local-agent-unread.ts';
 
 const tabOrder = ['tasks', 'basics', 'agents', 'routing'] as const;
 const launchLabels = {
@@ -114,11 +118,13 @@ function TaskForm({
   config,
   agents,
   t,
+  onStarted,
 }: {
   simulator?: boolean;
   config: RoutingConfig;
   agents: readonly LocalAgentStatus[];
   t: Translate;
+  onStarted?: () => void;
 }) {
   const categories = React.useMemo(() => resolveActiveRegistry(config), [config]);
   const [agent, setAgent] = React.useState('');
@@ -161,6 +167,7 @@ function TaskForm({
         form.reset();
         setAgent('');
         openWorkbench('tasks', result.runId);
+        onStarted?.();
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -310,91 +317,142 @@ function TaskForm({
   );
 }
 
-export function OctopusWorkbench({ t, config, renderEditor }: Omit<Props, 'editor'> & { renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode }) {
-  const { activeTab, selectedRunId } = React.useSyncExternalStore(
-    workbenchNavigation.subscribe,
-    workbenchNavigation.snapshot,
-    workbenchNavigation.snapshot,
-  );
+function WorkbenchIcon({ name }: { name: 'search' | 'branch' | 'trash' | 'chevron' | 'session' }) {
+  const paths = {
+    search: <><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.2 3.2"/></>,
+    branch: <><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></>,
+    trash: <><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></>,
+    chevron: <path d="m6 4 4 4-4 4"/>,
+    session: <path d="M3 3.5h10v7H8l-3 2v-2H3z"/>,
+  };
+  return <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
+}
+
+function WorkbenchModal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const closeRef = React.useRef(close);
+  closeRef.current = close;
+  React.useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const modal = ref.current;
+    modal?.querySelector<HTMLElement>('button, input, textarea, select')?.focus();
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeRef.current(); }
+      if (event.key !== 'Tab' || !modal) return;
+      const focusable = Array.from(modal.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]'));
+      if (!focusable.length) { event.preventDefault(); modal.focus(); return; }
+      const first = focusable[0]!, last = focusable[focusable.length - 1]!;
+      if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
+      else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    document.addEventListener('keydown', keydown);
+    return () => { document.removeEventListener('keydown', keydown); previous?.focus(); };
+  }, []);
+  return <div className="oct-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
+    <div ref={ref} className="oct-modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
+      {children}
+    </div>
+  </div>;
+}
+
+type DeleteTarget = { kind: 'run'; run: LocalAgentRunSnapshot } | { kind: 'group'; group: WorkbenchSessionGroup };
+
+export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit<Props, 'editor'> & { renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode; sessionsById?: WorkbenchSessions | undefined }) {
+  const { activeTab, selectedRunId } = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
   const list = useLocalAgentRuns();
+  const unread = useLocalAgentUnread();
   const adapters = useAdapters(config);
-  const [filter, setFilter] = React.useState('all');
+  const [filter, setFilter] = React.useState<'all' | 'live' | 'changes'>('all');
+  const [query, setQuery] = React.useState('');
   const [newTaskOpen, setNewTaskOpen] = React.useState(false);
+  const [target, setTarget] = React.useState<DeleteTarget | null>(null);
+  const [discardBranch, setDiscardBranch] = React.useState('');
+  const [deleting, setDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState('');
+  const [collapsed, setCollapsed] = React.useState<Record<string, boolean>>({});
+  const [now, setNow] = React.useState(() => Date.now());
   const [agentsVisited, setAgentsVisited] = React.useState(activeTab === 'agents');
   React.useEffect(() => { if (activeTab === 'agents') setAgentsVisited(true); }, [activeTab]);
+  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(timer); }, []);
+  const closeNew = React.useCallback(() => setNewTaskOpen(false), []);
+  const closeDelete = React.useCallback(() => { if (!deleting) { setTarget(null); setDeleteError(''); } }, [deleting]);
+  const requestDelete = (next: DeleteTarget) => { setDiscardBranch(''); setDeleteError(''); setTarget(next); };
   const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(r => r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)).length };
-  const runs = list.runs.filter(
-    (r) =>
-      filter === 'all' ||
-      (filter === 'live'
-        ? isLocalAgentRunLive(r.phase)
-        : r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)),
-  );
-  const selected = selectedRunId ?? runs[0]?.runId;
-  return (
-    <main className="oct-workbench">
-      <style>{workbenchStyles}</style>
-      <header className="oct-bar">
-        <h1>
-          <OctopusIcon /> {t('octopusWorkbenchTitle')}
-        </h1>
-        <nav className="oct-tabs" aria-label={t('octopusNavLabel')}>
-        {tabOrder.map((tab) => (
-          <button
-            key={tab}
-            aria-current={activeTab === tab ? 'page' : undefined}
-            onClick={() => openWorkbench(tab)}
-          >
-            {t(tabs[tab])}
-          </button>
-        ))}
-        </nav>
-        <button className="oct-back" onClick={backToChat}>{t('octopusBack')}</button>
-      </header>
-      {activeTab === 'tasks' ? (
-        <div className="oct-tasks">
-          <aside className="oct-rail">
-            <button className="oct-new oct-primary" type="button" aria-expanded={newTaskOpen} onClick={() => setNewTaskOpen(value => !value)}>+ {t('octopusNew')}</button>
-            {newTaskOpen && <TaskForm config={config} agents={adapters.agents ?? []} t={t} />}
-            <h3>{t('octopusParallel')}</h3>
-            <div className="oct-filters">
-              {(['all', 'live', 'changes'] as const).map((key) => (
-                <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
-                  {t(filterLabels[key])} <span>{counts[key]}</span>
-                </button>
-              ))}
+  const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)));
+  const options = { locale: t('language'), unreadIds: unread.unreadIds };
+  const allGroups = groupWorkbenchRuns(list.runs, sessionsById, options);
+  const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
+  const recentGroups = new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key));
+  const selected = selectedRunId && (list.loading || list.runs.some(run => run.runId === selectedRunId)) ? selectedRunId : list.runs[0]?.runId;
+  const selectedGroup = allGroups.find(group => group.runs.some(run => run.runId === selected));
+  const targetRun = target?.kind === 'run' ? list.runs.find(run => run.runId === target.run.runId) ?? target.run : undefined;
+  const confirmDelete = async () => {
+    if (!target || deleting) return;
+    setDeleting(true); setDeleteError('');
+    const ids = target.kind === 'run' ? [target.run.runId] : target.group.settledDeletableIds;
+    const deleted = new Set<string>();
+    const failures: string[] = [];
+    for (const id of ids) {
+      const result = await list.deleteRun(id, target.kind === 'run' ? { discardWorktree: Boolean(discardBranch && targetRun?.worktree?.status === 'active' && targetRun.worktree.branch === discardBranch) } : { onlySettled: true });
+      if (result.ok) deleted.add(id); else failures.push(result.error);
+    }
+    if (selected && deleted.has(selected)) selectWorkbenchRun(list.runs.find(run => !deleted.has(run.runId))?.runId);
+    setDeleting(false);
+    if (failures.length) {
+      setDeleteError(failures.join(' · '));
+      if (target.kind === 'group') setTarget({ kind: 'group', group: { ...target.group, settledDeletableIds: ids.filter(id => !deleted.has(id)) } });
+    } else setTarget(null);
+  };
+  return <main className="oct-workbench">
+    <style>{workbenchStyles}</style>
+    <header className="oct-bar">
+      <h1><OctopusIcon /> {t('octopusWorkbenchTitle')}</h1>
+      <nav className="oct-tabs" aria-label={t('octopusNavLabel')}>
+        {tabOrder.map(tab => <button key={tab} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => openWorkbench(tab)}>{t(tabs[tab])}</button>)}
+      </nav>
+      <button className="oct-back" onClick={backToChat}>{t('octopusBack')}</button>
+    </header>
+    {activeTab === 'tasks' ? <div className="oct-tasks">
+      <aside className="oct-rail">
+        <div className="oct-rail-toolbar">
+          <label className="oct-search"><WorkbenchIcon name="search"/><input aria-label={t('octopusSearchRuns')} placeholder={t('octopusSearchRuns')} value={query} onChange={event => setQuery(event.currentTarget.value)}/>{query && <button type="button" aria-label={t('octopusClearSearch')} onClick={() => setQuery('')}>×</button>}</label>
+          <button className="oct-new" type="button" aria-expanded={newTaskOpen} onClick={() => setNewTaskOpen(true)}>+ {t('octopusNew')}</button>
+        </div>
+        <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{counts[key]}</span></button>)}</div>
+        {list.error && <p role="alert">{list.error}</p>}{adapters.error && <p role="alert">{adapters.error}</p>}
+        {!groups.length && query && <p className="oct-no-matches">{t('octopusNoMatches')}</p>}
+        {groups.map(group => {
+          const fullGroup = allGroups.find(item => item.key === group.key) ?? group;
+          const expanded = query.trim() ? true : !(collapsed[group.key] ?? !(group.runs.some(run => run.runId === selected) || group.liveCount > 0 || recentGroups.has(group.key)));
+          const status = group.liveCount ? 'live' : group.pendingMergeCount ? 'pending' : group.hasUnread ? 'unread' : '';
+          return <section className="oct-group" key={group.key}>
+            <div className="oct-group-header">
+              <button type="button" className="oct-group-toggle" aria-expanded={expanded} onClick={() => setCollapsed(prev => ({ ...prev, [group.key]: expanded }))}>
+                <span className="oct-chevron" data-expanded={expanded}><WorkbenchIcon name="chevron"/></span><WorkbenchIcon name="session"/><span className="oct-group-title" title={group.title}>{group.title}</span><span className="oct-group-count">{group.totalCount}</span>{!expanded && status && <span className="oct-group-status" data-status={status}/>}</button>
+              {fullGroup.settledDeletableIds.length > 0 && <button type="button" className="oct-group-clear oct-icon-button oct-icon-danger" aria-label={t('octopusClearSettled')} title={t('octopusClearSettled')} onClick={() => requestDelete({ kind: 'group', group: fullGroup })}><WorkbenchIcon name="trash"/></button>}
             </div>
-            {list.error && <p role="alert">{list.error}</p>}
-            {adapters.error && <p role="alert">{adapters.error}</p>}
-            {runs.map((run) => (
-              <button
-                className="oct-run"
-                key={run.runId}
-                aria-pressed={run.runId === selected}
-                onClick={() => openWorkbench('tasks', run.runId)}
-              >
-                <small className="oct-phase" data-phase={run.phase}><span aria-hidden="true" />{phaseLabel(run.phase, t)}</small>
-                <strong>{run.description}</strong>
-                <span>{[run.agentLabel, run.model].filter(Boolean).join(' · ')}</span>
-                <small>
-                  {executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : undefined), t)}
-                </small>
-              </button>
-            ))}
-          </aside>
-          {selected ? (
-            <LocalAgentSessionInner workbench key={selected} runId={selected} t={t} />
-          ) : (
-            <p className="oct-empty">{t('octopusEmpty')}</p>
-          )}
-        </div>
-      ) : null}
-      <div className="oct-page" hidden={activeTab === 'tasks'}>
-        <div className="oct-page-inner">
-          {renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}
-          {agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}
-        </div>
-      </div>
-    </main>
-  );
+            {expanded && <div className="oct-group-runs">{group.runs.map(run => {
+              const tooltip = [run.description, [run.agentLabel, run.model, run.effort].filter(Boolean).join(' · '), executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t), formatRunDuration(run.durationMs ?? ((run.finishedAt ?? now) - run.startedAt)), run.worktree?.branch].filter(Boolean).join('\n');
+              return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
+                <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
+                  <span className="oct-run-dot" data-phase={run.phase} data-unread={unread.unreadIds.has(run.runId)} aria-label={phaseLabel(run.phase, t)}/><span className="oct-run-title">{run.description}</span>
+                  <span className="oct-run-rest">{run.worktree?.status === 'active' && <span className="oct-branch-icon"><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
+                </button>
+                <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>
+              </div>;
+            })}</div>}
+          </section>;
+        })}
+      </aside>
+      {selected ? <LocalAgentSessionInner workbench key={selected} runId={selected} t={t} parentSessionTitle={selectedGroup?.title} onRequestDelete={run => requestDelete({ kind: 'run', run })}/> : <p className="oct-empty">{t('octopusEmpty')}</p>}
+    </div> : null}
+    <div className="oct-page" hidden={activeTab === 'tasks'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
+    {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}
+    {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
+      <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>
+      {target.kind === 'run' && targetRun ? <><p>{t('octopusDeleteDescription')}</p><p className="oct-delete-title"><strong>{targetRun.description}</strong><br/><span>{[targetRun.agentLabel, targetRun.model, targetRun.effort].filter(Boolean).join(' · ')}</span></p>{isLocalAgentRunLive(targetRun.phase) && <p className="oct-delete-warning">{t('octopusDeleteLive')}</p>}{targetRun.worktree?.status === 'active' && <><code className="oct-branch-pill"><WorkbenchIcon name="branch"/>{targetRun.worktree.branch}</code><label className="oct-discard-option"><input type="checkbox" checked={discardBranch === targetRun.worktree.branch} disabled={deleting} onChange={event => setDiscardBranch(event.currentTarget.checked ? targetRun.worktree!.branch : '')}/>{t('octopusDiscardWithDelete')}</label></>}</> : target.kind === 'group' && <p>{t('octopusClearDescription', { title: target.group.title, count: target.group.settledDeletableIds.length })}</p>}
+      {deleteError && <p role="alert">{deleteError}</p>}<div className="oct-modal-actions"><button type="button" disabled={deleting} onClick={closeDelete}>{t('localAgentsWorktreeCancel')}</button><button type="button" className="oct-danger" disabled={deleting} onClick={event => { event.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus(); void confirmDelete(); }}>{deleting ? t('octopusDeleting') : t('octopusDeleteAction')}</button></div>
+    </WorkbenchModal>}
+  </main>;
 }

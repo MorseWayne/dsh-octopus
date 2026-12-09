@@ -1,4 +1,5 @@
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
+import type { WorkbenchSessions } from './workbench-grouping.ts';
 import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
 import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
@@ -184,6 +185,20 @@ export function apply(ctx: Context): void {
     for (const listener of readerListeners) listener();
   };
   const optional = ctx as unknown as { inject(keys: string[], callback: (child: Context) => void): void };
+  type SessionSnapshot = { ids: string[]; byId: WorkbenchSessions };
+  type SessionList = { getSnapshot(): SessionSnapshot; subscribe(listener: () => void): () => void };
+  let sessionList: SessionList | undefined;
+  const sessionListeners = new Set<() => void>();
+  const notifySessions = () => { for (const listener of sessionListeners) listener(); };
+  const subscribeSessions = (listener: () => void) => { sessionListeners.add(listener); return () => { sessionListeners.delete(listener); }; };
+  optional.inject(['sessions'], child => {
+    const list = (child as unknown as { sessions?: { list?: SessionList } }).sessions?.list;
+    if (!list || typeof list.getSnapshot !== 'function' || typeof list.subscribe !== 'function') return;
+    sessionList = list;
+    const unsubscribe = list.subscribe(notifySessions);
+    notifySessions();
+    child.effect(() => () => { unsubscribe(); if (sessionList === list) sessionList = undefined; notifySessions(); }, 'octopus: sessions');
+  });
   optional.inject(['remote.pluginManager'], child => {
     setReader((child as unknown as ClientServices).remote.pluginManager);
     child.effect(() => () => setReader(undefined), 'team-router: release diagnostics reader');
@@ -711,11 +726,13 @@ export function apply(ctx: Context): void {
   const t = client.locale.bind(NS);
   const layout = client.get?.('layout') ?? (Object.hasOwn(client, 'layout') ? client.layout : undefined);
   const hasLayout = typeof layout?.selectPanel === 'function';
-  function WorkbenchSurface({ launcher = false }: { launcher?: boolean }) {
+  function WorkbenchSurface({ launcher = false, useSessions }: { launcher?: boolean; useSessions?: (selector: (snapshot: SessionSnapshot) => SessionSnapshot) => SessionSnapshot | undefined }) {
     const snapshot = React.useSyncExternalStore(subscribeForm, readForm, readForm);
+    const liveSessions = React.useSyncExternalStore(subscribeSessions, () => sessionList?.getSnapshot(), () => undefined);
+    const slotSessions = useSessions?.(snapshot => snapshot);
     const config = React.useMemo(() => routingFormConfig(snapshot.value ?? {}), [snapshot.value]);
     return launcher ? <WorkbenchLauncher config={config} t={t} editor={<Editor t={t}/>}/> :
-      <OctopusWorkbench config={config} t={t} renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator}/>}/>;
+      <OctopusWorkbench config={config} t={t} sessionsById={(liveSessions ?? slotSessions)?.byId} renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator}/>}/>;
   }
   if (hasLayout) {
     ctx.effect(() => bindOctopusLayout(layout!), 'octopus: navigation');

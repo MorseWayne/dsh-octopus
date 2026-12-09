@@ -14,4 +14,5 @@ export declare function bindOctopusLayout(service: OctopusLayout): () => void;
 export declare function hasWorkbench(): boolean;
 export declare function backToChat(): void;
 export declare function openWorkbench(tab?: OctopusTab, runId?: string): void;
+export declare function selectWorkbenchRun(runId?: string): void;
 export {};

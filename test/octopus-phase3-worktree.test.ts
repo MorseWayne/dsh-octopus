@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -70,8 +70,12 @@ test('named accounts resume in their managed worktree with per-turn approval and
     return { argv: argv.includes('--settings') ? [launcher, '--tmpfs', '/tmp', '--', ...argv] : argv, enforcement: 'full' };
   } });
   let parentMode = 'workspace-write';
+  const common = join(repo, '.git');
+  let parentRoots: string[] = [];
+  let childRoots = [common];
   h.ctx.provide('sandboxPolicy', { resolve: ({ session }: {session: {id: string; header: {cwd: string; parentSession?: string}}}) => ({
     sessionId: session.id, workspaceRoot: session.header.parentSession ? session.header.cwd : repo, mode: session.header.parentSession ? 'workspace-write' : parentMode,
+    additionalWritableRoots: session.header.parentSession ? childRoots : parentRoots,
   }) });
   h.ctx.provide('approval', { overrideOf: () => 'never' });
   h.ctx.provide('permissionPresets', { current: () => 'custom' });
@@ -116,24 +120,88 @@ test('named accounts resume in their managed worktree with per-turn approval and
       const worktree = first.worktree.path;
       const engine = runtime.agyEngine;
       assert.ok(engine.active && engine.delegation);
-      for (const change of ['child-policy', 'cwd-replacement'] as const) {
+      const delegate = (prompt: string, options?: Parameters<NonNullable<typeof engine.delegation>['runWorktree']>[1]) =>
+        engine.delegation!.runWorktree({ parent: root, cwd: worktree, inWorktree: true, model,
+          accountId: id, signal: AbortSignal.timeout(5_000), prompt }, options);
+      const sharedDir = join(h.directory, 'shared');
+      const alias = join(h.directory, 'shared-alias');
+      const absent = join(h.directory, 'absent');
+      const unknown = join(h.directory, 'unknown');
+      mkdirSync(sharedDir);
+      mkdirSync(unknown);
+      symlinkSync(sharedDir, alias);
+      parentRoots = [sharedDir, absent];
+      childRoots = [sharedDir, common];
+      assert.equal((await delegate('check inherited roots')).text, 'acct-b/gemini-pro/child');
+      childRoots = [alias, absent, common];
+      assert.equal((await delegate('check canonical and absent inherited roots')).text, 'acct-b/gemini-pro/child');
+      rmSync(alias);
+      symlinkSync(unknown, alias);
+      await assert.rejects(delegate('check redirected root'), /Confined child authority unavailable/);
+      // Make the path absent at delegation start, then give that same string a physical target.
+      childRoots = [absent];
+      let materialized = false;
+      await assert.rejects(delegate('hold until cancelled', {
+        onUpdate(update) {
+          if (update.sessionUpdate !== 'agent_thought_chunk') return;
+          symlinkSync(unknown, absent);
+          materialized = true;
+        },
+      }), { name: 'AbortError' });
+      assert.ok(materialized);
+      parentRoots = [];
+      childRoots = [unknown];
+      await assert.rejects(delegate('check unknown root'), /Confined child authority unavailable/);
+
+      const gitFile = join(worktree, '.git');
+      const genuine = readFileSync(gitFile, 'utf8');
+      const forgedAdmin = join(unknown, 'worktrees', 'forged');
+      mkdirSync(forgedAdmin, { recursive: true });
+      mkdirSync(join(unknown, 'objects'));
+      mkdirSync(join(unknown, 'refs'));
+      writeFileSync(join(unknown, 'HEAD'), 'ref: refs/heads/main\n');
+      writeFileSync(join(forgedAdmin, 'commondir'), '../..\n');
+      try {
+        writeFileSync(gitFile, `gitdir: ${forgedAdmin}\n`);
+        await assert.rejects(delegate('check forged pointer without backlink'), /Confined child authority unavailable/);
+        writeFileSync(join(forgedAdmin, 'gitdir'), join(repo, '.git') + '\n');
+        await assert.rejects(delegate('check forged pointer with wrong backlink'), /Confined child authority unavailable/);
+      } finally {
+        writeFileSync(gitFile, genuine);
+      }
+
+      childRoots = [];
+      let injected = false;
+      const asyncGit = await delegate('check asynchronous roots', {
+        onUpdate(update) {
+          if (update.sessionUpdate !== 'agent_thought_chunk') return;
+          childRoots = [common];
+          injected = true;
+        },
+      });
+      assert.ok(injected);
+      assert.equal(asyncGit.text, 'acct-b/gemini-pro/child');
+      for (const change of ['unknown-root', 'child-mode', 'child-approval', 'cwd-replacement'] as const) {
+        childRoots = [common];
         let changed = false;
-        const interrupted = engine.delegation.runWorktree({ parent: root, cwd: worktree, inWorktree: true, model,
-          accountId: id, signal: AbortSignal.timeout(5_000), prompt: 'hold until cancelled' }, {
+        const interrupted = delegate('hold until cancelled', {
           onUpdate(update) {
             if (changed || update.sessionUpdate !== 'agent_thought_chunk') return;
             changed = true;
-            if (change === 'child-policy') {
+            if (change === 'unknown-root') {
+              childRoots = [common, unknown];
+            } else if (change === 'child-mode' || change === 'child-approval') {
               const child = h.created.at(-1)!;
               assert.equal(child.session.header.parentSession, root.session.id);
-              child.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
+              if (change === 'child-mode') child.session.append('sandbox/mode', { mode: 'danger-full-access', source: 'fixture' });
+              else child.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
             } else {
               renameSync(worktree, worktree + '.old');
               mkdirSync(worktree);
             }
           },
         });
-        await assert.rejects(interrupted, /abort|stopped/i);
+        await assert.rejects(interrupted, { name: 'AbortError' });
         assert.equal(changed, true);
         assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === id)?.activeLeases, 0);
       }
@@ -225,11 +293,18 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   await mount('dsh-subprocess-local');
   await mount('dsh-sandbox-local');
   await mount('dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: repo });
+  await mount('dsh-sandbox-policy-git', {}, true);
   await mount('dsh-bash-sandbox');
   await mount('dsh-user-approval', { policy: 'ask' });
   await mount('dsh-permission-presets');
   let engine!: ReturnType<typeof createAgyAcpEngine>;
-  fibers.push(await ctx.plugin({ inject: ['agents', 'tools'], apply(scope: Context) { engine = createAgyAcpEngine(scope, cfg.agyAcp, cfg.stateDir); } }));
+  let childId: string | undefined;
+  fibers.push(await ctx.plugin({ inject: ['agents', 'tools'], apply(scope: Context) {
+    engine = createAgyAcpEngine(scope, cfg.agyAcp, cfg.stateDir);
+    scope.on('agent/created', ({ agent }) => {
+      if (agent.session.header.parentSession) childId = agent.session.id;
+    });
+  } }));
   assert.ok(engine.active && engine.delegation);
   const root = await ctx.agents.create({ sessionId: host('dsh-session').SessionId('kernel-parent'), meta: { cwd: repo },
     agentOptions: { provider: 'offline', model: 'strong' } });
@@ -238,15 +313,21 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
     const policy = engine.pool.policy(parent.session.id);
     assert.equal(policy.mode, 'workspace-write');
     const prepared = await ctx.sandbox.confine([peer, '--version'], policy);
-    assert.equal(basename(prepared.argv[0]), 'bwrap', 'Host must select real bwrap for this contract');
     const result = await engine.delegation.runWorktree({ parent, inWorktree: true, cwd: wt.path, model: 'gemini-pro',
-      accountId: 'acct-b', prompt: 'phase3 kernel ' + repo, signal: AbortSignal.timeout(30_000) });
+      accountId: 'acct-b', prompt: 'phase3 kernel ' + repo, signal: AbortSignal.timeout(30_000) }, {
+      validate() {
+        assert.ok(childId);
+        assert.ok(engine.pool.policy(childId).additionalWritableRoots?.includes(join(repo, '.git')));
+        assert.equal(basename(prepared.argv[0]), 'bwrap', 'Host must select real bwrap for this contract');
+      },
+    });
     const outcomes = result.text.split(',');
     assert.deepEqual(outcomes.slice(0, 2), ['ok', 'ok']);
-    assert.equal(outcomes.length, 7);
+    assert.equal(outcomes.length, 8);
     for (const outcome of outcomes.slice(2)) assert.match(outcome, /^(EROFS|EACCES)$/);
     assert.equal(readFileSync(join(wt.path, 'two'), 'utf8'), 'probe');
     assert.equal(readFileSync(join(dir, 'acct-b', '.gemini', 'antigravity-cli', 'conversations', 'kernel-check'), 'utf8'), 'probe');
+    assert.equal(existsSync(join(repo, '.git', 'octopus-kernel-check')), false);
     assert.equal(await git(repo, 'status', '--porcelain'), '');
   } finally { await root.dispose(); }
 });

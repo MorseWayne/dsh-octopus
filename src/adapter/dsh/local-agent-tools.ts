@@ -1,4 +1,5 @@
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
+import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -25,6 +26,8 @@ import {
 import {
   DELEGATED_APPROVAL_POLICIES,
   isDelegatedApprovalPolicy,
+  chooseAccount,
+  type LocalAgentSelectionMode,
   routeSummary,
   formatLocalAgentLabel,
   effectiveHostCapabilitiesConfig,
@@ -351,6 +354,34 @@ export class LocalAgentTools {
         allowWrite: inWorktree || effectiveLocalAgentWritePolicy(current) === 'workspace-write',
         reviewEnabled: current.agyPermissionReview === true };
     } };
+  }
+
+  private async runFreshTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined,
+    status: LocalAgentStatus, chosen: Parameters<typeof routeSummary>[0], mode: LocalAgentSelectionMode,
+    pinned: boolean, route: { accountId?: string; routeSummary: string }, request: LocalAgentExecutionRequest) {
+    const triedAccounts = new Set<string>();
+    for (;;) {
+      request.signal.throwIfAborted();
+      try {
+        return await this.runTurn(runId, worktree, { ...request, ...route });
+      } catch (err) {
+        if (!(err instanceof UnsupportedModelError) || err.stage !== 'account-specific model selection'
+          || request.signal.aborted || request.resumeThreadId || pinned || err.accountId !== route.accountId) throw err;
+        triedAccounts.add(err.accountId);
+        this.discovery.invalidate();
+        const model = status.models.find(m => m.id === chosen.model);
+        const accounts = status.accounts?.filter(a => !triedAccounts.has(a.accountId));
+        if (!model || !accounts?.length) throw err;
+        const next = chooseAccount({ ...status, accounts }, model, status.manifest, undefined, chosen.effort, []);
+        if (!next?.accountId) throw err;
+        Object.assign(chosen, next);
+        route.accountId = next.accountId;
+        route.routeSummary = routeSummary(chosen, mode);
+        this.tracker.updateMeta(runId, { ...route });
+        this.tracker.upsertTranscript(runId, { id: `account-failover-${triedAccounts.size}`, kind: 'status',
+          at: Date.now(), tone: 'warning', title: `Model selection failed on ${err.accountId}. Retrying on ${next.accountId}.` });
+      }
+    }
   }
 
   private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest) {
@@ -851,6 +882,7 @@ export class LocalAgentTools {
     try {
       selection = selectLocalAgentTarget(localCfg, statuses, {
         agent: req.targetAgent, category: source.category,
+        ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
         priority: routing.preference ?? 'balanced',
         ...(req.model ? { requestedModel: req.model } : {}), ...(req.effort ? { requestedEffort: req.effort } : {}),
@@ -930,7 +962,8 @@ export class LocalAgentTools {
       runSignal.throwIfAborted();
       const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-        return await this.runTurn(newRunId, transferredWorktree, {
+        return await this.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection.explanation.chosen,
+          selectionMode, req.accountId !== undefined, route, {
           agent: req.targetAgent,
           ...(req.approvalPolicy ? { approvalPolicy: req.approvalPolicy } : {}),
           ...route,
@@ -1350,7 +1383,7 @@ export class LocalAgentTools {
       const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
         if (constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-        return await this.runTurn(runId, worktreeInfo, {
+        return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, accountId !== undefined, route, {
           approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
           agent: finalAgent,
           ...(constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
@@ -1451,6 +1484,39 @@ export class LocalAgentTools {
       resume: (runId, prompt, options) => this.resumeRunFromUi(runId, prompt, options),
       queue: (runId, req) => this.queueActionFromUi(runId, req),
       handoff: (runId, req) => this.handoffRunFromUi(runId, req),
+      delete: async (runId, options) => {
+        let run = this.tracker.get(runId, false);
+        if (!run) return { ok: false, status: 404, error: 'Run not found' };
+        if (options?.onlySettled && (isLocalAgentRunLive(run.phase) || run.worktree?.status === 'active'))
+          return { ok: false, status: 409, error: 'Run is active or has an unmerged worktree' };
+        if (isLocalAgentRunLive(run.phase)) {
+          // Cancellation signals the producer; wait for its terminal snapshot before
+          // removing its worktree or the record that makes it visible to the user.
+          const stopped = await new Promise<boolean>(resolve => {
+            let done = false;
+            const finish = (value: boolean) => { if (done) return; done = true; clearTimeout(timer); unsubscribe(); resolve(value); };
+            const check = () => { const current = this.tracker.get(runId, false); if (!current || !isLocalAgentRunLive(current.phase)) finish(true); };
+            const unsubscribe = this.tracker.subscribe(change => { if (change.runId === runId) check(); });
+            const timer = setTimeout(() => finish(false), 10_000);
+            const outcome = this.tracker.cancel(runId, 'Deleted from UI');
+            check();
+            if (outcome !== 'requested' && !done) finish(false);
+          });
+          if (!stopped) return { ok: false, status: 409, error: 'Could not stop the running agent; the task was preserved' };
+          run = this.tracker.get(runId, false);
+          if (!run) return { ok: false, status: 404, error: 'Run not found' };
+          if (isLocalAgentRunLive(run.phase)) return { ok: false, status: 409, error: 'The task resumed; deletion was cancelled' };
+        }
+        if (options?.discardWorktree === true && run.worktree?.status === 'active') {
+          try {
+            await discardLocalAgentWorktree(run.worktree);
+          } catch (err) {
+            return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+        this.tracker.delete(runId);
+        return { ok: true, runId };
+      },
       diff: async (runId) => {
         const run = this.tracker.get(runId, false);
         if (!run) return { ok: false, status: 404, error: 'Run not found' };

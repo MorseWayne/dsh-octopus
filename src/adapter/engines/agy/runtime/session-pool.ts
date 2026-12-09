@@ -97,14 +97,17 @@ export class EgressCheckError extends Error {
 export class UnsupportedModelError extends Error {
   readonly accountId: string
   readonly model: string
+  readonly stage?: string
   constructor(
     accountId: string,
     model: string,
     message = `ACP account ${accountId} did not advertise model ${model}`,
+    stage?: string,
   ) {
     super(message)
     this.accountId = accountId
     this.model = model
+    if (stage) this.stage = stage
     this.name = 'UnsupportedModelError'
   }
 }
@@ -338,6 +341,21 @@ export class AcpSessionPool extends EventEmitter {
     if (!entry) return false
     if (entry.unsupportedModels?.has(model)) return true
     return Boolean(entry.complete && !entry.catalog.routes.has(model))
+  }
+
+  getAccountCatalogSnapshot(accountId: string) {
+    const entry = this.accountCatalogs.get(accountId)
+    if (!entry) return undefined
+    const models = entry.catalog.models.map(m => m.value)
+    const modelEfforts: Record<string, string[]> = Object.create(null)
+    for (const model of models) {
+      const route = entry.catalog.routes.get(model)
+      const observed = entry.observedEfforts?.get(model)
+      if (route?.kind === 'legacy') modelEfforts[model] = []
+      else if (route?.effort) modelEfforts[model] = [route.effort]
+      else if (observed) modelEfforts[model] = [...observed].sort()
+    }
+    return { models, complete: Boolean(entry.complete), unsupportedModels: [...(entry.unsupportedModels ?? [])], modelEfforts }
   }
 
   private accountEffortSupport(accountId: string, model: string, effort: string): boolean | undefined {
@@ -1687,8 +1705,10 @@ export class AcpSessionPool extends EventEmitter {
       }
       if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
       const detail = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240)
-      this.deps.log?.(`Confined ACP delegation failed during ${stage}${detail ? `: ${detail}` : ''}`)
-      throw new Error(detail ? `Confined ACP delegation failed during ${stage}: ${detail}` : `Confined ACP delegation failed during ${stage}`)
+      const message = `Confined ACP delegation failed during ${stage}${detail ? `: ${detail}` : ''}`
+      this.deps.log?.(message)
+      if (err instanceof UnsupportedModelError) throw new UnsupportedModelError(err.accountId, err.model, message, stage)
+      throw new Error(message)
     } finally {
       stop[Symbol.dispose]()
       client?.dispose()

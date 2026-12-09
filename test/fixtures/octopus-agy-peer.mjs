@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout } from 'node:timers/promises';
 
 const legacy = basename(process.argv[1]) === 'cli-only.mjs';
 const account = legacy ? 'host-cli' : basename(process.env.HOME);
@@ -17,7 +18,7 @@ if (process.argv.includes('--version')) {
   process.exit(0);
 }
 if (process.argv.includes('/usage')) {
-  const groups = ['Gemini Models', 'Claude Models'].map((name, i) => ({
+  const groups = ['Gemini Models', 'Claude Models', 'GPT Models'].map((name, i) => ({
     name, buckets: ['5h', 'weekly'].map((window, j) => ({ window, remaining_fraction:
       i === j && (account === 'acct-a') === (i === 0) ? 0 : 1 })),
   }));
@@ -40,7 +41,9 @@ let servers;
 const selector = (id, value, options) => ({ id, category: id, type: 'select', currentValue: value,
   options: options.map(v => ({ name: v, value: v })) });
 const startupMode = process.env.OCTOPUS_MOCK_STARTUP_MODE ?? settings.agentMode ?? 'default';
-const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus']),
+const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus',
+  ...(account === 'acct-b' ? ['gpt-exclusive'] : []),
+  ...(!strict || account === 'acct-b' ? ['gpt-stale'] : [])]),
   selector('mode', startupMode, ['default', 'plan', 'auto']), selector('thought_level', 'high', ['high'])];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 let pending;
@@ -84,7 +87,10 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
           sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Replay of previous turn' } } } });
       }
     }
-    send({ id, result: { sessionId: sid, configOptions: selectors } });
+    send({ id, result: { sessionId: sid, configOptions: selectors, models: {
+      currentModelId: selectors[0].currentValue,
+      availableModels: selectors[0].options.map(({ value, name }) => ({ modelId: value, name })),
+    } } });
   } else if (method === 'session/set_config_option') {
     if (params.configId === 'mode' && process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE === '1') {
       send({ id, result: { configOptions: selectors } });
@@ -101,7 +107,8 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
       const file = join(process.cwd(), turn === 'first' ? 'one' : 'two');
       if (turn === 'kernel') {
         const attempts = [file, join(homeStore, 'conversations', 'kernel-check'), join(homeStore, 'antigravity-oauth-token'),
-          join(homeStore, 'installation_id'), join(homeStore, 'bin', 'fixture'), join(homeStore, 'updater', 'fixture'), join(parent, 'tracked')];
+          join(homeStore, 'installation_id'), join(homeStore, 'bin', 'fixture'), join(homeStore, 'updater', 'fixture'),
+          join(parent, 'tracked'), join(parent, '.git', 'octopus-kernel-check')];
         const outcomes = attempts.map(path => {
           try { writeFileSync(path, 'probe'); return 'ok'; } catch (err) { return err.code; }
         });
@@ -145,6 +152,11 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
       send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk',
         content: { type: 'text', text: 'waiting' } } } });
       continue;
+    }
+    if (params.prompt[0].text === 'check asynchronous roots') {
+      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'waiting' } } } });
+      await setTimeout(250);
     }
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: [account, selectors[0].currentValue, strict ? 'child' : 'primary'].join('/') } } } });

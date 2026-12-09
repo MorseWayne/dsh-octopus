@@ -24,7 +24,8 @@ export declare class EgressCheckError extends Error {
 export declare class UnsupportedModelError extends Error {
     readonly accountId: string;
     readonly model: string;
-    constructor(accountId: string, model: string, message?: string);
+    readonly stage?: string;
+    constructor(accountId: string, model: string, message?: string, stage?: string);
 }
 export interface ManagedAcpSession {
     models: AcpModelOption[];
@@ -162,6 +163,12 @@ export declare class AcpSessionPool extends EventEmitter {
     private findActiveGeoBlockedError;
     private recordUnsupportedModel;
     private isAccountModelKnownUnsupported;
+    getAccountCatalogSnapshot(accountId: string): {
+        models: string[];
+        complete: boolean;
+        unsupportedModels: string[];
+        modelEfforts: Record<string, string[]>;
+    } | undefined;
     private accountEffortSupport;
     private excludeUnsupportedAccounts;
     private acquireAccountLease;

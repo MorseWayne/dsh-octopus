@@ -24,6 +24,16 @@ export declare function fetchLocalAgentRunDetail(runId: string, signal?: AbortSi
     error?: string;
 }>;
 export declare function cancelLocalAgentRun(runId: string, turn: number): Promise<boolean>;
+export declare function deleteLocalAgentRun(runId: string, options?: {
+    discardWorktree?: boolean;
+    onlySettled?: boolean;
+}): Promise<{
+    ok: true;
+    runId: string;
+} | {
+    ok: false;
+    error: string;
+}>;
 export declare function resumeLocalAgentRun(runId: string, prompt: string, options?: {
     model?: string;
     effort?: string;
@@ -105,6 +115,16 @@ export declare function useLocalAgentRuns(sessionId?: string): {
     error?: string;
     refresh: () => void;
     cancelRun: (runId: string, turn: number) => Promise<boolean>;
+    deleteRun: (runId: string, options?: {
+        discardWorktree?: boolean;
+        onlySettled?: boolean;
+    }) => Promise<{
+        ok: true;
+        runId: string;
+    } | {
+        ok: false;
+        error: string;
+    }>;
 };
 export interface LocalAgentRunDetailState {
     run?: LocalAgentRunSnapshot;

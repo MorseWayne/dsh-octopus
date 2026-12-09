@@ -48,6 +48,7 @@ export declare class LocalAgentTools {
     });
     listShareableHostTools(preferredOwner?: Agent): HostToolCatalogItem[];
     private agyTerminalOptions;
+    private runFreshTurn;
     private runTurn;
     private resolveCodexFastOptions;
     private withTurnCapabilityBridge;

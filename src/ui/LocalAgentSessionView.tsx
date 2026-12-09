@@ -695,10 +695,14 @@ const SESSION_VIEW_STYLES = `
   background: var(--dsw-alias-bg-surface, transparent);
 }
 .dtr-sv-composer-row {
-  display: flex;
-  align-items: flex-end;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
   gap: 8px;
 }
+.dtr-sv-composer-row .dtr-sv-textarea { grid-column: 1 / -1; width: 100%; box-sizing: border-box; }
+.dtr-sv-composer-row .dtr-sv-composer-controls { grid-column: 1; min-width: 0; }
+.dtr-sv-composer-row .dtr-sv-composer-actions { grid-column: 2; }
 .dtr-sv-textarea {
   flex: 1 1 auto;
   min-width: 0;
@@ -725,6 +729,10 @@ function dotStateForRun(phase?: LocalAgentRunSnapshot['phase']): 'ongoing' | 'do
   if (phase === 'completed') return 'done';
   if (phase === 'killed') return 'warning';
   return 'error';
+}
+
+function SendArrow() {
+  return <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>;
 }
 
 function ChevronSvg({ open }: { open: boolean }) {
@@ -1293,13 +1301,14 @@ function WorktreePanel({
             const fileButton = (file: typeof files[number], compactName = false) => {
               const noteCount = annotations.filter(a => a.file === file.path).length;
               const slash = file.path.lastIndexOf('/');
-              const label = compactName && slash >= 0 ? file.path.slice(slash + 1) : file.path;
+              const filename = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+              const directory = !compactName && slash >= 0 ? file.path.slice(0, slash) : '';
               return <button key={file.path} type="button" className="dtr-sv-diff-file-chip" title={file.path}
                 data-active={selectedFile === file.path ? '1' : '0'}
                 onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}>
-                <strong>[{file.status[0]?.toUpperCase()}]</strong> {label}{' '}
-                {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
-                {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+                <span className="dtr-sv-file-status" data-status={file.status}>{file.status[0]?.toUpperCase()}</span>
+                <span className="dtr-sv-file-name"><strong>{filename}</strong>{directory && <span className="dtr-sv-file-dir"> {directory}</span>}</span>
+                <span className="dtr-sv-file-counts">{file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}{file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}</span>
                 {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
               </button>;
             };
@@ -1442,7 +1451,7 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
   return <LocalAgentSessionInner key={runId} runId={runId} t={t} />;
 }
 
-export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId: string; t: Translate; workbench?: boolean }) {
+export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestDelete, parentSessionTitle }: { runId: string; t: Translate; workbench?: boolean; onRequestDelete?: (run: LocalAgentRunSnapshot) => void; parentSessionTitle?: string | undefined }) {
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
@@ -1465,6 +1474,9 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
   const [diffOpen, setDiffOpen] = React.useState(workbench);
   const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
   const [worktreeDiff, setWorktreeDiff] = React.useState<LocalAgentDiffResponse | null>(null);
+  const [inspectorChoice, setInspectorChoice] = React.useState<boolean | null>(null);
+  const inspectorOpen = inspectorChoice ?? (run?.worktree?.status === 'active');
+  React.useEffect(() => { setInspectorChoice(null); }, [runId]);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const pinnedRef = React.useRef(true);
 
@@ -1716,12 +1728,27 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
                 {stopping ? t('localAgentsStopping') : t('localAgentsStop')}
               </button>
             )}
+            {workbench && <button type="button" className="dtr-sv-btn oct-inspector-toggle" aria-expanded={inspectorOpen} onClick={() => setInspectorChoice(!inspectorOpen)}>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></svg>
+              {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}
+            </button>}
             <button type="button" className="dtr-sv-btn" onClick={refresh}>
               {t('localAgentsRefresh')}
             </button>
+            {workbench && onRequestDelete && <button type="button" className="dtr-sv-btn oct-header-delete" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={() => onRequestDelete(run)}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></svg></button>}
           </div>
         </div>
-        <div className="dtr-sv-meta">
+        {workbench ? <div className="dtr-sv-meta oct-session-meta">
+          <span>{[phaseLabel(run.phase, t), agentName, run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '', run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</span>
+          <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray">
+            {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
+            {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
+            {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
+            {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
+            {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
+            {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
+          </div></details>
+        </div> : <div className="dtr-sv-meta">
           <span>{phaseLabel(run.phase, t)} · {agentName}</span>
           {modelSpec && <span className="dtr-sv-pill">{modelSpec}</span>}
           <span className="dtr-sv-pill">{isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category}</span>
@@ -1738,11 +1765,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
           {run.review?.status === 'reviewed' && (
             <span>✓ {reviewVerdict}{run.review.reviewer ? ` (${run.review.reviewer})` : ''}</span>
           )}
-        </div>
-        {workbench && <details className="dtr-sv-evidence"><summary>{t('octopusEvidence')}</summary>
-          {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
-          <p>{[run.evidence?.writeBoundary, run.evidence?.approvalPolicy, run.evidence?.continuationMode ?? run.continuationMode, run.evidence?.resumedVia].filter(Boolean).map(value => executionLabel(value, t)).join(' · ')}{run.evidence?.changedFiles && ` · ${t('octopusFileCount', { count: run.evidence.changedFiles.length })}`}</p>
-        </details>}
+        </div>}
       </div>
 
       {handoffOpen && !live && (
@@ -1940,7 +1963,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
       </div>
 
       {showComposer ? (
-        <div className="dtr-sv-composer">
+        <div className="dtr-sv-composer-shell"><div className="dtr-sv-composer">
           {queuedPrompts.length > 0 && (
             <div className="dtr-sv-queue-strip">
               <div className="dtr-sv-queue-head">
@@ -1999,6 +2022,28 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
 
           {resumeError && <div className="dtr-sv-wt-msg" data-tone="error">{resumeError}</div>}
 
+          <div className="dtr-sv-composer-row">
+            <textarea
+              className="dtr-sv-textarea"
+              rows={2}
+              value={draft}
+              disabled={sending || steering}
+              placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}
+              onChange={e => setDraft(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  if (live) {
+                    void handleSteerNow();
+                  } else {
+                    void handleSendFollowUp();
+                  }
+                } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSendFollowUp();
+                }
+              }}
+            />
           {currentAgentModels.length > 0 && (
             <div className="dtr-sv-composer-controls">
               <select
@@ -2029,37 +2074,16 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
             </div>
           )}
 
-          <div className="dtr-sv-composer-row">
-            <textarea
-              className="dtr-sv-textarea"
-              rows={2}
-              value={draft}
-              disabled={sending || steering}
-              placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}
-              onChange={e => setDraft(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  if (live) {
-                    void handleSteerNow();
-                  } else {
-                    void handleSendFollowUp();
-                  }
-                } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void handleSendFollowUp();
-                }
-              }}
-            />
+            <div className="dtr-sv-composer-actions">{workbench && <span className="oct-enter-hint">Enter</span>}
             {live ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div className="dtr-sv-send-actions">
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
                   disabled={sending || steering || !draft.trim()}
                   onClick={() => { void handleSendFollowUp(); }}
                 >
-                  {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}
+                  {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}{workbench && <SendArrow/>}
                 </button>
                 <button
                   type="button"
@@ -2077,11 +2101,11 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
                 disabled={sending || !draft.trim()}
                 onClick={() => { void handleSendFollowUp(); }}
               >
-                {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}
+                {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}{workbench && <SendArrow/>}
               </button>
-            )}
+            )}</div>
           </div>
-        </div>
+        </div></div>
       ) : (
         <div className="dtr-sv-footer">
           <span>
@@ -2102,8 +2126,8 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
       )}
     </div>
   );
-  return workbench ? <div className="oct-session">
+  return workbench ? <div className="oct-session" data-inspector-open={inspectorOpen}>
     <section className="oct-control">{session}</section>
-    <aside className="oct-inspector"><h3>{t('octopusChanges')}</h3>{inspector}</aside>
+    <aside className="oct-inspector" hidden={!inspectorOpen}><div className="oct-inspector-head"><h3>{t('octopusChanges')}</h3><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={() => setInspectorChoice(false)}>×</button></div>{inspector}</aside>
   </div> : session;
 }

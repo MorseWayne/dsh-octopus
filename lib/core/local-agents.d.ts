@@ -1,4 +1,4 @@
-import { type AgentAccountStatus, type AgentCapabilityManifest, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 export * from './agent-adapter.ts';
 import { type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
@@ -196,6 +196,12 @@ export declare function findModelInAgent(status: LocalAgentStatus, modelQuery: s
     entry: LocalAgentModelEntry;
     impliedEffort?: string;
 } | undefined;
+type AccountChoice = {
+    accountId?: string;
+    quotaState: AgentQuotaHealth;
+};
+type Exclusion = RouteDecisionExplanation['excluded'][number];
+export declare function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined, pin: string | undefined, requestedEffort: string | undefined, excluded: Exclusion[]): AccountChoice | undefined;
 /**
  * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
  * 1. Explicit one-time request (requestedModel / requestedEffort)

@@ -4,6 +4,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts';
 import type { LocalAgentStatusResponse } from '../src/core/local-agents.ts';
+import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
+import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -175,6 +177,28 @@ for (const source of ['managed', 'host'] as const) test(`native host reuses ${so
   await assert.rejects(stopped, /abort|stopped/i);
   assert.deepEqual(events, ['thinking']);
   assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === 'acct-b')?.activeLeases, 0);
+  assert.deepEqual(agy.accounts.map(a => [a.modelsComplete, a.models?.includes('gpt-exclusive'), a.modelGroupQuotas?.gpt]),
+    [[true, false, 'ok'], [true, true, 'ok']]);
+  const direct = delegatedLease.mock.callCount();
+  assert.equal((await delegate('gpt-exclusive')).accountId, 'acct-b');
+  assert.deepEqual(delegatedLease.mock.calls.slice(direct).map(c => c.arguments[0]), ['acct-b']);
+
+  const invalidations = t.mock.method(runtime.localAgents.discovery, 'invalidate');
+  const beforeRetry = delegatedLease.mock.callCount();
+  const retried = await delegate('gpt-stale');
+  assert.deepEqual(delegatedLease.mock.calls.slice(beforeRetry).map(c => c.arguments[0]), ['acct-a', 'acct-b']);
+  assert.ok(invalidations.mock.callCount());
+  const snapshot = runtime.localAgents.tracker.get(retried.runId)!;
+  assert.equal(snapshot.accountId, 'acct-b');
+  assert.equal(snapshot.evidence?.accountId, 'acct-b');
+  assert.match(snapshot.routeSummary!, /account acct-b/);
+  assert.ok(snapshot.transcript?.some(item => item.title?.includes('Retrying on acct-b')));
+
+  engine.accounts.setModelRouting({ models: { 'claude-opus': { accountId: 'acct-b', fallback: 'strict' } } });
+  const strictStatus = await adapter.probe({ enabled: true });
+  assert.ok(strictStatus.accounts?.[0]?.unsupportedModels?.includes('claude-opus'));
+  assert.ok(!strictStatus.accounts?.[0]?.models?.includes('claude-opus'));
+  engine.accounts.setModelRouting(undefined);
   const beforeLimit = delegatedLease.mock.callCount();
   await assert.rejects(h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'rate limit this account' }));
   assert.deepEqual(delegatedLease.mock.calls.slice(beforeLimit).map(call => call.arguments[0]), ['acct-b']);
@@ -352,4 +376,31 @@ test('confined read-only AGY delegation accepts default mode, downgrades auto mo
     }),
     /Confined ACP delegation failed during session creation: ACP did not confirm a safe read-only startup mode \(auto\)/,
   );
+});
+
+test('embedded probe applies strict routes across observed and unprobed accounts', async () => {
+  const ids = ['acct-a', 'acct-b', 'unprobed'];
+  const engine = {
+    active: true, getConfig: () => ({ enabled: true }), resolveBin: () => peer,
+    accounts: { getAccountStates: () => ids.map(id => ({ id })),
+      getModelRouting: () => ({ models: { shared: { accountId: 'acct-b', fallback: 'strict' } } }) },
+    pool: {
+      getStatus: () => ({ models: ['shared', 'exclusive'].map(value => ({ value, name: value, efforts: [] })) }),
+      getAccountHealthSnapshots: () => ids.map(id => ({ id, label: id, authStatus: 'logged_in', enabled: true, families: {} })),
+      refreshAccountQuota: async () => {}, refreshModels: async () => {},
+      getAccountCatalogSnapshot: (id: string) => id === 'unprobed' ? undefined : {
+        models: id === 'acct-b' ? ['shared', 'exclusive'] : ['shared'], complete: true, unsupportedModels: [],
+        modelEfforts: id === 'acct-b' ? { exclusive: ['high'] } : {},
+      },
+    },
+  };
+  const status = await createEmbeddedAgyAdapter(engine as unknown as AgyAcpEngine).probe({ enabled: true });
+  const [a, b, unknown] = status.accounts!;
+  assert.deepEqual(a?.models, []);
+  assert.equal(a?.modelsComplete, true);
+  assert.deepEqual(a?.unsupportedModels, ['shared']);
+  assert.deepEqual(b?.models, ['shared', 'exclusive']);
+  assert.deepEqual(b?.modelEfforts, { exclusive: ['high'] });
+  assert.deepEqual(unknown?.unsupportedModels, ['shared']);
+  assert.ok(unknown && !('models' in unknown) && !('modelsComplete' in unknown) && !('modelEfforts' in unknown));
 });

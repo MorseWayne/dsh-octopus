@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
+import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { BUILTIN_AGENT_MANIFESTS, isValidAgentId, type AgentCapabilityManifest } from '../src/core/agent-adapter.ts';
@@ -153,4 +154,79 @@ test('registered tools execute a commandless adapter and retain route and accoun
   assert.equal('accountId' in auto, false);
   assert.equal(calls[2]?.agent, claude.id);
   assert.match(auto.routeSummary, /quota unknown/);
+});
+
+test('account catalogs distinguish unknown, unsupported and verified model and effort choices', () => {
+  const id = 'gemini-other';
+  const status: LocalAgentStatus = { id: multi.id, label: multi.label, enabled: true, available: true, probedAt: 1,
+    manifest: multi, models: [{ id, label: id, efforts: ['low', 'high'] }], accounts: [
+      { accountId: 'unknown', signedIn: true, preferred: true },
+      { accountId: 'absent', signedIn: true, models: [], modelsComplete: true },
+      { accountId: 'rejected', signedIn: true, models: [id], unsupportedModels: [id] },
+      { accountId: 'verified', signedIn: true, models: [id], modelEfforts: { [id]: ['low'] } },
+    ] };
+  const choose = (accountId?: string, requestedEffort?: string) =>
+    selectLocalAgentTarget(createDefaultLocalAgentsConfig(), [status], { ...request, agent: multi.id, requestedModel: id,
+      ...(accountId ? { accountId } : {}), ...(requestedEffort ? { requestedEffort } : {}) });
+  assert.equal(choose().accountId, 'verified');
+  assert.equal(choose().effort, 'low');
+  assert.equal(choose(undefined, 'high').accountId, 'unknown');
+  for (const account of ['absent', 'rejected']) assert.throws(() => choose(account),
+    e => e instanceof PreparationRefused && e.message.includes(`${account} does not advertise ${id}.`));
+  assert.throws(() => choose('verified', 'high'),
+    e => e instanceof PreparationRefused && e.message.includes('does not support effort "high"'));
+});
+
+test('fresh delegation retries only an unpinned pre-prompt rejection and records the final account', async t => {
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  await h.unloadRouter();
+  const { registry } = fixture();
+  const adapter = registry.get('agy');
+  const originalProbe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...await originalProbe(...args), accounts: [
+    { accountId: 'first', signedIn: true }, { accountId: 'next', signedIn: true },
+  ] });
+  const calls: string[] = [];
+  let stage = 'account-specific model selection';
+  adapter.executeTurn = async req => {
+    calls.push(req.accountId!);
+    if (req.accountId === 'first' || req.resumeThreadId) throw new UnsupportedModelError(req.accountId!, req.cliModel, 'selection rejected', stage);
+    return { response: 'done', threadId: 'thread', durationMs: 1 };
+  };
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), priority: 'local-first',
+    hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: registry });
+  await router.start();
+  t.after(() => router.stop());
+  const lead = await h.lead();
+  const delegate = (extra = {}) => h.tool<{ runId: string; accountId: string }>(lead, 'local_agent_delegate',
+    { category: 'deep', description: 'retry test', prompt: 'Inspect', model: 'unmeasured-agy', run_in_background: false, ...extra });
+  await router.localAgents.discovery.probeAll(cfg.localAgents);
+  const invalidations = t.mock.method(router.localAgents.discovery, 'invalidate');
+  const result = await delegate();
+  assert.deepEqual(calls.splice(0), ['first', 'next']);
+  assert.ok(invalidations.mock.callCount());
+  const run = router.localAgents.tracker.get(result.runId)!;
+  assert.equal(run.evidence?.accountId, 'next');
+  assert.equal(result.accountId, 'next');
+  assert.match(run.routeSummary!, /account next/);
+  const handoff = await router.localAgents.handoffRunFromUi(result.runId, { targetAgent: 'agy', model: 'unmeasured-agy' });
+  assert.ok(handoff.ok);
+  const tracker = router.localAgents.tracker;
+  if (!tracker.turnResult(handoff.runId, 1)) {
+    await new Promise<void>(resolve => {
+      const off = tracker.subscribe(() => { if (tracker.turnResult(handoff.runId, 1)) { off(); resolve(); } });
+    });
+  }
+  assert.deepEqual(calls.splice(0), ['first', 'next']);
+  assert.equal(tracker.get(handoff.runId)?.evidence?.accountId, 'next');
+  await assert.rejects(delegate({ accountId: 'first' }), /selection rejected/);
+  assert.deepEqual(calls.splice(0), ['first']);
+  await assert.rejects(delegate({ resume_run_id: result.runId }), /selection rejected/);
+  assert.deepEqual(calls.splice(0), ['next']);
+  stage = 'prompt execution';
+  await assert.rejects(delegate(), /selection rejected/);
+  assert.deepEqual(calls, ['first']);
 });

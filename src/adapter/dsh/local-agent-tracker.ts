@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   LOCAL_AGENT_CANCEL_PATH,
+  LOCAL_AGENT_DELETE_PATH,
   LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, octopusRunPath,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_DIFF_PATH,
@@ -113,6 +114,7 @@ export interface LocalAgentQueueRequest {
 }
 
 export interface LocalAgentHandoffRequest {
+  accountId?: string;
   targetAgent: LocalAgentId;
   model?: string;
   effort?: string;
@@ -122,6 +124,7 @@ export interface LocalAgentHandoffRequest {
 }
 
 export interface LocalAgentRouteActions {
+  delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   preview?: (req: LocalAgentPreviewRequest) => Promise<{ ok: true; selection: LocalAgentPreviewSelection } | { ok: false; refused: true; error: string }>;
   resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
@@ -847,6 +850,19 @@ export class LocalAgentRunTracker {
     return rec ? cloneSnapshot(rec, includeDetail) : undefined;
   }
 
+  delete(runId: string): boolean {
+    const rec = this.records.get(runId);
+    if (!rec) return false;
+    this.records.delete(runId);
+    const timer = this.pendingNotifyTimers.get(runId);
+    if (timer) clearTimeout(timer);
+    this.pendingNotifyTimers.delete(runId);
+    rec.history.discard();
+    this.emitChange({ type: 'delete', runId, ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}) }, true);
+    this.schedulePersist(true);
+    return true;
+  }
+
   list(sessionId?: string): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
@@ -1173,6 +1189,7 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const body = await request.json() as {
           runId?: unknown;
           targetAgent?: unknown;
+          accountId?: unknown;
           model?: unknown;
           effort?: unknown;
           prompt?: unknown;
@@ -1190,8 +1207,11 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const shareWorktree = body?.shareWorktree === true;
         if (body.approvalPolicy !== undefined && !isDelegatedApprovalPolicy(body.approvalPolicy))
           return Response.json({ ok: false, error: 'invalid_approval_policy' }, { status: 400, headers: noStore });
+        if (body.accountId !== undefined && (typeof body.accountId !== 'string' || !body.accountId.trim()))
+          return Response.json({ ok: false, error: 'invalid_account_id' }, { status: 400, headers: noStore });
         const result = await actions.handoff(runId, {
           targetAgent: body.targetAgent,
+          ...(body.accountId ? { accountId: body.accountId } : {}),
           ...(body.approvalPolicy ? { approvalPolicy: body.approvalPolicy } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
@@ -1257,6 +1277,33 @@ export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
         return Response.json(result, { headers: noStore });
       } catch {
         return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentDeleteRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_DELETE_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      const body = await request.json().catch(() => null) as { runId?: unknown; discardWorktree?: unknown; onlySettled?: unknown } | null;
+      if (request.signal.aborted || request.method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body))
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+      if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+      if (body.discardWorktree !== undefined && typeof body.discardWorktree !== 'boolean')
+        return Response.json({ ok: false, error: 'invalid_discard_worktree' }, { status: 400, headers: noStore });
+      if (body.onlySettled !== undefined && typeof body.onlySettled !== 'boolean')
+        return Response.json({ ok: false, error: 'invalid_only_settled' }, { status: 400, headers: noStore });
+      if (!actions.delete) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      try {
+        const result = await actions.delete(runId, { ...(typeof body.discardWorktree === 'boolean' ? { discardWorktree: body.discardWorktree } : {}), ...(typeof body.onlySettled === 'boolean' ? { onlySettled: body.onlySettled } : {}) });
+        return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
       }
     },
   };
@@ -1343,6 +1390,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.diff ? [localAgentDiffRoute(actions)] : []),
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
+      ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),
     ];
     const disposers = routes.flatMap(route => [route, { ...route, path: octopusRunPath(route.path) }])
       .map(route => connection.fetch!.register!(route));

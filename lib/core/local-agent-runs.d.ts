@@ -5,6 +5,7 @@ export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 export declare const LOCAL_AGENT_RUNS_PATH = "api/team-router/local-agents/runs";
 export declare const LOCAL_AGENT_STREAM_PATH = "api/team-router/local-agents/runs/stream";
 export declare const LOCAL_AGENT_CANCEL_PATH = "api/team-router/local-agents/runs/cancel";
+export declare const LOCAL_AGENT_DELETE_PATH = "api/team-router/local-agents/runs/delete";
 export declare const LOCAL_AGENT_RESUME_PATH = "api/team-router/local-agents/runs/resume";
 export declare const LOCAL_AGENT_DIFF_PATH = "api/team-router/local-agents/runs/diff";
 export declare const LOCAL_AGENT_MERGE_PATH = "api/team-router/local-agents/runs/merge";

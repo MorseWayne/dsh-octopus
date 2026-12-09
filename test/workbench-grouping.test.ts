@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../src/core/local-agent-runs.ts';
+import { groupWorkbenchRuns, matchesWorkbenchSearch, formatCompactRelativeTime } from '../src/ui/workbench-grouping.ts';
+
+const wt: LocalAgentWorktreeInfo = { path: '/wt', branch: 'feature/needle', baseBranch: 'main', baseCommit: 'abc', repoRoot: '/repo', status: 'active' };
+function run(id: string, more: Partial<LocalAgentRunSnapshot> = {}): LocalAgentRunSnapshot {
+  return { runId: id, background: false, category: 'code', description: id, readOnly: false, phase: 'completed', startedAt: 1, updatedAt: 2, events: [], canCancel: false, ...more };
+}
+
+test('groups sessions and directs, uses live titles and fallback paths, orders by live state and activity', () => {
+  const runs = [run('old', { sessionId: 'abcdef123', cwd: '/home/project/', finishedAt: 500 }),
+    run('direct', { finishedAt: 700 }), run('live-old', { sessionId: '123456789', phase: 'running', startedAt: 10, updatedAt: 20 }),
+    run('live-new', { sessionId: '123456789', phase: 'selecting', startedAt: 30, updatedAt: 31 }),
+    run('pending', { sessionId: '123456789', finishedAt: 40, worktree: wt }), run('settled', { sessionId: '123456789', finishedAt: 50 }),
+    run('without-path', { sessionId: 'fedcba987', finishedAt: 5 })];
+  const groups = groupWorkbenchRuns(runs, { '123456789': { title: 'Title', displayTitle: 'Live title' } }, { locale: 'en', unreadIds: new Set(['pending']) });
+  assert.deepEqual(groups.map(g => g.title), ['Live title', 'Direct workbench', 'project · abcdef', 'Session fedcba']);
+  assert.deepEqual(groups[0]!.runs.map(r => r.runId), ['live-new', 'live-old', 'settled', 'pending']);
+  assert.equal(groups[0]!.liveCount, 2); assert.equal(groups[0]!.pendingMergeCount, 1);
+  assert.deepEqual(groups[0]!.settledDeletableIds, ['settled']); assert.equal(groups[0]!.hasUnread, true);
+  assert.equal(groups[0]!.latestActivityAt, 50); assert.equal(groups[2]!.cwd, '/home/project/');
+  assert.equal(groupWorkbenchRuns([runs[1]!], undefined, { locale: 'zh' })[0]!.title, '工作台直派');
+  assert.equal(groupWorkbenchRuns([runs[6]!], undefined, { locale: 'zh' })[0]!.title, '会话 fedcba');
+  assert.equal(groupWorkbenchRuns([run('prefixed', { sessionId: 'session-1b2ad232-32b9', cwd: '/home/dsh-team-router' })], undefined, { locale: 'zh' })[0]!.title, 'dsh-team-router · 1b2ad2');
+});
+
+test('search finds task fields and parent title without mutating runs', () => {
+  const a = run('a', { sessionId: 's', agentLabel: 'Codex', model: 'Model-X', worktree: wt });
+  const b = run('b', { sessionId: 's', description: 'Another' });
+  for (const term of ['codex', 'model-x', 'code', 'feature/needle', 'a']) assert.equal(matchesWorkbenchSearch(a, 'Parent', term), true);
+  assert.deepEqual(groupWorkbenchRuns([a, b], { s: { title: 'Parent session' } }, { query: 'PARENT' })[0]!.runs.map(x => x.runId), ['a', 'b']);
+  assert.deepEqual(groupWorkbenchRuns([a, b], { s: { title: 'Parent' } }, { query: 'needle' })[0]!.runs.map(x => x.runId), ['a']);
+  assert.equal(groupWorkbenchRuns([a], undefined, { query: 'absent' }).length, 0);
+});
+
+test('relative times are concise and clamp future timestamps', () => {
+  const now = 1_000_000_000;
+  for (const [ms, en, zh] of [[-1, 'now', '刚刚'], [30_000, 'now', '刚刚'], [180_000, '3m', '3分钟'], [7_200_000, '2h', '2小时'], [259_200_000, '3d', '3天']] as const) {
+    assert.equal(formatCompactRelativeTime(now - ms, now, 'en'), en); assert.equal(formatCompactRelativeTime(now - ms, now, 'zh'), zh);
+  }
+});

@@ -115,6 +115,7 @@ test(
       'runs',
       'runs/stream',
       'runs/cancel',
+      'runs/delete',
       'runs/resume',
       'runs/handoff',
       'runs/queue',
@@ -442,9 +443,16 @@ test('shipped client registers native slots, navigates the global layout and ret
       }
       buttons.get('Workbench')!();
       const main = slots.get('main/octopus')!;
-      const tasksMarkup = renderToStaticMarkup(React.createElement(main, { t }));
+      let selectedSessions = false;
+      const tasksMarkup = renderToStaticMarkup(React.createElement(main, { t, useSessions: (selector: (snapshot: unknown) => unknown) => {
+        selectedSessions = true;
+        return selector({ ids: [], byId: {} });
+      } }));
+      assert.equal(selectedSessions, true);
       assert.match(tasksMarkup, /DSH Octopus/);
       assert.match(tasksMarkup, /aria-expanded="false"[^>]*>\+ New task/);
+      assert.match(tasksMarkup, /aria-label="Search tasks or sessions"/);
+      assert.doesNotMatch(tasksMarkup, /role="dialog"/);
       assert.doesNotMatch(tasksMarkup, /name="prompt"/);
       assert.match(tasksMarkup, /Ready to merge/);
       for (const label of ['Quick setup', 'Agents & accounts', 'Advanced routing']) {

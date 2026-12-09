@@ -3,6 +3,7 @@ import {
   octopusRunPath, LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_CANCEL_PATH,
+  LOCAL_AGENT_DELETE_PATH,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
@@ -211,6 +212,22 @@ export async function cancelLocalAgentRun(runId: string, turn: number): Promise<
     return Boolean(res?.ok);
   } catch {
     return false;
+  }
+}
+
+export async function deleteLocalAgentRun(runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }): Promise<{ ok: true; runId: string } | { ok: false; error: string }> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_DELETE_PATH, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ runId, ...options }),
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; runId?: string };
+    if (!res.ok || body.ok !== true) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    return { ok: true, runId: body.runId ?? runId };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
   }
 }
 
@@ -664,6 +681,7 @@ export function useLocalAgentRuns(sessionId?: string): {
   error?: string;
   refresh: () => void;
   cancelRun: (runId: string, turn: number) => Promise<boolean>;
+  deleteRun: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; error: string }>;
 } {
   const channel = React.useMemo(() => getListChannel(sessionId), [sessionId]);
   const snapshot = React.useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
@@ -673,6 +691,11 @@ export function useLocalAgentRuns(sessionId?: string): {
     if (ok) channel.refresh();
     return ok;
   }, [channel]);
+  const deleteRun = React.useCallback(async (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => {
+    const result = await deleteLocalAgentRun(runId, options);
+    if (result.ok) channel.refresh();
+    return result;
+  }, [channel]);
 
   return {
     runs: snapshot.runs,
@@ -680,6 +703,7 @@ export function useLocalAgentRuns(sessionId?: string): {
     ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
     refresh: channel.refresh,
     cancelRun,
+    deleteRun,
   };
 }
 

@@ -41,3 +41,8 @@ export function openWorkbench(tab: OctopusTab = 'tasks', runId?: string) {
   for (const listener of listeners) listener();
   layout.selectPanel('octopus');
 }
+
+export function selectWorkbenchRun(runId?: string) {
+  state = { activeTab: state.activeTab, ...(runId ? { selectedRunId: runId } : {}) };
+  for (const listener of listeners) listener();
+}

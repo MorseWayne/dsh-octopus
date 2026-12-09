@@ -1,12 +1,75 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, realpathSync, statSync, watch } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, watch } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isWithinRoots, policyKey, type SessionPolicy } from './permission-manager.ts'
 import type { AcpSessionPool, DelegatedTurnOptions } from './session-pool.ts'
 
 type Agent = NonNullable<ToolExecution['agent']>
+
+const POINTER_BYTES = 8192
+
+function readGitPointer(path: string): string | undefined {
+  const entry = lstatSync(path)
+  if (!entry.isFile() || entry.size > POINTER_BYTES) return
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const file = fstatSync(fd)
+    if (!file.isFile() || file.size > POINTER_BYTES) return
+    const buffer = Buffer.alloc(POINTER_BYTES + 1)
+    let size = 0
+    while (size < buffer.length) {
+      const bytes = readSync(fd, buffer, size, buffer.length - size, null)
+      if (!bytes) break
+      size += bytes
+    }
+    if (size <= POINTER_BYTES) return buffer.toString('utf8', 0, size).trim() || undefined
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function within(root: string, path: string): boolean {
+  const rest = relative(root, path)
+  return rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest)
+}
+
+function linkedWorktreeCommonGitDir(cwd: string): string | undefined {
+  try {
+    const gitFile = join(cwd, '.git')
+    const pointer = /^gitdir:[ \t]*(.+?)[ \t\r]*$/m.exec(readGitPointer(gitFile) ?? '')?.[1]
+    if (!pointer) return
+    const administration = realpathSync.native(resolve(cwd, pointer))
+    if (!statSync(administration).isDirectory() || basename(dirname(administration)) !== 'worktrees') return
+    const common = realpathSync.native(dirname(dirname(administration)))
+    if (!statSync(common).isDirectory() || within(common, cwd) || within(cwd, common)) return
+    const commondir = readGitPointer(join(administration, 'commondir'))
+    const gitdir = readGitPointer(join(administration, 'gitdir'))
+    if (!commondir || !gitdir || realpathSync.native(resolve(administration, commondir)) !== common ||
+        realpathSync.native(resolve(administration, gitdir)) !== gitFile) return
+    if (lstatSync(join(common, 'HEAD')).isFile() && lstatSync(join(common, 'objects')).isDirectory() &&
+        lstatSync(join(common, 'refs')).isDirectory()) return common
+  } catch {
+    return undefined
+  }
+}
+
+// Use exact-string provenance only for absent paths. An existing entry that cannot
+// be resolved (including a dangling symlink) cannot match either allowlist.
+function canonicalWritableRoot(path: string): string | null | undefined {
+  try {
+    return realpathSync.native(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return
+    try {
+      lstatSync(path)
+    } catch (statError) {
+      if ((statError as NodeJS.ErrnoException).code === 'ENOENT') return null
+    }
+  }
+}
+
 export interface ReadOnlyRequest {
   parent: Agent
   accountId: string
@@ -70,7 +133,28 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       }
       return p
     }
-    const original = policyKey(policy(parent))
+    const parentInitial = policy(parent)
+    const original = policyKey(parentInitial)
+    const canonicalRoots = new Set<string>()
+    const missingRoots = new Set<string>()
+    if (mode === 'workspace-write') {
+      for (const root of parentInitial.additionalWritableRoots ?? []) {
+        const canonical = canonicalWritableRoot(root)
+        if (canonical === null) missingRoots.add(root)
+        else if (canonical !== undefined) canonicalRoots.add(canonical)
+      }
+      const common = inWorktree === true ? linkedWorktreeCommonGitDir(cwd) : undefined
+      if (common !== undefined) canonicalRoots.add(common)
+    }
+    const narrowChildPolicy = (p: SessionPolicy): SessionPolicy => {
+      if (mode !== 'workspace-write') return p
+      for (const root of p.additionalWritableRoots ?? []) {
+        const canonical = canonicalWritableRoot(root)
+        if (canonical === undefined || !(canonical === null ? missingRoots.has(root) : canonicalRoots.has(canonical)))
+          throw new Error('Confined child authority unavailable')
+      }
+      return { ...p, additionalWritableRoots: [] }
+    }
     const fd = openSync(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
     const identity = fstatSync(fd, { bigint: true })
     const checkParent = () => {
@@ -114,13 +198,14 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         // Initial agent/created hooks may record the preset matching the two knobs above.
         // No prompt has started. Arm revocation after creation and verify the final policy before execution.
         owners.add(childId)
-        const childPolicy = policyKey(policy(child))
+        const childPolicy = policyKey(narrowChildPolicy(policy(child)))
         const authority = () => {
           checkParent()
-          const p = policy(child)
+          const confined = narrowChildPolicy(policy(child))
           if (child === parent || child.session.id !== childId || child.session.header.parentSession !== parentId ||
-              policyKey(p) !== childPolicy || p.mode !== mode || p.approval !== 'never' || (mode === 'workspace-write' && p.additionalWritableRoots?.length)) throw new Error('Confined child authority unavailable')
-          return mode === 'workspace-write' ? { ...p, additionalWritableRoots: [] } : p
+              policyKey(confined) !== childPolicy || confined.mode !== mode || confined.approval !== 'never' ||
+              (mode === 'workspace-write' && confined.additionalWritableRoots?.length)) throw new Error('Confined child authority unavailable')
+          return confined
         }
         verify = authority
         receipt = await pool.runDelegatedPrompt(accountId, model, prompt, authority, () => policy(parent), scoped, options)

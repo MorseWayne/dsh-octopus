@@ -45,6 +45,7 @@ export interface LocalAgentQueueRequest {
     effort?: string;
 }
 export interface LocalAgentHandoffRequest {
+    accountId?: string;
     targetAgent: LocalAgentId;
     model?: string;
     effort?: string;
@@ -53,6 +54,17 @@ export interface LocalAgentHandoffRequest {
     approvalPolicy?: DelegatedApprovalPolicy;
 }
 export interface LocalAgentRouteActions {
+    delete?: (runId: string, options?: {
+        discardWorktree?: boolean;
+        onlySettled?: boolean;
+    }) => Promise<{
+        ok: true;
+        runId: string;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
     start?: (req: LocalAgentStartRequest) => Promise<{
         ok: true;
         runId: string;
@@ -178,6 +190,7 @@ export declare class LocalAgentRunTracker {
     private withIndexWarning;
     cancel(runId: string, reason?: string, expectedTurn?: number): 'requested' | 'already-finished' | 'not-found' | 'turn-mismatch';
     get(runId: string, includeDetail?: boolean): LocalAgentRunSnapshot | undefined;
+    delete(runId: string): boolean;
     list(sessionId?: string): LocalAgentRunSnapshot[];
     private prune;
 }
@@ -227,6 +240,13 @@ export declare function localAgentMergeRoute(actions: LocalAgentRouteActions): {
     path: string;
     methods: readonly ["POST"];
     requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentDeleteRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    auth: "required";
     fetch(request: Request): Promise<Response>;
 };
 export declare function localAgentDiscardRoute(actions: LocalAgentRouteActions): {

@@ -55,6 +55,12 @@ export const BUILTIN_AGENT_MANIFESTS = {
 export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
 export interface AgentAccountStatus {
+  /** Positively observed on this account. Absence is conclusive only for a complete inventory. */
+  models?: readonly string[];
+  modelsComplete?: boolean;
+  unsupportedModels?: readonly string[];
+  /** Only definitive observations. An empty array means the model accepts no effort. */
+  modelEfforts?: Readonly<Record<string, readonly string[]>>;
   accountId: string;
   label?: string;
   signedIn: boolean;
