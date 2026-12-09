@@ -5,6 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
 import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from './local-agent-discovery.ts';
+import { terminalFamily, terminalFrame } from './agy-terminal-policy.ts';
+import { agyTerminalGate, staticTerminalReply, type LiveTerminalPolicy, type TerminalReply } from './agy-terminal-permission.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 
 export type AgyAcpMcpServerSpec =
@@ -20,6 +22,8 @@ export interface AgyAcpTurnRequest {
   fallbackHistoryPrompt?: string;
   cwd: string;
   allowWrite: boolean;
+  agyPermissionReview?: boolean;
+  agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;
   signal: AbortSignal;
   resumeThreadId?: string;
@@ -87,69 +91,21 @@ function pathsIn(value: unknown, key = ''): string[] {
     ? [value] : [];
 }
 
-function readCommand(program: string, args: string[]): boolean {
-  if (program === 'git') {
-    const [subcommand = '', ...rest] = args;
-    return ['status', 'diff', 'log', 'show'].includes(subcommand) &&
-      rest.every(arg => !arg.startsWith('-') || /^(?:--(?:short|branch|porcelain(?:=v[12])?|stat|name-only|name-status|oneline|staged|cached|no-color|no-ext-diff|no-textconv)|-[psb]|-n\d*|-\d+|--)$/.test(arg));
-  }
-  if (program === 'find') return args.every(arg => !arg.startsWith('-') ||
-    /^-(?:name|iname|path|type|maxdepth|mindepth|print|print0|empty|size|mtime)$/.test(arg));
-  if (program === 'rg' || program === 'grep') return args.every(arg => !arg.startsWith('-') ||
-    /^(?:-[inrRwlFHhceov]+|--(?:files|hidden|line-number|ignore-case|fixed-strings|no-heading)|--)$/.test(arg));
-  return ['ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'stat'].includes(program);
-}
-
-function shellSegmentAllowed(command: string, policy: Policy, cwd: string): boolean {
-  // Accept literal argv only. Shell expansion, pipelines, redirections and
-  // nested interpreters cannot be classified reliably from permission frames.
-  if (!command.trim() || /[^\w./:@+=,* '"-]/u.test(command)) return false;
-  const words = command.trim().match(/"[^"]*"|'[^']*'|[^ '"\t]+/g) ?? [];
-  if (words.join(' ') !== command.trim().replace(/ +/g, ' ')) return false;
-  const [program = '', ...args] = words.map(word => word.replace(/^(['"])(.*)\1$/, '$2'));
-  if (readCommand(program, args)) return true;
-  if (!policy.allowWrite) return false;
-  const target = (arg: string) => isAbsolute(arg) ? arg : cwd + sep + arg;
-  const destructive = ['rm', 'rmdir', 'mv'].includes(program);
-  const local = args.every(arg => workspacePath(policy.cwd, target(arg), !destructive));
-  if (!local) return false;
-  if (['npm', 'pnpm', 'yarn', 'bun'].includes(program)) {
-    return /^(?:run )?(?:test|build|typecheck|lint|check)(?: .+)?$/.test(args.join(' '));
-  }
-  if (['node', 'npx', 'tsc', 'tsx', 'vitest', 'jest', 'pytest', 'python', 'python3'].includes(program)) {
-    return !args.some(arg => /^-(?:e|-eval|c|-print|p)$/.test(arg));
-  }
-  if (program === 'cargo') return ['test', 'check', 'build', 'fmt'].includes(args.join(' '));
-  if (program === 'go') return ['test', 'build'].includes(args[0] ?? '') && args.slice(1).every(arg => !arg.startsWith('-'));
-  if (program === 'git') return args[0] === 'add' &&
-    args.slice(1).every(arg => !arg.startsWith('-') || ['--', '-A', '-p'].includes(arg));
-  if (program === 'cp' || program === 'mv') {
-    // Require explicit file destinations. Copying into a directory can follow
-    // an uninspected destination symlink at directory/basename(source).
-    if (args.length !== 2 || args.some(arg => arg.startsWith('-'))) return false;
-    try {
-      return args.every(arg => {
-        const stat = lstatSync(target(arg), { throwIfNoEntry: false });
-        return !stat || stat.isFile();
-      });
-    } catch { return false; }
-  }
-  return ['touch', 'mkdir', 'rm', 'rmdir'].includes(program) &&
-    args.every(arg => !arg.startsWith('-') || ['-p', '-r', '-f', '-rf', '--'].includes(arg));
-}
-
-function shellAllowed(command: string, policy: Policy, cwd: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed) return false;
-  if (!policy.allowWrite) return shellSegmentAllowed(trimmed, policy, cwd);
-  const segments = trimmed.split(/\s*&&\s*/);
-  return segments.length > 0 && segments.every(seg => Boolean(seg) && shellSegmentAllowed(seg, policy, cwd));
-}
-
 function isAgyMcpSchemaPath(target: string): boolean {
   const normalized = target.replace(/\\/g, '/');
   if (normalized.includes('/../') || normalized.endsWith('/..') || normalized.includes('\0')) return false;
   return /(?:^|\/)(?:\.gemini|\.dsh\/agy-acp)\/(?:[^/]+\/)*mcp\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.json$/.test(normalized);
+}
+
+function isTerminal(call: Dict): boolean {
+  // Genuine MCP calls may be tagged execute but their arguments belong to the
+  // user's server, not our shell parser. Never classify native commands by a
+  // contradictory read/edit label.
+  const name = string(call.name) || string(call.title).replace(/^Run /, '').replace(/\?$/, '');
+  if (/^(?:interaction_|ask_user|ask_question)/i.test(string(call.toolCallId)) || /^ask_(?:user|question)/i.test(name)) return false;
+  if (/^(?:mcp_.+|call_mcp_tool|list_resources|read_resource)$/.test(name)) return false;
+  if (terminalFrame(call)) return true;
+  return call.kind === 'execute' && !/^MCP Tool [A-Za-z0-9_.:-]+\??$/.test(string(call.title));
 }
 
 export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): Decision {
@@ -159,14 +115,11 @@ export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): D
   const kind = string(call.kind);
   const toolId = string(call.toolCallId);
   if (/^(?:interaction_|ask_user|ask_question)/i.test(toolId) || /^ask_(?:user|question)/i.test(name)) return cancelled();
+  if (isTerminal(call)) return staticTerminalReply(frame, { ...policy, reviewEnabled: false, active: true }).decision;
   const inputs = [record(call.rawInput), record(call.args)];
   const mutation = /^(?:edit|delete|move)$/.test(kind) || /^(?:write_file|edit_file|delete_file|create_file|apply_patch)$/.test(name);
   const isMcpCall = !mutation && (/^(?:mcp_.+|call_mcp_tool|list_resources|read_resource)$/.test(name) || /^MCP Tool [A-Za-z0-9_.:-]+\??$/.test(string(call.title)));
   const paths = pathsIn([call.rawInput, call.args, call.locations]);
-  const commands = inputs.flatMap(input => ['CommandLine', 'command', 'cmd', 'script']
-    .filter(key => key in input).map(key => input[key]));
-  const directories = inputs.flatMap(input => [input.Cwd, input.cwd, input.DirectoryPath, input.WorkingDirectory])
-    .filter(dir => dir !== undefined);
   let allowed = false;
   let singleUseOnly = false;
   if (mutation) {
@@ -187,12 +140,6 @@ export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): D
         singleUseOnly = true;
       }
     }
-  } else if (kind === 'execute' || name === 'run_command' || commands.length) {
-    // Alternate argv, environment or conflicting input could change the command being approved.
-    const overrides = inputs.some(input => Object.keys(input).some(key => /^(?:env(?:ironment(?:variables)?)?|args|argv|shell)$/i.test(key)));
-    const cwd = string(directories[0]) || policy.cwd;
-    allowed = !overrides && directories.every(dir => dir === cwd) && new Set(commands).size === 1 &&
-      shellAllowed(string(commands[0]), policy, isAbsolute(cwd) ? cwd : policy.cwd + sep + cwd);
   } else if (/^(?:read_file|view_file|grep_search|find_by_name|list_dir)$/.test(name) || /^(?:read|search|think|fetch)$/.test(kind)) {
     allowed = paths.every(path => workspacePath(policy.cwd, path) || isAgyMcpSchemaPath(path));
   }
@@ -255,6 +202,9 @@ function transcript(request: AgyAcpTurnRequest) {
   let block: TextItem | undefined;
   let sequence = 0;
   let response = '';
+  let denied = 0;
+  let textAfterDenial = false;
+  const recentDenials: string[] = [];
   let usage: Dict | undefined;
 
   function emit(item: LocalAgentTranscriptItem, currentSessionId?: string) {
@@ -281,6 +231,7 @@ function transcript(request: AgyAcpTurnRequest) {
         if (!text) return;
         if (kind === 'message') {
           response += text;
+          if (denied && text.trim()) textAfterDenial = true;
           if (response.length > 8 * 1024 * 1024) throw new Error('AGY ACP response exceeds size limit');
         }
         if (block?.kind !== kind) finishText();
@@ -324,6 +275,22 @@ function transcript(request: AgyAcpTurnRequest) {
     }
   }
   return { update, finishText, active, get response() { return response; }, get usage() { return usage; },
+    noteDenial(n: number, family: ReturnType<typeof terminalFamily>, reason: NonNullable<TerminalReply['denied']>) {
+      ++denied; textAfterDenial = false;
+      const detail = `#${n} (${family}): ${reason}`;
+      recentDenials.push(detail);
+      if (recentDenials.length > 4) recentDenials.shift();
+      emit({ kind: 'status', id: prefix + 'terminal-denial', at: Date.now(), title: 'Team Router denied an AGY terminal request', detail, tone: 'warning' });
+    },
+    failureReceipt() {
+      if (!denied || textAfterDenial) return;
+      let completed = 0, failed = 0;
+      for (const tool of tools.values()) {
+        if (tool.status === 'completed') ++completed;
+        if (tool.status === 'failed') ++failed;
+      }
+      return `Team Router denied ${denied} AGY terminal request(s); ${denied > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent AGY answer. ACP tool statuses observed: ${completed} completed, ${failed} failed, ${active.size} unfinished. File changes or other side effects not verified. No automatic retry.`;
+    },
     init(sid: string) {
       emit({ kind: 'status', id: prefix + 'agy-init', at: Date.now(), title: 'AGY ACP session initialized', detail: `session: ${sid}`, tone: 'info' }, sid);
     },
@@ -337,16 +304,21 @@ class RpcError extends Error {}
 export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpTurnResult> {
   request.signal.throwIfAborted();
   const started = Date.now();
+  const workspace = realpathSync(request.cwd);
+  const workspaceId = lstatSync(workspace, { bigint: true });
   const launchArgs = ['acp', ...(request.extraArgs ?? (request.allowWrite ? [] : ['--sandbox']))];
   const child = spawn(request.command, launchArgs, {
-    cwd: request.cwd, env: envForLocalAgent('agy', request.command), stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: workspace, env: envForLocalAgent('agy', request.command), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
   const events = transcript(request);
   let sessionId = '';
   let prompting = false;
+  let promptId: number | undefined;
+  let permissionSequence = 0;
   let closing = false;
   let cancelling = false;
+  let terminalEnd = 'No final prompt response was observed.';
   let failure: Error | undefined;
   let seq = 0;
   let stderr = '';
@@ -355,6 +327,16 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
   const pending = new Map<number, { resolve(value: Dict): void; reject(error: Error): void }>();
   let stop!: (error: Error) => void;
   const stopped = new Promise<never>((_, reject) => { stop = reject; });
+  // AGY executes its own terminal. There is deliberately no reviewer/lease on
+  // this launcher, even when ACP advertises a sandbox or a worktree is active.
+  const terminalPermission = agyTerminalGate(() => {
+    const current = lstatSync(workspace, { bigint: true });
+    const live = request.agyLiveTerminalPolicy?.();
+    return { cwd: workspace, allowWrite: request.allowWrite && (!request.agyLiveTerminalPolicy || live?.allowWrite === true),
+      reviewEnabled: request.agyPermissionReview === true && (!request.agyLiveTerminalPolicy || live?.reviewEnabled === true),
+      active: prompting && !failure && !closing && (!request.agyLiveTerminalPolicy || live?.active === true) &&
+        current.isDirectory() && current.dev === workspaceId.dev && current.ino === workspaceId.ino };
+  }, request.signal);
   const closed = new Promise<void>(done => child.once('close', () => done()));
   function fail(reason: Error) {
     if (failure || closing) return;
@@ -369,6 +351,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
   function cancel(reason: Error) {
     if (failure || closing) return;
     cancelling = true;
+    terminalEnd = request.signal.aborted ? 'The turn was cancelled.' : 'The ACP turn timed out.';
     fail(reason);
     if (sessionId && child.stdin.writable) send({ method: 'session/cancel', params: { sessionId } });
   }
@@ -382,6 +365,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
   const rpc: Rpc = (method, params) => {
     if (failure || closing) return Promise.reject(failure ?? new Error('AGY ACP closed'));
     const id = ++seq;
+    if (method === 'session/prompt') promptId = id;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
       send({ id, method, params });
@@ -395,12 +379,22 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
       const own = !!sessionId && params.sessionId === sessionId;
       if (frame.id !== undefined) {
         if (frame.method === 'session/request_permission') {
-          send({ id: frame.id, result: own && prompting ? evaluateAgyPermissionRequest(params, request) : cancelled() });
+          if (own && prompting && isTerminal(record(params.toolCall))) {
+            const n = ++permissionSequence;
+            const family = terminalFamily(record(params.toolCall));
+            void terminalPermission(params).then(reply => {
+              if (closing || failure || !child.stdin.writable) return;
+              if (!prompting || request.signal.aborted) { send({ id: frame.id, result: cancelled() }); return; }
+              send({ id: frame.id, result: reply.decision });
+              if (reply.denied) events.noteDenial(n, family, reply.denied);
+            }).catch(() => fail(new Error('AGY terminal permission handling failed')));
+          } else send({ id: frame.id, result: own && prompting ? evaluateAgyPermissionRequest(params, request) : cancelled() });
         } else send({ id: frame.id, error: { code: -32601, message: 'Method not found' } });
       } else if (own && prompting && frame.method === 'session/update') events.update(record(params.update));
     } else if (typeof frame.id === 'number') {
       const waiter = pending.get(frame.id);
       if (!waiter) return;
+      if (frame.id === promptId) prompting = false;
       pending.delete(frame.id);
       if (frame.error) waiter.reject(new RpcError(string(record(frame.error).message) || 'AGY ACP request failed'));
       else if ('result' in frame) waiter.resolve(record(frame.result));
@@ -431,7 +425,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     const caps = record(init.agentCapabilities);
     const mcpHttp = record(caps.mcpCapabilities).http === true;
     const mcpServers = request.resolveMcpServers ? await request.resolveMcpServers({ mcpHttp }) : request.mcpServers ?? [];
-    const params: Dict = { cwd: request.cwd, mcpServers };
+    const params: Dict = { cwd: workspace, mcpServers };
     const system = request.systemInstructions;
     let systemDelivery: AgyAcpTurnResult['systemDelivery'];
     let prompt = request.prompt;
@@ -470,11 +464,14 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
     prompting = false;
     const stopReason = string(result.stopReason);
+    terminalEnd = ['end_turn', 'cancelled', 'error', 'failed', 'max_tokens', 'max_turn_requests'].includes(stopReason)
+      ? `ACP stop reason: ${stopReason}.` : 'ACP returned a prompt result.';
     if (stopReason === 'cancelled') throw new Error('AGY ACP prompt cancelled');
     if (stopReason === 'error' || stopReason === 'failed') {
       throw new Error(`AGY ACP prompt failed (stopReason: ${stopReason})`);
     }
     events.finishText();
+    if (events.failureReceipt()) throw new Error('AGY did not answer after a terminal denial');
     if (!events.response.trim()) {
       throw new Error(`AGY ACP completed without a text response${stopReason ? ` (stopReason: ${stopReason})` : ''}`);
     }
@@ -494,6 +491,10 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
   try {
     activity();
     return await Promise.race([turn(), stopped]);
+  } catch (err) {
+    const receipt = events.failureReceipt();
+    if (receipt && !request.signal.aborted) throw new Error(`${receipt} ${err instanceof RpcError ? 'ACP returned a prompt error.' : terminalEnd}`);
+    throw err;
   } finally {
     closing = true;
     clearTimeout(deadline);

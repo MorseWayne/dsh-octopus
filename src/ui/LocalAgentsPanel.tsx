@@ -10,6 +10,7 @@ import {
   MAX_WORKTREE_SHARED_DIRS,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
+  localDiscoveryKey,
   normalizeWorktreeRelativePath,
   type LocalAgentException,
   type LocalAgentId,
@@ -22,7 +23,7 @@ import {
 import { Icon } from './ModelPicker.tsx';
 import { HostCapabilitiesSection } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
-import { fetchLocalAgentStatuses } from './local-agent-status.ts';
+import { localStatusView } from './local-agent-status.ts';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -30,6 +31,7 @@ interface LocalAgentsPanelProps {
   t: Translate;
   locale: 'en' | 'zh';
   draft: RoutingDraft;
+  savedAgents?: LocalAgentsConfig | undefined;
   disabled: boolean;
   instance: string;
   onChange: (next: LocalAgentsConfig) => void;
@@ -42,15 +44,13 @@ const PREFERENCE_COPY = {
   cost: 'smartPrefCostShort',
 } as const;
 
-export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode {
+export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode {
   const localCfg = React.useMemo(() => effectiveLocalAgentsConfig(draft.localAgents), [draft.localAgents]);
-  const [statuses, setStatuses] = React.useState<LocalAgentStatus[] | undefined>(undefined);
-  const [busy, setBusy] = React.useState(false);
-  const [probeError, setProbeError] = React.useState<string | undefined>(undefined);
+  const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
+  const {agents:statuses, checkedAt, busy, error:probeError} = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const [timeoutText, setTimeoutText] = React.useState(String(localCfg.timeoutSeconds));
   const [sharedDirsText, setSharedDirsText] = React.useState(() => (localCfg.worktreeSharedDirs ?? []).join(', '));
   const [setupCommandText, setSetupCommandText] = React.useState(() => localCfg.worktreeSetupCommand ?? '');
-  const abortRef = React.useRef<AbortController | undefined>(undefined);
 
   React.useEffect(() => {
     setTimeoutText(String(localCfg.timeoutSeconds));
@@ -64,27 +64,7 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
     setSetupCommandText(localCfg.worktreeSetupCommand ?? '');
   }, [localCfg.worktreeSetupCommand]);
 
-  const runProbe = React.useCallback((refresh: boolean) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setBusy(true);
-    setProbeError(undefined);
-    void fetchLocalAgentStatuses({ refresh, signal: controller.signal }).then(result => {
-      if (controller.signal.aborted) return;
-      setBusy(false);
-      if (result.ok) {
-        setStatuses(result.agents);
-      } else {
-        setProbeError(result.error ?? 'unavailable');
-      }
-    });
-  }, []);
-
-  React.useEffect(() => {
-    runProbe(false);
-    return () => abortRef.current?.abort();
-  }, [runProbe]);
+  React.useEffect(() => { void store.load(false); }, [store]);
 
   const statusById = React.useMemo(
     () => new Map<LocalAgentId, LocalAgentStatus>((statuses ?? []).map(s => [s.id, s])),
@@ -244,8 +224,9 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
     <section className="dtr-section" aria-labelledby={`${instance}-local-cards`}>
       <div className="dtr-local-cards-head">
         <h3 id={`${instance}-local-cards`}>{t('localAgentsTitle')}</h3>
-        <button type="button" disabled={busy} onClick={() => runProbe(true)}>
-          {busy ? t('localAgentsRefreshing') : t('localAgentsRefresh')}
+        {checkedAt !== undefined && <small>{t('localAgentsCheckedAt', {time:new Date(checkedAt).toLocaleString(locale)})}</small>}
+        <button type="button" disabled={busy} onClick={() => void store.load(true)}>
+          {busy ? t(statuses ? 'localAgentsUpdating' : 'localAgentsRefreshing') : t('localAgentsRefresh')}
         </button>
       </div>
       <div className="dtr-local-grid">
@@ -262,9 +243,9 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
                 ? { label: t('localAgentsStatusDisconnected'), cls: 'dtr-pill-warn' }
                 : status?.available
                   ? { label: t('localAgentsStatusReady'), cls: 'dtr-pill-success' }
-                  : status?.command
-                    ? { label: t('localAgentsStatusError'), cls: 'dtr-pill-warn' }
-                    : { label: t('localAgentsStatusMissing'), cls: 'dtr-pill-muted' };
+                  : status?.unavailableReason === 'missing-executable'
+                    ? { label: t('localAgentsStatusMissing'), cls: 'dtr-pill-muted' }
+                    : { label: t(status?.unavailableReason === 'signed-out' ? 'localAgentsSignedOut' : 'localAgentsUnconfirmed'), cls: 'dtr-pill-warn' };
 
           const cardClass = !entry.enabled
             ? 'dtr-local-card dtr-local-card-off'
@@ -316,6 +297,16 @@ export function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChang
                   : t('localAgentsStrategyAuto')}
               </span>
             </div>
+            {id === 'agy' && <div className="dtr-local-fast dtr-local-card-head">
+              <div className="dtr-stack">
+                <strong id={`${instance}-agy-review`}>{t('agyPermissionReview')}</strong>
+                <span className="dtr-text-warn">{t('agyReviewUnavailable')}</span>
+                <span className="dtr-muted" id={`${instance}-agy-review-info`}>{t('agyReviewData')}</span>
+              </div>
+              <button type="button" role="switch" aria-labelledby={`${instance}-agy-review`} aria-describedby={`${instance}-agy-review-info`}
+                aria-checked={localCfg.agyPermissionReview === true} disabled={disabled} className="dtr-switch dtr-switch-sm"
+                onClick={() => update({ agyPermissionReview: localCfg.agyPermissionReview !== true })} />
+            </div>}
             {id === 'codex' && <div className="dtr-local-fast dtr-local-card-head">
               <div className="dtr-stack">
                 <strong id={`${instance}-fast-mode`}>{t('localAgentsFastMode')}</strong>

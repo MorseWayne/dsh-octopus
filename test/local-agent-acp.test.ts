@@ -42,11 +42,17 @@ test('unattended permission decisions respect native tool kinds and both MCP pat
   );
   assert.deepEqual(decide({ kind: 'search' }, options.slice(0, 1)), selected('allow_always'));
   assert.deepEqual(decide({ kind: 'unknown' }, options.slice(0, 1)), cancelled);
-  for (const command of ['git status', 'git diff --stat', 'git log -1', 'rg -n "hello world" src', 'find . -name test']) {
+  if (process.platform === 'win32') {
+    assert.deepEqual(decide({ kind: 'execute', rawInput: { command: 'pwd' } }), selected('reject_once'));
+    return;
+  }
+  writeFileSync(join(policy.cwd, 'notes'), 'hello world');
+  for (const command of ['ls -lah', 'cat notes', 'head -n 3 notes', 'grep -n "hello world" notes', 'find . -name test']) {
     assert.deepEqual(decide({ kind: 'execute', rawInput: { command } }), selected('allow_once'), command);
   }
   for (const CommandLine of ['rm a', 'git commit', 'echo x > a', 'git diff --output=out', 'tee x', 'find . -exec ls',
-    'find . -delete', 'rg --pre=program foo', 'ls $(pwd)', 'npm test', 'git status && touch x', 'curl -X POST url']) {
+    'find . -delete', 'rg --pre=program foo', 'ls $(pwd)', 'npm test', 'git status && touch x', 'curl -X POST url',
+    'git status', 'git diff --stat', 'git log -1']) {
     assert.deepEqual(decide({ name: 'run_command', rawInput: { CommandLine } }), selected('reject_once'), CommandLine);
   }
 });
@@ -62,10 +68,10 @@ test('workspace writes check all targets including missing leaves and symlink an
   for (const path of ['../outside', root, 'escape/file', 'dangling', '.git/hooks/pre-commit', '.git/config']) {
     assert.deepEqual(decide({ kind: 'move', rawInput: { SourcePath: 'src/a' }, locations: [{ path }] }), selected('reject_once'), path);
   }
-  for (const command of ['npm test', 'npm run build', 'touch new']) {
-    assert.deepEqual(decide({ kind: 'execute', rawInput: { command } }), selected('allow_once'), command);
+  for (const command of ['mkdir new', 'touch new']) {
+    assert.deepEqual(decide({ kind: 'execute', rawInput: { command } }), selected(process.platform === 'win32' ? 'reject_once' : 'allow_once'), command);
   }
-  for (const command of ['git push origin main', 'sudo touch x', 'rm escape/file', 'touch ../outside', 'mv a .git/config', 'rm -rf .', 'cp a .']) {
+  for (const command of ['npm test', 'npm run build', 'git push origin main', 'sudo touch x', 'rm escape/file', 'touch ../outside', 'mv a .git/config', 'rm -rf .', 'cp a .']) {
     assert.deepEqual(decide({ kind: 'execute', rawInput: { command } }), selected('reject_once'), command);
   }
 });
@@ -112,11 +118,18 @@ createInterface({ input: process.stdin }).on('line', line => {
       update('agent_message_chunk', text('wrong session'), 'unrelated');
       update('agent_thought_chunk', text('thinking'));
       update('tool_call', {toolCallId:'1', name:'run_command', rawInput:{CommandLine:'git status'}});
-      if (['abort', 'timeout', 'stubborn'].includes(mode)) break;
+       if (['abort', 'timeout', 'stubborn'].includes(mode)) break;
+      if (mode === 'denied-empty') {
+        send({id:'denied',method:'session/request_permission',params:{sessionId,toolCall:{kind:'execute',toolCallId:'1',rawInput:{CommandLine:'npm test'}},options:[{kind:'reject_once',optionId:'no'}]}});
+        break;
+      }
       send({id:'permission', method:'session/request_permission', params:{sessionId,toolCall:{kind:'read'},options:[{kind:'allow_once',optionId:'yes'}]}});
       break;
     case 'session/cancel': if (mode !== 'stubborn') process.exit(0); break;
     default:
+      if (id === 'denied' && frame.result.outcome.optionId === 'no') {
+        send({id:promptId,error:{code:-32000,message:'SYNTHETIC PRIVATE DIAGNOSTIC'}}); break;
+      }
       if (id !== 'permission' || frame.result.outcome.optionId !== 'yes') process.exit(3);
       update('tool_call_update', {toolCallId:'1',status:'completed',rawOutput:'clean',durationMs:123});
       update('usage_update', {used:9,size:100});
@@ -171,6 +184,16 @@ test('prompt-prefix delivery preserves instructions and usage notifications', as
   assert.deepEqual(result.usage, { used: 9, size: 100 });
   assert.equal(frames()[1].params._meta, undefined);
   assert.equal(frames().find(f => f.method === 'session/prompt').params.prompt[0].text, '[System Instructions]\nrules\n\ncurrent');
+});
+
+test('zero assistant text after a terminal refusal preserves bounded host facts, not the peer error', async t => {
+  const { request } = fixture(t, 'denied-empty');
+  await assert.rejects(runAgyAcpTurn(request), (e: Error) => {
+    assert.match(e.message, /Team Router denied 1.*not a user refusal.*1 unfinished/);
+    assert.doesNotMatch(e.message, /PRIVATE|git status|npm test/);
+    assert.ok(e.message.length < 512);
+    return true;
+  });
 });
 
 for (const mode of ['resume', 'load', 'stale']) {

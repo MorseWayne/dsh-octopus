@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
@@ -40,6 +41,8 @@ export interface LocalAgentExecutionRequest {
   fallbackHistoryPrompt?: string;
   cwd: string;
   allowWrite: boolean;
+  agyPermissionReview?: boolean;
+  agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;
   signal: AbortSignal;
   /** Optional existing CLI thread/conversation ID to continue in-place. */
@@ -1220,6 +1223,8 @@ export async function runStructuredLocalAgentTask(
     ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
     cwd: request.cwd,
     allowWrite: request.allowWrite,
+    agyPermissionReview: request.agyPermissionReview === true,
+    ...(request.agyLiveTerminalPolicy ? { agyLiveTerminalPolicy: request.agyLiveTerminalPolicy } : {}),
     timeoutMs: request.timeoutMs,
     signal: request.signal,
     ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),

@@ -11,6 +11,7 @@ export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
 /** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
 export declare const LOCAL_AGENT_READ_ONLY_CATEGORIES: readonly ["code-review", "scout"];
 export declare const LOCAL_AGENT_STATUS_PATH = "api/team-router/local-agents/status";
+export declare const LOCAL_AGENT_STATUS_TTL_MS: number;
 export declare const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export declare const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
 export declare const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
@@ -36,6 +37,8 @@ export interface LocalAgentException {
     effort?: string;
 }
 export interface LocalAgentsConfig {
+    /** Separate opt-in, ineffective without an executor-owned confined action. */
+    agyPermissionReview?: boolean;
     hostCapabilities?: LocalAgentHostCapabilitiesConfig;
     priority: LocalAgentPriority;
     agents: Record<LocalAgentId, LocalAgentEntryConfig>;
@@ -87,6 +90,8 @@ export interface LocalAgentStatus {
     label: string;
     enabled: boolean;
     available: boolean;
+    /** Positive evidence only. A timeout, protocol error or empty catalog is inconclusive. */
+    unavailableReason?: 'missing-executable' | 'signed-out';
     command?: string;
     version?: string;
     signedIn?: boolean;
@@ -98,7 +103,11 @@ export interface LocalAgentStatus {
 }
 export interface LocalAgentStatusResponse {
     agents: LocalAgentStatus[];
+    checkedAt?: number;
+    expiresAt?: number;
+    fresh?: boolean;
 }
+export declare function localDiscoveryKey(config: LocalAgentsConfig): string;
 export declare function isLocalAgentId(value: unknown): value is LocalAgentId;
 export declare function isLocalAgentPriority(value: unknown): value is LocalAgentPriority;
 export declare function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy;

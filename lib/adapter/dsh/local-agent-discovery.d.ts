@@ -20,7 +20,12 @@ export declare class LocalAgentDiscovery {
         probeFn?: LocalAgentProbeFn;
         ttlMs?: number;
     });
-    private keyFor;
+    snapshot(config: LocalAgentsConfig): {
+        agents: LocalAgentStatus[];
+        checkedAt: number;
+        expiresAt: number;
+        fresh: boolean;
+    } | undefined;
     private applyEnabledFlags;
     /** Synchronous view of currently cached ready enabled local agents (never blocks prompt rendering). */
     getCachedReadyAgents(config: LocalAgentsConfig): LocalAgentId[];
@@ -29,6 +34,7 @@ export declare class LocalAgentDiscovery {
     invalidate(): void;
     probeAll(config: LocalAgentsConfig, options?: {
         forceRefresh?: boolean;
+        dispatch?: LocalAgentId | 'auto';
         signal?: AbortSignal;
     }): Promise<LocalAgentStatus[]>;
 }

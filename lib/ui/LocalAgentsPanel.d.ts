@@ -6,9 +6,10 @@ interface LocalAgentsPanelProps {
     t: Translate;
     locale: 'en' | 'zh';
     draft: RoutingDraft;
+    savedAgents?: LocalAgentsConfig | undefined;
     disabled: boolean;
     instance: string;
     onChange: (next: LocalAgentsConfig) => void;
 }
-export declare function LocalAgentsPanel({ t, locale, draft, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode;
+export declare function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode;
 export {};

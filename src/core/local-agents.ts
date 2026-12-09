@@ -21,6 +21,7 @@ export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
 export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
 
 export const LOCAL_AGENT_STATUS_PATH = 'api/team-router/local-agents/status';
+export const LOCAL_AGENT_STATUS_TTL_MS = 5 * 60_000;
 export const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
 export const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
@@ -57,6 +58,8 @@ export interface LocalAgentException {
 }
 
 export interface LocalAgentsConfig {
+  /** Separate opt-in, ineffective without an executor-owned confined action. */
+  agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
   priority: LocalAgentPriority;
   agents: Record<LocalAgentId, LocalAgentEntryConfig>;
@@ -113,6 +116,8 @@ export interface LocalAgentStatus {
   label: string;
   enabled: boolean;
   available: boolean;
+  /** Positive evidence only. A timeout, protocol error or empty catalog is inconclusive. */
+  unavailableReason?: 'missing-executable' | 'signed-out';
   command?: string;
   version?: string;
   signedIn?: boolean;
@@ -125,6 +130,13 @@ export interface LocalAgentStatus {
 
 export interface LocalAgentStatusResponse {
   agents: LocalAgentStatus[];
+  checkedAt?: number;
+  expiresAt?: number;
+  fresh?: boolean;
+}
+
+export function localDiscoveryKey(config: LocalAgentsConfig): string {
+  return JSON.stringify(LOCAL_AGENT_IDS.map(id => [config.agents[id].enabled, config.agents[id].command ?? '']));
 }
 
 export function isLocalAgentId(value: unknown): value is LocalAgentId {
@@ -260,6 +272,7 @@ function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapa
 
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
   const src = ownRecord(input, basePath, [
+    'agyPermissionReview',
     'hostCapabilities',
     'priority',
     'agents',
@@ -271,6 +284,9 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'worktreeSetupCommand',
   ]);
   const defaults = createDefaultLocalAgentsConfig();
+  if (Object.hasOwn(src, 'agyPermissionReview') && typeof src.agyPermissionReview !== 'boolean') {
+    fail(`${basePath}.agyPermissionReview`, 'must be a boolean');
+  }
 
   let priority: LocalAgentPriority = defaults.priority;
   if (Object.hasOwn(src, 'priority')) {
@@ -395,6 +411,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
 
   return {
     priority,
+    ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,
     exceptions,
@@ -1045,7 +1062,8 @@ export function buildLocalAgentsGuidance(
   readyAgents: readonly LocalAgentId[],
   options?: { compact?: boolean },
 ): string {
-  if (readyAgents.length === 0) return '';
+  if (readyAgents.length === 0) return config.priority === 'local-first' && !LOCAL_AGENT_IDS.some(id => config.agents[id].enabled)
+    ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
   const list = readyAgents.join(', ');
   const writePolicy = effectiveLocalAgentWritePolicy(config);
   const writeBoundary = writePolicy === 'workspace-write'
@@ -1054,12 +1072,14 @@ export function buildLocalAgentsGuidance(
       ? 'Local agents automatically use isolated Git worktree branches with UI diff/merge for non-read-only tasks (code-review and scout stay read-only; pass `worktree: false` to force read-only, or `worktree: true` to force a worktree).'
       : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
   const backgroundContract = 'Local runs execute in the background by default (not DSH jobs). Completion and stall notices are reported to this session; use local_agent_result or local_agent_cancel with the runId and turn from the receipt.';
+  const preflight = 'The listed CLIs are enabled candidates, not a live readiness claim. For ordinary local-first work, local_agent_delegate checks readiness. Explain a confirmed pre-start unavailability before using DSH; never switch on uncertain readiness, a started run, or an empty answer.';
   if (config.priority === 'local-first') {
     if (options?.compact) {
       return [
         `[team-router: local-agents (${list}) · local-first]`,
         writeBoundary,
         backgroundContract,
+        preflight,
         'Always honor explicit user requests naming Codex, AGY, or DSH subagents directly.',
       ].join('\n');
     }
@@ -1067,6 +1087,7 @@ export function buildLocalAgentsGuidance(
       `[team-router: local-agents (${list}) · local-first]`,
       `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; runs in the background by default, supports \`worktree: true\` for isolated branch edits and \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
       backgroundContract,
+      preflight,
       'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming Codex, AGY, or DSH subagents directly.',
     ].join('\n');
   }

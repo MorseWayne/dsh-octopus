@@ -1,3 +1,4 @@
+import { type LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 export type AgyAcpMcpServerSpec = {
     name: string;
@@ -25,6 +26,8 @@ export interface AgyAcpTurnRequest {
     fallbackHistoryPrompt?: string;
     cwd: string;
     allowWrite: boolean;
+    agyPermissionReview?: boolean;
+    agyLiveTerminalPolicy?: LiveTerminalPolicy;
     timeoutMs: number;
     signal: AbortSignal;
     resumeThreadId?: string;

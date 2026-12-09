@@ -1,3 +1,4 @@
+import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { type AgyAcpMcpServerSpec } from './local-agent-acp.ts';
@@ -36,6 +37,8 @@ export interface LocalAgentExecutionRequest {
     fallbackHistoryPrompt?: string;
     cwd: string;
     allowWrite: boolean;
+    agyPermissionReview?: boolean;
+    agyLiveTerminalPolicy?: LiveTerminalPolicy;
     timeoutMs: number;
     signal: AbortSignal;
     /** Optional existing CLI thread/conversation ID to continue in-place. */

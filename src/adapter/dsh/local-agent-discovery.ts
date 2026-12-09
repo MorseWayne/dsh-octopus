@@ -9,6 +9,8 @@ import {
   LOCAL_AGENT_IDS,
   LOCAL_AGENT_LABELS,
   LOCAL_AGENT_STATUS_PATH,
+  LOCAL_AGENT_STATUS_TTL_MS,
+  localDiscoveryKey,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
   parseCodexModelList,
@@ -23,7 +25,6 @@ import {
 import { hostPackageSources } from './reviewed-coverage.ts';
 
 const execFileAsync = promisify(execFile);
-const CACHE_TTL_MS = 5 * 60_000;
 const VERSION_TIMEOUT_MS = 5_000;
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
 const AGY_PROBE_TIMEOUT_MS = 25_000;
@@ -377,7 +378,7 @@ export async function probeSingleLocalAgent(
 
   const resolved = resolveLocalAgentCommand(id, entryCfg.command);
   if (!resolved.command) {
-    return { ...base, available: false, models: [], ...(resolved.error ? { error: resolved.error } : {}) };
+    return { ...base, available: false, unavailableReason: 'missing-executable', models: [], ...(resolved.error ? { error: resolved.error } : {}) };
   }
   const command = resolved.command;
   const versionPromise = readVersion(id, command, signal);
@@ -390,6 +391,7 @@ export async function probeSingleLocalAgent(
         ...base,
         available,
         command,
+        ...(probe.signedIn === false ? { unavailableReason: 'signed-out' as const } : {}),
         ...(version ? { version } : {}),
         ...(probe.signedIn !== undefined ? { signedIn: probe.signedIn } : {}),
         ...(probe.quota ? { quota: probe.quota } : {}),
@@ -416,6 +418,7 @@ export async function probeSingleLocalAgent(
     ...base,
     available,
     command,
+    ...(probe.signedIn === false ? { unavailableReason: 'signed-out' as const } : {}),
     ...(version ? { version } : {}),
     ...(probe.signedIn !== undefined ? { signedIn: probe.signedIn } : {}),
     ...(probe.quota ? { quota: probe.quota } : {}),
@@ -432,18 +435,17 @@ export class LocalAgentDiscovery {
   private cacheKey: string | undefined;
   private cached: LocalAgentStatus[] | undefined;
   private cachedAt = 0;
-  private inflight: { key: string; promise: Promise<LocalAgentStatus[]> } | undefined;
+  private inflight: { controller: AbortController; promise: Promise<LocalAgentStatus[]> } | undefined;
 
   constructor(options?: { probeFn?: LocalAgentProbeFn; ttlMs?: number }) {
     this.probeFn = options?.probeFn ?? probeSingleLocalAgent;
-    this.ttlMs = options?.ttlMs ?? CACHE_TTL_MS;
+    this.ttlMs = options?.ttlMs ?? LOCAL_AGENT_STATUS_TTL_MS;
   }
 
-  private keyFor(config: LocalAgentsConfig): string {
-    return JSON.stringify([
-      config.agents.codex.command ?? '',
-      config.agents.agy.command ?? '',
-    ]);
+  snapshot(config: LocalAgentsConfig) {
+    if (!this.cached || this.cacheKey !== localDiscoveryKey(config)) return undefined;
+    const expiresAt = this.cachedAt + this.ttlMs;
+    return { agents: this.applyEnabledFlags(this.cached, config), checkedAt: this.cachedAt, expiresAt, fresh: Date.now() < expiresAt };
   }
 
   private applyEnabledFlags(statuses: readonly LocalAgentStatus[], config: LocalAgentsConfig): LocalAgentStatus[] {
@@ -452,7 +454,7 @@ export class LocalAgentDiscovery {
 
   /** Synchronous view of currently cached ready enabled local agents (never blocks prompt rendering). */
   getCachedReadyAgents(config: LocalAgentsConfig): LocalAgentId[] {
-    if (!this.cached || this.cacheKey !== this.keyFor(config)) return [];
+    if (!this.cached || this.cacheKey !== localDiscoveryKey(config) || Date.now() >= this.cachedAt + this.ttlMs) return [];
     return this.cached
       .filter(s => config.agents[s.id].enabled && s.available && s.models.length > 0)
       .map(s => s.id);
@@ -460,8 +462,11 @@ export class LocalAgentDiscovery {
 
   /** Fast synchronous check of enabled local agents that are either cached-available or have an installed binary. */
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
-    const key = this.keyFor(config);
-    if (this.cached && this.cacheKey === key) {
+    // Under local-first these are candidates, not a readiness assertion. Keep
+    // the tool and prompt available until actual dispatch does its preflight.
+    if (config.priority === 'local-first') return LOCAL_AGENT_IDS.filter(id => config.agents[id].enabled);
+    const key = localDiscoveryKey(config);
+    if (this.cached && this.cacheKey === key && Date.now() < this.cachedAt + this.ttlMs) {
       return this.cached
         .filter(s => config.agents[s.id].enabled && s.available && s.models.length > 0)
         .map(s => s.id);
@@ -472,32 +477,56 @@ export class LocalAgentDiscovery {
   invalidate(): void {
     this.cached = undefined;
     this.cachedAt = 0;
+    this.inflight?.controller.abort();
+    this.inflight = undefined;
   }
 
-  async probeAll(config: LocalAgentsConfig, options?: { forceRefresh?: boolean; signal?: AbortSignal }): Promise<LocalAgentStatus[]> {
-    const key = this.keyFor(config);
-    const now = Date.now();
-    if (!options?.forceRefresh && this.cached && this.cacheKey === key && now - this.cachedAt < this.ttlMs) {
-      return this.applyEnabledFlags(this.cached, config);
+  async probeAll(config: LocalAgentsConfig, options?: { forceRefresh?: boolean; dispatch?: LocalAgentId | 'auto'; signal?: AbortSignal }): Promise<LocalAgentStatus[]> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const key = localDiscoveryKey(config);
+    if (this.cacheKey !== key) {
+      this.invalidate();
+      this.cacheKey = key;
     }
-    if (!options?.forceRefresh && this.inflight && this.inflight.key === key) {
-      const list = await this.inflight.promise;
-      return this.applyEnabledFlags(list, config);
+    let run = this.inflight?.promise;
+    if (!run) {
+      const dispatch = options?.dispatch;
+      const retry = dispatch && !this.cached?.some(s => config.agents[s.id].enabled &&
+        (dispatch === 'auto' || dispatch === s.id) && s.available && s.models.length > 0);
+      if (!options?.forceRefresh && !retry && this.cached && Date.now() < this.cachedAt + this.ttlMs) {
+        return this.applyEnabledFlags(this.cached, config);
+      }
+      // The bounded CLI probes belong to discovery, not to the first browser
+      // or delegate waiting on them. Discard late results after a key change.
+      const controller = new AbortController();
+      const flight = Promise.all(LOCAL_AGENT_IDS.map(async id => {
+        try { return await this.probeFn(id, config, controller.signal); }
+        catch {
+          controller.signal.throwIfAborted();
+          return { id, label: LOCAL_AGENT_LABELS[id], enabled: config.agents[id].enabled, available:false,
+            models:[], probedAt:Date.now(), error:'CLI probe failed; readiness unconfirmed.' } satisfies LocalAgentStatus;
+        }
+      }))
+        .then(results => {
+          if (this.inflight?.promise === flight) {
+            this.cached = results;
+            this.cachedAt = Date.now();
+          }
+          return results;
+        }).finally(() => { if (this.inflight?.promise === flight) this.inflight = undefined; });
+      this.inflight = { controller, promise: flight };
+      run = flight;
     }
-
-    const run = Promise.all(LOCAL_AGENT_IDS.map(id => this.probeFn(id, config, options?.signal)))
-      .then(results => {
-        this.cacheKey = key;
-        this.cached = results;
-        this.cachedAt = Date.now();
-        return results;
-      })
-      .finally(() => {
-        if (this.inflight?.promise === run) this.inflight = undefined;
-      });
-    this.inflight = { key, promise: run };
-    const results = await run;
-    return this.applyEnabledFlags(results, config);
+    if (!signal) return this.applyEnabledFlags(await run, config);
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, {once:true});
+      if (signal.aborted) abort();
+    });
+    try { return this.applyEnabledFlags(await Promise.race([run, cancelled]), config); }
+    finally { signal.removeEventListener('abort', abort); }
   }
 }
 
@@ -517,8 +546,9 @@ export function localAgentStatusRoute(
       const forceRefresh = query.get('refresh') === '1' || query.get('refresh') === 'true';
       try {
         const config = getConfig();
-        const agents = await discovery.probeAll(config, { forceRefresh, signal: request.signal });
-        return Response.json({ agents }, { headers: noStore });
+        if (query.get('snapshot') !== '1') await discovery.probeAll(config, { forceRefresh, signal: request.signal });
+        if (localDiscoveryKey(config) !== localDiscoveryKey(getConfig())) return Response.json({error:'configuration_changed'}, {status:409, headers:noStore});
+        return Response.json(discovery.snapshot(config) ?? { agents: [] }, { headers: noStore });
       } catch (error) {
         return Response.json(
           { error: error instanceof Error ? error.message : 'probe_failed', agents: [] },

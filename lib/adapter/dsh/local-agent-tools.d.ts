@@ -43,6 +43,7 @@ export declare class LocalAgentTools {
         coverage?: ReviewedCoverage;
     });
     listShareableHostTools(preferredOwner?: Agent): HostToolCatalogItem[];
+    private agyTerminalOptions;
     private resolveCodexFastOptions;
     private withTurnCapabilityBridge;
     private launchManagedTurn;

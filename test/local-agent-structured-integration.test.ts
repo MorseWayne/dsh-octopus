@@ -12,6 +12,7 @@ import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts'
 import { LOCAL_AGENT_DELEGATE_TOOL, LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 
 const posix = { skip: process.platform === 'win32' ? 'POSIX shebang fixture' : false };
+const workspaceQuery = "find . -maxdepth 4 -not -path '*/.*' -not -path './node_modules*' -name '*turn-driver*' -o -name '*.ts' | sort";
 
 function makeTempGitRepo(): { repo: string; worktrees: string; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), 'dtr-struct-int-'));
@@ -517,5 +518,65 @@ createInterface({ input: process.stdin }).on('line', async line => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  for (const write of [false, true]) test(`AGY ${write ? 'writable' : 'read-only'} terminal query runs, then a no-text policy failure reaches its owner`, { ...posix, timeout: 10000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dtr-permission-receipt-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'package.json'), '{}');
+    writeFileSync(join(dir, 'sample.ts'), '');
+    const command = join(dir, 'mock-agy.cjs');
+    writeFileSync(command, `#!/usr/bin/env node
+const rl = require('node:readline').createInterface({input: process.stdin});
+const send = o => console.log(JSON.stringify({jsonrpc:'2.0', ...o}));
+const sid = 'fixture'; let prompt;
+const ask = (id, cmd) => send({id, method:'session/request_permission',params:{sessionId:sid,
+  toolCall:{kind:'execute',name:'run_command',toolCallId:String(id),title:'synthetic private title',rawInput:{CommandLine:cmd,Cwd:process.cwd(),Blocking:true,WaitMsBeforeAsync:0,explanation:'synthetic private purpose'}},
+  options:[{kind:'allow_once',optionId:'yes'},{kind:'reject_once',optionId:'no'}]}});
+const update = u => send({method:'session/update',params:{sessionId:sid,update:u}});
+rl.on('line', line => {const m=JSON.parse(line);
+  if(m.method==='initialize') send({id:m.id,result:{}});
+  if(m.method==='session/new') send({id:m.id,result:{sessionId:sid}});
+  if(m.method==='session/prompt') {prompt=m.id;ask('query',${JSON.stringify(workspaceQuery)});}
+  if(m.id==='query') {
+    if(m.result.outcome.optionId!=='yes') process.exit(81);
+    const out=require('node:child_process').execFileSync('/bin/sh',['-c',${JSON.stringify(workspaceQuery)}],{encoding:'utf8'});
+    if(out.trim()!=='./sample.ts') process.exit(82);
+    update({sessionUpdate:'tool_call_update',toolCallId:'query',status:'completed',rawOutput:out});
+    update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'prior synthetic draft'}});
+    ask('synthetic-private-id','privateprogram fixturesecret');
+  }
+  if(m.id==='synthetic-private-id' && m.result.outcome.optionId==='no') ask('outside','cat ../privatefile');
+  if(m.id==='outside' && m.result.outcome.optionId==='no') ask('pipe','find . | sort -o privatefile');
+  if(m.id==='pipe' && m.result.outcome.optionId==='no') ask('validation','npm test');
+  if(m.id==='validation') {
+    if(m.result.outcome.optionId!=='no') process.exit(83);
+    update({sessionUpdate:'tool_call_update',toolCallId:'validation',status:'failed',rawOutput:'synthetic private output'});
+    send({id:prompt,result:{stopReason:'end_turn'}});
+  }
+});`, { mode: 0o755 });
+    const notice = Promise.withResolvers<{content: Array<{text: string}>}>();
+    let notices = 0;
+    const rootAgent = { id: 'owner', status: 'idle', followup: (m: never) => { notices++; notice.resolve(m); }, session: { header: { cwd: dir } } };
+    const { ctx, getRegisteredTool } = makeRichFakeContext(rootAgent);
+    const routing = createDefaultRoutingConfig();
+    routing.localAgents = { ...createDefaultLocalAgentsConfig(), agyPermissionReview: true, writePolicy: write ? 'workspace-write' : 'read-only',
+      agents: { codex: { enabled: false }, agy: { enabled: true, command } } };
+    const discovery = new LocalAgentDiscovery({ probeFn: async id => ({ id, label: id, enabled: id === 'agy', available: id === 'agy', command,
+      probedAt: 1, models: [{id: 'gemini', label: 'Gemini', efforts: []}] }) });
+    const tracker = new LocalAgentRunTracker();
+    const localTools = new LocalAgentTools(ctx, {config: () => routing, root: () => true}, {discovery, tracker});
+    localTools.install(); localTools.refresh(rootAgent as never);
+    const bg = await getRegisteredTool(LOCAL_AGENT_DELEGATE_TOOL).execute({agent:'agy',category:'scout',description:'Synthetic task',prompt:'Synthetic private prompt',run_in_background:true},
+      { agent:rootAgent,callId:'local',signal:AbortSignal.timeout(10000) }) as {runId:string};
+    const message = await notice.promise;
+    const receipt = JSON.parse(message.content[0]!.text);
+    assert.equal(receipt.status, 'failed');
+    assert.match(receipt.body, /denied 4 AGY terminal request\(s\); #2 \(generic\): unsupported command, pipeline or arguments; #3 \(cat\): path outside permitted workspace boundary; #4 \(find\): unsupported command, pipeline or arguments; #5 \(npm\):/);
+    assert.match(receipt.body, write ? /executor confinement unverified/ : /validation script not permitted in read-only turn/);
+    assert.match(receipt.body, /not a user refusal.*1 completed, 1 failed, 0 unfinished.*not verified.*No automatic retry/s);
+    assert.doesNotMatch(receipt.body, /sample\.ts|synthetic|npm test|privatefile|privateprogram|fixturesecret|sort -o|prior .*draft/i);
+    assert.equal(tracker.turnResult(bg.runId, 1)?.error, receipt.body);
+    assert.equal(notices, 1);
   });
 });

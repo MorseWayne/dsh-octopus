@@ -77,7 +77,9 @@ v3.3.0 不再把关键控制信息挤进用户的第一句 prompt，而是把它
 - **Codex `app-server` JSON-RPC 2.0**：路由与宿主规则通过原生 `developerInstructions` 传递；线程支持 `thread/resume`，运行中可用 `turn/steer` 插话、`turn/interrupt` 取消；每轮明确 `read-only` 或 `workspace-write` 沙箱。Codex Fast Mode 在设置里通过 `codex.fastMode` 配置（默认服务档位以 `service_tier: "priority"` 表示，发送到 app-server 时对应 `serviceTier: "priority"`），调用时可用 `fast: true/false` 一次覆盖；支持的模型即为 **Fast 2x 优先速度档**，不支持时会平稳跳过。
 - **AGY `agy acp` 持久协议**：系统规则优先放进 `_meta.antigravity.systemPrompt.append`，支持原生 `session/resume` / `session/load` 多轮恢复；`session/request_permission` 按路径、命令、MCP 来源和读写策略逐次判定，在 `scout` / `code-review` 只读沙箱中自动放行允许的桥接 MCP 调用，同时严格拒绝越界写入与危险操作，协议能力不足时保留历史回退路径。
 
-两条通道共享同一套 DSH 任务路由和实时观测，但不强行抹平差异：系统指令、续聊、插话、取消、沙箱和权限都由各自的原生协议表达，因而更容易在 CLI 升级、权限询问或连接异常时给出可解释的状态。
+**本机 AGY 终端权限。** Team Router 对实际运行目录内、能明确识别的 POSIX 查询返回单次许可。`find` 的字面表达式可接不带参数的 `sort`；这不放行其他管道、重定向、Shell 展开或写入。可写任务中，对明确的单文件操作及目录创建、移除另行逐项检查。项目脚本及依赖 Git 仓库配置的命令（包括普通 `git status`、`git diff`）不再自动放行；可用 `git --no-pager --no-optional-locks diff --no-index --no-ext-diff --no-textconv -- A B` 比较两个明确的工作区文件。Windows 上不会套用此 POSIX 语法来授权。原生文件编辑和 MCP 仍走各自的策略。终端请求被拒后若没有 AGY 答复，主助手会收到插件的拒绝原因及已观测到的工具状态数量，不猜测文件改动，也不自动重派。
+
+**当前启动器不支持权限复核。** AGY 卡片提供独立的偏好 `localAgents.agyPermissionReview`，默认关闭。即使保存为开启，也不会发起裁判请求：终端命令由 AGY 执行，ACP 客户端不拥有实际进程。工作树和 `--sandbox` 参数都不能证明单次动作受到约束，而把整个 CLI 放入沙箱还会影响 AGY 自身状态和用户的 MCP。受限执行器必须在复核前后绑定同一动作；复核契约只允许发送本次工作区验证目标、字面验证命令及相对目录 `.`，不发送对话、文件内容、环境变量或凭据。此偏好不改变路由裁判，也不能提升只读权限。
 
 <a id="local-cli-agents"></a>
 
@@ -86,6 +88,7 @@ v3.3.0 不再把关键控制信息挤进用户的第一句 prompt，而是把它
 上面的三项优化解决“现场、能力、协议”三类基础问题；日常使用再由一组轻量的协同能力把它们串起来：
 
 - **零配置探活与额度联动**：自动发现 Codex / AGY 的路径、版本、登录态、实时模型/档位和额度/限流；自动选模会避开 quota 紧张或耗尽的 CLI，明确点名仍以用户要求为准。
+- **本地优先不依赖打开设置页**：设置页和派单共享宿主最近一次检测。重新打开面板先显示上次结果和时间；5 分钟内直接复用，过期后台更新，也可手动刷新。同时发生的检测只跑一次。普通本地优先派单在没有新鲜可用候选时自行复检；仅在确认本地不可用、任务尚未启动并说明原因后才考虑 DSH。探测超时表示未确认，已启动的任务不会因失败或空答自动改派。
 - **后台执行但不制造 DSH Job 噪音**：`local_agent_delegate` 默认返回 `{ status: "background", runId, turn }`，长时间静默只提醒不强杀；用 `local_agent_result` 分页读回结果，用 `local_agent_cancel` 精确停止某一轮。
 - **右侧栏实时 SSE**：聊天卡片、Session Panel 和右侧栏共享运行状态；中间步骤自动折叠，完成有未读徽章和可选提示音，追问可以排队或立即 steer，续聊时可换模型/思考档位，也可一键交接给另一名 Agent。
 - **环境准备与可审阅结果**：`.worktreeinclude`、`sharedDirs`、`setupCommand` 负责隔离环境；Diff 支持逐行批注并一次性发回 Agent。运行快照采用原子落盘，DSH 重启后可恢复历史，重启中的任务会收敛为 `killed`，不留下僵尸状态。

@@ -24,6 +24,7 @@ import {
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
+  localDiscoveryKey,
   findModelInAgent,
   isLocalAgentId,
   isLocalAgentWritePolicy,
@@ -316,6 +317,18 @@ export class LocalAgentTools {
     }
   }
 
+  private agyTerminalOptions(agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) {
+    if (agent !== 'agy') return {};
+    return { agyPermissionReview: localCfg.agyPermissionReview === true, agyLiveTerminalPolicy: () => {
+      const routing = this.access.config();
+      const current = effectiveLocalAgentsConfig(routing.localAgents);
+      return { active: !this.lifetime.signal.aborted && !!owner && this.access.root(owner) && !routing.reviewed && current.agents.agy.enabled &&
+          current.agents.agy.command === localCfg.agents.agy.command,
+        allowWrite: inWorktree || effectiveLocalAgentWritePolicy(current) === 'workspace-write',
+        reviewEnabled: current.agyPermissionReview === true };
+    } };
+  }
+
   private resolveCodexFastOptions(
     agentId: LocalAgentId,
     localCfg: LocalAgentsConfig,
@@ -530,6 +543,7 @@ export class LocalAgentTools {
       const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
       return await this.runner({
         agent: existing.agent!,
+        ...this.agyTerminalOptions(existing.agent!, owner, localCfg, existing.worktree?.status === 'active'),
         command: chosenStatus.command!,
         cliModel,
         ...(cliEffort ? { cliEffort } : {}),
@@ -860,6 +874,7 @@ export class LocalAgentTools {
         return await this.runner({
           agent: req.targetAgent,
           command: targetCommand,
+          ...this.agyTerminalOptions(req.targetAgent, owner, localCfg, !!transferredWorktree),
           cliModel,
           ...(cliEffort ? { cliEffort } : {}),
           prompt: fullPrompt,
@@ -1035,7 +1050,7 @@ export class LocalAgentTools {
   }
 
   install(): void {
-    this.ctx.effect(() => () => { this.lifetime.abort(); return this.driver.dispose(); }, 'teamRouter.localAgentsLifetime');
+    this.ctx.effect(() => () => { this.lifetime.abort(); this.discovery.invalidate(); return this.driver.dispose(); }, 'teamRouter.localAgentsLifetime');
     const jsonOutput = {
       schema: { type: 'json' } as const,
       render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -1263,7 +1278,23 @@ export class LocalAgentTools {
         const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
           // 1) Zero-side-effect preflight: probe & select target BEFORE creating any Git worktree branch.
           runSignal.throwIfAborted();
-          const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
+          const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal,
+            ...(localCfg.priority === 'local-first' ? { dispatch: requestedAgent ?? 'auto' as const } : {}) });
+          runSignal.throwIfAborted();
+          const liveRouting = this.access.config();
+          const liveCfg = effectiveLocalAgentsConfig(liveRouting.localAgents);
+          if (liveRouting.reviewed || liveCfg.priority !== localCfg.priority || localDiscoveryKey(liveCfg) !== localDiscoveryKey(localCfg)) {
+            throw new PreparationRefused('Local policy changed during preflight; no CLI task started. Do not change channels.');
+          }
+          if (localCfg.priority === 'local-first') {
+            const eligible = statuses.filter(s => s.enabled && (!requestedAgent || s.id === requestedAgent));
+            if (!eligible.some(s => s.available && s.models.length)) {
+              const known = eligible.every(s => !!s.unavailableReason);
+              const details = eligible.map(s => `${s.id}: ${s.unavailableReason ?? 'probe inconclusive'}`).join('; ') || 'disabled in settings';
+              const canFallback = known && !requestedAgent && !requestedModel && !requestedEffort;
+              throw new PreparationRefused(`No CLI task started. ${known ? 'Local unavailable' : 'Local readiness unconfirmed'} (${details}). ${canFallback ? 'Report the reason before using the configured DSH fallback.' : 'Do not switch channels.'}`);
+            }
+          }
           const selection = selectLocalAgentTarget(localCfg, statuses, {
             ...(requestedAgent ? { agent: requestedAgent } : {}),
             category: cat.id,
@@ -1459,6 +1490,7 @@ export class LocalAgentTools {
             return await this.runner({
               agent: finalAgent,
               command: chosenStatus.command!,
+              ...this.agyTerminalOptions(finalAgent, caller, localCfg, useWorktree),
               cliModel: finalCliModel,
               ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
               prompt: fullPrompt,

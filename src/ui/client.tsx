@@ -486,6 +486,7 @@ export function apply(ctx: Context): void {
       <section role="tabpanel" id={`${instance}-atlas-pane`} aria-labelledby={`${instance}-atlas-tab`} hidden={tab!=='atlas'}>{tab==='atlas'&&<CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/>}</section>
       <section role="tabpanel" id={`${instance}-localAgents-pane`} aria-labelledby={`${instance}-localAgents-tab`} hidden={tab!=='localAgents'}>
         {tab==='localAgents' && draft && <LocalAgentsPanel
+          savedAgents={host.value?.routing?.localAgents}
           t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
           onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)}
         />}

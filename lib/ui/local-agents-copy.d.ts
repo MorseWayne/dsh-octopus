@@ -2,6 +2,9 @@ export declare const localAgentsEn: {
     tabRouting: string;
     tabLocalAgents: string;
     localAgentsFastMode: string;
+    agyPermissionReview: string;
+    agyReviewUnavailable: string;
+    agyReviewData: string;
     localAgentsFastModeSpeed: string;
     localAgentsPriorityModels: string;
     hostCapabilitiesTitle: string;
@@ -61,6 +64,9 @@ export declare const localAgentsEn: {
     localAgentsNoReviewer: string;
     localAgentsRefresh: string;
     localAgentsRefreshing: string;
+    localAgentsCheckedAt: string;
+    localAgentsUpdating: string;
+    localAgentsUnconfirmed: string;
     localAgentsStatusReady: string;
     localAgentsStatusDisabled: string;
     localAgentsStatusMissing: string;
