@@ -79,4 +79,6 @@ export interface DecidePermissionOptions {
     /** Optional LLM auto-reviewer used for native ACP permission requests under DSH `auto` preset. */
     autoReview?: NativeAutoReviewer;
 }
+export declare function hasSecurityWarning(req: RequestPermissionParams): boolean;
+export declare function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: SessionPolicy): boolean;
 export declare function decidePermission(req: RequestPermissionParams, readPolicy: () => SessionPolicy, ask: (reason: string) => Promise<string>, signal: AbortSignal, launchPolicy?: SessionPolicy, choose?: (req: RequestPermissionParams) => Promise<string | undefined>, opts?: DecidePermissionOptions): Promise<RequestPermissionResult>;

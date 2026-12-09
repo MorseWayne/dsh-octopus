@@ -4,7 +4,7 @@ import { decidePermission, cancelled, canFinishConfinedTurn, policyKey, SessionP
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
@@ -58,6 +58,7 @@ import {
   type UsageTotals,
 } from '../../../../core/agy-types.ts'
 
+import { delegatedPermission, type DelegatedPermissions } from './delegated-permission.ts'
 import { isDelegatedFileRead } from './delegation-read.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { UsageStore } from './usage-store.ts'
@@ -69,14 +70,16 @@ import {
   requireFileCredentialMode,
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
-import { createPrivateProcessTemp } from './session-cleanup.ts'
+import { createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
-export interface DelegatedTurnOptions {
+export interface DelegatedTurnOptions extends DelegatedPermissions {
+  timeoutMs?: number
+  validate?(): void
   effort?: string
   resumeThreadId?: string
   mcpServers?: (http: boolean) => AcpMcpServerSpec[]
@@ -1035,15 +1038,27 @@ export class AcpSessionPool extends EventEmitter {
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
     source?: CatalogProbeSource,
     delegation?: { validate(): void; bin: string },
-  ): Promise<{ client: AcpClient; initResult: InitializeResult }> {
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = delegation?.bin ?? (typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin)
     if (!bin) throw new Error('agy binary not found — install Antigravity CLI first')
     // The host owns the writable roots. Never implicitly grant the credential or executable directory.
     // Global CLI flags precede the acp subcommand. Strict asks even for native reads and preserves deny rules.
-    const command = delegation ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', agentMode: 'plan' }),
+    const command = delegation ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
       'acp', '--include-default-customizations=false'] : [bin, 'acp']
-    const argv = await this.deps.prepareArgv(command, policy, signal)
+    const home = typeof account === 'string' && delegation && policy.mode === 'workspace-write'
+      ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
+    const filePolicy = home && env?.HOME === resolve(home)
+      ? { ...policy, additionalWritableRoots: delegatedStateRoots(env.HOME, policy.workspaceRoot) } : policy
+    let argv = await this.deps.prepareArgv(command, filePolicy, signal)
+    // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs.
+    if (process.platform === 'linux' && delegation && policy.mode === 'workspace-write') {
+      const separator = argv.indexOf('--')
+      if (separator < 0 || !hasPrivateTmpMount(argv, '/tmp'))
+        throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
+      // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace.
+      argv = [...argv.slice(0, separator), '--chdir', policy.workspaceRoot, ...argv.slice(separator)]
+    }
     delegation?.validate()
     signal.throwIfAborted()
     if (!argv[0] || this.disposed) throw new Error('ACP launch unavailable')
@@ -1062,20 +1077,23 @@ export class AcpSessionPool extends EventEmitter {
       ? this.accountProvider.getProfile(account)?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
     const business = method === 'oauth-business'
     const temp = createPrivateProcessTemp(env, { argv })
+    const closed = Promise.withResolvers<void>()
     const client = new AcpClient({ bin: exe, args, env: temp.env, cwd: policy.workspaceRoot, privateAuthDiagnostics:business || !!delegation,
-      onClose: () => { temp.cleanup() },
+      onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
       defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation ? undefined : this.deps.log })
     const stop = () => client.dispose(signal.reason)
     signal.addEventListener('abort', stop, { once: true })
     try {
-      try { client.start() } catch (err) { temp.cleanup(); throw err }
+      try { client.start() } catch (err) { closed.resolve(); temp.cleanup(); throw err }
       this.deps.log?.(`ACP started for "${policy.sessionId}" (pid=${client.pid}, executable=${argv[0]})${source ? ` source=${source}` : ''}`)
       const initResult = await client.initialize()
       if (business) await client.authenticate('oauth-business')
       signal.throwIfAborted()
-      return { client, initResult }
+      return { client, initResult, closed: closed.promise }
     } catch (err) {
-      client.dispose(); signal.throwIfAborted()
+      client.dispose()
+      if (delegation) await closed.promise
+      signal.throwIfAborted()
       if (business) throw new Error('企业 ACP 身份核验未通过，请检查 CLI 版本、登录状态和网络')
       throw err
     } finally { signal.removeEventListener('abort', stop) }
@@ -1502,26 +1520,29 @@ export class AcpSessionPool extends EventEmitter {
     return { currentModel, configOptions, route }
   }
 
-  /** One named lease for the entire turn, including a native session load. The child API always uses the file-read gate. */
+  /** One named lease for the entire turn, including native resume or load. */
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
-    parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {},
-    worktablePermission?: (request: RequestPermissionParams) => RequestPermissionResult) {
+    parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
     if (!this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Delegated account unavailable')
+    const timeoutMs = options.timeoutMs ?? this.deps.getConfig().requestTimeoutMs
     const local = new AbortController()
     const signal = AbortSignal.any([ownerSignal, local.signal, this.lifetime.signal,
-      this.generation(accountId).controller.signal, AbortSignal.timeout(Math.min(this.deps.getConfig().requestTimeoutMs, 120_000))])
+      this.generation(accountId).controller.signal, AbortSignal.timeout(timeoutMs)])
     const validate = () => {
       signal.throwIfAborted()
+      options.validate?.()
       const policy = authority()
       const sample = this.quotaSamples.get(accountId)
       const buckets = sample && mapQuotaGroupsToFamilies(sample.groups)[classifyModelFamily(model)]
       const exhausted = [buckets?.fiveHour, buckets?.sevenDay].some(b =>
         b && b.remainingFraction === 0 && (b.resetAt === undefined || b.resetAt > Date.now()))
-      if (exhausted || !this.deps.getConfig().enabled || (!worktablePermission && (policy.mode !== 'read-only' || policy.approval !== 'never')) ||
-          !this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Read-only delegation unavailable')
+      if (exhausted || !this.deps.getConfig().enabled || policy.mode === 'danger-full-access' || policy.approval !== 'never' ||
+          (policy.mode === 'workspace-write' && policy.additionalWritableRoots?.length) ||
+          !this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Confined delegation unavailable')
       return policy
     }
     const policy = validate()
+    const readOnly = policy.mode === 'read-only'
     const executable = this.deps.resolveBin()
     if (!executable || !isAbsolute(executable) || !this.accountProvider.acquireQuotaLease)
       throw new Error('Named account or absolute agy executable unavailable')
@@ -1533,13 +1554,14 @@ export class AcpSessionPool extends EventEmitter {
     let stage = 'account and egress checks'
     let sessionId: string | undefined
     let client: AcpClient | undefined
+    let closed: Promise<void> | undefined
     const stop = addAbortListener(signal, () => client?.dispose())
     try {
       validate()
       if (lease.accountId !== accountId) throw new Error('Account lease mismatch')
       await this.assertEgressAllowed(lease.accountId, lease.env, signal)
       if (lease.requiresFileCredentialMode) {
-        const versionArgv = await this.deps.prepareArgv([bin, '--version'], validate(), signal)
+        const versionArgv = await this.deps.prepareArgv([bin, '--version'], { ...validate(), mode: 'read-only' }, signal)
         await requireFileCredentialMode(versionArgv, lease.env, validate().workspaceRoot, signal)
       }
 
@@ -1548,7 +1570,7 @@ export class AcpSessionPool extends EventEmitter {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
-          if (worktablePermission) return worktablePermission(req)
+          if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
           if (!isDelegatedFileRead(req, current.workspaceRoot)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
           return isDelegatedFileRead(req, validate().workspaceRoot) ? decision : cancelled()
@@ -1557,27 +1579,41 @@ export class AcpSessionPool extends EventEmitter {
           return cancelled()
         }
       }
-      const launched = await this.newClient(accountId, validate(), lease.env, signal, permission, undefined, undefined, worktablePermission ? undefined : { bin, validate })
+      const launched = await this.newClient(accountId, validate(), lease.env, signal, permission, undefined, undefined, { bin, validate })
       client = launched.client
+      closed = launched.closed
       stage = 'session creation'
       const params = { cwd: validate().workspaceRoot, mcpServers: options.mcpServers?.(launched.initResult.agentCapabilities?.mcpCapabilities?.http === true) ?? [] }
-      let setup: SessionNewResult
+      let setup: SessionNewResult | undefined
+      let resumedVia: 'resume' | 'load' | undefined
       if (options.resumeThreadId) {
-        if (!supportsSessionLoad(launched.initResult)) throw new Error('Account peer does not support session/load')
-        const loaded = await client.sessionLoad({ ...params, sessionId: options.resumeThreadId })
-        if (loaded.sessionId && loaded.sessionId !== options.resumeThreadId) throw new Error('Loaded session identity mismatch')
-        setup = { ...loaded, sessionId: options.resumeThreadId }
+        const restore = { ...params, sessionId: options.resumeThreadId }
+        const canLoad = supportsSessionLoad(launched.initResult)
+        if (supportsSessionResume(launched.initResult)) {
+          try {
+            setup = restoredSessionResult(await client.sessionResume(restore), restore.sessionId)
+            resumedVia = 'resume'
+          } catch (err) {
+            signal.throwIfAborted()
+            if (!canLoad || !(canReplaceUnrestorableSession(err) || canFallbackFromResumeToLoad(err))) throw err
+          }
+        }
+        if (!setup) {
+          if (!canLoad) throw new Error('Account peer cannot restore this session')
+          setup = restoredSessionResult(await client.sessionLoad(restore), restore.sessionId)
+          resumedVia = 'load'
+        }
       } else setup = await client.sessionNew(params)
       if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
       sessionId = setup.sessionId
       // Require the requested per-process configuration to be reflected at startup, before any prompt.
-      if (!worktablePermission && (findCurrentOption(setup.configOptions ?? [], 'mode') ?? setup.modes?.currentModeId) !== 'plan')
+      if (readOnly && (findCurrentOption(setup.configOptions ?? [], 'mode') ?? setup.modes?.currentModeId) !== 'plan')
         throw new Error('ACP did not confirm the restricted startup mode')
       stage = 'account-specific model selection'
       const selected = await this.selectAdvertisedModel(client, setup, accountId, model, setup.configOptions, options.effort, true)
       const actualModel = selected.currentModel
       const actualEffort = selected.route?.kind === 'config' ? selected.route.effort ?? options.effort : options.effort
-      if (!selected.route || (!worktablePermission && (selected.route.kind !== 'config' ||
+      if (!selected.route || (readOnly && (selected.route.kind !== 'config' ||
           findCurrentOption(selected.configOptions, 'mode') !== 'plan' ||
           findCurrentOption(selected.configOptions, 'model') !== actualModel ||
           (actualEffort && findCurrentOption(selected.configOptions, 'thought_level') !== actualEffort)))) {
@@ -1585,19 +1621,19 @@ export class AcpSessionPool extends EventEmitter {
       }
       const actualCwd = () => {
         const current = validate().workspaceRoot
-        if (process.platform === 'linux' && realpathSync.native(`/proc/${client!.pid}/cwd`) !== current)
+        if (process.platform === 'linux' && readOnly && realpathSync.native(`/proc/${client!.pid}/cwd`) !== current)
           throw new Error('ACP process directory changed')
         return current
       }
       actualCwd()
       let text = ''
       client.onSessionUpdate(sessionId, update => {
-        if (!worktablePermission && update.sessionUpdate === 'config_option_update') {
+        if (readOnly && update.sessionUpdate === 'config_option_update') {
           const opts = Array.isArray(update.configOptions) ? update.configOptions : []
           if (findCurrentOption(opts, 'model') !== actualModel || findCurrentOption(opts, 'mode') !== 'plan' ||
               (actualEffort && findCurrentOption(opts, 'thought_level') !== actualEffort)) local.abort()
         } else if (update.sessionUpdate === 'current_mode_update') {
-          if (!worktablePermission && update.currentModeId !== 'plan') local.abort()
+          if (readOnly && update.currentModeId !== 'plan') local.abort()
         } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
             'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string') {
           if (text.length + update.content.text.length > 1024 * 1024) local.abort()
@@ -1607,7 +1643,7 @@ export class AcpSessionPool extends EventEmitter {
       })
       stage = 'prompt execution'
       const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
-      const result = await client.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: prompt }] })
+      const result = await client.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: prompt }] }, timeoutMs)
       const cwd = actualCwd()
       const failure = watcher.check(result)
       this.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
@@ -1615,20 +1651,19 @@ export class AcpSessionPool extends EventEmitter {
       if (!['end_turn', 'stop'].includes(result.stopReason)) throw new Error('Incomplete delegated turn')
       this.reportAccountSuccess(lease.accountId, model)
       validate()
-      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(text), acpSessionId: sessionId, ...(result.usage ? { usage: result.usage } : {}) }
+      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(text), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(result.usage ? { usage: result.usage } : {}) }
     } catch (err) {
       if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
         this.reportAccountFailure(accountId, model, err)
       }
-      if (signal.aborted) throw new DOMException('Read-only delegation stopped', 'AbortError')
-      throw new Error(`Read-only ACP delegation failed during ${stage}`)
+      if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
+      throw new Error(`Confined ACP delegation failed during ${stage}`)
     } finally {
-      if (sessionId && client?.isRunning && !signal.aborted)
-        await client.request('session/close', { sessionId }, 1_000).catch(() => {})
       stop[Symbol.dispose]()
       client?.dispose()
+      await closed
       await lease.release()
-      if (signal.aborted) throw new DOMException('Read-only delegation stopped', 'AbortError')
+      if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
     }
   }
 

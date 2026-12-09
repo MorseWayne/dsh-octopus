@@ -1,3 +1,5 @@
+import type { LocalAgentRunEvidence } from './agent-adapter.ts';
+export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 import type { LocalAgentId } from './local-agents.ts';
 /** Owner-only read/stream/control routes for live and recent local agent runs. */
 export declare const LOCAL_AGENT_RUNS_PATH = "api/team-router/local-agents/runs";
@@ -26,6 +28,7 @@ export interface LocalAgentWorktreeSetupSummary {
     warnings?: string[];
 }
 export interface LocalAgentWorktreeInfo {
+    directoryIdentity?: string;
     path: string;
     branch: string;
     baseBranch: string;
@@ -115,6 +118,7 @@ export interface LocalAgentRunReviewInfo {
     reason?: string;
 }
 export interface LocalAgentRunSnapshot {
+    evidence?: LocalAgentRunEvidence;
     runId: string;
     callId?: string;
     jobId?: string;

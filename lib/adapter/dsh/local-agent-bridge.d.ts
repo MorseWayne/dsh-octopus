@@ -76,6 +76,7 @@ export declare function listShareableHostToolsCatalog(ctx: Context, agent?: Agen
 export declare function startLocalAgentCapabilityBridge(options: LocalAgentCapabilityBridgeOptions): Promise<{
     serverName: string;
     url: string;
+    toolNames: string[];
     listedToolsCount: number;
     eagerToolsCount: number;
     lazyToolsCount: number;

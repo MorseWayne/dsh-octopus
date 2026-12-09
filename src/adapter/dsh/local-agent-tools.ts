@@ -16,10 +16,13 @@ import {
   isLocalAgentRunLive,
   summarizeRunTokens,
   truncateRunText,
+  type LocalAgentRunEvidence,
   type LocalAgentRunReviewInfo,
   type LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
 import {
+  DELEGATED_APPROVAL_POLICIES,
+  isDelegatedApprovalPolicy,
   isBuiltinLocalAgentId,
   routeSummary,
   formatLocalAgentLabel,
@@ -34,6 +37,7 @@ import {
   selectLocalAgentTarget,
   shouldAutoWorktree,
   type HostToolCatalogItem,
+  type DelegatedApprovalPolicy,
   type TaskConstraints,
   type LocalAgentWritePolicy,
   type LocalAgentId,
@@ -63,6 +67,7 @@ import {
   discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
   mergeLocalAgentWorktree,
+  verifyManagedWorktree,
 } from './local-agent-worktree.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 import { reviewShortlist } from './reviewed-dispatch.ts';
@@ -346,6 +351,33 @@ export class LocalAgentTools {
     } };
   }
 
+  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest) {
+    const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
+    const evidence: LocalAgentRunEvidence = {
+      approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
+      ...(request.accountId ? { accountId: request.accountId } : {}),
+      ...(request.resumeThreadId ? { threadId: request.resumeThreadId } : {}),
+    };
+    this.tracker.updateMeta(runId, { evidence });
+    if (request.agent === 'agy' && worktree) await verifyManagedWorktree(worktree);
+    try {
+      const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active' });
+      if (execution.threadId) evidence.threadId = execution.threadId;
+      evidence.continuationMode = execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');
+      if (execution.resumedVia) evidence.resumedVia = execution.resumedVia;
+      return { ...execution, evidence };
+    } finally {
+      if (worktree?.status === 'active') {
+        try {
+          if (request.agent === 'agy') await verifyManagedWorktree(worktree);
+          const diff = await getLocalAgentWorktreeDiff(runId, worktree);
+          evidence.changedFiles = diff.files.slice(0, 256).map(file => file.path);
+        } catch { /* An absent list means change inspection was unavailable. */ }
+      }
+      this.tracker.updateMeta(runId, { evidence });
+    }
+  }
+
   private resolveCodexFastOptions(
     agentId: LocalAgentId,
     localCfg: LocalAgentsConfig,
@@ -486,6 +518,10 @@ export class LocalAgentTools {
     if (!existing || !existing.agent || !existing.threadId) {
       throw new PreparationRefused(`Cannot resume local agent run "${runId}": missing agent or threadId.`);
     }
+    if (options?.approvalPolicy && existing.agent !== 'agy')
+      throw new PreparationRefused('approval_policy requires the AGY executor.');
+    if (options?.accountId !== undefined && options.accountId !== existing.accountId)
+      throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
     const routing = this.access.config();
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
     if (routing.reviewed || localCfg.agents[existing.agent]?.enabled === false) {
@@ -573,7 +609,9 @@ export class LocalAgentTools {
       if (options?.constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
       const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
-      return await this.runner({
+      const approvalPolicy = options?.approvalPolicy ?? existing.evidence?.approvalPolicy;
+      return await this.runTurn(runId, existing.worktree?.status === 'active' ? existing.worktree : undefined, {
+        ...(approvalPolicy ? { approvalPolicy } : {}),
         agent: existing.agent!,
         ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
         ...route,
@@ -642,6 +680,7 @@ export class LocalAgentTools {
       durationMs: execution.durationMs,
       ...(execution.threadId ? { threadId: execution.threadId } : {}),
       ...(execution.usage ? { usage: execution.usage } : {}),
+      evidence: execution.evidence,
       response: execution.response,
     };
   }
@@ -654,6 +693,8 @@ export class LocalAgentTools {
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
+    if (options?.accountId !== undefined && options.accountId !== existing.accountId)
+      return { ok: false, status: 409, error: 'Cannot switch account on an in-place resume; use handoff instead' };
     if (isLocalAgentRunLive(existing.phase)) {
       return { ok: false, status: 409, error: 'Run is currently active' };
     }
@@ -885,7 +926,7 @@ export class LocalAgentTools {
       runSignal.throwIfAborted();
       const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-        return await this.runner({
+        return await this.runTurn(newRunId, transferredWorktree, {
           agent: req.targetAgent,
           ...route,
           command: targetCommand,
@@ -949,6 +990,7 @@ export class LocalAgentTools {
         durationMs: execution.durationMs,
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
+        evidence: execution.evidence,
         response: execution.response,
       };
     });
@@ -1092,7 +1134,7 @@ export class LocalAgentTools {
         const run = ownedTurn(exec.agent, run_id, turn);
         const result = this.tracker.turnResult(run_id, turn);
         if (result) return resultPage(result, offset ?? 0);
-        if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase };
+        if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
         throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
       },
     }));
@@ -1187,6 +1229,8 @@ export class LocalAgentTools {
             requiresImage: { type: 'boolean' }, requiresMcpBridge: { type: 'boolean' },
           },
         },
+        approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY tool approval policy. Resume inherits the previous policy unless overridden.' },
+        account_id: { type: 'string', description: 'Pin an exact advertised account.' },
         accountId: { type: 'string', description: 'Pin an exact advertised account for this turn.' },
         agent: { type: 'string', enum: this.adapterRegistry.ids(), description: 'Optional explicit local agent. Omit to auto-select across ready enabled local agents.' },
         model: { type: 'string', description: 'Optional one-time model override explicitly requested by the user.' },
@@ -1230,11 +1274,19 @@ export class LocalAgentTools {
         if (args.agent !== undefined && (!isLocalAgentId(args.agent) || !this.adapterRegistry.ids().includes(args.agent))) {
           throw new PreparationRefused(`Unknown local agent "${String(args.agent)}". Expected: ${this.adapterRegistry.ids().join(', ')}.`);
         }
-        const accountId = args.accountId;
+        if (args.accountId !== undefined && args.account_id !== undefined && args.accountId !== args.account_id)
+          throw new PreparationRefused('Conflicting account IDs.');
+        const accountId = args.accountId ?? args.account_id;
+        const requestedApproval = args.approval_policy;
+        if (requestedApproval !== undefined && !isDelegatedApprovalPolicy(requestedApproval))
+          throw new PreparationRefused('Invalid delegated approval policy.');
+        const approvalPolicy: DelegatedApprovalPolicy = requestedApproval ?? (localCfg.agyPermissionReview ? 'review' : 'auto');
         if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
           throw new PreparationRefused('Expected a non-empty accountId.');
         }
-        const requestedAgent = args.agent as LocalAgentId | undefined;
+        if (requestedApproval && args.agent && args.agent !== 'agy')
+          throw new PreparationRefused('approval_policy requires the AGY executor.');
+        const requestedAgent = (args.agent ?? (requestedApproval ? 'agy' : undefined)) as LocalAgentId | undefined;
         const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
         const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
         const explicitFast = typeof args.fast === 'boolean' ? args.fast : undefined;
@@ -1260,7 +1312,9 @@ export class LocalAgentTools {
           if (!existing || existing.sessionId !== String(caller.id)) {
             throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
           }
-          if ((accountId !== undefined && existing.accountId !== accountId) || (requestedAgent && requestedAgent !== existing.agent)) {
+          if (accountId !== undefined && accountId !== existing.accountId)
+            throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
+          if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
           }
           this.driver.checkAdmission(caller, resumeRunId);
@@ -1275,18 +1329,24 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);
           }
           const resumeTurn = prepared.turn;
-          const resumeOpts = (args.constraints || requestedModel || requestedEffort || explicitFast !== undefined)
-            ? {
-              ...(args.constraints ? { constraints: args.constraints } : {}),
-              ...(requestedModel ? { model: requestedModel } : {}),
-              ...(requestedEffort ? { effort: requestedEffort } : {}),
-              ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
-            }
-            : undefined;
+          const evidence: LocalAgentRunEvidence = {
+            approvalPolicy: requestedApproval ?? existing.evidence?.approvalPolicy ?? approvalPolicy,
+            writeBoundary: existing.worktree?.status === 'active' ? 'worktree' : existing.readOnly ? 'read-only' : 'workspace-write',
+            ...(existing.accountId ? { accountId: existing.accountId } : {}), ...(existing.threadId ? { threadId: existing.threadId } : {}),
+          };
+          this.tracker.updateMeta(resumeRunId, { evidence });
+          const resumeOpts: LocalAgentResumeOptions = {
+            ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
+            ...(accountId ? { accountId } : {}),
+            ...(args.constraints ? { constraints: args.constraints } : {}),
+            ...(requestedModel ? { model: requestedModel } : {}),
+            ...(requestedEffort ? { effort: requestedEffort } : {}),
+            ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
+          };
           const done = this.launchManagedTurn(caller, resumeRunId, resumeTurn, runInBackground,
             signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal, resumeOpts), runInBackground ? undefined : exec.signal);
           const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
-            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId,
+            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId, evidence,
             category: existing.category, description, readOnly: existing.readOnly,
             ...(existing.worktree ? { worktree: existing.worktree } : {}),
             ...(existing.accountId ? { accountId: existing.accountId } : {}),
@@ -1315,6 +1375,10 @@ export class LocalAgentTools {
           ...(requestedModel ? { model: requestedModel } : {}),
           ...(requestedEffort ? { effort: requestedEffort } : {}),
         });
+
+        this.tracker.updateMeta(runId, { evidence: { approvalPolicy,
+          writeBoundary: requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only',
+          ...(accountId ? { accountId } : {}) } });
 
         // Both modes use the same runner and tracker; neither registers a native job.
         const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
@@ -1462,6 +1526,12 @@ export class LocalAgentTools {
             throw new PreparationRefused(`Resolved local agent ${chosen.label} has no executable path.`);
           }
 
+          if (finalAgent === 'agy' && requestedWorktree && chosenStatus.manifest?.supportsWorktreeConfinement === false)
+            throw new PreparationRefused('AGY requires a confined account for worktree delegation.');
+          if (finalAgent === 'agy' && initialAllowWrite &&
+              this.ctx.get('sandboxPolicy')?.resolve({ session: caller.session }).mode === 'read-only')
+            throw new PreparationRefused('Delegated workspace is outside the parent write policy');
+
           // 2) Create isolated Git worktree ONLY after preflight succeeds.
           let effectiveCwd = baseCwd;
           let useWorktree = requestedWorktree;
@@ -1537,7 +1607,8 @@ export class LocalAgentTools {
           const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
             if (args.constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
             const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-            return await this.runner({
+            return await this.runTurn(runId, worktreeInfo, {
+              approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
               agent: finalAgent,
               ...(args.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
               ...route,
@@ -1606,6 +1677,7 @@ export class LocalAgentTools {
             review: reviewInfo,
             ...(execution.threadId ? { threadId: execution.threadId } : {}),
             ...(execution.usage ? { usage: execution.usage } : {}),
+            evidence: execution.evidence,
             response: execution.response,
           };
         };
@@ -1617,6 +1689,7 @@ export class LocalAgentTools {
             status: 'background', ...(detached ? { detached: true } : {}), runId, turn: 1, category: cat.id, description,
             readOnly: snap ? snap.readOnly : !initialAllowWrite,
             ...(requestedWorktree ? { worktreeRequested: true } : {}),
+            ...(snap?.evidence ? { evidence: snap.evidence } : {}),
             ...(snap?.accountId ? { accountId: snap.accountId } : {}),
             ...(snap?.routeSummary ? { routeSummary: snap.routeSummary } : {}),
             ...(snap?.agent

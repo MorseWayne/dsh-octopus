@@ -1,3 +1,4 @@
+import type { DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
@@ -14,6 +15,7 @@ export interface LocalAgentStreamEvent {
     transcript?: LocalAgentTranscriptItem;
 }
 export interface LocalAgentBridgeBinding {
+    readonly toolNames?: readonly string[];
     readonly serverName: string;
     toAcpMcpServer(options?: {
         preferHttp?: boolean;
@@ -21,10 +23,12 @@ export interface LocalAgentBridgeBinding {
     }): AgyAcpMcpServerSpec;
     toCodexServerConfig(): Record<string, unknown>;
 }
-export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 export interface LocalAgentExecutionRequest {
     agent: LocalAgentId;
     parentAgent?: Agent;
+    inWorktree?: boolean;
+    approvalPolicy?: DelegatedApprovalPolicy;
     requiresStrictReadOnly?: boolean;
     accountId?: string;
     routeSummary?: string;
@@ -67,6 +71,7 @@ export interface LocalAgentExecutionResult {
     threadId?: string;
     usage?: Record<string, unknown>;
     continuationMode?: LocalAgentContinuationMode;
+    resumedVia?: 'resume' | 'load';
     fastApplied?: boolean;
     systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions';
 }
@@ -95,4 +100,3 @@ export declare function parseAgyJsonOutput(stdout: string): ParsedOutput;
 export declare function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 /** Compatibility entry point for the built-in structured executors. */
 export declare function runStructuredLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
-export {};

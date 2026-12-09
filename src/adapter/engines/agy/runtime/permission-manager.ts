@@ -955,7 +955,7 @@ export interface DecidePermissionOptions {
   autoReview?: NativeAutoReviewer
 }
 
-function hasSecurityWarning(req: RequestPermissionParams): boolean {
+export function hasSecurityWarning(req: RequestPermissionParams): boolean {
   return req.options.some((o) => Boolean(extractSecurityWarning(o)))
 }
 
@@ -972,7 +972,7 @@ function hasUrlField(req: RequestPermissionParams): boolean {
   return false
 }
 
-function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: SessionPolicy): boolean {
+export function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: SessionPolicy): boolean {
   const kind = req.toolCall.kind
   if (kind !== 'read' && kind !== 'search') return false
   if (hasSecurityWarning(req)) return false

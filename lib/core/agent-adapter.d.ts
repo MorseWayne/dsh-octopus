@@ -1,4 +1,17 @@
 import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+export declare const DELEGATED_APPROVAL_POLICIES: readonly ["auto", "review", "file-only"];
+export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number];
+export declare function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApprovalPolicy;
+export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+export type LocalAgentRunEvidence = {
+    writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
+    approvalPolicy: DelegatedApprovalPolicy;
+    accountId?: string;
+    threadId?: string;
+    continuationMode?: LocalAgentContinuationMode;
+    resumedVia?: 'resume' | 'load';
+    changedFiles?: string[];
+};
 export type AgentId = string;
 export declare const AGENT_ID_PATTERN: RegExp;
 export declare function isValidAgentId(value: unknown): value is AgentId;
@@ -34,7 +47,7 @@ export declare const BUILTIN_AGENT_MANIFESTS: {
         readonly multiAccount: true;
         readonly quotaGranularity: "model-group";
         readonly supportsStrictReadOnly: true;
-        readonly supportsWorktreeConfinement: false;
+        readonly supportsWorktreeConfinement: true;
         readonly supportsNativeResume: true;
         readonly supportsLiveSteer: false;
         readonly supportsMcpBridge: readonly ["http", "stdio"];

@@ -28,14 +28,25 @@ declare module '@deepseek-ai/cordis' {
     }
 }
 export declare function registerDelegation(ctx: Context, pool: AcpSessionPool): {
-    runReadOnly: ({ parent, accountId, model, cwd, prompt, signal }: ReadOnlyRequest, options?: DelegatedTurnOptions) => Promise<{
+    runReadOnly: (request: ReadOnlyRequest, options?: DelegatedTurnOptions) => Promise<{
         usage?: import("../acp/protocol.ts").AcpUsage;
+        resumedVia?: "resume" | "load";
         accountId: string;
         model: string;
         cwd: string;
         text: string;
         acpSessionId: string;
     }>;
-    withParentAuthority: <T>(parent: Agent, signal: AbortSignal, run: (scoped: AbortSignal) => Promise<T>) => Promise<T>;
+    runWorktree: (request: ReadOnlyRequest & {
+        inWorktree?: boolean;
+    }, options?: DelegatedTurnOptions) => Promise<{
+        usage?: import("../acp/protocol.ts").AcpUsage;
+        resumedVia?: "resume" | "load";
+        accountId: string;
+        model: string;
+        cwd: string;
+        text: string;
+        acpSessionId: string;
+    }>;
 };
 export {};

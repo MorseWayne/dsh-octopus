@@ -1,10 +1,6 @@
+export { terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 type Dict = Record<string, unknown>;
-export declare function terminalFrame(call: Dict): boolean;
-export declare function terminalAction(call: Dict): {
-    command: string;
-    directory: string;
-} | undefined;
-export declare function terminalFamily(call: Dict): "grep" | "find" | "git" | "generic" | "cat" | "pwd" | "ls" | "stat" | "head" | "tail" | "rg" | "wc" | "mkdir" | "touch" | "cp" | "mv" | "rm" | "rmdir" | "npm";
+export declare function terminalFamily(call: Dict): "grep" | "find" | "git" | "cat" | "generic" | "pwd" | "ls" | "stat" | "head" | "tail" | "rg" | "wc" | "mkdir" | "touch" | "cp" | "mv" | "rm" | "rmdir" | "npm";
 export type TerminalPolicyReason = 'path outside permitted workspace boundary' | 'workspace path could not be verified' | 'write operation in read-only turn' | 'unsupported command, pipeline or arguments';
 export type TerminalVerdict = {
     kind: 'allow';
@@ -18,4 +14,3 @@ export type TerminalVerdict = {
     binding: string;
 };
 export declare function classifyAgyTerminal(call: Dict, workspace: string, allowWrite: boolean): TerminalVerdict;
-export {};

@@ -41,6 +41,7 @@ export declare const DEFAULT_TOOL_QUIET_STALL_MS: number;
 /** The continuation offset is a JS string offset, never the middle of a surrogate pair. */
 export declare function resultPage(result: LocalAgentTurnResult, offset: number): {
     nextOffset?: number;
+    evidence?: import("../../core/agent-adapter.ts").LocalAgentRunEvidence;
     runId: string;
     turn: number;
     status: "completed" | "failed" | "killed";

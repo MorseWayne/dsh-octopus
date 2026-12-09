@@ -10,6 +10,7 @@ export interface WorktreeMergeOptions {
 }
 export declare function parseWorktreeIncludeFile(repoRoot: string): string[];
 export declare function createLocalAgentWorktree(cwd: string, runId: string, baseOrOptions?: string | WorktreeCreateOptions): Promise<LocalAgentWorktreeInfo>;
+export declare function verifyManagedWorktree(info: LocalAgentWorktreeInfo): Promise<void>;
 export declare function getLocalAgentWorktreeDiff(runId: string, info: LocalAgentWorktreeInfo): Promise<LocalAgentDiffResponse>;
 export interface WorktreeMergeResult {
     ok: boolean;

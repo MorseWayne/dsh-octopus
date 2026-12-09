@@ -1,5 +1,23 @@
 import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 
+export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
+export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number];
+
+export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApprovalPolicy {
+  return DELEGATED_APPROVAL_POLICIES.some(policy => policy === value);
+}
+export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+
+export type LocalAgentRunEvidence = {
+  writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
+  approvalPolicy: DelegatedApprovalPolicy;
+  accountId?: string;
+  threadId?: string;
+  continuationMode?: LocalAgentContinuationMode;
+  resumedVia?: 'resume' | 'load';
+  changedFiles?: string[];
+};
+
 export type AgentId = string;
 export const AGENT_ID_PATTERN = /^[a-z][a-z0-9-]{1,31}$/;
 
@@ -29,7 +47,7 @@ export const BUILTIN_AGENT_MANIFESTS = {
   },
   agy: {
     id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: true,
-    quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: false,
+    quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
 } as const satisfies Record<string, AgentCapabilityManifest>;

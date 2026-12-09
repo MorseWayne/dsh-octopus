@@ -21,18 +21,18 @@ export declare const scenarioSchema: z.ZodObject<{
     focus: z.ZodDefault<z.ZodEnum<{
         none: "none";
         verification: "verification";
-        discovery: "discovery";
+        explanation: "explanation";
         debugging: "debugging";
         interaction: "interaction";
         "creative-direction": "creative-direction";
-        explanation: "explanation";
         "cross-module": "cross-module";
         "data-contract": "data-contract";
+        discovery: "discovery";
     }>>;
     workload: z.ZodEnum<{
         general: "general";
-        terminal: "terminal";
         "repository-code": "repository-code";
+        terminal: "terminal";
         visual: "visual";
         prose: "prose";
     }>;

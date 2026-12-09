@@ -1,8 +1,10 @@
+import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export interface LocalAgentTurnResult {
+  evidence?: LocalAgentRunEvidence;
   runId: string;
   turn: number;
   status: 'completed' | 'failed' | 'killed';
@@ -81,6 +83,7 @@ export class LocalAgentTurnHistory {
         (data.response !== undefined && typeof data.response !== 'string') ||
         (data.error !== undefined && typeof data.error !== 'string')) throw new Error('Invalid turn result');
     return { runId: this.runId, turn, status: data.status,
+      ...(data.evidence ? { evidence: data.evidence } : {}),
       ...(typeof data.routeSummary === 'string' ? { routeSummary: data.routeSummary } : {}),
       ...(typeof data.accountId === 'string' ? { accountId: data.accountId } : {}),
       ...(data.response !== undefined ? { response: data.response } : {}), ...(data.error !== undefined ? { error: data.error } : {}) };

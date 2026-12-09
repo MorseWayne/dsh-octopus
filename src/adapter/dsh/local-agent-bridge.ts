@@ -636,6 +636,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
   return {
     serverName,
     url,
+    toolNames: listed.map(tool => tool.name),
     listedToolsCount: listed.length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,

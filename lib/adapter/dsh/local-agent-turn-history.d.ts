@@ -1,4 +1,6 @@
+import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 export interface LocalAgentTurnResult {
+    evidence?: LocalAgentRunEvidence;
     runId: string;
     turn: number;
     status: 'completed' | 'failed' | 'killed';

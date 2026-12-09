@@ -18,15 +18,26 @@ export declare function createAgyAcpEngine(ctx: Context, entryConfig?: Record<st
     usageStore: UsageStore;
     accountStore: AccountStore;
     delegation: {
-        runReadOnly: ({ parent, accountId, model, cwd, prompt, signal }: import("./runtime/delegation.ts").ReadOnlyRequest, options?: import("./runtime/session-pool.ts").DelegatedTurnOptions) => Promise<{
+        runReadOnly: (request: import("./runtime/delegation.ts").ReadOnlyRequest, options?: import("./runtime/session-pool.ts").DelegatedTurnOptions) => Promise<{
             usage?: import("./acp/protocol.ts").AcpUsage;
+            resumedVia?: "resume" | "load";
             accountId: string;
             model: string;
             cwd: string;
             text: string;
             acpSessionId: string;
         }>;
-        withParentAuthority: <T>(parent: import("@deepseek-ai/dsh-agent").Agent, signal: AbortSignal, run: (scoped: AbortSignal) => Promise<T>) => Promise<T>;
+        runWorktree: (request: import("./runtime/delegation.ts").ReadOnlyRequest & {
+            inWorktree?: boolean;
+        }, options?: import("./runtime/session-pool.ts").DelegatedTurnOptions) => Promise<{
+            usage?: import("./acp/protocol.ts").AcpUsage;
+            resumedVia?: "resume" | "load";
+            accountId: string;
+            model: string;
+            cwd: string;
+            text: string;
+            acpSessionId: string;
+        }>;
     } | undefined;
     getConfig: () => import("../../../core/agy-types.ts").PluginConfig;
     resolveBin: () => string | null;

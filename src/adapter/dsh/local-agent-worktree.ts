@@ -500,6 +500,7 @@ export async function createLocalAgentWorktree(
 
   return {
     path: worktreePath,
+    directoryIdentity: directoryIdentity(worktreePath),
     branch,
     baseBranch: baseBranch || 'HEAD',
     baseCommit,
@@ -508,6 +509,22 @@ export async function createLocalAgentWorktree(
     ...baseline,
     ...(setup ? { setup } : {}),
   };
+}
+
+function directoryIdentity(path: string): string {
+  const stat = lstatSync(path, { bigint: true });
+  return stat.dev + '/' + stat.ino;
+}
+
+export async function verifyManagedWorktree(info: LocalAgentWorktreeInfo): Promise<void> {
+  if (realpathSync.native(info.path) !== info.path) throw new PreparationRefused('Worktree directory is no longer physical.');
+  const identity = directoryIdentity(info.path);
+  if (info.directoryIdentity && info.directoryIdentity !== identity) throw new PreparationRefused('Worktree directory was replaced.');
+  const list = await runGit(info.repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+  if (info.status !== 'active' || !list.stdout.split('\0\0').some(record => {
+    const fields = record.split('\0');
+    return fields[0] === 'worktree ' + info.path && fields.includes('branch refs/heads/' + info.branch);
+  }) || directoryIdentity(info.path) !== identity) throw new PreparationRefused('Managed worktree registration changed.');
 }
 
 function buildUntrackedDiff(worktreePath: string, relPath: string): { additions: number; patch: string } {

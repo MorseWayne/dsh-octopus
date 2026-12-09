@@ -1,3 +1,4 @@
+import type { DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
@@ -20,16 +21,19 @@ export interface LocalAgentStreamEvent {
 }
 
 export interface LocalAgentBridgeBinding {
+  readonly toolNames?: readonly string[];
   readonly serverName: string;
   toAcpMcpServer(options?: { preferHttp?: boolean; name?: string }): AgyAcpMcpServerSpec;
   toCodexServerConfig(): Record<string, unknown>;
 }
 
-export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
 export interface LocalAgentExecutionRequest {
   agent: LocalAgentId;
   parentAgent?: Agent;
+  inWorktree?: boolean;
+  approvalPolicy?: DelegatedApprovalPolicy;
   requiresStrictReadOnly?: boolean;
   accountId?: string;
   routeSummary?: string;
@@ -73,6 +77,7 @@ export interface LocalAgentExecutionResult {
   threadId?: string;
   usage?: Record<string, unknown>;
   continuationMode?: LocalAgentContinuationMode;
+  resumedVia?: 'resume' | 'load';
   fastApplied?: boolean;
   systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions';
 }

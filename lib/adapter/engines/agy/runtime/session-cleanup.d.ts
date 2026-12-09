@@ -1,4 +1,5 @@
 export declare function detectLinuxCaBundle(baseEnv: NodeJS.ProcessEnv): string | undefined;
+export declare function delegatedStateRoots(home: string, workspace: string): string[];
 /** Detects `bwrap ... --tmpfs /tmp ... -- <cmd>` where host `/tmp` is shadowed by a fresh tmpfs. */
 export declare function hasPrivateTmpMount(argv: readonly string[] | undefined, hostTmpRoot: string): boolean;
 /** Each process gets an exclusive temp root. Never use an account's TMP, scan sibling roots,

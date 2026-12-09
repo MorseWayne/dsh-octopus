@@ -1,5 +1,3 @@
-import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
 import type { AgyAcpEngine } from '../engines/agy/engine.ts';
 import type { DelegatedTurnOptions } from '../engines/agy/runtime/session-pool.ts';
 import { mapQuotaGroupsToFamilies } from '../engines/agy/runtime/account-quota.ts';
@@ -11,8 +9,9 @@ import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { agyTranscript, evaluateAgyPermissionRequest, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
+import { agyTranscript, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
 import { parseAgyModelsOutput, parseAgyUsageOutput, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
+import { staticTerminalReply } from '../dsh/agy-terminal-permission.ts';
 import { cliProbe, envForLocalAgent } from './cli.ts';
 
 const execFileAsync = promisify(execFile);
@@ -64,6 +63,7 @@ async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ 
 }
 
 async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
+  if (request.inWorktree || request.approvalPolicy === 'file-only') throw new Error('This turn requires a confined AGY account');
   const bridge = request.capabilityBridge;
   const agyFallbackPrefix = request.fallbackHistoryContext ?? request.fallbackHistoryPrompt;
   const outcome = await runAgyAcpTurn({
@@ -75,7 +75,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
     ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
     cwd: request.cwd,
     allowWrite: request.allowWrite,
-    agyPermissionReview: request.agyPermissionReview === true,
+    agyPermissionReview: request.approvalPolicy ? request.approvalPolicy === 'review' : request.agyPermissionReview === true,
     ...(request.agyLiveTerminalPolicy ? { agyLiveTerminalPolicy: request.agyLiveTerminalPolicy } : {}),
     timeoutMs: request.timeoutMs,
     signal: request.signal,
@@ -100,7 +100,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 }
 
 export function createLegacyAgyAdapter(): AgentAdapter {
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, multiAccount: false };
+  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
   return { manifest, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
 }
 
@@ -138,7 +138,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
   return {
     get manifest() {
       if (!engine.active || !engine.accounts.getAccountStates().length) return cli.manifest;
-      return engine.canConfine() ? manifest : { ...manifest, supportsStrictReadOnly: false };
+      const confined = engine.canConfine();
+      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined };
     },
     hasConfiguration: () => !engine.active || engine.accounts.getAccountStates().length > 0,
     async probe(entry, options) {
@@ -185,7 +186,18 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       if (!id) throw new Error('Missing delegated account');
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]);
       const events = agyTranscript(request);
+      const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
       const opts: DelegatedTurnOptions = {
+        timeoutMs: request.timeoutMs,
+        validate() {
+          check();
+          const live = request.agyLiveTerminalPolicy?.();
+          if (live && (!live.active || (request.allowWrite && !live.allowWrite))) throw new Error('AGY delegation authority expired');
+        },
+        approvalPolicy: approval,
+        ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName, bridgeTools: request.capabilityBridge.toolNames } : {}),
+        commandReviewer: (frame, cwd) =>
+          !staticTerminalReply({ ...frame }, { cwd, allowWrite: true, active: true, reviewEnabled: true }).denied,
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
         ...(request.capabilityBridge ? { mcpServers: http => [request.capabilityBridge!.toAcpMcpServer({ preferHttp: http })] } : {}),
@@ -196,32 +208,15 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const parent = request.parentAgent;
       const delegation = engine.delegation;
       if (!parent || !delegation) throw new Error('AGY requires an identified delegation parent');
-      const child = !request.allowWrite && engine.canConfine();
-      if (request.requiresStrictReadOnly && !child) throw new Error('AGY requires a live read-only child session');
-      const policy = () => {
-        check();
-        const live = request.agyLiveTerminalPolicy?.();
-        if (live && (!live.active || (request.allowWrite && !live.allowWrite))) throw new Error('AGY delegation authority expired');
-        const owner = engine.pool.policy(parent.session.id);
-        if (request.allowWrite && owner.mode !== 'danger-full-access') {
-          const cwd = realpathSync.native(request.cwd);
-          const within = [owner.workspaceRoot, ...(owner.additionalWritableRoots ?? [])].some(root => {
-            const path = relative(realpathSync.native(root), cwd);
-            return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
-          });
-          if (owner.mode === 'read-only' || !within) throw new Error('Delegated workspace is outside the parent write policy');
-        }
-        return { ...owner, mode: request.allowWrite ? 'workspace-write' as const : 'read-only' as const,
-          additionalWritableRoots: [], workspaceRoot: request.cwd };
-      };
-      const receipt = child
-        ? await delegation.runReadOnly({ parent, accountId: id, model: request.cliModel, cwd: request.cwd, prompt, signal }, opts)
-        : await delegation.withParentAuthority(parent, signal, scoped =>
-          engine.pool.runDelegatedPrompt(id, request.cliModel, prompt, policy, policy, scoped, opts,
-            frame => evaluateAgyPermissionRequest(frame, { cwd: request.cwd, allowWrite: request.allowWrite,
-              ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName } : {}) })));
+      if (!engine.canConfine() || (request.requiresStrictReadOnly && request.allowWrite))
+        throw new Error('AGY requires a live confined child session');
+      const childRequest = { parent, accountId: id, model: request.cliModel, cwd: request.cwd, prompt, signal };
+      const receipt = request.allowWrite
+        ? await delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
+        : await delegation.runReadOnly(childRequest, opts);
       events.finishText();
       return { response: receipt.text, durationMs: Date.now() - start, threadId: receipt.acpSessionId,
+        ...(receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
         continuationMode: request.resumeThreadId ? 'resumed_thread' : 'new_thread',
         ...(receipt.usage ? { usage: { ...receipt.usage } } : {}) };
     },

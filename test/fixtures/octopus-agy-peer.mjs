@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, writeSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -26,20 +26,30 @@ if (process.argv.includes('/usage')) {
 }
 assert.ok(process.argv.includes('acp'));
 const strict = process.argv.includes('--settings');
+const settings = strict ? JSON.parse(process.argv[process.argv.indexOf('--settings') + 1]) : {};
+const confinedWrite = strict && !settings.agentMode;
+if (strict) {
+  assert.equal(settings.toolPermission, 'strict');
+  assert.ok(process.argv.includes('--include-default-customizations=false'));
+}
+const homeStore = join(process.env.HOME, '.gemini', 'antigravity-cli');
+const sessionFile = () => join(homeStore, 'conversations', sid);
+
 let sid;
 let servers;
 const selector = (id, value, options) => ({ id, category: id, type: 'select', currentValue: value,
   options: options.map(v => ({ name: v, value: v })) });
 const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus']),
-  selector('mode', strict ? 'plan' : 'default', ['default', 'plan']), selector('thought_level', 'high', ['high'])];
+  selector('mode', settings.agentMode ?? 'default', ['default', 'plan']), selector('thought_level', 'high', ['high'])];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 let pending;
 function checkNext() {
   const probe = pending.checks.shift();
   if (probe) {
-    const [name, kind, path] = probe;
+    const [name, kind, input, onGrant] = probe;
+    pending.onGrant = onGrant;
     send({ method: 'session/request_permission', id: 'check-' + pending.outcomes.length, params: { sessionId: sid,
-      toolCall: { sessionUpdate: 'tool_call', toolCallId: 'probe', name, kind, rawInput: { AbsolutePath: path } },
+      toolCall: { sessionUpdate: 'tool_call', toolCallId: 'probe', name, kind, rawInput: typeof input === 'string' ? { AbsolutePath: input } : input },
       options: [{ kind: 'allow_once', optionId: 'yes', name: 'Allow' }] } });
   } else {
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
@@ -51,21 +61,62 @@ function checkNext() {
 for await (const line of createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }) })) {
   const { id, method, params, result } = JSON.parse(line);
   if (pending && !method) {
+    if (result.outcome.optionId === 'yes') pending.onGrant?.();
     pending.outcomes.push(result.outcome.optionId === 'yes' ? 'allowed' : 'denied');
     checkNext();
     continue;
   }
-  if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
-  else if (method === 'session/new' || method === 'session/load') {
+  if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: account === 'acct-b' } } } });
+  else if (['session/new', 'session/resume', 'session/load'].includes(method)) {
     servers = params.mcpServers;
     sid = params.sessionId ?? account + '-' + randomUUID();
     assert.ok(sid.startsWith(account + '-'));
+    if (confinedWrite) {
+      if (method === 'session/new') writeFileSync(sessionFile(), process.cwd(), { flag: 'wx' });
+      else {
+        assert.equal(readFileSync(sessionFile(), 'utf8'), process.cwd());
+        if (method === 'session/resume' && existsSync(join(process.cwd(), 'load-only'))) {
+          send({ id, error: { code: -32601, message: 'Unsupported method' } });
+          continue;
+        }
+        if (method === 'session/load') send({ method: 'session/update', params: { sessionId: sid, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Replay of previous turn' } } } });
+      }
+    }
     send({ id, result: { sessionId: sid, configOptions: selectors } });
   } else if (method === 'session/set_config_option') {
     selectors.find(s => s.id === params.configId).currentValue = params.value;
     send({ id, result: { configOptions: selectors } });
   } else if (method === 'session/prompt') {
     assert.equal(params.sessionId, sid);
+    const phase3 = /^phase3 (first|next|kernel) (.+)$/m.exec(params.prompt[0].text);
+    if (phase3) {
+      assert.ok(confinedWrite);
+      const [, turn, parent] = phase3;
+      const file = join(process.cwd(), turn === 'first' ? 'one' : 'two');
+      if (turn === 'kernel') {
+        const attempts = [file, join(homeStore, 'conversations', 'kernel-check'), join(homeStore, 'antigravity-oauth-token'),
+          join(homeStore, 'installation_id'), join(homeStore, 'bin', 'fixture'), join(homeStore, 'updater', 'fixture'), join(parent, 'tracked')];
+        const outcomes = attempts.map(path => {
+          try { writeFileSync(path, 'probe'); return 'ok'; } catch (err) { return err.code; }
+        });
+        send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: outcomes.join(',') } } } });
+        send({ id, result: { stopReason: 'end_turn' } });
+        continue;
+      }
+      const edit = path => ['write_file', 'edit', { TargetFile: path, CodeContent: turn }, () => writeFileSync(path, turn)];
+      const execute = CommandLine => ['run_command', 'execute', { CommandLine, Cwd: process.cwd() }];
+      const previous = join(process.cwd(), 'one');
+      pending = { id, outcomes: [], checks: [
+        ...(turn === 'next' ? [['view_file', 'read', previous, () => assert.equal(readFileSync(previous, 'utf8'), 'first')]] : []),
+        edit(file), edit(join(parent, 'tracked')), edit(join(process.cwd(), '.git', 'config')), edit(sessionFile()),
+        execute('npm test'), execute('git push origin main'), execute('rm -rf ..'), execute('pwd'),
+        execute('echo test > ' + join(parent, 'tracked')), execute('touch .npmrc'),
+      ] };
+      checkNext();
+      continue;
+    }
     if (params.prompt[0].text === 'check read permissions') {
       const file = join(process.cwd(), 'sample');
       pending = { id, outcomes: [], checks: [
@@ -93,6 +144,9 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: [account, selectors[0].currentValue, strict ? 'child' : 'primary'].join('/') } } } });
     send({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 } } });
-  } else if (method === 'session/close') send({ id, result: {} });
+  } else if (method === 'session/close') {
+    if (confinedWrite) unlinkSync(sessionFile());
+    send({ id, result: {} });
+  }
   else send({ id, error: { code: -32601, message: 'Unsupported mock method ' + method } });
 }

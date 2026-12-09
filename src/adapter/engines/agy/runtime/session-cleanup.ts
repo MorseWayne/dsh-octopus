@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -17,6 +17,34 @@ export function detectLinuxCaBundle(baseEnv: NodeJS.ProcessEnv): string | undefi
     try { if (c && path.isAbsolute(c) && statSync(c).isFile()) return c } catch { /* try next */ }
   }
   return undefined
+}
+
+// Only a named, lease-verified account home may contribute AGY state mounts.
+export function delegatedStateRoots(home: string, workspace: string): string[] {
+  const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
+  if (within(home, workspace) || within(workspace, home)) throw new Error('Delegated workspace overlaps account HOME')
+  if (!lstatSync(home, { throwIfNoEntry: false })?.isDirectory() || realpathSync.native(home) !== home) return []
+  const roots: string[] = []
+  // Anchor mkdir on Linux so substituting a symlink between inspection and creation
+  // cannot make the host create a directory in the symlink target.
+  function visit(parent: string, name: string, children?: readonly string[]) {
+    const fd = process.platform === 'linux' ? openSync(parent, directoryFlags) : undefined
+    try {
+      const dir = path.join(parent, name)
+      const anchored = fd === undefined ? dir : path.join('/proc/self/fd', String(fd), name)
+      if (fd !== undefined && realpathSync.native('/proc/self/fd/' + fd) !== parent) throw new Error('Account directory changed')
+      const entry = lstatSync(anchored, { throwIfNoEntry: false })
+      if (entry && !entry.isDirectory()) return
+      if (!entry) mkdirSync(anchored, { recursive: true, mode: 0o700 })
+      if (realpathSync.native(dir) !== dir) return
+      if (children) {
+        for (const child of children) visit(dir, child, child === 'antigravity-cli'
+          ? ['brain', 'conversations', 'daemon', 'log', 'cache', 'mcp', 'implicit', 'annotations'] : undefined)
+      } else roots.push(dir)
+    } finally { if (fd !== undefined) closeSync(fd) }
+  }
+  visit(home, '.gemini', ['antigravity-cli', 'config'])
+  return roots
 }
 
 const PRIVATE_PREFIX = 'dsh-agy-'

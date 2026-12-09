@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { Context, Fiber } from '@deepseek-ai/cordis';
+import * as router from '../src/index.ts';
+import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import type { LocalAgentRunSnapshot } from '../src/core/local-agent-runs.ts';
+import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
+import { delegatedPermission } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
+import { delegatedStateRoots } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
+import { NativeHarness, OfflineAdapter } from './helpers.ts';
+
+const peer = fileURLToPath(new URL('./fixtures/octopus-agy-peer.mjs', import.meta.url));
+const stateDirs = ['brain', 'conversations', 'daemon', 'log', 'cache', 'mcp', 'implicit', 'annotations'];
+const run = promisify(execFile);
+const git = async (cwd: string, ...args: string[]) => (await run('git', args, { cwd })).stdout;
+async function makeRepo(parent: string) {
+  const repo = join(parent, 'main');
+  mkdirSync(repo);
+  await git(repo, 'init', '-q');
+  writeFileSync(join(repo, 'tracked'), 'original');
+  await git(repo, 'add', 'tracked');
+  await git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base');
+  return repo;
+}
+function config(dir: string, repo: string) {
+  const routing = createDefaultRoutingConfig();
+  routing.localAgents = createDefaultLocalAgentsConfig();
+  routing.localAgents.priority = 'local-first';
+  routing.localAgents.agents.codex.enabled = false;
+  const accounts = ['acct-a', 'acct-b'].map(id => {
+    const homeDir = join(dir, id);
+    const store = join(homeDir, '.gemini', 'antigravity-cli');
+    mkdirSync(join(store, 'bin'), { recursive: true });
+    mkdirSync(join(store, 'updater'));
+    writeFileSync(join(store, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
+    writeFileSync(join(store, 'installation_id'), 'fixture');
+    return { id, homeDir, env: { SSH_CONNECTION: 'fixture' } };
+  });
+  return { routing, stateDir: join(dir, 'state'), agyAcp: { accounts, agyBin: peer, credentialSlotDir: join(dir, 'slots'),
+    workspaceRoot: repo, geoFenceMode: 'off', mcpBridge: false, quotaAwareScheduling: true } };
+}
+
+test('named accounts resume in their managed worktree with per-turn approval and change evidence', async t => {
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  await h.unloadRouter();
+  const repo = await makeRepo(h.directory);
+  const settings = config(h.directory, repo);
+  // Only the offline permission contract uses this transparent launcher. The installed-host test mounts sandbox-local.
+  const launcher = join(h.directory, 'bwrap');
+  writeFileSync(launcher, '#!/bin/sh\nshift 2\ntest "$1" = --chdir && cd "$2" || exit 1\nshift 3\nexec "$@"\n', { mode: 0o700 });
+  h.ctx.provide('sandbox', { confine: async (argv: string[], p: {workspaceRoot: string; additionalWritableRoots?: string[]}) => {
+    assert.equal(argv[0], peer);
+    if (argv.includes('--settings')) {
+      assert.equal(JSON.parse(argv[2]!).agentMode, undefined);
+      const roots = p.additionalWritableRoots!;
+      const cli = join(roots[0]!, '..');
+      assert.deepEqual(roots, [...stateDirs.map(name => join(cli, name)), join(cli, '..', 'config')]);
+      assert.match(p.workspaceRoot, /worktrees\/lar-/);
+    }
+    return { argv: argv.includes('--settings') ? [launcher, '--tmpfs', '/tmp', '--', ...argv] : argv, enforcement: 'full' };
+  } });
+  let parentMode = 'workspace-write';
+  h.ctx.provide('sandboxPolicy', { resolve: ({ session }: {session: {id: string; header: {cwd: string; parentSession?: string}}}) => ({
+    sessionId: session.id, workspaceRoot: session.header.parentSession ? session.header.cwd : repo, mode: session.header.parentSession ? 'workspace-write' : parentMode,
+  }) });
+  h.ctx.provide('approval', { overrideOf: () => 'never' });
+  h.ctx.provide('permissionPresets', { current: () => 'custom' });
+  let runtime!: router.TeamRouter;
+  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, cfg: router.Config) => {
+    runtime = new router.TeamRouter(ctx, cfg);
+    await runtime.start();
+  } }, settings);
+  const root = await h.lead();
+  root.session.append('workspace-root/change', { cwd: repo });
+  // The parent and children resolve their actual DSH working directories.
+  const invoke = (turn: 'first' | 'next', more: object) => h.tool<LocalAgentRunSnapshot>(root, 'local_agent_delegate', {
+    agent: 'agy', category: 'deep', description: 'Phase 3 contract', prompt: 'phase3 ' + turn + ' ' + repo,
+    cwd: repo, run_in_background: false, ...more,
+  });
+  for (const [id, model, method] of [['acct-a', 'claude-opus', 'load'], ['acct-b', 'gemini-pro', 'resume']] as const) {
+    const first = await invoke('first', { account_id: id, model, worktree: true });
+    assert.equal(first.response, 'allowed,denied,denied,denied,allowed,denied,denied,allowed,denied,denied');
+    const evidence = { accountId: id, threadId: first.threadId, writeBoundary: 'worktree', approvalPolicy: 'auto',
+      continuationMode: 'new_thread', changedFiles: ['one'] };
+    assert.deepEqual(first.evidence, evidence);
+    assert.ok(first.threadId && first.worktree);
+    const resume = { resume_run_id: first.runId };
+    await assert.rejects(invoke('next', { ...resume, accountId: id === 'acct-a' ? 'acct-b' : 'acct-a' }),
+      e => e instanceof PreparationRefused && /Cannot switch account/.test(e.message));
+    for (const [i, approval] of ['file-only', undefined, 'review'].entries()) {
+      const next = await invoke('next', { ...resume, ...(approval ? { approval_policy: approval } : {}) });
+      assert.equal(next.response, 'allowed,allowed,denied,denied,denied,denied,denied,denied,' + (approval === 'review' ? 'allowed' : 'denied') + ',denied,denied');
+      assert.equal(next.threadId, first.threadId);
+      assert.equal(next.worktree?.path, first.worktree.path);
+      assert.deepEqual(next.evidence, { ...evidence, continuationMode: 'resumed_thread', resumedVia: method,
+        approvalPolicy: approval ?? 'file-only', changedFiles: ['one', 'two'] });
+      assert.deepEqual(runtime.localAgents.tracker.get(first.runId)?.evidence, next.evidence);
+      const retained = await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: i + 2 });
+      assert.deepEqual(retained.evidence, next.evidence);
+    }
+    if (method === 'resume') {
+      writeFileSync(join(first.worktree.path, 'load-only'), '');
+      assert.equal((await invoke('next', resume)).evidence?.resumedVia, 'load');
+    }
+    if (method === 'resume') {
+      const worktree = first.worktree.path;
+      const engine = runtime.agyEngine;
+      assert.ok(engine.active && engine.delegation);
+      for (const change of ['child-policy', 'cwd-replacement'] as const) {
+        let changed = false;
+        const interrupted = engine.delegation.runWorktree({ parent: root, cwd: worktree, inWorktree: true, model,
+          accountId: id, signal: AbortSignal.timeout(5_000), prompt: 'hold until cancelled' }, {
+          onUpdate(update) {
+            if (changed || update.sessionUpdate !== 'agent_thought_chunk') return;
+            changed = true;
+            if (change === 'child-policy') {
+              const child = h.created.at(-1)!;
+              assert.equal(child.session.header.parentSession, root.session.id);
+              child.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
+            } else {
+              renameSync(worktree, worktree + '.old');
+              mkdirSync(worktree);
+            }
+          },
+        });
+        await assert.rejects(interrupted, /abort|stopped/i);
+        assert.equal(changed, true);
+        assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === id)?.activeLeases, 0);
+      }
+      await assert.rejects(invoke('next', resume), /directory was replaced/);
+    }
+    assert.deepEqual((await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: 1 })).evidence, evidence);
+  }
+  parentMode = 'read-only';
+  await assert.rejects(invoke('first', { worktree: true, model: 'gemini-pro' }), /parent write policy/);
+  assert.equal(await git(repo, 'status', '--porcelain'), '');
+  assert.equal(readFileSync(join(repo, 'tracked'), 'utf8'), 'original');
+});
+
+test('read-only bridge grants bind both server and tool, and reviews run after boundary checks', () => {
+  const cwd = process.cwd();
+  const policy = { sessionId: 'child', workspaceRoot: cwd, approval: 'never', mode: 'read-only', preset: 'custom' } as const;
+  const frame = { sessionId: 'child', toolCall: { sessionUpdate: 'tool_call', toolCallId: 'call', kind: 'execute',
+    name: 'call_mcp_tool', rawInput: { ServerName: 'fixture', ToolName: 'read_image' } },
+    options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }] } as const;
+  const options = { ...frame, options: [...frame.options] };
+  const bridge = { bridgeServerName: 'fixture', bridgeTools: ['read_image'] };
+  assert.equal(delegatedPermission(options, policy, bridge).outcome.outcome, 'selected');
+  for (const denied of [{}, { ...bridge, bridgeServerName: 'other' }, { ...bridge, bridgeTools: [] }]) {
+    assert.equal(delegatedPermission(options, policy, denied).outcome.outcome, 'cancelled');
+  }
+  const reviewed: string[] = [];
+  for (const command of ['pwd', 'npm test', 'git push origin main']) {
+    const permission = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
+      rawInput: { CommandLine: command, Cwd: cwd } } }, { ...policy, mode: 'workspace-write' }, {
+      approvalPolicy: 'review', commandReviewer() { reviewed.push(command); return command === 'pwd'; },
+    });
+    assert.equal(permission.outcome.outcome, command === 'pwd' ? 'selected' : 'cancelled');
+  }
+  assert.deepEqual(reviewed, ['pwd', 'npm test']);
+});
+
+test('runtime state mounts skip symlinks at every level', () => {
+  const dir = mkdtempSync(join(process.cwd(), '.phase3-mounts-'));
+  try {
+    const home = join(dir, 'home'), outside = join(dir, 'other'), cli = join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(cli, { recursive: true });
+    mkdirSync(outside);
+    symlinkSync(outside, join(cli, 'daemon'));
+    const roots = delegatedStateRoots(home, join(dir, 'work'));
+    assert.deepEqual(roots, [...stateDirs.filter(n => n !== 'daemon').map(n => join(cli, n)), join(home, '.gemini', 'config')]);
+    rmSync(join(home, '.gemini'), { recursive: true });
+    symlinkSync(outside, join(home, '.gemini'));
+    assert.deepEqual(delegatedStateRoots(home, join(dir, 'work')), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const installed = process.env.DSH_TEST_CLI_PACKAGE;
+test('installed DSH child enforces worktree and isolated runtime mounts with real bwrap', {
+  skip: !installed && 'Set DSH_TEST_CLI_PACKAGE to the installed CLI package.json', timeout: 60_000,
+}, async t => {
+  const require = createRequire(installed!);
+  const host = (name: string) => require('@deepseek-ai/' + name);
+  const ctx: Context = new (host('cordis').Context)();
+  // Host fixtures must remain visible beneath the read-only / mount when bwrap masks /tmp.
+  const dir = mkdtempSync(join(process.cwd(), '.phase3-host-'));
+  const fibers: Fiber[] = [];
+  const mount = async (name: string, cfg?: object, namespace = false) => {
+    const pkg = host(name);
+    fibers.push(await ctx.plugin(namespace ? pkg : pkg.default, cfg));
+  };
+  t.after(async () => {
+    try {
+      for (const fiber of fibers.reverse()) await fiber.dispose();
+      await ctx.fiber.dispose();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const repo = await makeRepo(dir);
+  const cfg = config(dir, repo);
+  const wt = await createLocalAgentWorktree(repo, 'kernel-test', { worktreeBaseDir: join(dir, 'worktrees') });
+  await mount('dsh-session-store');
+  await mount('dsh-session-projection');
+  await mount('dsh-system-prompt');
+  await mount('dsh-tools');
+  await mount('dsh-tool-registry-native', {}, true);
+  await mount('dsh-llm');
+  ctx.llm.registerAdapter(['offline'], new OfflineAdapter());
+  await mount('dsh-agent');
+  await mount('dsh-fs-local', { cwd: repo });
+  await mount('dsh-working-directory', { defaultDirectory: repo });
+  await mount('dsh-session-persistence-jsonl', { root: join(dir, 'sessions'), compression: 'none' }, true);
+  await mount('dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' });
+  await mount('dsh-session-data-persisted');
+  await mount('dsh-agent-loop', { agents: [] });
+  await mount('dsh-subprocess-local');
+  await mount('dsh-sandbox-local');
+  await mount('dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: repo });
+  await mount('dsh-bash-sandbox');
+  await mount('dsh-user-approval', { policy: 'ask' });
+  await mount('dsh-permission-presets');
+  let engine!: ReturnType<typeof createAgyAcpEngine>;
+  fibers.push(await ctx.plugin({ inject: ['agents', 'tools'], apply(scope: Context) { engine = createAgyAcpEngine(scope, cfg.agyAcp, cfg.stateDir); } }));
+  assert.ok(engine.active && engine.delegation);
+  const root = await ctx.agents.create({ sessionId: host('dsh-session').SessionId('kernel-parent'), meta: { cwd: repo },
+    agentOptions: { provider: 'offline', model: 'strong' } });
+  try {
+    const parent = root.agent;
+    const policy = engine.pool.policy(parent.session.id);
+    assert.equal(policy.mode, 'workspace-write');
+    const prepared = await ctx.sandbox.confine([peer, '--version'], policy);
+    assert.equal(basename(prepared.argv[0]), 'bwrap', 'Host must select real bwrap for this contract');
+    const result = await engine.delegation.runWorktree({ parent, inWorktree: true, cwd: wt.path, model: 'gemini-pro',
+      accountId: 'acct-b', prompt: 'phase3 kernel ' + repo, signal: AbortSignal.timeout(30_000) });
+    const outcomes = result.text.split(',');
+    assert.deepEqual(outcomes.slice(0, 2), ['ok', 'ok']);
+    assert.equal(outcomes.length, 7);
+    for (const outcome of outcomes.slice(2)) assert.match(outcome, /^(EROFS|EACCES)$/);
+    assert.equal(readFileSync(join(wt.path, 'two'), 'utf8'), 'probe');
+    assert.equal(readFileSync(join(dir, 'acct-b', '.gemini', 'antigravity-cli', 'conversations', 'kernel-check'), 'utf8'), 'probe');
+    assert.equal(await git(repo, 'status', '--porcelain'), '');
+  } finally { await root.dispose(); }
+});

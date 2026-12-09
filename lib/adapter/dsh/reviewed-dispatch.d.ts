@@ -140,8 +140,8 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "none" | "verification" | "discovery" | "debugging" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "data-contract";
-                workload: "general" | "terminal" | "repository-code" | "visual" | "prose";
+                focus: "none" | "verification" | "explanation" | "debugging" | "interaction" | "creative-direction" | "cross-module" | "data-contract" | "discovery";
+                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;
@@ -204,8 +204,8 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "none" | "verification" | "discovery" | "debugging" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "data-contract";
-                workload: "general" | "terminal" | "repository-code" | "visual" | "prose";
+                focus: "none" | "verification" | "explanation" | "debugging" | "interaction" | "creative-direction" | "cross-module" | "data-contract" | "discovery";
+                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;

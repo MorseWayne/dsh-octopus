@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, realpathSync, statSync, watch } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import { policyKey, type SessionPolicy } from './permission-manager.ts'
+import { basename, dirname } from 'node:path'
+import { isWithinRoots, policyKey, type SessionPolicy } from './permission-manager.ts'
 import type { AcpSessionPool, DelegatedTurnOptions } from './session-pool.ts'
 
 type Agent = NonNullable<ToolExecution['agent']>
@@ -43,12 +44,14 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
   ctx.on('session/event', (session, event) => {
     if (['workspace-root/change', 'sandbox/mode', 'approval/policy', 'permission/preset'].includes(event.type)) revoke(session.id)
   }, { global: true })
+  ctx.on('agent/disposed', ({ agent }) => revoke(agent.session.id), { global: true })
   ctx.on('session/disposed', session => revoke(session.id), { global: true })
   ctx.effect(() => () => lifetime.abort())
-  async function runReadOnly({ parent, accountId, model, cwd, prompt, signal }: ReadOnlyRequest, options?: DelegatedTurnOptions) {
+  async function runConfined({ parent, accountId, model, cwd, prompt, signal, inWorktree }: ReadOnlyRequest & { inWorktree?: boolean },
+    mode: 'read-only' | 'workspace-write', options?: DelegatedTurnOptions) {
     if (!parent?.session || !(signal instanceof AbortSignal) || typeof prompt !== 'string' || !prompt.trim() ||
         typeof accountId !== 'string' || !accountId || typeof model !== 'string' || !model.trim() || typeof cwd !== 'string')
-      throw new Error('Invalid read-only delegation request')
+      throw new Error('Invalid confined delegation request')
     const parentId = parent.session.id
     const controller = new AbortController()
     const scoped = AbortSignal.any([signal, controller.signal, lifetime.signal])
@@ -56,7 +59,13 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       scoped.throwIfAborted()
       if (ctx.agents.get(owner.session.id) !== owner) throw new Error('Delegation requires a live local Agent')
       const p = pool.policy(owner.session.id)
-      if (ctx.get('workingDirectory')?.get(owner.session) !== cwd || p.workspaceRoot !== cwd || realpathSync.native(cwd) !== cwd) {
+      if (realpathSync.native(cwd) !== cwd || ctx.get('workingDirectory')?.get(owner.session) !== p.workspaceRoot) {
+        throw new Error('Delegation requires a physical local workspace')
+      }
+      if (owner === parent && mode === 'workspace-write') {
+        if (p.mode === 'read-only' || (!inWorktree && !isWithinRoots([cwd], p.workspaceRoot, p.additionalWritableRoots)))
+          throw new Error('Delegated workspace is outside the parent write policy')
+      } else if (p.workspaceRoot !== cwd) {
         throw new Error('Delegation requires the exact physical session cwd')
       }
       return p
@@ -72,7 +81,16 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
     const childId = randomUUID() as Agent['session']['id']
     const owners = new Set<string>([parentId])
     active.set(controller, owners)
+    let verify = checkParent
+    const recheck = () => { try { verify() } catch { controller.abort() } }
+    let watcher: ReturnType<typeof watch> | undefined
+    const timer = setInterval(recheck, 100).unref()
     try {
+      watcher = watch(dirname(cwd), { persistent: false }, (event, name) => {
+        if (event === 'rename' && name === basename(cwd)) controller.abort()
+        else recheck()
+      })
+      watcher.on('error', () => controller.abort())
       checkParent()
       const handle = await ctx.agents.create({
         sessionId: childId, meta: { parentSession: parentId, origin: 'subagent', cwd,
@@ -85,7 +103,7 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
           childCtx.tools.restrict({ allow: [] })
           // Sandbox event types are contributed by host plugins outside this bundle's peer dependencies.
           const session: { append(type: string, data: object): unknown } = child.session
-          session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' })
+          session.append('sandbox/mode', { mode, source: 'delegation' })
           session.append('approval/policy', { policy: 'never', source: 'delegation' })
           return { commit: checkParent }
         },
@@ -96,36 +114,33 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         // Initial agent/created hooks may record the preset matching the two knobs above.
         // No prompt has started. Arm revocation after creation and verify the final policy before execution.
         owners.add(childId)
+        const childPolicy = policyKey(policy(child))
         const authority = () => {
           checkParent()
           const p = policy(child)
           if (child === parent || child.session.id !== childId || child.session.header.parentSession !== parentId ||
-              p.mode !== 'read-only' || p.approval !== 'never') throw new Error('Read-only child authority unavailable')
-          return p
+              policyKey(p) !== childPolicy || p.mode !== mode || p.approval !== 'never' || (mode === 'workspace-write' && p.additionalWritableRoots?.length)) throw new Error('Confined child authority unavailable')
+          return mode === 'workspace-write' ? { ...p, additionalWritableRoots: [] } : p
         }
+        verify = authority
         receipt = await pool.runDelegatedPrompt(accountId, model, prompt, authority, () => policy(parent), scoped, options)
       } finally {
+        verify = checkParent
         owners.delete(childId)
         await handle.dispose()
       }
       checkParent()
       return receipt
     } finally {
+      clearInterval(timer)
+      watcher?.close()
       closeSync(fd)
       active.delete(controller)
     }
   }
+  const runReadOnly = (request: ReadOnlyRequest, options?: DelegatedTurnOptions) => runConfined(request, 'read-only', options)
+  const runWorktree = (request: ReadOnlyRequest & { inWorktree?: boolean }, options?: DelegatedTurnOptions) =>
+    runConfined(request, 'workspace-write', options)
   ctx.provide('agyAcpDelegation', { version: 1, runReadOnly: request => runReadOnly(request) } satisfies AgyAcpDelegation)
-  async function withParentAuthority<T>(parent: Agent, signal: AbortSignal, run: (scoped: AbortSignal) => Promise<T>) {
-    signal.throwIfAborted()
-    if (ctx.agents.get(parent.session.id) !== parent) throw new Error('Delegation requires a live local Agent')
-    const controller = new AbortController()
-    active.set(controller, new Set([parent.session.id]))
-    try {
-      return await run(AbortSignal.any([lifetime.signal, signal, controller.signal]))
-    } finally {
-      active.delete(controller)
-    }
-  }
-  return { runReadOnly, withParentAuthority }
+  return { runReadOnly, runWorktree }
 }

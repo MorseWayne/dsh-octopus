@@ -25,7 +25,7 @@ import {
   type LocalAgentTranscriptItem,
   type LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
-import { isLocalAgentId, type LocalAgentId, type TaskConstraints } from '../../core/local-agents.ts';
+import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 import { hostPackageSources } from './reviewed-coverage.ts';
@@ -92,6 +92,8 @@ export interface LocalAgentTrackerChange {
 }
 
 export interface LocalAgentResumeOptions {
+  approvalPolicy?: DelegatedApprovalPolicy;
+  accountId?: string;
   constraints?: TaskConstraints;
   model?: string;
   effort?: string;
@@ -403,6 +405,10 @@ export class LocalAgentRunTracker {
     rec.snapshot.updatedAt = now;
     delete rec.snapshot.finishedAt;
     delete rec.snapshot.jobId; // A legacy job, if present, belonged to an earlier turn.
+    if (rec.snapshot.evidence) {
+      const { approvalPolicy, writeBoundary, accountId, threadId } = rec.snapshot.evidence;
+      rec.snapshot.evidence = { approvalPolicy, writeBoundary, ...(accountId ? { accountId } : {}), ...(threadId ? { threadId } : {}) };
+    }
     delete rec.snapshot.durationMs;
     delete rec.snapshot.error;
     delete rec.snapshot.responsePreview;
@@ -447,7 +453,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -675,6 +681,7 @@ export class LocalAgentRunTracker {
 
     const saved = rec.history.save({
       runId, turn, status: outcome.phase,
+      ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
       ...(rec.snapshot.routeSummary ? { routeSummary: rec.snapshot.routeSummary } : {}),
       ...(rec.snapshot.accountId ? { accountId: rec.snapshot.accountId } : {}),
       ...(outcome.response !== undefined ? { response: outcome.response } : {}),
@@ -871,6 +878,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
   const snapshot = rec.snapshot;
   return {
     ...snapshot,
+    ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
@@ -1072,14 +1080,21 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown };
+        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown; accountId?: unknown; approval_policy?: unknown };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
         if (!prompt) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
         const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
-        const options = (model || effort) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : undefined;
+        const approvalPolicy = body.approval_policy;
+        if (approvalPolicy !== undefined && !isDelegatedApprovalPolicy(approvalPolicy))
+          return Response.json({ ok: false, error: 'invalid_approval_policy' }, { status: 400 });
+        const accountId = body.accountId;
+        if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim()))
+          return Response.json({ ok: false, error: 'invalid_account_id' }, { status: 400 });
+        const options = (model || effort || approvalPolicy || accountId) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+          ...(approvalPolicy ? { approvalPolicy } : {}), ...(accountId ? { accountId } : {}) } : undefined;
         const result = await actions.resume(runId, prompt, options);
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });

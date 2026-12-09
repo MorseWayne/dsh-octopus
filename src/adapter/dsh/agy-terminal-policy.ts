@@ -1,3 +1,5 @@
+import { hasTerminalOverrides, terminalAction } from '../../core/agy-terminal-action.ts';
+export { terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, sep } from 'node:path';
 
@@ -28,43 +30,6 @@ function segments(command: string): string[][] | undefined {
 
 type Dict = Record<string, unknown>;
 const object = (v: unknown): v is Dict => typeof v === 'object' && v !== null && !Array.isArray(v);
-const commandKeys = ['CommandLine', 'command', 'cmd', 'script'];
-const cwdKeys = ['Cwd', 'cwd', 'DirectoryPath', 'WorkingDirectory', 'workingDirectory', 'workdir'];
-const metadata: Record<string, (v: unknown) => boolean> = {
-  SafeToAutoRun: v => typeof v === 'boolean',
-  // Native run_command examples include Blocking (wait behavior) and
-  // explanation (display text). Neither is authority; never forward the text.
-  Blocking: v => typeof v === 'boolean',
-  explanation: v => typeof v === 'string' && v.length <= 1024,
-  WaitMsBeforeAsync: v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
-  Description: v => typeof v === 'string' && v.length <= 1024,
-};
-export function terminalFrame(call: Dict): boolean {
-  return call.name === 'run_command' || /^Run run_command\??$/.test(String(call.title)) ||
-    [call.args, call.rawInput].some(v => object(v) && commandKeys.some(k => Object.hasOwn(v, k)));
-}
-
-export function terminalAction(call: Dict): {command: string; directory: string} | undefined {
-  let action: {command: string; directory: string} | undefined;
-  for (const source of [call.rawInput, call.args]) {
-    if (source === undefined) continue;
-    if (!object(source)) return;
-    const commands = new Set<string>(), dirs = new Set<string>();
-    for (const [key, value] of Object.entries(source)) {
-      const dest = commandKeys.includes(key) ? commands : cwdKeys.includes(key) ? dirs : undefined;
-      if (!dest) { if (!Object.hasOwn(metadata, key) || !metadata[key]!(value)) return; continue; }
-      if (typeof value !== 'string' || !value.trim()) return;
-      dest.add(value);
-    }
-    if (!commands.size && !dirs.size) continue;
-    if (commands.size !== 1 || dirs.size > 1) return;
-    const command = [...commands][0]!, directory = [...dirs][0] ?? '.';
-    if (action && (action.command !== command || action.directory !== directory)) return;
-    action = {command, directory};
-  }
-  return action;
-}
-
 // Action labels in receipts come from this closed vocabulary, never from a
 // peer-supplied title/id or an arbitrary first word.
 const families = ['find', 'pwd', 'ls', 'git', 'cat', 'stat', 'head', 'tail', 'grep', 'rg', 'wc', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir', 'npm'] as const;
@@ -118,7 +83,7 @@ export function classifyAgyTerminal(call: Dict, workspace: string, allowWrite: b
     if ((call.kind !== undefined && call.kind !== 'execute') ||
         (call.name !== undefined && call.name !== 'run_command') ||
         (call.status !== undefined && !['pending', 'in_progress'].includes(String(call.status))) ||
-        Object.keys(call).some(key => [...commandKeys, ...cwdKeys, 'env', 'argv', 'shell'].includes(key))) return deny;
+        hasTerminalOverrides(call)) return deny;
     const input = terminalAction(call);
     if (!input) return deny;
     const parts = segments(input.command);

@@ -4,11 +4,14 @@ import { AcpClient } from '../acp/client.ts';
 import type { McpToolView } from '../../../../core/agy-mcp-step.ts';
 import { type AcpConfigOption, type AcpMcpServerSpec, type AcpUsage, type InitializeResult, type PromptContentBlock, type SessionNewResult, type SessionPromptResult, type SessionUpdatePayload, type RequestPermissionParams, type RequestPermissionResult } from '../acp/protocol.ts';
 import { type AccountEgressSnapshot, type AccountFailureOptions, type AccountHealthSnapshot, type AccountLoginSessionSnapshot, type AccountProvider, type AcpModelOption, type EnvironmentSnapshot, type McpBridgeSnapshot, type McpToolCatalogSnapshot, type PluginConfig, type ReviewProviderOption, type StatusSnapshot } from '../../../../core/agy-types.ts';
+import { type DelegatedPermissions } from './delegated-permission.ts';
 import { UsageStore } from './usage-store.ts';
 import { EgressGuard } from './egress-guard.ts';
 import { type SessionIndex } from './session-index.ts';
 import { type ModelCatalog } from './model-catalog.ts';
-export interface DelegatedTurnOptions {
+export interface DelegatedTurnOptions extends DelegatedPermissions {
+    timeoutMs?: number;
+    validate?(): void;
     effort?: string;
     resumeThreadId?: string;
     mcpServers?: (http: boolean) => AcpMcpServerSpec[];
@@ -232,9 +235,10 @@ export declare class AcpSessionPool extends EventEmitter {
     }>;
     /** Select the requested identity on the actual peer; a stale echo is not evidence of missing entitlement. */
     private selectAdvertisedModel;
-    /** One named lease for the entire turn, including a native session load. The child API always uses the file-read gate. */
-    runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy, parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options?: DelegatedTurnOptions, worktablePermission?: (request: RequestPermissionParams) => RequestPermissionResult): Promise<{
+    /** One named lease for the entire turn, including native resume or load. */
+    runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy, parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options?: DelegatedTurnOptions): Promise<{
         usage?: AcpUsage;
+        resumedVia?: "resume" | "load";
         accountId: string;
         model: string;
         cwd: string;
