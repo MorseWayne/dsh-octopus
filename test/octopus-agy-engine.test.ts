@@ -15,6 +15,7 @@ import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { MultiAccountPool } from '../src/adapter/engines/agy/runtime/account-pool.ts';
 import { CredentialSlotLeaseManager } from '../src/adapter/engines/agy/runtime/credential-lease.ts';
 import { UsageStore } from '../src/adapter/engines/agy/runtime/usage-store.ts';
+import { delegatedPermission } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
 import { isDelegatedFileRead } from '../src/adapter/engines/agy/runtime/delegation-read.ts';
 import { resolveDefaultBridgeScriptPath } from '../src/adapter/engines/agy/mcp/server.ts';
 import { NativeHarness, OfflineAdapter } from './helpers.ts';
@@ -258,4 +259,97 @@ test('strict child read gate limits native tools to regular files inside its wor
   assert.equal(check(file, 'run_command', 'execute'), false);
   assert.equal(check(file, 'write_file', 'edit'), false);
   assert.ok(existsSync(resolveDefaultBridgeScriptPath()));
+});
+
+test('read-only delegatedPermission allows modern workspace read/search tools while blocking escapes, secrets, edits and commands', async t => {
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  const cwd = join(h.directory, 'child');
+  mkdirSync(join(cwd, 'src'), { recursive: true });
+  const srcFile = join(cwd, 'src', 'app.ts');
+  const envFile = join(cwd, '.env');
+  const outside = join(h.directory, 'outside.txt');
+  const escapeLink = join(cwd, 'escape.txt');
+  writeFileSync(srcFile, 'export const ok = 1;\n');
+  writeFileSync(envFile, 'SECRET=1\n');
+  writeFileSync(outside, 'private\n');
+  symlinkSync(outside, escapeLink);
+  const policy = { sessionId: 'child', mode: 'read-only' as const, workspaceRoot: cwd, approval: 'never' as const, preset: 'custom' as const };
+  const evaluate = (name: string, kind: 'read' | 'search' | 'edit' | 'execute', rawInput: Record<string, unknown>) =>
+    delegatedPermission({
+      sessionId: 'child',
+      options: [
+        { kind: 'allow_once', optionId: 'allow', name: 'Allow' },
+        { kind: 'reject_once', optionId: 'deny', name: 'Deny' },
+      ],
+      toolCall: { toolCallId: 't1', name, kind, rawInput, sessionUpdate: 'tool_call' },
+    }, policy, { approvalPolicy: 'auto' });
+
+  assert.deepEqual(evaluate('read_file', 'read', { Path: srcFile, StartLine: 1, EndLine: 20 }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('grep_search', 'search', { SearchPath: join(cwd, 'src'), Query: 'ok' }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('list_dir', 'search', { DirectoryPath: join(cwd, 'src') }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: envFile }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: outside }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('read_file', 'read', { Path: escapeLink }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('write_file', 'edit', { TargetFile: srcFile, CodeContent: 'x' }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
+});
+
+test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {
+  const h = await NativeHarness.create({ routing });
+  t.after(() => h.close());
+  await h.unloadRouter();
+  const stateDir = join(h.directory, 'mode-state');
+  const storage = join(stateDir, 'agy-acp');
+  const homeA = join(storage, 'accounts', 'acct-a');
+  mkdirSync(join(homeA, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(join(homeA, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
+  writeFileSync(join(storage, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
+    { id: 'acct-a', label: 'A', enabled: true, createdAt: 1, updatedAt: 1 },
+  ] }));
+  writeFileSync(join(storage, 'config.json'), JSON.stringify({ version: 1, config: { agyBin: peer, geoFenceMode: 'off' } }));
+  const cwd = h.directory;
+  h.ctx.provide('sandbox', { confine: async (argv: string[]) => ({ argv, enforcement: 'full' }) });
+  h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({
+    sessionId: session.id, workspaceRoot: cwd, mode: 'read-only',
+  }) });
+  h.ctx.provide('approval', { overrideOf: () => 'never' });
+  h.ctx.provide('permissionPresets', { current: () => 'custom' });
+  const testRouting = structuredClone(routing);
+  testRouting.localAgents!.agents.agy.command = peer;
+  h.routerFiber = await h.ctx.plugin(router, { routing: testRouting, stateDir, agyAcp: { agyBin: peer, geoFenceMode: 'off' } });
+  const root = await h.lead();
+  const origStartup = process.env.OCTOPUS_MOCK_STARTUP_MODE;
+  const origRefuse = process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE;
+  t.after(() => {
+    if (origStartup === undefined) delete process.env.OCTOPUS_MOCK_STARTUP_MODE; else process.env.OCTOPUS_MOCK_STARTUP_MODE = origStartup;
+    if (origRefuse === undefined) delete process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE; else process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE = origRefuse;
+  });
+
+  // 1. Peer starts in 'default' (ignoring --settings agentMode: plan) -> succeeds cleanly.
+  process.env.OCTOPUS_MOCK_STARTUP_MODE = 'default';
+  delete process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE;
+  const defaultRun = await h.tool<Receipt>(root, 'local_agent_delegate', {
+    agent: 'agy', model: 'claude-opus', category: 'scout', cwd,
+    description: 'Default mode read-only', prompt: 'Report identity', run_in_background: false,
+  });
+  assert.equal(defaultRun.response, 'acct-a/claude-opus/child');
+
+  // 2. Peer starts in unsafe 'auto' -> explicitly downgraded to 'default' via set_config_option -> succeeds.
+  process.env.OCTOPUS_MOCK_STARTUP_MODE = 'auto';
+  const downgradedRun = await h.tool<Receipt>(root, 'local_agent_delegate', {
+    agent: 'agy', model: 'claude-opus', category: 'scout', cwd,
+    description: 'Downgraded auto mode read-only', prompt: 'Report identity', run_in_background: false,
+  });
+  assert.equal(downgradedRun.response, 'acct-a/claude-opus/child');
+
+  // 3. Peer refuses to leave unsafe 'auto' -> fails closed with clear sanitized diagnostic reason.
+  process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE = '1';
+  await assert.rejects(
+    () => h.tool<Receipt>(root, 'local_agent_delegate', {
+      agent: 'agy', model: 'claude-opus', category: 'scout', cwd,
+      description: 'Refused unsafe mode read-only', prompt: 'Report identity', run_in_background: false,
+    }),
+    /Confined ACP delegation failed during session creation: ACP did not confirm a safe read-only startup mode \(auto\)/,
+  );
 });

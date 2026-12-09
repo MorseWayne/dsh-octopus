@@ -39,8 +39,9 @@ let sid;
 let servers;
 const selector = (id, value, options) => ({ id, category: id, type: 'select', currentValue: value,
   options: options.map(v => ({ name: v, value: v })) });
+const startupMode = process.env.OCTOPUS_MOCK_STARTUP_MODE ?? settings.agentMode ?? 'default';
 const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus']),
-  selector('mode', settings.agentMode ?? 'default', ['default', 'plan']), selector('thought_level', 'high', ['high'])];
+  selector('mode', startupMode, ['default', 'plan', 'auto']), selector('thought_level', 'high', ['high'])];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 let pending;
 function checkNext() {
@@ -85,8 +86,12 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     }
     send({ id, result: { sessionId: sid, configOptions: selectors } });
   } else if (method === 'session/set_config_option') {
-    selectors.find(s => s.id === params.configId).currentValue = params.value;
-    send({ id, result: { configOptions: selectors } });
+    if (params.configId === 'mode' && process.env.OCTOPUS_MOCK_REFUSE_SAFE_MODE === '1') {
+      send({ id, result: { configOptions: selectors } });
+    } else {
+      selectors.find(s => s.id === params.configId).currentValue = params.value;
+      send({ id, result: { configOptions: selectors } });
+    }
   } else if (method === 'session/prompt') {
     assert.equal(params.sessionId, sid);
     const phase3 = /^phase3 (first|next|kernel) (.+)$/m.exec(params.prompt[0].text);

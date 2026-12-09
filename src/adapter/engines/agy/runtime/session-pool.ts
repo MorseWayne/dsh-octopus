@@ -1,6 +1,6 @@
 /// <reference lib="es2024.promise" />
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
-import { decidePermission, cancelled, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { decidePermission, cancelled, canFinishConfinedTurn, isInteractionQuestion, isSafeAutoWorkspaceRead, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1077,8 +1077,9 @@ export class AcpSessionPool extends EventEmitter {
       ? this.accountProvider.getProfile(account)?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
     const business = method === 'oauth-business'
     const temp = createPrivateProcessTemp(env, { argv })
+    const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
-    const client = new AcpClient({ bin: exe, args, env: temp.env, cwd: policy.workspaceRoot, privateAuthDiagnostics:business || !!delegation,
+    const client = new AcpClient({ bin: exe, args, env: childEnv, cwd: policy.workspaceRoot, privateAuthDiagnostics:business || !!delegation,
       onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
       defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation ? undefined : this.deps.log })
     const stop = () => client.dispose(signal.reason)
@@ -1566,14 +1567,17 @@ export class AcpSessionPool extends EventEmitter {
       }
 
       stage = 'restricted process startup'
+      const safeReadOnlyModes = new Set(['default', 'plan'])
+      const isSafeDelegatedRead = (req: RequestPermissionParams, p: SessionPolicy) =>
+        !isInteractionQuestion(req) && (isDelegatedFileRead(req, p.workspaceRoot) || isSafeAutoWorkspaceRead(req, p))
       const permission = async (req: RequestPermissionParams) => {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
           if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
-          if (!isDelegatedFileRead(req, current.workspaceRoot)) return cancelled()
+          if (!isSafeDelegatedRead(req, current)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
-          return isDelegatedFileRead(req, validate().workspaceRoot) ? decision : cancelled()
+          return isSafeDelegatedRead(req, validate()) ? decision : cancelled()
         } catch {
           local.abort()
           return cancelled()
@@ -1606,15 +1610,39 @@ export class AcpSessionPool extends EventEmitter {
       } else setup = await client.sessionNew(params)
       if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
       sessionId = setup.sessionId
-      // Require the requested per-process configuration to be reflected at startup, before any prompt.
-      if (readOnly && (findCurrentOption(setup.configOptions ?? [], 'mode') ?? setup.modes?.currentModeId) !== 'plan')
-        throw new Error('ACP did not confirm the restricted startup mode')
+      // Confirm a safe read-only mode ('default' or 'plan') before any prompt. If the peer started
+      // in an auto-approving mode (e.g. 'auto' / 'accept-edits'), explicitly switch back to 'default'
+      // (or 'plan') via ACP set_config_option and verify the returned configOptions confirm it.
+      let activeConfigOptions = setup.configOptions ?? []
+      if (readOnly) {
+        const modeOpt = selectOption(activeConfigOptions, 'mode')
+        let startupMode = modeOpt?.currentValue ?? setup.modes?.currentModeId ?? ''
+        if (!safeReadOnlyModes.has(startupMode)) {
+          const advertisedValues = new Set([
+            ...values(modeOpt).map(o => o.value),
+            ...(setup.modes?.availableModes?.map(m => m.id) ?? []),
+          ])
+          const targetMode = advertisedValues.has('default') ? 'default' : advertisedValues.has('plan') ? 'plan' : undefined
+          if (targetMode) {
+            const modeRes = await client.sessionSetConfigOption({
+              sessionId,
+              configId: modeOpt?.id ?? 'mode',
+              value: targetMode,
+            })
+            if (modeRes.configOptions) activeConfigOptions = modeRes.configOptions
+            startupMode = modeRes.configOptions ? (findCurrentOption(modeRes.configOptions, 'mode') ?? '') : ''
+          }
+        }
+        if (!safeReadOnlyModes.has(startupMode)) {
+          throw new Error(`ACP did not confirm a safe read-only startup mode (${startupMode || 'unknown'})`)
+        }
+      }
       stage = 'account-specific model selection'
-      const selected = await this.selectAdvertisedModel(client, setup, accountId, model, setup.configOptions, options.effort, true)
+      const selected = await this.selectAdvertisedModel(client, setup, accountId, model, activeConfigOptions, options.effort, true)
       const actualModel = selected.currentModel
       const actualEffort = selected.route?.kind === 'config' ? selected.route.effort ?? options.effort : options.effort
       if (!selected.route || (readOnly && (selected.route.kind !== 'config' ||
-          findCurrentOption(selected.configOptions, 'mode') !== 'plan' ||
+          !safeReadOnlyModes.has(findCurrentOption(selected.configOptions, 'mode') ?? '') ||
           findCurrentOption(selected.configOptions, 'model') !== actualModel ||
           (actualEffort && findCurrentOption(selected.configOptions, 'thought_level') !== actualEffort)))) {
         throw new Error('ACP did not confirm the delegated selection')
@@ -1630,10 +1658,11 @@ export class AcpSessionPool extends EventEmitter {
       client.onSessionUpdate(sessionId, update => {
         if (readOnly && update.sessionUpdate === 'config_option_update') {
           const opts = Array.isArray(update.configOptions) ? update.configOptions : []
-          if (findCurrentOption(opts, 'model') !== actualModel || findCurrentOption(opts, 'mode') !== 'plan' ||
+          if (findCurrentOption(opts, 'model') !== actualModel || !safeReadOnlyModes.has(findCurrentOption(opts, 'mode') ?? '') ||
               (actualEffort && findCurrentOption(opts, 'thought_level') !== actualEffort)) local.abort()
         } else if (update.sessionUpdate === 'current_mode_update') {
-          if (readOnly && update.currentModeId !== 'plan') local.abort()
+          const nextMode = typeof update.currentModeId === 'string' ? update.currentModeId : ''
+          if (readOnly && !safeReadOnlyModes.has(nextMode)) local.abort()
         } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
             'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string') {
           if (text.length + update.content.text.length > 1024 * 1024) local.abort()
@@ -1657,7 +1686,9 @@ export class AcpSessionPool extends EventEmitter {
         this.reportAccountFailure(accountId, model, err)
       }
       if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
-      throw new Error(`Confined ACP delegation failed during ${stage}`)
+      const detail = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240)
+      this.deps.log?.(`Confined ACP delegation failed during ${stage}${detail ? `: ${detail}` : ''}`)
+      throw new Error(detail ? `Confined ACP delegation failed during ${stage}: ${detail}` : `Confined ACP delegation failed during ${stage}`)
     } finally {
       stop[Symbol.dispose]()
       client?.dispose()

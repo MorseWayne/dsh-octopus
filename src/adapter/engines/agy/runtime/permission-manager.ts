@@ -447,7 +447,14 @@ export function hasSensitiveTargetInRoots(
     const rel = path.relative(matchingRoot, realTarget)
     const segments = rel.split(/[\\/]+/).filter(Boolean)
     for (const seg of segments) {
-      if (SENSITIVE_PATH_SEGMENTS.has(seg.toLowerCase())) return true
+      const lower = seg.toLowerCase()
+      if (
+        SENSITIVE_PATH_SEGMENTS.has(lower) ||
+        lower === '.env' ||
+        (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.sample' && lower !== '.env.template')
+      ) {
+        return true
+      }
     }
   }
   return false

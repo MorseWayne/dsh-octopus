@@ -92,7 +92,7 @@ export function delegatedPermission(req: RequestPermissionParams, policy: Sessio
   if (call.name === 'call_mcp_tool' || call.name?.startsWith('mcp_') || call.title?.startsWith('MCP Tool ')) {
     allowed = !terminal && attachedBridgeCall(req, permissions);
   } else if (policy.mode === 'read-only') {
-    allowed = isDelegatedFileRead(req, cwd);
+    allowed = isDelegatedFileRead(req, cwd) || isSafeAutoWorkspaceRead(req, policy);
   } else if (policy.mode === 'workspace-write') {
     if (call.kind === 'execute' || terminal) {
       allowed = allowCommand(req, cwd, permissions);
