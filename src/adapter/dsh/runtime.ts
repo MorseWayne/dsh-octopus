@@ -1,3 +1,5 @@
+import { installOctopusCommand } from './octopus-command.ts';
+import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
 import { createCodexAdapter } from '../agents/codex-adapter.ts';
@@ -442,6 +444,8 @@ export class TeamRouter {
     // Legacy hosts keep V3 unaffected. Required mode refuses the root step without alpha.4 coverage.
     if (typeof this.ctx.tools.guard === 'function') this.reviewed.install();
     this.localAgents.install();
+    installOctopusCommand(this.ctx, this.localAgents, () => readRoutingConfig(this.configuration),
+      () => this.agyEngine.active ? formatAgyStatusReport(this.agyEngine.pool.getStatus()) : this.agyEngine.getCoInstallConflict().reason);
     this.ctx.inject(['systemPrompt'], child => {
       let order = FALLBACK_SECTION_ORDER;
       try {

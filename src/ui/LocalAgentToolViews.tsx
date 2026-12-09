@@ -1,3 +1,4 @@
+import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import * as React from 'react';
 import {
   formatRunDuration,
@@ -412,6 +413,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           {trailingMeta && <span className="dtr-tv-meta">{trailingMeta}</span>}
           <ChevronSvg open={expanded} />
         </button>
+        {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn" onClick={() => openWorkbench('tasks', effectiveRunId)}>{t('octopusJump')}</button>}
         {canOpen && effectiveRunId && (
           <button
             type="button"
@@ -433,6 +435,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
                 {model}{effort ? ` (${effort})` : ''}
               </span>
             )}
+            {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy,
+              liveRun?.routeSummary ?? data?.routeSummary].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
             <span>
               <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>

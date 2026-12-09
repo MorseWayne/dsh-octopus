@@ -57,7 +57,7 @@ export function resultPage(result: LocalAgentTurnResult, offset: number) {
 }
 
 type ActiveTurn = {
-  owner: Agent;
+  owner: Agent | undefined;
   runId: string;
   turn: number;
   notify: boolean;
@@ -88,16 +88,16 @@ export class LocalAgentTurnDriver {
     this.warn = warn;
   }
 
-  checkAdmission(owner: Agent, runId?: string): void {
-    if (this.closed || !this.live(owner)) throw new PreparationRefused('Local agent owner is no longer available');
+  checkAdmission(owner: Agent | undefined, runId?: string): void {
+    if (this.closed || (owner && !this.live(owner))) throw new PreparationRefused('Local agent owner is no longer available');
     if (runId && this.active.has(runId)) throw new PreparationRefused('Local agent run is currently active');
     const limit = this.policy.maxConcurrentPerSession ?? 10;
-    if ([...this.active.values()].filter(t => t.owner.id === owner.id).length >= limit) {
+    if ([...this.active.values()].filter(t => t.owner?.id === owner?.id).length >= limit) {
       throw new PreparationRefused(`Local agent limit reached for this session (${limit}); finish or cancel an active turn first`);
     }
   }
 
-  launch(owner: Agent, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal) {
+  launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal) {
     const abort = new AbortController();
     const onForegroundAbort = () => abort.abort(foreground?.reason ?? new Error('Foreground caller cancelled'));
     if (foreground) {
@@ -314,7 +314,7 @@ export class LocalAgentTurnDriver {
     silentSeconds: number,
     durationText: string,
   ): void {
-    if (this.closed || entry.released || !this.live(entry.owner)) return;
+    if (this.closed || entry.released || !entry.owner || !this.live(entry.owner)) return;
     const { runId, turn, activeTool } = entry;
     const summary = `Local agent ${runId}, turn ${turn}: stalled (${kind}, ${durationText} quiet)`;
     const detail = activeTool
@@ -343,7 +343,7 @@ export class LocalAgentTurnDriver {
   }
 
   private deliver(entry: ActiveTurn, result: LocalAgentTurnResult): void {
-    if (this.closed || entry.released || !this.live(entry.owner)) return;
+    if (this.closed || entry.released || !entry.owner || !this.live(entry.owner)) return;
     const { runId, turn, status, persistenceWarning } = result;
     const body = result.response ?? result.error ?? '';
     const inline = Buffer.byteLength(body, 'utf8') <= INLINE_BYTES;

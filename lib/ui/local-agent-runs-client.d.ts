@@ -1,4 +1,4 @@
-import { type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
 export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
@@ -55,6 +55,7 @@ export declare function handoffLocalAgentRun(runId: string, req: {
     effort?: string;
     prompt?: string;
     shareWorktree?: boolean;
+    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
 }): Promise<{
     ok: true;
     runId: string;
@@ -145,6 +146,7 @@ export declare function useLocalAgentRunDetail(runId?: string): LocalAgentRunDet
         effort?: string;
         prompt?: string;
         shareWorktree?: boolean;
+        approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
     }) => Promise<{
         ok: true;
         runId: string;
@@ -154,4 +156,10 @@ export declare function useLocalAgentRunDetail(runId?: string): LocalAgentRunDet
         error: string;
     }>;
 };
+export declare const startWorkbenchRun: (req: LocalAgentStartRequest) => Promise<{
+    runId: string;
+}>;
+export declare const previewWorkbenchRoute: (req: LocalAgentPreviewRequest) => Promise<{
+    selection: LocalAgentPreviewSelection;
+}>;
 export {};

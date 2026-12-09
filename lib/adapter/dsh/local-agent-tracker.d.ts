@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type LocalAgentDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import { type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
@@ -50,8 +50,26 @@ export interface LocalAgentHandoffRequest {
     effort?: string;
     prompt?: string;
     shareWorktree?: boolean;
+    approvalPolicy?: DelegatedApprovalPolicy;
 }
 export interface LocalAgentRouteActions {
+    start?: (req: LocalAgentStartRequest) => Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    preview?: (req: LocalAgentPreviewRequest) => Promise<{
+        ok: true;
+        selection: LocalAgentPreviewSelection;
+    } | {
+        ok: false;
+        refused: true;
+        error: string;
+    }>;
     resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{
         ok: true;
         runId: string;
@@ -215,6 +233,13 @@ export declare function localAgentDiscardRoute(actions: LocalAgentRouteActions):
     path: string;
     methods: readonly ["POST"];
     requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    auth: "required";
     fetch(request: Request): Promise<Response>;
 };
 export declare function installLocalAgentRunRoutes(ctx: Context, tracker: LocalAgentRunTracker, actions?: LocalAgentRouteActions): void;

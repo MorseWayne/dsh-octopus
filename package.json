@@ -1,18 +1,8 @@
 {
-  "name": "dsh-team-router",
-  "version": "3.3.0",
-  "description": "Task-based DSH routing with dirty-workspace Git worktrees, an authenticated plugin/MCP capability bridge, structured Codex/AGY protocols, and evidence-backed smart model selection.",
-  "keywords": [
-    "dsh-plugin",
-    "dsh",
-    "deepseek-harness",
-    "model-routing",
-    "codex",
-    "antigravity",
-    "agy",
-    "worktree",
-    "agent-teams"
-  ],
+  "name": "dsh-octopus",
+  "version": "4.0.0",
+  "description": "DSH Octopus Workbench for multi-agent tasks, account-aware smart routing and Git worktree review.",
+  "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "model-routing", "codex", "antigravity", "agy", "acp"],
   "type": "module",
   "repository": {
     "type": "git",
@@ -41,7 +31,7 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-api-remotes"]
+      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar"]
     }
   },
   "scripts": {

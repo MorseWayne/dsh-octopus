@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.svg" alt="dsh-team-router — 让最拿手的模型与本机 Agent，干最擅长的活" width="100%" />
+<img src="docs/images/hero-banner.svg" alt="dsh-octopus — 让最拿手的模型与本机 Agent，干最擅长的活" width="100%" />
 
 <p>
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square" alt="Version 3.3.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-4.0.0-547DAE?style=flat-square" alt="Version 4.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -15,7 +15,7 @@
 
 <p>
   <strong>统一调度 DeepSeek Harness（DSH）原生子智能体、Agent Teams 与本机 CLI Agent（Codex / AGY）。</strong><br />
-  v3.3.0 让脏工作区也能安全隔离，让 DSH 的技能、记忆与 MCP 能力按轮借给本机 Agent，并用原生结构化协议把实时协同、选模与验收接成一条链。
+  DSH Octopus 4.0 将任务派发、代理与多账号管理、路由预演和工作树审查集中在左侧 Octopus 工作台。
 </p>
 
 <p>
@@ -32,9 +32,15 @@
 
 ---
 
+## DSH Octopus 4.0 工作台与升级
+
+打开左侧 **Octopus**，可直接新建开发任务，查看实时会话与执行证据，并合并、压缩合并或丢弃工作树变更。智能路由控制台可在派发前预演账号、模型及排除原因。聊天命令支持 `/octo status`、`/octo runs`、`/octo preview deep` 和 `/octo doctor`。
+
+从 `dsh-team-router` 升级时，在已有配置中保留行 ID `team-router` 和 config，将包名更新为 `dsh-octopus`。运行记录继续使用 `~/.dsh/storages/team-router/`。从独立的 `@morsewayne/dsh-agy-acp` 切换时，先停用独立插件，再启用内置引擎。沿用 `~/.dsh/agy-acp/` 中的账号、`antigravity-acp` 提供方与 `/agy-acp status` 命令。
+
 ## 💡 为什么用它？
 
-模型和本机 CLI Agent 各有所长，但真正打断开发节奏的往往不是“没有一个更强的模型”，而是交接时丢上下文、脏工作区看不全、权限要重复配置，以及改完后无法把结果安全地验收回来。`dsh-team-router` 把按交付物选人、借用宿主能力、实时观察和可回滚合并放进同一个 DSH 会话。
+模型和本机 CLI Agent 各有所长，但真正打断开发节奏的往往不是“没有一个更强的模型”，而是交接时丢上下文、脏工作区看不全、权限要重复配置，以及改完后无法把结果安全地验收回来。`dsh-octopus` 把按交付物选人、借用宿主能力、实时观察和可回滚合并放进同一个 DSH 会话。
 
 | 常见卡点 | v3.3.0 的解决方式 |
 |---|---|
@@ -154,15 +160,15 @@ v3.3.0 不再把关键控制信息挤进用户的第一句 prompt，而是把它
 
 **DSH Web（推荐）**
 
-在 **插件 → 添加插件** 输入 `dsh-team-router@3.3.0`，安装并启用；若 DSH 要求重启，重启后刷新页面。
+在 **插件 → 添加插件** 输入 `dsh-octopus@4.0.0`，安装并启用；若 DSH 要求重启，重启后刷新页面。
 
 **命令行安装**（以下以 `web` profile 为例）：
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.3.0
+dsh plugin --profile web add dsh-octopus@4.0.0
 ```
 
-打开 **插件 → 团队任务路由 → 配置** 或 **设置 → 团队任务路由**，即可看到「模型路由（DSH 子助手）」「本机 Agent」「模型能力库」三个视图。
+在左侧导航打开 **Octopus**，或从 **设置 → DSH Octopus** 进入任一工作台视图。插件详情页也可直接编辑路由配置。
 
 ### 第 2 步：选择路由与本机 Agent 策略
 
@@ -185,7 +191,7 @@ dsh plugin --profile web add dsh-team-router@3.3.0
 插件按主要交付物给主助手清晰指引，不越权代调工具；同一份活跃类别注册表驱动 DSH 原生委派、智能选模和本机 Agent：
 
 <p align="center">
-  <img src="docs/images/routing-flow.svg" alt="dsh-team-router 路由工作原理图" width="100%" />
+  <img src="docs/images/routing-flow.svg" alt="dsh-octopus 路由工作原理图" width="100%" />
 </p>
 
 - 先判断是否值得交接：只有专长、独立复核或可并行验收能抵消交接成本时才委派。

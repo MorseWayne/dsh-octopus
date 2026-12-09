@@ -1,5 +1,7 @@
 import * as React from 'react';
 import {
+  octopusRunPath, LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH,
+  type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
@@ -289,6 +291,7 @@ export async function handoffLocalAgentRun(
     effort?: string;
     prompt?: string;
     shareWorktree?: boolean;
+    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
   },
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }> {
   try {
@@ -321,7 +324,7 @@ export async function fetchLocalAgentDiff(
 ): Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; error: string }> {
   try {
     const res = await fetchWithFallback(
-      LOCAL_AGENT_DIFF_PATH,
+      octopusRunPath(LOCAL_AGENT_DIFF_PATH),
       {
         method: 'GET',
         credentials: 'same-origin',
@@ -708,6 +711,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     effort?: string;
     prompt?: string;
     shareWorktree?: boolean;
+    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
   }) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }>;
 } {
   const [state, setState] = React.useState<LocalAgentRunDetailState>({
@@ -859,6 +863,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     effort?: string;
     prompt?: string;
     shareWorktree?: boolean;
+    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
   }) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await handoffLocalAgentRun(runId, req);
@@ -875,3 +880,14 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     handoff,
   };
 }
+
+async function postWorkbench<T>(path: string, payload: LocalAgentPreviewRequest | LocalAgentStartRequest): Promise<T> {
+  const response = await fetchWithFallback(octopusRunPath(path), { method: 'POST', credentials: 'same-origin', redirect: 'error',
+    headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(payload) });
+  if (!response) throw new Error('Workbench unavailable');
+  const body = await response.json();
+  if (!response.ok || !body.ok) throw new Error(body.error ?? response.statusText);
+  return body;
+}
+export const startWorkbenchRun = (req: LocalAgentStartRequest) => postWorkbench<{ runId: string }>(LOCAL_AGENT_START_PATH, req);
+export const previewWorkbenchRoute = (req: LocalAgentPreviewRequest) => postWorkbench<{ selection: LocalAgentPreviewSelection }>(LOCAL_AGENT_PREVIEW_PATH, req);

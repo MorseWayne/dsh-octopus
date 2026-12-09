@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.en.svg" alt="dsh-team-router — Route every task to the right model or local CLI agent" width="100%" />
+<img src="docs/images/hero-banner.en.svg" alt="dsh-octopus — Route every task to the right model or local CLI agent" width="100%" />
 
 <p>
   <strong>English</strong> · <a href="README.zh.md">简体中文</a>
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-team-router"><img src="https://img.shields.io/badge/version-3.3.0-547DAE?style=flat-square" alt="Version 3.3.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-4.0.0-547DAE?style=flat-square" alt="Version 4.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -15,11 +15,11 @@
 
 <p>
   <strong>Unified task-category routing for DeepSeek Harness (DSH) native subagents, Agent Teams, and local CLI agents (Codex / AGY).</strong><br />
-  v3.3.0 makes dirty workspaces safe to isolate, lends DSH skills and MCP capabilities to local agents for one turn, and connects routing, live collaboration, and review through native structured protocols.
+  Open Octopus in the left sidebar to dispatch a task, manage accounts, simulate a route, and review worktree changes.
 </p>
 
 <p>
-  <a href="#-why-dsh-team-router">Why Use It</a> ·
+  <a href="#-why-dsh-octopus">Why Use It</a> ·
   <a href="#local-cli-agents">Local Agents</a> ·
   <a href="#fixed-rules-smart-selection-and-legacy-required-review">Smart Selection</a> ·
   <a href="#-quick-start-in-3-steps">Quick Start</a> ·
@@ -32,9 +32,15 @@
 
 ---
 
-## 💡 Why `dsh-team-router`?
+## DSH Octopus 4.0 Workbench and upgrade
 
-Different model providers and local CLI subscriptions shine at different jobs. The daily friction is usually elsewhere: context gets lost at handoff, a dirty checkout is invisible to a fresh worktree, permissions are configured twice, and a finished change is hard to review safely. `dsh-team-router` puts deliverable-based routing, temporary host capabilities, live observation, and reversible merge control in the same DSH session.
+Open **Octopus** in the left sidebar to start a task, follow its transcript and execution evidence, and merge, squash or discard its worktree changes. The routing simulator previews the model, account and excluded candidates before dispatch. In chat, use `/octo status`, `/octo runs`, `/octo preview deep` or `/octo doctor`.
+
+When replacing `dsh-team-router`, keep the existing `team-router` configuration row ID and config, and change its package name to `dsh-octopus`. Runs continue to use `~/.dsh/storages/team-router/`. When switching from `@morsewayne/dsh-agy-acp`, disable the standalone plugin before enabling the embedded engine. It uses the existing accounts in `~/.dsh/agy-acp/`, the `antigravity-acp` provider and the `/agy-acp status` command.
+
+## 💡 Why `dsh-octopus`?
+
+Different model providers and local CLI subscriptions shine at different jobs. The daily friction is usually elsewhere: context gets lost at handoff, a dirty checkout is invisible to a fresh worktree, permissions are configured twice, and a finished change is hard to review safely. `dsh-octopus` puts deliverable-based routing, temporary host capabilities, live observation, and reversible merge control in the same DSH session.
 
 | Common friction | The v3.3.0 answer |
 |---|---|
@@ -152,15 +158,15 @@ Configure the Codex Fast default and the capability bridge together under `routi
 
 ### Step 1: Install or upgrade
 
-**DSH Web (recommended)**: go to **Plugins → Add plugin**, enter `dsh-team-router@3.3.0`, install and enable it. Restart DSH and refresh if requested.
+**DSH Web (recommended)**: go to **Plugins → Add plugin**, enter `dsh-octopus@4.0.0`, install and enable it. Restart DSH and refresh if requested.
 
 **CLI** (replace `web` with another profile when needed):
 
 ```bash
-dsh plugin --profile web add dsh-team-router@3.3.0
+dsh plugin --profile web add dsh-octopus@4.0.0
 ```
 
-Open **Plugins → Team task routing → Configure** or **Settings → Team task routing** to see Model routing, Local agents, and Model capability atlas.
+Open **Octopus** in the left sidebar, or use the launch buttons in **Settings → DSH Octopus**. The plugin detail page also provides the routing editor.
 
 ### Step 2: Choose routing and local-agent policy
 
@@ -183,7 +189,7 @@ Fixed rules use native `subagent` or the Team fallback, Smart selection uses `sm
 The plugin gives the lead clear deliverable-based guidance without silently overriding tool calls. One active category registry drives native DSH dispatch, Smart selection, and local agents:
 
 <p align="center">
-  <img src="docs/images/routing-flow.en.svg" alt="dsh-team-router routing workflow" width="100%" />
+  <img src="docs/images/routing-flow.en.svg" alt="dsh-octopus routing workflow" width="100%" />
 </p>
 
 - Decide whether delegation is worth the handoff before selecting an owner; specialist capability, independent review, or parallel verification should pay for the transfer.

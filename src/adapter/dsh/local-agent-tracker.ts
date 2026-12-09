@@ -1,8 +1,12 @@
+import { z } from 'zod';
+import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   LOCAL_AGENT_CANCEL_PATH,
+  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, octopusRunPath,
+  type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
@@ -114,9 +118,12 @@ export interface LocalAgentHandoffRequest {
   effort?: string;
   prompt?: string;
   shareWorktree?: boolean;
+  approvalPolicy?: DelegatedApprovalPolicy;
 }
 
 export interface LocalAgentRouteActions {
+  start?: (req: LocalAgentStartRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
+  preview?: (req: LocalAgentPreviewRequest) => Promise<{ ok: true; selection: LocalAgentPreviewSelection } | { ok: false; refused: true; error: string }>;
   resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
   handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
@@ -1170,6 +1177,7 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
           effort?: unknown;
           prompt?: unknown;
           shareWorktree?: unknown;
+          approvalPolicy?: unknown;
         };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
@@ -1180,8 +1188,11 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
         const prompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined;
         const shareWorktree = body?.shareWorktree === true;
+        if (body.approvalPolicy !== undefined && !isDelegatedApprovalPolicy(body.approvalPolicy))
+          return Response.json({ ok: false, error: 'invalid_approval_policy' }, { status: 400, headers: noStore });
         const result = await actions.handoff(runId, {
           targetAgent: body.targetAgent,
+          ...(body.approvalPolicy ? { approvalPolicy: body.approvalPolicy } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
           ...(prompt ? { prompt } : {}),
@@ -1276,6 +1287,38 @@ export function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+const optionalText = z.string().trim().min(1).optional();
+const previewSchema = z.strictObject({
+  category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
+  approvalPolicy: z.enum(['auto', 'review', 'file-only']).optional(),
+  writeMode: z.enum(['read-only', 'workspace-write', 'worktree']).optional(), worktree: z.boolean().optional(),
+  workload: z.enum(workloads).optional(), focus: z.enum(focuses).optional(), depth: z.enum(['routine', 'complex']).optional(),
+  refresh: z.boolean().optional(), requiresStrictReadOnly: z.boolean().optional(), requiresResume: z.boolean().optional(),
+  requiresImage: z.boolean().optional(), requiresMcpBridge: z.boolean().optional(),
+});
+const startSchema = previewSchema.extend({ prompt: z.string().trim().min(1).max(200000), description: optionalText,
+  sessionId: optionalText, cwd: optionalText });
+
+export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions) {
+  return {
+    path: '/' + (kind === 'start' ? LOCAL_AGENT_START_PATH : LOCAL_AGENT_PREVIEW_PATH),
+    methods: ['POST'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
+    async fetch(request: Request) {
+      const input = await request.json().catch(() => null);
+      const valid = (kind === 'start' ? startSchema : previewSchema).safeParse(input);
+      if (request.signal.aborted || request.method !== 'POST' || !valid.success)
+        return Response.json({ ok: false, error: valid.error?.issues[0]?.message ?? 'Invalid request' }, { status: 400, headers: noStore });
+      try {
+        const result = kind === 'start' ? await actions.start!(valid.data as LocalAgentStartRequest)
+          : await actions.preview!(valid.data as LocalAgentPreviewRequest);
+        return Response.json(result, { status: 'status' in result ? result.status : 200, headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
+      }
+    },
+  };
+}
+
 export function installLocalAgentRunRoutes(
   ctx: Context,
   tracker: LocalAgentRunTracker,
@@ -1290,17 +1333,19 @@ export function installLocalAgentRunRoutes(
       fetch?: { register?(route: unknown): () => unknown };
     } | undefined;
     if (!connection?.fetch?.register) return;
-    const disposers: Array<(() => unknown) | undefined> = [
-      connection.fetch.register(localAgentRunsRoute(tracker)),
-      connection.fetch.register(localAgentStreamRoute(tracker)),
-      connection.fetch.register(localAgentCancelRoute(tracker)),
-      ...(actions.resume ? [connection.fetch.register(localAgentResumeRoute(actions))] : []),
-      ...(actions.queue ? [connection.fetch.register(localAgentQueueRoute(actions))] : []),
-      ...(actions.handoff ? [connection.fetch.register(localAgentHandoffRoute(actions))] : []),
-      ...(actions.diff ? [connection.fetch.register(localAgentDiffRoute(actions))] : []),
-      ...(actions.merge ? [connection.fetch.register(localAgentMergeRoute(actions))] : []),
-      ...(actions.discard ? [connection.fetch.register(localAgentDiscardRoute(actions))] : []),
+    const routes = [
+      localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker),
+      ...(actions.start ? [workbenchRoute('start', actions)] : []),
+      ...(actions.preview ? [workbenchRoute('preview', actions)] : []),
+      ...(actions.resume ? [localAgentResumeRoute(actions)] : []),
+      ...(actions.queue ? [localAgentQueueRoute(actions)] : []),
+      ...(actions.handoff ? [localAgentHandoffRoute(actions)] : []),
+      ...(actions.diff ? [localAgentDiffRoute(actions)] : []),
+      ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
+      ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
     ];
+    const disposers = routes.flatMap(route => [route, { ...route, path: octopusRunPath(route.path) }])
+      .map(route => connection.fetch!.register!(route));
     child.effect(() => () => {
       tracker.flushToDisk();
       for (const dispose of disposers) {

@@ -2,6 +2,10 @@
 
 DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心是智能路由，即「1 个中央智能路由主脑 + 多条独立工作树执行触手」。默认交互是提交任务，由路由器选择执行器、账号、模型和推理档位。用户可以固定其中一项，查看选择依据，并在执行中接管任务。
 
+## v4 工作台接口
+
+`dsh-octopus@4.0.0` 的直接派发入口为 `POST api/octopus/runs/start`。预演入口 `POST api/octopus/routing/preview` 探测候选并返回选路解释，选路拒绝使用 HTTP 200 和 `refused: true`。预演不启动任务或创建工作树。UI 派发与工具复用同一后台运行器，运行详情通过 `api/octopus/runs/stream` 订阅。聊天命令为 `/octo status|runs|preview|doctor`。旧版 API、配置行 `team-router` 和 AGY 账号目录继续使用。
+
 ## 产品入口与独立 UI 扩展架构
 
 鉴于 DSH 原生设置页（单列窄表单）与聊天右侧栏（强绑定单 Session、优先向中栏让步压缩至 300px、最多分两格）难以承载复杂的多代理编排、多账号 OAuth/额度控制台与宽屏 Diff 审阅，第四阶段采用**「一主舞台 + 三轻触点」**的独立一级 UI 扩展方案（结合 `/octo` 快捷命令）：
@@ -16,7 +20,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 | **智能路由控制台** | 路由策略与例外规则如何工作？ | 可视化管理 13+ 任务类别映射、能力图谱与基准分、例外规则及独立 Reviewer；提供**选路沙盒预演（Dry-Run）**，输入类别或约束即可实时预览选路结果与排除解释。 |
 
 ### 2. 原生界面三处轻触点（克制联动、一键直达）
-- **原生设置页极简化（`settings.section` / `plugins.bundle.config`）**：不再堆砌长表单，仅渲染状态摘要卡与「打开 Octopus 配置中心」跳转按钮（直达 `ctx.layout.selectPanel('octopus')`）。
+- **原生设置页（`settings.section`）**：不再堆砌长表单，仅渲染状态摘要卡与「打开 Octopus 配置中心」跳转按钮（直达 `ctx.layout.selectPanel('octopus')`）。
 - **主对话流内卡片（`tool.call.toolview`）**：紧凑展示派单进度与路由摘要，支持一键在当前右栏速览或跳入 Octopus 主舞台全宽审阅 Diff。
 - **会话顶栏与右侧栏伴侣（`conversation.session.header.actions` + `sidebar.right.pane.tab`）**：保留顶栏账号/路由状态胶囊，以及支持 Dockkit `float` 悬浮小窗的会话伴侣标签页，方便边聊边盯后台执行。
 

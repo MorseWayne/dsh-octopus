@@ -101,7 +101,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 
 export function createLegacyAgyAdapter(): AgentAdapter {
   const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
-  return { manifest, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
+  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
 }
 
 function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccountStatus {
@@ -136,6 +136,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.agy;
   const cli = createLegacyAgyAdapter();
   return {
+    requiresExecutable: true,
+    get requiresParent() { return engine.active && engine.accounts.getAccountStates().length > 0; },
     get manifest() {
       if (!engine.active || !engine.accounts.getAccountStates().length) return cli.manifest;
       const confined = engine.canConfine();

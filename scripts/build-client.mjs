@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { copyFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 
@@ -9,7 +10,7 @@ await build({
   format: 'cjs',
   target: 'es2022',
   external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client'],
-  banner: { js: 'window.__ModuleLoader__.load({id:"dsh-team-router",factory(require){var module={exports:{}};var exports=module.exports;' },
+  banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
   sourcemap: true,
   metafile: true,

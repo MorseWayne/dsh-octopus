@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 // Run from any cwd: node scripts/test-ui-settings.mjs
 // Requires the existing esbuild dependency, a local DSH Web npm installation
 // (override DSH_INSTALL_DIR), and installed Chromium (override DTR_TEST_CHROME).
@@ -76,7 +77,7 @@ const client = (await build({
   absWorkingDir: repo, entryPoints: ['src/ui/client.tsx'], bundle: true, write: false,
   platform: 'browser', format: 'cjs', target: 'es2022',
   external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
-  banner: { js: 'window.__ModuleLoader__.load({id:"dsh-team-router",factory(require){var module={exports:{}};var exports=module.exports;' },
+  banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
 })).outputFiles[0].text;
 const fixture = (await build({

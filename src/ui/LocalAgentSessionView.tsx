@@ -1,3 +1,5 @@
+import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
+import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
 import {
   buildConflictResolutionPrompt,
@@ -948,7 +950,7 @@ function WorktreePanel({
   }, [runId, worktree.status, onDiffLoaded]);
 
   React.useEffect(() => {
-    if (!live && worktree.status === 'active') {
+    if (worktree.status === 'active') {
       void loadDiff();
     }
   }, [live, worktree.status, loadDiff]);
@@ -1433,7 +1435,7 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
   return <LocalAgentSessionInner key={runId} runId={runId} t={t} />;
 }
 
-function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
+export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId: string; t: Translate; workbench?: boolean }) {
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
@@ -1448,11 +1450,12 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
   const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('codex');
   const [handoffModel, setHandoffModel] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
+  const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy>('auto');
   const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(true);
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
-  const [diffOpen, setDiffOpen] = React.useState(false);
+  const [diffOpen, setDiffOpen] = React.useState(workbench);
   const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
   const [worktreeDiff, setWorktreeDiff] = React.useState<LocalAgentDiffResponse | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -1582,13 +1585,15 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
       ...(handoffModel ? { model: handoffModel } : {}),
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
+      ...(handoffTarget === 'agy' ? { approvalPolicy: handoffApproval } : {}),
       shareWorktree: Boolean(run.worktree?.status === 'active' && handoffShareWorktree),
     });
     setHandoffBusy(false);
     if (res.ok) {
       setHandoffOpen(false);
       setHandoffNote('');
-      openLocalAgentRunInSidebar(res.runId);
+      if (workbench) openWorkbench('tasks', res.runId);
+      else openLocalAgentRunInSidebar(res.runId);
     } else {
       setHandoffError(res.error);
     }
@@ -1643,7 +1648,32 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
   const queuedPrompts = run.queuedPrompts ?? [];
   const showComposer = Boolean(run.canResume || live);
 
-  return (
+  const inspector = run.worktree ? (
+        <WorktreePanel
+          runId={run.runId}
+          worktree={run.worktree}
+          live={live}
+          canResume={Boolean(run.canResume)}
+          t={t}
+          onMutated={refresh}
+          diffOpen={diffOpen}
+          onDiffOpenChange={setDiffOpen}
+          selectedFile={selectedDiffFile}
+          onSelectedFileChange={setSelectedDiffFile}
+          onDiffLoaded={setWorktreeDiff}
+          onSendFollowUp={async (promptText) => {
+            pinnedRef.current = true;
+            setResumeError(null);
+            const res = await resume(promptText);
+            if (!res.ok) {
+              setResumeError(res.error);
+              return { ok: false, error: res.error };
+            }
+            return { ok: true };
+          }}
+        />
+      ) : workbench ? <p>{run.readOnly ? t('octopusReadOnly') : t('octopusDirectWrite')}</p> : null;
+  const session = (
     <div className="dtr-sv">
       <style>{SESSION_VIEW_STYLES}</style>
 
@@ -1694,7 +1724,10 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           {run.background && <span className="dtr-sv-pill">{t('localAgentsBackgroundTag')}</span>}
           <span>{formatRunDuration(elapsedMs)}</span>
           {tokens && <span>{tokens}</span>}
-          {run.routeSummary && <span>{run.routeSummary}</span>}
+          {run.accountId && <span className="dtr-sv-pill">{run.accountId}</span>}
+          {run.evidence?.approvalPolicy && <span className="dtr-sv-pill">{run.evidence.approvalPolicy}</span>}
+          {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId)}>{t('octopusJump')}</button>}
+          {!workbench && run.routeSummary && <span>{run.routeSummary}</span>}
           {run.review?.status === 'reviewed' && (
             <span>✓ {reviewVerdict}{run.review.reviewer ? ` (${run.review.reviewer})` : ''}</span>
           )}
@@ -1787,35 +1820,13 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
               {t('localAgentsWorktreeCancel')}
             </button>
           </div>
+          {handoffTarget === 'agy' && <label>{t('octopusApproval')} <select value={handoffApproval} onChange={e => setHandoffApproval(e.target.value as DelegatedApprovalPolicy)}>
+            {(['auto','review','file-only'] as const).map(p => <option key={p}>{p}</option>)}</select></label>}
           {handoffError && <div className="dtr-sv-wt-msg" data-tone="error">{handoffError}</div>}
         </div>
       )}
 
-      {run.worktree && (
-        <WorktreePanel
-          runId={run.runId}
-          worktree={run.worktree}
-          live={live}
-          canResume={Boolean(run.canResume)}
-          t={t}
-          onMutated={refresh}
-          diffOpen={diffOpen}
-          onDiffOpenChange={setDiffOpen}
-          selectedFile={selectedDiffFile}
-          onSelectedFileChange={setSelectedDiffFile}
-          onDiffLoaded={setWorktreeDiff}
-          onSendFollowUp={async (promptText) => {
-            pinnedRef.current = true;
-            setResumeError(null);
-            const res = await resume(promptText);
-            if (!res.ok) {
-              setResumeError(res.error);
-              return { ok: false, error: res.error };
-            }
-            return { ok: true };
-          }}
-        />
-      )}
+      {!workbench && inspector}
 
       <div ref={scrollRef} className="dtr-sv-scroll" onScroll={handleScroll}>
         {run.prompt && !hasUserItemInTranscript && <PromptBubble prompt={run.prompt} t={t} />}
@@ -2080,4 +2091,12 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
       )}
     </div>
   );
+  return workbench ? <div className="oct-session">
+    <section className="oct-control"><header><h3>{t('octopusEvidence')}</h3>
+      {run.routeSummary && <p>{run.routeSummary}</p>}
+      <p>{[run.accountId, run.evidence?.writeBoundary, run.evidence?.approvalPolicy, run.evidence?.continuationMode ?? run.continuationMode,
+        run.evidence?.resumedVia, run.evidence?.changedFiles && t('octopusFileCount', { count: run.evidence.changedFiles.length })].filter(Boolean).join(' · ')}</p>
+    </header>{session}</section>
+    <aside className="oct-inspector"><h3>{t('octopusChanges')}</h3>{inspector}</aside>
+  </div> : session;
 }

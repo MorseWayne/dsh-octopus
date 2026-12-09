@@ -154,7 +154,7 @@ function resolveOriginFromDirectory(startDir: string): HostToolOriginHint | null
         const manifest = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown; description?: unknown };
         const pkgName = typeof manifest?.name === 'string' ? manifest.name.trim() : '';
         if (pkgName) {
-          if (pkgName === 'dsh-team-router') {
+          if (pkgName === 'dsh-octopus' || pkgName === 'dsh-team-router') {
             resolved = null;
           } else if (isDshBuiltinPackage(pkgName)) {
             resolved = { kind: 'dsh-builtin' };

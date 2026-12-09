@@ -60,8 +60,8 @@ export declare class LocalAgentTurnDriver {
     private readonly policy;
     private readonly warn;
     constructor(tracker: LocalAgentRunTracker, live: (owner: Agent) => boolean, policy: LocalExecutionPolicy, warn: (text: string) => void);
-    checkAdmission(owner: Agent, runId?: string): void;
-    launch(owner: Agent, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal): Promise<CompletedLocalTurn>;
+    checkAdmission(owner: Agent | undefined, runId?: string): void;
+    launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal): Promise<CompletedLocalTurn>;
     /** Promotes an in-flight foreground turn to background without aborting it. Returns false if already settled. */
     detach(runId: string): boolean;
     /** Waits for a foreground turn up to `foregroundDetachMs`, auto-detaching to background if still running. */

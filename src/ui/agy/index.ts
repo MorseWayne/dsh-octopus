@@ -39,7 +39,7 @@ interface SlotOwnerProps {
 interface ClientContext extends Context {
   slots: {
     entries?(name: string): ReadonlyArray<{ options: { id?: string; key?: string } }>
-    inject(name: string, register: () => () => void): void
+    inject(name: string, register: () => () => void): () => void
     register(
       opts: { name: string; id?: string; key?: string; order?: number; label?: string | undefined; inject?: (sessionId: string) => SlotOwnerProps },
       Component: React.ComponentType<never>,
@@ -157,7 +157,7 @@ function useAgyAcpStatus(): StatusView {
 }
 
 /** Embedded accounts and runtime settings console. */
-function AgyAcpSettingsSection(): React.ReactNode {
+export function AgyAcpSettingsSection(): React.ReactNode {
   return h(SettingsView, { ...useAgyAcpStatus(), initialPanel: 'config' })
 }
 
@@ -570,8 +570,8 @@ export function apply(ctx: ClientContext): void {
     return slots.register(options, component)
   }
 
-  // 1. Top session header quick badge + popover console
-  ctx.slots.inject('conversation.session.header.actions', () =>
+  // Top session header quick badge + popover console
+  ctx.effect(() => ctx.slots.inject('conversation.session.header.actions', () =>
     register(
       {
         name: 'conversation.session.header.actions',
@@ -582,23 +582,10 @@ export function apply(ctx: ClientContext): void {
       },
       AgyAcpConsoleWidget,
     ),
-  )
+  ))
 
-  // 2. Dedicated Settings sidebar tab ("Antigravity ACP")
-  ctx.slots.inject('settings.section', () =>
-    register(
-      {
-        name: 'settings.section',
-        id: 'agy-acp',
-        order: 21,
-        label: 'Antigravity ACP',
-      },
-      AgyAcpSettingsSection,
-    ),
-  )
-
-  // 4. Native DSH conversation-panel tool row renderer for `agy_acp_tool`
-  ctx.slots.inject('tool.call.toolview', () =>
+  // Native DSH conversation-panel tool row renderer for `agy_acp_tool`
+  ctx.effect(() => ctx.slots.inject('tool.call.toolview', () =>
     register(
       {
         name: 'tool.call.toolview',
@@ -610,5 +597,5 @@ export function apply(ctx: ClientContext): void {
         return h(AgyAcpToolRow, { ...props, ...(primitives ? { primitives } : {}) })
       },
     ),
-  )
+  ))
 }

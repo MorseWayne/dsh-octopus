@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "团队任务路由",
-    "description": "v3.3.0：脏工作区也能安全隔离的 Git Worktree、按轮鉴权的 DSH 插件/MCP 能力桥、Codex/AGY 双原生结构化协议与 Fast 档，并以任务类别驱动证据型智能选模。",
+    "title": "DSH Octopus",
+    "description": "多代理任务与变更工作台，支持多账号智能路由、实时会话与工作树审查。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

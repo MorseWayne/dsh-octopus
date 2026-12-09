@@ -32,7 +32,7 @@ jobs:
           node --input-type=commonjs <<'NODE'
           const { name, version } = require('./package.json');
           const lock = require('./package-lock.json');
-          if (name !== 'dsh-team-router' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
+          if (name !== 'dsh-octopus' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
               || `v${version}` !== process.env.GITHUB_REF_NAME || lock.version !== version || lock.packages[''].version !== version) {
             throw new Error('Expected a stable vX.Y.Z tag matching both the package and lockfile versions');
           }
@@ -60,7 +60,7 @@ jobs:
         run: |
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           version=$(node -p "require('./package.json').version")
-          pkg="$RUNNER_TEMP/dsh-team-router-$version.tgz"
+          pkg="$RUNNER_TEMP/dsh-octopus-$version.tgz"
           tar -tzf "$pkg" > "$RUNNER_TEMP/packed-files"
           for file in package.json cordis.patch.yml lib/index.js lib/client.js; do
             grep -Fxq "package/$file" "$RUNNER_TEMP/packed-files"
@@ -69,7 +69,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-release
-          path: ${{ runner.temp }}/dsh-team-router-*.tgz
+          path: ${{ runner.temp }}/dsh-octopus-*.tgz
           if-no-files-found: error
           retention-days: 3
 
@@ -97,7 +97,7 @@ jobs:
       - name: Install and test the packed plugin on this host
         env:
           DSH_TEST_HOST: ${{ matrix.host }}
-        run: node scripts/test-host-compat.mjs "$DSH_TEST_HOST" "$RUNNER_TEMP"/release/dsh-team-router-*.tgz
+        run: node scripts/test-host-compat.mjs "$DSH_TEST_HOST" "$RUNNER_TEMP"/release/dsh-octopus-*.tgz
 
   publish:
     needs: [check, compatibility]
@@ -118,5 +118,5 @@ jobs:
           path: ${{ runner.temp }}/release
       - name: Publish the checked tarball via npm OIDC
         run: |
-          npm publish "$RUNNER_TEMP/release/dsh-team-router-${GITHUB_REF_NAME#v}.tgz" \
+          npm publish "$RUNNER_TEMP/release/dsh-octopus-${GITHUB_REF_NAME#v}.tgz" \
             --registry=https://registry.npmjs.org/ --access public --tag latest --provenance --ignore-scripts

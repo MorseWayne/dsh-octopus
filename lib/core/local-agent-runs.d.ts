@@ -1,6 +1,6 @@
-import type { LocalAgentRunEvidence } from './agent-adapter.ts';
+import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
+import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
-import type { LocalAgentId } from './local-agents.ts';
 /** Owner-only read/stream/control routes for live and recent local agent runs. */
 export declare const LOCAL_AGENT_RUNS_PATH = "api/team-router/local-agents/runs";
 export declare const LOCAL_AGENT_STREAM_PATH = "api/team-router/local-agents/runs/stream";
@@ -11,6 +11,48 @@ export declare const LOCAL_AGENT_MERGE_PATH = "api/team-router/local-agents/runs
 export declare const LOCAL_AGENT_DISCARD_PATH = "api/team-router/local-agents/runs/discard";
 export declare const LOCAL_AGENT_QUEUE_PATH = "api/team-router/local-agents/runs/queue";
 export declare const LOCAL_AGENT_HANDOFF_PATH = "api/team-router/local-agents/runs/handoff";
+export declare const LOCAL_AGENT_START_PATH: string;
+export declare const LOCAL_AGENT_PREVIEW_PATH = "api/team-router/local-agents/preview";
+export declare const OCTOPUS_RUNS_PATH = "api/octopus/runs";
+export declare const OCTOPUS_PREVIEW_PATH = "api/octopus/routing/preview";
+export declare function octopusRunPath(legacy: string): string;
+export interface LocalAgentPreviewRequest {
+    category?: string;
+    agent?: string;
+    accountId?: string;
+    model?: string;
+    effort?: string;
+    worktree?: boolean;
+    writeMode?: LocalAgentWritePolicy;
+    approvalPolicy?: DelegatedApprovalPolicy;
+    workload?: string;
+    depth?: 'routine' | 'complex';
+    focus?: string;
+    requiresStrictReadOnly?: boolean;
+    requiresResume?: boolean;
+    requiresImage?: boolean;
+    requiresMcpBridge?: boolean;
+    refresh?: boolean;
+}
+export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
+    prompt: string;
+    description?: string;
+    cwd?: string;
+    sessionId?: string;
+}
+export interface LocalAgentPreviewSelection {
+    agent: string;
+    agentLabel: string;
+    accountId?: string;
+    model: string;
+    effort?: string;
+    cliModel: string;
+    cliEffort?: string;
+    selectionMode: LocalAgentSelectionMode;
+    writeBoundary: LocalAgentWritePolicy;
+    approvalPolicy: DelegatedApprovalPolicy;
+    explanation: RouteDecisionExplanation;
+}
 export type LocalAgentRunPhase = 'selecting' | 'reviewing' | 'running' | 'completed' | 'failed' | 'killed';
 export type LocalAgentRunEventKind = 'phase' | 'thinking' | 'tool' | 'message' | 'error';
 export interface LocalAgentRunEvent {

@@ -41,6 +41,7 @@ export async function isAgyBundleDisabled(reader: InventoryReader): Promise<bool
   const name = '@morsewayne/dsh-agy-acp';
   try {
     const [bundles, plugins] = await Promise.all([reader.listBundles(), reader.listPlugins()]);
+    if (bundles.ok && bundles.value.some(row => row.name === 'dsh-octopus' && row.installed && row.enabled)) return false;
     return bundles.ok && bundles.value.some(row => row.name === name && row.installed && row.enabled === false)
       && plugins.ok && !plugins.value.some(row => row.moduleName === name && (row.enabled || row.fiberPhase === 'active'));
   } catch { return false; }

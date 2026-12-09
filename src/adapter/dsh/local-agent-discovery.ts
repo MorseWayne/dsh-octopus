@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
+import { OCTOPUS_STATUS_PATH, OCTOPUS_HOST_TOOLS_PATH, LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
   localDiscoveryKey, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { hostPackageSources } from './reviewed-coverage.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -204,15 +204,14 @@ export function installLocalAgentStatusRoute(
 ): void {
   ctx.inject(['connection'], child => {
     const connection = verifiedOwnerConnection(child, child.get('connection'));
-    const disposeStatus = connection?.fetch.register(localAgentStatusRoute(getConfig, discovery));
-    if (typeof disposeStatus === 'function') {
-      child.effect(() => () => { void disposeStatus(); }, 'teamRouter.localAgentStatusRoute');
-    }
-    if (listHostTools) {
-      const disposeHostTools = connection?.fetch.register(localAgentHostToolsRoute(listHostTools) as never);
-      if (typeof disposeHostTools === 'function') {
-        child.effect(() => () => { void disposeHostTools(); }, 'teamRouter.localAgentHostToolsRoute');
+    if (!connection) return;
+    const register = (route: ReturnType<typeof localAgentStatusRoute>, alias: string) => {
+      for (const path of [route.path, '/' + alias]) {
+        const dispose = connection.fetch.register({ ...route, path });
+        child.effect(() => () => { void dispose(); }, 'teamRouter.localAgentDiscoveryRoute');
       }
-    }
+    };
+    register(localAgentStatusRoute(getConfig, discovery), OCTOPUS_STATUS_PATH);
+    if (listHostTools) register(localAgentHostToolsRoute(listHostTools), OCTOPUS_HOST_TOOLS_PATH);
   });
 }

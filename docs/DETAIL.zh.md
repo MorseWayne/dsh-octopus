@@ -1,8 +1,8 @@
-# 团队任务路由（dsh-team-router）
+# DSH Octopus
 
-> 在下方可直接配置任务路由、智能选模与本机 Agent；也可从 **设置 → 团队任务路由** 打开独立全屏设置页，顶部包含 **「模型路由（DSH 子助手）」**、**「本机 Agent」** 与 **「模型能力库」** 三个视图。
+> 在左侧 **Octopus** 工作台管理任务、变更、代理、账号与路由。**设置 → DSH Octopus** 提供三个工作台入口及内联路由编辑器。
 
-`dsh-team-router` 为 DeepSeek Harness（DSH）统一管理交付物路由、原生子助手、Agent Teams 以及本机 **Codex CLI / Antigravity（AGY）**。v3.3.0 的重点不是再增加一层包装，而是把脏工作区、宿主能力和 CLI 协议三个最容易出错的边界做成可观察、可回滚的执行链。
+`dsh-octopus` 为 DeepSeek Harness（DSH）统一管理交付物路由、原生子助手、Agent Teams 以及本机 **Codex CLI / Antigravity（AGY）**。v3.3.0 的重点不是再增加一层包装，而是把脏工作区、宿主能力和 CLI 协议三个最容易出错的边界做成可观察、可回滚的执行链。
 
 ## v3.3.0 发布亮点
 

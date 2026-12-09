@@ -235,5 +235,5 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 
 export function createCodexAdapter(): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
-  return { manifest, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn };
+  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn };
 }

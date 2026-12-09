@@ -2,8 +2,9 @@ import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
+import { type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection } from '../../core/local-agent-runs.ts';
 import { type HostToolCatalogItem, type LocalAgentId, type LocalAgentsConfig } from '../../core/local-agents.ts';
-import type { RoutingConfig } from '../../core/routing-policy.ts';
+import { type RoutingConfig } from '../../core/routing-policy.ts';
 import { LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { type LocalAgentExecutionRequest, type LocalAgentExecutionResult } from './local-agent-executor.ts';
 import { type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
@@ -35,6 +36,7 @@ export declare class LocalAgentTools {
     private readonly driver;
     private readonly coverage;
     private readonly pendingSteers;
+    private readonly uiRootHandles;
     private readonly liveControls;
     constructor(ctx: Context, access: LocalAgentAccess, dependencies?: AdapterOptions & {
         stateDir?: string;
@@ -82,6 +84,32 @@ export declare class LocalAgentTools {
         status: number;
         error: string;
     }>;
+    private prepareRoute;
+    previewRoute(args: LocalAgentPreviewRequest): Promise<{
+        ok: true;
+        selection: LocalAgentPreviewSelection;
+        refused?: never;
+        error?: never;
+    } | {
+        ok: false;
+        refused: true;
+        error: string;
+        selection?: never;
+    }>;
+    startRunFromUi(req: LocalAgentStartRequest): Promise<{
+        ok: true;
+        runId: string;
+        turn: number;
+        status?: never;
+        error?: never;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+        runId?: never;
+        turn?: never;
+    }>;
+    private startPreparedTurn;
     routeActions(): LocalAgentRouteActions;
     activeAgents(): LocalAgentId[];
     localConfig(): LocalAgentsConfig;

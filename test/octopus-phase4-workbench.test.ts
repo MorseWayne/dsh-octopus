@@ -1,0 +1,462 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import Commands from '@deepseek-ai/dsh-commands';
+import { NativeHarness } from './helpers.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
+import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { LocalAgentDiscovery, installLocalAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import { LocalAgentRunTracker, installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
+import * as plugin from '../src/index.ts';
+import type { Context } from '@deepseek-ai/cordis';
+
+type Route = { path: string; auth?: string; fetch(request: Request): Promise<Response> };
+test(
+  'Workbench preview, direct dispatch, live transcript, persistence, Git review and chat commands',
+  { timeout: 30000 },
+  async (t) => {
+    const h = await NativeHarness.create();
+    t.after(() => h.close());
+    await h.unloadRouter();
+    h.fibers.push(await h.ctx.plugin(Commands));
+    const routes = new Map<string, Route>();
+    h.ctx.provide('connection', {
+      fetch: {
+        register(route: Route) {
+          assert.ok(!routes.has(route.path));
+          routes.set(route.path, route);
+          return () => routes.delete(route.path);
+        },
+      },
+    });
+    const repo = join(h.directory, 'checkout');
+    await mkdir(repo);
+    const git = async (...args: string[]) => (await promisify(execFile)('git', args, { cwd: repo })).stdout.trim();
+    await git('init', '-b', 'main');
+    await git('config', 'user.name', 'Fixture');
+    await git('config', 'user.email', 'fixture@example.invalid');
+    await writeFile(join(repo, 'source'), 'baseline\n');
+    await git('add', 'source');
+    await git('commit', '-m', 'baseline');
+
+    const manifest = { ...BUILTIN_AGENT_MANIFESTS.codex, id: 'fixture', label: 'Fixture', multiAccount: true };
+    let turns = 0;
+    let finish: (() => void) | undefined;
+    const registry = new AgentAdapterRegistry([
+      {
+        manifest,
+        async probe() {
+          return {
+            id: manifest.id,
+            label: manifest.label,
+            probedAt: Date.now(),
+            enabled: true,
+            available: true,
+            accounts: [
+              { accountId: 'full', signedIn: true, quotaState: 'ok' },
+              { accountId: 'empty', signedIn: true, quotaState: 'exhausted' },
+            ],
+            models: [{ id: 'fixture-model', label: 'Fixture Model', efforts: ['high'] }],
+          };
+        },
+        async executeTurn(request) {
+          ++turns;
+          await writeFile(join(request.cwd, 'source'), 'change ' + turns + '\n');
+          const review = new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          request.onEvent?.({
+            kind: 'message',
+            summary: 'review change',
+            transcript: { kind: 'message', id: 'answer', text: 'review change', at: Date.now() },
+          });
+          await review;
+          return { durationMs: 1, response: 'change ready', threadId: 'fixture-thread' };
+        },
+      },
+    ]);
+    const routing = createDefaultRoutingConfig();
+    routing.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'worktree' };
+    let router!: TeamRouter;
+    h.routerFiber = await h.ctx.plugin(
+      {
+        ...plugin,
+        async apply(ctx: Context, config: plugin.Config) {
+          router = new TeamRouter(ctx, config, { adapterRegistry: registry });
+          installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
+          await router.start();
+        },
+      },
+      { routing, stateDir: h.directory, agyAcp: { enabled: false } },
+    );
+    const invoke = (path: string, body?: object, signal?: AbortSignal) => {
+      const url = new URL(path, 'http://fixture.local');
+      const route = routes.get(url.pathname);
+      assert.ok(route, url.pathname);
+      return route.fetch(
+        new Request(url, {
+          ...(signal ? { signal } : {}),
+          ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+        }),
+      );
+    };
+    for (const suffix of [
+      'runs',
+      'runs/stream',
+      'runs/cancel',
+      'runs/resume',
+      'runs/handoff',
+      'runs/queue',
+      'runs/diff',
+      'runs/merge',
+      'runs/discard',
+      'runs/start',
+    ]) {
+      for (const prefix of ['/api/team-router/local-agents/', '/api/octopus/'])
+        assert.ok(routes.has(prefix + suffix));
+    }
+    for (const path of ['/api/octopus/routing/preview', '/api/team-router/local-agents/preview']) {
+      assert.equal(routes.get(path)?.auth, 'required');
+      const result = await (await invoke(path, {})).json();
+      assert.equal(result.selection.agent, 'fixture');
+      assert.equal(result.selection.accountId, 'full');
+      assert.match(result.selection.explanation.summary, /Fixture/);
+      assert.equal(result.selection.writeBoundary, 'worktree');
+      for (const constraint of [{ accountId: 'empty' }, { requiresImage: true }]) {
+        const refused = await invoke(path, constraint);
+        assert.equal(refused.status, 200);
+        assert.equal((await refused.json()).refused, true);
+      }
+    }
+    assert.equal(turns, 0);
+    assert.deepEqual(router.localAgents.tracker.list(), []);
+    assert.equal(await git('branch', '--list'), '* main');
+    assert.equal((await invoke('/api/octopus/runs/start', { prompt: ' ' })).status, 400);
+    assert.equal(h.ctx.agents.list().length, 0);
+    for (const action of ['merge', 'squash', 'discard']) {
+      const path = action === 'squash' ? '/api/team-router/local-agents/runs/start' : '/api/octopus/runs/start';
+      const receipt = await (await invoke(path, { prompt: 'Change source', cwd: repo })).json();
+      assert.equal(receipt.ok, true, receipt.error);
+      const runId = receipt.runId;
+      const controller = new AbortController();
+      const stream = await invoke('/api/octopus/runs/stream?runId=' + runId, undefined, controller.signal);
+      const reader = stream.body!.getReader();
+      try {
+        let received = '';
+        while (!received.includes('review change')) {
+          const chunk = await reader.read();
+          assert.ok(!chunk.done);
+          received += new TextDecoder().decode(chunk.value);
+        }
+        assert.ok(finish);
+        finish();
+        finish = undefined;
+        while (!received.includes('"phase":"completed"'))
+          received += new TextDecoder().decode((await reader.read()).value);
+      } finally {
+        controller.abort();
+        await reader.cancel();
+      }
+      const { run } = await (await invoke('/api/octopus/runs?runId=' + runId)).json();
+      assert.equal(run.callId, undefined);
+      assert.equal(run.sessionId, undefined);
+      assert.equal(run.evidence.approvalPolicy, 'auto');
+      assert.equal(run.evidence.accountId, 'full');
+      assert.equal(run.evidence.writeBoundary, 'worktree');
+      assert.deepEqual(run.evidence.changedFiles, ['source']);
+      assert.ok(run.transcript.some((item: { text?: string }) => item.text === 'review change'));
+      router.localAgents.tracker.flushToDisk();
+      const recovered = new LocalAgentRunTracker({ storagePath: join(h.directory, 'local-agent-runs.json') });
+      assert.deepEqual(recovered.get(runId)?.evidence, run.evidence);
+      const diff = await (await invoke('/api/octopus/runs/diff?runId=' + runId)).json();
+      assert.deepEqual(
+        diff.files.map((f: { path: string }) => f.path),
+        ['source'],
+      );
+      assert.match(diff.diff, /\+change/);
+      const result = await (
+        await invoke('/api/octopus/runs/' + (action === 'discard' ? 'discard' : 'merge'), {
+          runId,
+          strategy: action,
+          commitMessage: 'Review ' + action,
+        })
+      ).json();
+      assert.equal(result.ok, true, result.error);
+      assert.equal(
+        await readFile(join(repo, 'source'), 'utf8'),
+        'change ' + (action === 'discard' ? turns - 1 : turns) + '\n',
+      );
+      assert.equal(await git('status', '--porcelain'), '');
+    }
+    const root = await h.lead();
+    for (const [command, expected] of [
+      ['/octo', /left sidebar/],
+      ['/octo status', /full/],
+      ['/octo doctor', /AGY|Antigravity/i],
+      ['/octo runs', /lar-.*completed/],
+      ['/octo preview deep', /Fixture/],
+      ['/agy-acp status', /AGY|Antigravity/i],
+    ] as const) {
+      const result = await h.ctx.commands.execute(root, command, [], h.signals.signal);
+      assert.equal(result?.result.kind, 'success', command);
+      assert.match(result!.result.text ?? '', expected);
+    }
+  },
+);
+
+test('AGY starts resolve the requested live root and create a parent only when needed', async (t) => {
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  const routing = createDefaultRoutingConfig();
+  routing.localAgents = createDefaultLocalAgentsConfig();
+  const parents: string[] = [];
+  const registry = new AgentAdapterRegistry([
+    {
+      manifest: BUILTIN_AGENT_MANIFESTS.agy,
+      requiresParent: true,
+      async probe() {
+        return {
+          id: 'agy',
+          label: 'AGY fixture',
+          enabled: true,
+          available: true,
+          probedAt: 1,
+          models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
+        };
+      },
+      async executeTurn(request) {
+        parents.push(String(request.parentAgent?.id));
+        return { response: 'ok', durationMs: 1 };
+      },
+    },
+  ]);
+  const access = {
+    config: () => routing,
+    root: (agent: { session: { header: { origin?: string } } }) => agent.session.header.origin !== 'subagent',
+  };
+  const tools = new LocalAgentTools(h.ctx, access, { adapterRegistry: registry, stateDir: h.directory });
+  const noSessions = new LocalAgentTools({ get() {}, agents: { list: () => [] } } as never, access, {
+    adapterRegistry: registry,
+    stateDir: h.directory,
+  });
+  const missing = await noSessions.startRunFromUi({ prompt: 'inspect', cwd: h.directory });
+  assert.ok(!missing.ok && missing.status === 409);
+  assert.equal(noSessions.tracker.list().length, 0);
+  for (const selection of ['create', 'exact', 'fallback']) {
+    const second = selection === 'exact' ? await h.lead() : undefined;
+    const request = {
+      prompt: 'inspect',
+      cwd: h.directory,
+      ...(second
+        ? { sessionId: String(second.id) }
+        : selection === 'fallback'
+          ? { sessionId: 'stale-session' }
+          : {}),
+    };
+    const result = await tools.startRunFromUi(request);
+    assert.ok(result.ok, JSON.stringify(result));
+    const owner = second ?? h.ctx.agents.list()[0]!;
+    assert.equal(tools.tracker.get(result.runId)?.sessionId, String(owner.id));
+    if (!tools.tracker.turnResult(result.runId, 1))
+      await new Promise<void>((resolve) => {
+        const off = tools.tracker.subscribe(() => {
+          if (tools.tracker.turnResult(result.runId, 1)) {
+            off();
+            resolve();
+          }
+        });
+      });
+    assert.equal(parents.at(-1), String(owner.id));
+    assert.equal(tools.tracker.get(result.runId)?.phase, 'completed');
+  }
+  tools.tracker.flushToDisk();
+});
+
+test(
+  'installed DSH exact routes authorize the owner on both namespaces',
+  { skip: !process.env.DSH_INSTALL_DIR },
+  async () => {
+    const require = createRequire(join(process.env.DSH_INSTALL_DIR!, 'package.json'));
+    const { HostConnectionService, ConnectionAuthentication } = require('@deepseek-ai/dsh-client-connection');
+    const ctx = new (require('@deepseek-ai/cordis').Context)();
+    let connection: InstanceType<typeof HostConnectionService>;
+    try {
+      await ctx.plugin(ConnectionAuthentication);
+      await ctx.plugin({
+        inject: ['connection.authentication'],
+        apply(scope: Context) {
+          connection = new HostConnectionService(scope, []);
+        },
+      });
+      const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
+      const tracker = new LocalAgentRunTracker();
+      await ctx.plugin({
+        apply(scope: Context) {
+          installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => []);
+          installLocalAgentRunRoutes(scope, tracker, {
+            start: async () => ({ ok: false, status: 409, error: 'fixture' }),
+            preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
+          });
+        },
+      });
+      const fetch = connection!.createSharedFetchHandler('/api').fetch;
+      for (const prefix of ['/api/octopus/', '/api/team-router/local-agents/']) {
+        for (const suffix of [
+          'status',
+          'host-tools',
+          'runs',
+          'runs/start',
+          prefix.includes('octopus') ? 'routing/preview' : 'preview',
+        ]) {
+          const post = suffix.includes('start') || suffix.includes('preview');
+          const request = () =>
+            new Request(
+              'http://localhost' + prefix + suffix,
+              post ? { method: 'POST', body: suffix === 'runs/start' ? '{"prompt":"fixture"}' : '{}' } : {},
+            );
+          assert.equal((await fetch(request(), { principal: { kind: 'guest' } })).status, 403);
+          assert.equal(
+            (await fetch(request(), connection!.browserPeer)).status,
+            suffix === 'runs/start' ? 409 : 200,
+          );
+        }
+      }
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  },
+);
+
+test('shipped client registers native slots, navigates the global layout and retains the headless editor', async () => {
+  const require = createRequire(import.meta.url);
+  const source = await readFile(require.resolve('dsh-octopus/client'), 'utf8');
+  for (const hasLayout of [false, true]) {
+    const slots = new Map<string, React.ComponentType<any>>();
+    const panels: Array<string | null> = [];
+    const buttons = new Map<string, () => void>();
+    const cleanup: Array<() => void> = [];
+    const requests: Array<{ url: string; body: unknown }> = [];
+    let submit: (event: unknown) => Promise<void>;
+    let copy: Record<string, string> = {};
+    const t = (key: string) => copy[key] ?? key;
+    const form = {
+      getSnapshot: () => ({ status: 'ready', writable: true, value: {}, revision: 1 }),
+      subscribe: () => () => {},
+    };
+    const ctx = {
+      ...(hasLayout
+        ? {
+            layout: {
+              selectPanel(panel: string | null) {
+                panels.push(panel);
+              },
+            },
+          }
+        : {}),
+      locale: {
+        register(_ns: string, dictionaries: { en: typeof copy }) {
+          copy = dictionaries.en;
+          return () => {};
+        },
+        bind: () => t,
+      },
+      configForms: { get: () => form, whileServed: (_ids: string[], register: () => void) => register() },
+      slots: {
+        inject: (_key: string, register: () => void) => register(),
+        register(opt: { name: string; key?: string; id?: string }, component: React.ComponentType<any>) {
+          slots.set([opt.name, opt.key ?? opt.id].join('/'), component);
+          return () => {};
+        },
+      },
+      effect(fn: () => () => void) {
+        cleanup.push(fn());
+      },
+      inject() {},
+      on() {},
+      get() {},
+      remote: { models: { catalog() {} } },
+    };
+    const jsx = require('react/jsx-runtime');
+    const capture = (render: typeof jsx.jsx) => (type: unknown, props: any, key: unknown) => {
+      if (type === 'form') submit = props.onSubmit;
+      if (type === 'button' && typeof props.children === 'string') buttons.set(props.children, props.onClick);
+      return render(type, props, key);
+    };
+    const loader = {
+      load(entry: { id: string; factory: (load: typeof require) => { apply(context: typeof ctx): void } }) {
+        assert.equal(entry.id, 'dsh-octopus');
+        entry
+          .factory((id: string) =>
+            id === 'react/jsx-runtime' ? { ...jsx, jsx: capture(jsx.jsx), jsxs: capture(jsx.jsxs) } : require(id),
+          )
+          .apply(ctx);
+      },
+    };
+    runInNewContext(source, {
+      window: { __ModuleLoader__: loader, location: new URL('http://fixture.local/dsh/') },
+      console,
+      URL,
+      TextEncoder,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      FormData: class extends Map {
+        constructor(form: { fields: Iterable<readonly [string, string]> }) {
+          super(form.fields);
+        }
+      },
+      async fetch(url: string, init: RequestInit) {
+        requests.push({ url, body: JSON.parse(String(init.body)) });
+        return Response.json({
+          ok: true,
+          runId: 'ui-run',
+          selection: { explanation: { summary: 'fixture', excluded: [] } },
+        });
+      },
+    });
+    assert.ok(slots.has('plugins.bundle.config/dsh-octopus'));
+    assert.ok(slots.has('plugins.bundle.config/dsh-team-router'));
+    assert.equal(slots.has('settings.section/agy-acp'), false);
+    const section = slots.get('settings.section/team-router')!;
+    assert.equal(slots.has('main/octopus'), hasLayout);
+    if (hasLayout) {
+      assert.ok(slots.has('sidebar.panellist/octopus'));
+      assert.ok(slots.has('sidebar.panellist.trailing/octopus'));
+      assert.match(renderToStaticMarkup(React.createElement(section, { t })), /DSH Octopus/);
+      buttons.get('Open routing console')!();
+      assert.deepEqual(panels, ['octopus']);
+      const main = slots.get('main/octopus')!;
+      assert.match(renderToStaticMarkup(React.createElement(main, { t })), /Dry-run route simulator/);
+      const formEvent = (fields: Record<string, string>) => ({
+        preventDefault() {},
+        currentTarget: { fields: Object.entries(fields), reset() {} },
+      });
+      await submit!(formEvent({ category: 'deep', depth: 'complex', resume: 'on', accountId: 'fixture' }));
+      assert.deepEqual(requests.pop(), {
+        url: 'http://fixture.local/dsh/api/octopus/routing/preview',
+        body: { category: 'deep', depth: 'complex', requiresResume: true, accountId: 'fixture' },
+      });
+      buttons.get('Tasks & changes')!();
+      assert.match(renderToStaticMarkup(React.createElement(main, { t })), /New task/);
+      await submit!(formEvent({ prompt: 'write a test', category: 'deep', writeMode: 'worktree' }));
+      assert.deepEqual(requests.pop(), {
+        url: 'http://fixture.local/dsh/api/octopus/runs/start',
+        body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree' },
+      });
+      buttons.get('Back to chat')!();
+      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', null]);
+    } else assert.equal(section, slots.get('plugins.bundle.config/dsh-team-router'));
+    for (const dispose of cleanup.reverse()) dispose?.();
+  }
+});

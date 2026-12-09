@@ -13,6 +13,8 @@ export declare const LOCAL_AGENT_WRITE_POLICIES: readonly ["read-only", "worktre
 export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
 /** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
 export declare const LOCAL_AGENT_READ_ONLY_CATEGORIES: readonly ["code-review", "scout"];
+export declare const OCTOPUS_STATUS_PATH = "api/octopus/status";
+export declare const OCTOPUS_HOST_TOOLS_PATH = "api/octopus/host-tools";
 export declare const LOCAL_AGENT_STATUS_PATH = "api/team-router/local-agents/status";
 export declare const LOCAL_AGENT_STATUS_TTL_MS: number;
 export declare const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;

@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Team task routing",
-    "description": "v3.3.0 task-based DSH routing with dirty-workspace Git worktrees, an authenticated plugin/MCP capability bridge, structured Codex/AGY protocols with Codex Fast mode, and evidence-backed smart model selection.",
+    "title": "DSH Octopus",
+    "description": "A multi-agent workbench with account-aware smart routing, live sessions and worktree review.",
     "detail": "docs/DETAIL.md"
   }
 }

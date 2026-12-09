@@ -1,6 +1,6 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.2.3-alpha.4 /path/to/dsh-team-router.tgz
-// node scripts/test-host-compat.mjs --canary 0.2.3 /path/to/dsh-team-router.tgz
+// node scripts/test-host-compat.mjs 0.2.3-alpha.4 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs --canary 0.2.3 /path/to/dsh-octopus.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
 import assert from 'node:assert/strict';
@@ -26,7 +26,7 @@ if (!exactVersion.test(host ?? '') || !input || extra.length) {
 }
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const artifact = realpathSync(input);
-const pkg = 'dsh-team-router';
+const pkg = 'dsh-octopus';
 const isDsh = name => name.startsWith('@deepseek-ai/dsh-');
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 const tempParent = realpathSync(tmpdir());
@@ -106,7 +106,8 @@ try {
     // A Host without the optional diagnostic remotes must still mount both editor slots.
     inject: names => { optionalRemotes.push(...names); },
     configForms: { get: ns => { requestedForms.push(ns); return {}; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['team-router']); return fn(); } },
-    slots: { inject: (_, fn) => fn(), register: (options, component) => { slots.set(options.name, { options, component }); return () => slots.delete(options.name); } },
+    slots: { inject: (_, fn) => fn(), register: (options, component) => { const key = options.name + '/' + (options.key ?? options.id);
+      slots.set(key, { options, component }); return () => slots.delete(key); } },
   });
   assert.deepEqual(requestedForms.sort(), ['subagent-model-selection-settings', 'team-router']);
   assert.deepEqual(optionalRemotes.sort(), [
@@ -117,7 +118,7 @@ try {
     'sidebarRight',
     'sidebarRightTabs',
   ]);
-  const detail = slots.get('plugins.bundle.config'), settings = slots.get('settings.section');
+  const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/team-router');
   assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'team-router');
   assert.equal(typeof detail.component, 'function'); assert.equal(detail.component, settings.component);
   for (const stop of stops.reverse()) stop();

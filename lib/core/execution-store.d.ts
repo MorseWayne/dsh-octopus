@@ -26,9 +26,9 @@ declare const recordSchema: z.ZodObject<{
     state: z.ZodEnum<{
         unknown: "unknown";
         running: "running";
+        completed: "completed";
         failed: "failed";
         cancelled: "cancelled";
-        completed: "completed";
         cancelling: "cancelling";
         preparing: "preparing";
     }>;
@@ -71,7 +71,7 @@ export declare class ExecutionStore {
             model: string;
             reasoningEffort?: string;
         };
-        state: "unknown" | "running" | "failed" | "cancelled" | "completed" | "cancelling" | "preparing";
+        state: "unknown" | "running" | "completed" | "failed" | "cancelled" | "cancelling" | "preparing";
         createdAt: string;
         updatedAt: string;
         ownerProcess?: string | undefined;

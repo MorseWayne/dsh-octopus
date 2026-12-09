@@ -218,7 +218,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     },
   };
   const { react, dom } = globals.dtrTestRuntime;
-  check(globals.dtrTestClient.id === 'dsh-team-router', 'Unexpected browser module ID');
+  check(globals.dtrTestClient.id === 'dsh-octopus', 'Unexpected browser module ID');
   globals.dtrTestClient.factory(id => {
     check(Object.hasOwn(globals.dtrTestRuntime, id), `Unexpected browser module import ${id}`);
     return globals.dtrTestRuntime[id];

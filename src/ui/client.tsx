@@ -1,3 +1,5 @@
+import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
+import { bindOctopusLayout, type OctopusLayout } from './octopus-navigation.ts';
 import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
@@ -69,6 +71,7 @@ const GROUP_ENTRIES: Readonly<Record<BuiltinGroupId, typeof BUILTIN_LIST>> = {
 };
 
 interface ClientServices {
+  layout?: OctopusLayout;
   locale: { register(ns: string, dictionaries: { en: typeof en; zh: typeof zh }): () => void; bind(ns: string): Translate };
   configForms: {
     get(entry: typeof MODEL_AUTHORIZATION_ENTRY): ModelAuthorizationForm;
@@ -80,6 +83,7 @@ interface ClientServices {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     register(options: Record<string, unknown>, component: (props: any) => React.ReactNode): () => void;
   };
+  get(key: 'layout'): OctopusLayout | undefined;
   get(key: 'pluginNavigation'): { openBundle(name: string): void } | undefined;
   remote: {
     pluginManager?: InventoryReader;
@@ -216,17 +220,17 @@ export function apply(ctx: Context): void {
     client.on('connection/reset', reconnect),
   ]);
 
-  function Editor({ t }: { t: Translate }): React.ReactNode {
+  function Editor({ t, view }: { t: Translate; view?: 'routing' | 'agents' }): React.ReactNode {
     const [editor, setEditor] = React.useState<RoutingEditor>();
     React.useLayoutEffect(() => {
       const mounted = new RoutingEditor(form, grants);
       setEditor(mounted);
       return () => mounted.dispose();
     }, []);
-    return editor ? <EditorForm t={t} editor={editor} /> : null;
+    return editor ? <EditorForm t={t} editor={editor} view={view} /> : null;
   }
 
-  function EditorForm({ t, editor }: { t: Translate; editor: RoutingEditor }): React.ReactNode {
+  function EditorForm({ t, editor, view }: { t: Translate; editor: RoutingEditor; view: 'routing' | 'agents' | undefined }): React.ReactNode {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
     const inventoryReader = React.useSyncExternalStore(subscribeInventory, inventory);
@@ -247,7 +251,8 @@ export function apply(ctx: Context): void {
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
     const draft = state.draft;
 
-    const [tab, setTab] = React.useState<'routing'|'localAgents'|'atlas'>('routing');
+    const [tab, setTab] = React.useState<'routing'|'localAgents'|'atlas'>(view === 'agents' ? 'localAgents' : 'routing');
+    const editorTabs = view === 'routing' ? ['routing','atlas'] as const : ['routing','localAgents','atlas'] as const;
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
@@ -449,25 +454,43 @@ export function apply(ctx: Context): void {
             onClick={save}>{t(state.saving?'saving':!state.dirty&&needsGrant?'repair':'save')}</button>
         </div>
       </footer>);
+    const feedbackAndSave = <>
+      <div className="dtr-feedback" aria-live="polite">
+        {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
+        {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
+          {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
+        </p>}
+        {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
+        {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
+        {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && state.error.kind !== 'grantFailed' && <p role="alert" className="dtr-error">
+          {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure)
+            : state.error.kind === 'refused' ? t('refused')
+              : state.error.kind === 'previewChanged' ? t('previewChanged')
+                : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}
+        </p>}
+      </div>
+
+      {saveBar}
+    </>;
     return <div className="dtr-editor" aria-busy={state.saving}>
       {editorStyles}
       <div className="dtr-topbar">
-        <div className="dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
-          const order = ['routing','localAgents','atlas'] as const;
+        {view !== 'agents' && <div className="dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
+          const order: readonly (typeof tab)[] = editorTabs;
           const keys=['ArrowLeft','ArrowRight','Home','End']; if(!keys.includes(e.key)) return;
           e.preventDefault();
           const idx = order.indexOf(tab);
-          const next = e.key==='Home' ? order[0] : e.key==='End' ? order[order.length - 1]!
+          const next = e.key==='Home' ? order[0]! : e.key==='End' ? order[order.length - 1]!
             : order[(idx + (e.key==='ArrowRight' ? 1 : -1) + order.length) % order.length]!;
           setTab(next); document.getElementById(`${instance}-${next}-tab`)?.focus();
         }}>
-          {(['routing','localAgents','atlas'] as const).map(key=>(
+          {editorTabs.map(key=>(
             <button type="button" role="tab" key={key} aria-selected={tab===key} tabIndex={tab===key?0:-1}
               id={`${instance}-${key}-tab`} aria-controls={`${instance}-${key}-pane`} onClick={()=>setTab(key)}>
               {key==='atlas'?t('modelLibrary'):key==='localAgents'?t('tabLocalAgents'):t('tabRouting')}
             </button>
           ))}
-        </div>
+        </div>}
         <div className="dtr-policy-status" role="status">
           <span className="dtr-status-dot" data-active={host.value?.routing?.smart ? (host.value.routing.smart.reviewer ? 'true' : 'warn') : savedReviewed ? 'true' : 'false'} aria-hidden="true" />
           <strong>{savedSelection ? t(savedSelection.mode) : t(state.saving ? 'saving' : 'selectionUnknown')}</strong>
@@ -492,6 +515,7 @@ export function apply(ctx: Context): void {
           t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
           onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)}
         />}
+        {tab==='localAgents' && feedbackAndSave}
       </section>
       <section role="tabpanel" id={`${instance}-routing-pane`} aria-labelledby={`${instance}-routing-tab`} hidden={tab!=='routing'}>
       {(host.status !== 'ready' || !host.writable || reviewerStatus) && <div className="dtr-host-notices">
@@ -653,37 +677,41 @@ export function apply(ctx: Context): void {
         </details>
       </>}
 
+        {tab==='routing' && feedbackAndSave}
       </section>
-      {tab !== 'atlas' && <>
-        <div className="dtr-feedback" aria-live="polite">
-          {state.stale && <p className="dtr-muted dtr-warning">{t('stale')}</p>}
-          {state.issue && <p ref={issueSummary} tabIndex={-1} id={`dtr-${instance}-issue`} role="alert" className="dtr-error">
-            {issueSectionName(state.issue.section)} · {fieldLabel(t, state.issue.field)}: {state.issue.detail ?? reasonLabel(t, state.issue.reason)}
-          </p>}
-          {previewError && <p role="alert" className="dtr-error">{t('validationError', { message: previewError })}</p>}
-          {grantProblem && <GrantDiagnostics id={`dtr-${instance}-grants`} key={grantProblem} problem={grantProblem} locale={locale} inventory={inventory} recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined} />}
-          {state.error && state.error.kind !== 'grantUnavailable' && state.error.kind !== 'grantReadOnly' && state.error.kind !== 'grantFailed' && <p role="alert" className="dtr-error">
-            {state.error.kind === 'smartReviewerUnavailable' ? t('smartReviewerUnavailable') : activationFailure ? t(activationFailure)
-              : state.error.kind === 'refused' ? t('refused')
-                : state.error.kind === 'previewChanged' ? t('previewChanged')
-                  : t(state.error.kind === 'validation' ? 'validationError' : 'transportError', { message: state.error.detail })}
-          </p>}
-        </div>
-
-        {saveBar}
-      </>}
     </div>;
   }
 
   const t = client.locale.bind(NS);
-  // The bundle detail is keyed by npm package name, not the Host configuration row ID.
-  // Subscribe independently: a peer without the Plugins page can still use Settings.
-  ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('plugins.bundle.config', () => client.slots.register({
-    name: 'plugins.bundle.config', key: 'dsh-team-router', locale: NS,
-  }, Editor))), 'team-router: bundle detail configuration');
+  const layout = client.get?.('layout') ?? (Object.hasOwn(client, 'layout') ? client.layout : undefined);
+  const hasLayout = typeof layout?.selectPanel === 'function';
+  function WorkbenchSurface({ launcher = false }: { launcher?: boolean }) {
+    const snapshot = React.useSyncExternalStore(subscribeForm, readForm, readForm);
+    const config = React.useMemo(() => routingFormConfig(snapshot.value ?? {}), [snapshot.value]);
+    const editor = launcher ? <Editor t={t}/> : <Editor t={t} view="routing"/>;
+    return launcher ? <WorkbenchLauncher config={config} t={t} editor={editor}/> :
+      <OctopusWorkbench config={config} t={t} editor={editor} agentsEditor={<Editor t={t} view="agents"/>}/>;
+  }
+  if (hasLayout) {
+    ctx.effect(() => bindOctopusLayout(layout!), 'octopus: navigation');
+    ctx.effect(() => client.slots.inject('main', () => client.slots.register({
+      name: 'main', key: 'octopus', locale: NS,
+    }, WorkbenchSurface)), 'octopus: workbench');
+    ctx.effect(() => client.slots.inject('sidebar.panellist', () => client.slots.register({
+      name: 'sidebar.panellist', id: 'octopus', order: 12, label: () => t('octopusNavLabel'), locale: NS,
+    }, OctopusIcon)), 'octopus: sidebar');
+    ctx.effect(() => client.slots.inject('sidebar.panellist.trailing', () => client.slots.register({
+      name: 'sidebar.panellist.trailing', id: 'octopus', locale: NS,
+    }, ActiveRunsBadge)), 'octopus: active runs');
+  }
+  for (const key of ['dsh-octopus','dsh-team-router']) {
+    ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('plugins.bundle.config', () => client.slots.register({
+      name: 'plugins.bundle.config', key, locale: NS,
+    }, Editor))), 'team-router: bundle detail configuration');
+  }
   ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('settings.section', () => client.slots.register({
     name: 'settings.section', id: 'team-router', order: 35, label: () => t('title'), locale: NS,
-  }, Editor))), 'team-router: settings section');
+  }, hasLayout ? () => <WorkbenchSurface launcher/> : Editor))), 'team-router: settings section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
     name: 'conversation.session.panel.section',
     id: 'local-agents',

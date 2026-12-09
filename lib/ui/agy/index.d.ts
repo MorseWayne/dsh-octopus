@@ -18,7 +18,7 @@ interface ClientContext extends Context {
                 key?: string;
             };
         }>;
-        inject(name: string, register: () => () => void): void;
+        inject(name: string, register: () => () => void): () => void;
         register(opts: {
             name: string;
             id?: string;
@@ -32,6 +32,8 @@ interface ClientContext extends Context {
 export interface StatusView extends SnapshotState {
     applyStatus: (next: StatusSnapshot) => void;
 }
+/** Embedded accounts and runtime settings console. */
+export declare function AgyAcpSettingsSection(): React.ReactNode;
 type Panel = 'sessions' | 'accounts' | 'config';
 export declare function SettingsView({ status, stream, failed, applyStatus, initialPanel, inModal, }: StatusView & {
     initialPanel?: Panel;

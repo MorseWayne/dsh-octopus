@@ -1,8 +1,8 @@
-# Team Task Routing (`dsh-team-router`)
+# DSH Octopus
 
-> Configure task routing, Smart selection, and local CLI agents below, or open **Settings → Team task routing** for the full-page view with **Model routing (DSH subagents)**, **Local agents**, and **Model capability atlas**.
+> Open **Octopus** in the left sidebar for tasks and changes, agents and accounts, and the routing console. **Settings → DSH Octopus** provides launch buttons and an inline policy editor.
 
-`dsh-team-router` gives DeepSeek Harness (DSH) one workflow for deliverable routing, native subagents, Agent Teams, and local **Codex CLI / Antigravity (AGY)**. v3.3.0 focuses on the three boundaries that make delegation fragile in practice: a dirty checkout, a second host capability configuration, and a text-only CLI protocol.
+`dsh-octopus` gives DeepSeek Harness (DSH) one workflow for deliverable routing, native subagents, Agent Teams, and local **Codex CLI / Antigravity (AGY)**. v3.3.0 focuses on the three boundaries that make delegation fragile in practice: a dirty checkout, a second host capability configuration, and a text-only CLI protocol.
 
 ## v3.3.0 release spotlight
 

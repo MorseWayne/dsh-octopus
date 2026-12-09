@@ -2,6 +2,10 @@ import type { AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentStatus }
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../dsh/local-agent-executor.ts';
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
 export interface AgentAdapter {
+    /** CLI-backed adapters require a probed executable. In-process adapters can run without one. */
+    readonly requiresExecutable?: boolean;
+    /** Account-backed child sessions require a live DSH root. */
+    readonly requiresParent?: boolean;
     readonly manifest: AgentCapabilityManifest;
     /** The adapter can report a configured account or engine diagnostic before locating a CLI. */
     hasConfiguration?(): boolean;

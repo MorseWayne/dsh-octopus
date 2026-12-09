@@ -280,6 +280,17 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
                 className="dtr-switch dtr-switch-sm" disabled={disabled}
                 onClick={() => toggleAgent(id)} />
             </div>
+            {status?.manifest && <div className="dtr-local-card-meta">
+              {[status.manifest.supportsStrictReadOnly && t('octopusStrictCapability'),
+                status.manifest.supportsWorktreeConfinement && 'Worktree',
+                status.manifest.supportsNativeResume && t('octopusResumeCapability'),
+                status.manifest.supportsLiveSteer && 'Steer',
+                status.manifest.supportsMcpBridge.length > 0 && 'MCP ' + status.manifest.supportsMcpBridge.join('/')].filter(Boolean).join(' · ')}
+            </div>}
+            {status?.accounts?.map(account => <div className="dtr-local-card-meta" key={account.accountId}>
+              <strong>{account.label ?? account.accountId}</strong>
+              {account.signedIn ? account.quotaState ?? 'unknown' : t('localAgentsSignedOut')}
+            </div>)}
             <div className="dtr-local-card-meta">
               {status?.available ? (
                 <span>

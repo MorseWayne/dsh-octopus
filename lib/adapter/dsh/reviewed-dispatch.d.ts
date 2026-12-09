@@ -140,13 +140,13 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "none" | "verification" | "explanation" | "debugging" | "interaction" | "creative-direction" | "cross-module" | "data-contract" | "discovery";
+                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
                 workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;
             };
-            priority: "balanced" | "quality" | "cost" | "speed";
+            priority: "quality" | "balanced" | "cost" | "speed";
             reviewer: null;
             mode: string;
             pool: string;
@@ -204,13 +204,13 @@ export declare class ReviewedDispatcher {
             evidenceVersion: string;
             category: string;
             scenario: {
-                focus: "none" | "verification" | "explanation" | "debugging" | "interaction" | "creative-direction" | "cross-module" | "data-contract" | "discovery";
+                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
                 workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
                 depth: "routine" | "complex";
                 image: boolean;
                 minContextTokens: number;
             };
-            priority: "balanced" | "quality" | "cost" | "speed";
+            priority: "quality" | "balanced" | "cost" | "speed";
         };
         status: "accepted";
         name: string;

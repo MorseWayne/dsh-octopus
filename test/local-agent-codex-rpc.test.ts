@@ -107,7 +107,7 @@ test('start handshakes, merges the bridge without owner collisions, and streams 
   assert.deepEqual(r.usage, {input_tokens:11,cached_input_tokens:5,output_tokens:3});
   const frames = await f.frames();
   assert.deepEqual(frames.map(m => m.method), ['initialize','initialized','config/read','thread/start','mcpServerStatus/list','turn/start']);
-  assert.deepEqual(frames[0].params, { clientInfo: {name:'dsh-team-router',version:'3.3.0'}, capabilities:{} });
+  assert.deepEqual(frames[0].params, { clientInfo: {name:'dsh-octopus',version:'4.0.0'}, capabilities:{} });
   assert.deepEqual(frames[3].params, { cwd:f.cwd,model:'model',sandbox:'read-only',approvalPolicy:'never',
     developerInstructions:'DSH capabilities on dsh_3: lookup.', config:{'mcp_servers.dsh_3.command':'bridge','mcp_servers.dsh_3.args':['run']} });
   assert.deepEqual(frames[5].params, { threadId:'thread',input:[{type:'text',text:'hello',text_elements:[]}],
