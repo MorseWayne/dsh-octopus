@@ -97,11 +97,11 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   return { ctx, entry, descriptor, live, save, start, stop, patchPath, stateDir, staticValue, inherited };
 }
 
-it('names the lead coordinator and clarifies its limits in both locales', () => {
+it('uses clear lead coordinator copy in both locales', () => {
   assert.equal(en.delegationOrchestrator, 'Lead coordinator');
   assert.equal(en.delegationOrchestratorNote, 'The lead scopes and verifies while subagents run matching work; does not switch the lead model or enable team boards.');
-  assert.equal(zh.delegationOrchestrator, '主助手统筹');
-  assert.equal(zh.delegationOrchestratorNote, '主助手负责分工和验收，匹配工作交给子助手；不会自动切换主助手模型，也不自动开启团队看板。');
+  assert.equal(zh.delegationOrchestrator, '主助手统筹（推荐）');
+  assert.equal(zh.delegationOrchestratorNote, '主助手分配工作并检查结果。');
 });
 
 describe('native V3 Settings persistence and CAS', { concurrency: false, timeout: 30_000 }, () => {

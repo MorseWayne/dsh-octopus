@@ -2,25 +2,25 @@ import * as React from 'react';
 
 const CSS = `
 .dtr-editor {
-  --dtr-ink: var(--dsw-alias-label-primary);
-  --dtr-muted: var(--dsw-alias-label-secondary);
-  --dtr-base: var(--dsw-alias-bg-base);
-  --dtr-surface: var(--dsw-alias-bg-layer-1);
+  --dtr-ink: var(--dsw-alias-label-primary, CanvasText);
+  --dtr-muted: var(--dsw-alias-label-secondary, GrayText);
+  --dtr-base: var(--dsw-alias-bg-base, Canvas);
+  --dtr-surface: var(--dsw-alias-bg-layer-1, Canvas);
   --dtr-raised: var(--dsw-alias-bg-layer-2, var(--dtr-surface));
   --dtr-overlay: var(--dsw-alias-bg-overlay, var(--dtr-raised));
   --dtr-hover: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, var(--dtr-ink) 6%, transparent));
   --dtr-subtle: var(--dsw-alias-bg-module-platform, color-mix(in srgb, var(--dtr-ink) 5%, transparent));
-  --dtr-border: var(--dsw-alias-border-l2, var(--dsw-alias-border-l3));
+  --dtr-border: var(--dsw-alias-border-l2, color-mix(in srgb, CanvasText 20%, transparent));
   --dtr-border-soft: var(--dsw-alias-border-l1, color-mix(in srgb, var(--dtr-ink) 10%, transparent));
   --dtr-outline: var(--dsw-alias-border-selected, var(--dtr-border));
-  --dtr-brand: var(--dsw-alias-brand-primary);
+  --dtr-brand: var(--dsw-alias-brand-primary, #356caa);
   --dtr-on-brand: var(--dsw-alias-label-primary-foreground, var(--dtr-base));
   --dtr-accent: var(--dsw-alias-state-business-primary, var(--dtr-brand));
   --dtr-tint: color-mix(in srgb, var(--dtr-brand) 10%, var(--dtr-surface));
   --dtr-shadow: color-mix(in srgb, var(--dtr-ink) 14%, transparent);
-  --dtr-warn: var(--dsw-alias-state-warn-primary);
-  --dtr-error: var(--dsw-alias-state-error-primary);
-  --dtr-success: var(--dsw-alias-state-success-primary);
+  --dtr-warn: var(--dsw-alias-state-warn-primary, #996600);
+  --dtr-error: var(--dsw-alias-state-error-primary, #b93737);
+  --dtr-success: var(--dsw-alias-state-success-primary, #31865d);
   container: dtr-editor / inline-size;
   color: var(--dtr-ink);
   font-size: 13.5px;
@@ -139,7 +139,7 @@ const CSS = `
 }
 .dtr-smart-header-copy { display: grid; gap: 4px; min-inline-size: 0; }
 .dtr-smart-title-row { gap: 8px; }
-.dtr-smart-toggle-wrap { flex: none; padding-block-start: 2px; }
+.dtr-smart-toggle-wrap { flex: none; display: flex; align-items: center; gap: 8px; padding-block-start: 2px; }
 .dtr-smart-body { display: grid; gap: 16px; min-inline-size: 0; }
 .dtr-smart-controls-grid {
   display: grid;
@@ -318,6 +318,8 @@ const CSS = `
 .dtr-mode-icon { display: grid; place-items: center; inline-size: 28px; block-size: 28px; border-radius: 8px; background: var(--dtr-subtle); color: var(--dtr-muted); }
 .dtr-mode-check { align-self: center; color: var(--dtr-brand); }
 .dtr-mode-title { grid-column: 1 / -1; font-weight: 620; font-size: 13.5px; color: var(--dtr-ink); }
+.dtr-editor .dtr-mode:not(:has(.dtr-mode-icon)) .dtr-mode-title { grid-column: 1 / 2; }
+.dtr-editor .dtr-mode:not(:has(.dtr-mode-icon)) .dtr-mode-check { grid-column: 2 / 3; justify-self: end; }
 .dtr-mode-copy { grid-column: 1 / -1; color: var(--dtr-muted); font-size: 12px; line-height: 1.45; }
 .dtr-editor .dtr-mode[aria-checked=true], .dtr-editor .dtr-mode[aria-checked=true]:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--dtr-brand) 55%, var(--dtr-border));
@@ -669,6 +671,30 @@ const CSS = `
 @media (prefers-reduced-motion: reduce) {
   .dtr-editor *, .dtr-editor *::after { transition: none !important; }
 }
+
+.oct-page .dtr-editor { max-inline-size: 60rem; }
+.oct-page .dtr-editor :is(h2, h3), .oct-page .agy-acp-root :is(h2, h3) { font-size: 15px; }
+.oct-page .dtr-editor :is(h4, button, input, select, textarea, label), .oct-page .agy-acp-root :is(h4, button, input, select, textarea, label) { font-size: 13.5px; }
+.oct-page .dtr-editor :is(.dtr-muted, .dtr-mode-copy, .dtr-count, .dtr-pill, .dtr-smart-micro, .dtr-route-purpose, .dtr-route-id), .oct-page .agy-acp-root :is(.agy-acp-muted, .agy-acp-caption, .agy-acp-pill) { font-size: 12px; }
+
+.oct-page .dtr-section { border: 0; border-block-end: 1px solid var(--dtr-border-soft); border-radius: 0; padding: 20px 0; margin: 0; background: transparent; }
+.oct-page .dtr-section:first-child { padding-block-start: 0; }
+.oct-page .dtr-smart-card { border: 0; border-radius: 0; box-shadow: none; background: transparent; padding: 20px 0; }
+.oct-page .dtr-fixed-panel { border: 0; padding-inline: 0; background: transparent; }
+.oct-page .dtr-readiness { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 11px 16px; margin-block-end: 6px; border: 1px solid var(--dtr-border-soft); border-radius: 10px; background: var(--dtr-surface); color: var(--dtr-muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.oct-page .dtr-readiness .dtr-link { margin-inline-start: auto; }
+.dtr-readiness span, .dtr-quick-agent { display: inline-flex; align-items: center; gap: 8px; }
+.dtr-link { color: var(--dtr-brand) !important; background: transparent !important; border: 0 !important; padding: 2px 0 !important; font-weight: 550; }
+.dtr-link:hover { text-decoration: underline; }
+.dtr-quick-agents { display: grid; gap: 0; margin-top: 12px; padding: 2px 14px; border: 1px solid var(--dtr-border-soft); border-radius: 10px; background: var(--dtr-surface); }
+.dtr-quick-agent { padding: 10px 0; border-block-end: 1px solid var(--dtr-border-soft); }
+.dtr-quick-agent .dtr-switch { margin-inline-start: auto; }
+.dtr-quick-agents > .dtr-link { justify-self: start; padding: 9px 0 !important; font-size: 12.5px; }
+.dtr-quick-footer { padding: 16px 0 8px; color: var(--dtr-muted); font-size: 12.5px; }
+.dtr-quick-preference { margin-top: 16px; }
+.oct-page .dtr-local-pane > fieldset, .oct-page .dtr-editor > fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+.oct-page .dtr-advanced > summary { padding: 8px 0; font-weight: 650; cursor: pointer; }
+@media (prefers-reduced-motion: reduce) { .dtr-editor *, .dtr-editor *::before, .dtr-editor *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }
 `;
 
 export const editorStyles = <style>{CSS}</style>;

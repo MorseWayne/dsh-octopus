@@ -743,8 +743,8 @@ export const ConfigPanel = React.memo(function ConfigPanel({
       h(ToggleSwitch, {
         checked: mcpBridge,
         onChange: setMcpBridge,
-        title: '会话级反向 MCP 桥接（Reverse MCP Bridge）',
-        description: '通过 ACP session/new 动态向 agy 暴露 DSH 工具，不污染全局 ~/.gemini/config/mcp_config.json',
+        title: '主对话模型的反向 MCP 桥接',
+        description: '当 Antigravity 作为主对话模型时，将 DSH 工具共享给该会话。',
       }),
       h(McpToolPolicyPanel, {
         enabled: mcpBridge,
@@ -884,7 +884,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     // Sticky Save Action Bar
     h(
       'div',
-      { className: 'agy-acp-sticky-bar' },
+      { className: `agy-acp-sticky-bar${dirty || validationError || (needsSessionResetHint && activeSessionCount > 0) ? ' is-active' : ''}` },
       h(
         'div',
         { style: { flex: '1 1 220px', minWidth: 0, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },

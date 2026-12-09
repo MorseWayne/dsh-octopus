@@ -168,12 +168,12 @@ export function SmartControls({
 
         {!legacy ? (
           <div className="dtr-smart-toggle-wrap">
+            <span>{t('smartToggleLabel')}</span>
             <button
               ref={toggleButton}
               type="button"
               role="switch"
               aria-checked={isSmart}
-              aria-labelledby={`${panel}-title`}
               aria-label={t('smartToggleLabel')}
               className="dtr-switch dtr-switch-lg"
               disabled={disabled}
@@ -263,6 +263,12 @@ export function SmartControls({
         </div>
       )}
 
+      {!isSmart && !legacy && <div className="dtr-smart-field-block dtr-quick-preference">
+        <span id={`${panel}-fixed-pref-label`} className="dtr-smart-label">{t('preferenceTitle')}</span>
+        <div className="dtr-segmented" role="radiogroup" aria-labelledby={`${panel}-fixed-pref-label`}>
+          {priorityOptions.map(value => <button key={value} type="button" role="radio" aria-checked={priority === value} disabled={disabled} className="dtr-seg-btn" onClick={() => onEdit({ ...draft, preference: value })}>{t(PREFERENCE_COPY[value].short)}</button>)}
+        </div>
+      </div>}
       {isSmart && smart && (
         <div className="dtr-smart-body">
           <div className="dtr-smart-controls-grid">
@@ -297,7 +303,7 @@ export function SmartControls({
                 ))}
               </select>
               <p id={`${panel}-reviewer-hint`} className={`dtr-smart-micro${!currentReviewer ? ' dtr-text-warn' : ' dtr-muted'}`}>
-                {reviewerNotice ? t(reviewerNotice) : t('smartReviewerHint')}
+                {reviewerNotice && <>{t(reviewerNotice)} </>}{t('smartReviewerHint')}
               </p>
               {catalogReady && catalog.has('openai-codex') && (
                 <p className="dtr-smart-micro dtr-muted">{t('codexReviewerUnavailable')}</p>

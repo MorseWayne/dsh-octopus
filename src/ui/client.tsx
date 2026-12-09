@@ -1,5 +1,5 @@
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
-import { bindOctopusLayout, type OctopusLayout } from './octopus-navigation.ts';
+import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
 import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
@@ -123,9 +123,9 @@ function reasonLabel(t: Translate, reason: RoutingIssueReason): string {
   }
 }
 
-function DelegationSettings({ t, id, mode, strict, summary, onMode, onToggleStrict }: {
+function DelegationSettings({ t, id, mode, strict, summary, onMode, onToggleStrict, compact = false }: {
   t: Translate; id: string; mode: DelegationMode; strict: boolean; summary: string;
-  onMode(mode: DelegationMode): void; onToggleStrict(): void;
+  onMode(mode: DelegationMode): void; onToggleStrict(): void; compact?: boolean;
 }) {
   const scope = mode !== 'passive';
   return <section className="dtr-section" aria-labelledby={`${id}-title`}>
@@ -156,12 +156,12 @@ function DelegationSettings({ t, id, mode, strict, summary, onMode, onToggleStri
         </button>;
       })}
     </div>
-    <p className="dtr-summary-bar" role="status"><Icon name="info" /><span>{summary}</span></p>
-    {scope && <p className="dtr-muted dtr-scope" id={`${id}-scope`}><Icon name="info" />{t('delegationScope')}</p>}
-    <div className="dtr-card dtr-toggle-row">
+    {!compact && <p className="dtr-summary-bar" role="status"><Icon name="info" /><span>{summary}</span></p>}
+    {!compact && scope && <p className="dtr-muted dtr-scope" id={`${id}-scope`}><Icon name="info" />{t('delegationScope')}</p>}
+    {!compact && <div className="dtr-card dtr-toggle-row">
       <div><strong id={`${id}-switch`}>{t('enforceRouting')}</strong><p id={`${id}-switch-hint`} className="dtr-muted">{t('enforceHint')}</p></div>
       <button type="button" role="switch" aria-checked={strict} aria-labelledby={`${id}-switch`} aria-describedby={`${id}-switch-hint`} className="dtr-switch" onClick={onToggleStrict} />
-    </div>
+    </div>}
   </section>;
 }
 
@@ -220,17 +220,17 @@ export function apply(ctx: Context): void {
     client.on('connection/reset', reconnect),
   ]);
 
-  function Editor({ t, view }: { t: Translate; view?: 'routing' | 'agents' }): React.ReactNode {
+  function Editor({ t, view, simulator }: { t: Translate; view?: OctopusTab; simulator?: React.ReactNode }): React.ReactNode {
     const [editor, setEditor] = React.useState<RoutingEditor>();
     React.useLayoutEffect(() => {
       const mounted = new RoutingEditor(form, grants);
       setEditor(mounted);
       return () => mounted.dispose();
     }, []);
-    return editor ? <EditorForm t={t} editor={editor} view={view} /> : null;
+    return editor ? <EditorForm t={t} editor={editor} view={view} simulator={simulator} /> : null;
   }
 
-  function EditorForm({ t, editor, view }: { t: Translate; editor: RoutingEditor; view: 'routing' | 'agents' | undefined }): React.ReactNode {
+  function EditorForm({ t, editor, view, simulator }: { t: Translate; editor: RoutingEditor; view: OctopusTab | undefined; simulator?: React.ReactNode }): React.ReactNode {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
     const inventoryReader = React.useSyncExternalStore(subscribeInventory, inventory);
@@ -251,8 +251,9 @@ export function apply(ctx: Context): void {
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
     const draft = state.draft;
 
-    const [tab, setTab] = React.useState<'routing'|'localAgents'|'atlas'>(view === 'agents' ? 'localAgents' : 'routing');
-    const editorTabs = view === 'routing' ? ['routing','atlas'] as const : ['routing','localAgents','atlas'] as const;
+    const [tab, setTab] = React.useState<'routing'|'localAgents'|'atlas'>('routing');
+    const editorTabs = ['routing','localAgents','atlas'] as const;
+    const active = view ?? tab;
     const grantPlan = React.useMemo(() => {
       if (!draft) return undefined;
       try {
@@ -436,7 +437,7 @@ export function apply(ctx: Context): void {
       }
       return count;
     }, [draft]);
-    const saveBar = draft && (<footer className="dtr-footer">
+    const saveBar = draft && (!view || state.dirty || needsGrant || state.stale || state.issue || state.error || state.saving || state.notice === 'saved') && (<footer className="dtr-footer">
         <div className="dtr-footer-meta">
           <span className="dtr-status dtr-muted" data-status={missingReviewer ? 'dirty' : status} role="status">
             {missingReviewer ? t('smartReviewerNone') : t(status)}
@@ -474,8 +475,8 @@ export function apply(ctx: Context): void {
     </>;
     return <div className="dtr-editor" aria-busy={state.saving}>
       {editorStyles}
-      <div className="dtr-topbar">
-        {view !== 'agents' && <div className="dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
+      {!view && <div className="dtr-topbar">
+        <div className="dtr-tabs" role="tablist" aria-label={t('title')} onKeyDown={e=>{
           const order: readonly (typeof tab)[] = editorTabs;
           const keys=['ArrowLeft','ArrowRight','Home','End']; if(!keys.includes(e.key)) return;
           e.preventDefault();
@@ -490,7 +491,7 @@ export function apply(ctx: Context): void {
               {key==='atlas'?t('modelLibrary'):key==='localAgents'?t('tabLocalAgents'):t('tabRouting')}
             </button>
           ))}
-        </div>}
+        </div>
         <div className="dtr-policy-status" role="status">
           <span className="dtr-status-dot" data-active={host.value?.routing?.smart ? (host.value.routing.smart.reviewer ? 'true' : 'warn') : savedReviewed ? 'true' : 'false'} aria-hidden="true" />
           <strong>{savedSelection ? t(savedSelection.mode) : t(state.saving ? 'saving' : 'selectionUnknown')}</strong>
@@ -506,18 +507,28 @@ export function apply(ctx: Context): void {
             <span className="dtr-status-chip dtr-status-chip-warn">{t('draftSelection', {mode:t(draftSelection.mode)})}</span>
           )}
         </div>
-      </div>
+      </div>}
 
-      <section role="tabpanel" id={`${instance}-atlas-pane`} aria-labelledby={`${instance}-atlas-tab`} hidden={tab!=='atlas'}>{tab==='atlas'&&<CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/>}</section>
-      <section role="tabpanel" id={`${instance}-localAgents-pane`} aria-labelledby={`${instance}-localAgents-tab`} hidden={tab!=='localAgents'}>
-        {tab==='localAgents' && draft && <LocalAgentsPanel
-          savedAgents={host.value?.routing?.localAgents}
+      <section role="tabpanel" id={`${instance}-atlas-pane`} aria-labelledby={`${instance}-atlas-tab`} hidden={active!=='atlas'}>{active==='atlas'&&<CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/>}</section>
+      <section role="tabpanel" id={`${instance}-localAgents-pane`} aria-labelledby={view ? undefined : `${instance}-localAgents-tab`} aria-label={view ? t('octopusAgents') : undefined} hidden={active!=='localAgents' && active!=='agents'}>
+        {(active==='localAgents' || active==='agents') && draft && <LocalAgentsPanel
+          savedAgents={host.value?.routing?.localAgents} view={view === 'agents' ? 'agents' : 'all'}
           t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
           onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)}
         />}
-        {tab==='localAgents' && feedbackAndSave}
+        {(active==='localAgents' || active==='agents') && feedbackAndSave}
       </section>
-      <section role="tabpanel" id={`${instance}-routing-pane`} aria-labelledby={`${instance}-routing-tab`} hidden={tab!=='routing'}>
+      {active === 'basics' && draft && <>
+        <LocalAgentsPanel savedAgents={host.value?.routing?.localAgents} view="basics" t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
+          onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)} />
+        <fieldset disabled={disabled}><DelegationSettings compact t={t} id={`dtr-${instance}-behavior`} mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText} onMode={delegationMode=>editor.editBehavior({delegationMode},revision)} onToggleStrict={()=>editor.editBehavior({strict:!draft.behavior.strict},revision)}/></fieldset>
+        <SmartControls key={`${revision}:${savedReviewed?.reviewer.model??''}`} t={t} draft={draft} catalog={catalogIndex} catalogReady={catalogReady} catalogBusy={catalogBusy}
+          formBlock={formBlock} reviewerInvalid={reviewerInvalid} reviewerIssueId={reviewerInvalid ? `dtr-${instance}-issue` : undefined}
+          registerField={registerField} onEdit={d=>editor.edit(d,revision)} />
+        <p className="dtr-quick-footer">{t('quickRoutingHint')} <button type="button" className="dtr-link" onClick={() => openWorkbench('routing')}>{t('octopusRouting')} →</button></p>
+        {feedbackAndSave}
+      </>}
+      <section role="tabpanel" id={`${instance}-routing-pane`} aria-labelledby={view ? undefined : `${instance}-routing-tab`} aria-label={view ? t('octopusRouting') : undefined} hidden={active!=='routing'}>
       {(host.status !== 'ready' || !host.writable || reviewerStatus) && <div className="dtr-host-notices">
         {host.status === 'loading' && <p role="status" className="dtr-muted">{t('loading')}</p>}
         {host.status === 'unavailable' && <p role="status" className="dtr-muted">{t('unavailable')}</p>}
@@ -526,8 +537,15 @@ export function apply(ctx: Context): void {
       </div>}
 
       {draft && <>
+        {view === 'routing' && <>
+          <LocalAgentsPanel savedAgents={host.value?.routing?.localAgents} view="routing" t={t} locale={locale} draft={draft} disabled={disabled} instance={instance}
+            onChange={localAgents => editor.edit({ ...draft, localAgents }, revision)} />
+          <section className="dtr-section"><h3>{t('quickDshPoolTitle')}</h3><p className="dtr-muted">{t('quickDshPoolScope')}</p>
+            {(draft.smart || draft.reviewed) && <CandidatePoolPanel t={t} catalog={catalogIndex} ready={catalogReady} busy={catalogBusy} onRetry={directory.retry} grants={grantSnapshot} selection={draft.candidatePool} disabled={disabled}
+              onChange={selection => { const {candidatePool: _pool, ...rest} = draft; editor.edit(selection === undefined ? rest : {...rest, candidatePool: selection}, revision); }}/>}</section>
+        </>}
         {catalogReady && <ProviderAvailability draft={draft} catalog={catalogIndex} reader={inventoryReader} t={t}/>}
-        <SmartControls
+        {!view && <SmartControls
           key={`${revision}:${savedReviewed?.reviewer.model??''}`}
           t={t} draft={draft} catalog={catalogIndex} catalogReady={catalogReady} catalogBusy={catalogBusy}
           formBlock={formBlock} reviewerInvalid={reviewerInvalid}
@@ -541,18 +559,18 @@ export function apply(ctx: Context): void {
             <summary>{t('sampleTask')}</summary>
             <TaskPreview {...evidenceProps} enabledCategories={BUILTIN_IDS.filter(id=>draft.builtins[id].enabled)}/>
           </details>}
-        </SmartControls>
+        </SmartControls>}
 
         {showFixedSection && <section className="dtr-section dtr-fixed-panel" aria-labelledby={`dtr-${instance}-fixed-title`}>
           <div className="dtr-section-head">
             <div className="dtr-inline">
-              <h3 id={`dtr-${instance}-fixed-title`}>{t('selectionFixed')}</h3>
+              <h3 id={`dtr-${instance}-fixed-title`}>{t(view === 'routing' ? 'quickBindings' : 'selectionFixed')}</h3>
               {activeFixedCount > 0 && <span className="dtr-pill dtr-pill-brand">{t('fixedCount', { count: activeFixedCount })}</span>}
             </div>
             <p className="dtr-muted">{t(smartActive ? 'fixedRulesCoexistHint' : 'fixedRulesOnlyHint')}</p>
           </div>
 
-          <fieldset disabled={disabled}><DelegationSettings t={t} id={`dtr-${instance}-behavior`} mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText} onMode={delegationMode=>editor.editBehavior({delegationMode},revision)} onToggleStrict={()=>editor.editBehavior({strict:!draft.behavior.strict},revision)}/></fieldset>
+          {!view && <fieldset disabled={disabled}><DelegationSettings t={t} id={`dtr-${instance}-behavior`} mode={draft.behavior.delegationMode} strict={draft.behavior.strict} summary={activeSummaryText} onMode={delegationMode=>editor.editBehavior({delegationMode},revision)} onToggleStrict={()=>editor.editBehavior({strict:!draft.behavior.strict},revision)}/></fieldset>}
 
           <section className="dtr-section dtr-routing-list" aria-labelledby={`dtr-${instance}-routing`}>
             <div className="dtr-section-subhead">
@@ -633,7 +651,7 @@ export function apply(ctx: Context): void {
                   key={groupId} t={t} locale={locale} groupId={groupId} entries={GROUP_ENTRIES[groupId]}
                   draftBuiltins={draft.builtins} instance={instance}
                   catalog={catalogIndex} catalogReady={catalogReady} catalogStatus={catalogStatus}
-                  defaultSummary={defaultSummary} disabled={disabled} smartActive={smartActive} issue={state.issue}
+                  defaultSummary={defaultSummary} disabled={disabled} smartActive={smartActive} compactDefaults={view === 'routing'} issue={state.issue}
                   registerField={registerField} onToggleEnabled={toggleBuiltin} onModel={chooseModel} onEffort={chooseEffort}
                 />)}
                 <CustomCategoryEditor
@@ -648,7 +666,11 @@ export function apply(ctx: Context): void {
           </section>
         </section>}
 
-        <details className="dtr-section dtr-card dtr-advanced"><summary>{t('advanced')}</summary>
+        {view === 'routing' && <>
+          <details className="dtr-section dtr-advanced"><summary>{t('quickSimulation')}</summary>{simulator}</details>
+          <details className="dtr-section dtr-advanced"><summary>{t('quickAtlas')}</summary><CapabilityAtlas t={t} catalog={catalogIndex} ready={catalogReady}/></details>
+        </>}
+        <details className="dtr-section dtr-card dtr-advanced"><summary>{t(view ? 'quickAdvanced' : 'advanced')}</summary>
           <div className="dtr-advanced-body">
             {!showFixedSection && <>
               <fieldset className="dtr-category-choices" disabled={disabled}><legend>{t('categoryControls')}</legend><p className="dtr-muted">{locale==='zh'?'两种选模方式共用。沿用现有类别即可，不必为智能选模重新勾选。':'Both modes share these categories. There is no need to select them again for smart routing.'}</p><div className="dtr-inline">{BUILTIN_LIST.map(b=><label className="dtr-check dtr-check-line" key={b.id}><input type="checkbox" checked={draft.builtins[b.id].enabled} onChange={e=>toggleBuiltin(b.id,e.currentTarget.checked)}/><span>{b[locale].name}</span></label>)}</div></fieldset>
@@ -657,7 +679,11 @@ export function apply(ctx: Context): void {
             <div className="dtr-inline">
               <button type="button" disabled={catalogBusy} onClick={directory.retry}>{t('checkAgain')}</button>
             </div>
-            {showFixedSection && <div className="dtr-toggle-row">
+            {view === 'routing' && <div className="dtr-toggle-row">
+              <div><strong id={`dtr-${instance}-strict`}>{t('enforceRouting')}</strong><p className="dtr-muted">{t('enforceHint')}</p></div>
+              <button type="button" role="switch" aria-checked={draft.behavior.strict} aria-labelledby={`dtr-${instance}-strict`} className="dtr-switch" disabled={disabled} onClick={() => editor.editBehavior({ strict: !draft.behavior.strict }, revision)} />
+            </div>}
+            {(showFixedSection || view === 'routing') && <div className="dtr-toggle-row">
               <div>
                 <strong id={`dtr-${instance}-guidance`}>{t('guidanceToggle')}</strong>
                 <p id={`dtr-${instance}-guidance-hint`} className="dtr-muted">{t('guidanceHint')}</p>
@@ -677,7 +703,7 @@ export function apply(ctx: Context): void {
         </details>
       </>}
 
-        {tab==='routing' && feedbackAndSave}
+        {active==='routing' && feedbackAndSave}
       </section>
     </div>;
   }
@@ -688,9 +714,8 @@ export function apply(ctx: Context): void {
   function WorkbenchSurface({ launcher = false }: { launcher?: boolean }) {
     const snapshot = React.useSyncExternalStore(subscribeForm, readForm, readForm);
     const config = React.useMemo(() => routingFormConfig(snapshot.value ?? {}), [snapshot.value]);
-    const editor = launcher ? <Editor t={t}/> : <Editor t={t} view="routing"/>;
-    return launcher ? <WorkbenchLauncher config={config} t={t} editor={editor}/> :
-      <OctopusWorkbench config={config} t={t} editor={editor} agentsEditor={<Editor t={t} view="agents"/>}/>;
+    return launcher ? <WorkbenchLauncher config={config} t={t} editor={<Editor t={t}/>}/> :
+      <OctopusWorkbench config={config} t={t} renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator}/>}/>;
   }
   if (hasLayout) {
     ctx.effect(() => bindOctopusLayout(layout!), 'octopus: navigation');

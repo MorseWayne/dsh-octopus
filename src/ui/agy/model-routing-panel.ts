@@ -182,7 +182,7 @@ export function renderRoutingEditor(props: ModelRoutingPanelProps, state: Editor
         h('button', { className: btn, type: 'button', onClick: addRule }, '+ 添加规则')),
       form.error ? h('p', { role: 'alert', className: 'agy-acp-caption', style: { color: theme.stateError } }, form.error) : null,
     ),
-    h('div', { className: 'agy-acp-sticky-bar' },
+    h('div', { className: `agy-acp-sticky-bar${dirty || !validation.ok || form.error ? ' is-active' : ''}` },
       h('span', { role: 'status', className: 'agy-acp-caption' }, !validation.ok ? validation.error : feedback || (dirty ? '有未保存的分配规则。' : '没有未保存的修改。')),
       h('div', { className: 'agy-acp-route-controls' },
         compactModelAccountRouting(draft) ? h('button', { type: 'button', className: btn, disabled: saving, onClick: () => dispatch({ type: 'draft', draft: {} }) }, '清空全部规则') : null,

@@ -158,7 +158,7 @@ function useAgyAcpStatus(): StatusView {
 
 /** Embedded accounts and runtime settings console. */
 export function AgyAcpSettingsSection(): React.ReactNode {
-  return h(SettingsView, { ...useAgyAcpStatus(), initialPanel: 'config' })
+  return h(SettingsView, { ...useAgyAcpStatus(), initialPanel: 'accounts' })
 }
 
 type Panel = 'sessions' | 'accounts' | 'config'

@@ -13,16 +13,19 @@ import { backToChat, openWorkbench, workbenchNavigation } from './octopus-naviga
 import { AgyAcpSettingsSection } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import type { Translate } from './settings-copy.ts';
+import { executionLabel, phaseLabel } from './octopus-labels.ts';
+import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
 
-const tabOrder = ['tasks', 'agents', 'routing'] as const;
+const tabOrder = ['tasks', 'basics', 'agents', 'routing'] as const;
 const launchLabels = {
   tasks: 'octopusLaunchTasks',
+  basics: 'octopusLaunchBasics',
   agents: 'octopusLaunchAgents',
   routing: 'octopusLaunchRouting',
 } as const;
 const filterLabels = { all: 'octopusAll', live: 'octopusLive', changes: 'octopusPending' } as const;
-const tabs = { tasks: 'octopusTasks', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
+const tabs = { tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
 type Props = { t: Translate; config: RoutingConfig; editor: React.ReactNode };
 function useAdapters(config: RoutingConfig) {
   const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(config.localAgents)));
@@ -78,7 +81,7 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
       <h2>{t('title')}</h2>
       <p>
         {config.reviewed ? t('legacyMode') : config.smart ? t('octopusSmart') : t('octopusFixed')} ·{' '}
-        {effectiveLocalAgentsConfig(config.localAgents).priority}
+        {t(effectiveLocalAgentsConfig(config.localAgents).priority === 'local-first' ? 'localAgentsPriorityLocal' : 'localAgentsPriorityDsh')}
       </p>
       <p>
         {adapters.error ??
@@ -92,8 +95,8 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
         {runs.error ?? t('octopusActive', { count: runs.runs.filter((r) => isLocalAgentRunLive(r.phase)).length })}
       </p>
       <nav>
-        {tabOrder.map((tab) => (
-          <button key={tab} onClick={() => openWorkbench(tab)}>
+        {tabOrder.map((tab, index) => (
+          <button key={tab} className={index === 0 ? 'oct-primary' : undefined} onClick={() => openWorkbench(tab)}>
             {t(launchLabels[tab])}
           </button>
         ))}
@@ -170,7 +173,7 @@ function TaskForm({
       <label>
         {t('octopusExecutor')}
         <select name="agent" value={agent} onChange={(e) => setAgent(e.target.value)}>
-          <option value="">Auto</option>
+          <option value="">{t('octopusAuto')}</option>
           {agents.map((a) => (
             <option key={a.id} value={a.id}>
               {a.label}
@@ -181,7 +184,7 @@ function TaskForm({
       <label>
         {t('octopusAccount')}
         <select name="accountId" key={agent}>
-          <option value="">Auto</option>
+          <option value="">{t('octopusAuto')}</option>
           {accounts.map((a) => (
             <option key={a}>{a}</option>
           ))}
@@ -221,15 +224,15 @@ function TaskForm({
             <label>
               {t('octopusDepth')}
               <select name="depth">
-                <option>routine</option>
-                <option>complex</option>
+                <option value="routine">{t('octopusRoutine')}</option>
+                <option value="complex">{t('octopusComplex')}</option>
               </select>
             </label>
             <label>
               {t('octopusWorkload')}
               <select name="workload">
-                {['repository-code', 'general', 'terminal', 'visual', 'prose'].map((w) => (
-                  <option key={w}>{w}</option>
+                {(['repository-code', 'general', 'terminal', 'visual', 'prose'] as const).map((w, i) => (
+                  <option key={w} value={w}>{t((['octopusWorkCode', 'octopusWorkGeneral', 'octopusWorkTerminal', 'octopusWorkVisual', 'octopusWorkProse'] as const)[i]!)}</option>
                 ))}
               </select>
             </label>
@@ -248,18 +251,18 @@ function TaskForm({
             {pins}
             <label>
               {t('localAgentsFactModel')}
-              <input name="model" placeholder="Auto" />
+              <input name="model" placeholder={t('octopusAuto')} />
             </label>
             <label>
               {t('octopusEffort')}
-              <input name="effort" placeholder="Auto" />
+              <input name="effort" placeholder={t('octopusAuto')} />
             </label>
             <label>
               {t('localAgentsFactMode')}
               <select name="writeMode">
                 <option value="">{t('octopusDefaultWrite')}</option>
                 {['worktree', 'read-only', 'workspace-write'].map((w) => (
-                  <option key={w}>{w}</option>
+                  <option key={w} value={w}>{executionLabel(w, t)}</option>
                 ))}
               </select>
             </label>
@@ -268,7 +271,7 @@ function TaskForm({
               <select name="approvalPolicy">
                 <option value="">{t('octopusDefault')}</option>
                 {['auto', 'review', 'file-only'].map((p) => (
-                  <option key={p}>{p}</option>
+                  <option key={p} value={p}>{executionLabel(p, t)}</option>
                 ))}
               </select>
             </label>
@@ -290,9 +293,9 @@ function TaskForm({
               .filter(Boolean)
               .join(' · ')}
           </strong>
-          <p>{selection.explanation.summary}</p>
+          <p>{executionLabel(selection.explanation.summary, t)}</p>
           <p>
-            {selection.writeBoundary} · {selection.approvalPolicy}
+            {executionLabel(selection.writeBoundary, t)} · {executionLabel(selection.approvalPolicy, t)}
           </p>
           {selection.explanation.excluded.length > 0 && (
             <ul>
@@ -307,7 +310,7 @@ function TaskForm({
   );
 }
 
-export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { agentsEditor: React.ReactNode }) {
+export function OctopusWorkbench({ t, config, renderEditor }: Omit<Props, 'editor'> & { renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode }) {
   const { activeTab, selectedRunId } = React.useSyncExternalStore(
     workbenchNavigation.subscribe,
     workbenchNavigation.snapshot,
@@ -316,6 +319,10 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
   const list = useLocalAgentRuns();
   const adapters = useAdapters(config);
   const [filter, setFilter] = React.useState('all');
+  const [newTaskOpen, setNewTaskOpen] = React.useState(false);
+  const [agentsVisited, setAgentsVisited] = React.useState(activeTab === 'agents');
+  React.useEffect(() => { if (activeTab === 'agents') setAgentsVisited(true); }, [activeTab]);
+  const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(r => r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)).length };
   const runs = list.runs.filter(
     (r) =>
       filter === 'all' ||
@@ -331,9 +338,7 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
         <h1>
           <OctopusIcon /> {t('octopusWorkbenchTitle')}
         </h1>
-        <button onClick={backToChat}>{t('octopusBack')}</button>
-      </header>
-      <nav className="oct-tabs">
+        <nav className="oct-tabs" aria-label={t('octopusNavLabel')}>
         {tabOrder.map((tab) => (
           <button
             key={tab}
@@ -343,19 +348,19 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
             {t(tabs[tab])}
           </button>
         ))}
-      </nav>
+        </nav>
+        <button className="oct-back" onClick={backToChat}>{t('octopusBack')}</button>
+      </header>
       {activeTab === 'tasks' ? (
         <div className="oct-tasks">
           <aside className="oct-rail">
-            <details open>
-              <summary>{t('octopusNew')}</summary>
-              <TaskForm config={config} agents={adapters.agents ?? []} t={t} />
-            </details>
+            <button className="oct-new oct-primary" type="button" aria-expanded={newTaskOpen} onClick={() => setNewTaskOpen(value => !value)}>+ {t('octopusNew')}</button>
+            {newTaskOpen && <TaskForm config={config} agents={adapters.agents ?? []} t={t} />}
             <h3>{t('octopusParallel')}</h3>
             <div className="oct-filters">
               {(['all', 'live', 'changes'] as const).map((key) => (
                 <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
-                  {t(filterLabels[key])}
+                  {t(filterLabels[key])} <span>{counts[key]}</span>
                 </button>
               ))}
             </div>
@@ -368,13 +373,12 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
                 aria-pressed={run.runId === selected}
                 onClick={() => openWorkbench('tasks', run.runId)}
               >
-                <small data-live={isLocalAgentRunLive(run.phase)}>● {run.phase}</small>
+                <small className="oct-phase" data-phase={run.phase}><span aria-hidden="true" />{phaseLabel(run.phase, t)}</small>
                 <strong>{run.description}</strong>
-                <span>{[run.agentLabel, run.model, run.accountId].filter(Boolean).join(' · ')}</span>
+                <span>{[run.agentLabel, run.model].filter(Boolean).join(' · ')}</span>
                 <small>
-                  {[run.evidence?.writeBoundary, run.evidence?.approvalPolicy].filter(Boolean).join(' · ')}
+                  {executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : undefined), t)}
                 </small>
-                {run.worktree && <code>{run.worktree.branch}</code>}
               </button>
             ))}
           </aside>
@@ -384,23 +388,13 @@ export function OctopusWorkbench({ t, config, editor, agentsEditor }: Props & { 
             <p className="oct-empty">{t('octopusEmpty')}</p>
           )}
         </div>
-      ) : (
-        <div className="oct-page" key={activeTab}>
-          {activeTab === 'agents' ? (
-            <>
-              {agentsEditor}
-              <h2>Antigravity ACP</h2>
-              <AgyAcpSettingsSection />
-            </>
-          ) : (
-            <>
-              <h2>{t('octopusSandbox')}</h2>
-              <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />
-              {editor}
-            </>
-          )}
+      ) : null}
+      <div className="oct-page" hidden={activeTab === 'tasks'}>
+        <div className="oct-page-inner">
+          {renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}
+          {agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}
         </div>
-      )}
+      </div>
     </main>
   );
 }

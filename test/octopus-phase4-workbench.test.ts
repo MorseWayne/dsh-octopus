@@ -348,6 +348,8 @@ test('shipped client registers native slots, navigates the global layout and ret
     const cleanup: Array<() => void> = [];
     const requests: Array<{ url: string; body: unknown }> = [];
     let submit: (event: unknown) => Promise<void>;
+    let taskForm: React.ComponentType<any>;
+    let taskFormProps: Record<string, unknown>;
     let copy: Record<string, string> = {};
     const t = (key: string) => copy[key] ?? key;
     const form = {
@@ -390,6 +392,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     const jsx = require('react/jsx-runtime');
     const capture = (render: typeof jsx.jsx) => (type: unknown, props: any, key: unknown) => {
       if (type === 'form') submit = props.onSubmit;
+      if (typeof type === 'function' && props?.simulator && props?.config && props?.agents) { taskForm = type as React.ComponentType<any>; taskFormProps = props; }
       if (type === 'button' && typeof props.children === 'string') buttons.set(props.children, props.onClick);
       return render(type, props, key);
     };
@@ -434,28 +437,39 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.ok(slots.has('sidebar.panellist/octopus'));
       assert.ok(slots.has('sidebar.panellist.trailing/octopus'));
       assert.match(renderToStaticMarkup(React.createElement(section, { t })), /DSH Octopus/);
-      buttons.get('Open routing console')!();
-      assert.deepEqual(panels, ['octopus']);
+      for (const label of ['Workbench', 'Quick setup', 'Agents & accounts', 'Advanced routing']) {
+        assert.ok(buttons.has(label), `launcher includes ${label}`);
+      }
+      buttons.get('Workbench')!();
       const main = slots.get('main/octopus')!;
-      assert.match(renderToStaticMarkup(React.createElement(main, { t })), /Dry-run route simulator/);
-      const formEvent = (fields: Record<string, string>) => ({
-        preventDefault() {},
-        currentTarget: { fields: Object.entries(fields), reset() {} },
-      });
+      const tasksMarkup = renderToStaticMarkup(React.createElement(main, { t }));
+      assert.match(tasksMarkup, /DSH Octopus/);
+      assert.match(tasksMarkup, /aria-expanded="false"[^>]*>\+ New task/);
+      assert.doesNotMatch(tasksMarkup, /name="prompt"/);
+      assert.match(tasksMarkup, /Ready to merge/);
+      for (const label of ['Quick setup', 'Agents & accounts', 'Advanced routing']) {
+        buttons.get(label)!();
+        const markup = renderToStaticMarkup(React.createElement(main, { t }));
+        assert.match(markup, new RegExp(label.replace('&', '&amp;')));
+        assert.doesNotMatch(markup, /name="prompt"/);
+      }
+      const formEvent = (fields: Record<string, string>) => ({ preventDefault() {}, currentTarget: { fields: Object.entries(fields), reset() {} } });
+      const simulation = renderToStaticMarkup(React.createElement(taskForm!, taskFormProps!));
+      assert.match(simulation, /Routine task/);
+      assert.match(simulation, /Repository development/);
       await submit!(formEvent({ category: 'deep', depth: 'complex', resume: 'on', accountId: 'fixture' }));
       assert.deepEqual(requests.pop(), {
         url: 'http://fixture.local/dsh/api/octopus/routing/preview',
         body: { category: 'deep', depth: 'complex', requiresResume: true, accountId: 'fixture' },
       });
-      buttons.get('Tasks & changes')!();
-      assert.match(renderToStaticMarkup(React.createElement(main, { t })), /New task/);
+      renderToStaticMarkup(React.createElement(taskForm!, { ...taskFormProps!, simulator: false }));
       await submit!(formEvent({ prompt: 'write a test', category: 'deep', writeMode: 'worktree' }));
       assert.deepEqual(requests.pop(), {
         url: 'http://fixture.local/dsh/api/octopus/runs/start',
         body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree' },
       });
       buttons.get('Back to chat')!();
-      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', null]);
+      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
     } else assert.equal(section, slots.get('plugins.bundle.config/dsh-team-router'));
     for (const dispose of cleanup.reverse()) dispose?.();
   }

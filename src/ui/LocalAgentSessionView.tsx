@@ -1,3 +1,5 @@
+import { BUILTINS, isBuiltinId } from '../core/categories.ts';
+import { executionLabel, phaseLabel } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
@@ -925,6 +927,8 @@ function WorktreePanel({
   onDiffLoaded: (diff: LocalAgentDiffResponse | null) => void;
 }) {
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
+  const [fileQuery, setFileQuery] = React.useState('');
+  const [flatFiles, setFlatFiles] = React.useState(false);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const [confirmAction, setConfirmAction] = React.useState<'merge' | 'discard' | null>(null);
   const [mergeStrategy, setMergeStrategy] = React.useState<LocalAgentWorktreeMergeStrategy>('merge');
@@ -1278,37 +1282,40 @@ function WorktreePanel({
             </div>
           )}
 
-          {diffData.files.length > 0 && (
-            <div className="dtr-sv-diff-files">
-              {diffData.files.length > 1 && (
-                <button
-                  type="button"
-                  className="dtr-sv-diff-file-chip"
-                  data-active={selectedFile === null ? '1' : '0'}
-                  onClick={() => onSelectedFileChange(null)}
-                >
-                  {t('localAgentsDiffAllFiles')} ({diffData.files.length})
-                </button>
-              )}
-              {diffData.files.map(file => {
-                const noteCount = annotations.filter(a => a.file === file.path).length;
-                return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    className="dtr-sv-diff-file-chip"
-                    data-active={selectedFile === file.path ? '1' : '0'}
-                    onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}
-                  >
-                    <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
-                    {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
-                    {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
-                    {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {diffData.files.length > 0 && (() => {
+            const files = diffData.files.filter(file => file.path.toLocaleLowerCase().includes(fileQuery.trim().toLocaleLowerCase()));
+            const groups = new Map<string, typeof files>();
+            for (const file of files) {
+              const slash = file.path.lastIndexOf('/');
+              const folder = slash < 0 ? (t('language') === 'zh' ? '根目录' : 'Root') : file.path.slice(0, slash);
+              groups.set(folder, [...(groups.get(folder) ?? []), file]);
+            }
+            const fileButton = (file: typeof files[number], compactName = false) => {
+              const noteCount = annotations.filter(a => a.file === file.path).length;
+              const slash = file.path.lastIndexOf('/');
+              const label = compactName && slash >= 0 ? file.path.slice(slash + 1) : file.path;
+              return <button key={file.path} type="button" className="dtr-sv-diff-file-chip" title={file.path}
+                data-active={selectedFile === file.path ? '1' : '0'}
+                onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}>
+                <strong>[{file.status[0]?.toUpperCase()}]</strong> {label}{' '}
+                {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
+                {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+                {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
+              </button>;
+            };
+            return <div className="dtr-sv-file-browser">
+              <input type="search" value={fileQuery} onChange={e => setFileQuery(e.currentTarget.value)} placeholder={t('octopusSearchFiles')} aria-label={t('octopusSearchFiles')} />
+              <div className="dtr-sv-file-controls">
+                <button type="button" className="dtr-sv-btn" onClick={() => onSelectedFileChange(null)}>{t('localAgentsDiffAllFiles')} ({diffData.files.length})</button>
+                {diffData.files.length > 6 && <button type="button" className="dtr-sv-btn" aria-pressed={flatFiles} onClick={() => setFlatFiles(value => !value)}>{t(flatFiles ? 'octopusGroupedFiles' : 'octopusFlatFiles')}</button>}
+              </div>
+              <div className="dtr-sv-diff-files">
+                {diffData.files.length <= 6 || flatFiles ? files.map(file => fileButton(file, false)) : [...groups].map(([folder, items]) =>
+                  <details key={folder} open={fileQuery ? true : undefined}><summary>{folder} <span>({items.length})</span></summary>{items.map(file => fileButton(file, true))}</details>)}
+                {!files.length && <span>{t('octopusNoFiles')}</span>}
+              </div>
+            </div>;
+          })()}
 
           {visibleFiles.length > 0 ? (
             <div className="dtr-sv-diff-code">
@@ -1715,9 +1722,9 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
           </div>
         </div>
         <div className="dtr-sv-meta">
-          <span className="dtr-sv-pill">{agentName}</span>
+          <span>{phaseLabel(run.phase, t)} · {agentName}</span>
           {modelSpec && <span className="dtr-sv-pill">{modelSpec}</span>}
-          <span className="dtr-sv-pill">{run.category}</span>
+          <span className="dtr-sv-pill">{isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category}</span>
           <span className="dtr-sv-pill">
             {run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
           </span>
@@ -1725,13 +1732,17 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
           <span>{formatRunDuration(elapsedMs)}</span>
           {tokens && <span>{tokens}</span>}
           {run.accountId && <span className="dtr-sv-pill">{run.accountId}</span>}
-          {run.evidence?.approvalPolicy && <span className="dtr-sv-pill">{run.evidence.approvalPolicy}</span>}
+          {run.evidence?.approvalPolicy && <span>{executionLabel(run.evidence.approvalPolicy, t)}</span>}
           {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId)}>{t('octopusJump')}</button>}
-          {!workbench && run.routeSummary && <span>{run.routeSummary}</span>}
+          {!workbench && run.routeSummary && <span>{executionLabel(run.routeSummary, t)}</span>}
           {run.review?.status === 'reviewed' && (
             <span>✓ {reviewVerdict}{run.review.reviewer ? ` (${run.review.reviewer})` : ''}</span>
           )}
         </div>
+        {workbench && <details className="dtr-sv-evidence"><summary>{t('octopusEvidence')}</summary>
+          {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
+          <p>{[run.evidence?.writeBoundary, run.evidence?.approvalPolicy, run.evidence?.continuationMode ?? run.continuationMode, run.evidence?.resumedVia].filter(Boolean).map(value => executionLabel(value, t)).join(' · ')}{run.evidence?.changedFiles && ` · ${t('octopusFileCount', { count: run.evidence.changedFiles.length })}`}</p>
+        </details>}
       </div>
 
       {handoffOpen && !live && (
@@ -1868,7 +1879,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
             </div>
           )}
 
-          {!live && run.worktree?.status === 'active' && worktreeDiff?.hasChanges && (
+          {!workbench && !live && run.worktree?.status === 'active' && worktreeDiff?.hasChanges && (
             <div className="dtr-sv-changes-card">
               <div className="dtr-sv-changes-head">
                 <span className="dtr-sv-wt-stats">
@@ -2092,11 +2103,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false }: { runId:
     </div>
   );
   return workbench ? <div className="oct-session">
-    <section className="oct-control"><header><h3>{t('octopusEvidence')}</h3>
-      {run.routeSummary && <p>{run.routeSummary}</p>}
-      <p>{[run.accountId, run.evidence?.writeBoundary, run.evidence?.approvalPolicy, run.evidence?.continuationMode ?? run.continuationMode,
-        run.evidence?.resumedVia, run.evidence?.changedFiles && t('octopusFileCount', { count: run.evidence.changedFiles.length })].filter(Boolean).join(' · ')}</p>
-    </header>{session}</section>
+    <section className="oct-control">{session}</section>
     <aside className="oct-inspector"><h3>{t('octopusChanges')}</h3>{inspector}</aside>
   </div> : session;
 }

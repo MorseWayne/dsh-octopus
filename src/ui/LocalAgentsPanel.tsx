@@ -22,6 +22,8 @@ import {
 import { Icon } from './ModelPicker.tsx';
 import { HostCapabilitiesSection } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
+import { executionLabel } from './octopus-labels.ts';
+import { openWorkbench } from './octopus-navigation.ts';
 import { localStatusView } from './local-agent-status.ts';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
@@ -34,16 +36,10 @@ interface LocalAgentsPanelProps {
   disabled: boolean;
   instance: string;
   onChange: (next: LocalAgentsConfig) => void;
+  view?: 'basics' | 'agents' | 'routing' | 'all';
 }
 
-const PREFERENCE_COPY = {
-  balanced: 'smartPrefBalancedShort',
-  quality: 'smartPrefQualityShort',
-  speed: 'smartPrefSpeedShort',
-  cost: 'smartPrefCostShort',
-} as const;
-
-export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, instance, onChange }: LocalAgentsPanelProps): React.ReactNode {
+export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, instance, onChange, view = 'all' }: LocalAgentsPanelProps): React.ReactNode {
   const localCfg = React.useMemo(() => effectiveLocalAgentsConfig(draft.localAgents), [draft.localAgents]);
   const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
   const {agents:statuses, checkedAt, busy, error:probeError} = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -97,9 +93,6 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
   }, [localCfg.exceptions]);
 
-  const sharedPref = draft.reviewed?.priority ?? draft.preference ?? 'balanced';
-  const sharedReviewer = draft.smart?.reviewer ?? draft.reviewed?.reviewer;
-  const reviewerLabel = sharedReviewer ? sharedReviewer.model : t('localAgentsNoReviewer');
 
   const update = (patch: Partial<LocalAgentsConfig>) => {
     onChange({ ...localCfg, ...patch });
@@ -115,6 +108,18 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     if (next !== writePolicy || localCfg.writePolicy !== next) {
       update({ writePolicy: next, allowWrite: next === 'workspace-write' });
     }
+  };
+
+  const radioKeys = <T extends string,>(event: React.KeyboardEvent<HTMLDivElement>, options: readonly T[], current: T, choose: (value: T) => void) => {
+    const direction = getComputedStyle(event.currentTarget).direction;
+    const step = event.key === 'ArrowDown' || event.key === (direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight') ? 1
+      : event.key === 'ArrowUp' || event.key === (direction === 'rtl' ? 'ArrowRight' : 'ArrowLeft') ? -1 : 0;
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
+      : step ? (options.indexOf(current) + step + options.length) % options.length : -1;
+    if (index < 0) return;
+    event.preventDefault();
+    choose(options[index]!);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
   };
 
   const toggleAgent = (id: LocalAgentId) => {
@@ -177,17 +182,23 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     {draft.reviewed && <p className="dtr-warning" role="status">{t('localAgentsStrictBlocked')}</p>}
     {probeError && <p className="dtr-muted dtr-warning" role="status">{t('localAgentsProbeUnavailable', { error: probeError })}</p>}
 
-    {/* 1. Priority switch: DSH subagents first vs Local CLI agents first */}
-    <fieldset disabled={disabled}>
+    {view === 'basics' && <div className="dtr-readiness" role="status">
+      <span><i className="dtr-status-dot" data-active={statuses?.some(a => a.available && entryFor(a.id).enabled) ? 'true' : 'warn'} />{statuses ? t('quickReady', { count: statuses.filter(a => a.available && entryFor(a.id).enabled).length }) : t('localAgentsRefreshing')}</span>
+      <span>{t(writePolicy === 'worktree' ? 'localAgentsWritePolicyWorktree' : writePolicy === 'read-only' ? 'localAgentsWritePolicyReadOnly' : 'localAgentsWritePolicyDirect')}</span>
+      <span>{t(draft.behavior.delegationMode === 'orchestrator' ? 'delegationOrchestrator' : draft.behavior.delegationMode === 'specialist-first' ? 'delegationSpecialistFirst' : 'delegationPassive')}</span>
+      <span><i className="dtr-status-dot" data-active={draft.smart ? 'true' : 'false'} />{t(draft.smart ? 'octopusSmartOn' : 'octopusSmartOff')}</span>
+    </div>}
+    {/* Priority and write safety */}
+    {(view === 'basics' || view === 'all') && <fieldset disabled={disabled}>
       <section className="dtr-section" style={{ marginBlockStart: 0 }} aria-labelledby={`${instance}-local-priority`}>
         <h3 id={`${instance}-local-priority`}>{t('localAgentsPriorityLabel')}</h3>
-        <div role="radiogroup" aria-labelledby={`${instance}-local-priority`} className="dtr-local-priority-grid">
+        <div role="radiogroup" aria-labelledby={`${instance}-local-priority`} className="dtr-local-priority-grid" onKeyDown={e => radioKeys(e, ['local-first', 'dsh-first'] as const, localCfg.priority, setPriority)}>
           {([
-            { id: 'dsh-first', title: t('localAgentsPriorityDsh'), note: t('localAgentsPriorityDshHint') },
             { id: 'local-first', title: t('localAgentsPriorityLocal'), note: t('localAgentsPriorityLocalHint') },
+            { id: 'dsh-first', title: t('localAgentsPriorityDsh'), note: t('localAgentsPriorityDshHint') },
           ] as const).map(opt => {
             const active = localCfg.priority === opt.id;
-            return <button key={opt.id} type="button" role="radio" aria-checked={active} className="dtr-mode"
+            return <button key={opt.id} type="button" role="radio" aria-checked={active} tabIndex={active ? 0 : -1} className="dtr-mode"
               onClick={() => setPriority(opt.id)}>
               <span className="dtr-mode-title">{opt.title}</span>
               {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
@@ -195,23 +206,32 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
             </button>;
           })}
         </div>
-        <p className="dtr-summary-bar" role="status">
-          <Icon name="info" />
-          <span>{t('localAgentsSharedHint', { preference: t(PREFERENCE_COPY[sharedPref]), reviewer: reviewerLabel })}</span>
-        </p>
+        {view === 'basics' && <div className="dtr-quick-agents">
+          {(['codex', 'agy'] as const).map(id => {
+            const status = statusById.get(id);
+            const enabled = entryFor(id).enabled;
+            return <div key={id} className="dtr-quick-agent">
+              <i className="dtr-status-dot" data-active={enabled && status?.available ? 'true' : 'false'} />
+              <strong>{formatLocalAgentLabel(id, status?.label)}</strong>
+              <span className="dtr-muted">{t(!enabled ? 'localAgentsStatusDisabled' : status?.available ? 'localAgentsStatusReady' : busy ? 'localAgentsStatusLoading' : 'localAgentsUnconfirmed')}</span>
+              <button type="button" role="switch" aria-label={t('localAgentsEnableToggle', { agent: formatLocalAgentLabel(id, status?.label) })} aria-checked={enabled} className="dtr-switch dtr-switch-sm" disabled={disabled} onClick={() => toggleAgent(id)} />
+            </div>;
+          })}
+          <button type="button" className="dtr-link" onClick={() => openWorkbench('agents')}>{t('quickManage')} →</button>
+        </div>}
       </section>
 
       {/* 1b. File write policy: read-only / isolated worktree / direct workspace write */}
       <section className="dtr-section" aria-labelledby={`${instance}-local-write-policy`}>
         <h3 id={`${instance}-local-write-policy`}>{t('localAgentsWritePolicyLabel')}</h3>
-        <div role="radiogroup" aria-labelledby={`${instance}-local-write-policy`} className="dtr-local-write-grid">
+        <div role="radiogroup" aria-labelledby={`${instance}-local-write-policy`} className="dtr-local-write-grid" onKeyDown={e => radioKeys(e, ['worktree', 'read-only', 'workspace-write'] as const, writePolicy, setWritePolicy)}>
           {([
-            { id: 'read-only', title: t('localAgentsWritePolicyReadOnly'), note: t('localAgentsWritePolicyReadOnlyHint') },
             { id: 'worktree', title: t('localAgentsWritePolicyWorktree'), note: t('localAgentsWritePolicyWorktreeHint') },
+            { id: 'read-only', title: t('localAgentsWritePolicyReadOnly'), note: t('localAgentsWritePolicyReadOnlyHint') },
             { id: 'workspace-write', title: t('localAgentsWritePolicyDirect'), note: t('localAgentsWritePolicyDirectHint') },
           ] as const).map(opt => {
             const active = writePolicy === opt.id;
-            return <button key={opt.id} type="button" role="radio" aria-checked={active} className="dtr-mode"
+            return <button key={opt.id} type="button" role="radio" aria-checked={active} tabIndex={active ? 0 : -1} className="dtr-mode"
               onClick={() => setWritePolicy(opt.id)}>
               <span className="dtr-mode-title">{opt.title}</span>
               {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
@@ -220,10 +240,10 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           })}
         </div>
       </section>
-    </fieldset>
+    </fieldset>}
 
-    {/* 2. Local CLI agent status cards */}
-    <section className="dtr-section" aria-labelledby={`${instance}-local-cards`}>
+    {/* Local agent status cards */}
+    {(view === 'agents' || view === 'all') && <section className="dtr-section" aria-labelledby={`${instance}-local-cards`}>
       <div className="dtr-local-cards-head">
         <h3 id={`${instance}-local-cards`}>{t('localAgentsTitle')}</h3>
         {checkedAt !== undefined && <small>{t('localAgentsCheckedAt', {time:new Date(checkedAt).toLocaleString(locale)})}</small>}
@@ -282,14 +302,14 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
             </div>
             {status?.manifest && <div className="dtr-local-card-meta">
               {[status.manifest.supportsStrictReadOnly && t('octopusStrictCapability'),
-                status.manifest.supportsWorktreeConfinement && 'Worktree',
+                status.manifest.supportsWorktreeConfinement && executionLabel('worktree', t),
                 status.manifest.supportsNativeResume && t('octopusResumeCapability'),
-                status.manifest.supportsLiveSteer && 'Steer',
+                status.manifest.supportsLiveSteer && t('octopusLiveSteer'),
                 status.manifest.supportsMcpBridge.length > 0 && 'MCP ' + status.manifest.supportsMcpBridge.join('/')].filter(Boolean).join(' · ')}
             </div>}
             {status?.accounts?.map(account => <div className="dtr-local-card-meta" key={account.accountId}>
               <strong>{account.label ?? account.accountId}</strong>
-              {account.signedIn ? account.quotaState ?? 'unknown' : t('localAgentsSignedOut')}
+              {account.signedIn ? (account.quotaState === 'ok' ? t('localAgentsStatusReady') : account.quotaState === 'exhausted' ? t('localAgentsQuotaExhausted') : t('octopusUnknown')) : t('localAgentsSignedOut')}
             </div>)}
             <div className="dtr-local-card-meta">
               {status?.available ? (
@@ -310,16 +330,6 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
                   : t('localAgentsStrategyAuto')}
               </span>
             </div>
-            {id === 'agy' && <div className="dtr-local-fast dtr-local-card-head">
-              <div className="dtr-stack">
-                <strong id={`${instance}-agy-review`}>{t('agyPermissionReview')}</strong>
-                <span className="dtr-text-warn">{t('agyReviewUnavailable')}</span>
-                <span className="dtr-muted" id={`${instance}-agy-review-info`}>{t('agyReviewData')}</span>
-              </div>
-              <button type="button" role="switch" aria-labelledby={`${instance}-agy-review`} aria-describedby={`${instance}-agy-review-info`}
-                aria-checked={localCfg.agyPermissionReview === true} disabled={disabled} className="dtr-switch dtr-switch-sm"
-                onClick={() => update({ agyPermissionReview: localCfg.agyPermissionReview !== true })} />
-            </div>}
             {id === 'codex' && <div className="dtr-local-fast dtr-local-card-head">
               <div className="dtr-stack">
                 <strong id={`${instance}-fast-mode`}>{t('localAgentsFastMode')}</strong>
@@ -335,10 +345,10 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           </article>;
         })}
       </div>
-    </section>
+    </section>}
 
-    {/* 3. Incremental model exception rules */}
-    <fieldset disabled={disabled}>
+    {/* Incremental model exception rules */}
+    {(view === 'routing' || view === 'all') && <fieldset disabled={disabled}>
       <section className="dtr-section" aria-labelledby={`${instance}-local-exceptions`}>
         <div className="dtr-local-cards-head">
           <div className="dtr-stack">
@@ -435,24 +445,16 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           </div>
         )}
       </section>
-    </fieldset>
+    </fieldset>}
 
+    {(view === 'agents' || view === 'all') && <>
     <HostCapabilitiesSection config={localCfg.hostCapabilities} disabled={disabled} t={t} locale={locale}
       onChange={hostCapabilities => update({ hostCapabilities })} />
 
     {/* 4. Collapsible advanced settings */}
     <details className="dtr-section dtr-card dtr-advanced">
       <summary>
-        {t('localAgentsAdvancedSummary', {
-          writeState: t(
-            writePolicy === 'workspace-write'
-              ? 'localAgentsWriteOn'
-              : writePolicy === 'worktree'
-                ? 'localAgentsWriteWorktree'
-                : 'localAgentsWriteOff',
-          ),
-          timeout: localCfg.timeoutSeconds,
-        })}
+        {t('quickEnvironment')}
       </summary>
       <div className="dtr-advanced-body">
         <label className="dtr-field dtr-history">
@@ -520,6 +522,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     </details>
 
     {/* 5. Live and recent runs */}
-    <LocalAgentRunsCard t={t} />
+    {view === 'all' && <LocalAgentRunsCard t={t} />}
+    </>}
   </div>;
 }
