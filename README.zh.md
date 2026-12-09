@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-4.0.0-547DAE?style=flat-square" alt="Version 4.0.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.0.0-547DAE?style=flat-square" alt="Version 1.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -15,7 +15,7 @@
 
 <p>
   <strong>统一调度 DeepSeek Harness（DSH）原生子智能体、Agent Teams 与本机 CLI Agent（Codex / AGY）。</strong><br />
-  DSH Octopus 4.0 将任务派发、代理与多账号管理、路由预演和工作树审查集中在左侧 Octopus 工作台。
+  DSH Octopus 将任务派发、代理与多账号管理、路由预演和工作树审查集中在左侧 Octopus 工作台。
 </p>
 
 <p>
@@ -160,12 +160,12 @@ v3.3.0 不再把关键控制信息挤进用户的第一句 prompt，而是把它
 
 **DSH Web（推荐）**
 
-在 **插件 → 添加插件** 输入 `dsh-octopus@4.0.0`，安装并启用；若 DSH 要求重启，重启后刷新页面。
+在 **插件 → 添加插件** 输入 `dsh-octopus@1.0.0`，安装并启用；若 DSH 要求重启，重启后刷新页面。
 
 **命令行安装**（以下以 `web` profile 为例）：
 
 ```bash
-dsh plugin --profile web add dsh-octopus@4.0.0
+dsh plugin --profile web add dsh-octopus@1.0.0
 ```
 
 在左侧导航打开 **Octopus**，或从 **设置 → DSH Octopus** 进入任一工作台视图。插件详情页也可直接编辑路由配置。

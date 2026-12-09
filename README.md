@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-4.0.0-547DAE?style=flat-square" alt="Version 4.0.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.0.0-547DAE?style=flat-square" alt="Version 1.0.0" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -158,12 +158,12 @@ Configure the Codex Fast default and the capability bridge together under `routi
 
 ### Step 1: Install or upgrade
 
-**DSH Web (recommended)**: go to **Plugins → Add plugin**, enter `dsh-octopus@4.0.0`, install and enable it. Restart DSH and refresh if requested.
+**DSH Web (recommended)**: go to **Plugins → Add plugin**, enter `dsh-octopus@1.0.0`, install and enable it. Restart DSH and refresh if requested.
 
 **CLI** (replace `web` with another profile when needed):
 
 ```bash
-dsh plugin --profile web add dsh-octopus@4.0.0
+dsh plugin --profile web add dsh-octopus@1.0.0
 ```
 
 Open **Octopus** in the left sidebar, or use the launch buttons in **Settings → DSH Octopus**. The plugin detail page also provides the routing editor.

@@ -101,7 +101,7 @@ jobs:
 
   publish:
     needs: [check, compatibility]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'MorseWayne/dsh-team-router'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'MorseWayne/dsh-octopus'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

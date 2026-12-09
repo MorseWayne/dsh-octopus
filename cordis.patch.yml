@@ -1,4 +1,4 @@
-# DSH Octopus 4.0.0 — install after the official Agent Teams bundle.
+# DSH Octopus 1.0.0 — install after the official Agent Teams bundle.
 # With no routing field, all 13 built-ins use inherited targets, passive guidance,
 # and strict off. Existing V3 routing objects keep scout off unless enabled.
 - insert:

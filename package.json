@@ -1,16 +1,16 @@
 {
   "name": "dsh-octopus",
-  "version": "4.0.0",
+  "version": "1.0.0",
   "description": "DSH Octopus Workbench for multi-agent tasks, account-aware smart routing and Git worktree review.",
   "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "model-routing", "codex", "antigravity", "agy", "acp"],
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MorseWayne/dsh-team-router.git"
+    "url": "git+https://github.com/MorseWayne/dsh-octopus.git"
   },
-  "homepage": "https://github.com/MorseWayne/dsh-team-router#readme",
+  "homepage": "https://github.com/MorseWayne/dsh-octopus#readme",
   "bugs": {
-    "url": "https://github.com/MorseWayne/dsh-team-router/issues"
+    "url": "https://github.com/MorseWayne/dsh-octopus/issues"
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
