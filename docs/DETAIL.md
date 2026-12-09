@@ -1,62 +1,36 @@
 # DSH Octopus
 
-> Open **Octopus** in the left sidebar for tasks and changes, agents and accounts, and the routing console. **Settings → DSH Octopus** provides launch buttons and an inline policy editor.
+> Open **Dispatch Center** in the left sidebar to manage multi-agent tasks, worktree diffs, local engines/accounts, and smart routing in one place—or run `/octo` in any chat to check status or preview routes.
 
-`dsh-octopus` gives DeepSeek Harness (DSH) one workflow for deliverable routing, native subagents, Agent Teams, and local **Codex CLI / Antigravity (AGY)**. v3.3.0 focuses on the three boundaries that make delegation fragile in practice: a dirty checkout, a second host capability configuration, and a text-only CLI protocol.
+`dsh-octopus` is the multi-agent Dispatch Center and workbench for DeepSeek Harness (DSH). It coordinates **DSH native subagents**, **Agent Teams**, **Codex CLI**, and an **embedded Antigravity (AGY) engine** so each agent contributes its native strengths under one shared DSH brain.
 
-## v3.3.0 release spotlight
+## 4 Flat Workbench Views
 
-### 1. Dirty-workspace isolated Git worktrees
+- **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE reasoning and tool calls, inspect line-by-line Git worktree diffs, send inline annotations back to the same session losslessly, and safely merge or discard.
+- **Quick setup**: View ready local agents and smart-routing status at a glance, configure channel priority (*local-first* / *DSH-first*) and default write boundaries, and toggle the **Host Capability Bridge** to share DSH Skills, web/image readers, and plugin/MCP tools with local agents.
+- **Agents & accounts**: Manage Codex CLI (including Fast 2x priority tier) and the embedded AGY engine—sign in multiple AGY accounts, inspect live 5h/7d quota windows, set preferred accounts, and configure geo-fence checks.
+- **Advanced routing**: Curate DSH subagent candidate pools, bind fixed rules across 13 built-in categories (+ up to 8 custom categories), configure an optional independent reviewer, run free **Dispatch simulation** previews, and browse the capability atlas.
 
-Delegation normally starts before a commit. The main checkout can contain staged and unstaged changes, untracked files, deletions, mode changes, symlinks, binaries, or unusual paths. A normal worktree branches from `HEAD`, so the agent misses the real scene and its result is difficult to merge back into a checkout that is still in progress.
+## Core Capabilities
 
-When v3.3.0 creates `team-router/<runId>`, it uses read-only Git queries with `--no-optional-locks` to synchronize the current workspace into an internal `baselineCommit` on the isolated branch, without changing the main repository's `.git/index`. The snapshot covers tracked staged/unstaged changes, additions and deletions, executable permissions, symlinks, binary files, Unicode/space paths, force-added ignored files, file↔directory transitions, and non-ignored untracked files. Submodules, embedded `.git` repositories, and files beyond the 256 MiB total copy budget are skipped with UI warnings; the sidebar shows **`{count} uncommitted files synced`**. Only after the baseline is recorded does the manager link `sharedDirs`, copy `.worktreeinclude`, and run `setupCommand`.
+### 1. Dirty-Workspace Isolated Git Worktrees & Pure Diffs
+- Code-editing runs automatically start in an isolated Git worktree after snapshotting uncommitted main-checkout state (staged, unstaged, untracked, deletions, file modes, symlinks, and binaries) as an internal baseline—without touching the main `.git/index`.
+- Diff review shows only the agent's net delta relative to that baseline. Before merging, a binary-capable delta is validated with `git apply --check --binary`: dirty checkouts receive only the agent delta, committed/stashed checkouts apply cleanly to `HEAD`, and concurrent conflicts abort safely while keeping the worktree intact.
 
-The baseline changes the review and merge contract:
+### 2. Per-Turn Authenticated DSH Host Capability Bridge
+- No need to duplicate rules, memory, Skills, or MCP servers across Codex and AGY. Each delegated turn spins up a temporary localhost MCP gateway secured with a 256-bit Bearer token and tears it down when the turn ends.
+- Recursive delegation, duplicate local file/shell tools, and memory-write tools are automatically filtered out; large toolsets expose on-demand discovery via `dsh_discover_tools` / `dsh_call_tool`.
 
-- **Pure agent-only Diff**: the UI compares against `baselineCommit` and parses NUL-safe `-z` paths, so pre-existing user edits never inflate the agent's file list or patch.
-- **Dirty-main merge**: a binary-capable `baselineCommit..agentHead` delta is generated and checked with `git apply --check --binary`. If the main checkout is still dirty, only the agent delta is written back; the main index and the user's other work remain untouched.
-- **Main moved on safely**: if the main checkout was committed or stashed meanwhile, the delta applies and commits onto the current `HEAD`. Stashed files are not resurrected, and previously untracked files do not become false `add/add` conflicts. A concurrent conflict stops the merge before applying the delta and preserves the isolated worktree.
+### 3. Native Structured Engines, Embedded AGY Multi-Account & Read-Only Sandbox
+- **Codex CLI (`app-server` JSON-RPC 2.0)**: Delivers rules via `developerInstructions` and supports native `thread/resume`, live `turn/steer`, `turn/interrupt`, and Codex Fast 2x (`serviceTier: "priority"`).
+- **Embedded AGY Engine (`agy acp`)**: Built-in multi-account 5h/7d quota scheduling and automatic failover; read-only tasks (`scout` / `code-review`) run in a confined read-only sandbox that blocks out-of-workspace reads, symlink escapes, `.env` secrets, writes, and shell execution.
+- Automatically yields AGY registrations without conflict if standalone `@morsewayne/dsh-agy-acp` is also enabled.
 
-The worktree therefore separates the user's baseline from the agent's contribution. Review, annotations, and merge operate on the contribution only, even when delegation begins in the middle of an untidy working session.
+### 4. Smart Routing, Optional Independent Reviewer & `/octo` Commands
+- Supports both fixed rules and evidence-backed smart selection (`smart_subagent`); when an independent reviewer is configured, decline, timeout, or unavailability refuses dispatch rather than silently downgrading.
+- Slash commands in any chat: `/octo status`, `/octo runs`, `/octo preview [category]`, `/octo doctor`.
 
-### 2. Per-run DSH host-capability bridge
-
-Local agents do not need a second configuration for DSH skills, read-only Mnemon memory, web/image readers, or external MCP servers. Each turn starts a temporary MCP gateway on `127.0.0.1` with a random port and a 32-byte Bearer token (256-bit). Codex connects through the automatic Stdio MCP proxy; AGY uses HTTP MCP when advertised and the same Stdio fallback otherwise. The server, active calls, and token are disposed when the turn ends.
-
-The settings UI keeps two universal built-in presets: **DSH Skills** and **Built-in Web/Image Readers**. Everything else is discovered from the live DSH runtime and grouped by its real source:
-
-- **DSH Built-in Extensions**;
-- **each installed DSH plugin**, using that plugin's own `locale/{zh,en}.json` and `package.json` title/description—for example `dsh-mnemon`, `dsh-timeline`, Feishu, or Notion;
-- **each connected MCP server**, grouped by its actual server name.
-
-Groups can be added or removed in one click, then expanded for per-tool selection. Recursive delegation, duplicate local file/terminal tools, and Mnemon mutation or memory-write tools are filtered out. `allowWhitelistInReadOnly` independently controls extra whitelisted extension tools in read-only `scout` / `code-review` runs. If schemas exceed the eager budget, `dsh_discover_tools` / `dsh_call_tool` expose them on demand instead of inflating every turn.
-
-### 3. Native structured Codex/AGY engines + Codex Fast 2x
-
-- **Codex `app-server` JSON-RPC 2.0**: routing policy is delivered through `developerInstructions`, not mixed into the user's first prompt. It supports `thread/resume`, live `turn/steer`, `turn/interrupt`, and an explicit `read-only` or `workspace-write` sandbox for each turn. The global `codex.fastMode` setting and per-call `fast: true/false` override control Codex Fast; the `service_tier: "priority"` setting is sent to app-server as `serviceTier: "priority"`, the Fast 2x priority tier for supported models.
-- **AGY `agy acp`**: system rules use `_meta.antigravity.systemPrompt.append` when available; `session/resume` / `session/load` provide native multi-turn recovery; `session/request_permission` evaluates paths, commands, MCP origin, and write policy per request. Read-only `scout` / `code-review` runs can approve permitted bridge MCP calls while rejecting out-of-scope writes and dangerous commands, with a history fallback when direct resume is unavailable.
-
-Both engines share DSH routing, the per-run bridge, and live observability, but keep system delivery, continuation, steering, cancellation, sandboxing, and permissions in their native structured protocols. That makes CLI upgrades and capability failures easier to inspect than a text wrapper with hidden state.
-
-## Local-agent observability and collaboration
-
-- Detect Codex / AGY paths, versions, sign-in state, live models/efforts, and quota/rate limits; automatic selection avoids tight or exhausted channels.
-- `local_agent_delegate` runs in the background by default, immediately returns `runId` and `turn`, and does not create duplicate DSH Background Jobs. Read retained results with `local_agent_result`; stop one turn with `local_agent_cancel`.
-- The right sidebar streams phases, reasoning, commands, input/output, Markdown, duration, and token usage over SSE. Intermediate steps fold automatically; completion unread badges and an optional chime keep long work visible.
-- Queue a follow-up or steer immediately, switch model/effort on resume, hand off to another local agent, and annotate Diff lines for a single revision pass.
-- Run snapshots are atomically persisted. DSH restarts restore history and settle in-flight work as `killed` rather than leaving zombie state.
-
-## DSH Smart selection and 13+8 categories
-
-- Fixed rules remain the default. Smart selection (`routing.smart.mode: best-effort`) only serves new `smart_subagent` delegations and never changes the lead model or takes over existing continuations.
-- Candidates are curated by DSH provider and model ID, then intersected with live grants, catalog efforts, task constraints, and evidence. The Model capability atlas is browsable offline; an independent API reviewer is optional. Decline, timeout, invalid output, or reviewer unavailability means no dispatch—never a silent channel or effort fallback.
-- Saving candidates syncs DSH subagent grants; unchecking does not revoke existing system grants. Existing `routing.reviewed.mode: required` configurations are not auto-migrated and remain mutually exclusive with `smart`.
-- Thirteen built-in categories span Product & Engineering, Quality & Delivery, Analysis & Communication, and General & Fallback, with **All 13 / Compact 7** presets. Add up to 8 custom categories and start from Evidence Check, Defensive Security Audit, Data & Model Evaluation, or Behavior-Preserving Migration templates.
-- Passive, Specialist-first, and Orchestrator modes tune fixed-rule delegation; strict validation, structured receipts, and Agent Teams `taskId` coordination reduce drift and duplicate dispatch.
-
-## Safe defaults and compatibility
-
-- The plugin starts with primary-model inheritance, Passive guidance, and Smart selection off. Local agents default to DSH subagents first and read-only (`allowWrite: false`); opt into a Worktree or workspace-write policy when edits are intentional.
-- Agent Teams board tasks (`taskId`) and conversation forks stay on native DSH subagents. Explicit requests naming Codex, AGY, or a specific model take precedence.
-- Target host: DSH **`0.2.3-alpha.4`** on Node.js 24+. Existing V3 configuration upgrades without migration; legacy V1/V2 configuration is not migrated.
+## Compatibility & Safe Defaults
+- Target host: DSH **`0.2.3-alpha.4`** on Node.js `>=24`.
+- Least-privilege by default: discovery and code reviews stay read-only, while code edits run in isolated Git worktrees for review before merging.
+- Upgrading from legacy `dsh-team-router` keeps existing `team-router` configuration and run history intact; AGY accounts reuse `~/.dsh/agy-acp/`.
