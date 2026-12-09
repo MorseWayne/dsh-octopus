@@ -1,3 +1,4 @@
+import type { AdapterOptions } from '../agents/registry.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 import { NativeTeams } from './native-team.ts';
@@ -30,7 +31,7 @@ export declare class TeamRouter {
     readonly localAgents: LocalAgentTools;
     private readonly ctx;
     private readonly configuration;
-    constructor(ctx: Context, configuration: Config, dependencies?: {
+    constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
         coverage?: ReviewedCoverage;
         cards?: readonly ModelEvidence[];
         localAgentDiscovery?: LocalAgentDiscovery;

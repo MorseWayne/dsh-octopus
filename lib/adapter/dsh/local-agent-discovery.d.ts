@@ -1,25 +1,22 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
-export declare function candidateBinaryPaths(id: LocalAgentId, env?: NodeJS.ProcessEnv): string[];
-export declare function resolveLocalAgentCommand(id: LocalAgentId, configuredCommand?: string, env?: NodeJS.ProcessEnv): {
-    command?: string;
-    error?: string;
-};
-export declare function envWithBinaryDir(command: string, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
-export declare function envForLocalAgent(id: LocalAgentId, command: string, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
+export { candidateBinaryPaths, envForLocalAgent, envWithBinaryDir, resolveLocalAgentCommand } from '../agents/cli.ts';
 export declare function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal): Promise<LocalAgentStatus>;
 export type LocalAgentProbeFn = (id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal) => Promise<LocalAgentStatus>;
 export declare class LocalAgentDiscovery {
+    readonly adapterRegistry: AgentAdapterRegistry;
     private readonly probeFn;
     private readonly ttlMs;
     private cacheKey;
     private cached;
     private cachedAt;
     private inflight;
-    constructor(options?: {
+    constructor(options?: AdapterOptions & {
         probeFn?: LocalAgentProbeFn;
         ttlMs?: number;
     });
+    private key;
     snapshot(config: LocalAgentsConfig): {
         agents: LocalAgentStatus[];
         checkedAt: number;

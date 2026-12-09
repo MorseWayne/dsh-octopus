@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createVolatile } from '@deepseek-ai/cosmokit';
+import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
+import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { BUILTIN_AGENT_MANIFESTS, isValidAgentId, type AgentCapabilityManifest } from '../src/core/agent-adapter.ts';
+import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
+import { createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig, parseLocalAgentsConfig,
+  selectLocalAgentTarget, type LocalAgentStatus } from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { scenarioSchema } from '../src/core/reviewed-routing.ts';
+import { NativeHarness } from './helpers.ts';
+
+const claude: AgentCapabilityManifest = {
+  id: 'claude-code', label: 'Claude Code', atlasProvider: 'anthropic',
+  multiAccount: false, quotaGranularity: 'none', supportsStrictReadOnly: false,
+  supportsWorktreeConfinement: false, supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: [],
+};
+const multi: AgentCapabilityManifest = { ...claude, id: 'multi-account', label: 'ACP accounts',
+  quotaGranularity: 'model-group', multiAccount: true };
+const accounts = [
+  { accountId: 'acct-a', preferred: true, signedIn: true, modelGroupQuotas: { claude: 'exhausted', gemini: 'ok' } },
+  { accountId: 'acct-b', signedIn: true, modelGroupQuotas: { claude: 'ok', gemini: 'exhausted' } },
+  { accountId: 'signed-out', signedIn: false },
+] as const;
+const request = { category: 'deep', priority: 'balanced' as const,
+  scenario: scenarioSchema.parse({ workload: 'repository-code', depth: 'complex' }) };
+
+function fixture() {
+  const calls: LocalAgentExecutionRequest[] = [];
+  function adapter(manifest: AgentCapabilityManifest, models: string[]): AgentAdapter {
+    return { manifest,
+      async probe(entry) {
+        return { id: manifest.id, label: manifest.label, enabled: entry.enabled, available: true, probedAt: 1,
+          models: models.map(id => ({ id, label: id, efforts: ['high'] })),
+          ...(manifest.multiAccount ? { accounts } : {}) };
+      },
+      async executeTurn(req) {
+        calls.push(req);
+        return { response: `turn ${req.turnIndex}`, durationMs: 1, threadId: req.resumeThreadId ?? 'mock-thread' };
+      },
+    };
+  }
+  const registry = new AgentAdapterRegistry([
+    adapter(BUILTIN_AGENT_MANIFESTS.codex, ['unmeasured-codex']),
+    adapter(BUILTIN_AGENT_MANIFESTS.agy, ['unmeasured-agy']),
+  ]);
+  registry.register(adapter(claude, ['claude-opus-4-6', 'claude-sonnet-4-6']));
+  registry.register(adapter(multi, ['claude-other', 'gemini-other']));
+  return { registry, calls };
+}
+
+test('adapter config round trips, rejects unsafe identifiers and fingerprints extra keys canonically', () => {
+  for (const id of ['__proto__', 'constructor', 'prototype', 'X', 'a', 'foo/bar', 'a'.repeat(33)]) {
+    assert.equal(isValidAgentId(id), false);
+    assert.throws(() => parseLocalAgentsConfig({ agents: { [id]: { enabled: true } } }));
+  }
+  const extra = { enabled: true, command: 'custom' };
+  const config = (ids: string[]) => parseLocalAgentsConfig({
+    agents: Object.fromEntries(ids.map(id => [id, extra])),
+    exceptions: [{ agent: claude.id, scope: '*', model: 'claude-opus-4-6' }],
+  });
+  const fp = (ids: string[]) => routingConfigFingerprint({ ...createDefaultRoutingConfig(), localAgents: config(ids) });
+  assert.equal(fp([multi.id, claude.id]), fp([claude.id, multi.id]));
+  assert.notEqual(fp([multi.id]), fp([claude.id]));
+  assert.deepEqual(config([claude.id]).agents[claude.id], extra);
+  assert.throws(() => config(Array.from({ length: 17 }, (_, i) => `extra-${i}`)), /16/);
+  assert.deepEqual(parseLocalAgentsConfig({}), createDefaultLocalAgentsConfig());
+});
+
+test('open executors rank against built-ins and enforce capability, model-group and account pins', async () => {
+  const { registry } = fixture();
+  const cfg = createDefaultLocalAgentsConfig();
+  const statuses = await new LocalAgentDiscovery({ adapterRegistry: registry }).probeAll(cfg);
+  const choose = (overrides: Partial<Parameters<typeof selectLocalAgentTarget>[2]>) =>
+    selectLocalAgentTarget(cfg, statuses, { ...request, ...overrides });
+  const selected = choose({});
+  assert.equal(selected.agent, claude.id);
+  assert.equal(selected.selectionMode, 'auto-ranked');
+  assert.equal(selected.explanation.chosen.quotaState, 'unknown');
+  assert.ok(!('accountId' in selected));
+  const strict = choose({ constraints: { requiresStrictReadOnly: true } });
+  assert.equal(strict.agent, 'codex');
+  assert.ok(strict.explanation.excluded.some(e => e.agent === claude.id && e.reason === 'missing-capability'));
+  const chosen = choose({ requestedModel: 'claude-other' });
+  assert.equal(chosen.accountId, 'acct-b');
+  assert.equal(chosen.explanation.chosen.quotaState, 'ok');
+  assert.ok(chosen.explanation.excluded.some(e => e.accountId === 'acct-a' && e.reason === 'account-exhausted'));
+  assert.equal(choose({ requestedModel: 'gemini-other' }).accountId, 'acct-a');
+  for (const [accountId, reason] of [['acct-a', 'exhausted'], ['acct-missing', 'unavailable'], ['signed-out', 'signed out']]) {
+    assert.throws(() => choose({ accountId, requestedModel: 'claude-other' }),
+      err => err instanceof PreparationRefused && err.message.includes(accountId) && err.message.includes(reason));
+  }
+});
+
+test('registered tools execute a commandless adapter and retain route and account through a background resume', async t => {
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  await h.unloadRouter();
+  const { registry, calls } = fixture();
+  const initial = new AgentAdapterRegistry(registry.ids().filter(id => id !== multi.id).map(id => registry.get(id)));
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), priority: 'local-first',
+    hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: initial });
+  await router.start();
+  t.after(() => router.stop());
+  const lead = await h.lead();
+  assert.ok(!h.ctx.tools.get('local_agent_delegate', lead)!.parameters.properties.agent.enum.includes(multi.id));
+  initial.register(registry.get(multi.id));
+  const tool = h.ctx.tools.get('local_agent_delegate', lead)!;
+  assert.deepEqual(tool.parameters.properties.agent.enum, ['codex', 'agy', claude.id, multi.id]);
+  const { agents } = await h.tool<{ agents: Array<LocalAgentStatus & { quotaState: string }> }>(lead, 'local_agent_status');
+  assert.deepEqual(agents.map(a => a.id), registry.ids());
+  assert.deepEqual(agents[2]?.manifest, claude);
+  assert.equal(agents[2]?.quotaState, 'unknown');
+  assert.equal(agents[3]?.accounts?.[1]?.modelGroupQuotas?.claude, 'ok');
+  const args = { category: 'deep', description: 'contract test', prompt: 'Inspect the project' };
+  const first = await h.tool<{ runId: string; routeSummary: string; accountId: string }>(lead, 'local_agent_delegate',
+    { ...args, model: 'claude-other', run_in_background: false });
+  assert.equal(first.accountId, 'acct-b');
+  assert.equal(calls[0]?.accountId, first.accountId);
+  assert.equal(first.routeSummary, calls[0]?.routeSummary);
+  assert.match(first.routeSummary, /acct-b/);
+  const bg = await h.tool<{ status: string; accountId: string }>(lead, 'local_agent_delegate',
+    { ...args, resume_run_id: first.runId });
+  assert.equal(bg.status, 'background');
+  assert.equal(bg.accountId, first.accountId);
+  const tracker = router.localAgents.tracker;
+  if (!tracker.turnResult(first.runId, 2)) {
+    await new Promise<void>(resolve => {
+      const off = tracker.subscribe(() => { if (tracker.turnResult(first.runId, 2)) { off(); resolve(); } });
+    });
+  }
+  const result = await h.tool<{ response: string; routeSummary: string; accountId: string }>(lead,
+    'local_agent_result', { run_id: first.runId, turn: 2 });
+  assert.equal(result.response, 'turn 2');
+  assert.equal(calls[1]?.resumeThreadId, 'mock-thread');
+  assert.equal(calls[1]?.accountId, 'acct-b');
+  assert.equal(result.accountId, 'acct-b');
+  assert.equal(tracker.get(first.runId, false)?.routeSummary, result.routeSummary);
+  assert.equal(result.routeSummary, calls[1]?.routeSummary);
+  await assert.rejects(h.tool(lead, 'local_agent_delegate', { ...args, accountId: 'acct-a',
+    model: 'claude-other', run_in_background: false }), /acct-a.*exhausted/);
+  await assert.rejects(h.tool(lead, 'local_agent_delegate', { ...args, agent: claude.id,
+    constraints: { requiresStrictReadOnly: true }, run_in_background: false }), /cannot satisfy task constraints/);
+  assert.equal(calls.length, 2);
+  const auto = await h.tool<{ agent: string; routeSummary: string }>(lead, 'local_agent_delegate',
+    { ...args, run_in_background: false });
+  assert.equal(auto.agent, claude.id);
+  assert.equal('accountId' in auto, false);
+  assert.equal(calls[2]?.agent, claude.id);
+  assert.match(auto.routeSummary, /quota unknown/);
+});

@@ -1,3 +1,4 @@
+import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
@@ -24,6 +25,7 @@ export declare function presentLocalAgentDelegateResult(args: unknown, result: T
 export declare class LocalAgentTools {
     private readonly ctx;
     private readonly access;
+    readonly adapterRegistry: AgentAdapterRegistry;
     readonly discovery: LocalAgentDiscovery;
     readonly tracker: LocalAgentRunTracker;
     private readonly runner;
@@ -34,7 +36,7 @@ export declare class LocalAgentTools {
     private readonly coverage;
     private readonly pendingSteers;
     private readonly liveControls;
-    constructor(ctx: Context, access: LocalAgentAccess, dependencies?: {
+    constructor(ctx: Context, access: LocalAgentAccess, dependencies?: AdapterOptions & {
         stateDir?: string;
         discovery?: LocalAgentDiscovery;
         runner?: LocalAgentRunner;

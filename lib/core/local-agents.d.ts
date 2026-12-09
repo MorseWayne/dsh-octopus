@@ -1,9 +1,12 @@
+import { type AgentAccountStatus, type AgentCapabilityManifest, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+export * from './agent-adapter.ts';
 import { type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
 import { type Candidate, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
 export * from './host-tool-policy.ts';
 export declare const LOCAL_AGENT_IDS: readonly ["codex", "agy"];
-export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+export type LocalAgentId = string;
+export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
 export declare const LOCAL_AGENT_PRIORITIES: readonly ["dsh-first", "local-first"];
 export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
 export declare const LOCAL_AGENT_WRITE_POLICIES: readonly ["read-only", "worktree", "workspace-write"];
@@ -41,7 +44,7 @@ export interface LocalAgentsConfig {
     agyPermissionReview?: boolean;
     hostCapabilities?: LocalAgentHostCapabilitiesConfig;
     priority: LocalAgentPriority;
-    agents: Record<LocalAgentId, LocalAgentEntryConfig>;
+    agents: Record<BuiltinLocalAgentId, LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
     exceptions: LocalAgentException[];
     /** Legacy boolean kept synchronized with `writePolicy === 'workspace-write'` for backwards compatibility. */
     allowWrite: boolean;
@@ -58,6 +61,8 @@ export interface LocalAgentModelEntry {
     label: string;
     efforts: string[];
     defaultEffort?: string;
+    /** Adapter-defined key in the account's modelGroupQuotas. */
+    quotaGroup?: string;
     serviceTiers?: string[];
     defaultServiceTier?: string;
     /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
@@ -86,6 +91,9 @@ export interface LocalAgentQuotaInfo {
     probedAt: number;
 }
 export interface LocalAgentStatus {
+    manifest?: AgentCapabilityManifest;
+    atlasProvider?: string;
+    accounts?: readonly AgentAccountStatus[];
     id: LocalAgentId;
     label: string;
     enabled: boolean;
@@ -109,6 +117,8 @@ export interface LocalAgentStatusResponse {
 }
 export declare function localDiscoveryKey(config: LocalAgentsConfig): string;
 export declare function isLocalAgentId(value: unknown): value is LocalAgentId;
+export declare function formatLocalAgentLabel(id: string, fallbackLabel?: string): string;
+export declare function isBuiltinLocalAgentId(value: unknown): value is BuiltinLocalAgentId;
 export declare function isLocalAgentPriority(value: unknown): value is LocalAgentPriority;
 export declare function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy;
 export declare function effectiveLocalAgentWritePolicy(config: Pick<LocalAgentsConfig, 'writePolicy' | 'allowWrite'> | undefined): LocalAgentWritePolicy;
@@ -140,6 +150,9 @@ export declare function resolveCliModelInvocation(entry: LocalAgentModelEntry, e
 };
 export type LocalAgentSelectionMode = 'requested-once' | 'exception-category' | 'exception-agent' | 'auto-ranked' | 'fallback-default';
 export interface LocalAgentSelectionRequest {
+    accountId?: string;
+    constraints?: TaskConstraints;
+    manifests?: Readonly<Record<string, AgentCapabilityManifest>>;
     /** Explicit local agent requested by the user/caller; omitted means auto-choose across enabled ready local agents. */
     agent?: LocalAgentId;
     /** Active category ID (builtin or custom). */
@@ -154,11 +167,14 @@ export interface LocalAgentSelectionRequest {
     requestedEffort?: string;
 }
 export interface LocalAgentCandidateRef {
+    chosen?: RouteDecisionExplanation['chosen'];
     agent: LocalAgentId;
     entry: LocalAgentModelEntry;
     effort?: string;
 }
 export interface LocalAgentSelectionResult {
+    accountId?: string;
+    explanation: RouteDecisionExplanation;
     agent: LocalAgentId;
     model: string;
     effort?: string;
@@ -184,6 +200,7 @@ export declare function selectLocalAgentTarget(config: LocalAgentsConfig, status
     cards?: readonly ModelEvidence[];
     benchmarks?: readonly PublicModelBenchmark[];
 }): LocalAgentSelectionResult;
+export declare function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string;
 /** Concise write-policy summary reused across local-first guidance and reminders. */
 export declare function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string;
 /** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */

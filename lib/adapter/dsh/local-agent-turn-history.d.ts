@@ -3,6 +3,8 @@ export interface LocalAgentTurnResult {
     turn: number;
     status: 'completed' | 'failed' | 'killed';
     response?: string;
+    routeSummary?: string;
+    accountId?: string;
     error?: string;
     persistenceWarning?: string;
 }

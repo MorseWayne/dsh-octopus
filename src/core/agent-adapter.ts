@@ -1,0 +1,71 @@
+import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+
+export type AgentId = string;
+export const AGENT_ID_PATTERN = /^[a-z][a-z0-9-]{1,31}$/;
+
+export function isValidAgentId(value: unknown): value is AgentId {
+  return typeof value === 'string' && AGENT_ID_PATTERN.test(value)
+    && value !== 'constructor' && value !== 'prototype' && value !== '__proto__';
+}
+
+export interface AgentCapabilityManifest {
+  readonly id: AgentId;
+  readonly label: string;
+  readonly atlasProvider: string;
+  readonly multiAccount: boolean;
+  readonly quotaGranularity: 'model-group' | 'account' | 'none';
+  readonly supportsStrictReadOnly: boolean;
+  readonly supportsWorktreeConfinement: boolean;
+  readonly supportsNativeResume: boolean;
+  readonly supportsLiveSteer: boolean;
+  readonly supportsMcpBridge: readonly ('http' | 'stdio')[];
+}
+
+export const BUILTIN_AGENT_MANIFESTS = {
+  codex: {
+    id: 'codex', label: 'Codex CLI', atlasProvider: 'openai-codex', multiAccount: false,
+    quotaGranularity: 'account', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
+    supportsNativeResume: true, supportsLiveSteer: true, supportsMcpBridge: ['stdio'],
+  },
+  agy: {
+    id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: false,
+    quotaGranularity: 'model-group', supportsStrictReadOnly: false, supportsWorktreeConfinement: false,
+    supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
+  },
+} as const satisfies Record<string, AgentCapabilityManifest>;
+
+export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
+
+export interface AgentAccountStatus {
+  accountId: string;
+  label?: string;
+  signedIn: boolean;
+  preferred?: boolean;
+  quota?: LocalAgentQuotaInfo;
+  quotaState?: AgentQuotaHealth;
+  modelGroupQuotas?: Readonly<Record<string, AgentQuotaHealth>>;
+}
+
+export function inferModelQuotaGroup(modelId: string): string | undefined {
+  return /^(gemini|claude)(?:[-\s]|$)/i.exec(modelId)?.[1]?.toLowerCase();
+}
+
+export interface TaskConstraints {
+  writeMode?: LocalAgentWritePolicy;
+  requiresResume?: boolean;
+  requiresStrictReadOnly?: boolean;
+  requiresImage?: boolean;
+  requiresMcpBridge?: boolean;
+}
+
+export interface RouteDecisionExplanation {
+  summary: string;
+  selectionMode: LocalAgentSelectionMode;
+  chosen: { agent: AgentId; label: string; model: string; effort?: string; accountId?: string; quotaState: AgentQuotaHealth };
+  excluded: Array<{
+    agent: AgentId;
+    accountId?: string;
+    reason: 'disabled' | 'unavailable' | 'missing-capability' | 'account-mismatch' | 'account-exhausted' | 'quota-avoided' | 'model-mismatch';
+    detail: string;
+  }>;
+}

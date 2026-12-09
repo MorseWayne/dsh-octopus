@@ -1,8 +1,7 @@
 import * as React from 'react';
 import { BUILTINS, BUILTIN_IDS } from '../core/categories.ts';
 import {
-  LOCAL_AGENT_IDS,
-  LOCAL_AGENT_LABELS,
+  formatLocalAgentLabel,
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
   MAX_LOCAL_AGENT_EXCEPTIONS,
@@ -71,6 +70,9 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     [statuses],
   );
 
+  const agentIds = [...new Set([...Object.keys(localCfg.agents), ...statusById.keys(), ...localCfg.exceptions.map(rule => rule.agent)])];
+  const entryFor = (id: string) => localCfg.agents[id] ?? { enabled: true };
+
   const scopeOptions = React.useMemo(() => {
     const items: Array<{ id: string; label: string }> = [{ id: '*', label: t('localAgentsScopeAll') }];
     for (const id of BUILTIN_IDS) {
@@ -119,14 +121,14 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     update({
       agents: {
         ...localCfg.agents,
-        [id]: { ...localCfg.agents[id], enabled: !localCfg.agents[id].enabled },
+        [id]: { ...entryFor(id), enabled: !entryFor(id).enabled },
       },
     });
   };
 
   const setAgentCommand = (id: LocalAgentId, value: string) => {
     const trimmed = value.trim();
-    const { command: _previous, ...current } = localCfg.agents[id];
+    const { command: _previous, ...current } = entryFor(id);
     const nextEntry = trimmed ? { ...current, command: trimmed } : current;
     update({ agents: { ...localCfg.agents, [id]: nextEntry } });
   };
@@ -137,8 +139,8 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     if (localCfg.exceptions.length >= MAX_LOCAL_AGENT_EXCEPTIONS) return;
     const taken = new Set(localCfg.exceptions.map(r => `${r.agent}:${r.scope}`));
     const preferredAgents: LocalAgentId[] = [
-      ...LOCAL_AGENT_IDS.filter(id => localCfg.agents[id].enabled && (statusById.get(id)?.models.length ?? 0) > 0),
-      ...LOCAL_AGENT_IDS,
+      ...agentIds.filter(id => entryFor(id).enabled && (statusById.get(id)?.models.length ?? 0) > 0),
+      ...agentIds,
     ];
     let chosenAgent: LocalAgentId = preferredAgents[0] ?? 'codex';
     let chosenScope = scopeOptions[1]?.id ?? '*';
@@ -155,7 +157,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     const nextRule: LocalAgentException = {
       agent: chosenAgent,
       scope: chosenScope,
-      model: firstModel?.id ?? (chosenAgent === 'codex' ? 'gpt-6.2-sol' : 'gemini-4-neon'),
+      model: firstModel?.id ?? (chosenAgent === 'codex' ? 'gpt-6.2-sol' : chosenAgent === 'agy' ? 'gemini-4-neon' : ''),
       ...(firstModel?.defaultEffort ? { effort: firstModel.defaultEffort } : {}),
     };
     update({ exceptions: [...localCfg.exceptions, nextRule] });
@@ -230,8 +232,8 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
         </button>
       </div>
       <div className="dtr-local-grid">
-        {LOCAL_AGENT_IDS.map(id => {
-          const entry = localCfg.agents[id];
+        {agentIds.map(id => {
+          const entry = entryFor(id);
           const status = statusById.get(id);
           const effectiveFast = entry.fastMode ?? (status?.defaultServiceTier === 'priority');
           const ruleCount = localCfg.exceptions.filter(r => r.agent === id).length;
@@ -256,10 +258,10 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           return <article key={id} className={cardClass}>
             <div className="dtr-local-card-head">
               <div className="dtr-local-card-title">
-                <h4>{LOCAL_AGENT_LABELS[id]}</h4>
+                <h4>{formatLocalAgentLabel(id, statusById.get(id)?.label)}</h4>
                 <span className={`dtr-pill ${badge.cls}`}>{badge.label}</span>
                 {status?.version && <span className="dtr-muted">v{status.version}</span>}
-                {status?.quota && (() => {
+                {status?.quota && status.manifest?.quotaGranularity !== 'none' && (() => {
                   const q = status.quota;
                   const cls = q.status === 'exhausted' ? 'dtr-pill-err' : q.status === 'warning' ? 'dtr-pill-warn' : 'dtr-pill-ok';
                   const label = q.status === 'exhausted'
@@ -274,7 +276,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
                 })()}
               </div>
               <button type="button" role="switch" aria-checked={entry.enabled}
-                aria-label={t('localAgentsEnableToggle', { agent: LOCAL_AGENT_LABELS[id] })}
+                aria-label={t('localAgentsEnableToggle', { agent: formatLocalAgentLabel(id, statusById.get(id)?.label) })}
                 className="dtr-switch dtr-switch-sm" disabled={disabled}
                 onClick={() => toggleAgent(id)} />
             </div>
@@ -362,11 +364,11 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
                   updateException(index, {
                     agent: nextAgent,
                     scope: rule.scope,
-                    model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : 'gemini-4-neon'),
+                    model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : nextAgent === 'agy' ? 'gemini-4-neon' : ''),
                     ...(first?.defaultEffort ? { effort: first.defaultEffort } : {}),
                   });
                 }}>
-                  {LOCAL_AGENT_IDS.map(id => <option key={id} value={id}>{LOCAL_AGENT_LABELS[id]}</option>)}
+                  {agentIds.map(id => <option key={id} value={id}>{formatLocalAgentLabel(id, statusById.get(id)?.label)}</option>)}
                 </select>
 
                 <select aria-label={t('localAgentsScopeLabel')} value={rule.scope} onChange={e => {
@@ -457,12 +459,12 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
         </label>
 
         <div className="dtr-local-paths-grid">
-          {LOCAL_AGENT_IDS.map(id => {
+          {agentIds.map(id => {
             const detected = statusById.get(id)?.command;
             return <label key={id} className="dtr-field">
-              {t('localAgentsCommandPath', { agent: LOCAL_AGENT_LABELS[id] })}
+              {t('localAgentsCommandPath', { agent: formatLocalAgentLabel(id, statusById.get(id)?.label) })}
               <input type="text" disabled={disabled}
-                value={localCfg.agents[id].command ?? ''}
+                value={entryFor(id).command ?? ''}
                 placeholder={detected ? t('localAgentsCommandAuto', { detected }) : t('localAgentsCommandAutoNone')}
                 onChange={e => setAgentCommand(id, e.currentTarget.value)} />
             </label>;

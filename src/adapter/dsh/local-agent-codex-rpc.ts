@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
-import { envForLocalAgent } from './local-agent-discovery.ts';
+import { envForLocalAgent } from '../agents/cli.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
 

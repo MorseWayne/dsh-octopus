@@ -5,7 +5,7 @@ import {
   summarizeRunTokens,
   type LocalAgentRunSnapshot,
 } from '../core/local-agent-runs.ts';
-import { LOCAL_AGENT_LABELS, isLocalAgentId } from '../core/local-agents.ts';
+import { formatLocalAgentLabel, isLocalAgentId } from '../core/local-agents.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   openLocalAgentRunInSidebar,
@@ -341,7 +341,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     ?? (typeof args.agent === 'string' && isLocalAgentId(args.agent) ? args.agent : undefined);
   const agentLabel = (typeof data?.agentLabel === 'string' ? data.agentLabel : undefined)
     ?? liveRun?.agentLabel
-    ?? (agentId ? LOCAL_AGENT_LABELS[agentId] : t('localAgentsPanelSectionTitle'));
+    ?? (agentId ? formatLocalAgentLabel(agentId) : t('localAgentsPanelSectionTitle'));
   const model = (typeof data?.model === 'string' ? data.model : undefined)
     ?? liveRun?.model
     ?? (typeof args.model === 'string' ? args.model : undefined);

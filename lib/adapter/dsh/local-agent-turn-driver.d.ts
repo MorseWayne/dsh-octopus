@@ -45,6 +45,8 @@ export declare function resultPage(result: LocalAgentTurnResult, offset: number)
     turn: number;
     status: "completed" | "failed" | "killed";
     response?: string;
+    routeSummary?: string;
+    accountId?: string;
     error?: string;
     persistenceWarning?: string;
 };

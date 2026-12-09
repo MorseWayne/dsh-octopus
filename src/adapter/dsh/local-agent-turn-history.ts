@@ -7,6 +7,8 @@ export interface LocalAgentTurnResult {
   turn: number;
   status: 'completed' | 'failed' | 'killed';
   response?: string;
+  routeSummary?: string;
+  accountId?: string;
   error?: string;
   persistenceWarning?: string;
 }
@@ -79,6 +81,8 @@ export class LocalAgentTurnHistory {
         (data.response !== undefined && typeof data.response !== 'string') ||
         (data.error !== undefined && typeof data.error !== 'string')) throw new Error('Invalid turn result');
     return { runId: this.runId, turn, status: data.status,
+      ...(typeof data.routeSummary === 'string' ? { routeSummary: data.routeSummary } : {}),
+      ...(typeof data.accountId === 'string' ? { accountId: data.accountId } : {}),
       ...(data.response !== undefined ? { response: data.response } : {}), ...(data.error !== undefined ? { error: data.error } : {}) };
   }
 

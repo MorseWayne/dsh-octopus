@@ -25,7 +25,7 @@ import {
   type LocalAgentTranscriptItem,
   type LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
-import type { LocalAgentId } from '../../core/local-agents.ts';
+import { isLocalAgentId, type LocalAgentId, type TaskConstraints } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 import { hostPackageSources } from './reviewed-coverage.ts';
@@ -77,6 +77,8 @@ export interface StartTrackedRunInput {
   handoffFromRunId?: string;
   agent?: LocalAgentId;
   agentLabel?: string;
+  accountId?: string;
+  routeSummary?: string;
   model?: string;
   effort?: string | null;
   cliModel?: string;
@@ -90,6 +92,7 @@ export interface LocalAgentTrackerChange {
 }
 
 export interface LocalAgentResumeOptions {
+  constraints?: TaskConstraints;
   model?: string;
   effort?: string;
   fast?: boolean;
@@ -328,6 +331,8 @@ export class LocalAgentRunTracker {
       category: input.category,
       description: truncateRunText(input.description, 200),
       ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.accountId ? { accountId: input.accountId } : {}),
+      ...(input.routeSummary ? { routeSummary: input.routeSummary } : {}),
       ...(input.agentLabel ? { agentLabel: input.agentLabel } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
@@ -442,7 +447,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -670,6 +675,8 @@ export class LocalAgentRunTracker {
 
     const saved = rec.history.save({
       runId, turn, status: outcome.phase,
+      ...(rec.snapshot.routeSummary ? { routeSummary: rec.snapshot.routeSummary } : {}),
+      ...(rec.snapshot.accountId ? { accountId: rec.snapshot.accountId } : {}),
       ...(outcome.response !== undefined ? { response: outcome.response } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     });
@@ -1151,7 +1158,7 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-        if (body?.targetAgent !== 'codex' && body?.targetAgent !== 'agy') {
+        if (!isLocalAgentId(body?.targetAgent)) {
           return Response.json({ ok: false, error: 'invalid_target_agent' }, { status: 400, headers: noStore });
         }
         const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;

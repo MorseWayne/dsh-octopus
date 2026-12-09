@@ -125,6 +125,8 @@ export interface LocalAgentRunSnapshot {
     prompt?: string;
     agent?: LocalAgentId;
     agentLabel?: string;
+    accountId?: string;
+    routeSummary?: string;
     model?: string;
     effort?: string | null;
     cliModel?: string;

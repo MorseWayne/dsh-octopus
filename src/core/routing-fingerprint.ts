@@ -7,6 +7,10 @@ export function compareCategoryIds(a: { id: string }, b: { id: string }): number
 
 /** Internal canonical representation of an already parsed configuration. */
 export function fingerprintNormalized(config: RoutingConfig): string {
+  const local = config.localAgents;
+  const extraIds = local ? Object.keys(local.agents).filter(id => id !== 'codex' && id !== 'agy').sort() : [];
+  const localAgents = local && extraIds.length ? { ...local, agents: Object.fromEntries(
+    ['codex', 'agy', ...extraIds].map(id => [id, local.agents[id]])) } : local;
   return JSON.stringify({
     version: config.version, defaultTarget: config.defaultTarget, behavior: config.behavior,
     // A new opt-in category with no override must not change a saved V3 policy's digest.
@@ -18,6 +22,6 @@ export function fingerprintNormalized(config: RoutingConfig): string {
     ...(config.smart === undefined ? {} : { smart: config.smart }),
     ...(config.preference === undefined ? {} : { preference: config.preference }),
     ...(config.candidatePool === undefined ? {} : { candidatePool: config.candidatePool }),
-    ...(config.localAgents === undefined ? {} : { localAgents: config.localAgents }),
+    ...(localAgents === undefined ? {} : { localAgents }),
   });
 }

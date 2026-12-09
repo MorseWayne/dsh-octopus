@@ -1,3 +1,4 @@
+import type { AdapterOptions } from '../agents/registry.ts';
 /**
  * DSH host adapter: the ONLY place that wires routing onto DSH runtime services.
  * Every host touchpoint used here is inventoried in docs/ARCHITECTURE.md (T1–T15).
@@ -111,7 +112,7 @@ export class TeamRouter {
   readonly localAgents: LocalAgentTools;
   private readonly ctx: Context;
   private readonly configuration: Config;
-  constructor(ctx: Context, configuration: Config, dependencies?: {
+  constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
     coverage?: ReviewedCoverage;
     cards?: readonly ModelEvidence[];
     localAgentDiscovery?: LocalAgentDiscovery;
@@ -134,6 +135,8 @@ export class TeamRouter {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
+      ...(dependencies?.adapterRegistry ? { adapterRegistry: dependencies.adapterRegistry } : {}),
+      ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
       policy: configuration.localAgentExecution,
       coverage: effectiveCoverage,

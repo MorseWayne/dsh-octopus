@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type LocalAgentDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
-import type { LocalAgentId } from '../../core/local-agents.ts';
+import { type LocalAgentId, type TaskConstraints } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
@@ -17,6 +17,8 @@ export interface StartTrackedRunInput {
     handoffFromRunId?: string;
     agent?: LocalAgentId;
     agentLabel?: string;
+    accountId?: string;
+    routeSummary?: string;
     model?: string;
     effort?: string | null;
     cliModel?: string;
@@ -28,6 +30,7 @@ export interface LocalAgentTrackerChange {
     sessionId?: string;
 }
 export interface LocalAgentResumeOptions {
+    constraints?: TaskConstraints;
     model?: string;
     effort?: string;
     fast?: boolean;
@@ -125,7 +128,7 @@ export declare class LocalAgentRunTracker {
         snapshot: LocalAgentRunSnapshot;
     } | undefined;
     setCancel(runId: string, cancel: ((reason?: string) => void) | undefined): void;
-    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'>> & {
+    updateMeta(runId: string, patch: Partial<Pick<LocalAgentRunSnapshot, 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'>> & {
         review?: LocalAgentRunReviewInfo;
         worktree?: LocalAgentWorktreeInfo;
     }): void;

@@ -1,8 +1,8 @@
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
-import { type AgyAcpMcpServerSpec } from './local-agent-acp.ts';
-import { type CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
+import type { AgyAcpMcpServerSpec } from './local-agent-acp.ts';
+import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 export interface LocalAgentStreamEvent {
     kind: LocalAgentRunEventKind;
     summary: string;
@@ -23,6 +23,9 @@ export interface LocalAgentBridgeBinding {
 export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
 export interface LocalAgentExecutionRequest {
     agent: LocalAgentId;
+    accountId?: string;
+    routeSummary?: string;
+    /** Empty for in-process adapters without an executable. */
     command: string;
     cliModel: string;
     cliEffort?: string;
@@ -87,10 +90,6 @@ interface ParsedOutput {
 export declare function parseCodexExecJsonl(stdout: string): ParsedOutput;
 export declare function parseAgyJsonOutput(stdout: string): ParsedOutput;
 export declare function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
-/**
- * Structured protocol executor driving Codex via `codex app-server` and Antigravity via `agy acp`,
- * supporting per-run DSH loopback MCP capability bridging, Codex Fast Mode (`priority`/`default`),
- * fine-grained read-only/worktree sandboxing, live steering, and transparent resume continuation.
- */
+/** Compatibility entry point for the built-in structured executors. */
 export declare function runStructuredLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 export {};

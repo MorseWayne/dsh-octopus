@@ -1,3 +1,5 @@
+import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+export * from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -9,7 +11,8 @@ import { rankSmartCandidates, smartCardsForRoute } from './smart-evidence.ts';
 export * from './host-tool-policy.ts';
 
 export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy'] as const);
-export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+export type LocalAgentId = string;
+export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
 
 export const LOCAL_AGENT_PRIORITIES = Object.freeze(['dsh-first', 'local-first'] as const);
 export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
@@ -30,14 +33,14 @@ export const MAX_WORKTREE_SHARED_DIRS = 32;
 export const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
 
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
-  codex: 'Codex CLI',
-  agy: 'Antigravity (AGY)',
+  codex: BUILTIN_AGENT_MANIFESTS.codex.label,
+  agy: BUILTIN_AGENT_MANIFESTS.agy.label,
 });
 
 /** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
 export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> = Object.freeze({
-  codex: 'openai-codex',
-  agy: 'antigravity-acp',
+  codex: BUILTIN_AGENT_MANIFESTS.codex.atlasProvider,
+  agy: BUILTIN_AGENT_MANIFESTS.agy.atlasProvider,
 });
 
 export interface LocalAgentEntryConfig {
@@ -62,7 +65,7 @@ export interface LocalAgentsConfig {
   agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
   priority: LocalAgentPriority;
-  agents: Record<LocalAgentId, LocalAgentEntryConfig>;
+  agents: Record<BuiltinLocalAgentId, LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
   exceptions: LocalAgentException[];
   /** Legacy boolean kept synchronized with `writePolicy === 'workspace-write'` for backwards compatibility. */
   allowWrite: boolean;
@@ -80,6 +83,8 @@ export interface LocalAgentModelEntry {
   label: string;
   efforts: string[];
   defaultEffort?: string;
+  /** Adapter-defined key in the account's modelGroupQuotas. */
+  quotaGroup?: string;
   serviceTiers?: string[];
   defaultServiceTier?: string;
   /** Variant IDs passed directly to CLI when the CLI encodes effort into the model flag (AGY). */
@@ -112,6 +117,9 @@ export interface LocalAgentQuotaInfo {
 }
 
 export interface LocalAgentStatus {
+  manifest?: AgentCapabilityManifest;
+  atlasProvider?: string;
+  accounts?: readonly AgentAccountStatus[];
   id: LocalAgentId;
   label: string;
   enabled: boolean;
@@ -136,10 +144,20 @@ export interface LocalAgentStatusResponse {
 }
 
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
-  return JSON.stringify(LOCAL_AGENT_IDS.map(id => [config.agents[id].enabled, config.agents[id].command ?? '']));
+  const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
+  return JSON.stringify([...LOCAL_AGENT_IDS.map(id => [config.agents[id].enabled, config.agents[id].command ?? '']),
+    ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? ''])]);
 }
 
 export function isLocalAgentId(value: unknown): value is LocalAgentId {
+  return isValidAgentId(value);
+}
+
+export function formatLocalAgentLabel(id: string, fallbackLabel?: string): string {
+  return fallbackLabel ?? (Object.hasOwn(LOCAL_AGENT_LABELS, id) ? LOCAL_AGENT_LABELS[id]! : id);
+}
+
+export function isBuiltinLocalAgentId(value: unknown): value is BuiltinLocalAgentId {
   return value === 'codex' || value === 'agy';
 }
 
@@ -200,7 +218,7 @@ function fail(path: string, message: string): never {
   throw new TypeError(`${path}: ${message}`);
 }
 
-function ownRecord(value: unknown, path: string, allowed: readonly string[]): Record<string, unknown> {
+function ownRecord(value: unknown, path: string, allowed: readonly string[] | ((key: string) => boolean)): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) fail(path, 'must be a plain object');
   const proto = Object.getPrototypeOf(value);
   if (proto !== null && proto !== Object.prototype) fail(path, 'must be a plain object');
@@ -208,7 +226,7 @@ function ownRecord(value: unknown, path: string, allowed: readonly string[]): Re
   for (const key of Reflect.ownKeys(value)) {
     if (typeof key !== 'string') fail(path, 'symbol fields are not allowed');
     if (UNSAFE_KEYS.has(key)) fail(path, `unsafe key ${JSON.stringify(key)}`);
-    if (!allowed.includes(key)) fail(`${path}.${key}`, 'unknown field');
+    if (!(typeof allowed === 'function' ? allowed(key) : allowed.includes(key))) fail(`${path}.${key}`, 'unknown field');
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (!desc || !Object.hasOwn(desc, 'value')) fail(`${path}.${key}`, 'must be an own data property');
     out[key] = desc.value;
@@ -294,14 +312,15 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     priority = src.priority;
   }
 
-  const agents: Record<LocalAgentId, LocalAgentEntryConfig> = {
+  const agents: LocalAgentsConfig['agents'] = {
     codex: { ...defaults.agents.codex },
     agy: { ...defaults.agents.agy },
   };
   if (Object.hasOwn(src, 'agents')) {
-    const rawAgents = ownRecord(src.agents, `${basePath}.agents`, LOCAL_AGENT_IDS);
-    for (const id of LOCAL_AGENT_IDS) {
-      if (!Object.hasOwn(rawAgents, id)) continue;
+    const rawAgents = ownRecord(src.agents, `${basePath}.agents`, isValidAgentId);
+    const ids = Object.keys(rawAgents).sort();
+    if (new Set([...LOCAL_AGENT_IDS, ...ids]).size > 16) fail(`${basePath}.agents`, 'at most 16 agents');
+    for (const id of ids) {
       const entryPath = `${basePath}.agents.${id}`;
       const entry = ownRecord(rawAgents[id], entryPath, ['enabled', 'command', 'fastMode']);
       if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
@@ -330,7 +349,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     for (let i = 0; i < rawList.length; i++) {
       const rowPath = `${basePath}.exceptions[${i}]`;
       const row = ownRecord(rawList[i], rowPath, ['agent', 'scope', 'model', 'effort']);
-      if (!isLocalAgentId(row.agent)) fail(`${rowPath}.agent`, `expected ${LOCAL_AGENT_IDS.join(' or ')}`);
+      if (!isLocalAgentId(row.agent)) fail(`${rowPath}.agent`, 'expected a valid agent ID');
       const scope = parseScope(row.scope, `${rowPath}.scope`);
       const model = cleanText(row.model, 128, `${rowPath}.model`);
       const key = `${row.agent}:${scope}`;
@@ -754,6 +773,9 @@ export type LocalAgentSelectionMode =
   | 'fallback-default';
 
 export interface LocalAgentSelectionRequest {
+  accountId?: string;
+  constraints?: TaskConstraints;
+  manifests?: Readonly<Record<string, AgentCapabilityManifest>>;
   /** Explicit local agent requested by the user/caller; omitted means auto-choose across enabled ready local agents. */
   agent?: LocalAgentId;
   /** Active category ID (builtin or custom). */
@@ -769,12 +791,15 @@ export interface LocalAgentSelectionRequest {
 }
 
 export interface LocalAgentCandidateRef {
+  chosen?: RouteDecisionExplanation['chosen'];
   agent: LocalAgentId;
   entry: LocalAgentModelEntry;
   effort?: string;
 }
 
 export interface LocalAgentSelectionResult {
+  accountId?: string;
+  explanation: RouteDecisionExplanation;
   agent: LocalAgentId;
   model: string;
   effort?: string;
@@ -804,7 +829,7 @@ function buildResult(
   effort: string | undefined,
   selectionMode: LocalAgentSelectionMode,
   extras?: Pick<LocalAgentSelectionResult, 'candidates' | 'candidateMap' | 'quotaAvoidedAgents'>,
-): LocalAgentSelectionResult {
+): Omit<LocalAgentSelectionResult, 'explanation'> {
   const { cliModel, cliEffort } = resolveCliModelInvocation(entry, effort);
   return {
     agent,
@@ -844,13 +869,14 @@ function rankPoolAcrossLocalAgents(
   scenario: Scenario,
   baseEvidence: readonly ModelEvidence[],
   benchmarks: readonly PublicModelBenchmark[],
+  providers: ReadonlyMap<string, string>,
 ): { ranked: Candidate[]; map: Map<string, LocalAgentCandidateRef> } {
   const cards: ModelEvidence[] = [];
   const caps = new Map<string, LiveCapability>();
   const map = new Map<string, LocalAgentCandidateRef>();
 
   for (const { agent, entry, allowedEfforts } of entries) {
-    const atlasProvider = LOCAL_AGENT_ATLAS_PROVIDER[agent];
+    const atlasProvider = providers.get(agent) ?? agent;
     const localProvider = `local:${agent}`;
     const rawEfforts = allowedEfforts
       ? allowedEfforts.filter(e => entry.efforts.length === 0 || entry.efforts.includes(e))
@@ -884,6 +910,135 @@ function rankPoolAcrossLocalAgents(
   return { ranked, map };
 }
 
+type AccountChoice = { accountId?: string; quotaState: AgentQuotaHealth };
+type Exclusion = RouteDecisionExplanation['excluded'][number];
+
+function quotaForModel(manifest: AgentCapabilityManifest | undefined, model: LocalAgentModelEntry,
+  status: LocalAgentStatus, account?: AgentAccountStatus): AgentQuotaHealth {
+  if (manifest?.quotaGranularity === 'none') return 'unknown';
+  const quota = account ? account.quota : status.quota;
+  if (manifest?.quotaGranularity === 'model-group') {
+    const group = model.quotaGroup ?? inferModelQuotaGroup(model.id);
+    if (account?.modelGroupQuotas) return (group && account.modelGroupQuotas[group]) || account.quotaState || 'unknown';
+    if (quota?.windows.some(w => w.group)) {
+      const windows = group ? quota.windows.filter(w => w.group === group || (w.group && inferModelQuotaGroup(w.group) === group)) : [];
+      if (!windows.length) return 'unknown';
+      const used = Math.max(...windows.map(w => w.usedPercent));
+      return used >= QUOTA_EXHAUSTED_PERCENT ? 'exhausted' : used >= QUOTA_WARNING_PERCENT ? 'warning' : 'ok';
+    }
+  }
+  return account?.quotaState ?? quota?.status ?? 'unknown';
+}
+
+function quotaTier(health: AgentQuotaHealth): number {
+  return health === 'exhausted' ? 2 : health === 'warning' ? 1 : 0;
+}
+
+function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
+  pin: string | undefined, excluded: Exclusion[]): AccountChoice | undefined {
+  if (!status.accounts && pin === undefined) return { quotaState: quotaForModel(manifest, model, status) };
+  const matches = status.accounts?.filter(a => pin === undefined || a.accountId === pin) ?? [];
+  if (!matches.length) excluded.push({ agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
+    reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
+  const available = [];
+  for (const account of matches) {
+    const quotaState = quotaForModel(manifest, model, status, account);
+    if (!account.signedIn || quotaState === 'exhausted') {
+      excluded.push({ agent: status.id, accountId: account.accountId,
+        reason: account.signedIn ? 'account-exhausted' : 'account-mismatch',
+        detail: `${account.accountId} is ${account.signedIn ? 'exhausted' : 'signed out'} for ${model.id}.` });
+    } else available.push({ account, quotaState });
+  }
+  available.sort((a, b) => quotaTier(a.quotaState) - quotaTier(b.quotaState)
+    || Number(!!b.account.preferred) - Number(!!a.account.preferred));
+  const best = available[0];
+  if (!best) return undefined;
+  for (const other of available.slice(1)) {
+    if (quotaTier(other.quotaState) > quotaTier(best.quotaState)) excluded.push({ agent: status.id,
+      accountId: other.account.accountId, reason: 'quota-avoided', detail: `Tighter quota for ${model.id}.` });
+  }
+  return { accountId: best.account.accountId, quotaState: best.quotaState };
+}
+
+function prepareCandidates(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[], request: LocalAgentSelectionRequest) {
+  const excluded: Exclusion[] = [];
+  const providers = new Map<string, string>();
+  const choices = new Map<string, Map<string, AccountChoice>>();
+  const byId = new Map(statuses.map(s => [s.id, s]));
+  if (request.accountId !== undefined && !request.accountId.trim()) throw new PreparationRefused('Expected a non-empty accountId.');
+  const ids = request.agent !== undefined ? [request.agent] : new Set([...Object.keys(config.agents), ...byId.keys()]);
+  const pool: Array<{ status: LocalAgentStatus; model: LocalAgentModelEntry; choice: AccountChoice }> = [];
+  for (const agent of ids) {
+    if (!isValidAgentId(agent)) {
+      if (request.agent !== undefined) throw new PreparationRefused(`Invalid local agent ID: ${agent}`);
+      continue;
+    }
+    const status = byId.get(agent);
+    const exclude = (reason: Exclusion['reason'], detail: string) => excluded.push({ agent, reason, detail });
+    if (config.agents[agent]?.enabled === false || status?.enabled === false) {
+      exclude('disabled', `${formatLocalAgentLabel(agent)} is disabled. No fallback for a pinned agent.`);
+      continue;
+    }
+    if (!status?.available || (!status.accounts && status.signedIn === false) || !status.models.length) {
+      exclude('unavailable', `${agent} is currently unavailable: ${status?.error ?? 'no available models'}.`);
+      continue;
+    }
+    const manifest = request.manifests?.[agent] ?? status.manifest ?? (isBuiltinLocalAgentId(agent) ? BUILTIN_AGENT_MANIFESTS[agent] : undefined);
+    const provider = request.manifests?.[agent]?.atlasProvider ?? status.atlasProvider ?? manifest?.atlasProvider ?? agent;
+    providers.set(agent, provider);
+    const c = request.constraints;
+    if ((c?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly)
+      || (c?.requiresResume && !manifest?.supportsNativeResume)
+      || (c?.requiresMcpBridge && !manifest?.supportsMcpBridge.length)
+      || (c?.writeMode === 'worktree' && !manifest?.supportsWorktreeConfinement)) {
+      exclude('missing-capability', `${agent} cannot satisfy task constraints ${JSON.stringify(c)}.`);
+      continue;
+    }
+    const rule = config.exceptions.find(e => e.agent === agent && e.scope === request.category)
+      ?? config.exceptions.find(e => e.agent === agent && e.scope === '*');
+    const pinnedModel = request.requestedModel ?? rule?.model;
+    const matched = pinnedModel ? findModelInAgent(status, pinnedModel) : undefined;
+    if (pinnedModel && !matched) {
+      if (!request.requestedModel && rule) validateExceptionAgainstStatus(rule, status, request.scenario.depth);
+      exclude('model-mismatch', `Requested model "${pinnedModel}" is not available on ${status.label}.`);
+      continue;
+    }
+    for (const model of matched ? [matched.entry] : status.models) {
+      if ((c?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(provider, model.id)?.image)) {
+        exclude('missing-capability', `${model.id} lacks image input.`);
+        continue;
+      }
+      if (request.requestedEffort && model.efforts.length && !model.efforts.includes(request.requestedEffort)) {
+        exclude('model-mismatch', `Requested effort "${request.requestedEffort}" is not supported by "${model.id}".`);
+        continue;
+      }
+      const choice = chooseAccount(status, model, manifest, request.accountId, excluded);
+      if (choice) pool.push({ status, model, choice });
+    }
+  }
+  if (!pool.length) throw new PreparationRefused(excluded.map(e => e.detail).join(' ') || 'No enabled local agent is ready.');
+
+  const bestTier = pool.reduce((best, row) => Math.min(best, quotaTier(row.choice.quotaState)), 2);
+  const eligible = new Map<string, LocalAgentStatus>();
+  const avoided = new Set<string>();
+  for (const { status, model, choice } of pool) {
+    if ((!request.agent && !request.requestedModel || status.accounts) && quotaTier(choice.quotaState) > bestTier) {
+      avoided.add(status.id);
+      excluded.push({ agent: status.id, ...('accountId' in choice ? { accountId: choice.accountId } : {}),
+        reason: 'quota-avoided', detail: `Tighter quota for ${model.id}.` });
+      continue;
+    }
+    if (!eligible.has(status.id)) {
+      eligible.set(status.id, { ...status, models: [] });
+      choices.set(status.id, new Map());
+    }
+    eligible.get(status.id)!.models.push(model);
+    choices.get(status.id)!.set(model.id, choice);
+  }
+  return { eligible: [...eligible.values()], providers, choices, excluded,
+    quotaAvoidedAgents: [...avoided].filter(id => !eligible.has(id)) };
+}
+
 /**
  * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
  * 1. Explicit one-time request (requestedModel / requestedEffort)
@@ -901,42 +1056,28 @@ export function selectLocalAgentTarget(
   const baseBenchmarks = dependencies?.benchmarks ?? MODEL_BENCHMARKS;
   const categoryForRank = isBuiltinId(request.category) ? request.category : 'custom';
 
-  const statusById = new Map<LocalAgentId, LocalAgentStatus>(statuses.map(s => [s.id, s]));
-  let eligible: LocalAgentStatus[];
-  let quotaAvoidedAgents: LocalAgentId[] = [];
-
-  if (request.agent) {
-    const cfg = config.agents[request.agent];
-    if (!cfg.enabled) {
-      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} is disabled in Local Agents settings. No fallback to another agent was attempted.`);
-    }
-    const status = statusById.get(request.agent);
-    if (!status || !status.available) {
-      const detail = status?.error ? ` (${status.error})` : '';
-      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} is currently unavailable${detail}. No fallback to another agent was attempted.`);
-    }
-    if (status.models.length === 0) {
-      throw new PreparationRefused(`Local agent ${LOCAL_AGENT_LABELS[request.agent]} reported no available models. Check its login status and try refreshing.`);
-    }
-    eligible = [status];
-  } else {
-    eligible = LOCAL_AGENT_IDS
-      .filter(id => config.agents[id].enabled)
-      .map(id => statusById.get(id))
-      .filter((s): s is LocalAgentStatus => Boolean(s && s.available && s.models.length > 0));
-    if (eligible.length === 0) {
-      throw new PreparationRefused('No enabled local CLI agent (Codex or AGY) is currently ready with available models.');
-    }
-    if (!request.requestedModel && eligible.length > 1) {
-      const minTier = Math.min(...eligible.map(s => localAgentQuotaTier(s.quota)));
-      const healthier = eligible.filter(s => localAgentQuotaTier(s.quota) === minTier);
-      const imageSatisfied = !request.scenario.image || healthier.some(s => s.models.some(m => m.imageInput === true));
-      if (healthier.length > 0 && healthier.length < eligible.length && imageSatisfied) {
-        quotaAvoidedAgents = eligible.filter(s => !healthier.includes(s)).map(s => s.id);
-        eligible = healthier;
-      }
-    }
+  const { eligible, providers, choices, excluded, quotaAvoidedAgents } = prepareCandidates(config, statuses, request);
+  const result = selectFromEligible(config, eligible, request, baseCards, baseBenchmarks, categoryForRank, providers, quotaAvoidedAgents);
+  const status = eligible.find(s => s.id === result.agent)!;
+  const choice = choices.get(result.agent)!.get(result.model)!;
+  const chosen = { agent: result.agent, label: status.label, model: result.model, ...choice,
+    ...(result.effort ? { effort: result.effort } : {}) };
+  for (const ref of result.candidateMap?.values() ?? []) {
+    ref.chosen = { agent: ref.agent, label: eligible.find(s => s.id === ref.agent)!.label,
+      model: ref.entry.id, ...choices.get(ref.agent)!.get(ref.entry.id)!, ...(ref.effort ? { effort: ref.effort } : {}) };
   }
+  const explanation = { selectionMode: result.selectionMode, chosen, excluded,
+    summary: routeSummary(chosen, result.selectionMode) };
+  return { ...result, ...(choice.accountId ? { accountId: choice.accountId } : {}), explanation };
+}
+
+export function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string {
+  return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ` (${chosen.effort})` : ''}${chosen.accountId ? ` · account ${chosen.accountId}` : ''} · quota ${chosen.quotaState}`;
+}
+
+function selectFromEligible(config: LocalAgentsConfig, eligible: LocalAgentStatus[], request: LocalAgentSelectionRequest,
+  baseCards: readonly ModelEvidence[], baseBenchmarks: readonly PublicModelBenchmark[], categoryForRank: string,
+  providers: ReadonlyMap<string, string>, quotaAvoidedAgents: LocalAgentId[]): Omit<LocalAgentSelectionResult, 'explanation'> {
   const quotaExtras = quotaAvoidedAgents.length > 0 ? { quotaAvoidedAgents } : undefined;
 
   // Tier 1: Explicit one-time model override
@@ -947,7 +1088,7 @@ export function selectLocalAgentTarget(
       if (found) matches.push({ status, ...found });
     }
     if (matches.length === 0) {
-      const scopeLabel = request.agent ? LOCAL_AGENT_LABELS[request.agent] : 'any ready local agent';
+      const scopeLabel = request.agent ? formatLocalAgentLabel(request.agent) : 'any ready local agent';
       throw new PreparationRefused(`Requested model "${request.requestedModel}" is not available on ${scopeLabel}.`);
     }
     if (matches.length > 1) {
@@ -988,7 +1129,7 @@ export function selectLocalAgentTarget(
       const effort = request.requestedEffort ?? resolved.effort;
       return { agent: status.id, entry: resolved.entry, ...(effort ? { allowedEfforts: [effort] } : {}) };
     });
-    const { ranked, map } = rankPoolAcrossLocalAgents(pinnedPool, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
+    const { ranked, map } = rankPoolAcrossLocalAgents(pinnedPool, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks, providers);
     if (ranked.length > 0) {
       const top = map.get(tupleKey(ranked[0]!.card))!;
       return buildResult(top.agent, top.entry, top.effort, 'exception-category', { candidates: ranked, candidateMap: map, ...quotaExtras });
@@ -1037,7 +1178,7 @@ export function selectLocalAgentTarget(
     throw new PreparationRefused(`No available model supports the requested effort "${request.requestedEffort}".`);
   }
 
-  const { ranked, map } = rankPoolAcrossLocalAgents(poolEntries, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks);
+  const { ranked, map } = rankPoolAcrossLocalAgents(poolEntries, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks, providers);
   if (ranked.length > 0) {
     const top = map.get(tupleKey(ranked[0]!.card))!;
     return buildResult(top.agent, top.entry, top.effort, 'auto-ranked', { candidates: ranked, candidateMap: map, ...quotaExtras });
@@ -1062,7 +1203,7 @@ export function buildLocalAgentsGuidance(
   readyAgents: readonly LocalAgentId[],
   options?: { compact?: boolean },
 ): string {
-  if (readyAgents.length === 0) return config.priority === 'local-first' && !LOCAL_AGENT_IDS.some(id => config.agents[id].enabled)
+  if (readyAgents.length === 0) return config.priority === 'local-first' && !Object.values(config.agents).some(entry => entry.enabled)
     ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
   const list = readyAgents.join(', ');
   const writePolicy = effectiveLocalAgentWritePolicy(config);
@@ -1080,7 +1221,7 @@ export function buildLocalAgentsGuidance(
         writeBoundary,
         backgroundContract,
         preflight,
-        'Always honor explicit user requests naming Codex, AGY, or DSH subagents directly.',
+        'Always honor explicit user requests naming a local agent or DSH subagent directly.',
       ].join('\n');
     }
     return [
@@ -1088,12 +1229,12 @@ export function buildLocalAgentsGuidance(
       `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; runs in the background by default, supports \`worktree: true\` for isolated branch edits and \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
       backgroundContract,
       preflight,
-      'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming Codex, AGY, or DSH subagents directly.',
+      'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming a local agent or DSH subagent directly.',
     ].join('\n');
   }
   return [
     `[team-router: local-agents (${list}) · dsh-first]`,
-    `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names Codex or AGY (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
+    `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names a local agent (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
     backgroundContract,
   ].join('\n');
 }

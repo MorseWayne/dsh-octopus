@@ -1,11 +1,12 @@
+import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
-import { runAgyAcpTurn, type AgyAcpMcpServerSpec } from './local-agent-acp.ts';
-import { runCodexRpcTask, type CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
-import { envForLocalAgent } from './local-agent-discovery.ts';
+import type { AgyAcpMcpServerSpec } from './local-agent-acp.ts';
+import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
+import { envForLocalAgent } from '../agents/cli.ts';
 
 export interface LocalAgentStreamEvent {
   kind: LocalAgentRunEventKind;
@@ -27,6 +28,9 @@ export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'rest
 
 export interface LocalAgentExecutionRequest {
   agent: LocalAgentId;
+  accountId?: string;
+  routeSummary?: string;
+  /** Empty for in-process adapters without an executable. */
   command: string;
   cliModel: string;
   cliEffort?: string;
@@ -982,6 +986,7 @@ export function parseAgyJsonOutput(stdout: string): ParsedOutput {
 
 export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
   const startedAt = Date.now();
+  if (request.agent !== 'codex' && request.agent !== 'agy') throw new TypeError(`Unsupported CLI: ${request.agent}`);
   const isCodex = request.agent === 'codex';
   const args = isCodex ? buildCodexExecArgs(request) : buildAgyPrintArgs(request);
 
@@ -1158,91 +1163,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
   });
 }
 
-/**
- * Structured protocol executor driving Codex via `codex app-server` and Antigravity via `agy acp`,
- * supporting per-run DSH loopback MCP capability bridging, Codex Fast Mode (`priority`/`default`),
- * fine-grained read-only/worktree sandboxing, live steering, and transparent resume continuation.
- */
-export async function runStructuredLocalAgentTask(
-  request: LocalAgentExecutionRequest,
-): Promise<LocalAgentExecutionResult> {
-  if (request.agent === 'codex') {
-    const bridge = request.capabilityBridge;
-    const codexFallbackPrompt = request.fallbackHistoryPrompt
-      ?? (request.fallbackHistoryContext
-        ? `${request.fallbackHistoryContext}\n\n[Follow-up Request]\n${request.prompt}`
-        : undefined);
-    try {
-      const outcome = await runCodexRpcTask({
-        command: request.command,
-        cliModel: request.cliModel,
-        ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
-        prompt: request.prompt,
-        ...(request.systemInstructions ? { developerInstructions: request.systemInstructions } : {}),
-        ...(request.policyUpdateNotice ? { policyUpdateNotice: request.policyUpdateNotice } : {}),
-        ...(codexFallbackPrompt ? { fallbackHistoryPrompt: codexFallbackPrompt } : {}),
-        cwd: request.cwd,
-        allowWrite: request.allowWrite,
-        timeoutMs: request.timeoutMs,
-        signal: request.signal,
-        ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
-        ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
-        ...(request.fastMode !== undefined ? { fastMode: request.fastMode } : {}),
-        ...(request.modelSupportsFastTier !== undefined ? { modelSupportsFastTier: request.modelSupportsFastTier } : {}),
-        ...(bridge ? { bridgeServerName: bridge.serverName, bridgeServerConfig: bridge.toCodexServerConfig() } : {}),
-        ...(request.onLiveControl ? { onHandleReady: handle => request.onLiveControl?.(handle) } : {}),
-        ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-      });
-      const continuationMode: LocalAgentContinuationMode = outcome.continuationMode === 'resumed'
-        ? 'resumed_thread'
-        : outcome.continuationMode === 'restarted_with_history'
-          ? 'restarted_with_history'
-          : 'new_thread';
-      return {
-        response: outcome.response,
-        durationMs: outcome.durationMs,
-        threadId: outcome.threadId,
-        ...(outcome.usage ? { usage: outcome.usage } : {}),
-        continuationMode,
-        fastApplied: outcome.fastApplied,
-        ...(request.systemInstructions ? { systemDelivery: 'developer_instructions' } : {}),
-      };
-    } finally {
-      request.onLiveControl?.(undefined);
-    }
-  }
-
-  const bridge = request.capabilityBridge;
-  const agyFallbackPrefix = request.fallbackHistoryContext ?? request.fallbackHistoryPrompt;
-  const outcome = await runAgyAcpTurn({
-    command: request.command,
-    cliModel: request.cliModel,
-    ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
-    prompt: request.prompt,
-    ...(request.systemInstructions ? { systemInstructions: request.systemInstructions } : {}),
-    ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
-    cwd: request.cwd,
-    allowWrite: request.allowWrite,
-    agyPermissionReview: request.agyPermissionReview === true,
-    ...(request.agyLiveTerminalPolicy ? { agyLiveTerminalPolicy: request.agyLiveTerminalPolicy } : {}),
-    timeoutMs: request.timeoutMs,
-    signal: request.signal,
-    ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
-    ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
-    ...(bridge
-      ? {
-        bridgeServerName: bridge.serverName,
-        resolveMcpServers: ({ mcpHttp }) => [bridge.toAcpMcpServer({ preferHttp: mcpHttp })],
-      }
-      : {}),
-    ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-  });
-  return {
-    response: outcome.response,
-    durationMs: outcome.durationMs,
-    ...(outcome.threadId ? { threadId: outcome.threadId } : {}),
-    ...(outcome.usage ? { usage: outcome.usage } : {}),
-    continuationMode: outcome.continuationMode,
-    ...(outcome.systemDelivery ? { systemDelivery: outcome.systemDelivery } : {}),
-  };
+/** Compatibility entry point for the built-in structured executors. */
+export async function runStructuredLocalAgentTask(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
+  return new AgentAdapterRegistry().get(request.agent).executeTurn(request);
 }

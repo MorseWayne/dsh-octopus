@@ -17,8 +17,7 @@ import {
   type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
 import {
-  LOCAL_AGENT_IDS,
-  LOCAL_AGENT_LABELS,
+  formatLocalAgentLabel,
   type LocalAgentId,
   type LocalAgentStatus,
 } from '../core/local-agents.ts';
@@ -887,7 +886,7 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
   const runId = parseLocalAgentRunAddress(tab.contentId);
   const { run } = useLocalAgentRunDetail(runId);
   const label = run?.description
-    || (run?.agent ? LOCAL_AGENT_LABELS[run.agent] : t('localAgentsPanelSectionTitle'));
+    || (run?.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   return (
     <span className="dtr-sv-tabtitle">
       <span className="dtr-sv-dot" data-state={dotStateForRun(run?.phase)} />
@@ -1486,11 +1485,11 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
 
   React.useEffect(() => {
     if (!run?.agent) return;
-    const other = LOCAL_AGENT_IDS.find(id => id !== run.agent) ?? run.agent;
+    const other = agentStatuses.find(s => s.id !== run.agent && s.enabled && s.available)?.id ?? run.agent;
     setHandoffTarget(other);
     setHandoffModel('');
     setHandoffEffort('');
-  }, [run?.agent]);
+  }, [run?.agent, agentStatuses]);
 
   React.useEffect(() => {
     if (!live) {
@@ -1619,7 +1618,7 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
     );
   }
 
-  const agentName = run.agentLabel ?? (run.agent ? LOCAL_AGENT_LABELS[run.agent] : t('localAgentsPanelSectionTitle'));
+  const agentName = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   const modelSpec = run.model ? `${run.model}${run.effort ? ` · ${run.effort}` : ''}` : undefined;
   const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
   const tokens = summarizeRunTokens(run.usage);
@@ -1695,6 +1694,7 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
           {run.background && <span className="dtr-sv-pill">{t('localAgentsBackgroundTag')}</span>}
           <span>{formatRunDuration(elapsedMs)}</span>
           {tokens && <span>{tokens}</span>}
+          {run.routeSummary && <span>{run.routeSummary}</span>}
           {run.review?.status === 'reviewed' && (
             <span>✓ {reviewVerdict}{run.review.reviewer ? ` (${run.review.reviewer})` : ''}</span>
           )}
@@ -1717,8 +1717,8 @@ function LocalAgentSessionInner({ runId, t }: { runId: string; t: Translate }) {
                 setHandoffEffort('');
               }}
             >
-              {LOCAL_AGENT_IDS.map(id => (
-                <option key={id} value={id}>{LOCAL_AGENT_LABELS[id]}</option>
+              {agentStatuses.map(({ id, label }) => (
+                <option key={id} value={id}>{formatLocalAgentLabel(id, label)}</option>
               ))}
             </select>
 

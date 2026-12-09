@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
 import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
-import { envForLocalAgent } from './local-agent-discovery.ts';
+import { envForLocalAgent } from '../agents/cli.ts';
 import { terminalFamily, terminalFrame } from './agy-terminal-policy.ts';
 import { agyTerminalGate, staticTerminalReply, type LiveTerminalPolicy, type TerminalReply } from './agy-terminal-permission.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';

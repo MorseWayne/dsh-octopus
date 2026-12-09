@@ -4,7 +4,7 @@ import {
 } from '../core/categories.ts';
 import type { BuiltinId } from '../core/categories.ts';
 import {
-  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
+  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, isValidAgentId,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
@@ -320,6 +320,9 @@ export function routingDraftIssue(
     }
     const seen = new Set<string>();
     for (const rule of draft.localAgents.exceptions) {
+      if (!isValidAgentId(rule.agent)) {
+        return { section: 'default', field: 'localAgents', reason: 'structure', detail: 'Invalid local agent ID' };
+      }
       if (!rule.model.trim()) {
         return { section: 'default', field: 'localAgents', reason: 'required' };
       }

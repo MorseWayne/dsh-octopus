@@ -5,7 +5,7 @@ import {
   summarizeRunTokens,
   type LocalAgentRunSnapshot,
 } from '../core/local-agent-runs.ts';
-import { LOCAL_AGENT_LABELS } from '../core/local-agents.ts';
+import { formatLocalAgentLabel } from '../core/local-agents.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   openLocalAgentRunInSidebar,
@@ -224,7 +224,7 @@ function dotState(phase: LocalAgentRunSnapshot['phase']): 'ongoing' | 'done' | '
 }
 
 function buildRowTooltip(run: LocalAgentRunSnapshot, duration: string, t: Translate): string {
-  const agent = run.agentLabel ?? (run.agent ? LOCAL_AGENT_LABELS[run.agent] : '');
+  const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
   const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
   const tokens = summarizeRunTokens(run.usage);
   const parts = [
@@ -458,7 +458,7 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
             const live = isLocalAgentRunLive(run.phase);
             const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
             const duration = formatRunDuration(elapsedMs);
-            const agent = run.agentLabel ?? (run.agent ? LOCAL_AGENT_LABELS[run.agent] : '');
+            const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
             const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
             const tokens = summarizeRunTokens(run.usage);
             const sub = [agent, model, run.category, tokens].filter(Boolean).join(' · ');
