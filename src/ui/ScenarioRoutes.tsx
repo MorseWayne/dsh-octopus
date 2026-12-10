@@ -103,7 +103,7 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     {error && <p role="status">{t('localAgentsProbeUnavailable',{error})}</p>}
     <div className="dtr-scenario-row dtr-scenario-head"><span/><strong>{t('routePrimary')}</strong><strong>{t('routeFallback')}</strong><strong>{t('routeEffort')}</strong></div>
     {SCENARIO_GROUPS.map(g => row(g.id,g[locale]))}
-    <BenchmarkBoard locale={locale} source={benchmarks} local={error ? [] : local} recommendations={recommendations} disabled={disabled}/>
+    <BenchmarkBoard locale={locale} source={benchmarks} local={error ? [] : local} recommendations={recommendations} disabled={disabled} effortProfile={draft.effortProfile} scenarioRoutes={draft.scenarioRoutes}/>
     <details className="dtr-advanced"><summary>{t('scenarioDetail')}</summary>
       {row('*',t('routeGlobal'))}
       {BUILTIN_LIST.map(c => row(c.id,c[locale].name,<input type="checkbox" aria-label={c[locale].name} disabled={disabled}

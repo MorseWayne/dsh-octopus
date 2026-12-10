@@ -187,6 +187,40 @@ test('terminal comparison preserves preset across overlapping confidence interva
   assert.equal(selectLocalAgentTarget(localConfig,statuses,{...request,category:'writing'}).basis,'uncovered');
 });
 
+test('an unmeasured Opus between scored candidates does not hide Neon from dispatch, preview or fill', async () => {
+  const {scenarioPreviews} = await import('../src/core/local-agents.ts');
+  const config = {...localConfig,priority:'local-first' as const};
+  const opus = 'claude-opus-5-5', sol = 'gpt-6.2-sol';
+  const statuses = [status('codex',[primary.model,sol]),status('agy',[opus,fallback.model])];
+  const row = (agent:string,model:string,score:number,effort='high') => ({suite:'frontier' as const,
+    agent,model,effort,score,samples:132,url:'fixture'});
+  const rows = [row('codex',primary.model,43.56),row('codex',sol,39.72),row('claude-code',opus,99),
+    row('agy',opus,100,'max'),row('agy',fallback.model,46.24)];
+  const choice = selectLocalAgentTarget(config,statuses,{category:'deep',scenario,benchmarks:rows});
+  assert.equal(choice.model,fallback.model);
+  assert.deepEqual(choice.explanation.benchmarkCoverage,{suite:'frontier',matched:3,eligible:4});
+  const preview = scenarioPreviews(statuses,undefined,config,rows).engineering!;
+  assert.deepEqual(preview.primary?.endpoint,fallback);
+  assert.deepEqual(preview.primary?.benchmarkCoverage,choice.explanation.benchmarkCoverage);
+  assert.deepEqual(preview.fallback?.endpoint,primary);
+  assert.equal(preview.fallback?.basis,'preset');
+  assert.deepEqual(recommendScenarioRoutes(statuses,undefined,config,rows).engineering, {primary:fallback,fallback:primary});
+});
+
+test('missing scores are not zero and retaining preset order remains the tie breaker', async () => {
+  const {benchmarkOrder} = await import('../src/core/combination-benchmarks.ts');
+  const candidate=(model:string)=>({endpoint:{channel:'local' as const,agent:'codex',model},effort:'high'});
+  const preset=['unmeasured','first','second','unmeasured-tail'].map(candidate);
+  const rows=[{model:'first',score:10},{model:'second',score:20}].map(r=>({...r,suite:'frontier' as const,agent:'codex',effort:'high',samples:132,url:'fixture'}));
+  const rank=(scores:typeof rows)=>benchmarkOrder(preset,scores,'deep','repository-code');
+  assert.deepEqual(rank(rows).ordered.map(r=>r.endpoint.model),['second','unmeasured','first','unmeasured-tail']);
+  assert.deepEqual(rank([rows[0]!]).ordered,preset);
+  const tie = rank(rows.map(r=>({...r,score:20})));
+  assert.equal(tie.basis,'close');
+  assert.deepEqual(tie.ordered,preset);
+  assert.deepEqual(tie.coverage,{suite:'frontier',matched:2,eligible:4});
+});
+
 test('fallback uses only its supported account efforts and high benchmark scores cannot restore exhausted capacity',()=>{
   const statuses=[{...both[0]!,available:false,unavailableReason:'missing-executable' as const},{...both[1]!,
     accounts:[{accountId:'ok',signedIn:true,quotaState:'ok' as const,modelEfforts:{[fallback.model]:['low']}}]}];

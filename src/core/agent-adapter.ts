@@ -1,5 +1,6 @@
 import { shellWorkspaceOperations, type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+import type { BenchmarkCoverage } from './combination-benchmarks.ts';
 
 export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
 export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number];
@@ -92,6 +93,7 @@ export interface TaskConstraints extends WorkspaceRequirements {
 
 export interface RouteDecisionExplanation {
   summary: string;
+  benchmarkCoverage?: BenchmarkCoverage;
   selectionMode: LocalAgentSelectionMode;
   chosen: { agent: AgentId; label: string; model: string; effort?: string; accountId?: string; quotaState: AgentQuotaHealth };
   excluded: Array<{

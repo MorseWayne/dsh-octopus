@@ -40,31 +40,34 @@ export function exactMeasurement(rows: readonly Measurement[], suite: Suite, end
 }
 
 export interface BenchmarkCandidate {endpoint: RouteEndpoint; effort?: string | undefined}
+export type BenchmarkCoverage = {suite:Suite; matched:number; eligible:number};
 export function benchmarkOrder<T extends BenchmarkCandidate>(preset: readonly T[], rows: readonly Measurement[], category:string, workload: string) {
   const suite = workloadSuite(category,workload);
   const ordered = [...preset];
   if (!suite) return {ordered, basis:'uncovered' as const};
-  if (!rows.some(r=>r.suite===suite)) return {ordered, basis:'no-data' as const};
-  // Missing evidence is a boundary in preset order. Never promote a measured model past it.
+  const coverage:BenchmarkCoverage = {suite,matched:0,eligible:ordered.length};
+  if (!rows.some(r=>r.suite===suite)) return {ordered, coverage, basis:'no-data' as const};
+  // Gather every eligible exact match. A missing measurement is neither a score nor a stop signal.
   const measured = [];
   for (const item of ordered) {
     const row = exactMeasurement(rows, suite, item.endpoint, item.effort);
-    if (!row) break;
-    measured.push({item,row});
+    if (row) measured.push({item,row});
   }
+  coverage.matched = measured.length;
   const byScore = measured.sort((a,b) => b.row.score-a.row.score);
   const best = byScore[0];
-  if (!best || byScore.length < 2) return {ordered,basis:'insufficient' as const};
+  if (!best || byScore.length < 2) return {ordered,coverage,basis:'insufficient' as const};
   const comparison = suiteNames[suite]+' · '+byScore.slice(0,2).map(({row}) =>
     `${row.agent}/${row.model} (${row.effort}) ${row.score.toFixed(1)}%${row.ci === undefined ? '' : ' ±'+row.ci+' pp'}`).join(' / ');
   if (!byScore.slice(1).every(({row}) =>
-    best.row.score-row.score > Math.max(2,(best.row.ci ?? 0)+(row.ci ?? 0)))) return {ordered,basis:'close' as const,reason:comparison};
+    best.row.score-row.score > Math.max(2,(best.row.ci ?? 0)+(row.ci ?? 0)))) return {ordered,coverage,basis:'close' as const,reason:comparison};
+  // Promote only the clear winner among measured candidates. Everyone else keeps preset order.
   ordered.splice(ordered.indexOf(best.item),1);
   ordered.unshift(best.item);
-  return {ordered,basis:'benchmark' as const,reason:comparison};
+  return {ordered,coverage,basis:'benchmark' as const,reason:comparison};
 }
 
-export type SelectionBasis = ReturnType<typeof benchmarkOrder>['basis'] | 'dsh' | 'configured';
+export type SelectionBasis = ReturnType<typeof benchmarkOrder>['basis'] | 'dsh' | 'configured' | 'preset';
 export const basisCopy:Record<SelectionBasis, {en:string; zh:string}> = {
   uncovered:{en:'Scenario preset · these suites do not cover this category and workload',zh:'场景预设 · 两项评测均未覆盖此类别与工作类型'},
   'no-data':{en:'Scenario preset · no matching suite data loaded',zh:'场景预设 · 尚无对应评测数据'},
@@ -73,4 +76,5 @@ export const basisCopy:Record<SelectionBasis, {en:string; zh:string}> = {
   benchmark:{en:'Comparable benchmark results',zh:'匹配组合的可比成绩'},
   dsh:{en:'Authorized DSH scenario preset · CLI scores apply only to their tested agent',zh:'已授权的 DSH 场景预设 · CLI 成绩仅适用于被测代理'},
   configured:{en:'Configured preference',zh:'已配置的偏好'},
+  preset:{en:'Scenario preset order',zh:'沿用场景预设顺序'},
 };

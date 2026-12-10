@@ -1,4 +1,4 @@
-import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement } from './combination-benchmarks.ts';
+import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
@@ -1016,11 +1016,15 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   }
   if (ready.length) {
     const candidates = ready.map(result => ({endpoint:{channel:'local' as const,agent:result.agent,model:result.model},effort:result.effort,result}));
-    const {ordered,reason,basis} = benchmarkOrder(candidates,request.benchmarks ?? [],category,request.scenario.workload);
+    const {ordered,reason,basis,coverage} = benchmarkOrder(candidates,request.benchmarks ?? [],category,request.scenario.workload);
     const first = ordered[0]!.result;
     first.basis = basis;
     if (reason) first.comparison = reason;
     first.explanation.summary += ' · ' + basisCopy[basis].en + (reason ? ' · '+reason : '');
+    if (coverage) {
+      first.explanation.benchmarkCoverage = coverage;
+      first.explanation.summary += ` · ${coverage.matched}/${coverage.eligible} eligible combinations measured`;
+    }
     return ordered.map(c=>c.result);
   }
   const reasons = excluded.map(e => e.detail).join(' ');
@@ -1053,6 +1057,7 @@ interface PreviewCandidate {
   effort?: string | undefined;
   basis: SelectionBasis;
   comparison?: string | undefined;
+  benchmarkCoverage?: BenchmarkCoverage | undefined;
 }
 export interface ScenarioPreview {
   primary?: PreviewCandidate;
@@ -1081,7 +1086,8 @@ export function scenarioPreviews(statuses: readonly LocalAgentStatus[], catalog?
             ...(profile && {effortProfile:profile}),
             ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
           for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
-            effort:choice.effort,basis:choice.basis ?? 'configured',comparison:choice.comparison});
+            effort:choice.effort,basis:choice.basis ?? (['auto-ranked','fallback-default'].includes(choice.selectionMode) ? 'preset' : 'configured'),
+            comparison:choice.comparison,benchmarkCoverage:choice.explanation.benchmarkCoverage});
         } else {
           const pairs = (catalog?.groups ?? []).filter(g=>!catalog?.failures.some(f=>f.id===g.id))
             .flatMap(g=>g.models.map(m=>({endpoint:{channel:'dsh' as const,provider:g.id,model:m.id},efforts:m.reasoning?.efforts.map(e=>e.id) ?? []})));

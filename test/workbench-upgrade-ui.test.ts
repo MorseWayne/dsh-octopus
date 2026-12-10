@@ -58,7 +58,7 @@ async function loadUiModule(relPath: string): Promise<Record<string, any>> {
   });
   const code = result.outputFiles[0]!.text;
   const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${code}\n})`, { console, setTimeout, clearTimeout })(
+  runInNewContext(`(function(require, module, exports){${code}\n})`, { URL, console, setTimeout, clearTimeout })(
     require,
     mod,
     mod.exports,
@@ -387,6 +387,269 @@ test('benchmark board shows source-specific controls, aligned score bars and acc
   assert.match(html,/61.0%/);
   assert.match(html,/43.0%/);
   assert.doesNotMatch(html,/99.0%|gpt-6.2-sol/);
+});
+
+test('benchmark board surfaces backend preview coverage, distinguishes comparison from fallback, and stays truthful in zh and en', async () => {
+  const { BenchmarkBoard } = await loadUiModule('src/ui/BenchmarkBoard.tsx');
+  const date = '2026-12-10T10:45:00.000Z';
+  const local = [
+    { id: 'codex', label: 'Codex CLI', enabled: true, available: true, models: [
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', efforts: ['high', 'xhigh'] },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['high'] },
+    ], probedAt: 1 },
+    { id: 'agy', label: 'Antigravity (AGY)', enabled: true, available: true, models: [
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['high'] },
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high'] },
+    ], probedAt: 1 },
+  ];
+  const snapshot = {
+    terminal: {
+      fetchedAt: date,
+      rows: [
+        { suite: 'terminal', agent: 'agy', model: 'gemini-4-neon', effort: 'xhigh', score: 61.2, samples: 89, ci: 3.4, cost: 18.5, agentVersion: '2.1', date: '2026-12-09', url: 'https://example.test/tb-neon' },
+        { suite: 'terminal', agent: 'claude-code', model: 'claude-opus-5-5', effort: 'high', score: 70.4, samples: 89, url: 'https://example.test/tb-cc-opus' },
+      ],
+    },
+    frontier: {
+      fetchedAt: date,
+      rows: [
+        { suite: 'frontier', agent: 'agy', model: 'gemini-4-neon', effort: 'high', score: 46.2, samples: 132, cost: 4.382, url: 'https://example.test/fc-neon-high' },
+        { suite: 'frontier', agent: 'agy', model: 'gemini-4-neon', effort: 'low', score: 24.5, samples: 132, cost: 1.1, url: 'https://example.test/fc-neon-low' },
+        { suite: 'frontier', agent: 'codex', model: 'gpt-6.2-astra', effort: 'high', score: 43.6, samples: 132, cost: 3.2, url: 'https://example.test/fc-astra' },
+        { suite: 'frontier', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', score: 39.7, samples: 132, cost: 1.9, url: 'https://example.test/fc-sol' },
+        { suite: 'frontier', agent: 'claude-code', model: 'claude-opus-5-5', effort: 'high', score: 36.3, samples: 132, cost: 2.423, url: 'https://example.test/fc-cc-opus' },
+      ],
+    },
+  };
+  const recommendations = {
+    engineering: {
+      primary: {
+        endpoint: { channel: 'local', agent: 'agy', model: 'gemini-4-neon' },
+        effort: 'high',
+        basis: 'benchmark',
+        comparison: 'FrontierCode 2.0 · main · agy/gemini-4-neon (high) 46.2% / codex/gpt-6.2-astra (high) 43.6%',
+        benchmarkCoverage: { suite: 'frontier', matched: 3, eligible: 4 },
+      },
+      fallback: {
+        endpoint: { channel: 'local', agent: 'codex', model: 'gpt-6.2-sol' },
+        effort: 'high',
+        basis: 'preset',
+      },
+    },
+    'writing-creative': {
+      primary: {
+        endpoint: { channel: 'local', agent: 'agy', model: 'gemini-4-neon' },
+        effort: 'high',
+        basis: 'uncovered',
+      },
+    },
+    architecture: {
+      blocked: 'Waiting for local discovery',
+    },
+    'code-review': {
+      primary: {
+        endpoint: { channel: 'dsh', provider: 'openai', model: 'gpt-6.2-astra' },
+        effort: 'high',
+        basis: 'dsh',
+      },
+    },
+  };
+  const source = { snapshot, load: async () => {}, error: '' };
+
+  const zhHtml = renderToStaticMarkup(React.createElement(BenchmarkBoard, { locale: 'zh', local, recommendations, source, disabled: false }));
+  assert.match(zhHtml, /不代表本机成功率或订阅账单/);
+  assert.match(zhHtml, /FrontierCode 2\.0 · main：4 个就绪组合，3 个有同档成绩/);
+  assert.match(zhHtml, /实测前两名（不一定是首选和备选）/);
+  assert.match(zhHtml, /场景预设顺序/);
+  assert.match(zhHtml, /2 条记录/);
+  assert.match(zhHtml, /5 条记录/);
+  // Missing target effort shows alternate same-agent effort without borrowing it as a meter bar.
+  assert.match(zhHtml, /high 无记录；xhigh 61\.2%/);
+  assert.match(zhHtml, /同代理其他档位，不作为本档成绩/);
+  assert.equal((zhHtml.match(/<meter /g) ?? []).length, 3);
+  // Extra effort (24.5%) and same-model peer agent (claude-code 36.3% / 70.4%) stay folded by default.
+  assert.match(zhHtml, /data-drawer="extra-efforts"[\s\S]*?aria-expanded="false"/);
+  assert.match(zhHtml, /data-drawer="peer-agents"[\s\S]*?aria-expanded="false"/);
+  assert.doesNotMatch(zhHtml, /24\.5%|36\.3%|70\.4%|claude-code/);
+  // Recommended primary precedes fallback ahead of unmeasured local entry inside tbody.
+  const tbody = zhHtml.split('<tbody>')[1] ?? '';
+  assert.ok(tbody.indexOf('gemini-4-neon') < tbody.indexOf('gpt-6.2-sol'));
+  assert.ok(tbody.indexOf('gpt-6.2-sol') < tbody.indexOf('gpt-6.2-astra'));
+  assert.ok(tbody.indexOf('gpt-6.2-astra') < tbody.indexOf('claude-opus-5-5'));
+  // Provenance links, sample count, CI label, cost and unit preserved.
+  assert.match(zhHtml, /href="https:\/\/example\.test\/fc-neon-high"[^>]*>获取于 2026-12-10<\/a> · \$4\.382 每题/);
+  assert.match(zhHtml, /n=132 · 误差未公布/);
+
+  // English coverage + public reference mode clearly distinguished and reveals published cross-agent rows.
+  const enHtml = renderToStaticMarkup(React.createElement(BenchmarkBoard, { locale: 'en', local, recommendations, source, disabled: false }));
+  assert.match(enHtml, /not your local success rate or subscription bill/);
+  assert.match(enHtml, /FrontierCode 2\.0 · main: 4 ready combinations, 3 with exact-effort scores/);
+  assert.match(enHtml, /Top two measured scores \(not necessarily the primary and fallback\)/);
+  assert.match(enHtml, /No high record; xhigh 61\.2%/);
+  assert.match(enHtml, /data-scope="local"/);
+
+  const publicHtml = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'en', local, recommendations, source, disabled: false, initialLocalOnly: false,
+  }));
+  assert.match(publicHtml, /data-scope="public"/);
+  assert.match(publicHtml, /Public reference view/);
+  assert.match(publicHtml, /claude-code/);
+  assert.match(publicHtml, /36\.3%/);
+  assert.match(publicHtml, /70\.4%/);
+  const closeHtml = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale:'zh', local, source, disabled:false, recommendations:{engineering:{primary:{
+      endpoint:{channel:'local',agent:'agy',model:'claude-opus-5-5'}, effort:'high',basis:'close',comparison:'A 80% / B 79%'}}},
+  }));
+  assert.match(closeHtml,/实测前两名分差不足，仍按预设选择/);
+  assert.doesNotMatch(closeHtml,/说明主推荐分差/);
+
+  // Uncovered, blocked, DSH preset, and all-scenarios preview states.
+  const uncovered = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'zh', local, recommendations, source, disabled: false, initialGroup: 'writing-creative',
+  }));
+  assert.match(uncovered, /评测未覆盖/);
+  assert.match(uncovered, /两项评测均未覆盖此类别与工作类型/);
+
+  const blocked = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'en', local, recommendations, source, disabled: false, initialGroup: 'architecture',
+  }));
+  assert.match(blocked, /Preflight stopped/);
+  assert.match(blocked, /Waiting for local discovery/);
+  assert.doesNotMatch(blocked, /data-slot="primary"/);
+
+  const dsh = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'en', local, recommendations, source, disabled: false, initialGroup: 'code-review',
+  }));
+  assert.match(dsh, /DSH · openai/);
+  assert.match(dsh, /CLI scores apply only to tested harnesses, not DSH/);
+
+  const allView = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'zh', local, recommendations, source, disabled: false, initialGroup: 'all',
+  }));
+  assert.match(allView, /当前查看全部场景/);
+});
+
+test('benchmark source state preserves stale cache on refresh failure and isolates missing vs empty vs error cells', async () => {
+  const {
+    benchmarkSourceReducer,
+    buildBenchmarkBoardModel,
+    createInitialBenchmarkState,
+    mergeBenchmarkSnapshot,
+    safeExternalUrl,
+  } = await import('../src/ui/benchmark-board-model.ts');
+  const { BenchmarkBoard } = await loadUiModule('src/ui/BenchmarkBoard.tsx');
+
+  const fetchedAt = '2026-12-10T10:00:00.000Z';
+  const tbRow = { suite: 'terminal' as const, agent: 'codex', model: 'gpt-6.2-astra', effort: 'high', score: 58.4, samples: 89, ci: 2.1, cost: 12.4, url: 'https://example.test/tb' };
+  const fcRow = { suite: 'frontier' as const, agent: 'codex', model: 'gpt-6.2-astra', effort: 'high', score: 43.6, samples: 132, cost: 3.1, url: 'https://example.test/fc' };
+
+  const failedHost = benchmarkSourceReducer(createInitialBenchmarkState(),{type:'failure',scope:'cache',message:'HTTP 404'});
+  const recovered = benchmarkSourceReducer(failedHost,{type:'success',scope:'frontier',snapshot:{terminal:{rows:[]},frontier:{fetchedAt,rows:[fcRow]}}});
+  assert.equal(recovered.cacheError,undefined);
+  assert.equal(recovered.error,'');
+
+  let state = createInitialBenchmarkState();
+  state = benchmarkSourceReducer(state, { type: 'start', scope: 'cache' });
+  state = benchmarkSourceReducer(state, { type: 'success', scope: 'cache', snapshot: { terminal: { fetchedAt, rows: [tbRow] }, frontier: { rows: [] } } });
+  state = benchmarkSourceReducer(state, { type: 'finish' });
+  // Failed refresh of terminal keeps cached rows & marks only terminal in sourceErrors.
+  state = benchmarkSourceReducer(state, { type: 'start', scope: 'terminal' });
+  state = benchmarkSourceReducer(state, { type: 'failure', scope: 'terminal', message: 'HTTP 502' });
+  state = benchmarkSourceReducer(state, { type: 'finish' });
+  assert.equal(state.snapshot.terminal.rows.length, 1);
+  assert.equal(state.snapshot.terminal.fetchedAt, fetchedAt);
+  assert.equal(state.sourceErrors.terminal, 'HTTP 502');
+  // Successful refresh of frontier does not clear terminal's independent error.
+  state = benchmarkSourceReducer(state, { type: 'start', scope: 'frontier' });
+  state = benchmarkSourceReducer(state, { type: 'success', scope: 'frontier', snapshot: { terminal: state.snapshot.terminal, frontier: { fetchedAt, rows: [fcRow] } } });
+  state = benchmarkSourceReducer(state, { type: 'finish' });
+  assert.equal(state.sourceErrors.terminal, 'HTTP 502');
+  assert.equal(state.sourceErrors.frontier, undefined);
+  assert.equal(state.snapshot.frontier.rows.length, 1);
+
+  // Server error payload omitting rows still keeps previous cached snapshot.
+  const merged = mergeBenchmarkSnapshot(state.snapshot, {
+    terminal: { rows: [], error: 'Upstream timeout' },
+    frontier: state.snapshot.frontier,
+  });
+  assert.equal(merged.terminal.rows.length, 1);
+  assert.equal(merged.terminal.fetchedAt, fetchedAt);
+  assert.equal(merged.terminal.error, 'Upstream timeout');
+
+  const local = [{ id: 'codex', label: 'Codex', enabled: true, available: true, models: [{ id: 'gpt-6.2-astra', label: 'Astra', efforts: ['high'] }], probedAt: 1 }];
+  const coldPublic = buildBenchmarkBoardModel({group:'engineering',localOnly:false,local,source:createInitialBenchmarkState()});
+  assert.equal(coldPublic.localCount,1);
+  assert.equal(coldPublic.publicCount,0);
+  assert.equal(coldPublic.primaryRows.length,0);
+  const staleHtml = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'zh',
+    local,
+    recommendations: {},
+    disabled: false,
+    source: { ...state, load: async () => {} },
+  }));
+  assert.match(staleHtml, /data-suite="terminal" data-state="stale-error"/);
+  assert.match(staleHtml, /刷新失败，保留旧缓存/);
+  assert.match(staleHtml, /HTTP 502/);
+  assert.match(staleHtml, /aria-label="重试 Terminal-Bench 4\.1\.0"/);
+  assert.match(staleHtml, /58\.4%/);
+  assert.match(staleHtml, /data-suite="frontier" data-state="loaded"/);
+
+  // Cold failed load (no cache) reports Load failed with distinct Retry label rather than Untested or No data loaded.
+  const failedCold = renderToStaticMarkup(React.createElement(BenchmarkBoard, {
+    locale: 'en',
+    local,
+    recommendations: {},
+    disabled: false,
+    source: { snapshot: { terminal: { rows: [], error: 'DNS failure' }, frontier: { rows: [] } }, error: '', load: async () => {} },
+  }));
+  assert.match(failedCold, /data-suite="terminal" data-state="error"/);
+  assert.match(failedCold, /aria-label="Retry Terminal-Bench 4\.1\.0"/);
+  assert.match(failedCold, /data-kind="error"[\s\S]*?Load failed/);
+  assert.match(failedCold, /data-suite="frontier" data-state="empty"/);
+  assert.match(failedCold, /data-kind="not-loaded"[\s\S]*?No data loaded/);
+  assert.doesNotMatch(failedCold, /Untested/);
+
+  // Same-date conflict is flagged instead of picking one row, cross-agent records never leak into otherEfforts, and unsafe URLs are dropped.
+  const model = buildBenchmarkBoardModel({
+    group: 'engineering',
+    localOnly: true,
+    local: [
+      { id: 'codex', label: 'Codex', enabled: true, available: true, models: [{ id: 'gpt-6.2-astra', label: 'Astra', efforts: ['low', 'high'] }], probedAt: 1 },
+      { id: 'agy', label: 'AGY', enabled: true, available: true, models: [{ id: 'claude-opus-5-5', label: 'Opus', efforts: ['high'] }], probedAt: 1 },
+    ],
+    source: {
+      error: '',
+      snapshot: {
+        terminal: {
+          fetchedAt,
+          rows: [
+            { ...tbRow, date: '2026-12-09', score: 50 },
+            { ...tbRow, date: '2026-12-09', score: 62 },
+            { suite: 'terminal', agent: 'claude-code', model: 'claude-opus-5-5', effort: 'high', score: 88, samples: 89, agentVersion: '1.0', url: 'https://example.test/peer' },
+          ],
+        },
+        frontier: {
+          fetchedAt,
+          rows: [{ ...fcRow, effort: 'low', score: 29, agentVersion: '0.9' }],
+        },
+      },
+    },
+  });
+  const codexRow = model.primaryRows.find(r => r.agent === 'codex')!;
+  const agyOpusRow = model.primaryRows.find(r => r.agent === 'agy')!;
+  assert.equal(codexRow.cells.terminal.kind, 'conflict');
+  assert.equal(codexRow.cells.frontier.kind, 'missing');
+  assert.equal(codexRow.cells.frontier.nearestOther?.effort, 'low');
+  assert.equal(codexRow.cells.frontier.nearestOther?.readyOnAccount, true);
+  assert.equal(agyOpusRow.cells.terminal.kind, 'missing');
+  assert.deepEqual(agyOpusRow.cells.terminal.otherEfforts, []);
+  assert.equal(model.extraEffortRows.length, 1);
+  assert.equal(model.peerAgentRows.length, 1);
+  assert.equal(model.peerAgentRows[0]?.cells.terminal.kind, 'exact');
+  assert.equal(model.peerAgentRows[0]?.cells.terminal.row.agentVersion, '1.0');
+  assert.equal(safeExternalUrl('https://example.test/ok'), 'https://example.test/ok');
+  assert.equal(safeExternalUrl('javascript:alert(1)'), undefined);
 });
 
 test('editing a scenario clears only an incompatible lock on a changed selection, including unknown models',async ()=>{
