@@ -171,7 +171,7 @@ test('ACP handshake, model and implied effort selection, permission and incremen
   assert.deepEqual(result.usage, { outputTokens: 2 });
   const wire = frames();
   assert.deepEqual(wire.map(f => f.method), ['initialize', 'session/new', 'session/set_config_option', 'session/set_config_option', 'session/prompt', undefined]);
-  assert.deepEqual(wire[0].params, { protocolVersion: 1, clientInfo: { name: 'dsh-octopus', version: '1.3.0' },
+  assert.deepEqual(wire[0].params, { protocolVersion: 1, clientInfo: { name: 'dsh-octopus', version: '1.3.1' },
     clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
   assert.deepEqual(wire[1].params, { cwd: request.cwd, mcpServers: servers, _meta: { antigravity: { systemPrompt: { append: 'rules' } } } });
   assert.deepEqual(wire.slice(2, 4).map(f => [f.params.configId, f.params.value]), [['model', 'gemini'], ['thought_level', 'high']]);

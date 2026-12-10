@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.3.0-547DAE?style=flat-square" alt="Version 1.3.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.3.1-547DAE?style=flat-square" alt="Version 1.3.1" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -129,12 +129,12 @@ Read the settlement receipt for the exact `runId` **and** `turn`: an ACP stop is
 ### Step 1: Install the plugin
 
 **DSH Web (recommended)**  
-Go to **Plugins → Add plugin**, enter `dsh-octopus@1.3.0`, install and enable it. Restart DSH and refresh if prompted.
+Go to **Plugins → Add plugin**, enter `dsh-octopus@1.3.1`, install and enable it. Restart DSH and refresh if prompted.
 
 **CLI** (replace `web` with your target profile if needed)
 
 ```bash
-dsh plugin --profile web add dsh-octopus@1.3.0
+dsh plugin --profile web add dsh-octopus@1.3.1
 ```
 
 ### Step 2: Connect your local agents &amp; accounts

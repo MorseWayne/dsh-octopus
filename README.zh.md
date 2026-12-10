@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.3.0-547DAE?style=flat-square" alt="Version 1.3.0" /></a>
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-1.3.1-547DAE?style=flat-square" alt="Version 1.3.1" /></a>
   <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
@@ -129,12 +129,12 @@ DSH Octopus 提供**每轮按需鉴权的宿主能力桥**：你在 DSH 里配�
 ### 第 1 步：安装插件
 
 **方式一：DSH Web 界面（推荐）**  
-打开 **插件 → 添加插件**，输入 `dsh-octopus@1.3.0`，点击安装并启用；若 DSH 提示需要重启，重启后刷新页面即可。
+打开 **插件 → 添加插件**，输入 `dsh-octopus@1.3.1`，点击安装并启用；若 DSH 提示需要重启，重启后刷新页面即可。
 
 **方式二：命令行安装**（以 `web` profile 为例）
 
 ```bash
-dsh plugin --profile web add dsh-octopus@1.3.0
+dsh plugin --profile web add dsh-octopus@1.3.1
 ```
 
 ### 第 2 步：接入你的本地 Agent 与渠道
