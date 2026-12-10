@@ -172,7 +172,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   const targetName = team ? 'team_route_delegate' : 'subagent';
   const run = async (name: string, taskId?: string) => {
     const args = { category: route.category, workload: 'general', depth: 'routine',
-      prompt: childBrief, description: 'Verify fixture', name, ...(taskId === undefined ? {} : { taskId }) };
+      name, ...(taskId === undefined ? {prompt: childBrief, description: 'Verify fixture'} : {taskId}) };
     const since = root.session.seq;
     const requestStart = transport.requests.length;
     transport.callToolOnNextRequest(root.id, SMART_TOOL, args);
@@ -232,8 +232,8 @@ function assertNested(run: Run, route: RouteCase, targetName: string, isError: b
     assert.deepEqual({ provider: fields.provider, model: fields.model, reasoningEffort: fields.reasoning_effort }, route.target);
     assert.match(String(fields.prompt), /PRIVATE_DELEGATION_FIXTURE/);
   } else {
-    assert.deepEqual(args, { category: run.args.category, prompt: childBrief, description: run.args.description, name: run.args.name,
-      ...(run.args.taskId === undefined ? {} : { taskId: run.args.taskId }) });
+    const {workload, depth, ...fields} = run.args;
+    assert.deepEqual(args, fields);
   }
   return settle;
 }
@@ -251,6 +251,9 @@ function assertAutoReviews(run: Run, targetName: string, id: string, nestedArgs:
     const schema = request.messages.slice(1).map((_, i) => JSON.parse(textMessage(request, i + 1)))
       .find(entry => entry.kind === 'tool-schema' && entry.name === pending.name && entry.mode === pending.mode);
     assert.equal(typeof schema?.parameters?.properties?.prompt, 'object', `Auto Review must receive the real ${pending.name} schema`);
+    if (pending.name === SMART_TOOL || pending.name === 'team_route_delegate') {
+      assert.deepEqual([...schema.parameters.required].sort(), pending.name === SMART_TOOL ? ['category','depth','workload'] : ['category']);
+    }
   }
 }
 
@@ -382,7 +385,10 @@ for (const team of [false, true]) {
       assert.equal(ctx.permissionPresets.current(root.session), 'auto');
       // Assert allow first: on the unfixed router the actual nested Auto Review fails
       // even though our transport allows every valid pending action it receives.
-      const allowed = await run('allowed');
+      const newCard = async () => team ? (await ctx.agentTeams.createTask(root, {
+        subject: 'Verify fixture', description: childBrief,
+      })).id : undefined;
+      const allowed = await run('allowed', await newCard());
       assert.notEqual(allowed.message.isError, true, JSON.stringify(allowed.message.content));
       const innerAllowed = assertNested(allowed, route, targetName, false);
       assertAutoReviews(allowed, targetName, root.id, innerAllowed.arguments);
@@ -395,7 +401,7 @@ for (const team of [false, true]) {
       for (const [policy, code] of [['ask', 'APPROVAL_REJECTED'], ['never', 'AUTO_REVIEW_DENIED']] as const) {
         ctx.approval.setPolicy(root, policy);
         assert.equal(ctx.permissionPresets.current(root.session), 'auto');
-        const denied = await run(`denied-${policy}`);
+        const denied = await run(`denied-${policy}`, await newCard());
         assert.equal(denied.message.isError, true);
         assert.match(JSON.stringify(denied.message.content), /no child was started/i);
         const inner = assertNested(denied, route, targetName, true);

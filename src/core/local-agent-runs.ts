@@ -143,6 +143,7 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
   description?: string;
   cwd?: string;
   sessionId?: string;
+  sourceRunId?: string;
 }
 
 export interface LocalAgentPreviewSelection {
@@ -370,6 +371,7 @@ export interface LocalAgentRunReviewInfo {
 }
 
 export interface LocalAgentRunSnapshot {
+  latestDeliveredCorrection?: string; // Detail only, retained beyond transcript eviction.
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
   requireTaskReport?: boolean;

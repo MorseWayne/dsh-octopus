@@ -263,8 +263,8 @@ export async function resumeLocalAgentRun(
     });
     if (!res) return { ok: false, error: 'unavailable' };
     const body = await res.json().catch(() => ({})) as { ok?: boolean; turn?: number; error?: string };
-    if (!res.ok || body.ok === false) {
-      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    if (!res.ok || body.ok !== true) {
+      return { ok: false, error: body.error ?? (res.ok ? 'invalid_response' : `HTTP ${res.status}`) };
     }
     return { ok: true, turn: typeof body.turn === 'number' ? body.turn : 2 };
   } catch (err) {
@@ -299,8 +299,8 @@ export async function queueLocalAgentAction(
       turn?: number;
       error?: string;
     };
-    if (!res.ok || body.ok === false) {
-      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    if (!res.ok || body.ok !== true) {
+      return { ok: false, error: body.error ?? (res.ok ? 'invalid_response' : `HTTP ${res.status}`) };
     }
     return {
       ok: true,
@@ -1022,11 +1022,18 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
   };
 }
 
+export class WorkbenchOwnerRequired extends Error {
+  readonly sessionIds: string[];
+  constructor(ids: string[]) { super('Select the owning session'); this.sessionIds = ids; }
+}
+
 async function postWorkbench<T>(path: string, payload: LocalAgentPreviewRequest | LocalAgentStartRequest): Promise<T> {
   const response = await fetchWithFallback(octopusRunPath(path), { method: 'POST', credentials: 'same-origin', redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(payload) });
   if (!response) throw new Error('Workbench unavailable');
   const body = await response.json();
+  if (path === LOCAL_AGENT_START_PATH && response.status === 409 && Array.isArray(body.sessionIds))
+    throw new WorkbenchOwnerRequired(body.sessionIds);
   if (!response.ok || !body.ok) throw new Error(body.error ?? response.statusText);
   return body;
 }

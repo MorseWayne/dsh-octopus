@@ -5,10 +5,15 @@ import { CATEGORY_METADATA_BOUNDARY, CUSTOM_EXPECTED_EVIDENCE, promptString } fr
 import { validateTaskId } from './team-task.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
 
-export interface DelegateArgs { category: string; prompt: string; description: string; name?: string; taskId?: string }
+export interface DelegateArgs { category: string; prompt?: string; description?: string; name?: string; taskId?: string }
 const DELEGATE_FIELDS = ['category', 'prompt', 'description', 'name', 'taskId'];
 export const PROMPT_LIMIT = 200_000;
 export const DESCRIPTION_LIMIT = 200;
+
+export function standaloneBrief({prompt, description}: DelegateArgs) {
+  if (!prompt?.trim() || !description?.trim()) throw new PreparationRefused('Delegation without taskId requires a task prompt and description');
+  return {prompt, description};
+}
 
 /** Reject unknown, empty or oversized fields before any host side effect. */
 export function validateDelegateArgs(args: DelegateArgs): void {
@@ -17,9 +22,9 @@ export function validateDelegateArgs(args: DelegateArgs): void {
     if (!DELEGATE_FIELDS.includes(key)) throw new PreparationRefused(`Unknown delegation field: ${/^[a-zA-Z_]\w{0,40}$/u.test(key) ? key : '(unrecognized key)'}`);
     if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) throw new PreparationRefused(`Delegation ${key} must be a non-empty string`);
   }
-  if (!args.prompt?.trim() || !args.description?.trim()) throw new PreparationRefused('Delegation requires a task prompt and description');
-  if (args.taskId !== undefined) validateTaskId(args.taskId);
-  if (args.prompt.length > PROMPT_LIMIT || args.description.length > DESCRIPTION_LIMIT) throw new PreparationRefused('Task prompt or description exceeds the routing limit');
+  if (args.taskId === undefined) standaloneBrief(args);
+  else validateTaskId(args.taskId);
+  if ((args.prompt?.length ?? 0) > PROMPT_LIMIT || (args.description?.length ?? 0) > DESCRIPTION_LIMIT) throw new PreparationRefused('Task prompt or description exceeds the routing limit');
 }
 
 export function buildCategoryPrompt(category: ActiveCategory, prompt: string): string {

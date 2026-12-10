@@ -381,6 +381,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     turnId = requiredId(result.turn, 'turn');
     startingTurn = false;
     active = true;
+    event({ kind: 'phase', summary: 'Codex turn started', threadId, promptAccepted: true });
     for (const [method, params] of early) notify(method, params);
     early.length = 0;
     if (active) {
@@ -396,7 +397,6 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
           if (active) await rpc.call('turn/interrupt', { threadId, turnId });
         },
       });
-      event({ kind: 'phase', summary: 'Codex turn started', threadId });
     }
     await completed.promise;
     const response = transcript.response();

@@ -1,10 +1,12 @@
 export type OctopusTab = 'tasks' | 'worktrees' | 'basics' | 'agents' | 'routing';
 export interface OctopusLayout {
+  panelInfo?: { getSnapshot(): { activePanelId: string | null }; subscribe(listener: () => void): () => void };
   selectPanel(panel: string | null): void;
 }
 interface NavigationState {
   activeTab: OctopusTab;
   selectedRunId?: string;
+  sessionId?: string;
 }
 let state: NavigationState = { activeTab: 'tasks' };
 let layout: OctopusLayout | undefined;
@@ -22,7 +24,12 @@ export const workbenchNavigation = {
 
 export function bindOctopusLayout(service: OctopusLayout) {
   layout = service;
+  const panel = service.panelInfo;
+  const unsubscribe = panel?.subscribe(() => {
+    if (panel.getSnapshot().activePanelId !== 'octopus') selectWorkbenchRun();
+  });
   return () => {
+    unsubscribe?.();
     if (layout === service) {
       layout = undefined;
       state = { activeTab: 'tasks' };
@@ -35,9 +42,9 @@ export function hasWorkbench() {
 export function backToChat() {
   layout?.selectPanel(null);
 }
-export function openWorkbench(tab: OctopusTab = 'tasks', runId?: string) {
+export function openWorkbench(tab: OctopusTab = 'tasks', runId?: string, sessionId?: string) {
   if (!layout) return;
-  state = { ...state, activeTab: tab, ...(runId ? { selectedRunId: runId } : {}) };
+  state = runId ? { activeTab: tab, selectedRunId: runId, ...(sessionId ? { sessionId } : {}) } : { ...state, activeTab: tab };
   for (const listener of listeners) listener();
   layout.selectPanel('octopus');
 }

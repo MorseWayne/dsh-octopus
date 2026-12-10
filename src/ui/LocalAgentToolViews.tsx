@@ -423,7 +423,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           {trailingMeta && <span className="dtr-tv-meta">{trailingMeta}</span>}
           <ChevronSvg open={expanded} />
         </button>
-        {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn" onClick={() => openWorkbench('tasks', effectiveRunId)}>{t('octopusJump')}</button>}
+        {hasWorkbench() && effectiveRunId && <button type="button" className="dtr-tv-open-btn" onClick={() => openWorkbench('tasks', effectiveRunId, sessionId)}>{t('octopusJump')}</button>}
         {canOpen && effectiveRunId && (
           <button
             type="button"

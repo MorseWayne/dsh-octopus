@@ -52,6 +52,7 @@ import {
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
+import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
@@ -1957,9 +1958,15 @@ export function LocalAgentSessionInner({
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
-  const [draft, setDraft] = React.useState('');
-  const [sending, setSending] = React.useState(false);
-  const [steering, setSteering] = React.useState(false);
+  const { draft, setDraft, sendDraft, pending, error: draftError } = useRunDraft(runId);
+  const [steeringQueued, setSteeringQueued] = React.useState(false);
+  const sending = pending === 'send';
+  const steering = pending === 'steer' || steeringQueued;
+  const sizeDraftInput = React.useCallback((node: HTMLTextAreaElement | null) => {
+    if (!node) return;
+    node.style.height = 'auto';
+    if (draft) node.style.height = `${node.scrollHeight}px`;
+  }, [draft]);
   const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(sending || steering);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -1971,7 +1978,7 @@ export function LocalAgentSessionInner({
   const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('codex');
   const [handoffModel, setHandoffModel] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
-  const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy>('auto');
+  const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy | ''>('');
   const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(true);
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
@@ -2040,6 +2047,7 @@ export function LocalAgentSessionInner({
     if (!run?.agent) return;
     const other = agentStatuses.find(s => s.id !== run.agent && s.enabled && s.available)?.id ?? run.agent;
     setHandoffTarget(other);
+    setHandoffApproval('');
     setHandoffModel('');
     setHandoffEffort('');
   }, [run?.agent, agentStatuses]);
@@ -2047,7 +2055,7 @@ export function LocalAgentSessionInner({
   React.useEffect(() => {
     if (!live) {
       setStopping(false);
-      setSteering(false);
+      setSteeringQueued(false);
       return;
     }
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -2079,55 +2087,40 @@ export function LocalAgentSessionInner({
   const handleSendFollowUp = async () => {
     const text = draft.trim();
     if ((!text && !images.length) || sending || steering || readingImages) return;
-    if (live) {
-      setSending(true);
-      setResumeError(null);
-      const res = await queueAction({ action: 'enqueue', prompt: text, ...(images.length ? { images } : {}), ...overrideOptions() });
-      setSending(false);
-      if (res.ok) {
-        setDraft('');
-        clearImages();
-      } else {
-        setResumeError(res.error);
-      }
-      return;
-    }
-    if (!run?.canResume) return;
-    setSending(true);
+    if (!live && !run?.canResume) return;
     setResumeError(null);
-    pinnedRef.current = true;
-    const res = await resume(text, { ...overrideOptions(), ...(images.length ? { images } : {}) });
-    setSending(false);
-    if (res.ok) {
-      setDraft('');
-      clearImages();
-    } else {
-      setResumeError(res.error);
-    }
+    if (!live) pinnedRef.current = true;
+    const options = { ...overrideOptions(), ...(images.length ? { images } : {}) };
+    const res = await sendDraft('send', () => live
+      ? queueAction({ action: 'enqueue', prompt: text, ...options })
+      : resume(text, options));
+    if (res?.ok) clearImages();
   };
 
   const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string, itemImages?: LocalAgentImageAttachment[]) => {
     const text = (overridePrompt ?? draft).trim();
     const activeImages = overridePrompt !== undefined ? itemImages ?? [] : images;
     if ((!text && !activeImages.length) || sending || steering || readingImages) return;
-    setSteering(true);
+    if (overridePrompt !== undefined) setSteeringQueued(true);
     setResumeError(null);
     pinnedRef.current = true;
     const opts = overridePrompt !== undefined
       ? { ...(itemModel ? { model: itemModel } : {}), ...(itemEffort ? { effort: itemEffort } : {}) }
       : overrideOptions();
-    const res = await queueAction({
+    const steer = () => queueAction({
       action: 'steer',
       prompt: text,
       ...(activeImages.length && !itemId ? { images: activeImages } : {}),
       ...(itemId ? { itemId } : {}),
       ...opts,
     });
-    setSteering(false);
-    if (res.ok) {
-      if (overridePrompt === undefined) { setDraft(''); clearImages(); }
+    if (overridePrompt === undefined) {
+      const res = await sendDraft('steer', steer);
+      if (res?.ok) clearImages();
     } else {
-      setResumeError(res.error);
+      const res = await steer();
+      setSteeringQueued(false);
+      if (!res.ok) setResumeError(res.error);
     }
   };
 
@@ -2140,8 +2133,8 @@ export function LocalAgentSessionInner({
       ...(handoffModel ? { model: handoffModel } : {}),
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
-      ...(handoffTarget === 'agy' ? { approvalPolicy: handoffApproval } : {}),
-      shareWorktree: Boolean(run.worktree?.status === 'active' && handoffShareWorktree),
+      ...(handoffTarget === 'agy' && handoffApproval ? { approvalPolicy: handoffApproval } : {}),
+      shareWorktree: handoffShareWorktree,
     });
     setHandoffBusy(false);
     if (res.ok) {
@@ -2247,6 +2240,8 @@ export function LocalAgentSessionInner({
                 type="button"
                 className="dtr-sv-btn"
                 onClick={() => {
+                  setHandoffApproval('');
+                  setHandoffShareWorktree(run.worktree?.status === 'active');
                   setHandoffOpen(v => !v);
                   setHandoffError(null);
                 }}
@@ -2282,7 +2277,7 @@ export function LocalAgentSessionInner({
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
               {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
               {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
-              {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId)}>{t('octopusJump')}</button>}
+              {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId, run.sessionId)}>{t('octopusJump')}</button>}
             </div></details>
             <button type="button" className="dtr-sv-btn" onClick={() => refresh()}>
               {t('localAgentsRefresh')}
@@ -2371,6 +2366,18 @@ export function LocalAgentSessionInner({
             </label>
           )}
 
+          {handoffTarget === 'agy' && (
+            <label className="dtr-sv-handoff-approval">
+              <span>{t('octopusApproval')}</span>
+              <OctopusSelect variant="inline" size="sm" searchable={false} disabled={handoffBusy}
+                aria-label={t('octopusApproval')} value={handoffApproval}
+                onChange={next => setHandoffApproval(next as DelegatedApprovalPolicy | '')}
+                options={[{ value: '', label: run.agent === 'agy' && run.evidence?.approvalPolicy
+                  ? t('octopusInheritedApproval', { policy: executionLabel(run.evidence.approvalPolicy, t) }) : t('octopusDefault') },
+                  ...(['auto', 'review', 'file-only'] as const).map(p => ({ value: p, label: executionLabel(p, t), detail: p }))]}
+              />
+            </label>
+          )}
           <div className="dtr-sv-merge-row">
             <input
               type="text"
@@ -2397,25 +2404,7 @@ export function LocalAgentSessionInner({
               {t('localAgentsWorktreeCancel')}
             </button>
           </div>
-          {handoffTarget === 'agy' && (
-            <label className="dtr-sv-handoff-approval">
-              <span>{t('octopusApproval')}</span>
-              <OctopusSelect
-                variant="inline"
-                size="sm"
-                searchable={false}
-                aria-label={t('octopusApproval')}
-                value={handoffApproval}
-                onChange={next => setHandoffApproval(next as DelegatedApprovalPolicy)}
-                options={(['auto', 'review', 'file-only'] as const).map(p => ({
-                  value: p,
-                  label: executionLabel(p, t),
-                  detail: p,
-                }))}
-              />
-            </label>
-          )}
-          {handoffError && <div className="dtr-sv-wt-msg" data-tone="error">{handoffError}</div>}
+          {handoffError && <div role="alert" className="dtr-sv-wt-msg" data-tone="error">{handoffError}</div>}
         </div>
       )}
 
@@ -2578,17 +2567,18 @@ export function LocalAgentSessionInner({
             </div>
           )}
 
-          {resumeError && <div className="dtr-sv-wt-msg" data-tone="error">{resumeError}</div>}
+          {(resumeError || draftError) && <div role="alert" className="dtr-sv-wt-msg" data-tone="error">{resumeError || draftError}</div>}
 
           <div className="dtr-sv-composer-row">
             {(images.length > 0 || imageError) && <div style={{ gridColumn: '1 / -1' }}>{images.length > 0 && <ImageStrip images={images} t={t} onRemove={removeImage} />}{imageError && <div role="alert">{t('localAgentsImageInvalid')}</div>}</div>}
             <textarea
               className="dtr-sv-textarea"
               rows={2}
+              ref={sizeDraftInput}
               value={draft}
               disabled={sending || steering}
               placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}
-              onChange={e => { setDraft(e.target.value); e.currentTarget.style.height = 'auto'; e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`; }}
+              onChange={e => setDraft(e.currentTarget.value)}
               onPaste={onPaste}
               onDragOver={e => { if (!sending && !steering) e.preventDefault(); }}
               onDrop={onDrop}

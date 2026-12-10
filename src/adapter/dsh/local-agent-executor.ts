@@ -15,6 +15,7 @@ import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 
 export interface LocalAgentStreamEvent {
+  promptAccepted?: true;
   kind: LocalAgentRunEventKind;
   /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
   agyTerminalRequested?: true;

@@ -35,14 +35,14 @@ import type { Target } from '../../core/routing-policy.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { resolveActiveCategory, resolveActiveRegistry } from '../../core/active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.ts';
-import { DIAGNOSTICS, buildCategoryPrompt, outcomeState, validateDelegateArgs } from '../../core/delegation.ts';
+import { DIAGNOSTICS, PROMPT_LIMIT, buildCategoryPrompt, outcomeState, standaloneBrief, validateDelegateArgs } from '../../core/delegation.ts';
 import type { DelegateArgs } from '../../core/delegation.ts';
 import { REMINDER_REFRESH_TURNS, REMINDER_SOURCE, SMART_REMINDER_REFRESH_TURNS, buildNativeSubagentGuidance, buildNativeSubagentReminder, buildSmartSubagentGuidance, buildSmartSubagentReminder, buildTeamFallbackGuidance, shouldEmitNativeSubagentReminder, validateNativeSubagentCall } from '../../core/native-subagent.ts';
 import type { LocalAgentsPromptContext, SessionRouteContext, VisibleReminderMessage } from '../../core/native-subagent.ts';
 import { liveAuthorization, assertAuthorizedRoute } from './authorization.ts';
 import { ExecutionStore, policyDigest } from '../../core/execution-store.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
-import { TeamTasks, boundTaskBrief } from './team-task.ts';
+import { TeamTasks, boundTaskBrief, teamBriefParameters } from './team-task.ts';
 import { ToolReceipts } from './tool-receipts.ts';
 export { Config } from './config.ts';
 
@@ -223,7 +223,9 @@ export class TeamRouter {
     // No awaits between this board+audit re-read, durable reservation and native
     // submission. Concurrent calls in this Host cannot both reserve the same task.
     const task = initialTask && this.tasks.check(agent, initialTask.id, initialTask.revision);
-    const prompt = buildCategoryPrompt(category, task ? `${boundTaskBrief(task)}\n\n${args.prompt}` : args.prompt);
+    const brief = task ? boundTaskBrief(task, args) : standaloneBrief(args);
+    const prompt = buildCategoryPrompt(category, brief.prompt);
+    if (task && prompt.length > PROMPT_LIMIT) throw receiptError('not_started', 'Combined Team task brief exceeds the routing limit');
     const record = this.store.begin(teamId, {
       categoryId: category.id, categoryNameAtStart: category.nameEn, categoryOrigin: category.origin,
       source: reviewed ? 'scenario' : category.bindingSource, target, policyDigest: configDigest,
@@ -234,7 +236,7 @@ export class TeamRouter {
       reviewed?.entering();
       witness.executionId = record.id;
       activation = await this.ctx.subagents.startActivation({
-        provider: 'spawn', parent: agent, label: args.description,
+        provider: 'spawn', parent: agent, label: brief.description,
         // A correlation ID the Lead can inspect even if the Host never returns a
         // receipt. Requesting it is not evidence that the child exists or ran.
         ...(task ? {childId: SessionId(record.id)} : {}),
@@ -334,10 +336,8 @@ export class TeamRouter {
       description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. Use smart_subagent for scenario routing. Use team_route_status for live settings and existing executions.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active category ID. Read team_route_status for the current active category list.' },
-        prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints and acceptance criteria. The child does not inherit conversation history.' },
-        description: { type: 'string', required: true, description: 'Short user-facing task title displayed in the UI (at most 200 characters). Write it in the user\'s conversation language (e.g., concise Simplified Chinese when conversing in Chinese), plain and readable.' },
+        ...teamBriefParameters,
         name: { type: 'string', description: 'Optional native child name; lowercase words joined by hyphens, not lead.' },
-        taskId: { type: 'string', description: 'Optional existing Team task ID (e.g. task-1). Checks ownership, readiness and advisory write overlaps before starting.' },
       }, output,
       finalizeContent: receipts.finalizeContent,
       isConcurrencySafe: () => true,
@@ -421,7 +421,7 @@ export class TeamRouter {
     const localAgents = this.localPromptContext(current);
     const forTeamTask = (base: string, tool: string) => {
       if (!base || !current.behavior.guidance || !this.ownedTeamTools.has(agent) || !this.reviewed.liveAgentTool(agent, tool)) return base;
-      return `${base}\nExisting Team task: pass taskId to ${tool}; team_route_status finds its current owner. Separate write scopes; verify the deliverable.`;
+      return `${base}\nExisting Team task: pass taskId to ${tool} to reuse its brief. Omit prompt unless adding requirements. team_route_status shows its owner. Separate write scopes; verify the deliverable.`;
     };
     if ((current.smart || current.scenarioRoutes || this.configuration.routing.get() === undefined) && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';

@@ -10,7 +10,7 @@ import {
   formatRunDuration,
 } from '../core/local-agent-runs.ts';
 import { localStatusView } from './local-agent-status.ts';
-import { previewWorkbenchRoute, startWorkbenchRun, useLocalAgentRuns } from './local-agent-runs-client.ts';
+import { previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { AgyAcpSettingsSection } from './agy/index.ts';
@@ -133,13 +133,19 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
   );
 }
 
+type StartSource = { sourceRunId?: string; sessionId?: string };
+
 function TaskForm({
+  source, sourceRun, sessionsById,
   simulator,
   config,
   agents,
   t,
   onStarted,
 }: {
+  source?: StartSource;
+  sourceRun?: LocalAgentRunSnapshot | undefined;
+  sessionsById?: WorkbenchSessions | undefined;
   simulator?: boolean;
   config: RoutingConfig;
   agents: readonly LocalAgentStatus[];
@@ -147,6 +153,13 @@ function TaskForm({
   onStarted?: () => void;
 }) {
   const categories = React.useMemo(() => resolveActiveRegistry(config), [config]);
+  const [ownerChoices, setOwnerChoices] = React.useState<string[]>([]);
+  const [ownerId, setOwnerId] = React.useState('');
+  const ownerTrigger = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => { if (ownerChoices.length) ownerTrigger.current?.focus(); }, [ownerChoices]);
+  const formOwner = ownerId || (!ownerChoices.length && (source?.sessionId || sourceRun?.sessionId)) || '';
+  const owner = formOwner ? sessionsById?.[formOwner] : undefined;
+  const baseDir = owner?.cwd || (!formOwner && !ownerChoices.length && (sourceRun?.worktree?.repoRoot || sourceRun?.cwd));
   const [agent, setAgent] = React.useState('');
   const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -180,6 +193,7 @@ function TaskForm({
     if (approval === 'auto' || approval === 'review' || approval === 'file-only') args.approvalPolicy = approval;
     if (fields.has('strict')) args.requiresStrictReadOnly = true;
     if (fields.has('resume')) args.requiresResume = true;
+    if (ownerChoices.length && !ownerChoices.includes(ownerId)) { setError(t('octopusChooseSession')); return; }
     if (!simulator && !value('prompt') && !attachments.images.length) { setError(t('octopusPrompt')); return; }
     if (attachments.readingImages) return;
     if (attachments.images.length) args.requiresImage = true;
@@ -190,7 +204,7 @@ function TaskForm({
       if (simulator) setSelection((await previewWorkbenchRoute(args)).selection);
       else {
         const result = await startWorkbenchRun({
-          ...args,
+          ...args, ...(ownerId ? { sessionId: ownerId } : source),
           prompt: value('prompt'),
           ...(attachments.images.length ? { images: attachments.images } : {}),
           ...(value('cwd') ? { cwd: value('cwd') } : {}),
@@ -203,7 +217,8 @@ function TaskForm({
         onStarted?.();
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof WorkbenchOwnerRequired) { setOwnerChoices(e.sessionIds); setOwnerId(''); setError(t(e.sessionIds.length ? 'octopusChooseSession' : 'octopusOpenOwner')); }
+      else setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -255,6 +270,18 @@ function TaskForm({
       <fieldset disabled={busy}>
         {!simulator && (
           <div>
+            {ownerChoices.length > 0 && <label>{t('octopusChooseSession')}
+              <OctopusSelect triggerRef={ownerTrigger} showDetailInTrigger aria-label={t('octopusChooseSession')} aria-required="true" disabled={busy}
+                value={ownerId} placeholder={t('octopusChooseSession')}
+                onChange={id => { setOwnerId(id); clearFeedback(); }}
+                options={ownerChoices.map(id => ({ value: id, label: sessionsById?.[id]?.displayTitle || sessionsById?.[id]?.title || id,
+                  detail: [sessionsById?.[id]?.cwd, id].filter(Boolean).join(' · ') }))} />
+            </label>}
+            {!ownerChoices.length && <p>{formOwner ? `${t('octopusOwner')}: ${owner?.displayTitle || owner?.title || formOwner}`
+              : sourceRun ? t('octopusDirectOwner') : t('octopusAutoOwner')}</p>}
+            <label>{t('octopusCwd')}
+              <input name="cwd" placeholder={baseDir || t(formOwner ? 'octopusSessionDirectory' : 'octopusDirectDirectory')} />
+            </label>
             <label>{t('octopusGoal')}
             <textarea name="prompt" rows={3} placeholder={t('octopusPrompt')} onPaste={attachments.onPaste} onDragOver={event => { if (!busy) event.preventDefault(); }} onDrop={attachments.onDrop} /></label>
             {attachments.images.length > 0 && <ImageStrip images={attachments.images} t={t} onRemove={attachments.remove} />}
@@ -374,10 +401,6 @@ function TaskForm({
                 ]}
               />
             </label>
-            <label>
-              {t('octopusCwd')}
-              <input name="cwd" placeholder="cwd" />
-            </label>
           </details>
         )}
         <button className="oct-primary" disabled={busy || !categories.entries.length}>
@@ -456,13 +479,14 @@ function WorkbenchModal({ title, close, children }: { title: string; close: () =
 type DeleteTarget = { kind: 'run'; run: LocalAgentRunSnapshot } | { kind: 'group'; group: WorkbenchSessionGroup };
 
 export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit<Props, 'editor'> & { renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode; sessionsById?: WorkbenchSessions | undefined }) {
-  const { activeTab, selectedRunId } = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
+  const { activeTab, selectedRunId, sessionId } = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
   const list = useLocalAgentRuns();
   const unread = useLocalAgentUnread();
   const adapters = useAdapters(config);
   const [filter, setFilter] = React.useState<'all' | 'live' | 'changes'>('all');
   const [query, setQuery] = React.useState('');
-  const [newTaskOpen, setNewTaskOpen] = React.useState(false);
+  const [startSource, setStartSource] = React.useState<StartSource>();
+  const newTaskOpen = !!startSource;
   const [target, setTarget] = React.useState<DeleteTarget | null>(null);
   const [discardBranch, setDiscardBranch] = React.useState('');
   const [deleting, setDeleting] = React.useState(false);
@@ -531,7 +555,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
   };
-  const closeNew = React.useCallback(() => setNewTaskOpen(false), []);
+  const closeNew = React.useCallback(() => setStartSource(undefined), []);
   const closeDelete = React.useCallback(() => { if (!deleting) { setTarget(null); setDeleteError(''); } }, [deleting]);
   const requestDelete = (next: DeleteTarget) => { setDiscardBranch(''); setDeleteError(''); setTarget(next); };
   const openFullDiff = React.useCallback((file?: string | null) => {
@@ -550,7 +574,9 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
   const allGroups = groupWorkbenchRuns(list.runs, sessionsById, options);
   const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
   const recentGroups = new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key));
-  const selected = selectedRunId && (list.loading || list.runs.some(run => run.runId === selectedRunId)) ? selectedRunId : list.runs[0]?.runId;
+  const currentSessions = Object.entries(sessionsById ?? {}).filter(([, session]) => (session.retainedBy?.mainView ?? 0) > 0);
+  const currentSession = currentSessions.length === 1 ? currentSessions[0]![0] : undefined;
+  const selected = selectedRunId ?? (currentSession && list.runs.find(run => run.sessionId === currentSession)?.runId) ?? list.runs[0]?.runId;
   React.useEffect(() => {
     setFullDiffOpen(false);
     setFullDiffFocusFile(null);
@@ -567,7 +593,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
       const result = await list.deleteRun(id, target.kind === 'run' ? { discardWorktree: Boolean(discardBranch && targetRun?.worktree?.status === 'active' && targetRun.worktree.branch === discardBranch) } : { onlySettled: true });
       if (result.ok) deleted.add(id); else failures.push(result.error);
     }
-    if (selected && deleted.has(selected)) selectWorkbenchRun(list.runs.find(run => !deleted.has(run.runId))?.runId);
+    if (selected && deleted.has(selected)) selectWorkbenchRun();
     setDeleting(false);
     if (failures.length) {
       setDeleteError(failures.join(' · '));
@@ -607,7 +633,10 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
       <aside className="oct-rail" hidden={railCollapsed || showFullDiff}>
         <div className="oct-rail-toolbar">
           <label className="oct-search"><WorkbenchIcon name="search"/><input aria-label={t('octopusSearchRuns')} placeholder={t('octopusSearchRuns')} value={query} onChange={event => setQuery(event.currentTarget.value)}/>{query && <button type="button" aria-label={t('octopusClearSearch')} onClick={() => setQuery('')}>×</button>}</label>
-          <button className="oct-new" type="button" aria-expanded={newTaskOpen} onClick={() => setNewTaskOpen(true)}>+ {t('octopusNew')}</button>
+          <button className="oct-new" type="button" aria-expanded={newTaskOpen} onClick={() => {
+             setStartSource(selectedRunId ? { sourceRunId: selectedRunId, ...(sessionId ? { sessionId } : {}) }
+               : currentSession ? { sessionId: currentSession } : {});
+          }}>+ {t('octopusNew')}</button>
         </div>
         <div className="oct-filters">{(['all', 'live', 'changes'] as const).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{t(filterLabels[key])} <span>{counts[key]}</span></button>)}</div>
         {list.error && <p role="alert">{list.error}</p>}{adapters.error && <p role="alert">{adapters.error}</p>}
@@ -681,7 +710,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
     </div> : null}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel t={t} sessionsById={sessionsById}/></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'worktrees'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
-    {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}
+    {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm source={startSource!} sourceRun={list.runs.find(run => run.runId === startSource?.sourceRunId)} sessionsById={sessionsById} config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}
     {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
       <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>
       {target.kind === 'run' && targetRun ? <><p>{t('octopusDeleteDescription')}</p><p className="oct-delete-title"><strong>{targetRun.description}</strong><br/><span>{[targetRun.agentLabel, targetRun.model, targetRun.effort].filter(Boolean).join(' · ')}</span></p>{isLocalAgentRunLive(targetRun.phase) && <p className="oct-delete-warning">{t('octopusDeleteLive')}</p>}{targetRun.worktree?.status === 'active' && <><code className="oct-branch-pill"><WorkbenchIcon name="branch"/>{targetRun.worktree.branch}</code><label className="oct-discard-option"><input type="checkbox" checked={discardBranch === targetRun.worktree.branch} disabled={deleting} onChange={event => setDiscardBranch(event.currentTarget.checked ? targetRun.worktree!.branch : '')}/>{t('octopusDiscardWithDelete')}</label></>}</> : target.kind === 'group' && <p>{t('octopusClearDescription', { title: target.group.title, count: target.group.settledDeletableIds.length })}</p>}

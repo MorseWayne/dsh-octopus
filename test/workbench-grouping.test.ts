@@ -34,6 +34,17 @@ test('search finds task fields and parent title without mutating runs', () => {
   assert.equal(groupWorkbenchRuns([a], undefined, { query: 'absent' }).length, 0);
 });
 
+test('file search matches recorded basenames and paths on just the affected rows', () => {
+  const a = run('a', { evidence: { writeBoundary: 'worktree', approvalPolicy: 'auto',
+    changedFiles: ['src/ui/Input.tsx', 'docs\\setup\\Guide.md'], changedFilesTruncated: true } });
+  const b = run('b', { evidence: { writeBoundary: 'workspace-write', approvalPolicy: 'auto' } });
+  for (const query of [' input.TSX ', 'SRC/ui/inp', 'src\\ui', 'setup/guide', 'docs\\setup']) {
+    const groups = groupWorkbenchRuns([a, b, run('legacy')], undefined, { query });
+    assert.deepEqual(groups.flatMap(group => group.runs.map(run => run.runId)), ['a']);
+  }
+  assert.equal(matchesWorkbenchSearch(a, '', 'absent'), false);
+});
+
 test('relative times are concise and clamp future timestamps', () => {
   const now = 1_000_000_000;
   for (const [ms, en, zh] of [[-1, 'now', '刚刚'], [30_000, 'now', '刚刚'], [180_000, '3m', '3分钟'], [7_200_000, '2h', '2小时'], [259_200_000, '3d', '3天']] as const) {

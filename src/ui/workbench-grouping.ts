@@ -1,6 +1,6 @@
 import { isLocalAgentRunLive, type LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 
-export interface WorkbenchSessionInfo { title?: string; displayTitle?: string; cwd?: string; running?: boolean; updatedAt?: number }
+export interface WorkbenchSessionInfo { retainedBy?: { mainView?: number }; title?: string; displayTitle?: string; cwd?: string; running?: boolean; updatedAt?: number }
 export type WorkbenchSessions = Readonly<Record<string, WorkbenchSessionInfo>>;
 export interface WorkbenchSessionGroup {
   key: string;
@@ -18,8 +18,11 @@ export interface WorkbenchGroupingOptions { locale?: string; query?: string; unr
 
 export function matchesWorkbenchSearch(run: LocalAgentRunSnapshot, sessionTitle: string, query: string): boolean {
   const needle = query.trim().toLocaleLowerCase();
-  return !needle || [run.description, run.agentLabel, run.model, run.category, run.worktree?.branch, sessionTitle]
-    .some(value => value?.toLocaleLowerCase().includes(needle));
+  if (!needle) return true;
+  const pathNeedle = needle.replaceAll('\\', '/');
+  return [run.description, run.agentLabel, run.model, run.category, run.worktree?.branch, sessionTitle]
+    .some(value => value?.toLocaleLowerCase().includes(needle))
+    || Boolean(run.evidence?.changedFiles?.some(path => path.toLocaleLowerCase().replaceAll('\\', '/').includes(pathNeedle)));
 }
 
 export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessionsById?: WorkbenchSessions, options: WorkbenchGroupingOptions = {}): WorkbenchSessionGroup[] {

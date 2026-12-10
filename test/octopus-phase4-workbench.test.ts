@@ -9,6 +9,7 @@ import { runInNewContext } from 'node:vm';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import Commands from '@deepseek-ai/dsh-commands';
+import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
 import { NativeHarness } from './helpers.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
@@ -149,7 +150,7 @@ test(
     assert.equal(h.ctx.agents.list().length, 0);
     for (const action of ['merge', 'squash', 'discard']) {
       const path = action === 'squash' ? '/api/team-router/local-agents/runs/start' : '/api/octopus/runs/start';
-      const receipt = await (await invoke(path, { prompt: 'Change source', cwd: repo })).json();
+      const receipt = await (await invoke(path, { prompt: 'Make the requested edit', cwd: repo })).json();
       assert.equal(receipt.ok, true, receipt.error);
       const runId = receipt.runId;
       const controller = new AbortController();
@@ -178,6 +179,29 @@ test(
       assert.equal(run.evidence.accountId, 'full');
       assert.equal(run.evidence.writeBoundary, 'worktree');
       assert.deepEqual(run.evidence.changedFiles, ['source']);
+      if (action === 'merge') {
+        const list = await (await invoke('/api/octopus/runs')).json();
+        const ctrl = new AbortController();
+        const stream = await invoke('/api/octopus/runs/stream', undefined, ctrl.signal);
+        const reader = stream.body!.getReader();
+        try {
+          const snapshot = new TextDecoder().decode((await reader.read()).value);
+          const data = snapshot.split('\n').find(line => line.startsWith('data: '));
+          assert.ok(data);
+          for (const listing of [list, JSON.parse(data.slice(6))]) {
+            const [listed] = listing.runs;
+            assert.deepEqual(listed.evidence.changedFiles, ['source']);
+            assert.equal(listed.transcript, undefined);
+            assert.equal(listed.response, undefined);
+            assert.equal(listed.taskReport, undefined);
+            const groups = groupWorkbenchRuns(listing.runs, undefined, { query: 'SOURCE' });
+            assert.deepEqual(groups.flatMap(group => group.runs.map(row => row.runId)), [runId]);
+          }
+        } finally {
+          ctrl.abort();
+          await reader.cancel();
+        }
+      }
       assert.ok(run.transcript.some((item: { text?: string }) => item.text === 'review change'));
       router.localAgents.tracker.flushToDisk();
       const recovered = new LocalAgentRunTracker({ storagePath: join(h.directory, 'local-agent-runs.json') });
@@ -254,6 +278,7 @@ test('AGY starts resolve the requested live root and create a parent only when n
   const routing = createDefaultRoutingConfig();
   routing.localAgents = createDefaultLocalAgentsConfig();
   const parents: string[] = [];
+  const directories: string[] = [];
   const registry = new AgentAdapterRegistry([
     {
       manifest: BUILTIN_AGENT_MANIFESTS.agy,
@@ -270,6 +295,7 @@ test('AGY starts resolve the requested live root and create a parent only when n
       },
       async executeTurn(request) {
         parents.push(String(request.parentAgent?.id));
+        directories.push(request.cwd);
         return { response: 'ok', durationMs: 1 };
       },
     },
@@ -286,33 +312,53 @@ test('AGY starts resolve the requested live root and create a parent only when n
   const missing = await noSessions.startRunFromUi({ prompt: 'inspect', cwd: h.directory });
   assert.ok(!missing.ok && missing.status === 409);
   assert.equal(noSessions.tracker.list().length, 0);
-  for (const selection of ['create', 'exact', 'fallback']) {
-    const second = selection === 'exact' ? await h.lead() : undefined;
-    const request = {
-      prompt: 'inspect',
-      cwd: h.directory,
-      ...(second
-        ? { sessionId: String(second.id) }
-        : selection === 'fallback'
-          ? { sessionId: 'stale-session' }
-          : {}),
-    };
-    const result = await tools.startRunFromUi(request);
+  const routes = new Map<string, Route>();
+  h.ctx.provide('connection', { fetch: { register(route: Route) { routes.set(route.path, route); return () => {}; } } });
+  h.fibers.push(await h.ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, tools.routeActions()); } }));
+  const start = async (body = {}, prefix = '/api/octopus') => {
+    const route = routes.get(prefix + '/runs/start')!;
+    assert.equal(route.auth, 'required');
+    const response = await route.fetch(new Request('http://localhost' + route.path, {
+      method: 'POST', body: JSON.stringify({ prompt: 'inspect', ...body }),
+    }));
+    return { status: response.status, ...await response.json() };
+  };
+  const run = async (body: object, directory: string, prefix?: string) => {
+    const result = await start(body, prefix);
     assert.ok(result.ok, JSON.stringify(result));
-    const owner = second ?? h.ctx.agents.list()[0]!;
-    assert.equal(tools.tracker.get(result.runId)?.sessionId, String(owner.id));
-    if (!tools.tracker.turnResult(result.runId, 1))
-      await new Promise<void>((resolve) => {
-        const off = tools.tracker.subscribe(() => {
-          if (tools.tracker.turnResult(result.runId, 1)) {
-            off();
-            resolve();
-          }
-        });
-      });
-    assert.equal(parents.at(-1), String(owner.id));
+    if (!tools.tracker.turnResult(result.runId, 1)) await new Promise<void>(resolve => {
+      const off = tools.tracker.subscribe(() => { if (tools.tracker.turnResult(result.runId, 1)) { off(); resolve(); } });
+    });
     assert.equal(tools.tracker.get(result.runId)?.phase, 'completed');
-  }
+    assert.equal(directories.at(-1), directory);
+    assert.equal(tools.tracker.get(result.runId)?.sessionId, parents.at(-1));
+    return result.runId;
+  };
+  const refused = async (body: object) => {
+    const count = tools.tracker.list().length;
+    const result = await start(body);
+    assert.equal(result.status, 409, JSON.stringify(result));
+    assert.equal(tools.tracker.list().length, count);
+    return result;
+  };
+  await refused({ sessionId: 'stale-before-create' });
+  for (const body of [{}, { cwd: './relative' }]) assert.match((await refused(body)).error, /absolute working directory/);
+  const first = await run({ cwd: h.directory }, h.directory);
+  const firstOwner = parents.at(-1)!;
+  await run({}, h.directory);
+  assert.equal(parents.at(-1), firstOwner);
+  const second = await h.lead();
+  const secondDir = join(h.directory, 'second-project');
+  await mkdir(secondDir);
+  await h.ctx.workingDirectory.set(second, secondDir);
+  assert.deepEqual(new Set((await refused({})).sessionIds), new Set([firstOwner, String(second.id)]));
+  await refused({ sessionId: 'stale-session' });
+  assert.deepEqual(new Set((await refused({ sourceRunId: 'deleted-task' })).sessionIds), new Set([firstOwner, String(second.id)]));
+  await refused({ sourceRunId: first, sessionId: String(second.id) });
+  const selected = await run({ sessionId: String(second.id) }, secondDir, '/api/team-router/local-agents');
+  assert.equal(parents.at(-1), String(second.id));
+  await run({ sourceRunId: selected }, secondDir);
+  assert.equal(parents.at(-1), String(second.id));
   tools.tracker.flushToDisk();
 });
 
@@ -340,6 +386,7 @@ test(
           installLocalAgentRunRoutes(scope, tracker, {
             start: async () => ({ ok: false, status: 409, error: 'fixture' }),
             preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
+            handoff: async () => ({ ok: false, status: 409, error: 'fixture' }),
           });
         },
       });
@@ -350,18 +397,19 @@ test(
           'host-tools',
           'runs',
           'runs/start',
+          'runs/handoff',
           prefix.includes('octopus') ? 'routing/preview' : 'preview',
         ]) {
-          const post = suffix.includes('start') || suffix.includes('preview');
+          const post = suffix.includes('start') || suffix.includes('preview') || suffix.includes('handoff');
           const request = () =>
             new Request(
               'http://localhost' + prefix + suffix,
-              post ? { method: 'POST', body: suffix === 'runs/start' ? '{"prompt":"fixture"}' : '{}' } : {},
+              post ? { method: 'POST', body: suffix === 'runs/start' ? '{"prompt":"fixture"}' : suffix === 'runs/handoff' ? '{"runId":"x","targetAgent":"agy"}' : '{}' } : {},
             );
           assert.equal((await fetch(request(), { principal: { kind: 'guest' } })).status, 403);
           assert.equal(
             (await fetch(request(), connection!.browserPeer)).status,
-            suffix === 'runs/start' ? 409 : 200,
+            suffix === 'runs/start' || suffix === 'runs/handoff' ? 409 : 200,
           );
         }
       }
@@ -574,7 +622,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.equal(selectedSessions, true);
       assert.match(tasksMarkup, /DSH Octopus/);
       assert.match(tasksMarkup, /aria-expanded="false"[^>]*>\+ New task/);
-      assert.match(tasksMarkup, /aria-label="Search tasks or sessions"/);
+      assert.match(tasksMarkup, /aria-label="Search tasks, sessions or changed files"/);
       assert.doesNotMatch(tasksMarkup, /role="dialog"/);
       assert.doesNotMatch(tasksMarkup, /name="prompt"/);
       assert.match(tasksMarkup, /Ready to merge/);
@@ -598,11 +646,14 @@ test('shipped client registers native slots, navigates the global layout and ret
         url: 'http://fixture.local/dsh/api/octopus/routing/preview',
         body: { category: 'deep', depth: 'complex', requiresResume: true, accountId: 'fixture' },
       });
-      renderToStaticMarkup(React.createElement(taskForm!, { ...taskFormProps!, simulator: false }));
+      const startMarkup = renderToStaticMarkup(React.createElement(taskForm!, { ...taskFormProps!, simulator: false,
+        source: { sourceRunId: 'from-b', sessionId: 'project-b' }, sessionsById: { 'project-b': { displayTitle: 'Project B', cwd: '/repo/b' } } }));
+      assert.match(startMarkup, /Owning session: Project B/);
+      assert.match(startMarkup, /placeholder="\/repo\/b"/);
       await submit!(formEvent({ prompt: 'write a test', category: 'deep', writeMode: 'worktree' }));
       assert.deepEqual(requests.pop(), {
         url: 'http://fixture.local/dsh/api/octopus/runs/start',
-        body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree' },
+        body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree', sourceRunId: 'from-b', sessionId: 'project-b' },
       });
       buttons.get('Back to chat')!();
       assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);

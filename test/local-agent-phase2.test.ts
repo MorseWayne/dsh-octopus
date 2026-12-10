@@ -307,12 +307,12 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
     const repo = join(tmpRoot, 'repo');
     const wtBase = join(tmpRoot, 'worktrees');
-    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
-    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test User']);
-    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { stdio: 'inherit' });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test User'], { stdio: 'inherit' });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'], { stdio: 'inherit' });
     writeFileSync(join(repo, 'auth.ts'), 'export const token = 1;\n', 'utf8');
-    execFileSync('git', ['-C', repo, 'add', '.']);
-    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init']);
+    execFileSync('git', ['-C', repo, 'add', '.'], { stdio: 'inherit' });
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'], { stdio: 'inherit' });
     const realWorktree = await createLocalAgentWorktree(repo, 'src-1', wtBase);
     writeFileSync(join(realWorktree.path, 'auth.ts'), 'export const token = 2;\n', 'utf8');
 
@@ -337,10 +337,12 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       probeFn: async (id) => statuses.find(s => s.id === id)!,
     });
 
+    let launches = 0;
     let handoffReq: LocalAgentExecutionRequest | undefined;
     let resolveDone!: () => void;
     const donePromise = new Promise<void>(r => { resolveDone = r; });
     const runner = async (req: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> => {
+      launches++;
       handoffReq = req;
       resolveDone();
       return { response: 'Implemented fix', durationMs: 12, threadId: 'codex-thread-9' };
@@ -358,6 +360,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       background: true,
       category: 'debugging',
       description: 'Investigate auth bug',
+      prompt: 'Original instructions: preserve refresh compatibility.',
       readOnly: false,
       cwd: realWorktree.path,
       worktree: realWorktree,
@@ -368,14 +371,25 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     });
     tracker.finish(sourceRunId, { phase: 'completed', response: 'Found bug in auth.ts', threadId: 'agy-1' }, 1);
 
-    const handoffRes = await tools.handoffRunFromUi(sourceRunId, {
+    tracker.prepareResume(sourceRunId, 'Ship only the documented changes.');
+    tracker.finish(sourceRunId, { phase: 'completed', response: 'Found bug in auth.ts' }, 2);
+    tracker.enqueuePrompt(sourceRunId, { prompt: 'QUEUED-NOT-SENT' });
+    const request = {
       targetAgent: 'codex',
       model: 'gpt-6.2-astra',
       effort: 'high',
       prompt: 'Please write the patch now',
       shareWorktree: true,
-    });
-    assert.equal(handoffRes.ok, true);
+    } as const;
+    const results = await Promise.all([
+      tools.handoffRunFromUi(sourceRunId, request), tools.handoffRunFromUi(sourceRunId, { ...request, prompt: 'Use the second brief instead' }),
+    ]);
+    const winner = results.findIndex(result => result.ok);
+    const handoffRes = results[winner];
+    assert.ok(handoffRes?.ok, JSON.stringify(results));
+    const conflict = results[1 - winner];
+    assert.ok(conflict && !conflict.ok && conflict.status === 409, JSON.stringify(results));
+    assert.equal(launches, 1);
     await donePromise;
     await new Promise(r => setTimeout(r, 20));
 
@@ -384,8 +398,12 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     assert.equal(handoffReq.cliModel, 'gpt-6.2-astra');
     assert.equal(handoffReq.cwd, realWorktree.path);
     assert.equal(handoffReq.allowWrite, true);
+    assert.match(handoffReq.prompt, /Original instructions: preserve refresh compatibility/);
+    assert.match(handoffReq.prompt, /Ship only the documented changes/);
+    assert.doesNotMatch(handoffReq.prompt, /QUEUED-NOT-SENT/);
     assert.match(handoffReq.prompt, /Found bug in auth\.ts/);
-    assert.match(handoffReq.prompt, /Please write the patch now/);
+    assert.match(handoffReq.prompt, winner === 0 ? /Please write the patch now/ : /Use the second brief instead/);
+    assert.doesNotMatch(handoffReq.prompt, winner === 1 ? /Please write the patch now/ : /Use the second brief instead/);
 
     const oldSnap = tracker.get(sourceRunId, false);
     assert.equal(oldSnap?.worktree?.status, 'handed_off');
@@ -395,6 +413,62 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     assert.equal(newSnap?.handoffFromRunId, sourceRunId);
     assert.equal(newSnap?.worktree?.status, 'active');
     assert.equal(newSnap?.worktree?.branch, realWorktree.branch);
+  });
+
+  test('handoff uses delivered corrections after failure and persists the effective AGY approval', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'handoff-history-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const storagePath = join(dir, 'runs.json');
+    const tracker = new LocalAgentRunTracker({ storagePath });
+    const source = tracker.start({ sessionId: 'session', background: true, category: 'deep',
+      description: 'short title', prompt: 'Full original request', agent: 'agy', readOnly: true });
+    tracker.updateMeta(source, { evidence: { approvalPolicy: 'file-only', writeBoundary: 'read-only' } });
+    tracker.finish(source, { phase: 'completed', response: 'First reply' });
+    tracker.prepareResume(source, 'delivered follow-up');
+    tracker.confirmTurnPrompt(source, 2);
+    tracker.upsertTranscript(source, { kind: 'user', turn: 2, id: 'steer-123', at: 123, text: 'Keep this latest correction' });
+    tracker.finish(source, { phase: 'killed' });
+    tracker.prepareResume(source, 'NEVER-DELIVERED');
+    tracker.finish(source, { phase: 'failed', error: 'preflight refused' });
+    tracker.enqueuePrompt(source, { prompt: 'QUEUED-ONLY' });
+    for (let i = 0; i < 250; i++)
+      tracker.upsertTranscript(source, { kind: 'status', id: 'log-' + i, at: i, title: 'noise' });
+    tracker.flushToDisk();
+    const restored = new LocalAgentRunTracker({ storagePath });
+    const routing = createDefaultRoutingConfig();
+    const seen: LocalAgentExecutionRequest[] = [];
+    const tools = new LocalAgentTools(makeFakeContext({ id: 'session', status: 'idle' }),
+      { config: () => routing, root: () => true }, {
+        tracker: restored, discovery: new LocalAgentDiscovery({ probeFn: async id => makeAgentStatus(id) }),
+        runner: async req => { seen.push(req); return { durationMs: 1, response: 'ok' }; },
+      });
+    for (const override of [undefined, 'auto', 'review'] as const) {
+      const result = await tools.handoffRunFromUi(source, { targetAgent: 'agy', ...(override ? { approvalPolicy: override } : {}) });
+      assert.ok(result.ok, JSON.stringify(result));
+      if (!restored.turnResult(result.runId, 1)) await new Promise<void>(resolve => {
+        const off = restored.subscribe(() => { if (restored.turnResult(result.runId, 1)) { off(); resolve(); } });
+      });
+      const execution = seen.at(-1)!;
+      assert.equal(execution.allowWrite, false);
+      assert.equal(execution.approvalPolicy, override ?? 'file-only');
+      assert.equal(restored.turnResult(result.runId, 1)?.evidence?.approvalPolicy, execution.approvalPolicy);
+      assert.match(execution.prompt, /Full original request/);
+      assert.match(execution.prompt, /Keep this latest correction/);
+      assert.match(execution.prompt, /No final reply available/);
+      assert.doesNotMatch(execution.prompt, /NEVER-DELIVERED|QUEUED-ONLY/);
+    }
+    const unshared = await tools.handoffRunFromUi(source, { targetAgent: 'agy', shareWorktree: true });
+    assert.equal(unshared.ok, false);
+    assert.equal(seen.length, 3);
+  });
+
+  test('each handoff section stays bounded while preserving the end of long instructions', () => {
+    const long = 'x'.repeat(100_000);
+    const prompt = buildHandoffPrompt({ sourceAgentLabel: 'AGY', category: 'deep', description: 'short',
+      originalPrompt: long + 'original-end', latestCorrection: long + 'correction-end',
+      sourceResponse: long + 'reply-end', extraInstructions: long + 'note-end' });
+    assert.ok(prompt.length < 22_000);
+    for (const end of ['original-end', 'correction-end', 'reply-end', 'note-end']) assert.ok(prompt.includes(end));
   });
 
   test('queue and handoff HTTP routes validate inputs and forward cleanly', async () => {

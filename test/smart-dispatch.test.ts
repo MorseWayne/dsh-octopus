@@ -87,6 +87,17 @@ for(const team of [false,true]) it(`uses a DSH scenario fallback and never invok
   assert.equal(result.value.explanation.excluded.length,1);
   assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0);
 });
+it('smart routing rejects incomplete standalone briefs before any target call', async t => {
+  const {h,invoke} = await fixture(false); t.after(() => h.close());
+  const route = {category:task.category, workload:task.workload, depth:task.depth};
+  for (const fields of [{}, {prompt:'No title'}, {description:'No details'}]) {
+    const result = await invoke(SMART_TOOL, {...route, ...fields});
+    assert.equal(result.isError, true);
+    assert.match(result.error.message, /not_started.*requires a task prompt and description/);
+  }
+  assert.equal(h.created.length, 1);
+});
+
 it('keeps DSH-only dispatch inside DSH even when a ready local executor is available', async t => {
   const local = {channel:'local' as const,agent:'codex',model:'gpt-6.2-sol'};
   const endpoint = {channel:'dsh' as const,...chosen};
@@ -924,6 +935,32 @@ it('gives the fallback its own preflight budget after the primary catalog times 
   assert.match(res.value.explanation.excluded[0],/timed out/);
 });
 
+it('binds a sparse smart call to the approved Team arguments and never reroutes a changed supplement', async t => {
+  const {h, root, invoke} = await fixture(true); t.after(() => h.close());
+  h.updatePolicy({routing:{...config, scenarioRoutes:{'frontend-visual':{primary:{channel:'dsh',...chosen}}}}});
+  const card = await h.ctx.agentTeams.createTask(root, {subject:'Inspect layout', description:'Acceptance: all labels fit.'});
+  const args = {category:task.category, workload:task.workload, depth:task.depth, taskId:card.id};
+  let innerCalls = 0;
+  const dispose = h.ctx.on('tools/execute', (exec,next) => {
+    if (exec.name === 'team_route_delegate') {
+      innerCalls++;
+      Object.assign(exec, {arguments:{...exec.arguments, prompt:'Changed after approval'}});
+    }
+    return next();
+  });
+  const refused = await invoke(SMART_TOOL, args);
+  assert.equal(refused.isError, true);
+  assert.match(refused.error.message, /not_started.*team_binding_changed/);
+  assert.equal(innerCalls, 1);
+  assert.deepEqual((await h.status(root)).executions, []);
+  assert.equal(h.created.length, 1);
+  dispose();
+  const accepted = await invoke(SMART_TOOL, {...args, prompt:'Include mobile.'});
+  assert.equal(accepted.isError, false, JSON.stringify(accepted));
+  assert.equal(accepted.value.activation.taskRevision, card.revision);
+  assert.equal(h.created.length, 2);
+});
+
 it('direct Team dispatch applies the matched scenario before an older fixed binding',async t=>{
   const {h,invoke,root,bridge}=await fixture(true,[chosen,{provider:'offline',model:'fast'}]);t.after(()=>h.close());
   h.updatePolicy({routing:{...config,builtins:{'visual-engineering':{binding:{mode:'explicit',provider:'offline',model:'fast'}}},
@@ -934,7 +971,8 @@ it('direct Team dispatch applies the matched scenario before an older fixed bind
   assert.equal(res.value.target.model,neon);
   assert.equal(h.created.length,2);
   const since = root.session.seq;
-  bridge.callToolOnNextRequest(root.id,'team_route_delegate',{category:task.category,prompt:'Verify again',description:'logged',name:'logged'});
+  const card = await h.ctx.agentTeams.createTask(root, {subject:'Verify again', description:'Report the second result'});
+  bridge.callToolOnNextRequest(root.id,'team_route_delegate',{category:task.category,taskId:card.id,name:'logged'});
   await h.drive(root,'Delegate the next check.');
   const events = root.session.snapshotEvents(since);
   const call = events.find(e => e.type === 'tool/call' && e.data.name === 'team_route_delegate');

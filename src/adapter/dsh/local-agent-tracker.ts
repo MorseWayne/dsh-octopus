@@ -71,6 +71,7 @@ interface MutableRunRecord {
   transcript: LocalAgentTranscriptItem[];
   prompt?: string;
   response?: string;
+  latestDeliveredCorrection?: string;
   nextSeq: number;
   cancelling?: boolean;
   cancel?: ((reason?: string) => void) | undefined;
@@ -456,6 +457,7 @@ export class LocalAgentRunTracker {
         delete snapshot.transcript;
         if (snapshot.queuedPrompts) snapshot.queuedPrompts = snapshot.queuedPrompts.map(entry => ({ ...entry, images: cleanRefs(entry.images) }));
         delete snapshot.prompt;
+        delete snapshot.latestDeliveredCorrection;
         delete snapshot.response;
         if (wasLive) delete snapshot.responsePreview;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
@@ -467,6 +469,7 @@ export class LocalAgentRunTracker {
           snapshot,
           history,
           transcript,
+          ...(typeof item.latestDeliveredCorrection === 'string' ? { latestDeliveredCorrection: item.latestDeliveredCorrection } : {}),
           ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
           ...(!wasLive && typeof item.response === 'string' ? { response: item.response } : {}),
           ...(committed?.response !== undefined ? { response: clipBounded(committed.response, MAX_RESPONSE_CHARS) } : {}),
@@ -538,6 +541,16 @@ export class LocalAgentRunTracker {
         tone: 'info',
       },
     ];
+    const previousOwner = input.handoffFromRunId && input.worktree ? this.records.get(input.handoffFromRunId) : undefined;
+    const previousSnapshot = previousOwner?.snapshot;
+    if (input.handoffFromRunId && input.worktree) {
+      if (!previousOwner || !previousSnapshot || isLocalAgentRunLive(previousSnapshot.phase) ||
+          previousSnapshot.sessionId !== input.sessionId || previousSnapshot.worktree?.status !== 'active' ||
+          previousSnapshot.worktree.path !== input.worktree.path || previousSnapshot.worktree.branch !== input.worktree.branch)
+        throw new Error('The source no longer owns the active worktree');
+      previousOwner.snapshot = { ...previousSnapshot, updatedAt: now, canResume: false,
+        worktree: { ...previousSnapshot.worktree, status: 'handed_off', handedOffToRunId: runId } };
+    }
     this.records.set(runId, {
       snapshot,
       history: new LocalAgentTurnHistory(runId, this.storagePath),
@@ -545,7 +558,17 @@ export class LocalAgentRunTracker {
       ...(clippedPrompt !== undefined ? { prompt: clippedPrompt } : {}),
       nextSeq: 2,
     });
-    this.prune();
+    if (previousOwner && previousSnapshot) {
+      this.flushToDisk();
+      if (this.indexWarning) {
+        this.records.delete(runId);
+        previousOwner.snapshot = previousSnapshot;
+        throw new Error(this.indexWarning);
+      }
+      this.emitChange({ type: 'upsert', runId: previousSnapshot.runId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}) }, true);
+    }
+    this.prune(input.handoffFromRunId);
     this.emitChange({
       type: 'upsert',
       runId,
@@ -553,6 +576,31 @@ export class LocalAgentRunTracker {
     }, true);
     this.schedulePersist(true);
     return runId;
+  }
+
+  // Admission and queueing happen before the executor accepts a follow-up.
+  // Record only confirmed input, and never overwrite a later in-turn steer.
+  confirmTurnPrompt(runId: string, turn: number): void {
+    if (turn < 2) return;
+    const rec = this.records.get(runId);
+    if (!rec || rec.snapshot.turns !== turn) return;
+    const last = rec.transcript.findLast(item => item.kind === 'user' && item.turn === turn);
+    if (last?.kind === 'user' && last.id === `user-turn-${turn}` && last.text.trim()) {
+      rec.latestDeliveredCorrection = last.text;
+      this.schedulePersist();
+    }
+  }
+
+  handoffCorrection(runId: string): string | undefined {
+    const rec = this.records.get(runId);
+    if (!rec) return;
+    if (rec.latestDeliveredCorrection) return rec.latestDeliveredCorrection;
+    // Recover confirmed input from older indexes that predate the retained field.
+    const completed = new Set(rec.history.index().filter(ref => ref.status === 'completed').map(ref => ref.turn));
+    if (rec.snapshot.phase === 'completed') completed.add(rec.snapshot.turns ?? 1);
+    const last = rec.transcript.findLast(item => item.kind === 'user' && item.text.trim() &&
+      (/^steer-\d+$/.test(item.id) || (item.turn && item.turn > 1 && item.id === `user-turn-${item.turn}` && completed.has(item.turn))));
+    return last?.kind === 'user' ? last.text : undefined;
   }
 
   prepareResume(runId: string, prompt: string, {
@@ -723,6 +771,8 @@ export class LocalAgentRunTracker {
       ? { ...item, text: clipBounded(item.text, MAX_RESPONSE_CHARS) }
       : item.kind === 'user' && item.images?.length ? { ...item, images: this.storeImages(runId, item.images) } : { ...item };
 
+    if (item.kind === 'user' && /^steer-\d+$/.test(item.id) && item.text.trim())
+      rec.latestDeliveredCorrection = clipBounded(item.text, MAX_PROMPT_CHARS);
     const idx = rec.transcript.findIndex(existing => existing.id === normalizedItem.id);
     if (idx >= 0) {
       const prev = rec.transcript[idx]!;
@@ -827,6 +877,7 @@ export class LocalAgentRunTracker {
       outcome = { phase: 'killed', source: 'host_cancel', error: 'Cancelled by owner' };
     }
     delete rec.snapshot.cancelRequested;
+    if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn);
     const required = rec.snapshot.requireTaskReport === true;
     const { receipt, taskReport }: { receipt: LocalTurnReceipt; taskReport?: LocalTaskReport } = outcome.phase === 'completed'
       ? assessLocalDelivery(runId, turn, required, outcome.response ?? '',
@@ -1152,6 +1203,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     canResume: canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
+      ...(rec.latestDeliveredCorrection ? { latestDeliveredCorrection: rec.latestDeliveredCorrection } : {}),
       ...(rec.prompt !== undefined ? { prompt: rec.prompt } : {}),
       ...(rec.response !== undefined ? { response: rec.response } : {}),
       transcript: rec.transcript.map(item => ({ ...item })),
@@ -1479,7 +1531,7 @@ export function localAgentImageRoute(tracker: LocalAgentRunTracker) {
 
 export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
   return {
-    path: `/${LOCAL_AGENT_HANDOFF_PATH}`,
+    path: `/${LOCAL_AGENT_HANDOFF_PATH}`, auth: 'required' as const,
     methods: ['POST'] as const,
     requestBody: 'buffered' as const,
     async fetch(request: Request): Promise<Response> {
@@ -1807,7 +1859,7 @@ const previewSchema = z.strictObject({
   requiresImage: z.boolean().optional(), requiresMcpBridge: z.boolean().optional(),
 });
 const startSchema = previewSchema.extend({ requireTaskReport: z.boolean().optional(), prompt: z.string().trim().max(200000), description: optionalText,
-  sessionId: optionalText, cwd: optionalText, images: z.unknown().optional() });
+  sessionId: optionalText, sourceRunId: optionalText, cwd: optionalText, images: z.unknown().optional() });
 
 export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions) {
   return {

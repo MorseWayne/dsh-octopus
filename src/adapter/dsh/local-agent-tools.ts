@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, statSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -165,7 +165,7 @@ function resolveWorkingDirectory(ctx: Context, agent: Agent | undefined, request
     const dir = wd?.get?.(agent.session);
     if (dir) return dir;
   } catch { /* fallback below */ }
-  const headerCwd = (agent.session.header as { cwd?: unknown }).cwd;
+  const headerCwd = agent.session?.header?.cwd;
   if (typeof headerCwd === 'string' && headerCwd.trim()) return headerCwd;
   return process.cwd();
 }
@@ -475,10 +475,16 @@ export class LocalAgentTools {
     if (request.agent === 'agy' && worktree) await verifyManagedWorktree(worktree);
     const turn = request.turnIndex ?? 1;
     let collecting = true;
+    let promptConfirmed = false;
     try {
       const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
         onEvent: event => {
           if (!collecting || request.signal.aborted || !this.tracker.isLiveTurn(runId, turn)) return;
+          if (turn > 1 && !promptConfirmed && (event.promptAccepted || event.kind === 'message' ||
+              event.kind === 'thinking' || event.kind === 'tool' || event.agyTerminalRequested)) {
+            promptConfirmed = true;
+            this.tracker.confirmTurnPrompt(runId, turn);
+          }
           if (request.agent === 'agy' && !request.allowWrite && !worktree && (event.threadId || event.agyTerminalRequested || event.agyCliVersion)) {
             const probe = evidence.agyReadOnlyProbe ??= { observedTerminalRequest: false };
             if (event.agyTerminalRequested) probe.observedTerminalRequest = true;
@@ -1133,20 +1139,65 @@ export class LocalAgentTools {
     if (localCfg.agents[req.targetAgent]?.enabled === false) {
       return { ok: false, status: 409, error: `${formatLocalAgentLabel(req.targetAgent)} is disabled in settings` };
     }
-    try { this.driver.checkAdmission(owner); }
-    catch (err) { return { ok: false, status: 409, error: String(err) }; }
-
+    const fingerprint = routingConfigFingerprint(routing);
     const statuses = await this.discovery.probeAll(localCfg, { signal: this.lifetime.signal });
+    return this.withWorktreeWrite(sourceRunId, async () => {
+      try {
+        const current = this.tracker.get(sourceRunId, false);
+        if (req.shareWorktree && current?.worktree?.status === 'active') await verifyManagedWorktree(current.worktree);
+        return this.commitHandoff(source, owner, req, statuses, fingerprint);
+      } catch (error) {
+        return { ok: false as const, status: 409, error: error instanceof Error ? error.message : String(error) };
+      }
+    });
+  }
+
+  private commitHandoff(observed: LocalAgentRunSnapshot, owner: Agent | undefined, req: LocalAgentHandoffRequest,
+    statuses: LocalAgentStatus[], fingerprint: string):
+    { ok: true; runId: string; turn: number } | { ok: false; status: number; error: string } {
+    const sourceRunId = observed.runId;
+    const source = this.tracker.get(sourceRunId, true);
+    if (!source) return { ok: false, status: 404, error: 'Source run not found' };
+    if (source.sessionId !== observed.sessionId || (owner && !this.access.root(owner)))
+      return { ok: false, status: 409, error: 'The owning session changed' };
+    if (isLocalAgentRunLive(source.phase) || source.turns !== observed.turns)
+      return { ok: false, status: 409, error: 'Source turn changed during handoff' };
+    const worktree = source.worktree;
+    // A separate request is not evidence that its instructions reached the successor.
+    if (req.shareWorktree && worktree?.status === 'handed_off')
+      return { ok: false, status: 409, error: 'The worktree has already been handed off. This request was not sent.' };
+    if (req.shareWorktree && (worktree?.status !== 'active' || observed.worktree?.status !== 'active' ||
+        observed.worktree.path !== worktree.path || observed.worktree.branch !== worktree.branch ||
+        observed.worktree.directoryIdentity !== worktree.directoryIdentity ||
+        this.tracker.list().some(run => run.runId !== sourceRunId && run.worktree?.status === 'active' && run.worktree.path === worktree.path)))
+      return { ok: false, status: 409, error: 'Source no longer owns the requested active worktree' };
+    const routing = this.access.config();
+    if (routingConfigFingerprint(routing) !== fingerprint)
+      return { ok: false, status: 409, error: 'Routing policy changed during handoff' };
+    const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
+    this.driver.checkAdmission(owner);
     const targetStatus = statuses.find(s => s.id === req.targetAgent);
     if (!targetStatus?.available || (this.adapterRegistry.get(targetStatus.id).requiresExecutable && !targetStatus.command) || targetStatus.models.length === 0) {
       return { ok: false, status: 409, error: targetStatus?.error || `${formatLocalAgentLabel(req.targetAgent)} is currently unavailable` };
     }
 
+    const transferredWorktree = req.shareWorktree ? worktree : undefined;
+    const effectiveCwd = transferredWorktree?.path ?? worktree?.repoRoot ?? source.cwd ?? process.cwd();
+    const effectiveAllowWrite = !!transferredWorktree || (!worktree && !source.readOnly && source.evidence?.writeBoundary !== 'worktree');
+    const writeBoundary = transferredWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only';
+    if (req.targetAgent === 'agy' && owner && effectiveAllowWrite &&
+        this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
+      return { ok: false, status: 409, error: 'Delegated workspace is outside the parent write policy' };
+    if (req.targetAgent === 'agy' && transferredWorktree && targetStatus.manifest?.supportsWorktreeConfinement === false)
+      return { ok: false, status: 409, error: 'AGY requires a confined account for worktree delegation' };
+    const approvalPolicy = req.targetAgent === 'agy' ? req.approvalPolicy ??
+      (source.agent === 'agy' ? source.evidence?.approvalPolicy : undefined) ??
+      (localCfg.agyPermissionReview ? 'review' : 'auto') : 'auto';
     let selection;
     try {
       selection = selectLocalAgentTarget(localCfg, statuses, {
         ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
-        agent: req.targetAgent, category: source.category,
+        agent: req.targetAgent, category: source.category, approvalPolicy, writeBoundary,
         ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
         ...(req.model ? { requestedModel: req.model } : {}), ...(req.effort ? { requestedEffort: req.effort } : {}),
@@ -1157,19 +1208,18 @@ export class LocalAgentTools {
     const { model: chosenModel, effort: chosenEffort, cliModel, cliEffort, selectionMode } = selection;
     const route = { routeSummary: selection.explanation.summary, ...(selection.accountId ? { accountId: selection.accountId } : {}) };
 
-    const canTransferWorktree = Boolean(req.shareWorktree && source.worktree?.status === 'active');
-    const transferredWorktree: LocalAgentWorktreeInfo | undefined = canTransferWorktree && source.worktree
-      ? { ...source.worktree, status: 'active' }
-      : undefined;
-    const effectiveCwd = transferredWorktree?.path ?? source.worktree?.repoRoot ?? source.cwd ?? process.cwd();
-    const effectiveAllowWrite = !!transferredWorktree || (!source.worktree && !source.readOnly);
-
+    const original = source.transcript?.find(item => item.kind === 'user' && item.id === 'user-turn-1');
+    const originalPrompt = source.prompt || (original?.kind === 'user' ? original.text : undefined);
+    const latestCorrection = this.tracker.handoffCorrection(sourceRunId);
+    const sourceResponse = source.response || source.responsePreview;
     const handoffPrompt = buildHandoffPrompt({
       sourceAgentLabel: source.agentLabel ?? (source.agent ? formatLocalAgentLabel(source.agent) : 'Local Agent'),
       ...(source.model ? { sourceModel: source.model } : {}),
       category: source.category,
       description: source.description,
-      ...(source.response ?? source.responsePreview ? { sourceResponse: source.response ?? source.responsePreview } : {}),
+      ...(originalPrompt ? { originalPrompt } : {}),
+      ...(latestCorrection ? { latestCorrection } : {}),
+      ...(sourceResponse ? { sourceResponse } : {}),
       ...(transferredWorktree ? { worktreeBranch: transferredWorktree.branch } : {}),
       ...(req.prompt ? { extraInstructions: req.prompt } : {}),
     });
@@ -1194,17 +1244,13 @@ export class LocalAgentTools {
       ...(cliEffort ? { cliEffort } : {}),
     });
 
-    if (canTransferWorktree && source.worktree) {
-      this.tracker.updateWorktree(sourceRunId, {
-        ...source.worktree,
-        status: 'handed_off',
-        handedOffToRunId: newRunId,
-      });
+    this.tracker.updateMeta(newRunId, { evidence: { approvalPolicy, writeBoundary } });
+    if (transferredWorktree) {
       this.tracker.upsertTranscript(sourceRunId, {
         id: `worktree-handed-off-${Date.now()}`,
         kind: 'status',
         at: Date.now(),
-        title: `Handed off worktree (${source.worktree.branch}) to ${formatLocalAgentLabel(req.targetAgent)}`,
+        title: `Handed off worktree (${transferredWorktree.branch}) to ${formatLocalAgentLabel(req.targetAgent)}`,
         detail: `run: ${newRunId}`,
         tone: 'info',
       });
@@ -1231,7 +1277,7 @@ export class LocalAgentTools {
           selectionMode, selection.accountPinned === true, route, {
           ...(req.requireTaskReport ? { requireTaskReport: true } : {}),
           agent: req.targetAgent,
-          ...(req.approvalPolicy ? { approvalPolicy: req.approvalPolicy } : {}),
+          approvalPolicy,
           ...route,
           command: targetCommand,
           ...this.agyTerminalOptions(req.targetAgent, owner, localCfg, !!transferredWorktree),
@@ -1401,9 +1447,23 @@ export class LocalAgentTools {
 
   async startRunFromUi(req: LocalAgentStartRequest) {
     const roots = this.ctx.agents?.list?.().filter(agent => this.access.root(agent)) ?? [];
-    const caller = roots.find(agent => String(agent.id) === req.sessionId) ?? roots[0];
+    const chooseOwner = (error: string) => ({ ok: false as const, status: 409, error, sessionIds: roots.map(agent => String(agent.id)) });
+    const source = req.sourceRunId ? this.tracker.get(req.sourceRunId, false) : undefined;
+    if (req.sourceRunId && (!source || (req.sessionId && req.sessionId !== source.sessionId)))
+      return chooseOwner('Selected task is missing or belongs to another session');
+    const sessionId = source?.sessionId ?? req.sessionId;
+    if (!source && !sessionId && roots.length > 1)
+      return chooseOwner('Select the owning session');
+    const caller = sessionId ? roots.find(agent => String(agent.id) === sessionId) : source ? undefined : roots.at(0);
+    if (sessionId && !caller)
+      return chooseOwner('Open the owning root session before starting this task');
+    // Ownerless legacy tasks keep their direct-dispatch directory.
+    const directBase = !caller ? source?.worktree?.repoRoot ?? source?.cwd : undefined;
+    const cwd = directBase && isAbsolute(directBase) ? resolve(directBase, req.cwd || '.') : req.cwd;
+    if (!caller && (!cwd || !isAbsolute(cwd)))
+      return { ok: false as const, status: 409, error: 'Open a project session or enter an absolute working directory for direct dispatch.' };
     try {
-      const receipt = await this.startPreparedTurn(req, caller, undefined, true, this.lifetime.signal);
+      const receipt = await this.startPreparedTurn(cwd ? { ...req, cwd } : req, caller, undefined, true, this.lifetime.signal);
       return { ok: true as const, runId: String(receipt.runId), turn: 1 };
     } catch (err) {
       return { ok: false as const, status: err instanceof PreparationRefused ? 409 : 500,
@@ -1420,8 +1480,13 @@ export class LocalAgentTools {
     const description = args.description ?? (prompt.trim().slice(0, 200) || 'Image');
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
-    const baseCwd = resolveWorkingDirectory(this.ctx, caller, args.cwd);
+    const baseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd?.trim() || '.');
     const prepared = callId && !requiredOperations(constraints).length ? undefined : await prepare(signal);
+    if (args.sourceRunId) {
+      const current = this.tracker.get(args.sourceRunId, false);
+      if (!current || current.sessionId !== caller?.id)
+        throw new PreparationRefused('Selected task changed during preflight');
+    }
     if (!caller && prepared) {
       const { selection } = prepared;
       const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent ||

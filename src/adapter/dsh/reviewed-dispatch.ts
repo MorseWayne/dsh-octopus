@@ -14,10 +14,11 @@ import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { legacyScenarioTarget, resolveActiveRegistry } from '../../core/active-registry.ts';
 import { isCandidateEffort, parseSmartRequestedTarget, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
-import { buildCategoryPrompt, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
+import { buildCategoryPrompt, standaloneBrief, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
 import { applyVerdict, reviewerPayload, scenarioSchema, workloads, focuses, type Candidate, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
+import { teamBriefParameters } from './team-task.ts';
 import { ToolReceipts } from './tool-receipts.ts';
 import { alpha4Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
 
@@ -585,7 +586,7 @@ export class ReviewedDispatcher {
     for (const name of [SMART_TOOL] as const) this.registry.register(defineTool({name,
       description: SMART_HINT,
       parameters:{category:{type:'string',required:true,description:'Active task category id.'},
-        taskId:{type:'string',description:'Team only: existing board task (task-N).'},
+        ...teamBriefParameters,
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         difficulty:{type:'string',enum:['light','standard','heavy']}, effort:{type:'string'},
         agent:{type:'string',description:'Select a local executor declared in the matched scenario rule.'},model:{type:'string',description:'Explicit model for this task.'},
@@ -598,7 +599,7 @@ export class ReviewedDispatcher {
         requestedTarget:{type:'object',additionalProperties:false,
           description:'Only for an explicit user request to use this exact tuple once. Still requires eligibility, host confirmation. Otherwise omit.',
           properties:{provider:{type:'string',required:true},model:{type:'string',required:true},reasoningEffort:{type:'string',required:true}}},
-        prompt:{type:'string',required:true},description:{type:'string',required:true},name:{type:'string'}},
+        name:{type:'string'}},
       output:{schema:{type:'json'},render:(_a,v)=>{
         if (v && typeof v==='object' && !Array.isArray(v) && v.status==='accepted' && typeof v.name==='string') {
           const a = v.activation;
@@ -617,7 +618,12 @@ export class ReviewedDispatcher {
   }
   takeTeamBinding(exec: Readonly<ToolExecution>) {
     const ticket=this.tickets.get(exec.callId);
-    if (!ticket?.target || ticket.consumed !== exec.token || ticket.definition !== exec.definition || ticket.agent!==exec.agent || ticket.name!=='team_route_delegate' || ticket.args!==JSON.stringify(exec.arguments)) return undefined;
+    if (!ticket) return undefined;
+    // Only an original Team call may enter scenario routing without a binding.
+    if (!ticket.target || ticket.consumed !== exec.token || ticket.definition !== exec.definition || ticket.agent!==exec.agent || ticket.name!=='team_route_delegate' || ticket.args!==JSON.stringify(exec.arguments)) {
+      if (ticket.consumed === exec.token) ticket.denied = 'team_binding_changed';
+      throw receiptError('not_started', 'Reviewed Team delegation no longer matches its binding.');
+    }
     this.tickets.delete(exec.callId);
     let entered = false;
     return {target:ticket.target, check:ticket.check, ...(ticket.catalog ? {revalidate:ticket.catalog.refreshIfNeeded} : {}), entering:()=>{entered=true;},
@@ -968,12 +974,18 @@ export class ReviewedDispatcher {
     checkFixedFinal();
     const explanation = {category:cat.id, excluded, selected:effectiveTarget};
     const name = team ? 'team_route_delegate' : 'subagent';
-    const body = JSON.stringify(team ? args : {
-      prompt: buildCategoryPrompt(cat, args.prompt), description: args.description,
-      ...(args.name === undefined ? {} : { name: args.name }),
-      provider: effectiveTarget.provider, model: effectiveTarget.model,
-      ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),
-    });
+    let body: string;
+    if (team) {
+      body = JSON.stringify(args);
+    } else {
+      const {prompt, description} = standaloneBrief(args);
+      body = JSON.stringify({
+        prompt: buildCategoryPrompt(cat, prompt), description,
+        ...(args.name === undefined ? {} : { name: args.name }),
+        provider: effectiveTarget.provider, model: effectiveTarget.model,
+        ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),
+      });
+    }
     return this.submitDelegation(agent, exec, signal, step, initialRoot, toolName, definition, name, body, args.category, effectiveTarget, checkFixedFinal, explanation,
       catalogVerification(effectiveTarget.provider, checkFixedAuth, verifyFixedTarget));
   }

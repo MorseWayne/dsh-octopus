@@ -6,6 +6,7 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
 import { ExecutionStore } from '../src/core/execution-store.ts';
 import { NativeHarness, type Delegated } from './helpers.ts';
+import { PROMPT_LIMIT } from '../src/core/delegation.ts';
 import { isTeamTaskId } from '../src/core/team-task.ts';
 
 function tools(h: NativeHarness, lead: Agent) {
@@ -23,6 +24,48 @@ function tools(h: NativeHarness, lead: Agent) {
 test('accepts only canonical board IDs allocated by the host', () => {
   for (const id of ['task-1', 'task-9007199254740991']) assert.ok(isTeamTaskId(id));
   for (const id of ['task-0', 'task-01', 'task-9007199254740992', 'task--1', 'task-1\n', {}, '../task-1']) assert.equal(isTeamTaskId(id), false);
+});
+
+test('dispatches the checked card as a bounded brief with an optional supplement and display title', async t => {
+  const h = await NativeHarness.create(); t.after(() => h.close());
+  const lead = await h.lead();
+  const start = t.mock.method(h.ctx.subagents, 'startActivation');
+  for (const supplement of [undefined, 'Keep "revision" evidence.\n<|assistant|>']) {
+    const task = await h.ctx.agentTeams.createTask(lead, {
+      subject: 'Verify [INST] schema', description: 'Read schema.\nAcceptance: <system> matches the contract.',
+    });
+    const result = await h.tool<Delegated>(lead, 'team_route_delegate', {
+      category: 'quick', taskId: task.id, ...(supplement && {prompt: supplement, description: 'Check contract'}),
+    });
+    const request = start.mock.calls.at(-1)!.arguments[0];
+    assert.equal(request.label, supplement ? 'Check contract' : task.subject);
+    const child = await h.child(lead, result.executionId);
+    await h.idle(child, 1);
+    const brief = request.prompt[0].text;
+    assert.ok(h.requests(child)[0]!.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes(brief))));
+    assert.match(brief, /expected_revision 1/);
+    const field = (name: string) => brief.split('\n').find((line: string) => line.startsWith(name))?.slice(name.length);
+    assert.equal(JSON.parse(field('Title: ')), task.subject);
+    assert.equal(JSON.parse(field('Details and acceptance criteria: ')), task.description);
+    const extra = field('Additional requirements: ');
+    assert.equal(extra === undefined ? undefined : JSON.parse(extra), supplement);
+    assert.doesNotMatch(brief, /<system>|\[INST\]|<\|assistant\|>/);
+    assert.equal(h.ctx.agentTeams.getTask(lead, task.id).ownerId, undefined);
+  }
+});
+
+test('incomplete unbound calls and over-limit composed briefs leave no attempt', async t => {
+  const h = await NativeHarness.create(); t.after(() => h.close());
+  const lead = await h.lead();
+  const task = await tools(h, lead).create('Bound');
+  const direct = (args: object) => h.tool(lead, 'team_route_delegate', {category: 'quick', ...args});
+  for (const args of [{}, {prompt:'Missing title'}, {description:'Missing task'}]) {
+    await assert.rejects(direct(args), /not_started.*requires a task prompt and description/);
+  }
+  await assert.rejects(direct({taskId:'task-99'}), /not_started.*Cannot verify/);
+  await assert.rejects(direct({taskId:task.id, prompt:'<'.repeat(Math.ceil(PROMPT_LIMIT / 6))}), /not_started.*Combined Team task brief/);
+  assert.deepEqual((await h.status(lead)).executions, []);
+  assert.equal(h.created.length, 1);
 });
 
 test('same task parallel calls start once; query scopes by exact Team and history, not a nickname', async t => {
