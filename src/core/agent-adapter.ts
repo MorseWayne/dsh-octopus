@@ -1,3 +1,4 @@
+import { shellWorkspaceOperations, type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 
 export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
@@ -34,6 +35,7 @@ export interface AgentCapabilityManifest {
   readonly atlasProvider: string;
   readonly multiAccount: boolean;
   readonly quotaGranularity: 'model-group' | 'account' | 'none';
+  readonly workspaceOperations?: WorkspaceOperations;
   readonly supportsStrictReadOnly: boolean;
   readonly supportsWorktreeConfinement: boolean;
   readonly supportsNativeResume: boolean;
@@ -44,11 +46,13 @@ export interface AgentCapabilityManifest {
 export const BUILTIN_AGENT_MANIFESTS = {
   codex: {
     id: 'codex', label: 'Codex CLI', atlasProvider: 'openai-codex', multiAccount: false,
+    workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
     quotaGranularity: 'account', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: true, supportsMcpBridge: ['stdio'],
   },
   agy: {
     id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: true,
+    workspaceOperations: { readOnly: [], writable: shellWorkspaceOperations },
     quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
@@ -76,7 +80,7 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
   return /^(gemini|claude)(?:[-\s]|$)/i.exec(modelId)?.[1]?.toLowerCase();
 }
 
-export interface TaskConstraints {
+export interface TaskConstraints extends WorkspaceRequirements {
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;

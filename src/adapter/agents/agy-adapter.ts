@@ -100,7 +100,10 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 }
 
 export function createLegacyAgyAdapter(): AgentAdapter {
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
+  // The POSIX ACP gate admits literal find/ls queries. It cannot promise arbitrary commands or recursive content search.
+  const listing = process.platform === 'win32' ? [] : ['requiresDirectoryListing'] as const;
+  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, workspaceOperations: { readOnly: listing, writable: listing },
+    supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
   return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
 }
 
@@ -141,7 +144,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
     get manifest() {
       if (!engine.active || !engine.accounts.getAccountStates().length) return cli.manifest;
       const confined = engine.canConfine();
-      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined };
+      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined,
+        workspaceOperations: confined ? manifest.workspaceOperations : { readOnly: [], writable: [] } };
     },
     hasConfiguration: () => !engine.active || engine.accounts.getAccountStates().length > 0,
     async probe(entry, options) {

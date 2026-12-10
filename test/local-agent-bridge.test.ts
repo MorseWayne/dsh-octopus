@@ -15,6 +15,7 @@ import {
   type LocalAgentCapabilityBridgeOptions, type BridgeToolSchema,
 } from '../src/adapter/dsh/local-agent-bridge.ts';
 
+import { agyReadOnlyGuidance } from '../src/core/local-task-capabilities.ts';
 import { NativeHarness } from './helpers.ts';
 
 const policy = { enabled: true, skills: true, mnemonReadOnly: true, readOnlyHelpers: true,
@@ -76,6 +77,10 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
   const h = await fixture(t, { listTools: () => [tool('web_fetch'), tool('lookup', { toolSummary: { type: 'string' } }), huge] });
   assert.deepEqual((await h.list()).map(t => t.name), ['web_fetch', 'dsh_discover_tools', 'dsh_call_tool']);
   assert.match(h.bridge.buildCapabilityPromptSupplement(), /2 additional tools/);
+  const guide = agyReadOnlyGuidance('/project', false, h.bridge);
+  assert.match(guide, /read_image via dsh_discover_tools\/dsh_call_tool/);
+  assert.match(guide, /web_fetch to read a known URL/);
+  assert.doesNotMatch(guide, /mnemon_document_search/);
   assert.equal((await h.call('lookup')).isError, true);
   assert.deepEqual(await h.call('web_fetch', { url: 'test', toolSummary: 'synthetic' }), ok('web_fetch'));
   const discovered = await h.call('dsh_discover_tools', { query: 'LOOKUP' });
