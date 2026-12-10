@@ -230,3 +230,47 @@ test('embedded probe applies strict routes across observed and unprobed accounts
   assert.deepEqual(unknown?.unsupportedModels, ['shared']);
   assert.ok(unknown && !('models' in unknown) && !('modelsComplete' in unknown) && !('modelEfforts' in unknown));
 });
+
+test('embedded discovery starts eligible quota reads together, then refreshes models despite an account failure', async () => {
+  const signal = new AbortController().signal;
+  const slow = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const quotaOptions: Array<{ maxAgeMs: number; signal: AbortSignal }> = [];
+  const accounts = ['slow', 'failed', 'disabled', 'signed-out'].map(id => ({
+    id, enabled: id !== 'disabled', authStatus: id === 'signed-out' ? 'not_logged_in' : 'logged_in', families: {},
+  }));
+  const engine = {
+    active: true, getConfig: () => ({ enabled: true }), resolveBin: () => peer,
+    accounts: { getAccountStates: () => accounts },
+    pool: {
+      getStatus: () => ({ models: [] }), getAccountHealthSnapshots: () => accounts, getAccountCatalogSnapshot: () => undefined,
+      refreshAccountQuota: async (id: string, opts: { maxAgeMs: number; signal: AbortSignal }) => {
+        events.push(id);
+        quotaOptions.push(opts);
+        if (id === 'failed') throw new Error('quota unavailable');
+        await slow.promise;
+      },
+      refreshModels: async () => { events.push('models'); },
+    },
+  };
+  const adapter = createEmbeddedAgyAdapter(engine as unknown as AgyAcpEngine);
+  const probing = adapter.probe({ enabled: true }, { signal });
+  assert.deepEqual(events, ['slow', 'failed']);
+  for (const opts of quotaOptions) {
+    assert.equal(opts.maxAgeMs, 60_000);
+    assert.equal(opts.signal, signal);
+  }
+  slow.resolve();
+  await probing;
+  assert.deepEqual(events, ['slow', 'failed', 'models']);
+
+  events.length = 0;
+  const cancelled = new AbortController();
+  const cancelling = adapter.probe({ enabled: true }, { signal: cancelled.signal });
+  cancelled.abort();
+  await assert.rejects(cancelling, { name: 'AbortError' });
+  assert.ok(!events.includes('models'));
+  events.length = 0;
+  await assert.rejects(adapter.probe({ enabled: true }, { signal: cancelled.signal }), { name: 'AbortError' });
+  assert.deepEqual(events, []);
+});

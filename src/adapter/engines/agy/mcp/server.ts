@@ -1,6 +1,9 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AcpHttpMcpServerSpec, AcpMcpServerSpec, AcpStdioMcpServerSpec } from '../acp/protocol.ts'
 import {
@@ -64,12 +67,41 @@ export interface ReverseMcpBridgeOptions {
   maxConcurrentCalls?: number
   /** Maximum estimated ACP eager MCP declaration bytes before compacting verbose descriptions (default: 52_000; 0/Infinity disables). */
   maxEstimatedSchemaBytes?: number
+  /** Combined UTF-8 text budget per host result (default: 9_000; 0/non-finite disables). */
+  maxInlineTextBytes?: number
+  spilloverDir?: string
   /** Optional callback fired when call metrics or errors change. */
   onActivity?: () => void
   log?: ((msg: string) => void) | undefined
 }
 
 const DEFAULT_BLOCKED_TOOLS = new Set<string>([MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME])
+const SPILL_TTL_MS = 2 * 60 * 60 * 1000
+
+async function pruneExpiredSpills(directory: string, now: number): Promise<void> {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const match = /^dsh-[\w-]+-(\d+)-[a-f0-9]{12}\.txt$/.exec(entry.name)
+    if (entry.isFile() && match && Number(match[1]) < now - SPILL_TTL_MS) {
+      await unlink(join(directory, entry.name)).catch(() => {})
+    }
+  }
+}
+
+function previewText(full: Buffer, path: string, limit: number): string {
+  const marker = (omitted: number) =>
+    `\n[Omitted ${omitted} of ${full.length} UTF-8 bytes. Read this file for full content or strict JSON parsing: ${path}]\n`
+  // Reserving the largest possible byte count avoids resizing the marker after slicing.
+  const available = limit - Buffer.byteLength(marker(full.length))
+  if (available < 0) {
+    return Buffer.byteLength(path) <= limit ? path : '...'.slice(0, limit)
+  }
+  let head = Math.floor(available * 0.58)
+  let tail = full.length - (available - head)
+  while ((full[head]! & 0xc0) === 0x80) head--
+  while (tail < full.length && (full[tail]! & 0xc0) === 0x80) tail++
+  return full.toString('utf8', 0, head) + marker(tail - head) + full.toString('utf8', tail)
+}
+
 const META_GATEWAY_TOOLS: readonly NormalizedBridgeTool[] = [
   {
     name: DSH_DISCOVER_TOOLS_NAME,
@@ -196,6 +228,7 @@ export class ReverseMcpBridge {
   private readonly bridgeScriptPath: string
   private readonly maxConcurrentCalls: number
   private readonly maxEstimatedSchemaBytes: number
+  private nextSpillCleanupAt = 0
   private readonly activeCallControllers = new Set<AbortController>()
   private url: string | null = null
   private activeTransport: 'http' | 'stdio' = 'stdio'
@@ -608,6 +641,37 @@ export class ReverseMcpBridge {
     }
   }
 
+  private async previewHostResult(name: string, result: BridgeToolResult): Promise<BridgeToolResult> {
+    const limit = Math.floor(this.opts.maxInlineTextBytes ?? 9_000)
+    if (!Number.isFinite(limit) || limit <= 0) return result
+    const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+    if (texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= limit) return result
+
+    const directory = resolve(this.opts.spilloverDir ?? join(tmpdir(), 'dsh-agy-mcp-output'))
+    const safeName = name.replace(/[^\w-]/g, '_').slice(0, 64)
+    const now = Date.now()
+    const path = join(directory, `dsh-${safeName}-${now}-${randomBytes(6).toString('hex')}.txt`)
+    const full = Buffer.from(texts.join(''))
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      const stat = await lstat(directory)
+      if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
+        return result
+      }
+      await writeFile(path, full, { flag: 'wx', mode: 0o600 })
+      if (now >= this.nextSpillCleanupAt) {
+        this.nextSpillCleanupAt = now + SPILL_TTL_MS
+        await pruneExpiredSpills(directory, now).catch(() => {})
+      }
+    } catch {
+      return result
+    }
+    const first = result.content.findIndex(block => block.type === 'text')
+    const content = result.content.filter((block, index) => block.type !== 'text' || index === first)
+    content[first] = { type: 'text', text: previewText(full, path, limit) }
+    return { ...result, content }
+  }
+
   private async invokeHostTool(
     name: string,
     args: Record<string, unknown>,
@@ -679,7 +743,7 @@ export class ReverseMcpBridge {
       } else {
         this.lastError = null
       }
-      return result
+      return name === DSH_DISCOVER_TOOLS_NAME ? result : this.previewHostResult(name, result)
     } catch (err) {
       this.failedCalls++
       const code = (err as { code?: number }).code ?? -32603

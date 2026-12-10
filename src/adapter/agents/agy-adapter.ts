@@ -159,10 +159,11 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const command = engine.resolveBin();
       if (entry.enabled && command) {
         const candidates = engine.pool.getAccountHealthSnapshots().filter(a => a.enabled && a.authStatus !== 'not_logged_in');
-        for (const account of candidates) {
-          options?.signal?.throwIfAborted();
-          await engine.pool.refreshAccountQuota(account.id, { maxAgeMs: 60_000, ...(options?.signal ? { signal: options.signal } : {}) }).catch(() => {});
-        }
+        options?.signal?.throwIfAborted();
+        await Promise.allSettled(candidates.map(account => engine.pool.refreshAccountQuota(account.id, {
+          maxAgeMs: 60_000, ...(options?.signal ? { signal: options.signal } : {}),
+        })));
+        options?.signal?.throwIfAborted();
         // Join any startup probe before caching a partially populated multi-account catalog.
         // The pool serves its warm catalog without launching another process.
         if (candidates.length) {

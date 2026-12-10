@@ -8,6 +8,7 @@ import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import type { AccountEgressSnapshot, GeoFenceMode } from '../../../../core/agy-types.ts'
 
 export const DEFAULT_EGRESS_SUPPORTED_TTL_MS = 300_000
+export const DEFAULT_EGRESS_SUPPORTED_STALE_TTL_MS = 1_800_000
 export const DEFAULT_EGRESS_UNSUPPORTED_TTL_MS = 60_000
 export const DEFAULT_EGRESS_ERROR_TTL_MS = 30_000
 export const DEFAULT_EGRESS_PROBE_TIMEOUT_MS = 4_000
@@ -1045,6 +1046,7 @@ export interface EgressGuardOptions {
   probeTimeoutMs?: number
   maxResponseBytes?: number
   supportedTtlMs?: number
+  supportedStaleTtlMs?: number
   unsupportedTtlMs?: number
   errorTtlMs?: number
   reprobeMinIntervalMs?: number
@@ -1064,11 +1066,12 @@ export class EgressGuard {
   private readonly probeTimeoutMs: number
   private readonly maxResponseBytes: number
   private readonly supportedTtlMs: number
+  private readonly supportedStaleTtlMs: number
   private readonly unsupportedTtlMs: number
   private readonly errorTtlMs: number
   private readonly reprobeMinIntervalMs: number
   private readonly now: () => number
-  private readonly cache = new Map<string, AccountEgressSnapshot>()
+  private readonly cache = new Map<string, { snapshot: AccountEgressSnapshot; staleUntil?: number }>()
   private readonly latestByAccount = new Map<string, { cacheKey: string; snapshot: AccountEgressSnapshot }>()
   private readonly inFlight = new Map<string, Promise<AccountEgressSnapshot>>()
   private readonly lastBgReprobeAt = new Map<string, number>()
@@ -1081,6 +1084,7 @@ export class EgressGuard {
     this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_EGRESS_PROBE_TIMEOUT_MS
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_EGRESS_MAX_RESPONSE_BYTES
     this.supportedTtlMs = opts.supportedTtlMs ?? DEFAULT_EGRESS_SUPPORTED_TTL_MS
+    this.supportedStaleTtlMs = Math.max(this.supportedTtlMs, opts.supportedStaleTtlMs ?? DEFAULT_EGRESS_SUPPORTED_STALE_TTL_MS)
     this.unsupportedTtlMs = opts.unsupportedTtlMs ?? DEFAULT_EGRESS_UNSUPPORTED_TTL_MS
     this.errorTtlMs = opts.errorTtlMs ?? DEFAULT_EGRESS_ERROR_TTL_MS
     this.reprobeMinIntervalMs = opts.reprobeMinIntervalMs ?? DEFAULT_EGRESS_REPROBE_INTERVAL_MS
@@ -1091,7 +1095,7 @@ export class EgressGuard {
     if (env !== undefined) {
       const cacheKey = computeEnvCacheKey(accountId, env)
       const exact = this.cache.get(cacheKey)
-      if (exact) return { ...exact }
+      if (exact) return { ...exact.snapshot }
     }
     const latest = this.latestByAccount.get(accountId)
     if (!latest) return undefined
@@ -1104,7 +1108,7 @@ export class EgressGuard {
   async check(
     accountId: string,
     env?: NodeJS.ProcessEnv,
-    options?: { force?: boolean; signal?: AbortSignal | undefined },
+    options?: { force?: boolean; signal?: AbortSignal | undefined; allowStaleSupported?: boolean },
   ): Promise<AccountEgressSnapshot> {
     options?.signal?.throwIfAborted()
     this.lifetime.signal.throwIfAborted()
@@ -1114,10 +1118,16 @@ export class EgressGuard {
 
     if (!options?.force) {
       const cached = this.cache.get(cacheKey)
-      if (cached && cached.expiresAt > now) {
-        return { ...cached }
+      if (cached && cached.snapshot.expiresAt > now) {
+        return { ...cached.snapshot }
       }
       const existingFlight = this.inFlight.get(cacheKey)
+      if (options?.allowStaleSupported && cached?.staleUntil !== undefined && cached.staleUntil > now) {
+        if (!existingFlight) {
+          void this.startProbe(accountId, cacheKey, env, cached.snapshot).catch(() => {})
+        }
+        return { ...cached.snapshot }
+      }
       if (existingFlight) {
         return { ...(await raceSignal(existingFlight, options?.signal)) }
       }
@@ -1125,13 +1135,22 @@ export class EgressGuard {
       this.cache.delete(cacheKey)
     }
 
-    const task = this.executeProbe(accountId, cacheKey, env).finally(() => {
+    return { ...(await raceSignal(this.startProbe(accountId, cacheKey, env), options?.signal)) }
+  }
+
+  private startProbe(
+    accountId: string,
+    cacheKey: string,
+    env?: NodeJS.ProcessEnv,
+    refreshing?: AccountEgressSnapshot,
+  ): Promise<AccountEgressSnapshot> {
+    const task = this.executeProbe(accountId, cacheKey, env, refreshing).finally(() => {
       if (this.inFlight.get(cacheKey) === task) {
         this.inFlight.delete(cacheKey)
       }
     })
     this.inFlight.set(cacheKey, task)
-    return { ...(await raceSignal(task, options?.signal)) }
+    return task
   }
 
   async assertAllowed(params: {
@@ -1142,7 +1161,9 @@ export class EgressGuard {
     signal?: AbortSignal | undefined
   }): Promise<AccountEgressSnapshot | null> {
     if (params.mode === 'off') return null
-    const snapshot = await this.check(params.accountId, params.env, { signal: params.signal })
+    const snapshot = await this.check(params.accountId, params.env, {
+      signal: params.signal, allowStaleSupported: params.mode !== 'strict',
+    })
     const label = params.accountLabel || params.accountId
 
     if (snapshot.status === 'supported') {
@@ -1185,7 +1206,7 @@ export class EgressGuard {
       this.probes[0]?.url ?? 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
     )
     const route = resolveProxyForUrl(defaultProbeUrl, env)
-    const prev = this.cache.get(cacheKey)
+    const prev = this.cache.get(cacheKey)?.snapshot
 
     const synthetic: AccountEgressSnapshot = {
       status: 'unsupported',
@@ -1205,7 +1226,7 @@ export class EgressGuard {
       void this.probeRaw(accountId, env)
         .then((probed) => {
           if (this.lifetime.signal.aborted) return
-          const current = this.cache.get(cacheKey)
+          const current = this.cache.get(cacheKey)?.snapshot
           // Only refine if the synthetic runtime-400 entry is still active (user hasn't manually force-checked).
           if (!current || current.probeSource !== 'runtime-400') return
           const completedAt = this.now()
@@ -1253,7 +1274,9 @@ export class EgressGuard {
   }
 
   private storeSnapshot(accountId: string, cacheKey: string, snapshot: AccountEgressSnapshot): void {
-    this.cache.set(cacheKey, snapshot)
+    this.cache.set(cacheKey, snapshot.status === 'supported'
+      ? { snapshot, staleUntil: snapshot.checkedAt + this.supportedStaleTtlMs }
+      : { snapshot })
     this.latestByAccount.set(accountId, { cacheKey, snapshot })
   }
 
@@ -1261,6 +1284,7 @@ export class EgressGuard {
     accountId: string,
     cacheKey: string,
     env?: NodeJS.ProcessEnv,
+    refreshing?: AccountEgressSnapshot,
   ): Promise<AccountEgressSnapshot> {
     const raw = await this.probeRaw(accountId, env)
     const checkedAt = this.now()
@@ -1268,6 +1292,10 @@ export class EgressGuard {
       ...raw,
       checkedAt,
       expiresAt: checkedAt + this.ttlForStatus(raw.status),
+    }
+    // A runtime-400 block or forced check may supersede a background refresh.
+    if (refreshing && this.cache.get(cacheKey)?.snapshot !== refreshing) {
+      return this.cache.get(cacheKey)?.snapshot ?? this.inFlight.get(cacheKey) ?? snapshot
     }
     this.storeSnapshot(accountId, cacheKey, snapshot)
     return snapshot

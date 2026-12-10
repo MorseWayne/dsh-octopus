@@ -250,7 +250,7 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     defaultMode: 'replace',
     tools: ['bash', 'job_output', 'job_list', 'job_kill'],
     replacementGuidance:
-      'Prefer `mcp_dsh-tools_bash` for shell commands and `mcp_dsh-tools_job_*` for background jobs. For Git commits and authenticated remote operations, use the available DSH bash tool in the project working directory so Git can use the identity and credential helper configured for the DSH runtime. Antigravity’s native shell may have an isolated account HOME.',
+      'Use Antigravity’s native `run_command` for ordinary local or read-only commands that need no host credentials or DSH runtime environment variables. For Git commits or pushes, authenticated remote operations, or commands that depend on host HOME credentials or DSH runtime environment variables, use `mcp_dsh-tools_bash` in the project working directory. Use `mcp_dsh-tools_job_*` for DSH-managed background jobs. The native terminal may use an isolated account HOME.',
   },
   {
     id: 'planning_schedule',
