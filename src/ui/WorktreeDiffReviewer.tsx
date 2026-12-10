@@ -1,3 +1,5 @@
+import { ConflictFiles, WorktreeMergeNotice } from './WorktreeMergeNotice.tsx';
+import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -111,6 +113,7 @@ export interface WorktreeDiffReviewerProps {
   onDeleteAnnotation: (id: string) => void;
   onClearAnnotations: () => void;
   onSendAnnotations: () => Promise<void>;
+  preflight?: WorktreeMergePreflight | null;
   confirmAction: 'merge' | 'discard' | null;
   onConfirmActionChange: (action: 'merge' | 'discard' | null) => void;
   mergeStrategy: LocalAgentWorktreeMergeStrategy;
@@ -118,7 +121,7 @@ export interface WorktreeDiffReviewerProps {
   commitMessage: string;
   onCommitMessageChange: (message: string) => void;
   busyAction: 'merge' | 'discard' | 'resolve' | 'notes' | null;
-  feedback: { tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean } | null;
+  feedback: { tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
   onMerge: () => Promise<void>;
   onDiscard: () => Promise<void>;
   onResolveConflict: () => Promise<void>;
@@ -1205,6 +1208,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     onClearAnnotations,
     onSendAnnotations,
     confirmAction,
+    preflight,
     onConfirmActionChange,
     mergeStrategy,
     onMergeStrategyChange,
@@ -1849,6 +1853,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       {!live && worktree.status === 'active' && confirmAction === 'merge' && (
         <div className="oct-dv-subbar">
+          <WorktreeMergeNotice preview={preflight ?? null} t={t}/>
           <label className="oct-dv-radio">
             <input
               type="radio"
@@ -1909,7 +1914,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       {feedback && (
         <div className="oct-dv-subbar" data-tone={feedback.tone}>
-          <span style={{ flex: '1 1 auto' }}>{feedback.text}</span>
+          <div style={{ flex: '1 1 auto' }}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text}</div>
           {feedback.conflict && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"

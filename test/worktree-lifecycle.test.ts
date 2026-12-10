@@ -33,6 +33,7 @@ import {
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   OCTOPUS_WORKTREES_PATH,
   octopusRunPath,
+  canResumeLocalAgentRun,
   type LocalAgentWorktreeInfo,
   type WorktreeCleanupResult,
   type WorktreeStorageSnapshot,
@@ -344,7 +345,7 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.equal(tracker.get(noRepoId)?.worktree?.status, 'discarded');
 });
 
-test('zero-change finished runs auto-clean asynchronously and prune evicts only safe worktrees', async t => {
+test('zero-change runs without a selected agent auto-clean asynchronously and prune evicts only safe worktrees', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const tools = makeTools(stateDir);
   const { tracker } = tools;
@@ -396,6 +397,151 @@ test('zero-change finished runs auto-clean asynchronously and prune evicts only 
   assert.equal(branchExists(repo, evictedEmpty.branch), false);
   assert.equal(existsSync(evictedDirty.path), true);
   assert.equal(branchExists(repo, evictedDirty.branch), true);
+});
+
+test('empty checkout survives settlement and resumes through the UI, delegate and queue after cleanup', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  writeFileSync(join(repo, '.gitignore'), '.setup-ready\nshared/\n');
+  git(repo, 'add', '.gitignore');
+  git(repo, 'commit', '-qm', 'ignore setup outputs');
+  mkdirSync(join(repo, 'shared'));
+
+  const h = await NativeHarness.create();
+  t.after(() => h.close());
+  await h.unloadRouter();
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), worktreeSharedDirs: ['shared'],
+    worktreeSetupCommand: 'echo ready > .setup-ready' };
+  const discovery = new LocalAgentDiscovery({ probeFn: async id => ({
+    id, label: id, enabled: true, available: true, command: id, probedAt: 1,
+    models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
+  }) });
+  const turns: Array<{ prompt: string; cwd: string; thread?: string }> = [];
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
+    localAgentDiscovery: discovery,
+    localAgentRunner: async request => {
+      assert.ok(request.inWorktree && request.allowWrite);
+      assert.equal(git(request.cwd, 'rev-parse', '--show-toplevel'), request.cwd);
+      turns.push({ prompt: request.prompt, cwd: request.cwd, thread: request.resumeThreadId });
+      if (request.prompt === 'make the edit') writeFileSync(join(request.cwd, 'answer.txt'), 'resolved');
+      return { response: 'Clarification needed', durationMs: 1, threadId: 'original-thread' };
+    },
+  });
+  await router.start();
+  t.after(() => router.stop());
+  const tools = router.localAgents;
+  tools.stopMaintenanceTimers();
+  const owner = await h.lead();
+  const { tracker } = tools;
+  const wt = await createLocalAgentWorktree(repo, 'original-checkout', baseDir);
+  const id = tracker.start({ ...baseRunInput, sessionId: String(owner.id), agent: 'codex', model: 'fixture', cwd: wt.path, worktree: wt });
+  const hostResume = (prompt: string) => h.tool<{ turn: number; worktree: LocalAgentWorktreeInfo; evidence: { writeBoundary: string } }>(
+    owner, 'local_agent_delegate', { resume_run_id: id, category: 'deep', description: 'Continue', prompt, run_in_background: false });
+  tracker.finish(id, { phase: 'completed', threadId: 'original-thread', response: 'Which file?' });
+  await waitFor(() => tracker.get(id)?.worktree?.reconcileState === 'empty');
+  assert.equal(tracker.get(id)?.worktree?.status, 'active');
+  assert.ok(existsSync(wt.path));
+  assert.equal((await tools.resumeRunFromUi(id, 'immediate')).ok, true);
+  await waitFor(() => !!tracker.turnResult(id, 2));
+  assert.equal(turns[0]?.cwd, wt.path);
+  assert.equal(tracker.get(id)?.worktree?.directoryIdentity, wt.directoryIdentity);
+
+  const expectedPath = join(baseDir, id);
+  for (const [offset, entry] of ['delegate', 'ui', 'enqueue', 'resume-queue'].entries()) {
+    const turn = offset + 3;
+    const before = tracker.get(id)!.worktree!;
+    if (entry === 'ui') await tools.runScheduledWorktreeMaintenance();
+    else await tools.reconcileSingleRun(id, { autoClean: true });
+    const cleaned = tracker.get(id)!;
+    assert.equal(cleaned.worktree?.status, 'discarded');
+    assert.equal(cleaned.worktree.reconcileState, 'empty');
+    assert.equal(existsSync(before.path), false);
+    assert.equal(cleaned.canResume, true);
+    assert.equal(canResumeLocalAgentRun(cleaned), true);
+    assert.equal(new LocalAgentRunTracker({ storagePath: join(stateDir, 'local-agent-runs.json') }).get(id)?.canResume, true);
+    if (entry === 'delegate') {
+      const result = await hostResume(entry);
+      assert.equal(result.turn, turn);
+      assert.equal(result.worktree.status, 'active');
+      assert.equal(result.evidence.writeBoundary, 'worktree');
+    } else if (entry === 'ui') {
+      assert.ok((await tools.resumeRunFromUi(id, entry)).ok);
+    } else if (entry === 'enqueue') {
+      assert.ok((await tools.queueActionFromUi(id, { action: 'enqueue', prompt: entry })).ok);
+    } else {
+      tracker.enqueuePrompt(id, { prompt: entry });
+      tracker.setQueuePaused(id, true);
+      assert.ok((await tools.queueActionFromUi(id, { action: 'resume-queue' })).ok);
+    }
+    await waitFor(() => !!tracker.turnResult(id, turn));
+    assert.equal(tracker.turnResult(id, turn)?.status, 'completed');
+    const resumed = tracker.get(id)!;
+    assert.equal(resumed.worktree?.status, 'active');
+    assert.equal(resumed.worktree.path, expectedPath);
+    assert.equal(resumed.cwd, expectedPath);
+    assert.deepEqual(turns.at(-1), { cwd: expectedPath, thread: 'original-thread', prompt: entry });
+    assert.ok(existsSync(join(expectedPath, '.setup-ready')));
+    assert.deepEqual(resumed.worktree.setup?.linked, ['shared']);
+    assert.ok(resumed.transcript?.some(item => item.kind === 'status' && item.tone === 'neutral' && item.id === `worktree-recreated-${turn}`));
+    const restored = new LocalAgentRunTracker({ storagePath: join(stateDir, 'local-agent-runs.json') }).get(id)!;
+    assert.equal(restored.cwd, expectedPath);
+    assert.equal(restored.worktree?.status, 'active');
+  }
+
+  // A follow-up arriving during a storage sweep must run in the replacement checkout.
+  const [cleanup, followUp] = await Promise.all([
+    tools.cleanupWorktreesAction({ mode: 'safe' }),
+    tools.resumeRunFromUi(id, 'make the edit'),
+  ]);
+  assert.ok(cleanup.ok && cleanup.cleaned.includes(id));
+  assert.ok(followUp.ok && followUp.turn === 7);
+  await waitFor(() => tracker.get(id)?.worktree?.reconcileState === 'pending_changes');
+  assert.equal(readFileSync(join(expectedPath, 'answer.txt'), 'utf8'), 'resolved');
+  assert.equal(existsSync(join(repo, 'answer.txt')), false);
+
+  // Manual discard of a checkout previously observed as empty is terminal.
+  rmSync(join(expectedPath, 'answer.txt'));
+  await tools.reconcileSingleRun(id, { autoClean: false });
+  assert.equal(tracker.get(id)?.worktree?.reconcileState, 'empty');
+  assert.ok((await tools.routeActions().discard!(id)).ok);
+  const discarded = tracker.get(id)!;
+  assert.equal(discarded.worktree?.status, 'discarded');
+  assert.equal(discarded.worktree.reconcileState, undefined);
+  for (const status of ['discarded', 'merged'] as const) {
+    tracker.updateWorktree(id, { ...discarded.worktree, status });
+    assert.equal(tracker.get(id)?.canResume, false);
+    const ui = await tools.resumeRunFromUi(id, 'closed');
+    assert.ok(!ui.ok && ui.error === 'The worktree is closed.');
+    const queue = await tools.queueActionFromUi(id, { action: 'enqueue', prompt: 'closed' });
+    assert.ok(!queue.ok && queue.error === 'The worktree is closed.');
+    await assert.rejects(hostResume('closed'), /The worktree is closed\./);
+  }
+  assert.equal(turns.length, 6);
+});
+
+test('failed empty-worktree recreation preserves the settled record, queued prompt and occupied path', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const tracker = new LocalAgentRunTracker();
+  const tools = makeTools(stateDir, { tracker });
+  const id = tracker.start({ background: true, category: 'deep', description: 'Resume me', readOnly: false, agent: 'codex' });
+  const worktree = await createLocalAgentWorktree(repo, id, baseDir);
+  tracker.updateMeta(id, { cwd: worktree.path, worktree });
+  tracker.finish(id, { phase: 'completed', response: 'Which file?', threadId: 'thread' });
+  await tools.reconcileSingleRun(id, { autoClean: true });
+  mkdirSync(worktree.path);
+  writeFileSync(join(worktree.path, 'keep'), 'unrelated content');
+  tracker.enqueuePrompt(id, { prompt: 'first' });
+  tracker.enqueuePrompt(id, { prompt: 'second' });
+  tracker.setQueuePaused(id, true);
+  const before = tracker.get(id)!;
+  const result = await tools.queueActionFromUi(id, { action: 'resume-queue' });
+  assert.ok(!result.ok && /Could not recreate.*path already exists/.test(result.error));
+  const after = tracker.get(id)!;
+  for (const field of ['worktree', 'cwd', 'phase', 'threadId', 'response', 'turns', 'queuedPrompts', 'queuePaused', 'transcript'] as const)
+    assert.deepEqual(after[field], before[field], field);
+  assert.equal(after.canResume, true);
+  assert.equal(readFileSync(join(worktree.path, 'keep'), 'utf8'), 'unrelated content');
+  assert.equal(branchExists(repo, worktree.branch), false);
 });
 
 test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, and safe vs selected cleanup works', async t => {

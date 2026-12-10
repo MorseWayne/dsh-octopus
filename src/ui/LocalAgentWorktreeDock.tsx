@@ -1,3 +1,5 @@
+import { ConflictFiles } from './WorktreeMergeNotice.tsx';
+import type { WorktreeConflictSummary } from '../core/local-agent-runs.ts';
 import * as React from 'react';
 import { isLocalAgentRunLive, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import {
@@ -123,7 +125,9 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-async function performAction(runId: string, action: Action, t: Translate) {
+async function performAction(runId: string, action: Action, t: Translate): Promise<
+  { ok: true } | { ok: false; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean }
+> {
   if (inFlight.has(runId)) return { ok: false as const, error: t('wtBusy') };
   inFlight.set(runId, action);
   for (const notify of listeners) notify();
@@ -137,21 +141,30 @@ async function performAction(runId: string, action: Action, t: Translate) {
   }
 }
 
-export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, reconcile = false, disabled = false, onView }: {
+export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, reconcile = false, disabled = false, onView, onAlreadyMerged }: {
   run: PendingRun; t: Translate; mergeLabel?: 'wtMerge' | 'wtQuickMerge' | 'wtMergeShort'; discard?: boolean; reconcile?: boolean; disabled?: boolean;
   onView?: () => void;
+  onAlreadyMerged?: () => void;
 }) {
   const busy = React.useSyncExternalStore(subscribe, () => inFlight.get(run.runId), () => undefined);
   const [confirm, setConfirm] = React.useState(false);
-  const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean; conflict?: boolean }>();
+  const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean; conflict?: boolean; conflicts?: WorktreeConflictSummary }>();
   const view = onView ?? (() => openLocalAgentRunInSidebar(run.runId));
   const act = async (action: Action) => {
     setFeedback(undefined);
     setConfirm(false);
     const result = await performAction(run.runId, action, t);
     if (!result.ok) {
-      const conflict = 'conflict' in result && result.conflict === true;
-      setFeedback({ text: conflict ? `${t('wtConflict')} · ${result.error}` : result.error, error: true, conflict });
+      if (result.alreadyMerged) {
+        setFeedback({ text: t('wtAlreadyMerged') });
+        onAlreadyMerged?.();
+        if (run.sessionId) observeLocalAgentRunsList(run.sessionId).refresh();
+        observeLocalAgentRunsList().refresh();
+        return;
+      }
+      const { conflicts } = result;
+      const conflict = result.conflict === true;
+      setFeedback({ text: conflict ? `${t('wtConflict')} · ${result.error}` : result.error, error: true, conflict, ...(conflicts ? { conflicts } : {}) });
     } else {
       setFeedback({ text: t(action === 'merge' ? 'localAgentsWorktreeMerged' : action === 'discard' ? 'localAgentsWorktreeDiscarded' : 'wtReconciled') });
     }
@@ -170,7 +183,7 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
         {reconcile && <button type="button" disabled={disabled || !!busy} onClick={() => void act('reconcile')}>{t(busy === 'reconcile' ? 'localAgentsRefreshing' : 'wtReconcile')}</button>}
       </>}
     </div>
-    {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text} {feedback.conflict && <button type="button" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtInspect')}</button>}</div>}
+    {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text} {feedback.conflict && <button type="button" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtInspect')}</button>}</div>}
   </>;
 }
 
@@ -185,7 +198,7 @@ function SessionDock({ sessionId, t }: { sessionId: string; t: Translate }) {
   const [expanded, setExpanded] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error: boolean }>();
-  if (!pending.length) return null;
+  if (!pending.length) return feedback ? <div role="status">{feedback.text}</div> : null;
   const multiple = pending.length > 1;
   const reconcileSession = async () => {
     setBusy(true);
@@ -207,7 +220,7 @@ function SessionDock({ sessionId, t }: { sessionId: string; t: Translate }) {
       <span className="wt-dock-title">{run.description.trim() || run.runId}</span>
       <span className="wt-branch">{run.worktree.branch}</span>
     </div>
-    <WorktreeActions run={run} t={t} discard reconcile={!multiple} disabled={busy}/>
+    <WorktreeActions run={run} t={t} onAlreadyMerged={() => setFeedback({ text: t('wtAlreadyMerged'), error: false })} discard reconcile={!multiple} disabled={busy}/>
   </div>);
   return <section className="wt-dock-shell" aria-label={t('wtWorktrees')}>
     <style>{worktreeActionStyles}</style>

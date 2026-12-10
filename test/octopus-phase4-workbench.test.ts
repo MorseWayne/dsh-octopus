@@ -121,6 +121,8 @@ test(
       'runs/queue',
       'runs/diff',
       'runs/merge',
+      'runs/worktree/prepare-conflict',
+      'runs/worktree/preflight',
       'runs/discard',
       'runs/start',
     ]) {
@@ -186,6 +188,27 @@ test(
         ['source'],
       );
       assert.match(diff.diff, /\+change/);
+      const preview = async () => (await (await invoke('/api/octopus/runs/worktree/preflight?runId=' + runId)).json()).preflight;
+      assert.equal((await preview()).status, 'clean');
+      if (action === 'merge') {
+        await writeFile(join(repo, 'source'), 'concurrent main edit\n');
+        await git('commit', '-am', 'main edit');
+        const mainHead = await git('rev-parse', 'HEAD');
+        assert.deepEqual((await preview()).conflicts.source, ['source']);
+        const conflict = await invoke('/api/octopus/runs/merge', { runId });
+        assert.equal(conflict.status, 409);
+        assert.deepEqual((await conflict.json()).conflicts.source, ['source']);
+        const prep = await (await invoke('/api/octopus/runs/worktree/prepare-conflict', { runId })).json();
+        assert.equal(prep.alreadyClean, false);
+        assert.equal(prep.run.worktree.baselineCommit, mainHead);
+        assert.equal(router.localAgents.tracker.get(runId)?.worktree?.baselineCommit, mainHead);
+        assert.ok(router.localAgents.tracker.get(runId)?.transcript?.some(item => item.id.startsWith('worktree-prepared-')));
+        assert.match(await readFile(join(prep.run.worktree.path, 'source'), 'utf8'), /<<<<<<</);
+        await writeFile(join(prep.run.worktree.path, 'source'), 'change ' + turns + '\n');
+      } else if (action === 'squash') {
+        const prep = await (await invoke('/api/octopus/runs/worktree/prepare-conflict', { runId })).json();
+        assert.equal(prep.alreadyClean, true);
+      }
       const result = await (
         await invoke('/api/octopus/runs/' + (action === 'discard' ? 'discard' : 'merge'), {
           runId,
@@ -194,6 +217,15 @@ test(
         })
       ).json();
       assert.equal(result.ok, true, result.error);
+      if (action !== 'discard') {
+        const retry = await invoke('/api/octopus/runs/merge', { runId });
+        assert.equal(retry.status, 409);
+        const body = await retry.json();
+        assert.equal(body.code, 'already_merged');
+        assert.equal(body.alreadyMerged, true);
+        assert.equal(body.run.worktree.status, 'merged');
+        assert.equal((await preview()).status, 'already_merged');
+      }
       assert.equal(
         await readFile(join(repo, 'source'), 'utf8'),
         'change ' + (action === 'discard' ? turns - 1 : turns) + '\n',
@@ -357,6 +389,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       getSnapshot: () => ({ status: 'ready', writable: true, value: {}, revision: 1 }),
       subscribe: () => () => {},
     };
+    let externallyMerged: object | undefined;
     let observeActivity!: (sessionId: string) => { subscribe(notify: () => void): () => void };
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const ctx = {
@@ -434,6 +467,10 @@ test('shipped client registers native slots, navigates the global layout and ret
           assert.equal(new URL(url).searchParams.get('sessionId'), 'dock-session');
           return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
         }
+        if (externallyMerged && url.includes('/runs/merge')) {
+          return Response.json({ ok: false, code: 'already_merged', run: externallyMerged, error: 'Worktree is already merged' }, { status: 409 });
+        }
+        if (externallyMerged && new URL(url).pathname.endsWith('/runs')) return Response.json({ runs: [externallyMerged] });
         requests.push({ url, body: JSON.parse(String(init.body)) });
         return Response.json({
           ok: true,
@@ -465,6 +502,15 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.doesNotMatch(single, /Foreign leak/);
       assert.match(single, /<section class="wt-dock-shell"/);
       assert.match(single, /<div class="wt-dock"><div class="wt-dock-row">/);
+      externallyMerged = { ...run, worktree: { ...run.worktree, status: 'merged' } };
+      updated = Promise.withResolvers<void>();
+      const merge = buttons.get(t('wtMerge'));
+      assert.ok(merge);
+      merge();
+      await updated.promise;
+      assert.equal(renderDock(), '');
+      externallyMerged = undefined;
+      await publish(run, foreignRun);
       const activity = slots.get('conversation.session.panel.section/local-agents')!;
       const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
       assert.doesNotMatch(sidebar, /Foreign leak/);

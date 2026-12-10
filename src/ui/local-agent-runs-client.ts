@@ -7,7 +7,8 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
@@ -376,10 +377,45 @@ export function fetchLocalAgentFileDiff(runId: string, path: string, options?: {
   return fetchDiff<LocalAgentFileDiffResponse>({ runId, file: path, ...(options?.force ? { force: '1' } : {}) }, options?.signal);
 }
 
+interface MergeRequestError {
+  ok: false;
+  error: string;
+  status?: number;
+  alreadyMerged?: boolean;
+  code?: string;
+  conflict?: boolean;
+  conflicts?: WorktreeConflictSummary;
+  run?: LocalAgentRunSnapshot;
+}
+
+export async function preflightLocalAgentWorktreeMerge(runId: string, strategy?: LocalAgentWorktreeMergeStrategy):
+Promise<{ ok: true; preflight: WorktreeMergePreflight } | MergeRequestError> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_PREFLIGHT_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' },
+      { runId, ...(strategy ? { strategy } : {}) });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json();
+    if (!res.ok || !body.preflight) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    return { ok: true, preflight: body.preflight };
+  } catch (err) { return { ok: false, error: err instanceof Error ? err.message : 'request_failed' }; }
+}
+
+export async function prepareLocalAgentWorktreeConflict(runId: string):
+Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | MergeRequestError> {
+  try {
+    const res = await fetchWithFallback(LOCAL_AGENT_PREPARE_CONFLICT_PATH, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId }) });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json();
+    if (!res.ok || !body.ok || !body.run) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    return body;
+  } catch (err) { return { ok: false, error: err instanceof Error ? err.message : 'request_failed' }; }
+}
+
 export async function mergeLocalAgentWorktree(
   runId: string,
   options?: { strategy?: LocalAgentWorktreeMergeStrategy; commitMessage?: string },
-): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | { ok: false; conflict?: boolean; error: string }> {
+): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | MergeRequestError> {
   try {
     const res = await fetchWithFallback(LOCAL_AGENT_MERGE_PATH, {
       method: 'POST',
@@ -397,12 +433,20 @@ export async function mergeLocalAgentWorktree(
       ok?: boolean;
       error?: string;
       conflict?: boolean;
+      conflicts?: WorktreeConflictSummary;
+      code?: string;
+      alreadyMerged?: boolean;
       result?: { message?: string };
       run?: LocalAgentRunSnapshot;
     };
     if (!res.ok || body.ok === false) {
       return {
         ok: false,
+        status: res.status,
+        ...(body.alreadyMerged || (res.status === 409 && (body.code === 'already_merged' || /^worktree is already merged[.!]?$/i.test(body.error?.trim() ?? ''))) ? { alreadyMerged: true } : {}),
+        ...(body.code ? { code: body.code } : {}),
+        ...(body.conflicts ? { conflicts: body.conflicts } : {}),
+        ...(body.run ? { run: body.run } : {}),
         ...(body.conflict ? { conflict: true } : {}),
         error: body.error ?? `HTTP ${res.status}`,
       };
@@ -727,12 +771,14 @@ function getListChannel(sessionId?: string): RunsListChannel {
 
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
+  refresh: () => void;
   subscribe: (listener: () => void) => () => void;
 } {
   const channel = getListChannel(sessionId);
   return {
     getSnapshot: channel.getSnapshot,
     subscribe: channel.subscribe,
+    refresh: channel.refresh,
   };
 }
 
@@ -780,7 +826,7 @@ export interface LocalAgentRunDetailState {
 }
 
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
-  refresh: () => void;
+  refresh: (run?: LocalAgentRunSnapshot) => void;
   cancel: () => Promise<boolean>;
   resume: (prompt: string, options?: { model?: string; effort?: string }) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
   queueAction: (req: {
@@ -911,9 +957,10 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     };
   }, [runId]);
 
-  const refresh = React.useCallback(() => {
+  const refresh = React.useCallback((updated?: LocalAgentRunSnapshot) => {
+    if (updated && updated.runId === runId) setState({ loading: false, notFound: false, run: updated });
     reconnectRef.current?.();
-  }, []);
+  }, [runId]);
 
   const cancel = React.useCallback(async () => {
     if (!runId || state.run?.runId !== runId) return false;

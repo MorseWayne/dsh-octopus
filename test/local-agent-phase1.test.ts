@@ -105,6 +105,20 @@ describe('phase 1: diff annotations & conflict prompt', () => {
     assert.doesNotMatch(prompt, /ignored/);
   });
 
+  test('host-prepared prompt describes file-only resolution and regeneration', () => {
+    for (const source of [[], ['app.ts']]) {
+      const prompt = buildConflictResolutionPrompt('agent', 'main', undefined, {
+        conflicts: { source, generated: ['dist/bundle.js'], onlyGenerated: !source.length },
+        conflictMessages: ['Git conflict detail'],
+      });
+      assert.match(prompt, /Host has already synced/);
+      assert.match(prompt, /Do NOT run git merge, git rebase, git commit, or mutate .git metadata/);
+      assert.match(prompt, source.length ? /source conflicts first[\s\S]*app.ts/ : /All source files merged cleanly/);
+      assert.match(prompt, /project build command[\s\S]*dist\/bundle.js/);
+      assert.match(prompt, /Git conflict detail/);
+      assert.match(prompt, /no conflict markers remain[\s\S]*typecheck[\s\S]*Merge to main/);
+    }
+  });
   test('buildConflictResolutionPrompt names both branches and conflict detail', () => {
     const prompt = buildConflictResolutionPrompt('team-router/run-9', 'main', 'CONFLICT (content): Merge conflict in app.txt');
     assert.match(prompt, /team-router\/run-9/);

@@ -10,6 +10,8 @@ export const LOCAL_AGENT_DELETE_PATH = 'api/team-router/local-agents/runs/delete
 export const LOCAL_AGENT_RESUME_PATH = 'api/team-router/local-agents/runs/resume';
 export const LOCAL_AGENT_DIFF_PATH = 'api/team-router/local-agents/runs/diff';
 export const LOCAL_AGENT_MERGE_PATH = 'api/team-router/local-agents/runs/merge';
+export const LOCAL_AGENT_PREFLIGHT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/preflight';
+export const LOCAL_AGENT_PREPARE_CONFLICT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/prepare-conflict';
 export const LOCAL_AGENT_DISCARD_PATH = 'api/team-router/local-agents/runs/discard';
 export const LOCAL_AGENT_QUEUE_PATH = 'api/team-router/local-agents/runs/queue';
 export const LOCAL_AGENT_HANDOFF_PATH = 'api/team-router/local-agents/runs/handoff';
@@ -31,6 +33,29 @@ export function octopusRunPath(legacy: string): string {
     return legacy.replace(LOCAL_AGENT_WORKTREES_PATH, OCTOPUS_WORKTREES_PATH);
   }
   return legacy.replace(LOCAL_AGENT_RUNS_PATH, OCTOPUS_RUNS_PATH);
+}
+
+export interface WorktreeConflictSummary {
+  source: string[];
+  generated: string[];
+  onlyGenerated: boolean;
+}
+
+export interface WorktreeMergePreflight {
+  status: 'clean' | 'conflict' | 'no_changes' | 'already_merged' | 'error';
+  filesChanged: number;
+  mode?: 'direct' | 'three-way' | 'working-tree-apply';
+  mainDirty: boolean;
+  conflicts?: WorktreeConflictSummary;
+  message: string;
+}
+
+export interface WorktreeConflictPreparation {
+  ok: true;
+  alreadyClean: boolean;
+  conflicts: WorktreeConflictSummary;
+  conflictMessages: string[];
+  message: string;
 }
 
 export interface LocalAgentPreviewRequest {
@@ -169,6 +194,7 @@ export interface LocalAgentWorktreeInfo {
   baseBranch: string;
   baseCommit: string;
   baselineCommit?: string;
+  preparedConflictPaths?: string[];
   syncedDirtyFiles?: number;
   repoRoot: string;
   status: 'active' | 'merged' | 'discarded' | 'handed_off';
@@ -331,10 +357,18 @@ export function isLocalAgentRunLive(phase: LocalAgentRunPhase): boolean {
   return phase === 'selecting' || phase === 'reviewing' || phase === 'running';
 }
 
+export function isEmptyCleanedWorktree(worktree: LocalAgentWorktreeInfo): boolean {
+  return worktree.status === 'discarded' && worktree.reconcileState === 'empty';
+}
+
+export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boolean {
+  return worktree.status !== 'active' && !isEmptyCleanedWorktree(worktree);
+}
+
 export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
   if (isLocalAgentRunLive(snapshot.phase)) return false;
   if (!snapshot.agent) return false;
-  if (snapshot.worktree && snapshot.worktree.status !== 'active') return false;
+  if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;
 }
 

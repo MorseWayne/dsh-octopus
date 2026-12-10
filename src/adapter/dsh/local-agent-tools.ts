@@ -17,6 +17,8 @@ import { IncompatibleEffortProfile } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
+  isWorktreeClosedForResume,
+  isEmptyCleanedWorktree,
   formatRunDuration,
   isLocalAgentRunLive,
   summarizeRunTokens,
@@ -81,6 +83,8 @@ import {
   getLocalAgentWorktreeFileDiff,
   InvalidDiffPath,
   mergeLocalAgentWorktree,
+  preflightLocalAgentWorktreeMerge,
+  prepareLocalAgentWorktreeConflictResolution,
   reconcileLocalAgentWorktree,
   scanWorktreeStorage,
   verifyManagedWorktree,
@@ -90,9 +94,9 @@ import {
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 
 function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
-  if (run.worktree && run.worktree.status !== 'active') return 'The worktree is closed.';
+  if (run.worktree && isWorktreeClosedForResume(run.worktree)) return 'The worktree is closed.';
   if (!canResumeLocalAgentRun(run)) return 'No agent was selected before interruption.';
-  if (run.worktree && !statSync(run.worktree.path, { throwIfNoEntry: false })?.isDirectory())
+  if (run.worktree?.status === 'active' && !statSync(run.worktree.path, { throwIfNoEntry: false })?.isDirectory())
     return `Worktree directory is missing. Restore it at ${run.worktree.path} before resuming.`;
 }
 
@@ -611,11 +615,13 @@ export class LocalAgentTools {
       }
       return;
     }
-    const next = this.tracker.shiftQueuedPrompt(runId);
+    const next = latest.queuedPrompts[0];
     if (!next) return;
     void this.resumeRunFromUi(runId, next.prompt, {
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
+    }, next.id).then(result => {
+      if (!result.ok) this.tracker.setQueuePaused(runId, true);
     });
   }
 
@@ -814,35 +820,78 @@ export class LocalAgentTools {
     };
   }
 
+  private worktreeCreateOptions(config: LocalAgentsConfig) {
+    return {
+      ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
+      ...(config.worktreeSharedDirs ? { sharedDirs: config.worktreeSharedDirs } : {}),
+      ...(config.worktreeSetupCommand ? { setupCommand: config.worktreeSetupCommand } : {}),
+    };
+  }
+
+  private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options?: LocalAgentResumeOptions,
+    launch: { notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string } = {}) {
+    const { foreground, evidence, queuedItemId } = launch;
+    // Cleanup and resume must agree on which checkout is active. Release the
+    // repository lock as soon as the driver owns the turn, before awaiting it.
+    return this.withWorktreeWrite(runId, async () => {
+      const run = this.tracker.get(runId, false);
+      if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+      if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Run is currently active' };
+      const blocker = resumeBlocker(run);
+      if (blocker) return { ok: false as const, status: 400, error: blocker };
+      if (owner ? !this.access.root(owner) : run.sessionId || (run.agent && this.adapterRegistry.get(run.agent).requiresParent))
+        return { ok: false as const, status: 409, error: 'Open the owning session before resuming this run' };
+
+      let recreated: LocalAgentWorktreeInfo | undefined;
+      try {
+        this.driver.checkAdmission(owner, runId);
+        foreground?.throwIfAborted();
+        if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
+          const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
+          if (run.agent && cfg.agents[run.agent]?.enabled === false)
+            throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
+          checkWriteBoundary(options?.constraints, 'worktree');
+          if (run.agent === 'agy' && owner && this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
+            throw new PreparationRefused('Delegated workspace is outside the parent write policy');
+          try {
+            recreated = await createLocalAgentWorktree(run.worktree.repoRoot, runId, {
+              ...this.worktreeCreateOptions(cfg), requireNewDirectory: true,
+            });
+          } catch (err) {
+            return { ok: false as const, status: 409, error: `Could not recreate the empty worktree: ${err instanceof Error ? err.message : String(err)}` };
+          }
+          // Admission or ownership can change during Git and project setup.
+          this.driver.checkAdmission(owner, runId);
+          foreground?.throwIfAborted();
+        }
+        const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId });
+        if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
+        recreated = undefined; // The tracker now owns the new checkout.
+        if (evidence) this.tracker.updateMeta(runId, { evidence });
+        const done = this.launchManagedTurn(owner, runId, prepared.turn, launch.notify ?? false,
+          signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, options), foreground);
+        return { ok: true as const, ...prepared, done };
+      } catch (err) {
+        if (recreated) await discardLocalAgentWorktree(recreated);
+        return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+  }
+
   /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
   async resumeRunFromUi(
     runId: string,
     prompt: string,
     options?: LocalAgentResumeOptions,
+    queuedItemId?: string,
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
     if (options?.accountId !== undefined && options.accountId !== existing.accountId)
       return { ok: false, status: 409, error: 'Cannot switch account on an in-place resume; use handoff instead' };
-    if (isLocalAgentRunLive(existing.phase)) {
-      return { ok: false, status: 409, error: 'Run is currently active' };
-    }
-    const blocker = resumeBlocker(existing);
-    if (blocker) {
-      return { ok: false, status: 400, error: blocker };
-    }
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
-    if (owner ? !this.access.root(owner) : existing.sessionId || (existing.agent && this.adapterRegistry.get(existing.agent).requiresParent)) return { ok: false, status: 409, error: 'Open the owning session before resuming this run' };
-    try { this.driver.checkAdmission(owner, runId); }
-    catch (err) { return { ok: false, status: 409, error: String(err) }; }
-    const prepared = this.tracker.prepareResume(runId, prompt);
-    if (!prepared) {
-      return { ok: false, status: 409, error: 'Run could not enter resumed state' };
-    }
-
-    void this.launchManagedTurn(owner, runId, prepared.turn, false,
-      signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, options));
-    return { ok: true, runId, turn: prepared.turn };
+    const started = await this.startResumedTurn(runId, owner, prompt, options, queuedItemId ? { queuedItemId } : {});
+    return started.ok ? { ok: true, runId, turn: started.turn } : started;
   }
 
   async queueActionFromUi(
@@ -865,24 +914,21 @@ export class LocalAgentTools {
       return { ok: true, runId, queued: 0 };
     }
 
+    if (existing.worktree && isWorktreeClosedForResume(existing.worktree))
+      return { ok: false, status: 400, error: 'The worktree is closed.' };
+
     if (req.action === 'resume-queue') {
       this.tracker.setQueuePaused(runId, false);
       if (isLocalAgentRunLive(existing.phase)) {
         return { ok: true, runId, queued: existing.queuedPrompts?.length ?? 0 };
       }
-      const next = this.tracker.shiftQueuedPrompt(runId);
+      const next = existing.queuedPrompts?.[0];
       if (!next) return { ok: true, runId, queued: 0 };
       const started = await this.resumeRunFromUi(runId, next.prompt, {
         ...(next.model ? { model: next.model } : {}),
         ...(next.effort ? { effort: next.effort } : {}),
-      });
+      }, next.id);
       if (!started.ok) {
-        // Put the prompt back at the queue if launch failed.
-        this.tracker.enqueuePrompt(runId, {
-          prompt: next.prompt,
-          ...(next.model ? { model: next.model } : {}),
-          ...(next.effort ? { effort: next.effort } : {}),
-        });
         this.tracker.setQueuePaused(runId, true);
         return started;
       }
@@ -907,14 +953,12 @@ export class LocalAgentTools {
     }
 
     // action === 'steer'
-    if (req.itemId) {
-      this.tracker.removeQueuedPrompt(runId, req.itemId);
-    }
     if (!isLocalAgentRunLive(existing.phase)) {
-      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt }, req.itemId);
       if (!started.ok) return started;
       return { ok: true, runId, steered: true, turn: started.turn };
     }
+    if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
     const observedTurn = existing.turns;
     if (!req.model && !req.effort) {
       const liveControl = this.liveControls.get(runId);
@@ -1320,11 +1364,7 @@ export class LocalAgentTools {
         const wtLabel = 'Creating isolated Git worktree…';
         this.tracker.setPhase(runId, 'selecting', wtLabel, false);
         try {
-          worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, {
-            ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
-            ...(localCfg.worktreeSharedDirs ? { sharedDirs: localCfg.worktreeSharedDirs } : {}),
-            ...(localCfg.worktreeSetupCommand ? { setupCommand: localCfg.worktreeSetupCommand } : {}),
-          });
+          worktreeInfo = await createLocalAgentWorktree(baseCwd, runId, this.worktreeCreateOptions(localCfg));
           effectiveCwd = worktreeInfo.path;
           this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo, readOnly: false });
           const setupParts: string[] = [];
@@ -1540,8 +1580,10 @@ export class LocalAgentTools {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      merge: (runId, options) => this.mergeWorktreeForRun(runId, options, 'ui'),
-      discard: runId => this.discardWorktreeForRun(runId),
+      prepareConflict: runId => this.withWorktreeWrite(runId, () => this.prepareConflictForRun(runId)),
+      preflight: (runId, options) => this.preflightWorktreeForRun(runId, options),
+      merge: (runId, options) => this.withWorktreeWrite(runId, () => this.mergeWorktreeForRun(runId, options, 'ui')),
+      discard: runId => this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId)),
       worktrees: async () => {
         try {
           return { ok: true, snapshot: await this.inspectWorktrees() };
@@ -1571,7 +1613,7 @@ export class LocalAgentTools {
       const run = this.tracker.get(runId, false);
       if (!run || isLocalAgentRunLive(run.phase) || run.worktree?.status !== 'active') return;
       if (this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
-      void this.reconcileSingleRun(runId, { autoClean: true }).catch(() => {});
+      void this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, { autoClean: true, preserveResumableEmpty: true })).catch(() => {});
     });
     handle.unref();
     this.pendingReconcileTimers.set(runId, handle);
@@ -1723,9 +1765,13 @@ export class LocalAgentTools {
     return { cleaned: false, run: current };
   }
 
-  async reconcileSingleRun(
+  reconcileSingleRun(runId: string, options?: { autoClean?: boolean }) {
+    return this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, options));
+  }
+
+  private async reconcileSingleRunLocked(
     runId: string,
-    options?: { autoClean?: boolean },
+    options?: { autoClean?: boolean; preserveResumableEmpty?: boolean },
   ): Promise<
     | { ok: true; outcome?: WorktreeReconcileOutcome; cleaned: boolean; run?: LocalAgentRunSnapshot }
     | { ok: false; status: number; error: string }
@@ -1755,7 +1801,7 @@ export class LocalAgentTools {
     try {
       const outcome = await reconcileLocalAgentWorktree(run.worktree);
       const applied = await this.applyReconcileOutcome(runId, run.worktree, run.turns ?? 1, outcome, {
-        autoClean: options?.autoClean === true,
+        autoClean: options?.autoClean === true && !(options.preserveResumableEmpty && outcome.state === 'empty' && canResumeLocalAgentRun(run)),
       });
       return { ok: true, outcome, cleaned: applied.cleaned, ...(applied.run ? { run: applied.run } : {}) };
     } finally {
@@ -1867,14 +1913,17 @@ export class LocalAgentTools {
   async cleanupWorktreesAction(
     options: { mode: 'safe' } | { mode: 'selected'; ids: string[] },
   ): Promise<WorktreeCleanupResult & { status?: number }> {
-    return cleanupWorktrees({
+    // Hold the managed repository locks across the scan, removal and tracker
+    // update so a resume cannot open a checkout selected for deletion.
+    const repos = new Set(this.tracker.list().flatMap(run => run.worktree ? [run.worktree.repoRoot] : []));
+    return this.withWorktreeWrites(repos, () => cleanupWorktrees({
       baseDir: this.worktreeBaseDir ?? '',
       runs: () => this.tracker.list(),
       autoCleanDays: this.readAutoCleanDays(),
       mode: options.mode,
       ...(options.mode === 'selected' ? { ids: options.ids } : {}),
       onItemCleaned: item => this.markCleanedRunInTracker(item),
-    });
+    }));
   }
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
@@ -1916,6 +1965,47 @@ export class LocalAgentTools {
     this.pendingReconcileTimers.clear();
   }
 
+  // Serialize Host mutations through tracker persistence. Another tab may be
+  // merging the same run, or a different worktree of the same base checkout.
+  private readonly worktreeWrites = new Map<string, Promise<unknown>>();
+
+  private withWorktreeWrite<T>(runId: string, action: () => Promise<T>): Promise<T> {
+    const key = this.tracker.get(runId, false)?.worktree?.repoRoot ?? runId;
+    return this.withWorktreeWrites([key], action);
+  }
+
+  private async withWorktreeWrites<T>(keys: readonly string[] | Set<string>, action: () => Promise<T>): Promise<T> {
+    const previous = Array.from(keys, key => this.worktreeWrites.get(key));
+    const next = Promise.allSettled(previous).then(action);
+    for (const key of keys) this.worktreeWrites.set(key, next);
+    try { return await next; }
+    finally {
+      for (const key of keys) {
+        if (this.worktreeWrites.get(key) === next) this.worktreeWrites.delete(key);
+      }
+    }
+  }
+
+  private async preflightWorktreeForRun(runId: string, options?: WorktreeMergeOptions) {
+    const run = this.tracker.get(runId, false);
+    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
+    return { ok: true as const, preflight: await preflightLocalAgentWorktreeMerge(runId, run.worktree, options) };
+  }
+
+  private async prepareConflictForRun(runId: string) {
+    const run = this.tracker.get(runId, false);
+    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
+    if (isLocalAgentRunLive(run.phase) || run.worktree.status !== 'active')
+      return { ok: false as const, status: 409, error: 'Conflict preparation requires a settled run with an active worktree.' };
+    const { updatedWorktree, ...result } = await prepareLocalAgentWorktreeConflictResolution(runId, run.worktree);
+    if (updatedWorktree) this.tracker.updateWorktree(runId, updatedWorktree);
+    const at = Date.now();
+    this.tracker.upsertTranscript(runId, { id: `worktree-prepared-${at}`, kind: 'status', at, title: result.message });
+    return { ...result, run: this.tracker.get(runId)! };
+  }
+
   private async mergeWorktreeForRun(
     runId: string,
     options: WorktreeMergeOptions | undefined,
@@ -1923,6 +2013,7 @@ export class LocalAgentTools {
   ) {
     const run = this.tracker.get(runId, false);
     if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+    if (run.worktree?.status === 'merged') return { ok: false as const, status: 409, code: 'already_merged', alreadyMerged: true, run, error: 'Worktree is already merged' };
     if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Wait for the active run to finish before merging' };
     if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
     if (run.worktree.status !== 'active') return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
@@ -1933,6 +2024,7 @@ export class LocalAgentTools {
           ok: false as const,
           status: result.conflict ? 409 : 500,
           ...(result.conflict ? { conflict: true } : {}),
+          ...(result.conflicts ? { conflicts: result.conflicts } : {}),
           error: result.message,
         };
       }
@@ -1977,6 +2069,8 @@ export class LocalAgentTools {
       const updated = this.tracker.updateWorktree(runId, {
         ...run.worktree,
         status: 'discarded',
+        reconcileState: undefined,
+        reconcileDetail: undefined,
         discardedAt: now,
         reconciledAt: now,
       });
@@ -2113,9 +2207,9 @@ export class LocalAgentTools {
           const mergeOpts: WorktreeMergeOptions | undefined = (mergeStrategy || commit_message !== undefined)
             ? { ...(mergeStrategy ? { strategy: mergeStrategy } : {}), ...(commit_message !== undefined ? { commitMessage: commit_message } : {}) }
             : undefined;
-          const res = await this.mergeWorktreeForRun(runId, mergeOpts, 'agent');
+          const res = await this.withWorktreeWrite(runId, () => this.mergeWorktreeForRun(runId, mergeOpts, 'agent'));
           if (!res.ok) {
-            return toJsonResult({ ok: false, runId, action, ...(res.conflict ? { conflict: true } : {}), error: res.error });
+            return toJsonResult({ ok: false, runId, action, ...('conflict' in res && res.conflict ? { conflict: true } : {}), ...('conflicts' in res && res.conflicts ? { conflicts: res.conflicts } : {}), error: res.error });
           }
           return toJsonResult({ ok: true, runId, action, result: res.result, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
         }
@@ -2153,7 +2247,7 @@ export class LocalAgentTools {
           return toJsonResult({ ok: true, runId, action, verified, reconcile: outcome, ...(updated?.worktree ? { worktree: updated.worktree } : {}) });
         }
         if (action === 'discard') {
-          const res = await this.discardWorktreeForRun(runId);
+          const res = await this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId));
           if (!res.ok) return toJsonResult({ ok: false, runId, action, error: res.error });
           return toJsonResult({ ok: true, runId, action, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
         }
@@ -2325,25 +2419,11 @@ export class LocalAgentTools {
           if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
           }
-          if (isLocalAgentRunLive(existing.phase)) {
-            throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": it is currently active.`);
-          }
-          const blocker = resumeBlocker(existing);
-          if (blocker) {
-            throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${blocker}`);
-          }
-          this.driver.checkAdmission(caller, resumeRunId);
-          const prepared = this.tracker.prepareResume(resumeRunId, prompt);
-          if (!prepared) {
-            throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);
-          }
-          const resumeTurn = prepared.turn;
           const evidence: LocalAgentRunEvidence = {
             approvalPolicy: requestedApproval ?? existing.evidence?.approvalPolicy ?? approvalPolicy,
-            writeBoundary: existing.worktree?.status === 'active' ? 'worktree' : existing.readOnly ? 'read-only' : 'workspace-write',
+            writeBoundary: existing.worktree ? 'worktree' : existing.readOnly ? 'read-only' : 'workspace-write',
             ...(existing.accountId ? { accountId: existing.accountId } : {}), ...(existing.threadId ? { threadId: existing.threadId } : {}),
           };
-          this.tracker.updateMeta(resumeRunId, { evidence });
           const resumeOpts: LocalAgentResumeOptions = {
             ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
             ...(accountId ? { accountId } : {}),
@@ -2352,12 +2432,15 @@ export class LocalAgentTools {
             ...(requestedEffort ? { effort: requestedEffort } : {}),
             ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
           };
-          const done = this.launchManagedTurn(caller, resumeRunId, resumeTurn, runInBackground,
-            signal => this.executeResumedTurn(resumeRunId, prompt, resumeTurn, signal, resumeOpts), runInBackground ? undefined : exec.signal);
+          const started = await this.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
+            notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }), evidence,
+          });
+          if (!started.ok) throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${started.error}`);
+          const { turn: resumeTurn, snapshot, done } = started;
           const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
             status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId, evidence,
             category: existing.category, description, readOnly: existing.readOnly,
-            ...(existing.worktree ? { worktree: existing.worktree } : {}),
+            ...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
             ...(existing.accountId ? { accountId: existing.accountId } : {}),
             ...(existing.routeSummary ? { routeSummary: existing.routeSummary } : {}),
             ...(existing.agent ? { agent: existing.agent, agentLabel: formatLocalAgentLabel(existing.agent, existing.agentLabel) } : {}),

@@ -11,7 +11,8 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_MERGE_PATH,
+  LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
@@ -20,6 +21,7 @@ import {
   LOCAL_AGENT_WORKTREES_PATH,
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   canResumeLocalAgentRun,
+  isEmptyCleanedWorktree,
   isLocalAgentRunLive,
   safeSlice,
   truncateRunText,
@@ -138,7 +140,9 @@ export interface LocalAgentRouteActions {
   handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   fileDiff?: (runId: string, path: string, options: { force: boolean }) => Promise<{ ok: true; diff: LocalAgentFileDiffResponse } | { ok: false; status: number; error: string }>;
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
-  merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
+  preflight?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; preflight: WorktreeMergePreflight } | { ok: false; status: number; error: string }>;
+  prepareConflict?: (runId: string) => Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | { ok: false; status: number; error: string }>;
+  merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean; code?: string; run?: LocalAgentRunSnapshot }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
   reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
@@ -424,14 +428,36 @@ export class LocalAgentRunTracker {
     return runId;
   }
 
-  prepareResume(runId: string, prompt: string): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+  prepareResume(runId: string, prompt: string, {
+    recreated, queuedItemId,
+  }: { recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
+    const worktree = rec.snapshot.worktree;
+    if (recreated) {
+      if (!worktree || !isEmptyCleanedWorktree(worktree)) return undefined;
+    } else if (worktree && worktree.status !== 'active') return undefined;
+    if (queuedItemId && !rec.snapshot.queuedPrompts?.some(item => item.id === queuedItemId)) return undefined;
     const now = Date.now();
     const nextTurn = (rec.snapshot.turns ?? 1) + 1;
     if (!Number.isSafeInteger(nextTurn)) return undefined;
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
+    if (queuedItemId) {
+      rec.snapshot.queuedPrompts = rec.snapshot.queuedPrompts!.filter(item => item.id !== queuedItemId);
+      if (!rec.snapshot.queuedPrompts.length) {
+        delete rec.snapshot.queuedPrompts;
+        delete rec.snapshot.queuePaused;
+      }
+    }
+    if (recreated) {
+      rec.snapshot.worktree = { ...recreated };
+      rec.snapshot.cwd = recreated.path;
+      rec.transcript.push({
+        id: `worktree-recreated-${nextTurn}`, kind: 'status', at: now, tone: 'neutral',
+        title: 'Recreated the isolated worktree after empty cleanup', detail: recreated.path,
+      });
+    }
     rec.snapshot.turns = nextTurn;
     rec.snapshot.phase = 'running';
     rec.snapshot.phaseDetail = `Resuming session (turn ${nextTurn})…`;
@@ -1294,6 +1320,32 @@ export function localAgentDiffRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+export function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflict', actions: LocalAgentRouteActions) {
+  const read = action === 'preflight';
+  const method = read ? 'GET' : 'POST';
+  return {
+    path: '/' + (read ? LOCAL_AGENT_PREFLIGHT_PATH : LOCAL_AGENT_PREPARE_CONFLICT_PATH),
+    methods: [method],
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request) {
+      const query = new URL(request.url).searchParams;
+      const body = read ? null : await request.json().catch(() => null);
+      const id = read ? query.get('runId') : body?.runId;
+      if (request.signal.aborted || request.method !== method || typeof id !== 'string' || !id.trim())
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      try {
+        const result = read ? await actions.preflight?.(id.trim(), { strategy: query.get('strategy') === 'squash' ? 'squash' : 'merge' })
+          : await actions.prepareConflict?.(id.trim());
+        if (!result) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+        return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
+      }
+    },
+  };
+}
+
 export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_MERGE_PATH}`,
@@ -1315,7 +1367,7 @@ export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
         const result = await actions.merge(runId, options);
         if (!result.ok) {
           return Response.json(
-            { ok: false, error: result.error, ...(result.conflict ? { conflict: true } : {}) },
+            result,
             { status: result.status, headers: noStore },
           );
         }
@@ -1559,6 +1611,8 @@ export function installLocalAgentRunRoutes(
       ...(actions.queue ? [localAgentQueueRoute(actions)] : []),
       ...(actions.handoff ? [localAgentHandoffRoute(actions)] : []),
       ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
+      ...(actions.preflight ? [localAgentMergeReviewRoute('preflight', actions)] : []),
+      ...(actions.prepareConflict ? [localAgentMergeReviewRoute('prepareConflict', actions)] : []),
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),

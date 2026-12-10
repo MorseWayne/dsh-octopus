@@ -15,6 +15,7 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  rmdirSync,
   statSync,
   symlinkSync,
 } from 'node:fs';
@@ -33,6 +34,9 @@ import {
   type LocalAgentWorktreeMergeStrategy,
   type LocalAgentWorktreeSetupSummary,
   type WorktreeCleanupResult,
+  type WorktreeConflictPreparation,
+  type WorktreeConflictSummary,
+  type WorktreeMergePreflight,
   type WorktreeReconcileState,
   type WorktreeStorageClassification,
   type WorktreeStorageItem,
@@ -98,6 +102,7 @@ export interface WorktreeCleanupOptions {
 }
 
 export interface WorktreeCreateOptions {
+  requireNewDirectory?: boolean;
   worktreeBaseDir?: string;
   sharedDirs?: readonly string[];
   setupCommand?: string;
@@ -108,9 +113,10 @@ export interface WorktreeMergeOptions {
   commitMessage?: string;
 }
 
-async function runGit(cwd: string, args: string[], timeout = GIT_TIMEOUT_MS): Promise<{ stdout: string; stderr: string }> {
+async function runGit(cwd: string, args: string[], timeout = GIT_TIMEOUT_MS, env?: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string }> {
   const result = await execFileAsync('git', args, {
     cwd,
+    env,
     timeout,
     maxBuffer: 16 * 1024 * 1024,
     windowsHide: true,
@@ -549,7 +555,11 @@ export async function createLocalAgentWorktree(
   const worktreePath = join(rootDir, safeId);
   const branch = `team-router/${safeId}`;
 
-  if (existsSync(worktreePath)) {
+  if (options.requireNewDirectory) {
+    if (lstatSync(worktreePath, { throwIfNoEntry: false })) {
+      throw new PreparationRefused(`Worktree path already exists: ${worktreePath}`);
+    }
+  } else if (existsSync(worktreePath)) {
     rmSync(worktreePath, { recursive: true, force: true });
   }
 
@@ -838,9 +848,12 @@ export async function getLocalAgentWorktreeFileDiff(
   return { runId, ...await pending };
 }
 
+export type { WorktreeConflictSummary, WorktreeMergePreflight } from '../../core/local-agent-runs.ts';
+
 export interface WorktreeMergeResult {
   ok: boolean;
   conflict?: boolean;
+  conflicts?: WorktreeConflictSummary;
   filesChanged: number;
   commit?: string;
   strategy?: LocalAgentWorktreeMergeStrategy;
@@ -862,158 +875,342 @@ function normalizeCommitMessage(raw: string | undefined, fallback: string): stri
   return safeSlice(cleaned, MAX_COMMIT_MESSAGE_CHARS).trim() || fallback;
 }
 
-export async function mergeLocalAgentWorktree(
-  runId: string,
-  info: LocalAgentWorktreeInfo,
-  options?: WorktreeMergeOptions,
-): Promise<WorktreeMergeResult> {
-  if (info.status !== 'active') {
-    return { ok: false, filesChanged: 0, message: `Worktree is already ${info.status}.` };
-  }
-  if (!existsSync(info.path)) {
-    return { ok: false, filesChanged: 0, message: 'Worktree directory no longer exists on disk.' };
-  }
+interface SnapshotOptions {
+  dir: string;
+  env: NodeJS.ProcessEnv;
+  excludes?: string[];
+}
 
-  const strategy: LocalAgentWorktreeMergeStrategy = options?.strategy === 'squash' ? 'squash' : 'merge';
-  const defaultMsg = `team-router: local agent changes (${runId})`;
-  const commitMessage = normalizeCommitMessage(options?.commitMessage, defaultMsg);
-  const hasCustomMessage = Boolean(options?.commitMessage?.trim());
-
-  const diffPreview = await getLocalAgentWorktreeDiff(runId, info, { mode: 'summary' });
-  if (!diffPreview.hasChanges) {
-    await discardLocalAgentWorktree(info);
-    return { ok: true, filesChanged: 0, strategy, message: 'No changes to merge; cleaned up empty worktree.' };
-  }
-
-  const authorFlags = await ensureGitAuthorFlags(info.repoRoot);
-
-  // Stage and commit any dirty working tree changes inside the isolated worktree branch,
-  // excluding linked shared-directory symlinks so they never leak into Git history.
-  const linkedExcludes = gitPathspecWithExcludes(activeLinkedSymlinks(info));
-  const dirtyStatus = (await runGit(info.path, ['status', '--porcelain', ...linkedExcludes])).stdout.trim();
-  if (dirtyStatus) {
-    await runGit(info.path, ['add', '-A', ...linkedExcludes]);
-    await runGit(info.path, [
-      ...authorFlags,
-      'commit',
-      '-m', commitMessage,
-    ]);
-  }
-
-  if (info.baselineCommit && info.baselineCommit !== info.baseCommit) {
-    const agentHead = (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim();
-    const dir = mkdtempSync(join(tmpdir(), 'team-router-patch-'));
-    const filesChanged = diffPreview.files.length;
-    try {
-      const patch = join(dir, 'agent.patch');
-      // Git writes the raw binary-capable patch directly to disk without a text conversion.
-      await runGit(info.path, ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--output', patch, info.baselineCommit, agentHead]);
-      const dirty = (await runGit(info.repoRoot, ['--no-optional-locks', 'status', '--porcelain', '-uall'])).stdout;
-      const args = ['--binary', '--whitespace=nowarn', patch];
-      try {
-        await runGit(info.repoRoot, ['apply', '--check', ...args]);
-        await runGit(info.repoRoot, ['apply', ...args]);
-      } catch (err) {
-        const detail = String((err as { stderr?: string }).stderr ?? '').trim();
-        return { ok: false, conflict: true, filesChanged, strategy,
-          message: `Merge stopped because concurrent changes in the main working tree conflict with the agent changes. Worktree "${info.branch}" was preserved.${detail ? ` (${detail})` : ''}` };
-      }
-      let commit;
-      if (!dirty) {
-        await runGit(info.repoRoot, ['add', '-A']);
-        if ((await runGit(info.repoRoot, ['diff', '--cached', '--name-only'])).stdout) {
-          await runGit(info.repoRoot, [...authorFlags, 'commit', '-m', commitMessage]);
-        }
-        commit = (await runGit(info.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim();
-      }
-      await discardLocalAgentWorktree(info);
-      return { ok: true, strategy, filesChanged, ...(commit ? { commit } : {}),
-        message: `Applied ${filesChanged} changed file(s) from ${info.branch} to the ${dirty ? 'uncommitted working tree' : 'main branch'}.` };
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-
-  // Merge the temporary branch into the main repository's current HEAD.
+async function withMergeWorkspace<T>(repo: string, isolatedObjects: boolean, task: (opts: SnapshotOptions) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'team-router-merge-'));
   try {
-    if (strategy === 'squash') {
-      // Guard: refuse squash merge if main checkout already has staged or unstaged edits to tracked files
-      // so rollback never clobbers the user's own work.
-      const mainDirty = (await runGit(info.repoRoot, ['status', '--porcelain', '--untracked-files=no'])).stdout.trim();
-      if (mainDirty) {
-        return {
-          ok: false,
-          conflict: true,
-          filesChanged: diffPreview.files.length,
-          strategy,
-          message: `Squash merge stopped because the main working tree has uncommitted tracked changes. Commit or stash them first; worktree "${info.branch}" was preserved.`,
-        };
-      }
-      await runGit(info.repoRoot, ['merge', '--squash', info.branch]);
-      const stagedAfterSquash = (await runGit(info.repoRoot, ['diff', '--cached', '--name-only'])).stdout.trim();
-      if (stagedAfterSquash) {
-        await runGit(info.repoRoot, [
-          ...authorFlags,
-          'commit',
-          '-m', commitMessage,
-        ]);
-      }
-    } else if (hasCustomMessage) {
-      await runGit(info.repoRoot, [
-        ...authorFlags,
-        'merge',
-        '--no-ff',
-        '-m', commitMessage,
-        info.branch,
-      ]);
-    } else {
-      await runGit(info.repoRoot, [
-        ...authorFlags,
-        'merge',
-        '--no-edit',
-        info.branch,
-      ]);
+    const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' };
+    if (isolatedObjects) {
+      const common = (await runGit(repo, ['rev-parse', '--git-common-dir'])).stdout.trim();
+      const objects = join(dir, 'objects');
+      mkdirSync(objects);
+      Object.assign(env, { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: resolve(repo, common, 'objects') });
     }
+    return await task({ dir, env });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function workspaceGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
+  return runGit(repo, ['-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], GIT_TIMEOUT_MS, env);
+}
+
+const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Team Router', '-c', 'user.email=team-router@local'];
+
+async function snapshotWorkingTree(repo: string, opts: SnapshotOptions) {
+  const git = (args: string[]) => workspaceGit(repo, args, opts.env);
+  const head = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  const specs = opts.excludes ?? [];
+  const status = (await git(['status', '--porcelain', '-uall', ...specs])).stdout;
+  if (!status) return { head, tree: head, commit: head, dirty: false };
+  if ((await git(['ls-files', '-u'])).stdout) throw new Error('Resolve the existing Git index conflicts first.');
+  const index = join(mkdtempSync(join(opts.dir, 'snapshot-')), 'index');
+  const indexGit = (args: string[]) => workspaceGit(repo, args, { ...opts.env, GIT_INDEX_FILE: index });
+  await indexGit(['read-tree', head]);
+  // Keep force-added ignored files that are tracked only in the real index.
+  const added = (await git(['diff', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', head, ...specs])).stdout;
+  for (const path of added.split('\0').filter(Boolean)) {
+    if (lstatSync(join(repo, path), { throwIfNoEntry: false })) await indexGit(['--literal-pathspecs', 'add', '-f', '--', path]);
+  }
+  await indexGit(['add', '-A', ...specs]);
+  const tree = (await indexGit(['write-tree'])).stdout.trim();
+  const commit = (await git([...snapshotAuthor, 'commit-tree', tree, '-p', head, '-m', 'Worktree merge snapshot'])).stdout.trim();
+  return { head, tree, commit, dirty: true };
+}
+
+function classifyConflicts(paths: string[]): WorktreeConflictSummary {
+  const source: string[] = [], generated: string[] = [];
+  for (const path of new Set(paths)) (isGeneratedDiffPath(path) ? generated : source).push(path);
+  return { source, generated, onlyGenerated: !source.length && generated.length > 0 };
+}
+
+function conflictDescription(conflicts: WorktreeConflictSummary) {
+  const generated = conflicts.generated.length;
+  if (conflicts.onlyGenerated) return `Only generated outputs conflict (${generated}). Regenerate them in the worktree.`;
+  return `Source conflicts: ${conflicts.source.join(', ')}.${generated ? ` Also ${generated} generated output(s).` : ''}`;
+}
+
+const patchDiff = ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--output'];
+
+async function legacyMergeTree(repo: string, base: string, ours: string, theirs: string, opts: SnapshotOptions) {
+  const scratch = join(opts.dir, 'checkout');
+  mkdirSync(scratch);
+  const gitDir = (await runGit(repo, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  const env = { ...opts.env, GIT_DIR: gitDir, GIT_WORK_TREE: scratch, GIT_INDEX_FILE: join(opts.dir, 'legacy-index') };
+  const git = (args: string[]) => workspaceGit(scratch, args, env);
+  await git(['read-tree', '--reset', '-u', ours]);
+  const patch = join(opts.dir, 'delta.patch');
+  await git([...patchDiff, patch, base, theirs]);
+  let paths: string[] = [];
+  if (statSync(patch).size) {
+    try { await git(['apply', '--3way', '--binary', patch]); }
+    catch (err) {
+      const unmerged = (await git(['diff', '--name-only', '--diff-filter=U', '-z'])).stdout;
+      paths = unmerged.split('\0').filter(Boolean);
+      if (!paths.length) throw err;
+      await git(['add', '-A']);
+    }
+  }
+  return { tree: (await git(['write-tree'])).stdout.trim(), conflicted: !!paths.length,
+    conflicts: classifyConflicts(paths), conflictMessages: paths.map(path => `Merge conflict in ${path}`) };
+}
+
+async function mergeTrees(repo: string, base: string, ours: string, theirs: string, opts: SnapshotOptions) {
+  let output: string;
+  let conflicted = false;
+  try {
+    output = (await workspaceGit(repo, ['merge-tree', '--write-tree', '--name-only', '-z', `--merge-base=${base}`, ours, theirs], opts.env)).stdout;
   } catch (err) {
-    // Abort conflicted merge immediately so main working tree stays clean.
-    if (strategy === 'squash') {
-      try { await runGit(info.repoRoot, ['reset', '--merge']); } catch { /* ignore */ }
-    } else {
-      try { await runGit(info.repoRoot, ['merge', '--abort']); } catch { /* not in merge state */ }
-    }
-    const errObj = err as { message?: string; stdout?: string | Buffer; stderr?: string | Buffer };
-    const combinedOutput = [
-      errObj?.message ?? String(err),
-      errObj?.stdout ? String(errObj.stdout) : '',
-      errObj?.stderr ? String(errObj.stderr) : '',
-    ].filter(Boolean).join('\n');
-    const conflict = /conflict|CONFLICT|would be overwritten|local changes/i.test(combinedOutput);
-    const conflictLine = combinedOutput.split('\n').find(l => /CONFLICT|would be overwritten|local changes/i.test(l))?.trim();
-    return {
-      ok: false,
-      conflict,
-      filesChanged: diffPreview.files.length,
-      strategy,
-      message: conflict
-        ? `Merge stopped due to conflicts or dirty files in the main working tree. Worktree "${info.branch}" was preserved.${conflictLine ? ` (${conflictLine})` : ''}`
-        : `Merge failed: ${combinedOutput.split('\n')[0]}`,
-    };
+    const { code, stdout, stderr } = err as { code?: number; stdout?: string; stderr?: string };
+    if (code === 129 && /unknown (?:option|switch).*?(?:write-tree|merge-base)|usage: git merge-tree <base-tree>/i.test(stderr ?? ''))
+      return legacyMergeTree(repo, base, ours, theirs, opts);
+    if (code !== 1 || !/^[0-9a-f]{40,64}\0/.test(stdout ?? '')) throw err;
+    conflicted = true;
+    output = stdout!;
   }
+  // -z preserves arbitrary Git filenames. After the empty path each message
+  // is encoded as a path count, its paths, a conflict type and a description.
+  const fields = output.split('\0');
+  const tree = fields.shift()!;
+  if (!/^[0-9a-f]{40,64}$/.test(tree)) throw new Error('Git returned an invalid merge tree.');
+  const end = fields.indexOf('');
+  const conflicts = classifyConflicts(fields.slice(0, end));
+  const conflictMessages: string[] = [];
+  for (let i = end + 1; fields[i];) {
+    const count = Number(fields[i]);
+    if (!Number.isSafeInteger(count) || count < 0) break;
+    i += count + 2;
+    if (fields[i]) conflictMessages.push(fields[i]!.trimEnd());
+    i++;
+  }
+  return { tree, conflicts, conflictMessages, conflicted };
+}
 
-  let mergeCommit: string | undefined;
+async function commitAgentChanges(info: LocalAgentWorktreeInfo, message: string) {
+  const specs = gitPathspecWithExcludes(activeLinkedSymlinks(info));
+  await verifyManagedWorktree(info);
+  if (realpathSync(info.path) === realpathSync(info.repoRoot)) throw new Error('Expected an isolated worktree.');
+  if ((await runGit(info.path, ['ls-files', '-u'])).stdout) throw new Error('Worktree index has unresolved conflicts.');
+  if ((await runGit(info.path, ['status', '--porcelain', '-uall', ...specs])).stdout) {
+    await runGit(info.path, ['add', '-A', ...specs]);
+    if ((await runGit(info.path, ['diff', '--cached', '--name-only', ...specs])).stdout)
+      await runGit(info.path, [...await ensureGitAuthorFlags(info.path), 'commit', '-m', message, ...specs]);
+  }
+  return (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim();
+}
+
+async function remainingConflictMarkers(repo: string, tree: string, paths: string[], env: NodeJS.ProcessEnv) {
   try {
-    mergeCommit = (await runGit(info.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim() || undefined;
-  } catch { /* ignore */ }
+    const result = await workspaceGit(repo, ['--literal-pathspecs', 'grep', '--no-color', '-I', '-l', '-z', '-E',
+      '-e', '^<{7,}( |$)', '-e', '^>{7,}( |$)', tree, '--', ...paths], env);
+    return result.stdout.split('\0').filter(Boolean).map(path => path.slice(tree.length + 1));
+  } catch (err) {
+    if ((err as { code?: number }).code === 1) return [];
+    throw err;
+  }
+}
 
-  await discardLocalAgentWorktree(info);
-  const verb = strategy === 'squash' ? 'Squash-merged' : 'Merged';
-  return {
-    ok: true,
-    filesChanged: diffPreview.files.length,
-    strategy,
-    ...(mergeCommit ? { commit: mergeCommit } : {}),
-    message: `${verb} ${diffPreview.files.length} changed file${diffPreview.files.length === 1 ? '' : 's'} from ${info.branch}.`,
+async function planMerge(
+  info: LocalAgentWorktreeInfo, opts: SnapshotOptions, agent: string, options?: WorktreeMergeOptions,
+  snapshot?: Awaited<ReturnType<typeof snapshotWorkingTree>>,
+) {
+  const repo = info.repoRoot;
+  const main = snapshot ?? await snapshotWorkingTree(repo, opts);
+  const base = info.baselineCommit || info.baseCommit;
+  const git = (args: string[]) => workspaceGit(repo, args, opts.env);
+  const filesChanged = (await git(['diff', '--name-only', '-z', base, agent])).stdout.split('\0').filter(Boolean).length;
+  const merged = await mergeTrees(repo, base, main.commit, agent, opts);
+  if (info.preparedConflictPaths?.length) {
+    // A second click (or a failed follow-up turn) must not merge the Host's
+    // own conflict markers as ordinary file content against the new baseline.
+    const marked = await remainingConflictMarkers(repo, agent, info.preparedConflictPaths, opts.env);
+    if (marked.length) {
+      merged.conflicts = classifyConflicts([...marked, ...merged.conflicts.source, ...merged.conflicts.generated]);
+      merged.conflicted = true;
+      merged.conflictMessages.push('Resolve the remaining conflict markers in the worktree.');
+    }
+  }
+  const native = !main.dirty && base === info.baseCommit;
+  const mode = main.dirty ? 'working-tree-apply' : native && main.head === base ? 'direct' : 'three-way';
+  const gitDir = (await git(['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some(name => existsSync(join(gitDir, name))))
+    throw new Error('Finish the current Git operation on main before merging.');
+  const preview: WorktreeMergePreflight = { status: 'clean', filesChanged, mode, mainDirty: main.dirty, message: 'Ready to merge.' };
+  if (!filesChanged) Object.assign(preview, { status: 'no_changes', message: 'No changes to merge.' });
+  else if (merged.conflicted) Object.assign(preview, { status: 'conflict', conflicts: merged.conflicts, message: conflictDescription(merged.conflicts) });
+  else if (options?.strategy === 'squash' && base === info.baseCommit && main.dirty &&
+    (await git(['status', '--porcelain', '--untracked-files=no'])).stdout)
+    Object.assign(preview, { status: 'error', message: 'Squash merge stopped because main has uncommitted tracked changes. Commit or stash them first.' });
+  else if (merged.tree === (await git(['rev-parse', main.tree + '^{tree}'])).stdout.trim())
+    Object.assign(preview, { status: 'already_merged', message: 'Changes are already merged to main.' });
+  return { main, native, merged, preview };
+}
+
+export async function preflightLocalAgentWorktreeMerge(_runId: string, info: LocalAgentWorktreeInfo, options?: WorktreeMergeOptions): Promise<WorktreeMergePreflight> {
+  if (info.status === 'merged') return { status: 'already_merged', filesChanged: 0, mainDirty: false, message: 'Changes are already merged to main.' };
+  let mainDirty = false;
+  try {
+    if (info.status !== 'active') throw new Error(`Worktree is ${info.status}.`);
+    return await withMergeWorkspace(info.repoRoot, true, async opts => {
+      await verifyManagedWorktree(info);
+      const main = await snapshotWorkingTree(info.repoRoot, opts);
+      mainDirty = main.dirty;
+      const agent = await snapshotWorkingTree(info.path, { ...opts, excludes: gitPathspecWithExcludes(activeLinkedSymlinks(info)) });
+      return (await planMerge(info, opts, agent.commit, options, main)).preview;
+    });
+  } catch (err) {
+    return { status: 'error', filesChanged: 0, mainDirty, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function prepareLocalAgentWorktreeConflictResolution(runId: string, info: LocalAgentWorktreeInfo):
+Promise<WorktreeConflictPreparation & { updatedWorktree?: LocalAgentWorktreeInfo }> {
+  if (info.status !== 'active') throw new Error(`Worktree is ${info.status}.`);
+  const agent = await commitAgentChanges(info, `team-router: preserve changes before conflict resolution (${runId})`);
+  return withMergeWorkspace(info.repoRoot, false, async opts => {
+    const { main, merged } = await planMerge(info, opts, agent);
+    const { conflicts, conflictMessages } = merged;
+    if (!merged.conflicted) return { ok: true, alreadyClean: true, conflicts, conflictMessages, message: 'Ready to merge.' };
+    const linked = [...activeLinkedSymlinks(info)].map(path => ({ path, target: readlinkSync(join(info.path, path)) }));
+    try {
+      await runGit(info.path, ['reset', '--hard', main.commit]);
+      await runGit(info.path, ['read-tree', '-u', '--reset', merged.tree]);
+      await runGit(info.path, ['reset', '--mixed', main.commit]);
+    } catch (err) {
+      await runGit(info.path, ['reset', '--hard', agent]);
+      throw err;
+    } finally {
+      for (const { path, target } of linked) {
+        const dst = join(info.path, path);
+        if (!hasNonDirectoryParent(info.path, dst) && !lstatSync(dst, { throwIfNoEntry: false })) {
+          mkdirSync(dirname(dst), { recursive: true });
+          symlinkSync(target, dst, process.platform === 'win32' ? 'junction' : 'dir');
+        }
+      }
+    }
+    return { ok: true, alreadyClean: false, conflicts, conflictMessages,
+      updatedWorktree: { ...info, baseCommit: main.head, baselineCommit: main.commit, preparedConflictPaths: [...conflicts.source, ...conflicts.generated] },
+      message: conflictDescription(conflicts) };
+  });
+}
+
+// A check catches content mismatches, but a later filesystem or commit-hook
+// failure can still occur after Git has written some files. Back up only the
+// paths touched by the patch, preserving working bytes, permissions and links.
+function backupPatchPaths(root: string, paths: string[], dir: string) {
+  const repo = resolve(root);
+  const files = new Map<string, { backup: string; mode: number } | { link: string }>();
+  const directories = new Set<string>();
+  const absent = new Set<string>();
+  function remember(path: string) {
+    if (path === repo || directories.has(path) || files.has(path) || absent.has(path)) return;
+    remember(dirname(path));
+    if (!directories.has(dirname(path)) && dirname(path) !== repo) {
+      absent.add(path);
+      return;
+    }
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) absent.add(path);
+    else if (stat.isDirectory()) directories.add(path);
+    else if (stat.isSymbolicLink()) files.set(path, { link: readlinkSync(path) });
+    else if (stat.isFile()) {
+      const backup = join(dir, 'original-' + files.size);
+      copyFileSync(path, backup);
+      files.set(path, { backup, mode: stat.mode });
+    } else throw new Error(`Cannot back up special file ${path}.`);
+  }
+  for (const path of paths) remember(join(repo, path));
+  return () => {
+    for (const path of [...absent, ...files.keys()].sort((a, b) => b.length - a.length)) {
+      if (inspectParentChain(repo, path) !== 'ok') continue;
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isDirectory()) rmdirSync(path);
+      else if (stat) rmSync(path);
+    }
+    for (const path of directories) {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) rmSync(path);
+      mkdirSync(path, { recursive: true });
+    }
+    for (const [path, original] of files) {
+      if ('link' in original) symlinkSync(original.link, path);
+      else {
+        copyFileSync(original.backup, path);
+        chmodSync(path, original.mode);
+      }
+    }
   };
+}
+
+export async function mergeLocalAgentWorktree(runId: string, info: LocalAgentWorktreeInfo, options?: WorktreeMergeOptions): Promise<WorktreeMergeResult> {
+  const strategy = options?.strategy ?? 'merge';
+  const message = normalizeCommitMessage(options?.commitMessage, `team-router: local agent changes (${runId})`);
+  let filesChanged = 0;
+  try {
+    if (info.status !== 'active') throw new Error(`Worktree is already ${info.status}.`);
+    const agent = await commitAgentChanges(info, message);
+    return await withMergeWorkspace(info.repoRoot, false, async opts => {
+      const repo = info.repoRoot;
+      const { main, native, merged, preview } = await planMerge(info, opts, agent, options);
+      filesChanged = preview.filesChanged;
+      if (preview.status === 'conflict' || preview.status === 'error')
+        return { ok: false, conflict: true, ...(preview.conflicts ? { conflicts: preview.conflicts } : {}), strategy, filesChanged, message: preview.message };
+      let commit: string | undefined;
+      if (preview.status === 'clean' || (native && strategy === 'merge' && preview.status === 'already_merged')) {
+        const author = await ensureGitAuthorFlags(repo);
+        const currentHead = (await runGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+        if (currentHead !== main.head || (!main.dirty && (await workspaceGit(repo, ['status', '--porcelain', '-uall'], opts.env)).stdout))
+          throw new Error('Main changed during merge preparation. Review the latest preflight and retry.');
+        if (native) {
+          if (strategy === 'squash') {
+            try {
+              await runGit(repo, ['merge', '--no-autostash', '--no-overwrite-ignore', '--squash', info.branch]);
+              await runGit(repo, [...author, 'commit', '-m', message]);
+            }
+            catch (err) { await runGit(repo, ['reset', '--merge', main.head]); throw err; }
+          } else {
+            const flags = options?.commitMessage?.trim() ? ['--no-ff', '-m', message] : ['--no-edit'];
+            try { await runGit(repo, [...author, 'merge', '--no-autostash', '--no-overwrite-ignore', ...flags, info.branch]); }
+            catch (err) {
+              if (await runGitOk(repo, ['rev-parse', '--verify', 'MERGE_HEAD'])) await runGit(repo, ['merge', '--abort']);
+              throw err;
+            }
+          }
+        } else {
+          const patch = join(opts.dir, 'merged.patch');
+          await runGit(repo, [...patchDiff, patch, main.tree, merged.tree]);
+          const args = [...(main.dirty ? [] : ['--index']), '--binary', '--whitespace=nowarn', patch];
+          await runGit(repo, ['apply', '--check', ...args]);
+          const changed = await runGit(repo, ['diff', '--no-renames', '--name-only', '-z', main.tree, merged.tree]);
+          const restoreFiles = backupPatchPaths(repo, changed.stdout.split('\0').filter(Boolean), opts.dir);
+          const index = resolve(repo, (await runGit(repo, ['rev-parse', '--git-path', 'index'])).stdout.trim());
+          const savedIndex = join(opts.dir, 'original-index');
+          if (!main.dirty) copyFileSync(index, savedIndex);
+          try {
+            await runGit(repo, ['apply', ...args]);
+            if (!main.dirty) await runGit(repo, [...author, 'commit', '-m', message]);
+          } catch (err) {
+            try { restoreFiles(); }
+            finally { if (!main.dirty) copyFileSync(savedIndex, index); }
+            throw err;
+          }
+        }
+        if (!main.dirty) commit = (await runGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+      }
+      let resultMessage = preview.status === 'clean' ? `Merged ${filesChanged} changed file(s) from ${info.branch}.` : preview.message;
+      try { await discardLocalAgentWorktree(info); }
+      catch (err) { resultMessage += ` Worktree cleanup is incomplete: ${err instanceof Error ? err.message : String(err)}`; }
+      return { ok: true, filesChanged, strategy, ...(commit ? { commit } : {}), message: resultMessage };
+    });
+  } catch (err) {
+    return { ok: false, filesChanged, strategy, message: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 const inFlightWorktreeRemovals = new Map<string, Promise<void>>();
