@@ -1022,12 +1022,14 @@ it('preserves required operations across smart preview and the admitted local to
 
   h.updatePolicy({routing:{...routing,scenarioRoutes:{'frontend-visual':{primary:agy,
     fallback:{channel:'local',agent:'codex',model:modelFor('codex')}}}}});
-  const result = await invoke(SMART_TOOL,{...task,constraints});
+  const result = await invoke(SMART_TOOL,{...task,constraints,requireTaskReport:true});
   assert.equal(result.isError,false,JSON.stringify(result));
   assert.equal(result.value.explanation.chosen.agent,'codex');
   assert.deepEqual((submitted as {constraints:unknown}).constraints,{...constraints,requiresImage:false});
+  assert.equal((submitted as {require_task_report?:boolean}).require_task_report,true);
   const tracker = runtime.localAgents.tracker;
   if (!tracker.turnResult(result.value.runId,1)) await new Promise<void>(resolve=>{
     const off=tracker.subscribe(()=>{if (tracker.turnResult(result.value.runId,1)) {off();resolve();}});
   });
+  assert.equal(tracker.turnResult(result.value.runId,1)?.receipt?.delivery, 'invalid_report');
 });

@@ -10,6 +10,11 @@
 | 写到一半被打断 | 保留现场，先核对已有变更，再决定是否显式续同一任务。没有 diff 或没有捕捉到工具调用，不能证明没有其他副作用。 |
 | 看历史或重启后恢复 | 用派单回执的 `runId` **和** `turn` 查询 `local_agent_result`。不要把最新一轮的答复借给上一轮，也不要从旧版的“已完成”反推新回执。 |
 
+## 怎么派一单
+
+- 只需读几个文件：派单时给出工作区内的文件路径，不用要求 shell。必须自己找文件时，派单方可在 `constraints` 声明 `requiresDirectoryListing`（列目录）或 `requiresWorkspaceSearch`（跨文件搜内容）。只有确实要执行命令时才声明 `requiresShell`。没法满足的候选在开跑前被筛掉，路由不会因此扩大权限。旧版 POSIX ACP 允许的少数固定目录查询，不等于通用终端或全文搜索。
+- 需要正式产物：`local_agent_delegate` 用 `require_task_report: true`，`smart_subagent` 用 `requireTaskReport: true`。后者不会回退给不支持本地回执的执行器。可写 AGY 自动要求报告；其他执行器也可显式要求，普通问答不必套模板。
+
 ## 比较 AGY 版本时看什么
 
 在有权读取本地运行历史的机器上，从项目或插件包目录运行：

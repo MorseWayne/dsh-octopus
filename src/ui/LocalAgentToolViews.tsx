@@ -339,7 +339,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const status = typeof data?.status === 'string' ? data.status : undefined;
   const isBackground = status === 'background' || (!status && args.run_in_background !== false);
   const turn = typeof data?.turn === 'number' ? data.turn : status === 'background' && data?.jobId ? 1 : undefined;
-  const supersededTurn = turn !== undefined && typeof latestRun?.turns === 'number' && latestRun.turns > turn;
+  const supersededTurn = !runningCall && typeof latestRun?.turns === 'number' && latestRun.turns > (turn ?? 1);
   // The snapshot belongs to the latest turn. Never borrow its account, receipt,
   // actions or permissions for an older card when the same run was resumed.
   const liveRun = supersededTurn ? undefined : latestRun;
@@ -362,9 +362,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     ?? (typeof args.category === 'string' ? args.category : undefined);
   const worktree = liveRun?.worktree ?? (data?.worktree as LocalAgentRunSnapshot['worktree']);
   const hasWorktree = Boolean(worktree);
-  const readOnly = typeof data?.readOnly === 'boolean'
-    ? data.readOnly
-    : liveRun ? liveRun.readOnly : true;
+  const savedBoundary = (data?.evidence as { writeBoundary?: unknown } | undefined)?.writeBoundary;
+  const readOnly = typeof data?.readOnly === 'boolean' ? data.readOnly : liveRun?.readOnly ??
+    (savedBoundary === 'read-only' ? true : savedBoundary === 'workspace-write' || savedBoundary === 'worktree' ? false : undefined);
   const durationMs = typeof data?.durationMs === 'number'
     ? data.durationMs
     : (!supersededTurn ? liveRun?.durationMs : undefined);
@@ -386,16 +386,16 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const receipt = data?.receipt ?? liveRun?.receipt;
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
-  const dotState = isError || settledPhase === 'failed'
-    ? 'error'
-    : settledPhase === 'killed'
-      ? 'warning'
+  const dotState = settledPhase === 'killed'
+    ? 'warning'
+    : isError || settledPhase === 'failed'
+      ? 'error'
       : effectiveLive
         ? 'ongoing'
         : 'done';
 
   const summary = isError
-    ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
+    ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
     : description || (category ?? t('localAgentsPanelSectionTitle'));
   const trailingMeta = [
     settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
@@ -458,11 +458,11 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy,
               liveRun?.routeSummary ?? data?.routeSummary].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
-            <span>
-              <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-              {hasWorktree ? t('localAgentsWorktreeTag') : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
-              {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
-            </span>
+             {(hasWorktree || readOnly !== undefined || isBackground) && <span>
+               <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
+               {hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
+               {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
+             </span>}
             {reviewVerdict && (
               <span>
                 <span className="dtr-tv-fact-k">{t('localAgentsFactReview')}</span>
@@ -483,7 +483,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ) : isBackground ? (
             <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary, inherit)' }}>
               {supersededTurn ? (
-                <div>{t('localAgentsTurnFinishedHint', { turn })}</div>
+                 <div>{turn !== undefined ? t('localAgentsTurnFinishedHint', { turn }) : t('localAgentsViewSession')}</div>
               ) : liveRun && !isLocalAgentRunLive(liveRun.phase)
                 ? (liveRun.responsePreview
                   ? <SimpleMarkdown text={liveRun.responsePreview} onOpenFile={openFile} />
