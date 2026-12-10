@@ -6,7 +6,7 @@ import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -32,8 +32,11 @@ import {
   type WorktreeCleanupResult,
   type WorktreeReconcileState,
   type WorktreeStorageItem,
-  type WorktreeStorageSnapshot, type LocalAgentImageAttachment, validateLocalAgentImages
+  type WorktreeStorageSnapshot, type LocalAgentImageAttachment, MAX_LOCAL_AGENT_IMAGE_BYTES, MAX_LOCAL_AGENT_IMAGES, validateLocalAgentImages
 } from '../../core/local-agent-runs.ts';
+import {
+  isProtectedExternalReadPath, MAX_EXPLICIT_READ_PATHS, sanitizeAdditionalReadRoots, validateExplicitReadPaths,
+} from '../engines/agy/runtime/permission-manager.ts';
 import {
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   DELEGATED_APPROVAL_POLICIES,
@@ -148,6 +151,76 @@ interface LocalAgentAccess {
 
 const READ_ONLY_BOUNDARY = 'Execution policy: READ-ONLY. Do not modify, create, or delete workspace files or run mutating commands; inspect and report findings only.';
 const WORKTREE_BOUNDARY = 'Execution policy: ISOLATED GIT WORKTREE. You are working inside a dedicated Git worktree branch; you may safely edit files and run checks here. Do not push to remotes or modify files outside this worktree directory.';
+
+function sniffLocalImageMimeType(data: Buffer): string | undefined {
+  if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
+      data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) return 'image/png';
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (data.length >= 6) {
+    const header6 = data.subarray(0, 6).toString('ascii');
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') return 'image/gif';
+  }
+  if (data.length >= 12 && data.subarray(0, 4).toString('ascii') === 'RIFF' && data.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+export function loadImagePathsAsAttachments(
+  value: unknown,
+  baseDir: string,
+  existingCount = 0,
+): LocalAgentImageAttachment[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new PreparationRefused('image_paths must be an array of local image file paths.');
+  if (existingCount + value.length > MAX_LOCAL_AGENT_IMAGES) {
+    throw new PreparationRefused(`At most ${MAX_LOCAL_AGENT_IMAGES} images may be attached per turn.`);
+  }
+  const attachments: LocalAgentImageAttachment[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry.trim() || entry.length > 4096 || entry.includes('\0')) {
+      throw new PreparationRefused('Each entry in image_paths must be a non-empty file path string.');
+    }
+    const trimmed = entry.trim();
+    const resolvedInput = isAbsolute(trimmed) ? trimmed : resolve(baseDir, trimmed);
+    let real: string;
+    let st: ReturnType<typeof statSync>;
+    try {
+      real = realpathSync.native(resolvedInput);
+      st = statSync(real);
+    } catch {
+      throw new PreparationRefused(`image_paths entry does not exist or is unreadable: ${basename(trimmed) || trimmed}`);
+    }
+    if (!st.isFile()) {
+      throw new PreparationRefused(`image_paths entry must be a regular image file: ${basename(trimmed) || trimmed}`);
+    }
+    if (isProtectedExternalReadPath(real)) {
+      throw new PreparationRefused('image_paths entry points to a protected or sensitive location and is not permitted.');
+    }
+    if (st.size <= 0 || st.size > MAX_LOCAL_AGENT_IMAGE_BYTES) {
+      throw new PreparationRefused(`Image "${basename(real)}" must be between 1 byte and ${Math.floor(MAX_LOCAL_AGENT_IMAGE_BYTES / (1024 * 1024))} MiB.`);
+    }
+    const bytes = readFileSync(real);
+    const mimeType = sniffLocalImageMimeType(bytes);
+    if (!mimeType) {
+      throw new PreparationRefused(`Image "${basename(real)}" is not a supported PNG, JPEG, WebP, or GIF file.`);
+    }
+    attachments.push({
+      mimeType,
+      dataBase64: bytes.toString('base64'),
+      name: basename(real).slice(0, 255),
+    });
+  }
+  return validateLocalAgentImages(attachments);
+}
+
+function parseExplicitReadPaths(raw: unknown, baseDir: string): string[] {
+  try {
+    return validateExplicitReadPaths(raw, baseDir);
+  } catch (err) {
+    throw new PreparationRefused(err instanceof Error ? err.message : 'Invalid read_paths.');
+  }
+}
 
 function checkWriteBoundary(constraints: TaskConstraints | undefined, mode: LocalAgentWritePolicy): void {
   if (constraints?.writeMode && constraints.writeMode !== mode) {
@@ -542,16 +615,22 @@ export class LocalAgentTools {
     localCfg: LocalAgentsConfig,
     cwd: string,
     readOnlyRun: boolean,
-    fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined) => Promise<T>,
+    explicitReadPaths: readonly string[] | undefined,
+    fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
   ): Promise<T> {
     const manifest = this.adapterRegistry.get(executor).manifest;
     const literalListing = manifest.workspaceOperations?.readOnly.includes('requiresDirectoryListing') === true;
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
+      const explicit = sanitizeAdditionalReadRoots(explicitReadPaths, cwd, MAX_EXPLICIT_READ_PATHS);
+      const skillRoots = bridge?.skillReadRoots ?? [];
+      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots], cwd, 80);
       const supplement = [
-        executor === 'agy' && readOnlyRun ? agyReadOnlyGuidance(resolve(cwd), literalListing, bridge) : undefined,
+        executor === 'agy' && readOnlyRun
+          ? agyReadOnlyGuidance(resolve(cwd), literalListing, bridge, { explicitPaths: explicit, hasSkillRoots: skillRoots.length > 0 })
+          : undefined,
         bridge?.buildCapabilityPromptSupplement(),
       ].filter(Boolean).join('\n');
-      return fn(bridge, supplement || undefined);
+      return fn(bridge, supplement || undefined, additionalReadRoots);
     };
     const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
     if (!manifest.supportsMcpBridge.length || !policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
@@ -800,8 +879,12 @@ export class LocalAgentTools {
     this.tracker.setPhase(runId, 'running', label, false);
     this.driver.noteActivity(runId, { kind: 'phase', summary: label });
 
+    const mergedReadPaths = sanitizeAdditionalReadRoots([...(existing.readPaths ?? []), ...(options?.readPaths ?? [])], effectiveCwd, MAX_EXPLICIT_READ_PATHS);
+    if (mergedReadPaths.length && mergedReadPaths.length !== (existing.readPaths?.length ?? 0)) {
+      this.tracker.updateMeta(runId, { readPaths: mergedReadPaths });
+    }
     runSignal.throwIfAborted();
-    const execution = await this.withTurnCapabilityBridge(existing.agent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+    const execution = await this.withTurnCapabilityBridge(existing.agent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, mergedReadPaths, async (bridge, supplement, additionalReadRoots) => {
       if (options?.constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
       const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
@@ -823,6 +906,7 @@ export class LocalAgentTools {
         ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
         cwd: effectiveCwd,
         allowWrite: effectiveAllowWrite,
+        ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
         timeoutMs: localCfg.timeoutSeconds * 1000,
         signal: runSignal,
         ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
@@ -1234,6 +1318,7 @@ export class LocalAgentTools {
       description: `[Handoff] ${source.description}`,
       prompt: handoffPrompt,
       readOnly: !effectiveAllowWrite,
+      ...(source.readPaths?.length ? { readPaths: [...source.readPaths] } : {}),
       cwd: effectiveCwd,
       ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
       handoffFromRunId: sourceRunId,
@@ -1274,7 +1359,7 @@ export class LocalAgentTools {
         `${formatLocalAgentLabel(req.targetAgent)} · ${chosenModel}${chosenEffort ? ` (${chosenEffort})` : ''} running…`,
       );
       runSignal.throwIfAborted();
-      const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+      const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, source.readPaths, async (bridge, supplement, additionalReadRoots) => {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection.explanation.chosen,
           selectionMode, selection.accountPinned === true, route, {
@@ -1290,6 +1375,7 @@ export class LocalAgentTools {
           ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
           cwd: effectiveCwd,
           allowWrite: effectiveAllowWrite,
+          ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
           timeoutMs: localCfg.timeoutSeconds * 1000,
           signal: runSignal,
           turnIndex: 1,
@@ -1489,6 +1575,7 @@ export class LocalAgentTools {
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
     const baseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd?.trim() || '.');
+    const explicitReadPaths = args.readPaths?.length ? parseExplicitReadPaths(args.readPaths, baseCwd) : [];
     const prepared = callId && !requiredOperations(constraints).length ? undefined : await prepare(signal);
     if (args.sourceRunId) {
       const current = this.tracker.get(args.sourceRunId, false);
@@ -1520,6 +1607,7 @@ export class LocalAgentTools {
       prompt,
       ...(images.length ? { images } : {}),
       readOnly: requestedWorktree || !initialAllowWrite,
+      ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
       cwd: baseCwd,
       ...(requestedAgent ? { agent: requestedAgent, agentLabel: formatLocalAgentLabel(requestedAgent) } : {}),
       ...(requestedModel ? { model: requestedModel } : {}),
@@ -1650,7 +1738,7 @@ export class LocalAgentTools {
       this.driver.noteActivity(runId, { kind: 'phase', summary: runningLabel });
 
       runSignal.throwIfAborted();
-      const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
+      const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots) => {
         if (constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, selection.accountPinned === true, route, {
@@ -1668,6 +1756,7 @@ export class LocalAgentTools {
           ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
           cwd: effectiveCwd,
           allowWrite: effectiveAllowWrite,
+          ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
           timeoutMs: localCfg.timeoutSeconds * 1000,
           signal: runSignal,
           turnIndex: 1,
@@ -2592,6 +2681,8 @@ export class LocalAgentTools {
         effort: { type: 'string', description: 'Optional one-time reasoning effort override explicitly requested by the user.' },
         fast: { type: 'boolean', description: 'Optional one-time Codex Fast Mode override (true enables priority 2x speed tier when supported by the model; false forces standard speed).' },
         cwd: { type: 'string', description: 'Optional working directory; defaults to the current session working directory.' },
+        read_paths: { type: 'array', items: { type: 'string' }, description: 'Optional extra read-only file or directory paths outside the workspace (e.g. reference rubrics or temp artifacts) that this turn may inspect. Never grants write access and always blocks sensitive/credential paths.' },
+        image_paths: { type: 'array', items: { type: 'string' }, description: 'Optional local PNG/JPEG/WebP/GIF file paths to attach directly as multimodal images for this turn (up to 5 images). Prefer this over mentioning external screenshot paths in prompt text.' },
         worktree: { type: 'boolean', description: 'Set true to run inside an isolated Git worktree branch (enables safe workspace edits with UI diff/merge/discard without touching the main working tree).' },
         require_task_report: { type: 'boolean', description: 'Require a turn-bound task report for a deliverable. Enabled automatically for writable AGY turns.' },
         resume_run_id: { type: 'string', description: 'Optional existing runId to continue in the same CLI thread/conversation instead of starting a new session.' },
@@ -2647,6 +2738,8 @@ export class LocalAgentTools {
           ? args.resume_run_id.trim()
           : undefined;
         const runInBackground = args.run_in_background !== false;
+        const rawReadPaths = args.read_paths;
+        const rawImagePaths = args.image_paths;
 
         const callId = exec.callId ? String(exec.callId) : randomUUID();
         const admitted = this.tracker.admittedCall(String(caller.id), callId);
@@ -2674,12 +2767,17 @@ export class LocalAgentTools {
           if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
           }
+          const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(this.ctx, caller);
+          const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd);
+          const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd);
           const evidence: LocalAgentRunEvidence = {
             approvalPolicy: requestedApproval ?? existing.evidence?.approvalPolicy ?? approvalPolicy,
             writeBoundary: existing.worktree ? 'worktree' : existing.readOnly ? 'read-only' : 'workspace-write',
             ...(existing.accountId ? { accountId: existing.accountId } : {}), ...(existing.threadId ? { threadId: existing.threadId } : {}),
           };
           const resumeOpts: LocalAgentResumeOptions = {
+            ...(resumeImages.length ? { images: resumeImages } : {}),
+            ...(resumeReadPaths.length ? { readPaths: resumeReadPaths } : {}),
             ...(args.require_task_report ? { requireTaskReport: true } : {}),
             ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
             ...(accountId ? { accountId } : {}),
@@ -2705,9 +2803,15 @@ export class LocalAgentTools {
           return bgReceipt();
         }
 
+        const freshBaseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
+        const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd);
+        const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd);
+
         return this.startPreparedTurn({
           ...(args.require_task_report ? { requireTaskReport: true } : {}),
           ...args, category: cat.id, prompt, description,
+          ...(freshReadPaths.length ? { readPaths: freshReadPaths } : {}),
+          ...(freshImages.length ? { images: freshImages } : {}),
           ...(requestedAgent ? { agent: requestedAgent } : {}),
           ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
           ...(accountId ? { accountId } : {}),

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { hasTerminalOverrides, terminalAction } from '../src/core/agy-terminal-action.ts';
 import { agyTerminalGate, type TerminalState } from '../src/adapter/dsh/agy-terminal-permission.ts';
-import { delegatedPermission, type DelegatedPermissions } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
-import { extractEditTargets, formatApprovalReason, type SessionPolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
+import { evaluateAgyPermissionRequest } from '../src/adapter/dsh/local-agent-acp.ts';
+import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
+import { extractEditTargets, formatApprovalReason, isProtectedExternalReadPath, sanitizeAdditionalReadRoots, validateExplicitReadPaths, type SessionPolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
 import type { RequestPermissionParams } from '../src/adapter/engines/agy/acp/protocol.ts';
 
 function setupWorkspace(t: TestContext) {
@@ -448,4 +449,112 @@ test('phase3 worktree probe sequences match expected verdicts in auto, file-only
     }),
     'allowed,allowed,denied,denied,denied,denied,denied,denied,allowed,denied,denied',
   );
+});
+
+test('additionalReadRoots allows scoped external reads in read-only and worktree turns without granting writes or sensitive access', t => {
+  const { base, worktree, outside } = setupWorkspace(t);
+  const skillDir = join(base, 'skills', 'impeccable');
+  const refsDir = join(skillDir, 'references');
+  mkdirSync(refsDir, { recursive: true });
+  const rubricFile = join(refsDir, 'rubric.md');
+  const skillEnv = join(skillDir, '.env');
+  const singleFile = join(outside, 'screenshot-notes.txt');
+  const siblingFile = join(outside, 'other.txt');
+  const agyCredDir = join(base, '.dsh', 'agy-acp', 'accounts', 'acct1');
+  mkdirSync(agyCredDir, { recursive: true });
+  const agyToken = join(agyCredDir, 'token.json');
+  writeFileSync(rubricFile, '# Impeccable rubric\n');
+  writeFileSync(skillEnv, 'SECRET=nope\n');
+  writeFileSync(singleFile, 'notes\n');
+  writeFileSync(siblingFile, 'sibling\n');
+  writeFileSync(agyToken, '{"token":"secret"}\n');
+  symlinkSync(siblingFile, join(skillDir, 'escape-link.txt'));
+
+  const readOnlyPolicy = makePolicy(worktree, 'read-only');
+  const writablePolicy = makePolicy(worktree, 'workspace-write');
+  const permissions: DelegatedPermissions = {
+    approvalPolicy: 'auto',
+    additionalReadRoots: [skillDir, singleFile],
+  };
+
+  // Permitted external directory + single file reads pass in read-only and workspace-write modes
+  for (const policy of [readOnlyPolicy, writablePolicy]) {
+    assert.equal(verdict(makeReq({ name: 'view_file', kind: 'read', rawInput: { AbsolutePath: rubricFile } }), policy, permissions), 'allow');
+    assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: singleFile } }), policy, permissions), 'allow');
+    assert.equal(verdict(makeReq({ name: 'list_dir', kind: 'search', rawInput: { DirectoryPath: refsDir } }), policy, permissions), 'allow');
+  }
+
+  // Unlisted sibling, symlink escape, and sensitive files inside allowed dir stay denied
+  for (const deniedPath of [siblingFile, join(skillDir, 'escape-link.txt'), skillEnv, agyToken]) {
+    assert.equal(verdict(makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: deniedPath } }), readOnlyPolicy, permissions), 'deny', deniedPath);
+  }
+
+  // additionalReadRoots NEVER grants write/edit or execute access outside workspace
+  assert.equal(verdict(makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: rubricFile, Target: 'Impeccable', Replacement: 'Changed' } }), writablePolicy, permissions), 'deny');
+  assert.equal(verdict(makeReq({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: `cat ${rubricFile}`, Cwd: worktree } }), writablePolicy, permissions), 'deny');
+
+  // Legacy CLI ACP permission evaluator mirrors the exact same read-only allowlist
+  const acpDecision = (name: string, kind: string, rawInput: Record<string, unknown>, allowWrite = false) =>
+    evaluateAgyPermissionRequest(
+      {
+        toolCall: { toolCallId: 'acp-1', name, kind, rawInput },
+        options: [
+          { optionId: 'allow', kind: 'allow_once' },
+          { optionId: 'deny', kind: 'reject_once' },
+        ],
+      },
+      { cwd: worktree, allowWrite, additionalReadRoots: [skillDir, singleFile] },
+    );
+  assert.deepEqual(acpDecision('read_file', 'read', { Path: rubricFile }), { outcome: { outcome: 'selected', optionId: 'allow' } });
+  assert.deepEqual(acpDecision('read_file', 'read', { Path: singleFile }), { outcome: { outcome: 'selected', optionId: 'allow' } });
+  assert.deepEqual(acpDecision('read_file', 'read', { Path: siblingFile }), { outcome: { outcome: 'selected', optionId: 'deny' } });
+  assert.deepEqual(acpDecision('read_file', 'read', { Path: skillEnv }), { outcome: { outcome: 'selected', optionId: 'deny' } });
+  assert.deepEqual(acpDecision('write_file', 'edit', { Path: rubricFile }, true), { outcome: { outcome: 'selected', optionId: 'deny' } });
+
+  // Explicit validator rejects overly broad, missing, and protected credential roots
+  assert.deepEqual(validateExplicitReadPaths([skillDir, singleFile], worktree).length, 2);
+  assert.throws(() => validateExplicitReadPaths([homedir()], worktree), /protected, sensitive, or overly broad/);
+  assert.throws(() => validateExplicitReadPaths([agyToken], worktree), /protected, sensitive, or overly broad/);
+  assert.throws(() => validateExplicitReadPaths([skillEnv], worktree), /protected, sensitive, or overly broad/);
+  assert.throws(() => validateExplicitReadPaths([join(base, 'does-not-exist.md')], worktree), /does not exist/);
+  if (process.platform !== 'win32') {
+    assert.equal(isProtectedExternalReadPath('/'), true);
+    assert.equal(isProtectedExternalReadPath('/etc/passwd'), true);
+    assert.equal(isProtectedExternalReadPath(tmpdir()), true);
+  }
+  assert.deepEqual(sanitizeAdditionalReadRoots([skillDir, agyCredDir, homedir(), skillEnv], worktree), [
+    validateExplicitReadPaths([skillDir], worktree)[0],
+  ]);
+
+  // Denial diagnostics report safe, actionable reasons without leaking sensitive paths
+  const outsideDenial = describeDelegatedDenial(
+    makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: siblingFile } }),
+    readOnlyPolicy,
+    {},
+  );
+  assert.equal(outsideDenial.tool, 'read_file');
+  assert.match(outsideDenial.reason, /read_paths/);
+  assert.match(outsideDenial.reason, /image_paths/);
+
+  const sensitiveDenial = describeDelegatedDenial(
+    makeReq({ name: 'read_file', kind: 'read', rawInput: { Path: agyToken } }),
+    readOnlyPolicy,
+    permissions,
+  );
+  assert.equal(sensitiveDenial.reason, 'sensitive or protected path blocked');
+  assert.ok(!sensitiveDenial.reason.includes(agyToken));
+
+  const writeDenial = describeDelegatedDenial(
+    makeReq({ name: 'write_file', kind: 'edit', rawInput: { Path: join(worktree, 'src', 'app.ts') } }),
+    readOnlyPolicy,
+    {},
+  );
+  assert.equal(writeDenial.reason, 'write operation in read-only turn');
+
+  const execDenial = describeDelegatedDenial(
+    makeReq({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'pwd', Cwd: worktree } }),
+    readOnlyPolicy,
+    {},
+  );
+  assert.equal(execDenial.reason, 'terminal execution not permitted in read-only turn');
 });

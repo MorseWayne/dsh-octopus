@@ -62,7 +62,7 @@ import {
   type UsageTotals,
 } from '../../../../core/agy-types.ts'
 
-import { delegatedPermission, type DelegatedPermissions } from './delegated-permission.ts'
+import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from './delegated-permission.ts'
 import { isDelegatedFileRead } from './delegation-read.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { UsageStore } from './usage-store.ts'
@@ -85,6 +85,7 @@ export interface DelegatedTurnOptions extends DelegatedPermissions {
   images?: LocalAgentImageAttachment[]
   onSessionReady?: (sessionId: string, cliVersion?: string) => void
   observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
+  onPolicyDenial?: (detail: { sequence: number; tool: string; reason: string }) => void
   timeoutMs?: number
   validate?(): void
   effort?: string
@@ -1580,6 +1581,7 @@ export class AcpSessionPool extends EventEmitter {
     let text = ''
     let denialOffset = 0
     let policyDenials = 0
+    const recentDenials: string[] = []
     let stage = 'account and egress checks'
     let sessionId: string | undefined
     let client: AcpClient | undefined
@@ -1597,13 +1599,13 @@ export class AcpSessionPool extends EventEmitter {
       stage = 'restricted process startup'
       const safeReadOnlyModes = new Set(['default', 'plan'])
       const isSafeDelegatedRead = (req: RequestPermissionParams, p: SessionPolicy) =>
-        !isInteractionQuestion(req) && (isDelegatedFileRead(req, p.workspaceRoot) || isSafeAutoWorkspaceRead(req, p))
+        !isInteractionQuestion(req) && (isDelegatedFileRead(req, p.workspaceRoot, options.additionalReadRoots) || isSafeAutoWorkspaceRead(req, p, options.additionalReadRoots))
       const permission = async (req: RequestPermissionParams) => {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
           if (stage === 'prompt execution') options.observeToolRequest?.(req.toolCall)
-          if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
+          if (!readOnly || options.bridgeServerName || options.approvalPolicy || options.additionalReadRoots?.length) return delegatedPermission(req, current, options)
           if (!isSafeDelegatedRead(req, current)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
           return isSafeDelegatedRead(req, validate()) ? decision : cancelled()
@@ -1618,6 +1620,14 @@ export class AcpSessionPool extends EventEmitter {
             permissionWasDenied(decision.outcome, req.options ?? [])) {
           policyDenials++
           denialOffset = text.length
+          let detail = { tool: 'tool', reason: 'permission policy' }
+          try {
+            detail = describeDelegatedDenial(req, authority(), options)
+          } catch { /* keep generic fallback if authority already expired */ }
+          const formatted = `#${policyDenials} (${detail.tool}): ${detail.reason}`
+          recentDenials.push(formatted)
+          if (recentDenials.length > 4) recentDenials.shift()
+          options.onPolicyDenial?.({ sequence: policyDenials, tool: detail.tool, reason: detail.reason })
         }
         return decision
       }
@@ -1724,8 +1734,12 @@ export class AcpSessionPool extends EventEmitter {
       const answer = text.slice(denialOffset)
       if (isAgyProviderFailureNotice(answer))
         throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
-      if (policyDenials && !hasPostDenialAnswer(answer))
-        throw new LocalTurnFailure('host_policy', 'Team Router denied an AGY tool request. No subsequent answer. Side effects unknown.', policyDenials)
+      if (policyDenials && !hasPostDenialAnswer(answer)) {
+        const denialDetail = recentDenials.length
+          ? `Team Router denied ${policyDenials} AGY tool request(s); ${policyDenials > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent answer. Side effects unknown.`
+          : 'Team Router denied an AGY tool request. No subsequent answer. Side effects unknown.'
+        throw new LocalTurnFailure('host_policy', denialDetail, policyDenials)
+      }
       if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
       this.reportAccountSuccess(lease.accountId, model)
       validate()

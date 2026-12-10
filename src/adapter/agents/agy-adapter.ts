@@ -76,6 +76,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
     ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
     cwd: request.cwd,
     allowWrite: request.allowWrite,
+    ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
     agyPermissionReview: request.approvalPolicy ? request.approvalPolicy === 'review' : request.agyPermissionReview === true,
     ...(request.agyLiveTerminalPolicy ? { agyLiveTerminalPolicy: request.agyLiveTerminalPolicy } : {}),
     timeoutMs: request.timeoutMs,
@@ -214,6 +215,9 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         observeToolRequest: call => {
           if (isAgyTerminalCall({ ...call })) request.onEvent?.({ kind: 'meta', summary: 'AGY requested terminal permission', agyTerminalRequested: true });
         },
+        onPolicyDenial: ({ sequence, tool, reason }) => {
+          events.noteDenial(sequence, tool, reason);
+        },
         timeoutMs: request.timeoutMs,
         validate() {
           check();
@@ -221,6 +225,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
           if (live && (!live.active || (request.allowWrite && !live.allowWrite))) throw new Error('AGY delegation authority expired');
         },
         approvalPolicy: approval,
+        ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
         ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName, bridgeTools: request.capabilityBridge.toolNames } : {}),
         commandReviewer: (frame, cwd) =>
           !staticTerminalReply({ ...frame }, { cwd, allowWrite: true, active: true, reviewEnabled: true }).denied,

@@ -596,6 +596,8 @@ export class ReviewedDispatcher {
           ...operationParameters, requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
           requiresStrictReadOnly:{type:'boolean'}, requiresMcpBridge:{type:'boolean'}}},
         focus:{type:'string',enum:[...focuses],description:'Optional task focus.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
+        readPaths:{type:'array',items:{type:'string'},description:'Optional extra read-only file or directory paths outside the workspace (e.g. reference rubrics or temp artifacts) for local agents to inspect. Never grants write access and always blocks sensitive paths.'},
+        imagePaths:{type:'array',items:{type:'string'},description:'Optional local PNG/JPEG/WebP/GIF file paths to attach directly as multimodal images for this task (up to 5 images).'},
         requestedTarget:{type:'object',additionalProperties:false,
           description:'Only for an explicit user request to use this exact tuple once. Still requires eligibility, host confirmation. Otherwise omit.',
           properties:{provider:{type:'string',required:true},model:{type:'string',required:true},reasoningEffort:{type:'string',required:true}}},
@@ -676,10 +678,19 @@ export class ReviewedDispatcher {
     const preparationWindow = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     signal.throwIfAborted();
     const initial = resolveActiveRegistry(this.access.config());
-    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,requireTaskReport,constraints:rawConstraints,...fields} = raw;
+    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,readPaths:rawReadPaths,imagePaths:rawImagePaths,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,requireTaskReport,constraints:rawConstraints,...fields} = raw;
     if (requireTaskReport !== undefined && typeof requireTaskReport !== 'boolean') throw new PreparationRefused('Invalid requireTaskReport');
     if (difficulty !== undefined && !['light','standard','heavy'].includes(String(difficulty))) throw new PreparationRefused('Invalid difficulty');
     if (effort !== undefined && !isCandidateEffort(effort)) throw new PreparationRefused('Invalid effort');
+    const parseStringPathArray = (value: unknown, fieldName: string, max: number): string[] | undefined => {
+      if (value === undefined) return undefined;
+      if (!Array.isArray(value) || value.length > max || value.some(v => typeof v !== 'string' || !v.trim() || v.length > 4096 || v.includes('\0'))) {
+        throw new PreparationRefused(`Invalid ${fieldName}: expected up to ${max} non-empty path strings.`);
+      }
+      return value.map(v => v.trim());
+    };
+    const readPaths = parseStringPathArray(rawReadPaths, 'readPaths', 16);
+    const imagePaths = parseStringPathArray(rawImagePaths, 'imagePaths', 5);
     const requested = requestedTarget === undefined ? undefined : parseSmartRequestedTarget(requestedTarget);
     for (const id of [agentId,modelId,accountId]) if (id !== undefined && (typeof id !== 'string' || !id.trim()))
       throw new PreparationRefused('Invalid one-time route identifier.');
@@ -690,7 +701,7 @@ export class ReviewedDispatcher {
       : undefined);
     const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
     setStage('Validating scenario attributes');
-    const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image,minContextTokens});
+    const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image || Boolean(imagePaths?.length),minContextTokens});
     const args = fields as unknown as DelegateArgs;
     // This local validator reports field names/rules, never prompt or description values.
     try { validateDelegateArgs(args); }
@@ -885,6 +896,8 @@ export class ReviewedDispatcher {
         const choice = preview.selection;
         const body = JSON.stringify({category:cat.id,prompt:args.prompt,description:args.description,agent:choice.agent,model:choice.model,
           ...(requireTaskReport && {require_task_report:true}),
+          ...(readPaths?.length && {read_paths:readPaths}),
+          ...(imagePaths?.length && {image_paths:imagePaths}),
           ...(pinnedAccount && {accountId:pinnedAccount}),...(choice.effort && {effort:choice.effort}),constraints:{...constraints,requiresImage:scenario.image},
           depth:scenario.depth,workload:scenario.workload,run_in_background:true});
         const checkLocal = () => check(null,'local');
@@ -1005,8 +1018,13 @@ export class ReviewedDispatcher {
       body = JSON.stringify(args);
     } else {
       const {prompt, description} = standaloneBrief(args);
+      const extraLines = [
+        ...(readPaths?.length ? [`[Reference read paths]\n${readPaths.map(p => `- ${p}`).join('\n')}`] : []),
+        ...(imagePaths?.length ? [`[Attached image paths — inspect with read_image]\n${imagePaths.map(p => `- ${p}`).join('\n')}`] : []),
+      ];
+      const enrichedPrompt = extraLines.length ? `${prompt}\n\n${extraLines.join('\n\n')}` : prompt;
       body = JSON.stringify({
-        prompt: buildCategoryPrompt(cat, prompt), description,
+        prompt: buildCategoryPrompt(cat, enrichedPrompt), description,
         ...(args.name === undefined ? {} : { name: args.name }),
         provider: effectiveTarget.provider, model: effectiveTarget.model,
         ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),

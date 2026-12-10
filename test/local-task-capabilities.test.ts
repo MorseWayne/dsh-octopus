@@ -12,10 +12,13 @@ test('read-only AGY guides known paths, actual bridge tools and the applicable n
   assert.match(offline, /absolute path/);
   assert.match(offline, /parent for paths or excerpts/);
   assert.doesNotMatch(offline, /find \.|mnemon|web_fetch|dsh_call_tool/);
-  const attached = agyReadOnlyGuidance(cwd, true, {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']});
+  const attached = agyReadOnlyGuidance(cwd, true, {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']}, { explicitPaths: ['/tmp/rubric.md'], hasSkillRoots: true });
   assert.match(attached, /find \. -maxdepth 2 -type f/);
   assert.match(attached, /read_image to inspect a known image/);
   assert.match(attached, /mnemon_document_search via dsh_discover_tools\/dsh_call_tool to search project documents/);
+  assert.match(attached, /Additional permitted read-only paths for this turn: "\/tmp\/rubric\.md"/);
+  assert.match(attached, /Installed DSH skill directories are also readable/);
+  assert.match(attached, /do not stop silently/);
   assert.doesNotMatch(attached, /web_fetch|mnemon_recall|named skill/);
 });
 

@@ -140,6 +140,7 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
   requireTaskReport?: boolean;
   prompt: string;
   images?: LocalAgentImageAttachment[];
+  readPaths?: string[];
   description?: string;
   cwd?: string;
   sessionId?: string;
@@ -395,6 +396,7 @@ export interface LocalAgentRunSnapshot {
   cliEffort?: string;
   selectionMode?: string;
   readOnly: boolean;
+  readPaths?: string[];
   cwd?: string;
   worktree?: LocalAgentWorktreeInfo;
   phase: LocalAgentRunPhase;

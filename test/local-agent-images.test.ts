@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { localAgentImageUrls } from '../src/ui/local-agent-runs-client.ts';
 import { parseCodexModelList } from '../src/core/local-agents.ts';
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts';
-import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { LocalAgentTools, loadImagePathsAsAttachments } from '../src/adapter/dsh/local-agent-tools.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 
 test('image validation bounds and sanitizes untrusted attachments', () => {
@@ -266,4 +266,104 @@ test('protocol serializers support images without text', () => {
   assert.deepEqual(codexUserInput('', [image]), [{ type: 'image', url: 'data:image/png;base64,YWJj' }]);
   assert.deepEqual(codexUserInput('', [{ ...image, localPath: '/private/image.png' }]), [{ type: 'localImage', path: '/private/image.png' }]);
   assert.deepEqual(agyPromptInput('', [image]), [{ type: 'image', data: 'YWJj', mimeType: 'image/png' }]);
+});
+
+test('loadImagePathsAsAttachments reads valid images and rejects non-images or protected paths', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-img-paths-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pngPath = join(dir, 'shot.png');
+  const txtPath = join(dir, 'notes.txt');
+  const envPng = join(dir, '.env');
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  writeFileSync(pngPath, pngBytes);
+  writeFileSync(txtPath, 'not an image');
+  writeFileSync(envPng, pngBytes);
+
+  const loaded = loadImagePathsAsAttachments([pngPath], dir);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0]!.mimeType, 'image/png');
+  assert.equal(loaded[0]!.name, 'shot.png');
+  assert.equal(loaded[0]!.dataBase64, pngBytes.toString('base64'));
+
+  assert.throws(() => loadImagePathsAsAttachments([txtPath], dir), /not a supported PNG, JPEG, WebP, or GIF/);
+  assert.throws(() => loadImagePathsAsAttachments([envPng], dir), /protected or sensitive/);
+  assert.throws(() => loadImagePathsAsAttachments([join(dir, 'missing.png')], dir), /does not exist/);
+  assert.throws(() => loadImagePathsAsAttachments(Array(6).fill(pngPath), dir), /At most 5 images/);
+});
+
+test('confined read-only AGY session honors additionalReadRoots and reports clear denial reasons when blocked', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-agy-read-roots-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const externalRubric = join(dir, 'rubric.md');
+  const unlistedFile = join(dir, 'unlisted.md');
+  writeFileSync(externalRubric, '# Rubric\n');
+  writeFileSync(unlistedFile, '# Unlisted\n');
+
+  const provider = { isAccountEligible: () => true, acquireQuotaLease: async () => ({ accountId: 'a', env: {}, release: async () => {} }) };
+  const pool = new AcpSessionPool({ accountProvider: provider, getConfig: () => ({ enabled: true, requestTimeoutMs: 5000 }), resolveBin: () => process.execPath, log: () => {} } as any);
+  t.after(() => (pool as any).dispose());
+  const p = pool as any;
+  p.assertEgressAllowed = async () => {};
+  p.recordTurnUsage = () => {};
+  p.reportAccountSuccess = () => {};
+  p.selectAdvertisedModel = async () => ({
+    currentModel: 'model',
+    route: { kind: 'config' },
+    configOptions: [
+      { id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default', name: 'Default' }] },
+      { id: 'model', category: 'model', type: 'select', currentValue: 'model', options: [{ value: 'model', name: 'Model' }] },
+    ],
+  });
+
+  let requestedPath = externalRubric;
+  let lastDecision: unknown;
+  p.newClient = async (_acc: string, _pol: unknown, _env: unknown, _sig: unknown, onPermission: (req: any) => Promise<any>) => {
+    let listener: ((update: unknown) => void) | undefined;
+    return {
+      closed: Promise.resolve(),
+      initResult: { agentCapabilities: {} },
+      client: {
+        pid: process.pid,
+        sessionNew: async () => ({
+          sessionId: 'sid-1',
+          configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default', name: 'Default' }] }],
+        }),
+        onSessionUpdate: (_sid: string, fn: (update: unknown) => void) => { listener = fn; return () => { listener = undefined; }; },
+        sessionPrompt: async () => {
+          lastDecision = await onPermission({
+            sessionId: 'sid-1',
+            toolCall: { sessionUpdate: 'tool_call', toolCallId: 'tc-read', name: 'read_file', kind: 'read', rawInput: { Path: requestedPath } },
+            options: [
+              { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+              { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+            ],
+          });
+          if ((lastDecision as any)?.outcome?.optionId === 'allow') {
+            listener?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Audit complete.' } });
+          }
+          return { stopReason: 'end_turn' };
+        },
+        dispose: () => {},
+      },
+    };
+  };
+
+  const policy = () => ({ workspaceRoot: process.cwd(), mode: 'read-only', approval: 'never', preset: 'read-only', sessionId: 'child-1' });
+  const okRes = await pool.runDelegatedPrompt('a', 'model', 'review UI', policy as any, policy as any, new AbortController().signal, {
+    additionalReadRoots: [externalRubric],
+  });
+  assert.equal(okRes.text, 'Audit complete.');
+  assert.deepEqual(lastDecision, { outcome: { outcome: 'selected', optionId: 'allow' } });
+
+  requestedPath = unlistedFile;
+  const denials: Array<{ sequence: number; tool: string; reason: string }> = [];
+  await assert.rejects(
+    pool.runDelegatedPrompt('a', 'model', 'review UI', policy as any, policy as any, new AbortController().signal, {
+      additionalReadRoots: [externalRubric],
+      onPolicyDenial: d => denials.push(d),
+    }),
+    /Team Router denied 1 AGY tool request\(s\); #1 \(read_file\): path outside workspace and permitted read_paths/,
+  );
+  assert.equal(denials.length, 1);
+  assert.equal(denials[0]!.tool, 'read_file');
 });

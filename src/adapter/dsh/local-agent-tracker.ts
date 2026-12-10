@@ -94,6 +94,7 @@ export interface StartTrackedRunInput {
   prompt?: string;
   images?: LocalAgentImageAttachment[];
   readOnly: boolean;
+  readPaths?: string[];
   cwd?: string;
   worktree?: LocalAgentWorktreeInfo;
   handoffFromRunId?: string;
@@ -115,6 +116,7 @@ export interface LocalAgentTrackerChange {
 
 export interface LocalAgentResumeOptions {
   images?: LocalAgentImageAttachment[];
+  readPaths?: string[];
   requireTaskReport?: boolean;
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
@@ -507,6 +509,7 @@ export class LocalAgentRunTracker {
       ...(input.cliModel ? { cliModel: input.cliModel } : {}),
       ...(input.cliEffort ? { cliEffort: input.cliEffort } : {}),
       readOnly: input.readOnly,
+      ...(input.readPaths?.length ? { readPaths: [...input.readPaths] } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.worktree ? { worktree: deepCloneJson(input.worktree) } : {}),
       ...(input.handoffFromRunId ? { handoffFromRunId: input.handoffFromRunId } : {}),
@@ -696,7 +699,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'readPaths' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);

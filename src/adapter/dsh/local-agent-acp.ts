@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
 import { safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
+import { isProtectedExternalReadPath, isWithinAdditionalReadRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { terminalFamily, terminalFrame } from './agy-terminal-policy.ts';
 import { agyTerminalGate, staticTerminalReply, type LiveTerminalPolicy, type TerminalReply } from './agy-terminal-permission.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
@@ -27,6 +28,7 @@ export interface AgyAcpTurnRequest {
   fallbackHistoryPrompt?: string;
   cwd: string;
   allowWrite: boolean;
+  additionalReadRoots?: readonly string[];
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;
@@ -65,7 +67,7 @@ function string(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-type Policy = Pick<AgyAcpTurnRequest, 'allowWrite' | 'cwd' | 'bridgeServerName'>;
+type Policy = Pick<AgyAcpTurnRequest, 'allowWrite' | 'cwd' | 'bridgeServerName' | 'additionalReadRoots'>;
 type Decision = { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } };
 const cancelled = (): Decision => ({ outcome: { outcome: 'cancelled' } });
 
@@ -151,7 +153,10 @@ export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): D
       }
     }
   } else if (/^(?:read_file|view_file|grep_search|find_by_name|list_dir)$/.test(name) || /^(?:read|search|think|fetch)$/.test(kind)) {
-    allowed = paths.every(path => workspacePath(policy.cwd, path) || isAgyMcpSchemaPath(path));
+    allowed = paths.every(path =>
+      workspacePath(policy.cwd, path) ||
+      isAgyMcpSchemaPath(path) ||
+      isWithinAdditionalReadRoots(path, policy.cwd, policy.additionalReadRoots));
   }
   const options = records(frame.options);
   const allowedKinds = singleUseOnly ? ['allow_once'] : ['allow_once', 'allow_always'];
@@ -160,6 +165,37 @@ export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): D
     if (typeof id === 'string') return { outcome: { outcome: 'selected', optionId: id } };
   }
   return cancelled();
+}
+
+const KNOWN_ACP_TOOL_LABELS = new Set([
+  'read_file', 'view_file', 'grep_search', 'find_by_name', 'list_dir',
+  'write_file', 'edit_file', 'delete_file', 'create_file', 'apply_patch',
+]);
+
+function describeLegacyToolDenial(params: unknown, policy: Policy): { family: string; reason: string } {
+  const frame = record(params);
+  const call = record(frame.toolCall);
+  const name = string(call.name) || string(call.title).replace(/^Run /, '').replace(/\?$/, '');
+  const kind = string(call.kind);
+  const toolId = string(call.toolCallId);
+  if (/^(?:interaction_|ask_user|ask_question)/i.test(toolId) || /^ask_(?:user|question)/i.test(name)) {
+    return { family: 'interaction', reason: 'interactive prompt not permitted in delegated turn' };
+  }
+  const mutation = /^(?:edit|delete|move)$/.test(kind) || /^(?:write_file|edit_file|delete_file|create_file|apply_patch)$/.test(name);
+  const label = KNOWN_ACP_TOOL_LABELS.has(name) ? name : (kind || 'tool');
+  if (mutation) {
+    return { family: label, reason: policy.allowWrite ? 'edit target outside workspace' : 'write operation in read-only turn' };
+  }
+  if (/^(?:read_file|view_file|grep_search|find_by_name|list_dir)$/.test(name) || /^(?:read|search|think|fetch)$/.test(kind)) {
+    const paths = pathsIn([call.rawInput, call.args, call.locations]);
+    if (paths.some(p => isAbsolute(p) && isProtectedExternalReadPath(p))) {
+      return { family: label, reason: 'sensitive or protected path blocked' };
+    }
+    if (paths.some(p => !workspacePath(policy.cwd, p) && !isAgyMcpSchemaPath(p) && !isWithinAdditionalReadRoots(p, policy.cwd, policy.additionalReadRoots))) {
+      return { family: label, reason: 'path outside permitted workspace (pass external docs in read_paths or screenshots in image_paths)' };
+    }
+  }
+  return { family: 'tool', reason: 'permission policy' };
 }
 
 type Rpc = (method: string, params: Dict) => Promise<Dict>;
@@ -286,10 +322,12 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
     }
   }
   return { update, finishText, active, get response() { return response.slice(denialOffset); }, get policyDenials() { return denied; }, get usage() { return usage; },
-    noteDenial(n: number, family: ReturnType<typeof terminalFamily> | 'tool', reason: NonNullable<TerminalReply['denied']> | 'permission policy') {
+    noteDenial(n: number, family: ReturnType<typeof terminalFamily> | string, reason: NonNullable<TerminalReply['denied']> | string) {
       ++denied;
       denialOffset = response.length;
-      if (family === 'tool') terminalDenialsOnly = false;
+      if (family === 'tool' || !['find', 'pwd', 'ls', 'git', 'cat', 'stat', 'head', 'tail', 'grep', 'rg', 'wc', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir', 'npm', 'generic'].includes(family)) {
+        terminalDenialsOnly = false;
+      }
       const detail = `#${n} (${family}): ${reason}`;
       recentDenials.push(detail);
       if (recentDenials.length > 4) recentDenials.shift();
@@ -404,8 +442,10 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
             }).catch(() => fail(new Error('AGY terminal permission handling failed')));
           } else {
             const decision = own && prompting ? evaluateAgyPermissionRequest(params, request) : cancelled();
-            if (own && prompting && permissionWasDenied(decision.outcome, records(params.options)))
-              events.noteDenial(++permissionSequence, 'tool', 'permission policy');
+            if (own && prompting && permissionWasDenied(decision.outcome, records(params.options))) {
+              const info = describeLegacyToolDenial(params, request);
+              events.noteDenial(++permissionSequence, info.family, info.reason);
+            }
             send({ id: frame.id, result: decision });
           }
         } else send({ id: frame.id, error: { code: -32601, message: 'Method not found' } });

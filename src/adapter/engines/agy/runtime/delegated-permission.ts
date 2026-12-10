@@ -4,9 +4,9 @@ import { hasTerminalOverrides, terminalAction, terminalFrame } from '../../../..
 import type { RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts';
 import { isDelegatedFileRead } from './delegation-read.ts';
 import {
-  assessCommandRisk, cancelled, DANGEROUS_ENV_KEYS, extractEditTargets, extractExecuteCommand,
-  hasSecurityWarning, hasSensitiveTargetInRoots, isInteractionQuestion, isSafeAutoWorkspaceRead,
-  isSensitivePathSegment, isWithinRoots, type SessionPolicy,
+  assessCommandRisk, cancelled, DANGEROUS_ENV_KEYS, extractEditTargets, extractExecuteCommand, extractReadTargets,
+  hasSecurityWarning, hasSensitiveTargetInRoots, isInteractionQuestion, isProtectedExternalReadPath,
+  isSafeAutoWorkspaceRead, isSensitivePathSegment, isWithinRoots, type SessionPolicy,
 } from './permission-manager.ts';
 import type { DelegatedApprovalPolicy } from '../../../../core/agent-adapter.ts';
 
@@ -856,6 +856,8 @@ export interface DelegatedPermissions {
   approvalPolicy?: DelegatedApprovalPolicy;
   bridgeServerName?: string;
   bridgeTools?: readonly string[] | undefined;
+  /** Additional canonical read-only files/directories permitted outside `cwd` (never grants write/execute). */
+  additionalReadRoots?: readonly string[] | undefined;
   commandReviewer?: (req: RequestPermissionParams, cwd: string) => boolean;
 }
 
@@ -903,7 +905,7 @@ export function delegatedPermission(req: RequestPermissionParams, policy: Sessio
   if (call.name === 'call_mcp_tool' || call.name?.startsWith('mcp_') || call.title?.startsWith('MCP Tool ')) {
     allowed = !terminal && attachedBridgeCall(req, permissions);
   } else if (policy.mode === 'read-only') {
-    allowed = isDelegatedFileRead(req, cwd) || isSafeAutoWorkspaceRead(req, policy);
+    allowed = isDelegatedFileRead(req, cwd, permissions.additionalReadRoots) || isSafeAutoWorkspaceRead(req, policy, permissions.additionalReadRoots);
   } else if (policy.mode === 'workspace-write') {
     if (call.kind === 'execute' || terminal) {
       allowed = allowCommand(req, cwd, permissions);
@@ -911,9 +913,74 @@ export function delegatedPermission(req: RequestPermissionParams, policy: Sessio
       const targets = extractEditTargets(req);
       allowed = !!targets?.length && isWithinRoots(targets, cwd) && !hasSensitiveTargetInRoots(targets, cwd);
     } else {
-      allowed = isSafeAutoWorkspaceRead(req, policy);
+      allowed = isSafeAutoWorkspaceRead(req, policy, permissions.additionalReadRoots);
     }
   }
   const choice = options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'));
   return choice.length === 1 ? { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } } : cancelled();
+}
+
+const KNOWN_DENIAL_TOOL_LABELS = new Set([
+  'read_file', 'view_file', 'grep_search', 'find_by_name', 'list_dir',
+  'write_file', 'edit_file', 'delete_file', 'create_file', 'apply_patch', 'run_command',
+]);
+
+/** Safe, non-leaking summary of why a delegated AGY permission request was denied. */
+export function describeDelegatedDenial(
+  req: RequestPermissionParams,
+  policy: SessionPolicy,
+  permissions: DelegatedPermissions = {},
+): { tool: string; reason: string } {
+  const call = req.toolCall;
+  if (!call) return { tool: 'tool', reason: 'invalid permission request' };
+  const rawName = call.name?.trim() ?? '';
+  const isMcp = rawName === 'call_mcp_tool' || rawName.startsWith('mcp_') || Boolean(call.title?.startsWith('MCP Tool '));
+  const terminal = terminalFrame({ ...call });
+  const tool = isMcp ? 'mcp' : terminal ? 'run_command' : KNOWN_DENIAL_TOOL_LABELS.has(rawName) ? rawName : (call.kind ?? 'tool');
+
+  if (isInteractionQuestion(req)) return { tool: 'interaction', reason: 'interactive prompt not permitted in delegated turn' };
+  if (hasSecurityWarning(req)) return { tool, reason: 'upstream security warning rejected' };
+  if (isMcp) return { tool: 'mcp', reason: 'unapproved MCP server or unshareable host tool' };
+
+  const isMutation = ['edit', 'delete', 'move'].includes(call.kind ?? '') ||
+    /^(?:write_file|edit_file|delete_file|create_file|apply_patch)$/.test(rawName);
+  if (isMutation) {
+    if (policy.mode === 'read-only') return { tool, reason: 'write operation in read-only turn' };
+    const targets = extractEditTargets(req);
+    if (!targets?.length) return { tool, reason: 'unverified edit target' };
+    if (!isWithinRoots(targets, policy.workspaceRoot)) return { tool, reason: 'edit target outside workspace' };
+    if (hasSensitiveTargetInRoots(targets, policy.workspaceRoot)) return { tool, reason: 'sensitive or protected path blocked' };
+    return { tool, reason: 'edit not permitted' };
+  }
+
+  if (call.kind === 'execute' || terminal) {
+    if (policy.mode === 'read-only') return { tool: 'run_command', reason: 'terminal execution not permitted in read-only turn' };
+    return { tool: 'run_command', reason: 'command blocked by delegated worktree policy' };
+  }
+
+  if (call.kind === 'read' || call.kind === 'search' || /^(?:read_file|view_file|grep_search|find_by_name|list_dir)$/.test(rawName)) {
+    const targets = extractReadTargets(req);
+    if (targets === null) return { tool, reason: 'unverified read target' };
+    if (targets.length > 0) {
+      const hitsSensitive = targets.some((target) => {
+        if (isWithinRoots([target], policy.workspaceRoot, policy.additionalWritableRoots)) {
+          return hasSensitiveTargetInRoots([target], policy.workspaceRoot, policy.additionalWritableRoots);
+        }
+        const resolved = isAbsolute(target) ? target : resolve(policy.workspaceRoot, target);
+        return isProtectedExternalReadPath(resolved);
+      });
+      if (hitsSensitive) return { tool, reason: 'sensitive or protected path blocked' };
+      const allInsideWorkspace = isWithinRoots(targets, policy.workspaceRoot, policy.additionalWritableRoots);
+      if (!allInsideWorkspace) {
+        return {
+          tool,
+          reason: permissions.additionalReadRoots?.length
+            ? 'path outside workspace and permitted read_paths (pass external docs in read_paths or screenshots in image_paths)'
+            : 'path outside permitted workspace (pass external docs in read_paths or screenshots in image_paths)',
+        };
+      }
+    }
+  }
+
+  return { tool, reason: 'permission policy' };
 }

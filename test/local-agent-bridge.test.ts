@@ -437,3 +437,76 @@ test('source stdio child forwards MCP calls with hostile proxy settings and supp
   assert.deepEqual(replies.find(r => r.id === 2).result, ok('web_fetch'));
   assert.deepEqual(h.calls, [{ name: 'web_fetch', args: {} }]);
 });
+
+test('capability bridge collects safe skillReadRoots and forwards MCP image blocks for read_image', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'dtr-bridge-skill-img-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const skillA = join(base, 'skills', 'impeccable');
+  const skillB = join(base, 'skills', 'other');
+  const blockedCred = join(base, '.dsh', 'agy-acp', 'accounts', 'acct');
+  mkdirSync(skillA, { recursive: true });
+  mkdirSync(skillB, { recursive: true });
+  mkdirSync(blockedCred, { recursive: true });
+  writeFileSync(join(skillA, 'SKILL.md'), '# impeccable\n');
+  writeFileSync(join(skillB, 'SKILL.md'), '# other\n');
+  writeFileSync(join(blockedCred, 'SKILL.md'), '# should-block\n');
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  const fakeCtx = {
+    get(service: string) {
+      if (service === 'skills') {
+        return {
+          list: () => [
+            { name: 'impeccable', description: 'UI audit', resourceBase: { kind: 'directory', path: skillA }, invocation: { modelInvocable: true } },
+            { name: 'other', description: 'Other skill', path: join(skillB, 'SKILL.md'), invocation: { modelInvocable: true } },
+            { name: 'hidden', description: 'Disabled', resourceBase: { kind: 'directory', path: base }, invocation: { modelInvocable: false } },
+            { name: 'cred-leak', description: 'Blocked', resourceBase: { kind: 'directory', path: blockedCred }, invocation: { modelInvocable: true } },
+          ],
+        };
+      }
+      if (service === 'attachments') {
+        return {
+          readImage: async () => ({
+            data: new Uint8Array(pngBytes),
+            ref: { attachmentId: 'att-1', mediaType: 'image/png', bytes: pngBytes.length, width: 1, height: 1 },
+          }),
+        };
+      }
+      return undefined;
+    },
+    tools: {
+      getAll: () => [
+        defineTool({ name: 'skill', description: 'Load skill', parameters: {}, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
+        defineTool({ name: 'read_image', description: 'Read image', parameters: { file_path: { type: 'string', required: true } }, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
+      ],
+      execute: async ({ calls }: ToolBatchInput) => ({
+        results: calls.map(c => ({
+          callId: c.id,
+          result: {
+            isError: false,
+            content: [
+              { type: 'text', text: '<path>/tmp/shot.png</path>' },
+              { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: pngBytes.length, width: 1, height: 1 } },
+            ],
+          },
+        })),
+      }),
+    },
+  } as unknown as Context;
+
+  const h = await fixture(t, { ctx: fakeCtx, cwd: base, readOnlyRun: true });
+  assert.equal(h.bridge.skillReadRoots.length, 2);
+  assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('impeccable')));
+  assert.ok(h.bridge.skillReadRoots.some(r => r.endsWith('other')));
+  assert.ok(!h.bridge.skillReadRoots.some(r => r.includes('agy-acp')));
+
+  const imgRes = await h.call('read_image', { file_path: '/tmp/shot.png' });
+  assert.equal(imgRes.isError, false);
+  assert.deepEqual(imgRes.content, [
+    { type: 'text', text: '<path>/tmp/shot.png</path>' },
+    { type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' },
+  ]);
+
+  const noSkills = await fixture(t, { ctx: fakeCtx, cwd: base, readOnlyRun: true, policy: { ...policy, skills: false } });
+  assert.deepEqual(noSkills.bridge.skillReadRoots, []);
+});

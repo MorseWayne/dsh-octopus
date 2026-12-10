@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Session as InspectorSession } from 'node:inspector';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -21,6 +21,7 @@ import {
   type HostToolOriginHint,
 } from '../../core/host-tool-policy.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
+import { sanitizeAdditionalReadRoots } from '../engines/agy/runtime/permission-manager.ts';
 import type { AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
@@ -66,7 +67,10 @@ export interface BridgeToolSchema {
   inputSchema: Fields;
   annotations?: BridgeToolAnnotations;
 }
-interface TextResult { content: Array<{ type: 'text'; text: string }>; isError: boolean }
+type BridgeContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+interface BridgeToolResult { content: BridgeContentBlock[]; isError: boolean }
 type MaybePromise<T> = T | Promise<T>;
 export interface LocalAgentCapabilityBridgeOptions {
   ctx?: Context;
@@ -77,7 +81,7 @@ export interface LocalAgentCapabilityBridgeOptions {
   readOnlyRun: boolean;
   serverName?: string;
   listTools?: () => MaybePromise<readonly BridgeToolSchema[]>;
-  callTool?: (name: string, args: Fields, signal: AbortSignal) => MaybePromise<TextResult>;
+  callTool?: (name: string, args: Fields, signal: AbortSignal) => MaybePromise<BridgeToolResult>;
   maxConcurrentCalls?: number;
 }
 
@@ -442,10 +446,46 @@ export function listShareableHostToolsCatalog(ctx: Context, agent?: Agent, audit
   return items.sort((a, b) => a.groupLabel.localeCompare(b.groupLabel, 'en') || a.name.localeCompare(b.name, 'en'));
 }
 
-function textResult(text: string, isError = false): TextResult {
+const MAX_BRIDGE_IMAGE_BYTES = 8 * 1024 * 1024;
+type AttachmentReader = {
+  readImage?(ref: unknown, signal?: AbortSignal): Promise<{ data: Uint8Array; ref: { mediaType: string } }>;
+};
+
+function textResult(text: string, isError = false): BridgeToolResult {
   return { content: [{ type: 'text', text }], isError };
 }
-async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal) {
+async function projectBridgeContentBlock(
+  ctx: Context,
+  block: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<BridgeContentBlock> {
+  if (block.type === 'text' && typeof block.text === 'string') {
+    return { type: 'text', text: block.text };
+  }
+  if (block.type === 'image') {
+    if (typeof block.data === 'string' && block.data.length > 0) {
+      const mimeType = typeof block.mimeType === 'string' ? block.mimeType
+        : typeof block.mediaType === 'string' ? block.mediaType : 'image/png';
+      return { type: 'image', data: block.data, mimeType };
+    }
+    const attachments = ctx.get?.('attachments') as AttachmentReader | undefined;
+    if (block.attachment && typeof attachments?.readImage === 'function') {
+      try {
+        const stored = await attachments.readImage(block.attachment, signal);
+        if (stored?.data && stored.data.byteLength > 0 && stored.data.byteLength <= MAX_BRIDGE_IMAGE_BYTES) {
+          const mimeType = stored.ref?.mediaType || 'image/png';
+          return { type: 'image', data: Buffer.from(stored.data).toString('base64'), mimeType };
+        }
+        return { type: 'text', text: '[Image exceeds MCP bridge size limit; pass this file via image_paths instead.]' };
+      } catch {
+        return { type: 'text', text: '[Image attachment could not be loaded over MCP bridge; pass this file via image_paths instead.]' };
+      }
+    }
+    return { type: 'text', text: '[Image content could not be forwarded over MCP bridge; pass this file via image_paths instead.]' };
+  }
+  return { type: 'text', text: JSON.stringify(block) };
+}
+async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal): Promise<BridgeToolResult> {
   const id = ToolCallId(randomUUID());
   const batch = await ctx.tools.execute({
     calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args ?? {}) }],
@@ -453,26 +493,42 @@ async function executeHost(ctx: Context, agent: Agent | undefined, name: string,
   });
   const outcome = batch.results.find(item => item.callId === id)?.result;
   if (!outcome) throw new Error('Host returned no matching tool result');
-  return textResult(outcome.content.map(block => block.type === 'text' ? block.text : JSON.stringify(block)).join('\n'), outcome.isError);
+  const content: BridgeContentBlock[] = [];
+  for (const block of outcome.content) {
+    content.push(await projectBridgeContentBlock(ctx, block as unknown as Record<string, unknown>, signal));
+  }
+  return { content: content.length > 0 ? content : [{ type: 'text', text: '' }], isError: Boolean(outcome.isError) };
 }
 
-type HostSkill = BridgeSkillSummary & { modelInvocable?: boolean; invocation?: { modelInvocable?: boolean } };
+type HostSkill = BridgeSkillSummary & {
+  path?: string;
+  resourceBase?: { kind?: string; path?: string };
+  modelInvocable?: boolean;
+  invocation?: { modelInvocable?: boolean };
+};
 async function skillCatalog(ctx: Context | undefined, agent: Agent | undefined, cwd: string) {
   const service = ctx?.get?.('skills') as {
     list(options: { cwd: string; scope?: Agent }): MaybePromise<readonly HostSkill[]>;
   } | undefined;
   const entries = await service?.list({ cwd, ...(agent ? { scope: agent } : {}) }) ?? [];
   const lines: string[] = [];
+  const rawRoots: string[] = [];
   let bytes = 0;
   for (const entry of entries) {
     if (entry.invocation?.modelInvocable === false || entry.modelInvocable === false) continue;
+    if (entry.resourceBase?.kind === 'directory' && typeof entry.resourceBase.path === 'string' && isAbsolute(entry.resourceBase.path)) {
+      rawRoots.push(entry.resourceBase.path);
+    } else if (typeof entry.path === 'string' && isAbsolute(entry.path)) {
+      rawRoots.push(basename(entry.path).toLowerCase() === 'skill.md' ? dirname(entry.path) : entry.path);
+    }
     const line = `- ${entry.name} — ${entry.description}`.replace(/\s+/g, ' ').slice(0, 400);
     const cost = Buffer.byteLength(line) + 1;
-    if (bytes + cost > 2560) break;
-    bytes += cost;
-    lines.push(line);
+    if (bytes + cost <= 2560) {
+      bytes += cost;
+      lines.push(line);
+    }
   }
-  return lines;
+  return { lines, readRoots: sanitizeAdditionalReadRoots(rawRoots, cwd, 64) };
 }
 
 const BRIDGE_SAFE_ANNOTATIONS: BridgeToolAnnotations = Object.freeze({
@@ -550,7 +606,9 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
   const tools = !policy.enabled ? [] : options.listTools ? await options.listTools() : scanShareableHostToolsCatalog(ctx!, agent, options.auditedRoot);
   const { eager, lazy } = selectTools(tools, policy, options.readOnlyRun);
   const hasTool = (name: string) => eager.has(name) || lazy.has(name);
-  const skills = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd()) : [];
+  const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd()) : { lines: [], readRoots: [] };
+  const skills = skillInfo.lines;
+  const skillReadRoots = skillInfo.readRoots;
   const listed = [...eager.values(), ...(lazy.size ? gateways : [])];
   const callTool = options.callTool ?? ((name, args, signal) => executeHost(ctx!, agent, name, args, signal));
   const token = randomBytes(32).toString('hex');
@@ -638,6 +696,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
     url,
     toolNames: listed.map(tool => tool.name),
     lazyToolNames: [...lazy.keys()],
+    skillReadRoots,
     listedToolsCount: listed.length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,

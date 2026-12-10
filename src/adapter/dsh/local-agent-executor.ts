@@ -63,6 +63,8 @@ export interface LocalAgentExecutionRequest {
   fallbackHistoryPrompt?: string;
   cwd: string;
   allowWrite: boolean;
+  /** Additional canonical read-only files/directories outside `cwd` permitted for this turn. */
+  additionalReadRoots?: readonly string[];
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;

@@ -1,4 +1,5 @@
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { AcpToolCallUpdate, PermissionOption, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
 
@@ -1070,7 +1071,234 @@ function hasUrlField(req: RequestPermissionParams): boolean {
   return false
 }
 
-export function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: SessionPolicy): boolean {
+export const MAX_EXPLICIT_READ_PATHS = 16
+const MAX_READ_PATH_CHARS = 4096
+
+function isSubpathOf(realTarget: string, realRoot: string): boolean {
+  const rel = path.relative(normalizePathCase(realRoot), normalizePathCase(realTarget))
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
+}
+
+function canonicalIfExists(target: string): string | null {
+  try {
+    return realpathSync.native(target)
+  } catch {
+    return null
+  }
+}
+
+function canonicalOrLexical(target: string): string {
+  return canonicalIfExists(target) ?? path.resolve(target)
+}
+
+/**
+ * Checks whether a canonical absolute path hits a sensitive segment, protected credential
+ * store, system directory, or overly broad root (such as `/`, `~`, or `~/.dsh` itself).
+ * Used for any read path outside `workspaceRoot`.
+ */
+export function isProtectedExternalReadPath(realPath: string): boolean {
+  if (!realPath || realPath.includes('\0') || !path.isAbsolute(realPath)) return true
+  const normalized = normalizePathCase(realPath)
+  const parsedRoot = normalizePathCase(path.parse(realPath).root)
+  if (!parsedRoot || normalized === parsedRoot) return true
+
+  // Check every path segment for sensitive files/directories (e.g. `.ssh`, `.env`, `.git`, private keys).
+  const rest = realPath.slice(path.parse(realPath).root.length)
+  const segments = rest.split(/[\\/]+/).filter(Boolean)
+  if (segments.some(isSensitivePathSegment)) return true
+  // Always block `.dsh/agy-acp` (managed accounts & OAuth tokens) regardless of HOME/DSH_HOME.
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i]!.toLowerCase() === '.dsh' && segments[i + 1]!.toLowerCase() === 'agy-acp') return true
+  }
+
+  const customDshHome = process.env.DSH_HOME?.trim()
+  if (customDshHome) {
+    const resolvedDshHome = canonicalOrLexical(customDshHome)
+    if (normalized === normalizePathCase(resolvedDshHome)) return true
+    if (isSubpathOf(realPath, canonicalOrLexical(path.join(customDshHome, 'agy-acp')))) return true
+  }
+
+  const homeRaw = os.homedir()
+  if (homeRaw) {
+    const home = normalizePathCase(canonicalOrLexical(homeRaw))
+    // Forbid granting the entire home directory or the entire `~/.dsh` directory,
+    // while still permitting specific non-credential subdirs like `~/.dsh/skills/<name>`.
+    if (normalized === home) return true
+    if (normalized === normalizePathCase(canonicalOrLexical(path.join(homeRaw, '.dsh')))) return true
+
+    const blockedHomeSubtrees = [
+      path.join(homeRaw, '.dsh', 'agy-acp'),
+      path.join(homeRaw, '.gemini'),
+      path.join(homeRaw, '.codex'),
+      path.join(homeRaw, '.config', 'gh'),
+      path.join(homeRaw, '.docker'),
+    ]
+    for (const subtree of blockedHomeSubtrees) {
+      const resolvedSubtree = canonicalOrLexical(subtree)
+      if (isSubpathOf(realPath, resolvedSubtree)) return true
+    }
+  }
+
+  // Block custom AGY accounts store path and sibling accounts directory when overridden via env.
+  const customAccountsFile = process.env.DSH_AGY_ACP_ACCOUNTS_PATH?.trim()
+  if (customAccountsFile) {
+    const resolvedFile = canonicalOrLexical(customAccountsFile)
+    const resolvedAccountsDir = canonicalOrLexical(path.join(path.dirname(resolvedFile), 'accounts'))
+    if (isSubpathOf(realPath, resolvedFile) || isSubpathOf(realPath, resolvedAccountsDir)) return true
+  }
+
+  if (process.platform !== 'win32') {
+    const blockedSystemSubtrees = ['/etc', '/private/etc', '/proc', '/sys', '/dev', '/root']
+    for (const sysDir of blockedSystemSubtrees) {
+      const resolvedSys = canonicalOrLexical(sysDir)
+      if (isSubpathOf(realPath, resolvedSys) || isSubpathOf(realPath, sysDir)) return true
+    }
+    const blockedExactBroadDirs = [
+      '/var', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt',
+      '/home', '/Users', '/tmp', '/var/tmp', '/private', '/private/var', '/private/tmp', '/System',
+    ]
+    for (const broad of blockedExactBroadDirs) {
+      if (normalized === normalizePathCase(broad) || normalized === normalizePathCase(canonicalOrLexical(broad))) {
+        return true
+      }
+    }
+    const osTmp = os.tmpdir()
+    if (osTmp && normalized === normalizePathCase(canonicalOrLexical(osTmp))) return true
+  }
+
+  return false
+}
+
+/**
+ * Resolve one candidate external read-only root (existing regular file or directory)
+ * to its canonical path, failing closed on missing/dangling/protected paths.
+ */
+export function resolveAdditionalReadRoot(candidate: string, baseDir?: string): string | null {
+  if (typeof candidate !== 'string') return null
+  const trimmed = candidate.trim()
+  if (!trimmed || trimmed.length > MAX_READ_PATH_CHARS || trimmed.includes('\0')) return null
+  const resolvedInput = path.isAbsolute(trimmed) ? trimmed : path.resolve(baseDir ?? process.cwd(), trimmed)
+  let real: string
+  let st: ReturnType<typeof statSync>
+  try {
+    real = realpathSync.native(resolvedInput)
+    st = statSync(real)
+  } catch {
+    return null
+  }
+  if (!st.isFile() && !st.isDirectory()) return null
+  if (isProtectedExternalReadPath(real)) return null
+  return real
+}
+
+/** Best-effort sanitization for additional read roots (e.g. discovered skill directories). */
+export function sanitizeAdditionalReadRoots(
+  candidates: readonly string[] | undefined,
+  baseDir?: string,
+  maxCount = 64,
+): string[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of candidates) {
+    if (out.length >= maxCount) break
+    const resolved = resolveAdditionalReadRoot(raw, baseDir)
+    if (!resolved) continue
+    const key = normalizePathCase(resolved)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(resolved)
+  }
+  return out
+}
+
+/** Fail-closed validation for caller-supplied `read_paths`. Throws an Error on any invalid or protected path. */
+export function validateExplicitReadPaths(value: unknown, baseDir: string): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('read_paths must be an array of file or directory paths.')
+  if (value.length > MAX_EXPLICIT_READ_PATHS) {
+    throw new Error(`read_paths supports at most ${MAX_EXPLICIT_READ_PATHS} paths per turn.`)
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry.trim() || entry.length > MAX_READ_PATH_CHARS || entry.includes('\0')) {
+      throw new Error('Each entry in read_paths must be a non-empty path string.')
+    }
+    const trimmed = entry.trim()
+    const resolvedInput = path.isAbsolute(trimmed) ? trimmed : path.resolve(baseDir, trimmed)
+    let real: string
+    let st: ReturnType<typeof statSync>
+    try {
+      real = realpathSync.native(resolvedInput)
+      st = statSync(real)
+    } catch {
+      throw new Error(`read_paths entry does not exist or is unreadable: ${path.basename(trimmed) || trimmed}`)
+    }
+    if (!st.isFile() && !st.isDirectory()) {
+      throw new Error(`read_paths entry must be a regular file or directory: ${path.basename(trimmed) || trimmed}`)
+    }
+    if (isProtectedExternalReadPath(real)) {
+      throw new Error('read_paths entry points to a protected, sensitive, or overly broad path and is not permitted.')
+    }
+    const key = normalizePathCase(real)
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
+/**
+ * Checks whether a single read target is strictly inside one of the validated
+ * `additionalReadRoots` and free of any sensitive/protected path segments.
+ */
+export function isWithinAdditionalReadRoots(
+  target: string,
+  workspaceRoot: string,
+  additionalReadRoots?: readonly string[],
+): boolean {
+  if (!additionalReadRoots?.length) return false
+  const realTarget = resolveRealPath(target, workspaceRoot)
+  if (!realTarget || isProtectedExternalReadPath(realTarget)) return false
+  for (const rawRoot of additionalReadRoots) {
+    const realRoot = resolveAdditionalReadRoot(rawRoot, workspaceRoot)
+    if (!realRoot) continue
+    try {
+      const rootStat = statSync(realRoot)
+      if (rootStat.isFile()) {
+        if (normalizePathCase(realTarget) === normalizePathCase(realRoot)) return true
+      } else if (rootStat.isDirectory()) {
+        if (isSubpathOf(realTarget, realRoot)) return true
+      }
+    } catch {
+      continue
+    }
+  }
+  return false
+}
+
+export function isSafeReadTarget(
+  target: string,
+  workspaceRoot: string,
+  additionalWritableRoots?: readonly string[],
+  additionalReadRoots?: readonly string[],
+): boolean {
+  if (
+    isWithinRoots([target], workspaceRoot, additionalWritableRoots) &&
+    !hasSensitiveTargetInRoots([target], workspaceRoot, additionalWritableRoots)
+  ) {
+    return true
+  }
+  return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots)
+}
+
+export function isSafeAutoWorkspaceRead(
+  req: RequestPermissionParams,
+  p: SessionPolicy,
+  additionalReadRoots?: readonly string[],
+): boolean {
   const kind = req.toolCall.kind
   if (kind !== 'read' && kind !== 'search') return false
   if (hasSecurityWarning(req)) return false
@@ -1080,9 +1308,8 @@ export function isSafeAutoWorkspaceRead(req: RequestPermissionParams, p: Session
   if (targets === null) return false
   if (kind === 'read' && targets.length === 0) return false
   if (targets.length === 0) return true
-  return (
-    isWithinRoots(targets, p.workspaceRoot, p.additionalWritableRoots) &&
-    !hasSensitiveTargetInRoots(targets, p.workspaceRoot, p.additionalWritableRoots)
+  return targets.every((target) =>
+    isSafeReadTarget(target, p.workspaceRoot, p.additionalWritableRoots, additionalReadRoots),
   )
 }
 
