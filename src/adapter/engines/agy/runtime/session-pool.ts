@@ -1594,7 +1594,7 @@ export class AcpSessionPool extends EventEmitter {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
-          options.observeToolRequest?.(req.toolCall)
+          if (stage === 'prompt execution') options.observeToolRequest?.(req.toolCall)
           if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
           if (!isSafeDelegatedRead(req, current)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)

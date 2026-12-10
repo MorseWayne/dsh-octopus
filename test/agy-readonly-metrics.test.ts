@@ -23,14 +23,14 @@ test('offline metrics skip legacy turns, separate unknown versions and reveal no
   ctx.after(() => rm(dir, { recursive: true, force: true }));
   const runId = 'private-run', canonical = join(dir, createHash('sha256').update(runId).digest('hex'));
   await mkdir(canonical);
-  const add = (turn: number, status: string, cliVersion?: string, observedTerminalRequest = false) =>
+  const add = (turn: number, status: string, cliVersion?: string, observedTerminalRequest = false, delivery = status === 'completed' ? 'answer' : 'missing') =>
     writeFile(join(canonical, `${turn}.json`), JSON.stringify({ runId, turn, status, response: status === 'completed' ? 'private-message' : undefined,
-      receipt: { delivery: status === 'completed' ? 'answer' : 'missing' },
+      receipt: { delivery },
       evidence: { writeBoundary: 'read-only', ...(cliVersion ? { agyReadOnlyProbe: { cliVersion, observedTerminalRequest } } : {}) } }));
   await Promise.all([add(1, 'completed', '1.2.3'), add(2, 'failed', '1.2.3', true), add(3, 'completed'), add(4, 'killed', 'private-version'),
-    writeFile(join(canonical, '5.json'), '{}')]);
+    writeFile(join(canonical, '5.json'), '{}'), add(6, 'failed', '1.2.3', false, 'report'), add(7, 'completed', '1.2.3', true, 'corrupt')]);
   assert.deepEqual(await readMetrics(dir), { versions: [
-    { version: '1.2.3', turns: 2, observedTerminal: 1, delivered: 1, observedTerminalRate: 0.5, deliveryRate: 0.5 },
+    { version: '1.2.3', turns: 3, observedTerminal: 1, delivered: 2, observedTerminalRate: 1/3, deliveryRate: 2/3 },
     { version: 'unknown', turns: 1, observedTerminal: 0, delivered: 0, observedTerminalRate: 0, deliveryRate: 0 },
-  ], uninstrumentedOrOther: 1, unreadable: 1 });
+  ], uninstrumentedOrOther: 1, unreadable: 2 });
 });

@@ -1031,5 +1031,5 @@ it('preserves required operations across smart preview and the admitted local to
   if (!tracker.turnResult(result.value.runId,1)) await new Promise<void>(resolve=>{
     const off=tracker.subscribe(()=>{if (tracker.turnResult(result.value.runId,1)) {off();resolve();}});
   });
-  assert.equal(tracker.turnResult(result.value.runId,1)?.receipt?.delivery, 'invalid_report');
+  assert.equal(tracker.turnResult(result.value.runId,1)?.receipt?.delivery, 'missing');
 });

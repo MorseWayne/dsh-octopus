@@ -23,8 +23,11 @@ export async function readMetrics(dir) {
         if (record.evidence?.writeBoundary !== 'read-only' || typeof probe?.observedTerminalRequest !== 'boolean') {
           uninstrumentedOrOther++; continue;
         }
+        if (!['answer', 'report', 'missing', 'invalid_report'].includes(record.receipt?.delivery)) {
+          unreadable++; continue;
+        }
         // Accept a numeric build/version, not arbitrary peer-supplied text as a label.
-        const version = typeof probe.cliVersion === 'string' && /^v?\d+(?:\.\d+){1,4}(?:-(?:alpha|beta|rc|dev)(?:[.-]?\d+)?)?$/.test(probe.cliVersion)
+        const version = typeof probe.cliVersion === 'string' && probe.cliVersion.length <= 48 && /^v?\d+(?:\.\d+){1,4}(?:-(?:alpha|beta|rc|dev)(?:[.-]?\d+)?)?$/.test(probe.cliVersion)
           ? probe.cliVersion : 'unknown';
         const row = byVersion.get(version) ?? { turns: 0, observedTerminal: 0, delivered: 0 };
         row.turns++;
