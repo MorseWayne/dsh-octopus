@@ -295,7 +295,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
   const rpc = connect(req, notify);
   const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
   async function execute() {
-    await rpc.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '1.0.0' }, capabilities: {} });
+    await rpc.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '1.1.0' }, capabilities: {} });
     rpc.send({ method: 'initialized', params: {} });
     const settings = await rpc.call('config/read', {});
     const configObj = fields(settings.config);

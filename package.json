@@ -1,6 +1,6 @@
 {
   "name": "dsh-octopus",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "DSH Octopus Workbench for multi-agent tasks, account-aware smart routing and Git worktree review.",
   "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "model-routing", "codex", "antigravity", "agy", "acp"],
   "type": "module",

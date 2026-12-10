@@ -420,7 +420,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
   });
   child.once('close', (code, signal) => fail(new Error(`AGY ACP exited (${signal ?? code}): ${stderr.trim()}`)));
   async function turn(): Promise<AgyAcpTurnResult> {
-    const init = await rpc('initialize', { protocolVersion: 1, clientInfo: { name: 'dsh-octopus', version: '1.0.0' },
+    const init = await rpc('initialize', { protocolVersion: 1, clientInfo: { name: 'dsh-octopus', version: '1.1.0' },
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
     const caps = record(init.agentCapabilities);
     const mcpHttp = record(caps.mcpCapabilities).http === true;
