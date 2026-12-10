@@ -1,4 +1,5 @@
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
+import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
   formatRunDuration,
@@ -332,14 +333,17 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
   const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
   const runningCall = phase === 'preparing' || phase === 'start';
-  const liveRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
-  const effectiveRunId = resultRunId ?? liveRun?.runId;
+  const latestRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
+  const effectiveRunId = resultRunId ?? latestRun?.runId;
 
   const status = typeof data?.status === 'string' ? data.status : undefined;
-  const isBackground = status === 'background' || (status !== 'completed' && args.run_in_background !== false);
+  const isBackground = status === 'background' || (!status && args.run_in_background !== false);
   const turn = typeof data?.turn === 'number' ? data.turn : status === 'background' && data?.jobId ? 1 : undefined;
-  const supersededTurn = turn !== undefined && typeof liveRun?.turns === 'number' && liveRun.turns > turn;
-  const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase) && !supersededTurn);
+  const supersededTurn = !runningCall && typeof latestRun?.turns === 'number' && latestRun.turns > (turn ?? 1);
+  // The snapshot belongs to the latest turn. Never borrow its account, receipt,
+  // actions or permissions for an older card when the same run was resumed.
+  const liveRun = supersededTurn ? undefined : latestRun;
+  const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase));
 
   const agentId = (typeof data?.agent === 'string' && isLocalAgentId(data.agent) ? data.agent : undefined)
     ?? liveRun?.agent
@@ -358,9 +362,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     ?? (typeof args.category === 'string' ? args.category : undefined);
   const worktree = liveRun?.worktree ?? (data?.worktree as LocalAgentRunSnapshot['worktree']);
   const hasWorktree = Boolean(worktree);
-  const readOnly = typeof data?.readOnly === 'boolean'
-    ? data.readOnly
-    : liveRun ? liveRun.readOnly : true;
+  const savedBoundary = (data?.evidence as { writeBoundary?: unknown } | undefined)?.writeBoundary;
+  const readOnly = typeof data?.readOnly === 'boolean' ? data.readOnly : liveRun?.readOnly ??
+    (savedBoundary === 'read-only' ? true : savedBoundary === 'workspace-write' || savedBoundary === 'worktree' ? false : undefined);
   const durationMs = typeof data?.durationMs === 'number'
     ? data.durationMs
     : (!supersededTurn ? liveRun?.durationMs : undefined);
@@ -380,18 +384,19 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const responseText = typeof data?.response === 'string' ? data.response : undefined;
   const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
 
-  const dotState = isError || (!supersededTurn && liveRun?.phase === 'failed')
-    ? 'error'
-    : (!supersededTurn && liveRun?.phase === 'killed')
-      ? 'warning'
-      : effectiveLive
-        ? 'ongoing'
-        : 'done';
+  const receipt = data?.receipt ?? liveRun?.receipt;
+  const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
+  const dotState = settledPhase === 'killed'
+    ? 'warning'
+    : isError || settledPhase === 'failed'
+      ? 'error'
+      : runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
 
   const summary = isError
-    ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
+    ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
     : description || (category ?? t('localAgentsPanelSectionTitle'));
   const trailingMeta = [
+    settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
     model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
     durationMs !== undefined ? formatRunDuration(durationMs) : (effectiveLive ? t('localAgentsPhaseRunning') : ''),
   ].filter(Boolean).join(' · ');
@@ -451,11 +456,11 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {[liveRun?.accountId ?? data?.accountId, liveRun?.evidence?.approvalPolicy ?? (data?.evidence as { approvalPolicy?: unknown })?.approvalPolicy,
               liveRun?.routeSummary ?? data?.routeSummary].map((item, i) => typeof item === 'string' && <span key={i}>{item}</span>)}
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
-            <span>
-              <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-              {hasWorktree ? t('localAgentsWorktreeTag') : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
-              {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
-            </span>
+             {(hasWorktree || readOnly !== undefined || isBackground) && <span>
+               <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
+               {hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
+               {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
+             </span>}
             {reviewVerdict && (
               <span>
                 <span className="dtr-tv-fact-k">{t('localAgentsFactReview')}</span>
@@ -476,11 +481,11 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ) : isBackground ? (
             <div className="dtr-tv-body" style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary, inherit)' }}>
               {supersededTurn ? (
-                <div>{t('localAgentsTurnFinishedHint', { turn })}</div>
+                 <div>{turn !== undefined ? t('localAgentsTurnFinishedHint', { turn }) : t('localAgentsViewSession')}</div>
               ) : liveRun && !isLocalAgentRunLive(liveRun.phase)
                 ? (liveRun.responsePreview
                   ? <SimpleMarkdown text={liveRun.responsePreview} onOpenFile={openFile} />
-                  : <div>{liveRun.phaseDetail ?? t('localAgentsPhaseCompleted')}</div>)
+                   : <div>{liveRun.phaseDetail ?? phaseLabel(liveRun.phase, t, receipt)}</div>)
                 : <div>{liveRun?.phaseDetail ?? t('localAgentsBackgroundHint')}</div>}
             </div>
           ) : runningCall ? (

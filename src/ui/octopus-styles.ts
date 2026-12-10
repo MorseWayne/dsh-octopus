@@ -462,20 +462,18 @@ export const workbenchStyles = `
   background: var(--oct-info);
 }
 .oct-group-status[data-status="live"],
-.oct-run-dot[data-phase="running"],
-.oct-run-dot[data-phase="reviewing"],
-.oct-run-dot[data-phase="selecting"] {
+.oct-run-dot[data-state="ongoing"] {
   background: var(--oct-info);
   animation: oct-pulse 2s ease-in-out infinite;
 }
 .oct-group-status[data-status="pending"],
-.oct-run-dot[data-phase="killed"] {
+.oct-run-dot[data-state="warning"] {
   background: var(--oct-warn);
 }
-.oct-run-dot[data-phase="completed"] {
+.oct-run-dot[data-state="done"] {
   background: var(--oct-success);
 }
-.oct-run-dot[data-phase="failed"] {
+.oct-run-dot[data-state="error"] {
   background: var(--oct-danger);
 }
 @keyframes oct-pulse {

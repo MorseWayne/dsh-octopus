@@ -115,6 +115,7 @@ try {
     'remote.settings',
     'resources',
     'sessionActivities',
+    'sessions',
     'sidebarRight',
     'sidebarRightTabs',
   ]);

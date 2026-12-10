@@ -9,7 +9,7 @@ import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { agyTranscript, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
+import { agyTranscript, isAgyTerminalCall, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
 import { parseAgyModelsOutput, parseAgyUsageOutput, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import { staticTerminalReply } from '../dsh/agy-terminal-permission.ts';
 import { cliProbe, envForLocalAgent } from './cli.ts';
@@ -92,6 +92,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
   });
   return {
     response: outcome.response,
+    ...(outcome.policyDenials ? { policyDenials: outcome.policyDenials } : {}),
     durationMs: outcome.durationMs,
     ...(outcome.threadId ? { threadId: outcome.threadId } : {}),
     ...(outcome.usage ? { usage: outcome.usage } : {}),
@@ -101,7 +102,10 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 }
 
 export function createLegacyAgyAdapter(): AgentAdapter {
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
+  // The POSIX ACP gate admits literal find/ls queries. It cannot promise arbitrary commands or recursive content search.
+  const listing = process.platform === 'win32' ? [] : ['requiresDirectoryListing'] as const;
+  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, workspaceOperations: { readOnly: listing, writable: listing },
+    supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
   return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
 }
 
@@ -142,7 +146,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
     get manifest() {
       if (!engine.active || !engine.accounts.getAccountStates().length) return cli.manifest;
       const confined = engine.canConfine();
-      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined };
+      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined,
+        workspaceOperations: confined ? manifest.workspaceOperations : { readOnly: [], writable: [] } };
     },
     hasConfiguration: () => !engine.active || engine.accounts.getAccountStates().length > 0,
     async probe(entry, options) {
@@ -204,7 +209,11 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
       const opts: DelegatedTurnOptions = {
         ...(request.images?.length ? { images: request.images } : {}),
-        onSessionReady: threadId => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId }),
+        onSessionReady: (threadId, version) => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId,
+          ...(typeof version === 'string' ? { agyCliVersion: version } : {}) }),
+        observeToolRequest: call => {
+          if (isAgyTerminalCall({ ...call })) request.onEvent?.({ kind: 'meta', summary: 'AGY requested terminal permission', agyTerminalRequested: true });
+        },
         timeoutMs: request.timeoutMs,
         validate() {
           check();
@@ -232,7 +241,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ? await delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
         : await delegation.runReadOnly(childRequest, opts);
       events.finishText();
-      return { response: receipt.text, durationMs: Date.now() - start, threadId: receipt.acpSessionId,
+      return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}), durationMs: Date.now() - start, threadId: receipt.acpSessionId,
         ...(receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
         continuationMode: request.resumeThreadId ? 'resumed_thread' : 'new_thread',
         ...(receipt.usage ? { usage: { ...receipt.usage } } : {}) };

@@ -15,6 +15,7 @@ import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewe
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
@@ -126,6 +127,7 @@ it('dispatches a mixed DSH/local rule through the declared local tool and return
   const model = 'gpt-6.2-sol';
   const discovery = new LocalAgentDiscovery({probeFn:async id=>({id,label:id,enabled:true,available:id==='codex',
     signedIn:true,command:'fixture',probedAt:1,models:id==='codex'?[{id:model,label:model,efforts:['low','high']}]:[]})});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
   const {h,invoke}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
     localAgentRunner:async req=>{ calls++;assert.equal(req.cliModel,model);return {durationMs:1,response:'done'}; }});
   t.after(()=>h.close());
@@ -951,6 +953,7 @@ for (const pin of ['auto','rule','call'] as const) it(`checks DSH tool capabilit
     accounts:[{accountId:'preferred',preferred:true,signedIn:true,models:[model],quotaState:'warning'},
       {accountId:'other',signedIn:true,models:[model],quotaState:'ok'}],
   })});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
   const calls:string[] = [];
   const {h,root,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,localAgentRunner:async req=>{
     calls.push(req.accountId!);
@@ -991,4 +994,42 @@ it('an incompatible effort profile cannot switch a selected DSH model to its bac
   assert.equal(refused.isError,true);
   assert.match(refused.error.message,/No compatible automatic effort.*gemini-4-neon/);
   assert.equal(h.created.length,1);
+});
+
+it('preserves required operations across smart preview and the admitted local tool call', async t => {
+  const modelFor = (id:string) => id === 'agy' ? 'gemini-4-neon' : 'gpt-6.2-sol';
+  const discovery = new LocalAgentDiscovery({probeFn:async id => ({id,label:id,enabled:true,available:true,signedIn:true,
+    command:'fixture',probedAt:1,models:[{id:modelFor(id),label:id,efforts:['high']}]})});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
+  const {h,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
+    localAgentRunner:async () => ({durationMs:1,response:'inspected'})});
+  t.after(()=>h.close());
+  let submitted: unknown;
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (exec.name === 'local_agent_delegate') submitted = exec.arguments;
+    return next();
+  });
+  const agy = {channel:'local',agent:'agy',model:modelFor('agy')} as const;
+  const constraints = {requiresShell:true,requiresDirectoryListing:true,requiresWorkspaceSearch:true};
+  const routing = {...config,localAgents:{...createDefaultLocalAgentsConfig(),writePolicy:'read-only' as const}};
+  h.updatePolicy({routing:{...routing,scenarioRoutes:{'frontend-visual':{primary:agy,fallback:{channel:'dsh',...chosen}}}}});
+  const denied = await invoke(SMART_TOOL,{...task,constraints});
+  assert.equal(denied.isError,true);
+  assert.match(denied.error.message,/requiresShell/);
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  assert.equal(submitted,undefined);
+  assert.equal(h.created.length,1);
+
+  h.updatePolicy({routing:{...routing,scenarioRoutes:{'frontend-visual':{primary:agy,
+    fallback:{channel:'local',agent:'codex',model:modelFor('codex')}}}}});
+  const result = await invoke(SMART_TOOL,{...task,constraints,requireTaskReport:true});
+  assert.equal(result.isError,false,JSON.stringify(result));
+  assert.equal(result.value.explanation.chosen.agent,'codex');
+  assert.deepEqual((submitted as {constraints:unknown}).constraints,{...constraints,requiresImage:false});
+  assert.equal((submitted as {require_task_report?:boolean}).require_task_report,true);
+  const tracker = runtime.localAgents.tracker;
+  if (!tracker.turnResult(result.value.runId,1)) await new Promise<void>(resolve=>{
+    const off=tracker.subscribe(()=>{if (tracker.turnResult(result.value.runId,1)) {off();resolve();}});
+  });
+  assert.equal(tracker.turnResult(result.value.runId,1)?.receipt?.delivery, 'missing');
 });

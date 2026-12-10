@@ -16,7 +16,7 @@ test('route one attributed background result to a live owner without turning it 
       notices.push(mode);
       assert.equal(message.source.kind, 'team-router-local-result');
       assert.equal(tracker.turnResult(runId, 1)?.response, 'answer', 'result is available before notification');
-      assert.deepEqual(JSON.parse((message.content[0] as {text: string}).text), { type: 'result', runId, turn: 1, status: 'completed', body: 'answer' });
+      assert.deepEqual(JSON.parse((message.content[0] as {text: string}).text), { type: 'result', runId, turn: 1, status: 'completed', receipt: { source: 'worker', delivery: 'answer', acceptance: 'not_requested', sideEffects: 'unknown' }, body: 'answer' });
     };
     const owner = { id: 'lead', status, followup: (m: UserMessage) => record('wake', m), inject: (m: UserMessage) => record('queue', m) } as unknown as Agent;
     const driver = new LocalAgentTurnDriver(tracker, a => a === owner, { wakeOnResult }, assert.fail);

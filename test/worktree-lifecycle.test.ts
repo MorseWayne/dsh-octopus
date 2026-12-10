@@ -416,6 +416,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     id, label: id, enabled: true, available: true, command: id, probedAt: 1,
     models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
   }) });
+  await discovery.probeAll(cfg.localAgents);
   const turns: Array<{ prompt: string; cwd: string; thread?: string }> = [];
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
     localAgentDiscovery: discovery,
@@ -879,4 +880,18 @@ test('local_agent_worktree host tool supports merge, conflict feedback, mark_mer
     h.tool(owner, 'local_agent_worktree', { run_id: liveRunId, action: 'reconcile' }),
     PreparationRefused,
   );
+});
+
+test('maintenance retains the checkout for an incomplete writable turn until explicit cleanup', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const wt = await createLocalAgentWorktree(repo, 'missing-report', baseDir);
+  const tools = makeTools(stateDir);
+  const id = tools.tracker.start({ ...baseRunInput, agent: 'agy', worktree: wt, requireTaskReport: true });
+  tools.tracker.finish(id, { phase: 'completed', response: 'I will inspect it.' });
+  assert.equal(tools.tracker.get(id)?.receipt?.acceptance, 'incomplete');
+  await tools.runScheduledWorktreeMaintenance();
+  assert.equal(tools.tracker.get(id)?.worktree?.status, 'active');
+  assert.ok(existsSync(wt.path));
+  assert.ok((await tools.reconcileSingleRun(id, { autoClean: true })).ok);
+  assert.equal(existsSync(wt.path), false);
 });

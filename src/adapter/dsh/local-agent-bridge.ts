@@ -637,6 +637,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
     serverName,
     url,
     toolNames: listed.map(tool => tool.name),
+    lazyToolNames: [...lazy.keys()],
     listedToolsCount: listed.length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,
@@ -664,7 +665,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
     buildCapabilityPromptSupplement(): string {
       return [
         `DSH capabilities on ${configuredName}: ${listed.map(tool => tool.name).join(', ') || 'none'}.`,
-        ...(mnemon.some(hasTool) ? ['Use Mnemon for read-only memory search.'] : []),
+        ...(hasTool('mnemon_recall') || hasTool('mnemon_document_search') ? ['Use Mnemon for read-only memory search.'] : []),
         ...(hasTool('skill') ? ['Load DSH skills on demand with skill.', ...skills] : []),
         ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools.`] : []),
         'Memory access is READ-ONLY. If you discover durable new project conventions, architectural invariants, or verified root-cause lessons, append a concise section at the very end for the main DSH assistant to review and persist:',

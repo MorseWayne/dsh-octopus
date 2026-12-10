@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,6 +6,10 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { LocalAgentRunTracker, localAgentCancelRoute, localAgentStreamRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
 
+const missing = { source: 'worker', delivery: 'missing', acceptance: 'not_requested', sideEffects: 'unknown' };
+const answer = { ...missing, delivery: 'answer' };
+const failed = { ...missing, source: 'host' };
+const interrupted = { ...missing, source: 'host_restart' };
 const task = { category: 'scout', description: 'test', background: true, readOnly: true, sessionId: 'owner' };
 
 function fixture(t: TestContext) {
@@ -20,7 +25,7 @@ test('only the first terminal outcome for the expected live turn has any side ef
   let events = 0;
   tracker.subscribe(() => { events++; });
   const result = tracker.finish(runId, { phase: 'completed', response: '' }, 1);
-  assert.deepEqual(result, { runId, turn: 1, status: 'completed', response: '' });
+  assert.deepEqual(result, { runId, turn: 1, status: 'completed', receipt: missing, response: '' });
   result!.response = 'caller mutation';
   assert.equal(tracker.turnResult(runId, 1)?.response, '');
   const count = events;
@@ -39,7 +44,7 @@ test('only the first terminal outcome for the expected live turn has any side ef
   assert.equal(events, resumedCount);
   assert.deepEqual(tracker.get(runId), resumed);
   assert.deepEqual(tracker.finish(runId, { phase: 'failed', error: 'second failed' }, 2),
-    { runId, turn: 2, status: 'failed', error: 'second failed' });
+    { runId, turn: 2, status: 'failed', receipt: failed, error: 'second failed' });
 });
 
 test('full Unicode/CRLF answer survives restart without inflating UI/SSE or rewriting old turn files', async t => {
@@ -72,8 +77,8 @@ test('full Unicode/CRLF answer survives restart without inflating UI/SSE or rewr
   tracker.flushToDisk();
   assert.equal(statSync(sidecar).mtimeMs, 1_000_000);
   const fresh = new LocalAgentRunTracker({ storagePath });
-  assert.deepEqual(fresh.turnResult(runId, 1), { runId, turn: 1, status: 'completed', response });
-  assert.deepEqual(fresh.turnResult(runId, 2), { runId, turn: 2, status: 'failed', error });
+  assert.deepEqual(fresh.turnResult(runId, 1), { runId, turn: 1, status: 'completed', receipt: answer, response });
+  assert.deepEqual(fresh.turnResult(runId, 2), { runId, turn: 2, status: 'failed', receipt: failed, error });
 });
 
 test('interrupted resumes reconcile once without ever attributing an old answer to the interrupted turn', t => {
@@ -85,7 +90,7 @@ test('interrupted resumes reconcile once without ever attributing an old answer 
     const fresh = new LocalAgentRunTracker({ storagePath });
     assert.equal(fresh.get(runId)?.response, undefined);
     assert.equal(fresh.turnResult(runId, 1)?.response, 'old');
-    assert.deepEqual(fresh.turnResult(runId, 2), { runId, turn: 2, status: 'killed', error: 'Interrupted by DSH restart' });
+    assert.deepEqual(fresh.turnResult(runId, 2), { runId, turn: 2, status: 'killed', receipt: interrupted, error: 'Interrupted by DSH restart' });
     assert.equal(fresh.get(runId)?.transcript?.filter(x => x.kind === 'status' && x.title.includes('restart')).length, 1);
   }
 });
@@ -116,7 +121,7 @@ test('v1 UI data stays browsable, but is never presented as an exact result', t 
   assert.equal(fresh.turnResult('legacy-done', 3), undefined);
   assert.equal(fresh.turnResult('legacy-active', 2), undefined);
   assert.deepEqual(fresh.turnResult('legacy-active', 3),
-    { runId: 'legacy-active', turn: 3, status: 'killed', error: 'Interrupted by DSH restart' });
+    { runId: 'legacy-active', turn: 3, status: 'killed', receipt: interrupted, error: 'Interrupted by DSH restart' });
   assert.equal(fresh.prepareResume('legacy-done', 'new')?.turn, 4);
   assert.equal(fresh.finish('legacy-done', { phase: 'completed', response: 'new exact answer' }, 4)?.response, 'new exact answer');
 });
@@ -132,6 +137,7 @@ test('disk write/read failures are explicit; memory preserves the full answer un
   const fresh = new LocalAgentRunTracker({ storagePath });
   assert.equal(fresh.turnResult(runId, 1)?.response, undefined);
   assert.equal(fresh.turnResult(runId, 1)?.persistenceWarning, result!.persistenceWarning);
+  assert.deepEqual(fresh.turnResult(runId, 1)?.receipt, result!.receipt);
   rmSync(dir);
   fresh.prepareResume(runId, 'retry');
   fresh.finish(runId, { phase: 'completed', response: 'second answer' });
@@ -224,6 +230,50 @@ test('a reentrant cancel observer cannot redirect cancellation to the replacemen
     tracker.setCancel(runId, () => stopped.push(2));
   });
   assert.equal(tracker.cancel(runId, 'stop first', 1), 'requested');
+  assert.equal(tracker.turnResult(runId, 1)?.status, 'killed');
+  assert.equal(tracker.turnResult(runId, 1)?.receipt?.source, 'host_cancel');
   assert.deepEqual(stopped, [1]);
   assert.equal(tracker.get(runId)?.phase, 'running');
+});
+
+test('reports distinguish worker claims, missing checks and observed worktree paths', () => {
+  const tracker = new LocalAgentRunTracker();
+  for (const [change, expected, acceptance] of [
+    [{}, 'report', 'pending_review'],
+    [{ evidence: [] }, 'invalid_report', 'incomplete'],
+    [{ changedFiles: ['invented.txt'] }, 'invalid_report', 'incomplete'],
+    [{ outcome: 'blocked', gaps: ['Build unavailable'] }, 'report', 'incomplete'],
+    [{ outcome: 'partial' }, 'invalid_report', 'incomplete'],
+    [{ turn: 2 }, 'invalid_report', 'incomplete'],
+    [{ acceptance: 'accepted' }, 'invalid_report', 'incomplete'],
+  ] as const) {
+    const runId = tracker.start({ ...task, requireTaskReport: true });
+    tracker.updateMeta(runId, { evidence: { writeBoundary: 'worktree', approvalPolicy: 'auto', changedFiles: ['a.txt'] } });
+    const report = { runId, turn: 1, outcome: 'completed', summary: 'Updated a.txt', changedFiles: ['a.txt'],
+      evidence: ['Worker says check passed'], gaps: [], ...change };
+    const response = '```task-report\n' + JSON.stringify(report) + '\n```';
+    const result = tracker.finish(runId, { phase: 'completed', response }, 1)!;
+    assert.equal(result.receipt?.delivery, expected);
+    assert.equal(result.receipt?.acceptance, acceptance);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.response, response);
+  }
+});
+
+test('a checkpointed cancellation wins over a late committed answer during restart', t => {
+  const { tracker, storagePath } = fixture(t);
+  const runId = tracker.start({ ...task, readOnly: false, requireTaskReport: true });
+  tracker.setCancel(runId, () => {});
+  tracker.cancel(runId, 'stop', 1);
+  const dir = join(storagePath + '.turns', createHash('sha256').update(runId).digest('hex'));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, '1.json'), JSON.stringify({ runId, turn: 1, status: 'completed', response: 'late success' }));
+  for (let i = 0; i < 2; i++) {
+    const restored = new LocalAgentRunTracker({ storagePath });
+    const result = restored.turnResult(runId, 1);
+    assert.equal(result?.status, 'killed');
+    assert.equal(result.receipt?.source, 'host_cancel');
+    assert.equal(result.response, undefined);
+    assert.equal(restored.get(runId)?.responsePreview, undefined);
+  }
 });

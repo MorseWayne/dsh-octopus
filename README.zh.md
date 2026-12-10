@@ -120,6 +120,8 @@ DSH Octopus 提供**每轮按需鉴权的宿主能力桥**：你在 DSH 里配�
 - **`smart_subagent`**：面向 DSH 原生子助手与 Agent Teams 的证据驱动智能选模，支持可选独立裁判把关。
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**：查询实时目录与额度、读取结果或终止运行中的后台任务。
 
+本地助手停止不等于任务通过验收。见[如何读每轮交付回执、处理写入中断，以及比较 AGY 只读交付率](docs/local-agent-delivery.zh.md)。
+
 ---
 
 ## 🚀 3 分钟快速上手

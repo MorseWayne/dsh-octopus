@@ -1,0 +1,65 @@
+// Operations are requirements on a turn. They never select a broader write or approval policy.
+export const operationParameters = {
+  requiresShell: { type: 'boolean', description: 'Shell execution is essential. Commands remain subject to the turn policy.' },
+  requiresDirectoryListing: { type: 'boolean', description: 'The child must enumerate workspace paths. Omit when the brief supplies the file paths.' },
+  requiresWorkspaceSearch: { type: 'boolean', description: 'The child must search across workspace files. Omit when supplied files or excerpts suffice.' },
+} as const;
+
+export type WorkspaceRequirement = keyof typeof operationParameters;
+export type WorkspaceRequirements = Partial<Record<WorkspaceRequirement, boolean | undefined>>;
+export type WorkspaceOperations = {
+  readOnly: readonly WorkspaceRequirement[];
+  writable: readonly WorkspaceRequirement[];
+};
+
+export const shellWorkspaceOperations = ['requiresShell', 'requiresDirectoryListing', 'requiresWorkspaceSearch'] as const;
+
+export function requiredOperations(req?: WorkspaceRequirements) {
+  return shellWorkspaceOperations.filter(key => req?.[key] === true);
+}
+
+export function workspaceRequirements(req: WorkspaceRequirements): WorkspaceRequirements {
+  return Object.fromEntries(requiredOperations(req).map(key => [key, true]));
+}
+
+export function availableOperations(agent: string, operations: WorkspaceOperations | undefined, readOnly: boolean, fileOnly: boolean): readonly WorkspaceRequirement[] {
+  // AGY's verified listing/search alternatives in these manifests use the terminal.
+  if (agent === 'agy' && fileOnly) return [];
+  return operations?.[readOnly ? 'readOnly' : 'writable'] ?? [];
+}
+
+export function unavailableOperations(
+  agent: string, operations: WorkspaceOperations | undefined, readOnly: boolean, fileOnly: boolean,
+  requirements?: WorkspaceRequirements,
+): string | undefined {
+  const available = availableOperations(agent, operations, readOnly, fileOnly);
+  const missing = requiredOperations(requirements).filter(key => !available.includes(key));
+  if (!missing.length) return;
+  return `${agent} has no verified path for ${missing.join(', ')} in this ${readOnly ? 'read-only' : 'writable'} turn. Supply known workspace file paths or excerpts if sufficient, or select an executor supporting the required operation.`;
+}
+
+export const agyDispatchGuidance = 'For read-only AGY, supply known workspace file paths. Declare required shell, directory listing or workspace search in constraints.';
+
+export function agyReadOnlyGuidance(cwd: string, literalListing: boolean, bridge?: { toolNames: readonly string[]; lazyToolNames: readonly string[] }): string {
+  const alternatives = [
+    ['mnemon_document_search', 'search project documents'],
+    ['mnemon_recall', 'look up prior project decisions'],
+    ['read_image', 'inspect a known image'],
+    ['web_fetch', 'read a known URL'],
+    ['skill', 'load a named skill'],
+  ] as const;
+  const available = alternatives.flatMap(([name, purpose]) => {
+    if (bridge?.toolNames.includes(name)) return [`${name} to ${purpose}`];
+    if (bridge?.lazyToolNames.includes(name)) return [`${name} via dsh_discover_tools/dsh_call_tool to ${purpose}`];
+    return [];
+  });
+  return [
+    `Use the native file reader exposed in this session (read_file with Path or view_file with AbsolutePath). Supply a concrete absolute path inside ${JSON.stringify(cwd)}.`,
+    literalListing
+      ? 'For workspace paths use a literal query such as find . -maxdepth 2 -type f. General shell execution is unavailable.'
+      : 'General shell execution is unavailable. Use native listing or search only if the session exposes it.',
+    ...(!bridge ? ['No DSH tools are attached to this turn.'] : []),
+    ...(available.length ? ['Attached alternatives: ' + available.join(', ') + '.'] : []),
+    'If discovery is unavailable, report the missing operation and ask the parent for paths or excerpts. Identify any files you could not inspect.',
+  ].join(' ');
+}

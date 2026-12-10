@@ -550,20 +550,21 @@ createInterface({ input: process.stdin }).on('line', async line => {
     writeFileSync(join(dir, 'sample.ts'), '');
     const command = join(dir, 'mock-agy.cjs');
     writeFileSync(command, `#!/usr/bin/env node
-const rl = require('node:readline').createInterface({input: process.stdin});
-const send = o => console.log(JSON.stringify({jsonrpc:'2.0', ...o}));
+const { createReadStream, writeSync } = require('node:fs');
+const rl = require('node:readline').createInterface({input: createReadStream(null, {fd: 0, autoClose: false})});
+const send = o => writeSync(1, JSON.stringify({jsonrpc:'2.0', ...o}) + '\\n');
 const sid = 'fixture'; let prompt;
 const ask = (id, cmd) => send({id, method:'session/request_permission',params:{sessionId:sid,
   toolCall:{kind:'execute',name:'run_command',toolCallId:String(id),title:'synthetic private title',rawInput:{CommandLine:cmd,Cwd:process.cwd(),Blocking:true,WaitMsBeforeAsync:0,explanation:'synthetic private purpose'}},
   options:[{kind:'allow_once',optionId:'yes'},{kind:'reject_once',optionId:'no'}]}});
 const update = u => send({method:'session/update',params:{sessionId:sid,update:u}});
 rl.on('line', line => {const m=JSON.parse(line);
-  if(m.method==='initialize') send({id:m.id,result:{}});
+  if(m.method==='initialize') send({id:m.id,result:{agentInfo:{name:'agy',version:'1.9.8'}}});
   if(m.method==='session/new') send({id:m.id,result:{sessionId:sid}});
   if(m.method==='session/prompt') {prompt=m.id;ask('query',${JSON.stringify(workspaceQuery)});}
   if(m.id==='query') {
     if(m.result.outcome.optionId!=='yes') process.exit(81);
-    const out=require('node:child_process').execFileSync('/bin/sh',['-c',${JSON.stringify(workspaceQuery)}],{encoding:'utf8'});
+    const out=require('node:child_process').execFileSync('/bin/sh',['-c',${JSON.stringify(workspaceQuery)}],{encoding:'utf8',stdio:['ignore','pipe','pipe']});
     if(out.trim()!=='./sample.ts') process.exit(82);
     update({sessionUpdate:'tool_call_update',toolCallId:'query',status:'completed',rawOutput:out});
     update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'prior synthetic draft'}});
@@ -595,11 +596,87 @@ rl.on('line', line => {const m=JSON.parse(line);
     const message = await notice.promise;
     const receipt = JSON.parse(message.content[0]!.text);
     assert.equal(receipt.status, 'failed');
+    assert.equal(receipt.receipt.source, 'host_policy', receipt.body);
+    assert.equal(receipt.receipt.delivery, 'missing');
+    assert.equal(receipt.receipt.acceptance, write ? 'incomplete' : 'not_requested');
+    assert.deepEqual(tracker.turnResult(bg.runId, 1)?.receipt, receipt.receipt);
     assert.match(receipt.body, /denied 4 AGY terminal request\(s\); #2 \(generic\): unsupported command, pipeline or arguments; #3 \(cat\): path outside permitted workspace boundary; #4 \(find\): unsupported command, pipeline or arguments; #5 \(npm\):/);
     assert.match(receipt.body, write ? /executor confinement unverified/ : /validation script not permitted in read-only turn/);
     assert.match(receipt.body, /not a user refusal.*1 completed, 1 failed, 0 unfinished.*not verified.*No automatic retry/s);
     assert.doesNotMatch(receipt.body, /sample\.ts|synthetic|npm test|privatefile|privateprogram|fixturesecret|sort -o|prior .*draft/i);
     assert.equal(tracker.turnResult(bg.runId, 1)?.error, receipt.body);
+    const probe = tracker.turnResult(bg.runId, 1)?.evidence?.agyReadOnlyProbe;
+    if (!write) assert.deepEqual(probe, { cliVersion:'1.9.8', observedTerminalRequest: true });
     assert.equal(notices, 1);
   });
+});
+
+test('explicit reports stay bound to an admitted turn across delivery, resume and replay', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-reports-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const notice = Promise.withResolvers<Record<string, unknown>>();
+  const owner = { id: 'lead', status: 'idle', session: { header: { cwd: dir } },
+    followup: (m: { content: { text: string }[] }) => notice.resolve(JSON.parse(m.content[0]!.text)) };
+  const { ctx, getRegisteredTool } = makeRichFakeContext(owner);
+  const config = createDefaultRoutingConfig();
+  config.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'read-only' };
+  const discovery = new LocalAgentDiscovery({ probeFn: async id => ({ id, label: id, enabled: true, available: true,
+    command: id, models: [{ id: 'model', label: 'fixture', efforts: [] }], probedAt: 1 }) });
+  const storagePath = join(dir, 'runs.json');
+  const tracker = new LocalAgentRunTracker({ storagePath });
+  let executions = 0;
+  let previous = '';
+  let replayEvent: (() => void) | undefined;
+  const tools = new LocalAgentTools(ctx, { config: () => config, root: () => true }, {
+    discovery, tracker, runner: async request => {
+      executions++;
+      const identity = /"runId":"([^"]+)","turn":(\d+)/.exec(request.prompt);
+      if (executions === 1) replayEvent = () => request.onEvent?.({ kind: 'meta', summary: 'late event', threadId: 'stale' });
+      if (executions === 2) {
+        tracker.enqueuePrompt(identity![1]!, { prompt: 'queued work' });
+        replayEvent?.();
+        assert.equal(tracker.get(identity![1]!)?.threadId, 'thread');
+      }
+      const report = identity && { runId: identity[1], turn: Number(identity[2]), outcome: 'completed',
+        summary: 'Located the entry point', evidence: ['Inspected dispatch.ts'], changedFiles: [], gaps: [] };
+      const response = executions === 2 ? previous : report ? '```task-report\n' + JSON.stringify(report) + '\n```' : 'ordinary answer';
+      previous = response;
+      return { response, durationMs: 1, threadId: 'thread' };
+    },
+  });
+  tools.install();
+  tools.refresh(owner as never);
+  t.after(() => tools.stopMaintenanceTimers());
+  const delegate = getRegisteredTool(LOCAL_AGENT_DELEGATE_TOOL);
+  const invoke = (callId: string, more: object) => delegate.execute({
+    category: 'scout', prompt: 'Locate the entry point', description: 'entry point', agent: 'codex',
+    require_task_report: true, run_in_background: false, ...more,
+  }, { agent: owner, callId, signal: AbortSignal.timeout(5000) }) as Promise<import('../src/core/local-agent-runs.ts').LocalAgentRunSnapshot>;
+  const first = await invoke('first-report', {});
+  assert.equal(first.receipt?.delivery, 'report');
+  assert.equal(first.receipt.acceptance, 'pending_review');
+  assert.equal(first.taskReport?.runId, first.runId);
+  assert.equal(first.taskReport.turn, 1);
+  await invoke('second-report', { resume_run_id: first.runId, run_in_background: true });
+  const second = await notice.promise;
+  await t.waitFor(() => assert.ok(tracker.get(first.runId)?.queuePaused));
+  assert.equal(tracker.get(first.runId)?.queuedPrompts?.length, 1);
+  const result = await getRegisteredTool('local_agent_result').execute({ run_id: first.runId, turn: 2 },
+    { agent: owner, callId: 'read', signal: AbortSignal.timeout(5000) }) as typeof first;
+  assert.equal(result.receipt?.delivery, 'invalid_report');
+  assert.equal(result.receipt.acceptance, 'incomplete');
+  assert.deepEqual(result.receipt, second.receipt);
+  assert.deepEqual(result.receipt, tracker.get(first.runId)?.receipt);
+  const reopened = new LocalAgentRunTracker({ storagePath });
+  assert.deepEqual(first.receipt, reopened.turnResult(first.runId, 1)?.receipt);
+  assert.deepEqual(result.receipt, reopened.turnResult(first.runId, 2)?.receipt);
+  assert.deepEqual((await invoke('first-report', {})).receipt, first.receipt);
+  assert.deepEqual((await invoke('second-report', { resume_run_id: first.runId })).receipt, result.receipt);
+  assert.equal(executions, 2);
+  assert.deepEqual(reopened.admittedCall(owner.id, 'second-report'), { runId: first.runId, turn: 2 });
+  const ordinary = await invoke('ordinary-answer', { resume_run_id: first.runId, require_task_report: false });
+  assert.equal(ordinary.response, 'ordinary answer');
+  assert.equal(ordinary.receipt?.acceptance, 'not_requested');
+  assert.deepEqual(new LocalAgentRunTracker({ storagePath }).admittedCall(owner.id, 'second-report'),
+    { runId: first.runId, turn: 2 });
 });

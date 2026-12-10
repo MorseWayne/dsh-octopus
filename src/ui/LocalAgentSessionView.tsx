@@ -1,7 +1,7 @@
 import { ConflictFiles, WorktreeMergeNotice } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
-import { executionLabel, phaseLabel } from './octopus-labels.ts';
+import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import type { DelegatedApprovalPolicy } from '../core/agent-adapter.ts';
 import * as React from 'react';
@@ -718,13 +718,6 @@ const SESSION_VIEW_STYLES = `
 }
 `;
 
-function dotStateForRun(phase?: LocalAgentRunSnapshot['phase']): 'ongoing' | 'done' | 'error' | 'warning' {
-  if (!phase || isLocalAgentRunLive(phase)) return 'ongoing';
-  if (phase === 'completed') return 'done';
-  if (phase === 'killed') return 'warning';
-  return 'error';
-}
-
 function SendArrow() {
   return <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>;
 }
@@ -830,7 +823,7 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
     || (run?.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   return (
     <span className="dtr-sv-tabtitle">
-      <span className="dtr-sv-dot" data-state={dotStateForRun(run?.phase)} />
+      <span className="dtr-sv-dot" data-state={runDotState(run?.phase, run?.receipt)} />
       <span className="dtr-sv-tabtitle-text">{label}</span>
     </span>
   );
@@ -2246,7 +2239,7 @@ export function LocalAgentSessionInner({
 
       <div className="dtr-sv-header">
         <div className="dtr-sv-top">
-          <StateDot state={dotStateForRun(run.phase)} />
+          <StateDot state={runDotState(run.phase, run.receipt)} />
           <span className="dtr-sv-title" title={run.description}>{run.description}</span>
           <div className="dtr-sv-actions">
             {!live && readyHandoffAgents.length > 0 && (
@@ -2281,7 +2274,7 @@ export function LocalAgentSessionInner({
               {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}
             </button>}
             <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray oct-session-meta">
-              <p>{[phaseLabel(run.phase, t), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
+              <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
               {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
               {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
@@ -2703,6 +2696,7 @@ export function LocalAgentSessionInner({
           <span>
             {live
               ? t('localAgentsFooterRunning', { agent: agentName })
+              : run.receipt ? `${phaseLabel(run.phase, t, run.receipt)} · ${formatRunDuration(elapsedMs)}`
               : run.phase === 'completed'
                 ? t('localAgentsFooterCompleted', { duration: formatRunDuration(elapsedMs) })
                 : run.phase === 'killed'

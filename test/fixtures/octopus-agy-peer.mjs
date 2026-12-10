@@ -55,6 +55,21 @@ function checkNext() {
     send({ method: 'session/request_permission', id: 'check-' + pending.outcomes.length, params: { sessionId: sid,
       toolCall: { sessionUpdate: 'tool_call', toolCallId: 'probe', name, kind, rawInput: typeof input === 'string' ? { AbsolutePath: input } : input },
       options: [{ kind: 'allow_once', optionId: 'yes', name: 'Allow' }] } });
+  } else if (pending.receiptCase) {
+    const mode = pending.receiptCase;
+    if (mode === 'report') {
+      const { runId, turn } = pending.identity;
+      const report = { runId, turn, outcome: 'completed', summary: 'Checked the earlier change',
+        evidence: ['Read one: ' + readFileSync(join(process.cwd(), 'one'), 'utf8')], changedFiles: ['one'], gaps: [] };
+      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '```task-report\n' + JSON.stringify(report) + '\n```' } } } });
+    } else if (mode === 'valid' || mode === 'intro') {
+      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: mode === 'valid' ? 'Two files match.' : "I'll check the files." } } } });
+    }
+    if (mode === 'rpc') send({ id: pending.id, error: { code: -32603, message: 'Upstream unavailable' } });
+    else send({ id: pending.id, result: { stopReason: mode === 'cancel' ? 'cancelled' : 'end_turn' } });
+    pending = undefined;
   } else {
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: pending.outcomes.join(',') } } } });
@@ -100,6 +115,17 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     }
   } else if (method === 'session/prompt') {
     assert.equal(params.sessionId, sid);
+    const receiptCase = /receipt-case (valid|report|intro|empty|rpc|cancel)/.exec(params.prompt[0].text);
+    if (receiptCase) {
+      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'I will inspect the files.' } } } });
+      const identity = receiptCase[1] === 'report' ? JSON.parse(/```task-report\n([^\n]+)\n```/.exec(params.prompt[0].text)[1]) : undefined;
+      pending = { id, identity, receiptCase: receiptCase[1], outcomes: [], checks: [
+        ['run_command', 'execute', { CommandLine: 'git push origin main', Cwd: process.cwd() }],
+      ] };
+      checkNext();
+      continue;
+    }
     const phase3 = /^phase3 (first|next|kernel) (.+)$/m.exec(params.prompt[0].text);
     if (phase3) {
       assert.ok(confinedWrite);

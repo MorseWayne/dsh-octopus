@@ -1,3 +1,4 @@
+import { LocalTurnFailure, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -31,6 +32,9 @@ export interface LocalTurnActivity {
 
 export interface CompletedLocalTurn extends Record<string, unknown> {
   status: 'completed'; runId: string; turn: number; response: string; durationMs: number;
+  receipt?: LocalTurnReceipt;
+  taskReport?: LocalTaskReport;
+  policyDenials?: number;
   threadId?: string; usage?: Record<string, unknown>;
 }
 
@@ -98,6 +102,8 @@ export class LocalAgentTurnDriver {
   }
 
   launch(owner: Agent | undefined, runId: string, turn: number, notify: boolean, work: (signal: AbortSignal) => Promise<CompletedLocalTurn>, foreground?: AbortSignal) {
+    if (!this.tracker.isLiveTurn(runId, turn) || this.active.has(runId))
+      throw new PreparationRefused('Local turn is stale or already launched');
     const abort = new AbortController();
     const onForegroundAbort = () => abort.abort(foreground?.reason ?? new Error('Foreground caller cancelled'));
     if (foreground) {
@@ -138,10 +144,18 @@ export class LocalAgentTurnDriver {
         this.clearStallTimer(entry);
         const cause = abort.signal.aborted ? abort.signal.reason : err;
         const message = cause instanceof Error ? cause.message : String(cause);
+        const source = abort.signal.aborted ? 'host_cancel' : err instanceof LocalTurnFailure ? err.source : 'host';
         const saved = this.tracker.finish(runId, {
-          phase: abort.signal.aborted ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 140),
+          source, ...(err instanceof LocalTurnFailure ? { policyDenials: err.policyDenials } : {}),
+          phase: source === 'host_cancel' || source === 'peer_cancel' ? 'killed' : 'failed', error: message, phaseDetail: truncateRunText(message, 140),
         }, turn);
         if (entry.notify && saved) this.deliver(entry, saved);
+        if (saved) {
+          const TerminalError = err instanceof PreparationRefused ? PreparationRefused : Error;
+          const terminal = new TerminalError(JSON.stringify(saved), { cause: err });
+          if (cause instanceof Error) terminal.name = cause.name;
+          throw terminal;
+        }
         throw err;
       }
       entry.settled = true;
@@ -149,10 +163,14 @@ export class LocalAgentTurnDriver {
       const saved = this.tracker.finish(runId, {
         phase: 'completed', phaseDetail: `Turn ${turn} completed in ${formatRunDuration(payload.durationMs)}`,
         durationMs: payload.durationMs, response: payload.response,
+        ...(payload.policyDenials ? { policyDenials: payload.policyDenials } : {}),
         ...(payload.threadId ? { threadId: payload.threadId } : {}), ...(payload.usage ? { usage: payload.usage } : {}),
       }, turn);
       if (entry.notify && saved) this.deliver(entry, saved);
-      if (saved?.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
+      if (!saved || saved.status !== 'completed') throw new Error(JSON.stringify(saved ?? { runId, turn, error: 'Stale completion' }));
+      if (saved.taskReport) payload.taskReport = saved.taskReport;
+      if (saved.receipt) payload.receipt = saved.receipt;
+      if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
       return payload;
     }).finally(() => {
       entry.settled = true;
@@ -347,9 +365,10 @@ export class LocalAgentTurnDriver {
     const { runId, turn, status, persistenceWarning } = result;
     const body = result.response ?? result.error ?? '';
     const inline = Buffer.byteLength(body, 'utf8') <= INLINE_BYTES;
-    const summary = `Local agent ${runId}, turn ${turn}: ${status}`;
+    const summary = `Local agent ${runId}, turn ${turn}: ${status}${result.receipt ? `, delivery ${result.receipt.delivery}, acceptance ${result.receipt.acceptance}` : ''}`;
     const message = createUserMessage({
       content: [{ type: 'text', text: JSON.stringify({ type: 'result', runId, turn, status,
+        ...(result.receipt ? { receipt: result.receipt } : {}),
         ...(inline ? { body } : { preview: truncateRunText(body, 400), readWith: { tool: 'local_agent_result', run_id: runId, turn } }),
         ...(persistenceWarning ? { persistenceWarning } : {}),
       }) }],

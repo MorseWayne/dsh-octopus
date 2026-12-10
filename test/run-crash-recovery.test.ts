@@ -15,6 +15,7 @@ import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { canResumeLocalAgentRun } from '../src/core/local-agent-runs.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { effectiveLocalAgentsConfig } from '../src/core/local-agents.ts';
 import type { LocalAgentExecutionRequest } from '../src/adapter/dsh/local-agent-executor.ts';
 
 async function settled(tracker: LocalAgentRunTracker, id: string, turn: number) {
@@ -31,6 +32,7 @@ for (const entry of ['ui', 'host']) test(entry + ' recovers in place and checkpo
     id, label: id, enabled: true, available: true, command: id, probedAt: 1,
     models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
   }) });
+  await discovery.probeAll(effectiveLocalAgentsConfig(cfg.localAgents));
   const ready = Promise.withResolvers<LocalAgentExecutionRequest>();
   const release = Promise.withResolvers<void>();
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, {

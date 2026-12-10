@@ -1,4 +1,6 @@
 /// <reference lib="es2024.promise" />
+import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
+import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../acp/protocol.ts'
@@ -81,7 +83,8 @@ import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalo
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {
   images?: LocalAgentImageAttachment[]
-  onSessionReady?: (sessionId: string) => void
+  onSessionReady?: (sessionId: string, cliVersion?: string) => void
+  observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
   timeoutMs?: number
   validate?(): void
   effort?: string
@@ -1574,6 +1577,9 @@ export class AcpSessionPool extends EventEmitter {
     const lease = this.accountProvider.leaseAccount
       ? await this.accountProvider.leaseAccount(accountId, model, signal)
       : await this.accountProvider.acquireQuotaLease(accountId, signal)
+    let text = ''
+    let denialOffset = 0
+    let policyDenials = 0
     let stage = 'account and egress checks'
     let sessionId: string | undefined
     let client: AcpClient | undefined
@@ -1596,6 +1602,7 @@ export class AcpSessionPool extends EventEmitter {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
+          if (stage === 'prompt execution') options.observeToolRequest?.(req.toolCall)
           if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
           if (!isSafeDelegatedRead(req, current)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
@@ -1605,7 +1612,16 @@ export class AcpSessionPool extends EventEmitter {
           return cancelled()
         }
       }
-      const launched = await this.newClient(accountId, validate(), lease.env, signal, permission, undefined, undefined, { bin, validate })
+      const observePermission = async (req: RequestPermissionParams) => {
+        const decision = await permission(req)
+        if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted &&
+            permissionWasDenied(decision.outcome, req.options ?? [])) {
+          policyDenials++
+          denialOffset = text.length
+        }
+        return decision
+      }
+      const launched = await this.newClient(accountId, validate(), lease.env, signal, observePermission, undefined, undefined, { bin, validate })
       client = launched.client
       closed = launched.closed
       if (options.images?.length && launched.initResult.agentCapabilities?.promptCapabilities?.image !== true)
@@ -1634,7 +1650,7 @@ export class AcpSessionPool extends EventEmitter {
       } else setup = await client.sessionNew(params)
       if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
       sessionId = setup.sessionId
-      options.onSessionReady?.(sessionId)
+      options.onSessionReady?.(sessionId, launched.initResult.agentInfo?.version)
       // Confirm a safe read-only mode ('default' or 'plan') before any prompt. If the peer started
       // in an auto-approving mode (e.g. 'auto' / 'accept-edits'), explicitly switch back to 'default'
       // (or 'plan') via ACP set_config_option and verify the returned configOptions confirm it.
@@ -1679,7 +1695,6 @@ export class AcpSessionPool extends EventEmitter {
         return current
       }
       actualCwd()
-      let text = ''
       client.onSessionUpdate(sessionId, update => {
         if (readOnly && update.sessionUpdate === 'config_option_update') {
           const opts = Array.isArray(update.configOptions) ? update.configOptions : []
@@ -1701,11 +1716,20 @@ export class AcpSessionPool extends EventEmitter {
       const cwd = actualCwd()
       const failure = watcher.check(result)
       this.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
-      if (failure) throw Object.assign(new Error(failure.code), { resetAt: failure.resetAt })
-      if (!['end_turn', 'stop'].includes(result.stopReason)) throw new Error('Incomplete delegated turn')
+      if (result.stopReason === 'cancelled' || result.stopReason === 'aborted')
+        throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
+      if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.code, policyDenials), { resetAt: failure.resetAt })
+      if (!['end_turn', 'stop'].includes(result.stopReason))
+        throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
+      const answer = text.slice(denialOffset)
+      if (isAgyProviderFailureNotice(answer))
+        throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
+      if (policyDenials && !hasPostDenialAnswer(answer))
+        throw new LocalTurnFailure('host_policy', 'Team Router denied an AGY tool request. No subsequent answer. Side effects unknown.', policyDenials)
+      if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
       this.reportAccountSuccess(lease.accountId, model)
       validate()
-      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(text), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(result.usage ? { usage: result.usage } : {}) }
+      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(answer), ...(policyDenials ? { policyDenials } : {}), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(result.usage ? { usage: result.usage } : {}) }
     } catch (err) {
       if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
         this.reportAccountFailure(accountId, model, err)
@@ -1715,6 +1739,8 @@ export class AcpSessionPool extends EventEmitter {
       const message = `Confined ACP delegation failed during ${stage}${detail ? `: ${detail}` : ''}`
       this.deps.log?.(message)
       if (err instanceof UnsupportedModelError) throw new UnsupportedModelError(err.accountId, err.model, message, stage)
+      if (err instanceof LocalTurnFailure) throw err
+      if (err instanceof AcpRpcError) throw new LocalTurnFailure('upstream', message, policyDenials)
       throw new Error(message)
     } finally {
       stop[Symbol.dispose]()

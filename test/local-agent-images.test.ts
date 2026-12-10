@@ -6,6 +6,7 @@ import { agyPromptInput } from '../src/adapter/dsh/local-agent-acp.ts';
 import { buildCodexExecArgs } from '../src/adapter/dsh/local-agent-executor.ts';
 import { localAgentResumeRoute, localAgentQueueRoute, workbenchRoute, localAgentImageRoute, LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { localAgentImageUrls } from '../src/ui/local-agent-runs-client.ts';
 import { parseCodexModelList } from '../src/core/local-agents.ts';
@@ -55,13 +56,16 @@ test('account-backed fake peer receives image-only start and resume and rejects 
   p.recordTurnUsage = () => {};
   p.reportAccountSuccess = () => {};
   p.selectAdvertisedModel = async () => ({ currentModel: 'model', route: { kind: 'model' }, configOptions: [] });
-  p.newClient = async () => ({ closed: Promise.resolve(), initResult: { agentCapabilities: { promptCapabilities: { image: capable }, sessionCapabilities: { resume: true } } }, client: {
-    sessionNew: async () => ({ sessionId: 'session', configOptions: [] }),
-    sessionResume: async () => ({ configOptions: [] }),
-    onSessionUpdate: () => () => {},
-    sessionPrompt: async (frame: unknown) => { sent.push(frame); return { stopReason: 'end_turn' }; },
-    dispose: () => {},
-  } });
+  p.newClient = async () => {
+    let listener: ((update: unknown) => void) | undefined;
+    return { closed: Promise.resolve(), initResult: { agentCapabilities: { promptCapabilities: { image: capable }, sessionCapabilities: { resume: true } } }, client: {
+      sessionNew: async () => ({ sessionId: 'session', configOptions: [] }),
+      sessionResume: async () => ({ configOptions: [] }),
+      onSessionUpdate: (_sessionId: string, fn: (update: unknown) => void) => { listener = fn; return () => { listener = undefined; }; },
+      sessionPrompt: async (frame: unknown) => { sent.push(frame); listener?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } }); return { stopReason: 'end_turn' }; },
+      dispose: () => {},
+    } };
+  };
   const policy = () => ({ workspaceRoot: process.cwd(), mode: 'workspace-write', approval: 'never' });
   const image = { mimeType: 'image/png', dataBase64: 'YWJj' };
   await pool.runDelegatedPrompt('a', 'model', '', policy as any, policy as any, new AbortController().signal, { images: [image] });
@@ -73,9 +77,9 @@ test('account-backed fake peer receives image-only start and resume and rejects 
 });
 
 test('overlapping steers are rejected and failed replacement retains the queued image', async () => {
-  const dir = mkdtempSync(join(process.cwd(), '.steer-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-steer-test-'));
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
   try {
-    const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
     const context = { agents: { get: () => undefined }, logger: { warn() {}, info() {} }, tools: { include() {} }, effect() {}, get: () => undefined };
     const service = new LocalAgentTools(context as never, { config: () => createDefaultRoutingConfig(), root: () => true }, { tracker });
     const runId = tracker.start({ background: true, category: 'debugging', description: 'steer', prompt: 'x', readOnly: true, agent: 'codex', model: 'gpt-6.2-sol' });
@@ -94,19 +98,20 @@ test('overlapping steers are rejected and failed replacement retains the queued 
     const redirect = await service.queueActionFromUi(runId, { action: 'steer', prompt: queued.prompt, itemId: queued.id, model: 'gpt-6.2-sol' });
     assert.equal(redirect.ok, true);
     assert.equal(tracker.get(runId)?.queuedPrompts?.[0]?.id, queued.id);
-    (service as any).afterTurnSettled(undefined, runId, false);
+    (service as any).afterTurnSettled(undefined, runId, 1, false);
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(tracker.get(runId)?.queuedPrompts?.[0]?.id, queued.id);
     assert.equal(tracker.resolveImages(runId, tracker.get(runId)!.queuedPrompts![0]!.images!)[0]!.dataBase64, 'YWJj');
     assert.equal(tracker.get(runId)?.queuePaused, true);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('image bytes persist outside index and are served and deleted with the run', async () => {
-  const dir = mkdtempSync(join(process.cwd(), '.image-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-test-'));
+  let tracker: LocalAgentRunTracker | undefined;
   try {
     const storagePath = join(dir, 'runs.json');
-    const tracker = new LocalAgentRunTracker({ storagePath });
+    tracker = new LocalAgentRunTracker({ storagePath });
     const runId = tracker.start({ background: true, category: 'debugging', description: 'Image', prompt: '', images: [{ mimeType: 'image/png', dataBase64: 'YWJj', name: 'a.png' }], readOnly: true });
     const transcript = tracker.get(runId, true)!.transcript!;
     const entry = transcript.find(item => item.kind === 'user');
@@ -141,13 +146,13 @@ test('image bytes persist outside index and are served and deleted with the run'
     assert.equal(sanitized.images!.length, 1);
     assert.equal(tracker.delete(runId), true);
     assert.equal(existsSync(full.localPath!), false);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker?.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a missing attachment cannot consume a queued item or start a turn', () => {
-  const dir = mkdtempSync(join(process.cwd(), '.image-missing-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-missing-'));
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
   try {
-    const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
     const runId = tracker.start({ background: true, category: 'debugging', description: 'x', prompt: 'x', readOnly: true });
     const queued = tracker.enqueuePrompt(runId, { prompt: 'next', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
     const file = tracker.resolveImages(runId, queued.images!)[0]!.localPath!;
@@ -157,13 +162,13 @@ test('a missing attachment cannot consume a queued item or start a turn', () => 
     const run = tracker.get(runId)!;
     assert.equal(run.phase, 'completed');
     assert.equal(run.queuedPrompts?.[0]?.id, queued.id);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('pinned steer images survive queue removal until released', () => {
-  const dir = mkdtempSync(join(process.cwd(), '.image-pinned-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-pinned-'));
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
   try {
-    const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
     const runId = tracker.start({ background: true, category: 'debugging', description: 'x', prompt: 'x', readOnly: true });
     const queued = tracker.enqueuePrompt(runId, { prompt: 'next', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
     const file = tracker.resolveImages(runId, queued.images!)[0]!.localPath!;
@@ -172,28 +177,28 @@ test('pinned steer images survive queue removal until released', () => {
     assert.equal(existsSync(file), true);
     release();
     assert.equal(existsSync(file), false);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('failed image cleanup cannot suppress worktree eviction callback', t => {
-  const dir = mkdtempSync(join(process.cwd(), '.image-cleanup-failure-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-cleanup-failure-'));
+  const evicted: string[] = [];
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json'), onRunEvicted: run => evicted.push(run.runId) });
   try {
-    const evicted: string[] = [];
-    const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json'), onRunEvicted: run => evicted.push(run.runId) });
     const worktree = { path: '/worktree', repoRoot: '/repo', branch: 'agent', baseBranch: 'main', baseCommit: 'abc', status: 'active' as const };
     const runId = tracker.start({ background: true, category: 'debugging', description: 'first', prompt: 'x', readOnly: true, worktree, images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] });
     tracker.finish(runId, { phase: 'completed' });
     t.mock.method(tracker as any, 'deleteImages', () => { throw new Error('cleanup failed'); });
     for (let i = 0; i < 45; i++) { const id = tracker.start({ background: true, category: 'debugging', description: 'next', prompt: 'x', readOnly: true }); tracker.finish(id, { phase: 'completed' }); }
     assert.ok(evicted.includes(runId));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('retention eviction removes image files and invokes the worktree callback', () => {
-  const dir = mkdtempSync(join(process.cwd(), '.image-eviction-'));
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-eviction-'));
+  const evicted: string[] = [];
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json'), onRunEvicted: run => evicted.push(run.runId) });
   try {
-    const evicted: string[] = [];
-    const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json'), onRunEvicted: run => evicted.push(run.runId) });
     const worktree = { path: '/worktree', repoRoot: '/repo', branch: 'agent', baseBranch: 'main', baseCommit: 'abc', status: 'active' as const };
     const runId = tracker.start({ background: true, category: 'debugging', description: 'first', prompt: 'x', readOnly: true, worktree, images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] });
     const user = tracker.get(runId, true)!.transcript!.find(item => item.kind === 'user');
@@ -203,7 +208,7 @@ test('retention eviction removes image files and invokes the worktree callback',
     for (let i = 0; i < 45; i++) { const id = tracker.start({ background: true, category: 'debugging', description: 'next', prompt: 'x', readOnly: true }); tracker.finish(id, { phase: 'completed' }); }
     assert.ok(evicted.includes(runId));
     assert.equal(existsSync(file), false);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('image-only requests reach start, resume and queue actions and reject invalid types', async () => {

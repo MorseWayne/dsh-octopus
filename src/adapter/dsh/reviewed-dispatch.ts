@@ -1,3 +1,4 @@
+import { operationParameters, requiredOperations, type WorkspaceRequirements } from '../../core/local-task-capabilities.ts';
 import type { LocalAgentPreviewRequest, LocalAgentPreviewSelection } from '../../core/local-agent-runs.ts';
 import type { RouteEndpoint } from '../../core/scenario-routing.ts';
 import { scenarioRule, endpointRank, selectedModelEffort, IncompatibleEffortProfile, type Difficulty } from '../../core/scenario-routing.ts';
@@ -588,9 +589,10 @@ export class ReviewedDispatcher {
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         difficulty:{type:'string',enum:['light','standard','heavy']}, effort:{type:'string'},
         agent:{type:'string',description:'Select a local executor declared in the matched scenario rule.'},model:{type:'string',description:'Explicit model for this task.'},
-        accountId:{type:'string',description:'Explicit local account.'},
+         accountId:{type:'string',description:'Explicit local account.'},
+         requireTaskReport:{type:'boolean',description:'Require a run- and turn-bound local report for a specified deliverable. A submitted report is not acceptance.'},
         constraints:{type:'object',additionalProperties:false,properties:{
-          requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
+          ...operationParameters, requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
           requiresStrictReadOnly:{type:'boolean'}, requiresMcpBridge:{type:'boolean'}}},
         focus:{type:'string',enum:[...focuses],description:'Optional task focus.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
         requestedTarget:{type:'object',additionalProperties:false,
@@ -668,7 +670,8 @@ export class ReviewedDispatcher {
     const preparationWindow = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     signal.throwIfAborted();
     const initial = resolveActiveRegistry(this.access.config());
-    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,constraints:rawConstraints,...fields} = raw;
+    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,requireTaskReport,constraints:rawConstraints,...fields} = raw;
+    if (requireTaskReport !== undefined && typeof requireTaskReport !== 'boolean') throw new PreparationRefused('Invalid requireTaskReport');
     if (difficulty !== undefined && !['light','standard','heavy'].includes(String(difficulty))) throw new PreparationRefused('Invalid difficulty');
     if (effort !== undefined && !isCandidateEffort(effort)) throw new PreparationRefused('Invalid effort');
     const requested = requestedTarget === undefined ? undefined : parseSmartRequestedTarget(requestedTarget);
@@ -679,7 +682,7 @@ export class ReviewedDispatcher {
     const oneTime = requested ?? (typeof modelId === 'string' || effort !== undefined
       ? {provider:undefined, model:typeof modelId === 'string' ? modelId : undefined, reasoningEffort:effort}
       : undefined);
-    const constraints = (rawConstraints ?? {}) as Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
+    const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
     setStage('Validating scenario attributes');
     const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image,minContextTokens});
     const args = fields as unknown as DelegateArgs;
@@ -813,6 +816,7 @@ export class ReviewedDispatcher {
         }
       }
     }
+    const workspaceNeeds = requiredOperations(constraints);
     const excluded: string[] = [];
     let selected: Explicit | undefined;
     for (const candidate of options) {
@@ -851,6 +855,7 @@ export class ReviewedDispatcher {
         }
         const choice = preview.selection;
         const body = JSON.stringify({category:cat.id,prompt:args.prompt,description:args.description,agent:choice.agent,model:choice.model,
+          ...(requireTaskReport && {require_task_report:true}),
           ...(pinnedAccount && {accountId:pinnedAccount}),...(choice.effort && {effort:choice.effort}),constraints:{...constraints,requiresImage:scenario.image},
           depth:scenario.depth,workload:scenario.workload,run_in_background:true});
         const checkLocal = () => check(null,'local');
@@ -860,6 +865,14 @@ export class ReviewedDispatcher {
       }
       const {provider,model} = candidate;
       if (agentId || accountId || (oneTime?.model && oneTime.model !== model)) continue;
+      if (workspaceNeeds.length) {
+        excluded.push(provider + '/' + model + ': child workspace operations unverified (' + workspaceNeeds.join(', ') + ')');
+        continue;
+      }
+      if (requireTaskReport) {
+        excluded.push(provider + '/' + model + ': local turn-bound task report required');
+        continue;
+      }
       if (constraints.requiresWorktree || constraints.requiresMcpBridge || constraints.requiresResume || constraints.requiresStrictReadOnly) {
         excluded.push(provider + '/' + model + ': required local execution capability unavailable');
         continue;

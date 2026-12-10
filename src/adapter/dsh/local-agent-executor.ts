@@ -1,3 +1,4 @@
+import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
 import type { DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
@@ -15,6 +16,10 @@ import { envForLocalAgent } from '../agents/cli.ts';
 
 export interface LocalAgentStreamEvent {
   kind: LocalAgentRunEventKind;
+  /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
+  agyTerminalRequested?: true;
+  /** Agent version from this ACP connection's initialize response, not a cached probe. */
+  agyCliVersion?: string;
   summary: string;
   detail?: string;
   threadId?: string;
@@ -33,6 +38,7 @@ export interface LocalAgentBridgeBinding {
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
 export interface LocalAgentExecutionRequest {
+  requireTaskReport?: boolean;
   agent: LocalAgentId;
   parentAgent?: Agent;
   inWorktree?: boolean;
@@ -76,6 +82,7 @@ export interface LocalAgentExecutionRequest {
 }
 
 export interface LocalAgentExecutionResult {
+  policyDenials?: number;
   response: string;
   durationMs: number;
   threadId?: string;
@@ -772,11 +779,6 @@ interface ParsedOutput {
 
 const MAX_ERROR_EXTRACT_DEPTH = 16;
 const MAX_ERROR_EXTRACT_VISITS = 64;
-const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
-const AGY_GOOGLE_RPC_ERROR = /^\u26a0 (?:CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code (?:[45]\d{2}|[1-9]|1[0-6])\)(?::(?: |$|\r?\n)|$)/;
-const AGY_EXECUTOR_OR_REQUEST_ERROR = /^\u26a0 (?:(?:agent executor error|failed to construct executor|request failed \(code [45]\d{2}\)|request failed with status [45]\d{2}):(?: |$|\r?\n)|request failed with empty body \(code [45]\d{2}\)$)/;
-const AGY_NETWORK_ISSUE_NOTICE = '\u26a0 There was a network issue connecting to the server, please try again.';
-
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -801,14 +803,6 @@ function extractErrorText(root: unknown): string | undefined {
     if (rec.message !== undefined) stack.push({ value: rec.message, depth: depth + 1 });
   }
   return undefined;
-}
-
-function isAgyProviderFailureNotice(text: string): boolean {
-  const notice = text.trim();
-  if (!notice.startsWith('\u26a0 ') || BLANK_LINE.test(notice)) return false;
-  return notice === AGY_NETWORK_ISSUE_NOTICE
-    || AGY_GOOGLE_RPC_ERROR.test(notice)
-    || AGY_EXECUTOR_OR_REQUEST_ERROR.test(notice);
 }
 
 function checkResultSize(length: number): void {

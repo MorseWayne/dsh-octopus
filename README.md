@@ -120,6 +120,8 @@ Your lead assistant calls these automatically based on your delegation mode:
 - **`smart_subagent`**: Evidence-backed model selection for DSH native subagents and Agent Teams, with optional independent review.
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**: Inspect live catalogs/quotas, read retained turn outputs, or stop background runs.
 
+Read the settlement receipt for the exact `runId` **and** `turn`: an ACP stop is not a delivered answer, and a submitted task report is not acceptance. Check the evidence and remaining gaps before merging. The offline `node scripts/agy-readonly-metrics.mjs <turn-history-directory>` command groups instrumented read-only AGY turns by peer version without printing prompts, paths, commands or account IDs. See the [receipt and metrics guide (中文)](docs/local-agent-delivery.zh.md).
+
 ---
 
 ## 🚀 Quick Start in 3 Minutes
