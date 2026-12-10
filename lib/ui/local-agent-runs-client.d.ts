@@ -1,4 +1,4 @@
-import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type WorktreeStorageSnapshot, type WorktreeCleanupResult, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
 export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
@@ -113,6 +113,31 @@ export declare function discardLocalAgentWorktree(runId: string): Promise<{
     ok: false;
     error: string;
 }>;
+type WorktreeError = {
+    ok: false;
+    error: string;
+};
+type StorageResult = {
+    ok: true;
+    snapshot: WorktreeStorageSnapshot;
+} | WorktreeError;
+type ReconcileResult = {
+    ok: true;
+    reconciled: number;
+    cleaned: string[];
+    snapshot: WorktreeStorageSnapshot;
+} | WorktreeError;
+export declare function fetchWorktreeStorage(): Promise<StorageResult>;
+export declare function reconcileWorktrees(options?: {
+    runId?: string;
+    autoClean?: boolean;
+}): Promise<ReconcileResult>;
+export declare function cleanupWorktrees(options: {
+    mode: 'safe';
+} | {
+    mode: 'selected';
+    ids: string[];
+}): Promise<WorktreeCleanupResult>;
 export interface LocalAgentRunsState {
     runs: readonly LocalAgentRunSnapshot[];
     loading: boolean;

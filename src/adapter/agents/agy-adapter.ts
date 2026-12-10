@@ -202,6 +202,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const events = agyTranscript(request);
       const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
       const opts: DelegatedTurnOptions = {
+        onSessionReady: threadId => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId }),
         timeoutMs: request.timeoutMs,
         validate() {
           check();

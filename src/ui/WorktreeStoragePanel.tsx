@@ -1,0 +1,157 @@
+import * as React from 'react';
+import type { WorktreeStorageSnapshot } from '../core/local-agent-runs.ts';
+import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees } from './local-agent-runs-client.ts';
+import { openWorkbench } from './octopus-navigation.ts';
+import type { Translate } from './settings-copy.ts';
+import type { WorkbenchSessions } from './workbench-grouping.ts';
+import {
+  classificationLabels, formatStorageBytes, groupWorktreeStorageItems,
+  matchesStorageFilter, needsDeleteConfirmation, storageFilters,
+} from './worktree-storage.ts';
+
+export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessionsById?: WorkbenchSessions | undefined }) {
+  const [snapshot, setSnapshot] = React.useState<WorktreeStorageSnapshot>();
+  const [filter, setFilter] = React.useState<keyof typeof storageFilters>('all');
+  const [selected, setSelected] = React.useState<string[]>([]);
+  const [confirm, setConfirm] = React.useState(false);
+  const [busy, setBusy] = React.useState<'loading' | 'reconcile' | 'safe' | 'selected'>();
+  const [notice, setNotice] = React.useState('');
+  const [skipped, setSkipped] = React.useState<{ id: string; reason: string }[]>([]);
+  const [error, setError] = React.useState('');
+
+  React.useEffect(() => {
+    let active = true;
+    setBusy('loading');
+    void fetchWorktreeStorage().then(result => {
+      if (!active) return;
+      if (result.ok) setSnapshot(result.snapshot);
+      else setError(result.error);
+      setBusy(undefined);
+    });
+    return () => { active = false; };
+  }, []);
+
+  const act = async (mode: 'reconcile' | 'safe' | 'selected') => {
+    setBusy(mode);
+    setConfirm(false);
+    setError('');
+    setNotice('');
+    setSkipped([]);
+    if (mode === 'reconcile') {
+      const result = await reconcileWorktrees({ autoClean: true });
+      if (result.ok) {
+        setSnapshot(result.snapshot);
+        setSelected([]);
+        setNotice(t('wtReconcileResult', { count: result.reconciled, cleaned: result.cleaned.length }));
+        const reloaded = await fetchWorktreeStorage();
+        if (reloaded.ok) setSnapshot(reloaded.snapshot);
+        else setError(reloaded.error);
+      } else setError(result.error);
+    } else {
+      const result = await cleanupWorktrees(mode === 'safe' ? { mode } : { mode, ids: selected });
+      if (result.ok) {
+        setSnapshot(result.snapshot);
+        setSelected([]);
+        setNotice(t('wtCleanupResult', { count: result.cleaned.length, size: formatStorageBytes(result.freedBytes) }));
+        setSkipped(result.skipped);
+      } else setError(result.error);
+    }
+    setBusy(undefined);
+  };
+  const rows = snapshot?.items.filter(item => matchesStorageFilter(item, filter)) ?? [];
+  const groups = React.useMemo(
+    () => groupWorktreeStorageItems(rows, sessionsById, t('language')),
+    [rows, sessionsById, t],
+  );
+  const deleteSelected = () => {
+    if (snapshot?.items.some(item => selected.includes(item.id) && needsDeleteConfirmation(item))) setConfirm(true);
+    else void act('selected');
+  };
+  return <section className="oct-storage" aria-busy={!!busy}>
+    <header className="oct-storage-head">
+      <h2>{t('wtWorktrees')}</h2>
+      <div className="oct-storage-actions">
+        <button type="button" disabled={!!busy} onClick={() => void act('reconcile')}>{t(busy === 'reconcile' ? 'localAgentsRefreshing' : 'wtRefresh')}</button>
+        <button type="button" className="oct-storage-clean" disabled={!!busy || !snapshot?.safeCleanCount} onClick={() => void act('safe')}>{t('wtCleanSafe')}</button>
+        <button type="button" className="oct-storage-delete" disabled={!!busy || !selected.length} onClick={deleteSelected}>{t('wtDeleteSelected', { count: selected.length })}</button>
+      </div>
+    </header>
+    {snapshot && <dl className="oct-storage-stats">
+      {([
+        ['wtTotal', snapshot.totalCount, formatStorageBytes(snapshot.totalBytes)],
+        ['wtSafe', snapshot.safeCleanCount, formatStorageBytes(snapshot.safeCleanBytes)],
+        ['wtChanges', snapshot.pendingCount], ['wtOrphans', snapshot.orphanCount], ['wtLive', snapshot.liveCount],
+      ] as const).map(([label, count, size]) => <div key={label}><dt>{t(label)}</dt><dd>{count} {size && <small>{size}</small>}</dd></div>)}
+    </dl>}
+    {confirm && <div className="oct-storage-confirm" role="group" aria-label={t('octopusDeleteAction')}>
+      <p>{t('wtDeleteConfirm', { count: selected.length })}</p>
+      <div className="oct-storage-actions"><button type="button" onClick={() => setConfirm(false)}>{t('localAgentsWorktreeCancel')}</button>
+        <button type="button" className="oct-danger" onClick={() => void act('selected')}>{t('octopusDeleteAction')}</button></div>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {notice && <div className="oct-storage-notice" role="status">{notice}
+      {skipped.length > 0 && <details><summary>{t('wtSkipped', { count: skipped.length })}</summary>
+        <ul>{skipped.map(item => <li key={item.id}><code>{item.id}</code> · {item.reason}</li>)}</ul></details>}
+    </div>}
+    {busy === 'loading' && <p role="status">{t('localAgentsRefreshing')}</p>}
+    {snapshot && <>
+      <div className="oct-filters oct-storage-filters">{(Object.keys(storageFilters) as (keyof typeof storageFilters)[]).map(key =>
+        <button key={key} type="button" aria-pressed={filter === key} disabled={!!busy} onClick={() => {
+          setFilter(key); setSelected([]); setConfirm(false);
+        }}>{t(storageFilters[key])}</button>)}</div>
+      {rows.length === 0 && <p>{t('wtEmptyList')}</p>}
+      <div className="oct-storage-groups">{groups.map(group => {
+        const selectableIds = group.items.filter(item => item.classification !== 'live').map(item => item.id);
+        const allGroupSelected = selectableIds.length > 0 && selectableIds.every(id => selected.includes(id));
+        const toggleGroup = (checked: boolean) => {
+          setConfirm(false);
+          setSelected(prev => {
+            const set = new Set(prev);
+            for (const id of selectableIds) {
+              if (checked) set.add(id);
+              else set.delete(id);
+            }
+            return [...set];
+          });
+        };
+        return <section key={group.key} className="oct-storage-group" data-kind={group.kind}>
+          <header className="oct-storage-group-head">
+            <label className="oct-storage-group-label">
+              <input
+                type="checkbox"
+                checked={allGroupSelected}
+                disabled={!!busy || selectableIds.length === 0}
+                aria-label={group.title}
+                onChange={event => toggleGroup(event.currentTarget.checked)}
+              />
+              <strong title={group.title}>{group.title}</strong>
+            </label>
+            <span className="oct-storage-group-meta">{group.items.length} · {formatStorageBytes(group.totalBytes)}</span>
+          </header>
+          <ul className="oct-storage-rows">{group.items.map(item => {
+            const title = item.runDescription || item.dirName;
+            const detail = [item.repoName, item.branch, item.runDescription && item.dirName, item.detail].filter(Boolean).join(' · ');
+            return <li key={item.id}>
+              <input type="checkbox" checked={selected.includes(item.id)} disabled={!!busy || item.classification === 'live'}
+                aria-label={item.runDescription || item.dirName} onChange={event => {
+                  const checked = event.currentTarget.checked;
+                  setConfirm(false);
+                  setSelected(ids => checked ? [...ids, item.id] : ids.filter(id => id !== item.id));
+                }}/>
+              <div className="oct-storage-info">
+                <div className="oct-storage-title"><strong title={title}>{title}</strong>
+                  <span className="oct-storage-badge" data-cls={item.classification}>{t(classificationLabels[item.classification])}</span>
+                </div>
+                <div className="oct-storage-detail" title={detail}>{detail}</div>
+              </div>
+              <div className="oct-storage-meta">{formatStorageBytes(item.sizeBytes)}
+                <time dateTime={new Date(item.updatedAt).toISOString()}>{new Date(item.updatedAt).toLocaleString(t('language'))}</time>
+              </div>
+              {item.runId && <button type="button" onClick={() => openWorkbench('tasks', item.runId)}>{t('wtOpenRun')}</button>}
+            </li>;
+          })}</ul>
+        </section>;
+      })}</div>
+    </>}
+  </section>;
+}

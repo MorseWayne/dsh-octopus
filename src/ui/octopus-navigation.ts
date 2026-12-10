@@ -1,4 +1,4 @@
-export type OctopusTab = 'tasks' | 'basics' | 'agents' | 'routing';
+export type OctopusTab = 'tasks' | 'worktrees' | 'basics' | 'agents' | 'routing';
 export interface OctopusLayout {
   selectPanel(panel: string | null): void;
 }

@@ -334,7 +334,7 @@ export class TeamRouter {
       parameters: {
         category: { type: 'string', required: true, description: 'Active category ID. Read team_route_status for the current active category list.' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints and acceptance criteria. The child does not inherit conversation history.' },
-        description: { type: 'string', required: true, description: 'Short task label, at most 200 characters.' },
+        description: { type: 'string', required: true, description: 'Short user-facing task title displayed in the UI (at most 200 characters). Write it in the user\'s conversation language (e.g., concise Simplified Chinese when conversing in Chinese), plain and readable.' },
         name: { type: 'string', description: 'Optional native child name; lowercase words joined by hyphens, not lead.' },
         taskId: { type: 'string', description: 'Optional existing Team task ID (e.g. task-1). Checks ownership, readiness and advisory write overlaps before starting.' },
       }, output,
@@ -563,6 +563,7 @@ export class TeamRouter {
   }
   stop(): void {
     this.stopped = true;
+    this.localAgents.stopMaintenanceTimers();
     for (const agent of [...this.registrations.keys()]) this.release(agent);
     // Already admitted activations belong to the native manager, not the settings
     // plugin. They keep their chosen model and finish/notify normally after unload.

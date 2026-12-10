@@ -44,7 +44,8 @@ import { TaskPreview } from './EvidencePanel.tsx';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
 import { LocalAgentActivityBadge, LocalAgentActivitySection } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
-import { LocalAgentDelegateToolView, LocalAgentStatusToolView } from './LocalAgentToolViews.tsx';
+import { LocalAgentWorktreeDock } from './LocalAgentWorktreeDock.tsx';
+import { LocalAgentDelegateToolView, LocalAgentStatusToolView, LocalAgentWorktreeToolView } from './LocalAgentToolViews.tsx';
 import {
   LOCAL_AGENT_RUN_ADDRESS_PREFIX,
   LOCAL_AGENT_RUN_TAB_ID,
@@ -119,6 +120,7 @@ function reasonLabel(t: Translate, reason: RoutingIssueReason): string {
     case 'text': return t('textError');
     case 'required': return t('required');
     case 'history': return t('history');
+    case 'worktreeDays': return t('wtDaysError');
     case 'catalog': return t('catalog');
     case 'catalogRequired': return t('catalogRequired');
     case 'structure': return t('structure');
@@ -785,7 +787,13 @@ export function apply(ctx: Context): void {
     </svg>
   ))), 'team-router: local agents activity icon');
 
-  // Keyed chat tool views: replace raw JSON cards for local_agent_delegate & local_agent_status.
+  ctx.effect(() => client.slots.inject('conversation.input.dock', () => client.slots.register({
+    name: 'conversation.input.dock', id: 'local-agent-worktrees', order: 25, locale: NS,
+  }, LocalAgentWorktreeDock)), 'team-router: pending worktrees');
+
+  ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
+    name: 'tool.call.toolview', key: 'local_agent_worktree', locale: NS,
+  }, LocalAgentWorktreeToolView)), 'team-router: local_agent_worktree toolview');
   ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
     name: 'tool.call.toolview',
     key: 'local_agent_delegate',

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { buildHandoffPrompt } from '../src/core/diff-annotations.ts';
 import {
   createDefaultLocalAgentsConfig,
@@ -299,7 +304,20 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     assert.ok(promptsSeen.some(p => p.includes('steered-redirect')));
   });
 
-  test('handoff transfers active worktree ownership to target agent and formats handoff prompt', async () => {
+  test('handoff transfers active worktree ownership to target agent and formats handoff prompt', async (t) => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'phase2-handoff-'));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const repo = join(tmpRoot, 'repo');
+    const wtBase = join(tmpRoot, 'worktrees');
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test User']);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    writeFileSync(join(repo, 'auth.ts'), 'export const token = 1;\n', 'utf8');
+    execFileSync('git', ['-C', repo, 'add', '.']);
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init']);
+    const realWorktree = await createLocalAgentWorktree(repo, 'src-1', wtBase);
+    writeFileSync(join(realWorktree.path, 'auth.ts'), 'export const token = 2;\n', 'utf8');
+
     const prompt = buildHandoffPrompt({
       sourceAgentLabel: 'Antigravity (AGY)',
       sourceModel: 'gemini-4-neon',
@@ -343,15 +361,8 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       category: 'debugging',
       description: 'Investigate auth bug',
       readOnly: false,
-      cwd: '/tmp/wt-source',
-      worktree: {
-        path: '/tmp/wt-source',
-        branch: 'team-router/src-1',
-        baseBranch: 'main',
-        baseCommit: 'abc123',
-        repoRoot: '/tmp/repo',
-        status: 'active',
-      },
+      cwd: realWorktree.path,
+      worktree: realWorktree,
       agent: 'agy',
       agentLabel: 'Antigravity (AGY)',
       model: 'gemini-4-neon',
@@ -373,7 +384,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     assert.ok(handoffReq);
     assert.equal(handoffReq.agent, 'codex');
     assert.equal(handoffReq.cliModel, 'gpt-6.2-astra');
-    assert.equal(handoffReq.cwd, '/tmp/wt-source');
+    assert.equal(handoffReq.cwd, realWorktree.path);
     assert.equal(handoffReq.allowWrite, true);
     assert.match(handoffReq.prompt, /Found bug in auth\.ts/);
     assert.match(handoffReq.prompt, /Please write the patch now/);
@@ -385,7 +396,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     const newSnap = tracker.get(handoffRes.runId, false);
     assert.equal(newSnap?.handoffFromRunId, sourceRunId);
     assert.equal(newSnap?.worktree?.status, 'active');
-    assert.equal(newSnap?.worktree?.branch, 'team-router/src-1');
+    assert.equal(newSnap?.worktree?.branch, realWorktree.branch);
   });
 
   test('queue and handoff HTTP routes validate inputs and forward cleanly', async () => {

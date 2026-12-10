@@ -40,3 +40,22 @@ test('relative times are concise and clamp future timestamps', () => {
     assert.equal(formatCompactRelativeTime(now - ms, now, 'en'), en); assert.equal(formatCompactRelativeTime(now - ms, now, 'zh'), zh);
   }
 });
+
+test('running and settled session order stays stable when streaming or metadata updates updatedAt', () => {
+  const s1 = run('r1', { sessionId: 'sess-older', phase: 'running', startedAt: 100, updatedAt: 9999 });
+  const s2 = run('r2', { sessionId: 'sess-newer', phase: 'running', startedAt: 200, updatedAt: 250 });
+  const doneOlder = run('r3', { sessionId: 'sess-done-old', phase: 'completed', startedAt: 50, finishedAt: 60, updatedAt: 8888 });
+  const doneNewer = run('r4', { sessionId: 'sess-done-new', phase: 'completed', startedAt: 70, finishedAt: 80, updatedAt: 90 });
+
+  const order1 = groupWorkbenchRuns([s1, s2, doneOlder, doneNewer]).map(g => g.key);
+  assert.deepEqual(order1, ['sess-newer', 'sess-older', 'sess-done-new', 'sess-done-old']);
+
+  // Flipping updatedAt during live streaming must not reorder running session groups.
+  const order2 = groupWorkbenchRuns([
+    { ...s1, updatedAt: 50_000 },
+    { ...s2, updatedAt: 300 },
+    doneOlder,
+    doneNewer,
+  ]).map(g => g.key);
+  assert.deepEqual(order2, order1);
+});

@@ -16,6 +16,9 @@ import {
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
   LOCAL_AGENT_STREAM_PATH,
+  LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
+  LOCAL_AGENT_WORKTREES_PATH,
+  LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   canResumeLocalAgentRun,
   isLocalAgentRunLive,
   safeSlice,
@@ -30,6 +33,8 @@ import {
   type LocalAgentRunSnapshot,
   type LocalAgentTranscriptItem,
   type LocalAgentWorktreeInfo,
+  type WorktreeCleanupResult,
+  type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
@@ -135,6 +140,18 @@ export interface LocalAgentRouteActions {
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
+  worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
+  reconcileWorktrees?: (options?: { runId?: string; autoClean?: boolean }) => Promise<
+    | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
+    | { ok: false; status: number; error: string }
+  >;
+  cleanupWorktrees?: (options: { mode: 'safe' } | { mode: 'selected'; ids: string[] }) => Promise<WorktreeCleanupResult & { status?: number }>;
+}
+
+export interface LocalAgentTrackerOptions {
+  storagePath?: string;
+  onRunSettled?: (snapshot: LocalAgentRunSnapshot) => void;
+  onRunEvicted?: (snapshot: LocalAgentRunSnapshot) => void;
 }
 
 function clipBounded(text: string, limit: number): string {
@@ -176,10 +193,14 @@ export class LocalAgentRunTracker {
   private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
   private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly storagePath: string | undefined;
+  private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
+  private readonly onRunEvicted: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private indexWarning: string | undefined;
 
-  constructor(options?: { storagePath?: string }) {
+  constructor(options?: LocalAgentTrackerOptions) {
+    this.onRunSettled = options?.onRunSettled;
+    this.onRunEvicted = options?.onRunEvicted;
     if (options?.storagePath) {
       this.storagePath = options.storagePath;
       this.loadFromDisk();
@@ -470,6 +491,11 @@ export class LocalAgentRunTracker {
   ): void {
     const rec = this.records.get(runId);
     if (!rec) return;
+    if (patch.agent && patch.agent !== rec.snapshot.agent) delete rec.snapshot.accountId;
+    const accountChanged = patch.accountId !== undefined && patch.accountId !== rec.snapshot.accountId;
+    if (accountChanged) delete rec.snapshot.threadId;
+    const identityChanged = (patch.threadId && patch.threadId !== rec.snapshot.threadId)
+      || (patch.agent && patch.agent !== rec.snapshot.agent);
     Object.assign(rec.snapshot, patch);
     if (patch.worktree) rec.snapshot.worktree = { ...patch.worktree };
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
@@ -479,7 +505,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     });
-    this.schedulePersist(Boolean(patch.worktree));
+    this.schedulePersist(Boolean(patch.worktree || identityChanged || accountChanged));
   }
 
   updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
@@ -706,6 +732,11 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
+    if (this.onRunSettled && rec.snapshot.worktree?.status === 'active') {
+      try {
+        this.onRunSettled(cloneSnapshot(rec, false));
+      } catch { /* listener errors must not break finish */ }
+    }
     return this.withIndexWarning(saved);
   }
 
@@ -875,8 +906,10 @@ export class LocalAgentRunTracker {
       const aLive = isLocalAgentRunLive(a.phase);
       const bLive = isLocalAgentRunLive(b.phase);
       if (aLive !== bLive) return aLive ? -1 : 1;
-      if (aLive) return b.startedAt - a.startedAt;
-      return (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt);
+      const diff = aLive
+        ? b.startedAt - a.startedAt
+        : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
+      return diff || a.runId.localeCompare(b.runId);
     });
     return items;
   }
@@ -895,6 +928,11 @@ export class LocalAgentRunTracker {
         runId: oldest.snapshot.runId,
         ...(oldest.snapshot.sessionId ? { sessionId: oldest.snapshot.sessionId } : {}),
       }, true);
+      if (this.onRunEvicted && oldest.snapshot.worktree?.status === 'active') {
+        try {
+          this.onRunEvicted(cloneSnapshot(oldest, false));
+        } catch { /* listener errors must not break prune */ }
+      }
     }
   }
 }
@@ -1341,6 +1379,131 @@ export function localAgentDiscardRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+const MAX_SELECTED_WORKTREE_CLEANUP_IDS = 500;
+
+export function localAgentWorktreesRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_WORKTREES_PATH}`,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'GET' || !actions.worktrees) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      try {
+        const result = await actions.worktrees();
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
+        }
+        return Response.json(result.snapshot, { headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentWorktreesReconcileRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_WORKTREES_RECONCILE_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      if (request.signal.aborted || request.method !== 'POST' || !actions.reconcileWorktrees) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      let rawText: string;
+      try {
+        rawText = await request.text();
+      } catch {
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      let body: Record<string, unknown> = {};
+      if (rawText.trim()) {
+        try {
+          const parsed: unknown = JSON.parse(rawText);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+        }
+      }
+      let runId: string | undefined;
+      if (body.runId !== undefined) {
+        if (typeof body.runId !== 'string' || !body.runId.trim()) {
+          return Response.json({ ok: false, error: 'invalid_run_id' }, { status: 400, headers: noStore });
+        }
+        runId = body.runId.trim();
+      }
+      if (body.autoClean !== undefined && typeof body.autoClean !== 'boolean') {
+        return Response.json({ ok: false, error: 'invalid_auto_clean' }, { status: 400, headers: noStore });
+      }
+      try {
+        const result = await actions.reconcileWorktrees({
+          ...(runId ? { runId } : {}),
+          ...(typeof body.autoClean === 'boolean' ? { autoClean: body.autoClean } : {}),
+        });
+        return Response.json(result, { status: result.ok ? 200 : result.status, headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
+      }
+    },
+  };
+}
+
+export function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_WORKTREES_CLEANUP_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      const body = await request.json().catch(() => null) as { mode?: unknown; ids?: unknown } | null;
+      if (request.signal.aborted || request.method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body)) {
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      }
+      if (!actions.cleanupWorktrees) {
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      }
+      let options: { mode: 'safe' } | { mode: 'selected'; ids: string[] };
+      if (body.mode === 'safe') {
+        if (body.ids !== undefined) {
+          return Response.json({ ok: false, error: 'ids_not_allowed_for_safe_mode' }, { status: 400, headers: noStore });
+        }
+        options = { mode: 'safe' };
+      } else if (body.mode === 'selected') {
+        if (!Array.isArray(body.ids) || body.ids.length > MAX_SELECTED_WORKTREE_CLEANUP_IDS) {
+          return Response.json({ ok: false, error: 'invalid_ids' }, { status: 400, headers: noStore });
+        }
+        const ids: string[] = [];
+        for (const entry of body.ids) {
+          if (typeof entry !== 'string' || !entry.trim()) {
+            return Response.json({ ok: false, error: 'invalid_ids' }, { status: 400, headers: noStore });
+          }
+          ids.push(entry.trim());
+        }
+        options = { mode: 'selected', ids };
+      } else {
+        return Response.json({ ok: false, error: 'invalid_mode' }, { status: 400, headers: noStore });
+      }
+      try {
+        const result = await actions.cleanupWorktrees(options);
+        if (!result.ok) {
+          return Response.json({ ok: false, error: result.error }, { status: result.status ?? 400, headers: noStore });
+        }
+        const { status: _status, ...payload } = result;
+        return Response.json(payload, { headers: noStore });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });
+      }
+    },
+  };
+}
+
 const optionalText = z.string().trim().min(1).optional();
 const previewSchema = z.strictObject({
   category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
@@ -1398,6 +1561,9 @@ export function installLocalAgentRunRoutes(
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),
+      ...(actions.worktrees ? [localAgentWorktreesRoute(actions)] : []),
+      ...(actions.reconcileWorktrees ? [localAgentWorktreesReconcileRoute(actions)] : []),
+      ...(actions.cleanupWorktrees ? [localAgentWorktreesCleanupRoute(actions)] : []),
     ];
     const disposers = routes.flatMap(route => [route, { ...route, path: octopusRunPath(route.path) }])
       .map(route => connection.fetch!.register!(route));

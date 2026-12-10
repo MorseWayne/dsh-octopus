@@ -14,8 +14,12 @@ export declare const LOCAL_AGENT_QUEUE_PATH = "api/team-router/local-agents/runs
 export declare const LOCAL_AGENT_HANDOFF_PATH = "api/team-router/local-agents/runs/handoff";
 export declare const LOCAL_AGENT_START_PATH: string;
 export declare const LOCAL_AGENT_PREVIEW_PATH = "api/team-router/local-agents/preview";
+export declare const LOCAL_AGENT_WORKTREES_PATH = "api/team-router/local-agents/worktrees";
+export declare const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = "api/team-router/local-agents/worktrees/cleanup";
+export declare const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = "api/team-router/local-agents/worktrees/reconcile";
 export declare const OCTOPUS_RUNS_PATH = "api/octopus/runs";
 export declare const OCTOPUS_PREVIEW_PATH = "api/octopus/routing/preview";
+export declare const OCTOPUS_WORKTREES_PATH = "api/octopus/worktrees";
 export declare function octopusRunPath(legacy: string): string;
 export interface LocalAgentPreviewRequest {
     category?: string;
@@ -55,7 +59,7 @@ export interface LocalAgentPreviewSelection {
     explanation: RouteDecisionExplanation;
 }
 export type LocalAgentRunPhase = 'selecting' | 'reviewing' | 'running' | 'completed' | 'failed' | 'killed';
-export type LocalAgentRunEventKind = 'phase' | 'thinking' | 'tool' | 'message' | 'error';
+export type LocalAgentRunEventKind = 'meta' | 'phase' | 'thinking' | 'tool' | 'message' | 'error';
 export interface LocalAgentRunEvent {
     seq: number;
     at: number;
@@ -64,6 +68,57 @@ export interface LocalAgentRunEvent {
     detail?: string;
 }
 export type LocalAgentWorktreeMergeStrategy = 'merge' | 'squash';
+export type WorktreeReconcileState = 'pending_changes' | 'empty' | 'merged_external' | 'diverged' | 'missing';
+export type WorktreeStorageClassification = 'live' | 'pending_changes' | 'empty' | 'merged_external' | 'diverged' | 'orphan_clean' | 'orphan_dirty' | 'missing';
+export interface WorktreeStorageItem {
+    id: string;
+    dirName: string;
+    path: string;
+    branch?: string;
+    baseBranch?: string;
+    repoRoot?: string;
+    repoName?: string;
+    runId?: string;
+    runDescription?: string;
+    runPhase?: LocalAgentRunPhase;
+    sessionId?: string;
+    worktreeStatus?: LocalAgentWorktreeInfo['status'];
+    classification: WorktreeStorageClassification;
+    safeToAutoClean: boolean;
+    hasChanges: boolean;
+    changedFilesCount?: number;
+    additions?: number;
+    deletions?: number;
+    sizeBytes: number;
+    updatedAt: number;
+    detail?: string;
+}
+export interface WorktreeStorageSnapshot {
+    baseDir: string;
+    totalCount: number;
+    totalBytes: number;
+    safeCleanCount: number;
+    safeCleanBytes: number;
+    pendingCount: number;
+    orphanCount: number;
+    liveCount: number;
+    autoCleanDays: number;
+    items: WorktreeStorageItem[];
+    scannedAt: number;
+}
+export type WorktreeCleanupResult = {
+    ok: true;
+    cleaned: string[];
+    skipped: Array<{
+        id: string;
+        reason: string;
+    }>;
+    freedBytes: number;
+    snapshot: WorktreeStorageSnapshot;
+} | {
+    ok: false;
+    error: string;
+};
 export interface LocalAgentWorktreeSetupSummary {
     copied: string[];
     linked: string[];
@@ -81,10 +136,14 @@ export interface LocalAgentWorktreeInfo {
     repoRoot: string;
     status: 'active' | 'merged' | 'discarded' | 'handed_off';
     mergedAt?: number;
+    mergedVia?: 'ui' | 'external' | 'agent' | undefined;
     discardedAt?: number;
     handedOffToRunId?: string;
     mergeCommit?: string;
     mergeStrategy?: LocalAgentWorktreeMergeStrategy;
+    reconciledAt?: number | undefined;
+    reconcileState?: WorktreeReconcileState | undefined;
+    reconcileDetail?: string | undefined;
     setup?: LocalAgentWorktreeSetupSummary;
 }
 export interface LocalAgentQueuedPrompt {

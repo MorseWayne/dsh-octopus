@@ -10,6 +10,7 @@ import { EgressGuard } from './egress-guard.ts';
 import { type SessionIndex } from './session-index.ts';
 import { type ModelCatalog } from './model-catalog.ts';
 export interface DelegatedTurnOptions extends DelegatedPermissions {
+    onSessionReady?: (sessionId: string) => void;
     timeoutMs?: number;
     validate?(): void;
     effort?: string;

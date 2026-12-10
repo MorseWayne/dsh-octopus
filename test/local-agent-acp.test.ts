@@ -169,7 +169,9 @@ test('ACP handshake, model and implied effort selection, permission and incremen
   assert.deepEqual(wire[1].params, { cwd: request.cwd, mcpServers: servers, _meta: { antigravity: { systemPrompt: { append: 'rules' } } } });
   assert.deepEqual(wire.slice(2, 4).map(f => [f.params.configId, f.params.value]), [['model', 'gemini'], ['thought_level', 'high']]);
   assert.deepEqual(wire[4].params.prompt, [{ type: 'text', text: 'current' }]);
-  const items = events.map(e => e.transcript);
+  assert.equal(events[0]?.kind, 'meta');
+  assert.equal(events[0]?.threadId, 'new');
+  const items = events.filter(e => e.kind !== 'meta').map(e => e.transcript);
   assert.ok(items.every(item => item?.id.startsWith('t2-')));
   assert.ok(items.some(i => i?.kind === 'thinking' && i.streaming && i.text === 'thinking'));
   assert.ok(items.some(i => i?.kind === 'tool' && i.status === 'running'));
@@ -238,7 +240,8 @@ test('an uncooperative ACP process receives SIGTERM and is reaped after cancella
 });
 
 test('an unadvertised model fails before prompting', async t => {
-  const { request, frames } = fixture(t, 'new');
+  const { request, frames, events } = fixture(t, 'new');
   await assert.rejects(runAgyAcpTurn({ ...request, cliModel: 'missing' }), /requested model: missing/);
   assert.equal(frames().at(-1).method, 'session/new');
+  assert.ok(events.some(e => e.kind === 'meta' && e.threadId === 'new'));
 });

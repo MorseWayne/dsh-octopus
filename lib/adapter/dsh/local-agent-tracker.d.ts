@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo, type WorktreeCleanupResult, type WorktreeStorageSnapshot } from '../../core/local-agent-runs.ts';
 import { type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
@@ -149,17 +149,51 @@ export interface LocalAgentRouteActions {
         status: number;
         error: string;
     }>;
+    worktrees?: () => Promise<{
+        ok: true;
+        snapshot: WorktreeStorageSnapshot;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    reconcileWorktrees?: (options?: {
+        runId?: string;
+        autoClean?: boolean;
+    }) => Promise<{
+        ok: true;
+        reconciled: number;
+        cleaned: string[];
+        snapshot: WorktreeStorageSnapshot;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    cleanupWorktrees?: (options: {
+        mode: 'safe';
+    } | {
+        mode: 'selected';
+        ids: string[];
+    }) => Promise<WorktreeCleanupResult & {
+        status?: number;
+    }>;
+}
+export interface LocalAgentTrackerOptions {
+    storagePath?: string;
+    onRunSettled?: (snapshot: LocalAgentRunSnapshot) => void;
+    onRunEvicted?: (snapshot: LocalAgentRunSnapshot) => void;
 }
 export declare class LocalAgentRunTracker {
     private readonly records;
     private readonly listeners;
     private readonly pendingNotifyTimers;
     private readonly storagePath;
+    private readonly onRunSettled;
+    private readonly onRunEvicted;
     private persistTimer;
     private indexWarning;
-    constructor(options?: {
-        storagePath?: string;
-    });
+    constructor(options?: LocalAgentTrackerOptions);
     subscribe(listener: (change: LocalAgentTrackerChange) => void): () => void;
     private emitChange;
     private dispatchChange;
@@ -265,6 +299,27 @@ export declare function localAgentDiscardRoute(actions: LocalAgentRouteActions):
     path: string;
     methods: readonly ["POST"];
     requestBody: "buffered";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentWorktreesRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["GET"];
+    requestBody: "buffered";
+    auth: "required";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentWorktreesReconcileRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    auth: "required";
+    fetch(request: Request): Promise<Response>;
+};
+export declare function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions): {
+    path: string;
+    methods: readonly ["POST"];
+    requestBody: "buffered";
+    auth: "required";
     fetch(request: Request): Promise<Response>;
 };
 export declare function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions): {

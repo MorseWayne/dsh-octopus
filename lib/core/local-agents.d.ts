@@ -23,6 +23,9 @@ export declare const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
 export declare const MAX_LOCAL_AGENT_EXCEPTIONS = 64;
 export declare const MAX_WORKTREE_SHARED_DIRS = 32;
 export declare const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
+export declare const DEFAULT_WORKTREE_AUTO_CLEAN_DAYS = 7;
+export declare const MIN_WORKTREE_AUTO_CLEAN_DAYS = 0;
+export declare const MAX_WORKTREE_AUTO_CLEAN_DAYS = 365;
 export declare const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>>;
 /** Maps each local CLI agent to the closest canonical channel provider in capability-atlas / model-evidence. */
 export declare const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>>;
@@ -57,6 +60,8 @@ export interface LocalAgentsConfig {
     worktreeSharedDirs?: string[];
     /** Optional setup command executed inside newly created isolated worktrees. */
     worktreeSetupCommand?: string;
+    /** Days before clean orphan worktree directories are automatically removed (0 disables TTL auto-cleanup; default 7). */
+    worktreeAutoCleanDays?: number;
 }
 export interface LocalAgentModelEntry {
     id: string;

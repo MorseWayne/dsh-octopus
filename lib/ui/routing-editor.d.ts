@@ -54,7 +54,7 @@ export interface RoutingDraft {
 }
 export type RoutingSection = 'default' | BuiltinId | string;
 export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'localAgents' | 'id' | 'name' | 'purpose' | 'avoid';
-export type RoutingIssueReason = 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure' | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
+export type RoutingIssueReason = 'required' | 'history' | 'worktreeDays' | 'catalog' | 'catalogRequired' | 'structure' | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
 export interface RoutingValidationIssue {
     section: RoutingSection;
     field: RoutingField;

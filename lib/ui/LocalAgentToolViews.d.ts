@@ -38,3 +38,4 @@ export interface ToolCallSlotProps {
 }
 export declare function LocalAgentDelegateToolView(props: ToolCallSlotProps): React.JSX.Element;
 export declare function LocalAgentStatusToolView(props: ToolCallSlotProps): React.JSX.Element;
+export declare function LocalAgentWorktreeToolView(props: ToolCallSlotProps): React.JSX.Element;

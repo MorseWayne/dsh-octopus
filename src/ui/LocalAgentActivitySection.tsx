@@ -12,6 +12,7 @@ import {
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
+import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import type { Translate } from './settings-copy.ts';
 
 const FOLD_LIMIT = 5;
@@ -32,6 +33,20 @@ const PANEL_STYLES = `
   min-height: 28px;
   border-radius: var(--dsw-radius-sm, 6px);
 }
+.dtr-la-wt-subrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 6px 6px 30px;
+}
+.dtr-la-wt-subrow .wt-actions button {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  line-height: 18px;
+  border-radius: 5px;
+}
+.dtr-la-wt-subrow .wt-feedback { font-size: 11.5px; }
 .dtr-la-row:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.1));
 }
@@ -264,7 +279,11 @@ export interface LocalAgentActivitySectionProps {
 }
 
 export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
-  const { runs, cancelRun } = useLocalAgentRuns(sessionId);
+  const { runs: rawRuns, cancelRun } = useLocalAgentRuns(sessionId);
+  const runs = React.useMemo(
+    () => (sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns),
+    [rawRuns, sessionId],
+  );
   const { unreadIds, markRead } = useLocalAgentUnread();
   const [unfolded, setUnfolded] = React.useState(false);
   const [stoppingIds, setStoppingIds] = React.useState<Record<string, number>>({});
@@ -324,7 +343,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
 
   return (
     <div className="dtr-la-list" data-local-agents-section="">
-      <style>{PANEL_STYLES}</style>
+      <style>{PANEL_STYLES}{worktreeActionStyles}</style>
       {shown.map(run => {
         const live = isLocalAgentRunLive(run.phase);
         const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
@@ -334,41 +353,46 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         const unread = unreadIds.has(run.runId);
 
         return (
-          <div key={run.runId} className="dtr-la-row" data-unread={unread ? '1' : '0'}>
-            <button
-              type="button"
-              className="dtr-la-row-main"
-              title={tooltip}
-              aria-label={`${run.description} (${duration})`}
-              onClick={() => openRun(run)}
-            >
-              <span className="dtr-la-dot-slot">
-                <span className="dtr-la-dot" data-state={dotState(run.phase)} />
-              </span>
-              <span className="dtr-la-label">{run.description}</span>
-              {unread && (
-                <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
-              )}
-              {run.worktree?.status === 'active' && (
-                <span className="dtr-la-wt-tag" title={run.worktree.branch}>wt</span>
-              )}
-              <span className="dtr-la-dur">{duration}</span>
-              <span className="dtr-la-open" aria-hidden>
-                <ChevronRightIcon />
-              </span>
-            </button>
-            {live && run.canCancel && (
+          <div key={run.runId}>
+            <div className="dtr-la-row" data-unread={unread ? '1' : '0'}>
               <button
                 type="button"
-                className="dtr-la-stop"
-                title={t('localAgentsStop')}
-                aria-label={t('localAgentsStop')}
-                disabled={stopping}
-                onClick={() => stopRun(run.runId, run.turns ?? 1)}
+                className="dtr-la-row-main"
+                title={tooltip}
+                aria-label={`${run.description} (${duration})`}
+                onClick={() => openRun(run)}
               >
-                <StopIcon />
+                <span className="dtr-la-dot-slot">
+                  <span className="dtr-la-dot" data-state={dotState(run.phase)} />
+                </span>
+                <span className="dtr-la-label">{run.description}</span>
+                {unread && (
+                  <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
+                )}
+                {run.worktree?.status === 'active' && (
+                  <span className="dtr-la-wt-tag" title={run.worktree.branch}>wt</span>
+                )}
+                <span className="dtr-la-dur">{duration}</span>
+                <span className="dtr-la-open" aria-hidden>
+                  <ChevronRightIcon />
+                </span>
               </button>
-            )}
+              {live && run.canCancel && (
+                <button
+                  type="button"
+                  className="dtr-la-stop"
+                  title={t('localAgentsStop')}
+                  aria-label={t('localAgentsStop')}
+                  disabled={stopping}
+                  onClick={() => stopRun(run.runId, run.turns ?? 1)}
+                >
+                  <StopIcon />
+                </button>
+              )}
+            </div>
+            {hasPendingWorktree(run) && <div className="dtr-la-wt-subrow">
+              <WorktreeActions run={run} t={t} mergeLabel="wtMergeShort" onView={() => openRun(run)} />
+            </div>}
           </div>
         );
       })}
@@ -388,7 +412,8 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
 }
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
-  const { runs } = useLocalAgentRuns(sessionId);
+  const { runs: rawRuns } = useLocalAgentRuns(sessionId);
+  const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
   const { unreadIds } = useLocalAgentUnread();
   if (runs.length === 0) return null;
   let active = 0;
@@ -402,6 +427,8 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
     else failed++;
   }
   const parts: string[] = [];
+  const pending = runs.filter(hasPendingWorktree).length;
+  if (pending) parts.push(t('wtPendingCount', { count: pending }));
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
   if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));

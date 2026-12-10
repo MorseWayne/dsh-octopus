@@ -14,6 +14,8 @@ import { previewWorkbenchRoute, startWorkbenchRun, useLocalAgentRuns } from './l
 import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { AgyAcpSettingsSection } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
+import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
+import { hasPendingWorktree } from './LocalAgentWorktreeDock.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel } from './octopus-labels.ts';
@@ -35,15 +37,15 @@ import {
 } from './workbench-layout.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
 
-const tabOrder = ['tasks', 'basics', 'agents', 'routing'] as const;
+const tabOrder = ['tasks', 'worktrees', 'basics', 'agents', 'routing'] as const;
 const launchLabels = {
-  tasks: 'octopusLaunchTasks',
+  tasks: 'octopusLaunchTasks', worktrees: 'wtWorktrees',
   basics: 'octopusLaunchBasics',
   agents: 'octopusLaunchAgents',
   routing: 'octopusLaunchRouting',
 } as const;
 const filterLabels = { all: 'octopusAll', live: 'octopusLive', changes: 'octopusPending' } as const;
-const tabs = { tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
+const tabs = { worktrees: 'wtWorktrees', tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
 type Props = { t: Translate; config: RoutingConfig; editor: React.ReactNode };
 function useAdapters(config: RoutingConfig) {
   const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(config.localAgents)));
@@ -71,10 +73,13 @@ export function OctopusIcon() {
     </svg>
   );
 }
-export function ActiveRunsBadge() {
-  const count = useLocalAgentRuns().runs.filter((r) => isLocalAgentRunLive(r.phase)).length;
+export function ActiveRunsBadge({ t }: { t: Translate }) {
+  const { runs } = useLocalAgentRuns();
+  const count = runs.filter(r => isLocalAgentRunLive(r.phase)).length;
+  const summary = count ? t('octopusActive', { count }) : '';
   return count > 0 ? (
     <span
+      title={summary} aria-label={summary}
       style={{
         fontVariantNumeric: 'tabular-nums',
         fontSize: 12,
@@ -527,8 +532,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
   const clearFullDiffFocus = React.useCallback(() => {
     setFullDiffFocusFile(null);
   }, []);
-  const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(r => r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)).length };
-  const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)));
+  const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(hasPendingWorktree).length };
+  const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : hasPendingWorktree(r)));
   const options = { locale: t('language'), unreadIds: unread.unreadIds };
   const allGroups = groupWorkbenchRuns(list.runs, sessionsById, options);
   const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
@@ -662,7 +667,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
         <p className="oct-empty">{t('octopusEmpty')}</p>
       )}
     </div> : null}
-    <div className="oct-page" hidden={activeTab === 'tasks'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
+    {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel t={t} sessionsById={sessionsById}/></div></div>}
+    <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'worktrees'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
     {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}
     {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
       <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>

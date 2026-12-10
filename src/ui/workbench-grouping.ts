@@ -31,7 +31,7 @@ export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessi
     buckets.set(key, bucket);
   }
   const zh = options.locale?.toLowerCase().startsWith('zh');
-  const groups: WorkbenchSessionGroup[] = [];
+  const groups: Array<{ group: WorkbenchSessionGroup; sortAnchor: number }> = [];
   for (const [key, items] of buckets) {
     const cwd = items.find(run => run.cwd)?.cwd;
     const base = cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
@@ -44,18 +44,32 @@ export function groupWorkbenchRuns(runs: readonly LocalAgentRunSnapshot[], sessi
     matched.sort((a, b) => {
       const aLive = isLocalAgentRunLive(a.phase), bLive = isLocalAgentRunLive(b.phase);
       if (aLive !== bLive) return aLive ? -1 : 1;
-      return aLive ? b.startedAt - a.startedAt : (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt);
+      const diff = aLive
+        ? b.startedAt - a.startedAt
+        : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
+      return diff || a.runId.localeCompare(b.runId);
     });
-    groups.push({ key, title, runs: matched, totalCount: matched.length,
-      liveCount: matched.filter(run => isLocalAgentRunLive(run.phase)).length,
-      pendingMergeCount: matched.filter(run => !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active').length,
-      settledDeletableIds: matched.filter(run => !isLocalAgentRunLive(run.phase) && run.worktree?.status !== 'active').map(run => run.runId),
-      hasUnread: matched.some(run => options.unreadIds?.has(run.runId)),
-      latestActivityAt: Math.max(...matched.map(run => run.finishedAt ?? run.updatedAt ?? run.startedAt)),
-      ...(cwd ? { cwd } : {}),
+    const liveRuns = matched.filter(run => isLocalAgentRunLive(run.phase));
+    const liveCount = liveRuns.length;
+    const sortAnchor = liveCount > 0
+      ? Math.max(...liveRuns.map(run => run.startedAt))
+      : Math.max(...matched.map(run => run.finishedAt ?? run.startedAt));
+    groups.push({
+      group: {
+        key, title, runs: matched, totalCount: matched.length,
+        liveCount,
+        pendingMergeCount: matched.filter(run => !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active').length,
+        settledDeletableIds: matched.filter(run => !isLocalAgentRunLive(run.phase) && run.worktree?.status !== 'active').map(run => run.runId),
+        hasUnread: matched.some(run => options.unreadIds?.has(run.runId)),
+        latestActivityAt: Math.max(...matched.map(run => run.finishedAt ?? run.updatedAt ?? run.startedAt)),
+        ...(cwd ? { cwd } : {}),
+      },
+      sortAnchor,
     });
   }
-  return groups.sort((a, b) => Number(b.liveCount > 0) - Number(a.liveCount > 0) || b.latestActivityAt - a.latestActivityAt);
+  return groups
+    .sort((a, b) => Number(b.group.liveCount > 0) - Number(a.group.liveCount > 0) || b.sortAnchor - a.sortAnchor || a.group.key.localeCompare(b.group.key))
+    .map(entry => entry.group);
 }
 
 export function formatCompactRelativeTime(timestamp: number, now: number, locale: string): string {

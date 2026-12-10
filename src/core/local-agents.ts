@@ -33,6 +33,9 @@ export const LOCAL_AGENT_MAX_TIMEOUT_SECONDS = 3600;
 export const MAX_LOCAL_AGENT_EXCEPTIONS = 64;
 export const MAX_WORKTREE_SHARED_DIRS = 32;
 export const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
+export const DEFAULT_WORKTREE_AUTO_CLEAN_DAYS = 7;
+export const MIN_WORKTREE_AUTO_CLEAN_DAYS = 0;
+export const MAX_WORKTREE_AUTO_CLEAN_DAYS = 365;
 
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
   codex: BUILTIN_AGENT_MANIFESTS.codex.label,
@@ -78,6 +81,8 @@ export interface LocalAgentsConfig {
   worktreeSharedDirs?: string[];
   /** Optional setup command executed inside newly created isolated worktrees. */
   worktreeSetupCommand?: string;
+  /** Days before clean orphan worktree directories are automatically removed (0 disables TTL auto-cleanup; default 7). */
+  worktreeAutoCleanDays?: number;
 }
 
 export interface LocalAgentModelEntry {
@@ -203,11 +208,14 @@ export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
     allowWrite: false,
     writePolicy: 'read-only',
     timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
+    worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   };
 }
 
 export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig {
-  return localAgents ?? createDefaultLocalAgentsConfig();
+  if (!localAgents) return createDefaultLocalAgentsConfig();
+  if (localAgents.worktreeAutoCleanDays !== undefined) return localAgents;
+  return { ...localAgents, worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS };
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -303,6 +311,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'timeoutSeconds',
     'worktreeSharedDirs',
     'worktreeSetupCommand',
+    'worktreeAutoCleanDays',
   ]);
   const defaults = createDefaultLocalAgentsConfig();
   if (Object.hasOwn(src, 'agyPermissionReview') && typeof src.agyPermissionReview !== 'boolean') {
@@ -431,6 +440,15 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     if (trimmed.length > 0) worktreeSetupCommand = trimmed;
   }
 
+  let worktreeAutoCleanDays = defaults.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
+  if (Object.hasOwn(src, 'worktreeAutoCleanDays') && src.worktreeAutoCleanDays !== undefined) {
+    const v = src.worktreeAutoCleanDays;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < MIN_WORKTREE_AUTO_CLEAN_DAYS || v > MAX_WORKTREE_AUTO_CLEAN_DAYS) {
+      fail(`${basePath}.worktreeAutoCleanDays`, `must be a safe integer from ${MIN_WORKTREE_AUTO_CLEAN_DAYS} to ${MAX_WORKTREE_AUTO_CLEAN_DAYS}`);
+    }
+    worktreeAutoCleanDays = v;
+  }
+
   return {
     priority,
     ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
@@ -440,6 +458,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     allowWrite,
     writePolicy,
     timeoutSeconds,
+    worktreeAutoCleanDays,
     ...(worktreeSharedDirs ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),
   };

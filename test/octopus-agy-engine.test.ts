@@ -172,10 +172,11 @@ for (const source of ['managed', 'host'] as const) test(`native host reuses ${so
     command: peer, signal: controller.signal, timeoutMs: 5000, allowWrite: false, cwd: h.directory,
     prompt: 'hold until cancelled', onEvent(event) {
       events.push(event.kind);
+      if (event.kind === 'meta') assert.match(event.threadId!, /^acct-b/);
       if (event.kind === 'thinking') controller.abort();
     } });
   await assert.rejects(stopped, /abort|stopped/i);
-  assert.deepEqual(events, ['thinking']);
+  assert.deepEqual(events, ['meta', 'thinking']);
   assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === 'acct-b')?.activeLeases, 0);
   assert.deepEqual(agy.accounts.map(a => [a.modelsComplete, a.models?.includes('gpt-exclusive'), a.modelGroupQuotas?.gpt]),
     [[true, false, 'ok'], [true, true, 'ok']]);

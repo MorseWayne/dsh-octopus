@@ -4,7 +4,7 @@ import {
 } from '../core/categories.ts';
 import type { BuiltinId } from '../core/categories.ts';
 import {
-  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, isValidAgentId,
+  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS, isValidAgentId,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
@@ -69,7 +69,7 @@ export interface RoutingDraft {
 export type RoutingSection = 'default' | BuiltinId | string;
 export type RoutingField = 'provider' | 'model' | 'effort' | 'reviewer' | 'historyLimit' | 'localAgents' | 'id' | 'name' | 'purpose' | 'avoid';
 export type RoutingIssueReason =
-  | 'required' | 'history' | 'catalog' | 'catalogRequired' | 'structure'
+  | 'required' | 'history' | 'worktreeDays' | 'catalog' | 'catalogRequired' | 'structure'
   | 'customId' | 'customDuplicate' | 'customLimit' | 'text';
 export interface RoutingValidationIssue {
   section: RoutingSection;
@@ -314,6 +314,10 @@ export function routingDraftIssue(
   }
 
   if (draft.localAgents) {
+    const days = draft.localAgents.worktreeAutoCleanDays;
+    if (days !== undefined && (!Number.isSafeInteger(days) || days < MIN_WORKTREE_AUTO_CLEAN_DAYS || days > MAX_WORKTREE_AUTO_CLEAN_DAYS)) {
+      return { section: 'default', field: 'localAgents', reason: 'worktreeDays' };
+    }
     const t = draft.localAgents.timeoutSeconds;
     if (!Number.isSafeInteger(t) || t < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || t > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {
       return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Timeout must be ${LOCAL_AGENT_MIN_TIMEOUT_SECONDS}–${LOCAL_AGENT_MAX_TIMEOUT_SECONDS}s` };

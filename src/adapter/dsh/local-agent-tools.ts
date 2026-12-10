@@ -1,7 +1,10 @@
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { existsSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -21,9 +24,15 @@ import {
   type LocalAgentRunEvidence,
   type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection,
   type LocalAgentRunReviewInfo,
+  type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
+  type WorktreeCleanupResult,
+  type WorktreeReconcileState,
+  type WorktreeStorageItem,
+  type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import {
+  DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   DELEGATED_APPROVAL_POLICIES,
   isDelegatedApprovalPolicy,
   chooseAccount,
@@ -66,21 +75,61 @@ import {
   type LocalAgentRouteActions,
 } from './local-agent-tracker.ts';
 import {
+  cleanupWorktreeEntry,
+  cleanupWorktrees,
   createLocalAgentWorktree,
   discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
   getLocalAgentWorktreeFileDiff,
   InvalidDiffPath,
   mergeLocalAgentWorktree,
+  reconcileLocalAgentWorktree,
+  scanWorktreeStorage,
   verifyManagedWorktree,
+  type WorktreeMergeOptions,
+  type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 import { reviewShortlist } from './reviewed-dispatch.ts';
+
+function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
+  if (run.worktree && run.worktree.status !== 'active') return 'The worktree is closed.';
+  if (!canResumeLocalAgentRun(run)) return 'No agent was selected before interruption.';
+  if (run.worktree && !statSync(run.worktree.path, { throwIfNoEntry: false })?.isDirectory())
+    return `Worktree directory is missing. Restore it at ${run.worktree.path} before resuming.`;
+}
+
+async function coldRecoveryPrompt(run: LocalAgentRunSnapshot, turn: number, previous: string | undefined, followUp: string) {
+  const progress = (run.transcript ?? []).filter(item => item.id !== `user-turn-${turn}`).slice(-8).map(item =>
+    truncateRunText('text' in item ? item.text : item.title, 400));
+  let status = '';
+  if (run.worktree) {
+    try {
+      const { stdout } = await promisify(execFile)('git', ['--no-optional-locks', 'status', '--short'], {
+        cwd: run.worktree.path, timeout: 3000, maxBuffer: 256 * 1024,
+      });
+      status = truncateRunText(stdout, 3000) || '(clean)';
+    } catch { status = '(status unavailable)'; }
+  }
+  return [
+    'The previous attempt was interrupted before its thread could be resumed. Continue the same task in place on this fresh thread.',
+    `Original task: ${truncateRunText(run.description, 1000)}\n${truncateRunText(run.prompt ?? '', 4000)}`,
+    `Recent progress:\n${progress.join('\n')}\n${truncateRunText(previous ?? '', 2000)}`,
+    status && `Inspect existing worktree edits before continuing:\n${status}`,
+    `Follow-up:\n${followUp}`,
+  ].filter(Boolean).join('\n\n');
+}
 
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
 export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
 export const LOCAL_AGENT_RESULT_TOOL = 'local_agent_result';
 export const LOCAL_AGENT_CANCEL_TOOL = 'local_agent_cancel';
+export const LOCAL_AGENT_WORKTREE_TOOL = 'local_agent_worktree';
+
+const STARTUP_WORKTREE_RECONCILE_DELAY_MS = 2_000;
+const PERIODIC_WORKTREE_RECONCILE_INTERVAL_MS = 30 * 60_000;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const RECONCILE_STATES = new Set<WorktreeReconcileState>(['pending_changes', 'empty', 'merged_external', 'diverged', 'missing']);
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 
@@ -302,6 +351,10 @@ export class LocalAgentTools {
   private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string }>();
   private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
   private readonly liveControls = new Map<string, CodexLiveTurnHandle>();
+  private readonly pendingReconcileTimers = new Map<string, ReturnType<typeof setImmediate>>();
+  private readonly reconcilingRuns = new Set<string>();
+  private startupReconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  private periodicReconcileTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     ctx: Context,
@@ -325,7 +378,19 @@ export class LocalAgentTools {
     this.discovery = dependencies?.discovery ?? new LocalAgentDiscovery({ adapterRegistry: this.adapterRegistry });
     const storagePath = dependencies?.stateDir ? join(dependencies.stateDir, 'local-agent-runs.json') : undefined;
     this.worktreeBaseDir = dependencies?.stateDir ? join(dependencies.stateDir, 'worktrees') : undefined;
-    this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker(storagePath ? { storagePath } : undefined);
+    this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker({
+      ...(storagePath ? { storagePath } : {}),
+      onRunSettled: snapshot => {
+        if (snapshot.worktree?.status === 'active') {
+          this.scheduleRunWorktreeReconcile(snapshot.runId);
+        }
+      },
+      onRunEvicted: snapshot => {
+        if (snapshot.worktree?.status === 'active') {
+          void this.reconcileEvictedWorktree(snapshot.worktree);
+        }
+      },
+    });
     this.runner = dependencies?.runner ?? (request => this.adapterRegistry.get(request.agent).executeTurn(request));
     this.coverage = dependencies?.coverage;
     this.driver = new LocalAgentTurnDriver(this.tracker, owner => this.access.root(owner),
@@ -386,7 +451,7 @@ export class LocalAgentTools {
     }
   }
 
-  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest) {
+  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest, coldRecovery = false) {
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
@@ -398,9 +463,10 @@ export class LocalAgentTools {
     try {
       const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active' });
       if (execution.threadId) evidence.threadId = execution.threadId;
-      evidence.continuationMode = execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');
+      evidence.continuationMode = coldRecovery ? 'restarted_with_history'
+        : execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');
       if (execution.resumedVia) evidence.resumedVia = execution.resumedVia;
-      return { ...execution, evidence };
+      return { ...execution, continuationMode: evidence.continuationMode, evidence };
     } finally {
       if (worktree?.status === 'active') {
         try {
@@ -503,7 +569,7 @@ export class LocalAgentTools {
           id: `steer-skipped-${Date.now()}`,
           kind: 'status',
           at: Date.now(),
-          title: 'Could not steer run (session had not established a resumable thread yet)',
+          title: 'Could not steer run because it is no longer resumable',
           tone: 'warning',
         });
         return;
@@ -517,7 +583,13 @@ export class LocalAgentTools {
     }
 
     const latest = this.tracker.get(runId, false);
-    if (!latest || !latest.queuedPrompts?.length) return;
+    if (!latest) return;
+    if (!latest.queuedPrompts?.length) {
+      if (latest.worktree?.status === 'active') {
+        this.scheduleRunWorktreeReconcile(runId);
+      }
+      return;
+    }
 
     // 2) On failure or manual stop, pause queued prompts so they never run blindly into an error.
     if (!succeeded) {
@@ -529,11 +601,19 @@ export class LocalAgentTools {
         title: `Queued follow-ups paused (${latest.queuedPrompts.length} waiting)`,
         tone: 'warning',
       });
+      if (latest.worktree?.status === 'active') {
+        this.scheduleRunWorktreeReconcile(runId);
+      }
       return;
     }
 
     // 3) On clean completion, auto-drain the next queued prompt if not paused.
-    if (latest.queuePaused || !canResumeLocalAgentRun(latest)) return;
+    if (latest.queuePaused || !canResumeLocalAgentRun(latest)) {
+      if (latest.worktree?.status === 'active') {
+        this.scheduleRunWorktreeReconcile(runId);
+      }
+      return;
+    }
     const next = this.tracker.shiftQueuedPrompt(runId);
     if (!next) return;
     void this.resumeRunFromUi(runId, next.prompt, {
@@ -550,8 +630,8 @@ export class LocalAgentTools {
     options?: LocalAgentResumeOptions,
   ): Promise<CompletedLocalTurn> {
     const existing = this.tracker.get(runId, false);
-    if (!existing || !existing.agent || !existing.threadId) {
-      throw new PreparationRefused(`Cannot resume local agent run "${runId}": missing agent or threadId.`);
+    if (!existing || !existing.agent) {
+      throw new PreparationRefused(`Cannot resume local agent run "${runId}": missing agent.`);
     }
     if (options?.approvalPolicy && existing.agent !== 'agy')
       throw new PreparationRefused('approval_policy requires the AGY executor.');
@@ -572,7 +652,7 @@ export class LocalAgentTools {
       : (existing.cwd ?? process.cwd());
     const effectiveAllowWrite = existing.worktree?.status === 'active'
       ? true
-      : !existing.readOnly;
+      : !existing.readOnly && existing.evidence?.writeBoundary !== 'worktree';
 
     checkWriteBoundary(options?.constraints, existing.worktree?.status === 'active' ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only');
     let displayModel = existing.model ?? existing.cliModel ?? '';
@@ -602,23 +682,39 @@ export class LocalAgentTools {
       }
     }
 
+    const cold = !existing.threadId;
+    let resumeAccount = existing.accountId;
     let summary = existing.routeSummary;
-    if (options?.constraints || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
+    if ((cold && !cliModel) || options?.constraints || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
       const selection = selectLocalAgentTarget(localCfg, statuses, {
-        agent: existing.agent, category: existing.category, requestedModel: displayModel,
+        agent: existing.agent, category: existing.category, ...(displayModel ? { requestedModel: displayModel } : {}),
         ...(existing.accountId ? { accountId: existing.accountId } : {}),
         ...(displayEffort ? { requestedEffort: displayEffort } : {}),
-        constraints: { ...options?.constraints, requiresResume: true }, priority: routing.preference ?? 'balanced',
+        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume) }, priority: routing.preference ?? 'balanced',
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
       });
-      if (selection.accountId !== existing.accountId) throw new PreparationRefused('Cannot change account on resume.');
+      if (cold && !resumeAccount) resumeAccount = selection.accountId;
+      if (cold && !cliModel) {
+        displayModel = selection.model;
+        displayEffort = selection.effort ?? null;
+        cliModel = selection.cliModel;
+        cliEffort = selection.cliEffort;
+      }
+      if (selection.accountId !== resumeAccount) throw new PreparationRefused('Cannot change account on resume.');
       summary = selection.explanation.summary;
-    } else if (chosenStatus.manifest?.supportsNativeResume === false) {
+    } else if (existing.threadId && chosenStatus.manifest?.supportsNativeResume === false) {
       throw new PreparationRefused(`${chosenStatus.label} does not support native resume.`);
     }
-    const route = { ...(summary ? { routeSummary: summary } : {}), ...(existing.accountId ? { accountId: existing.accountId } : {}) };
+    const route = { ...(summary ? { routeSummary: summary } : {}), ...(resumeAccount ? { accountId: resumeAccount } : {}) };
     this.tracker.updateMeta(runId, { ...route, model: displayModel, effort: displayEffort, cliModel,
       ...(cliEffort ? { cliEffort } : {}) });
+    if (cold) {
+      const previous = this.tracker.turnResult(runId, turn - 1);
+      prompt = await coldRecoveryPrompt(this.tracker.get(runId, true)!, turn, previous?.error ?? previous?.response, prompt);
+      this.tracker.updateMeta(runId, { continuationMode: 'restarted_with_history' });
+      this.tracker.upsertTranscript(runId, { kind: 'status', id: `cold-recovery-${turn}`, at: Date.now(),
+        title: 'In-place cold recovery on a fresh thread', detail: effectiveCwd });
+    }
     const wrappedPrompt = effectiveAllowWrite
       ? prompt
       : `${READ_ONLY_BOUNDARY}\n\n${prompt}`;
@@ -662,7 +758,7 @@ export class LocalAgentTools {
         allowWrite: effectiveAllowWrite,
         timeoutMs: localCfg.timeoutSeconds * 1000,
         signal: runSignal,
-        resumeThreadId: existing.threadId!,
+        ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
         turnIndex: turn,
         ...fastOpts,
         ...(bridge ? { capabilityBridge: bridge } : {}),
@@ -687,7 +783,7 @@ export class LocalAgentTools {
           }
           this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
         },
-      });
+      }, cold);
     });
 
     if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
@@ -733,8 +829,9 @@ export class LocalAgentTools {
     if (isLocalAgentRunLive(existing.phase)) {
       return { ok: false, status: 409, error: 'Run is currently active' };
     }
-    if (!canResumeLocalAgentRun(existing)) {
-      return { ok: false, status: 400, error: 'This run cannot be resumed (missing threadId or worktree closed)' };
+    const blocker = resumeBlocker(existing);
+    if (blocker) {
+      return { ok: false, status: 400, error: blocker };
     }
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     if (owner ? !this.access.root(owner) : existing.sessionId || (existing.agent && this.adapterRegistry.get(existing.agent).requiresParent)) return { ok: false, status: 409, error: 'Open the owning session before resuming this run' };
@@ -1169,7 +1266,7 @@ export class LocalAgentTools {
       category: cat.id,
       description,
       prompt,
-      readOnly: !initialAllowWrite,
+      readOnly: requestedWorktree || !initialAllowWrite,
       cwd: baseCwd,
       ...(requestedAgent ? { agent: requestedAgent, agentLabel: formatLocalAgentLabel(requestedAgent) } : {}),
       ...(requestedModel ? { model: requestedModel } : {}),
@@ -1206,6 +1303,7 @@ export class LocalAgentTools {
 
       this.tracker.updateMeta(runId, {
         agent: finalAgent,
+        ...(chosen.accountId ? { accountId: chosen.accountId } : {}),
         agentLabel: chosen.label,
         model: finalModel,
         effort: finalEffort ?? null,
@@ -1325,7 +1423,7 @@ export class LocalAgentTools {
             ...(localCfg.worktreeSetupCommand ? { setupCommand: localCfg.worktreeSetupCommand } : {}),
           });
           effectiveCwd = worktreeInfo.path;
-          this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo });
+          this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo, readOnly: false });
           const setupParts: string[] = [];
           const synced = worktreeInfo.syncedDirtyFiles ?? 0;
           if (synced > 0) setupParts.push(`synced ${synced} uncommitted file${synced === 1 ? '' : 's'}`);
@@ -1540,69 +1638,457 @@ export class LocalAgentTools {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      merge: async (runId, options) => {
-        const run = this.tracker.get(runId, false);
-        if (!run) return { ok: false, status: 404, error: 'Run not found' };
-        if (isLocalAgentRunLive(run.phase)) return { ok: false, status: 409, error: 'Wait for the active run to finish before merging' };
-        if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
-        if (run.worktree.status !== 'active') return { ok: false, status: 409, error: `Worktree is already ${run.worktree.status}` };
+      merge: (runId, options) => this.mergeWorktreeForRun(runId, options, 'ui'),
+      discard: runId => this.discardWorktreeForRun(runId),
+      worktrees: async () => {
         try {
-          const result = await mergeLocalAgentWorktree(runId, run.worktree, options);
-          if (!result.ok) {
-            return {
-              ok: false,
-              status: result.conflict ? 409 : 500,
-              ...(result.conflict ? { conflict: true } : {}),
-              error: result.message,
-            };
-          }
-          const updatedWorktree: LocalAgentWorktreeInfo = {
-            ...run.worktree,
-            status: 'merged',
-            mergedAt: Date.now(),
-            ...(result.commit ? { mergeCommit: result.commit } : {}),
-            ...(result.strategy ? { mergeStrategy: result.strategy } : {}),
-          };
-          const updated = this.tracker.updateWorktree(runId, updatedWorktree);
-          this.tracker.upsertTranscript(runId, {
-            id: `worktree-merged-${Date.now()}`,
-            kind: 'status',
-            at: Date.now(),
-            title: result.message,
-            ...(result.commit ? { detail: `commit: ${result.commit}` } : {}),
-            tone: 'success',
-          });
-          return { ok: true, result, ...(updated ? { run: updated } : {}) };
+          return { ok: true, snapshot: await this.inspectWorktrees() };
         } catch (err) {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
         }
       },
-      discard: async (runId) => {
-        const run = this.tracker.get(runId, false);
-        if (!run) return { ok: false, status: 404, error: 'Run not found' };
-        if (isLocalAgentRunLive(run.phase)) return { ok: false, status: 409, error: 'Stop the active run before discarding its worktree' };
-        if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
-        if (run.worktree.status !== 'active') return { ok: false, status: 409, error: `Worktree is already ${run.worktree.status}` };
-        try {
-          await discardLocalAgentWorktree(run.worktree);
-          const updated = this.tracker.updateWorktree(runId, {
-            ...run.worktree,
-            status: 'discarded',
-            discardedAt: Date.now(),
-          });
-          this.tracker.upsertTranscript(runId, {
-            id: `worktree-discarded-${Date.now()}`,
-            kind: 'status',
-            at: Date.now(),
-            title: `Discarded worktree branch ${run.worktree.branch}`,
-            tone: 'warning',
-          });
-          return { ok: true, ...(updated ? { run: updated } : {}) };
-        } catch (err) {
-          return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };
-        }
-      },
+      reconcileWorktrees: options => this.reconcileWorktrees(options),
+      cleanupWorktrees: options => this.cleanupWorktreesAction(options),
     };
+  }
+
+  private readAutoCleanDays(): number {
+    try {
+      const cfg = typeof this.access?.config === 'function' ? this.access.config() : undefined;
+      return effectiveLocalAgentsConfig(cfg?.localAgents).worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
+    } catch {
+      return DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
+    }
+  }
+
+  private scheduleRunWorktreeReconcile(runId: string): void {
+    if (this.lifetime.signal.aborted || this.pendingReconcileTimers.has(runId)) return;
+    const handle = setImmediate(() => {
+      this.pendingReconcileTimers.delete(runId);
+      if (this.lifetime.signal.aborted) return;
+      const run = this.tracker.get(runId, false);
+      if (!run || isLocalAgentRunLive(run.phase) || run.worktree?.status !== 'active') return;
+      if (this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
+      void this.reconcileSingleRun(runId, { autoClean: true }).catch(() => {});
+    });
+    handle.unref();
+    this.pendingReconcileTimers.set(runId, handle);
+  }
+
+  private async reconcileEvictedWorktree(worktree: LocalAgentWorktreeInfo): Promise<void> {
+    if (this.lifetime.signal.aborted) return;
+    try {
+      const outcome = await reconcileLocalAgentWorktree(worktree);
+      if (this.lifetime.signal.aborted) return;
+      if (outcome.state === 'empty' || outcome.state === 'merged_external') {
+        await cleanupWorktreeEntry(
+          { path: worktree.path, branch: worktree.branch, repoRoot: worktree.repoRoot, linkedPaths: worktree.setup?.linked },
+          this.worktreeBaseDir ?? dirname(worktree.path),
+        );
+      }
+    } catch { /* Leave unreachable/dirty evicted worktrees intact for storage inspection. */ }
+  }
+
+  private async applyReconcileOutcome(
+    runId: string,
+    expected: LocalAgentWorktreeInfo,
+    expectedTurn: number | undefined,
+    outcome: WorktreeReconcileOutcome,
+    options: { autoClean: boolean },
+  ): Promise<{ cleaned: boolean; run?: LocalAgentRunSnapshot }> {
+    const current = this.tracker.get(runId, false);
+    if (
+      !current
+      || isLocalAgentRunLive(current.phase)
+      || current.worktree?.status !== 'active'
+      || current.worktree.path !== expected.path
+      || (expectedTurn !== undefined && (current.turns ?? 1) !== expectedTurn)
+    ) {
+      return { cleaned: false, ...(current ? { run: current } : {}) };
+    }
+    if (options.autoClean && (this.pendingSteers.has(runId) || (current.phase === 'completed' && !current.queuePaused && current.queuedPrompts?.length))) {
+      return { cleaned: false, run: current };
+    }
+
+    const now = Date.now();
+    const baseDir = this.worktreeBaseDir ?? dirname(current.worktree.path);
+    const tryClean = async (): Promise<boolean> => {
+      try {
+        await cleanupWorktreeEntry(
+          { path: current.worktree!.path, branch: current.worktree!.branch, repoRoot: current.worktree!.repoRoot, linkedPaths: current.worktree!.setup?.linked },
+          baseDir,
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (outcome.state === 'empty') {
+      if (options.autoClean) {
+        const cleaned = await tryClean();
+        if (cleaned) {
+          const detail = 'Automatically cleaned empty worktree with no changes';
+          const updated = this.tracker.updateWorktree(runId, {
+            ...current.worktree,
+            status: 'discarded',
+            discardedAt: now,
+            reconciledAt: now,
+            reconcileState: 'empty',
+            reconcileDetail: detail,
+          });
+          this.tracker.upsertTranscript(runId, {
+            id: `worktree-empty-cleaned-${now}`,
+            kind: 'status',
+            at: now,
+            title: `Cleaned empty worktree branch ${current.worktree.branch}`,
+            tone: 'neutral',
+          });
+          return { cleaned: true, ...(updated ? { run: updated } : {}) };
+        }
+      }
+      if (current.worktree.reconcileState !== 'empty' || current.worktree.reconcileDetail !== outcome.detail) {
+        const updated = this.tracker.updateWorktree(runId, {
+          ...current.worktree,
+          reconciledAt: now,
+          reconcileState: 'empty',
+          reconcileDetail: outcome.detail,
+        });
+        return { cleaned: false, ...(updated ? { run: updated } : {}) };
+      }
+      return { cleaned: false, run: current };
+    }
+
+    if (outcome.state === 'merged_external') {
+      const cleaned = options.autoClean ? await tryClean() : false;
+      const updated = this.tracker.updateWorktree(runId, {
+        ...current.worktree,
+        status: 'merged',
+        mergedVia: 'external',
+        mergedAt: now,
+        reconciledAt: now,
+        reconcileState: 'merged_external',
+        reconcileDetail: outcome.detail,
+      });
+      this.tracker.upsertTranscript(runId, {
+        id: `worktree-merged-external-${now}`,
+        kind: 'status',
+        at: now,
+        title: `Worktree branch ${current.worktree.branch} merged externally`,
+        ...(outcome.detail ? { detail: outcome.detail } : {}),
+        tone: 'success',
+      });
+      return { cleaned, ...(updated ? { run: updated } : {}) };
+    }
+
+    if (outcome.state === 'missing') {
+      if (outcome.branchMerged === true) {
+        const cleaned = options.autoClean ? await tryClean() : false;
+        const updated = this.tracker.updateWorktree(runId, {
+          ...current.worktree,
+          status: 'merged',
+          mergedVia: 'external',
+          mergedAt: now,
+          reconciledAt: now,
+          reconcileState: 'missing',
+          reconcileDetail: outcome.detail,
+        });
+        return { cleaned, ...(updated ? { run: updated } : {}) };
+      }
+      if (outcome.branchExists !== true || outcome.hasUnmergedCommits !== true) {
+        const cleaned = options.autoClean ? await tryClean() : false;
+        const updated = this.tracker.updateWorktree(runId, {
+          ...current.worktree,
+          status: 'discarded',
+          discardedAt: now,
+          reconciledAt: now,
+          reconcileState: 'missing',
+          reconcileDetail: outcome.detail,
+        });
+        return { cleaned, ...(updated ? { run: updated } : {}) };
+      }
+    }
+
+    if (current.worktree.reconcileState !== outcome.state || current.worktree.reconcileDetail !== outcome.detail) {
+      const updated = this.tracker.updateWorktree(runId, {
+        ...current.worktree,
+        reconciledAt: now,
+        reconcileState: outcome.state,
+        reconcileDetail: outcome.detail,
+      });
+      return { cleaned: false, ...(updated ? { run: updated } : {}) };
+    }
+    return { cleaned: false, run: current };
+  }
+
+  async reconcileSingleRun(
+    runId: string,
+    options?: { autoClean?: boolean },
+  ): Promise<
+    | { ok: true; outcome?: WorktreeReconcileOutcome; cleaned: boolean; run?: LocalAgentRunSnapshot }
+    | { ok: false; status: number; error: string }
+  > {
+    const run = this.tracker.get(runId, false);
+    if (!run) return { ok: false, status: 404, error: 'Run not found' };
+    if (isLocalAgentRunLive(run.phase)) return { ok: false, status: 409, error: 'Run is currently active' };
+    if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
+    if (run.worktree.status !== 'active') {
+      if (options?.autoClean === true && (run.worktree.status === 'merged' || run.worktree.status === 'discarded') && existsSync(run.worktree.path)) {
+        try {
+          await cleanupWorktreeEntry(
+            { path: run.worktree.path, branch: run.worktree.branch, repoRoot: run.worktree.repoRoot, linkedPaths: run.worktree.setup?.linked },
+            this.worktreeBaseDir ?? dirname(run.worktree.path),
+          );
+          return { ok: true, cleaned: true, run };
+        } catch {
+          return { ok: true, cleaned: false, run };
+        }
+      }
+      return { ok: true, cleaned: false, run };
+    }
+    if (this.reconcilingRuns.has(runId)) {
+      return { ok: true, cleaned: false, run };
+    }
+    this.reconcilingRuns.add(runId);
+    try {
+      const outcome = await reconcileLocalAgentWorktree(run.worktree);
+      const applied = await this.applyReconcileOutcome(runId, run.worktree, run.turns ?? 1, outcome, {
+        autoClean: options?.autoClean === true,
+      });
+      return { ok: true, outcome, cleaned: applied.cleaned, ...(applied.run ? { run: applied.run } : {}) };
+    } finally {
+      this.reconcilingRuns.delete(runId);
+    }
+  }
+
+  private markCleanedRunInTracker(item: WorktreeStorageItem): void {
+    if (!item.runId) return;
+    const run = this.tracker.get(item.runId, false);
+    if (!run?.worktree || run.worktree.status !== 'active') return;
+    const now = Date.now();
+    const reconcileState = RECONCILE_STATES.has(item.classification as WorktreeReconcileState)
+      ? (item.classification as WorktreeReconcileState)
+      : undefined;
+    const mergedExternally = item.classification === 'merged_external'
+      || (item.classification === 'missing' && /already merged|patch-equivalent/i.test(item.detail ?? ''));
+    if (mergedExternally) {
+      this.tracker.updateWorktree(run.runId, {
+        ...run.worktree,
+        status: 'merged',
+        mergedVia: 'external',
+        mergedAt: now,
+        reconciledAt: now,
+        reconcileState: reconcileState ?? 'merged_external',
+        reconcileDetail: item.detail,
+      });
+    } else {
+      this.tracker.updateWorktree(run.runId, {
+        ...run.worktree,
+        status: 'discarded',
+        discardedAt: now,
+        reconciledAt: now,
+        ...(reconcileState ? { reconcileState } : {}),
+        reconcileDetail: item.detail,
+      });
+    }
+  }
+
+  async inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
+    const autoCleanDays = this.readAutoCleanDays();
+    const baseDir = this.worktreeBaseDir ?? '';
+    const snapshot = await scanWorktreeStorage({
+      baseDir,
+      runs: this.tracker.list(),
+      autoCleanDays,
+    });
+    for (const item of snapshot.items) {
+      if (!item.runId) continue;
+      const run = this.tracker.get(item.runId, false);
+      if (!run?.worktree || run.worktree.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
+      if (item.classification === 'merged_external' || item.classification === 'diverged' || item.classification === 'pending_changes' || item.classification === 'empty') {
+        const outcome: WorktreeReconcileOutcome = {
+          state: item.classification,
+          hasChanges: item.hasChanges,
+          ...(item.changedFilesCount !== undefined ? { changedFilesCount: item.changedFilesCount } : {}),
+          ...(item.additions !== undefined ? { additions: item.additions } : {}),
+          ...(item.deletions !== undefined ? { deletions: item.deletions } : {}),
+          ...(item.detail ? { detail: item.detail } : {}),
+        };
+        const applied = await this.applyReconcileOutcome(run.runId, run.worktree, run.turns ?? 1, outcome, { autoClean: false });
+        if (applied.run?.worktree) item.worktreeStatus = applied.run.worktree.status;
+      } else if (item.classification === 'missing') {
+        const res = await this.reconcileSingleRun(run.runId, { autoClean: false });
+        if (res.ok && res.run?.worktree) item.worktreeStatus = res.run.worktree.status;
+      }
+    }
+    return snapshot;
+  }
+
+  async reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): Promise<
+    | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
+    | { ok: false; status: number; error: string }
+  > {
+    const autoClean = options?.autoClean === true;
+    const cleaned: string[] = [];
+    let reconciled = 0;
+
+    if (options?.runId) {
+      const before = this.tracker.get(options.runId, false);
+      const res = await this.reconcileSingleRun(options.runId, { autoClean });
+      if (!res.ok) return res;
+      if (res.outcome) reconciled = 1;
+      if (res.cleaned && before?.worktree) cleaned.push(basename(before.worktree.path));
+    } else {
+      for (const run of this.tracker.list()) {
+        if (!run.worktree || isLocalAgentRunLive(run.phase)) continue;
+        const isLingeringClosed = autoClean
+          && (run.worktree.status === 'merged' || run.worktree.status === 'discarded')
+          && existsSync(run.worktree.path);
+        if (run.worktree.status !== 'active' && !isLingeringClosed) continue;
+        const wtPath = run.worktree.path;
+        const res = await this.reconcileSingleRun(run.runId, { autoClean });
+        if (res.ok) {
+          if (res.outcome) reconciled++;
+          if (res.cleaned) cleaned.push(basename(wtPath));
+        }
+      }
+    }
+
+    const snapshot = await scanWorktreeStorage({
+      baseDir: this.worktreeBaseDir ?? '',
+      runs: this.tracker.list(),
+      autoCleanDays: this.readAutoCleanDays(),
+    });
+    return { ok: true, reconciled, cleaned, snapshot };
+  }
+
+  async cleanupWorktreesAction(
+    options: { mode: 'safe' } | { mode: 'selected'; ids: string[] },
+  ): Promise<WorktreeCleanupResult & { status?: number }> {
+    return cleanupWorktrees({
+      baseDir: this.worktreeBaseDir ?? '',
+      runs: () => this.tracker.list(),
+      autoCleanDays: this.readAutoCleanDays(),
+      mode: options.mode,
+      ...(options.mode === 'selected' ? { ids: options.ids } : {}),
+      onItemCleaned: item => this.markCleanedRunInTracker(item),
+    });
+  }
+
+  async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
+    if (this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
+    const result = await this.reconcileWorktrees({ autoClean: true });
+    if (!result.ok || this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
+    const cleaned = [...result.cleaned];
+    const autoCleanDays = this.readAutoCleanDays();
+    if (this.worktreeBaseDir && autoCleanDays > 0) {
+      const cutoffMs = now - autoCleanDays * MS_PER_DAY;
+      for (const item of result.snapshot.items) {
+        if (this.lifetime.signal.aborted) break;
+        if (item.classification !== 'orphan_clean' || !item.safeToAutoClean) continue;
+        if (item.updatedAt > cutoffMs) continue;
+        try {
+          await cleanupWorktreeEntry(
+            { path: item.path, branch: item.branch, repoRoot: item.repoRoot },
+            this.worktreeBaseDir,
+          );
+          cleaned.push(item.id);
+        } catch { /* ignore individual orphan cleanup error during background sweep */ }
+      }
+    }
+    return { reconciled: result.reconciled, cleaned };
+  }
+
+  stopMaintenanceTimers(): void {
+    if (this.startupReconcileTimer) {
+      clearTimeout(this.startupReconcileTimer);
+      this.startupReconcileTimer = undefined;
+    }
+    if (this.periodicReconcileTimer) {
+      clearInterval(this.periodicReconcileTimer);
+      this.periodicReconcileTimer = undefined;
+    }
+    for (const timer of this.pendingReconcileTimers.values()) {
+      clearImmediate(timer);
+    }
+    this.pendingReconcileTimers.clear();
+  }
+
+  private async mergeWorktreeForRun(
+    runId: string,
+    options: WorktreeMergeOptions | undefined,
+    via: 'ui' | 'agent',
+  ) {
+    const run = this.tracker.get(runId, false);
+    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+    if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Wait for the active run to finish before merging' };
+    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
+    if (run.worktree.status !== 'active') return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
+    try {
+      const result = await mergeLocalAgentWorktree(runId, run.worktree, options);
+      if (!result.ok) {
+        return {
+          ok: false as const,
+          status: result.conflict ? 409 : 500,
+          ...(result.conflict ? { conflict: true } : {}),
+          error: result.message,
+        };
+      }
+      const now = Date.now();
+      const updatedWorktree: LocalAgentWorktreeInfo = {
+        ...run.worktree,
+        status: 'merged',
+        mergedAt: now,
+        mergedVia: via,
+        reconciledAt: now,
+        reconcileState: undefined,
+        reconcileDetail: undefined,
+        ...(result.commit ? { mergeCommit: result.commit } : {}),
+        ...(result.strategy ? { mergeStrategy: result.strategy } : {}),
+      };
+      delete updatedWorktree.reconcileState;
+      delete updatedWorktree.reconcileDetail;
+      const updated = this.tracker.updateWorktree(runId, updatedWorktree);
+      this.tracker.upsertTranscript(runId, {
+        id: `worktree-merged-${now}`,
+        kind: 'status',
+        at: now,
+        title: result.message,
+        ...(result.commit ? { detail: `commit: ${result.commit}` } : {}),
+        tone: 'success',
+      });
+      return { ok: true as const, result, ...(updated ? { run: updated } : {}) };
+    } catch (err) {
+      return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async discardWorktreeForRun(runId: string) {
+    const run = this.tracker.get(runId, false);
+    if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+    if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Stop the active run before discarding its worktree' };
+    if (!run.worktree) return { ok: false as const, status: 400, error: 'Run does not use an isolated worktree' };
+    if (run.worktree.status !== 'active') return { ok: false as const, status: 409, error: `Worktree is already ${run.worktree.status}` };
+    try {
+      await discardLocalAgentWorktree(run.worktree);
+      const now = Date.now();
+      const updated = this.tracker.updateWorktree(runId, {
+        ...run.worktree,
+        status: 'discarded',
+        discardedAt: now,
+        reconciledAt: now,
+      });
+      this.tracker.upsertTranscript(runId, {
+        id: `worktree-discarded-${now}`,
+        kind: 'status',
+        at: now,
+        title: `Discarded worktree branch ${run.worktree.branch}`,
+        tone: 'warning',
+      });
+      return { ok: true as const, ...(updated ? { run: updated } : {}) };
+    } catch (err) {
+      return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   activeAgents(): LocalAgentId[] {
@@ -1629,12 +2115,26 @@ export class LocalAgentTools {
     }
     const active = this.activeAgents();
     const tools = active.length > 0 ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
-    if (tools.length || this.tracker.list(String(agent.id)).length) tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL);
+    if (tools.length || this.tracker.list(String(agent.id)).length) {
+      tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL, LOCAL_AGENT_WORKTREE_TOOL);
+    }
     this.registry.set(agent, tools);
   }
 
   install(): void {
+    this.stopMaintenanceTimers();
+    this.startupReconcileTimer = setTimeout(() => {
+      this.startupReconcileTimer = undefined;
+      void this.runScheduledWorktreeMaintenance().catch(() => {});
+    }, STARTUP_WORKTREE_RECONCILE_DELAY_MS);
+    this.startupReconcileTimer.unref();
+    this.periodicReconcileTimer = setInterval(() => {
+      void this.runScheduledWorktreeMaintenance().catch(() => {});
+    }, PERIODIC_WORKTREE_RECONCILE_INTERVAL_MS);
+    this.periodicReconcileTimer.unref();
+
     this.ctx.effect(() => async () => {
+      this.stopMaintenanceTimers();
       this.lifetime.abort();
       this.discovery.invalidate();
       await this.driver.dispose();
@@ -1678,6 +2178,97 @@ export class LocalAgentTools {
         const run = ownedTurn(exec.agent, run_id, turn);
         if (run.turns !== turn) throw new PreparationRefused('Not the current turn; no turn was stopped');
         return { runId: run_id, turn, status: this.tracker.cancel(run_id, 'Stopped by the owning agent', turn) };
+      },
+    }));
+    this.registry.register(defineTool({
+      name: LOCAL_AGENT_WORKTREE_TOOL,
+      description: 'Merge, mark externally merged, discard, or reconcile a settled local agent run\'s isolated Git worktree.',
+      parameters: {
+        run_id: { type: 'string', required: true, description: 'Local run ID from the delegation receipt.' },
+        action: { type: 'string', required: true, enum: ['merge', 'mark_merged', 'discard', 'reconcile'], description: 'Worktree lifecycle action.' },
+        strategy: { type: 'string', enum: ['merge', 'squash'], description: 'Optional strategy for action "merge".' },
+        commit_message: { type: 'string', description: 'Optional commit message for action "merge".' },
+      },
+      output: jsonOutput,
+      execute: async ({ run_id, action, strategy, commit_message }, exec) => {
+        if (!exec.agent || !this.access.root(exec.agent)) {
+          throw new PreparationRefused('A live root assistant is required');
+        }
+        const runId = typeof run_id === 'string' ? run_id.trim() : '';
+        if (!runId) throw new PreparationRefused('Expected a non-empty run_id');
+        const run = this.tracker.get(runId, false);
+        if (!run || run.sessionId !== String(exec.agent.id)) {
+          throw new PreparationRefused('Local agent run not found in this session');
+        }
+        if (isLocalAgentRunLive(run.phase)) {
+          throw new PreparationRefused('Wait for the active local agent run to finish before managing its worktree');
+        }
+        if (!run.worktree) {
+          throw new PreparationRefused('Local agent run does not use an isolated worktree');
+        }
+        const toJsonResult = (payload: Record<string, unknown>) => JSON.parse(JSON.stringify(payload));
+        if (action === 'merge') {
+          const mergeStrategy = strategy === 'squash' ? 'squash' : strategy === 'merge' ? 'merge' : undefined;
+          const mergeOpts: WorktreeMergeOptions | undefined = (mergeStrategy || commit_message !== undefined)
+            ? { ...(mergeStrategy ? { strategy: mergeStrategy } : {}), ...(commit_message !== undefined ? { commitMessage: commit_message } : {}) }
+            : undefined;
+          const res = await this.mergeWorktreeForRun(runId, mergeOpts, 'agent');
+          if (!res.ok) {
+            return toJsonResult({ ok: false, runId, action, ...(res.conflict ? { conflict: true } : {}), error: res.error });
+          }
+          return toJsonResult({ ok: true, runId, action, result: res.result, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
+        }
+        if (action === 'mark_merged') {
+          if (run.worktree.status === 'merged' && !existsSync(run.worktree.path)) {
+            return toJsonResult({ ok: true, runId, action, alreadyMerged: true, worktree: run.worktree });
+          }
+          if (run.worktree.status !== 'active' && run.worktree.status !== 'merged') {
+            throw new PreparationRefused(`Worktree is already ${run.worktree.status}`);
+          }
+          const outcome = await reconcileLocalAgentWorktree(run.worktree);
+          await cleanupWorktreeEntry(
+            { path: run.worktree.path, branch: run.worktree.branch, repoRoot: run.worktree.repoRoot, linkedPaths: run.worktree.setup?.linked },
+            this.worktreeBaseDir ?? dirname(run.worktree.path),
+          );
+          const now = Date.now();
+          const updated = this.tracker.updateWorktree(runId, {
+            ...run.worktree,
+            status: 'merged',
+            mergedVia: 'agent',
+            mergedAt: now,
+            reconciledAt: now,
+            reconcileState: outcome.state,
+            ...(outcome.detail ? { reconcileDetail: outcome.detail } : {}),
+          });
+          this.tracker.upsertTranscript(runId, {
+            id: `worktree-mark-merged-${now}`,
+            kind: 'status',
+            at: now,
+            title: `Marked worktree branch ${run.worktree.branch} as merged`,
+            ...(outcome.detail ? { detail: outcome.detail } : {}),
+            tone: 'success',
+          });
+          const verified = outcome.state === 'merged_external' || outcome.state === 'empty' || outcome.branchMerged === true;
+          return toJsonResult({ ok: true, runId, action, verified, reconcile: outcome, ...(updated?.worktree ? { worktree: updated.worktree } : {}) });
+        }
+        if (action === 'discard') {
+          const res = await this.discardWorktreeForRun(runId);
+          if (!res.ok) return toJsonResult({ ok: false, runId, action, error: res.error });
+          return toJsonResult({ ok: true, runId, action, ...(res.run?.worktree ? { worktree: res.run.worktree } : {}) });
+        }
+        if (action === 'reconcile') {
+          const res = await this.reconcileSingleRun(runId, { autoClean: true });
+          if (!res.ok) return toJsonResult({ ok: false, runId, action, error: res.error });
+          return toJsonResult({
+            ok: true,
+            runId,
+            action,
+            cleaned: res.cleaned,
+            ...(res.outcome ? { reconcile: res.outcome } : {}),
+            ...(res.run?.worktree ? { worktree: res.run.worktree } : {}),
+          });
+        }
+        throw new PreparationRefused(`Unsupported worktree action "${String(action)}"`);
       },
     }));
 
@@ -1749,7 +2340,7 @@ export class LocalAgentTools {
       parameters: {
         category: { type: 'string', required: true, description: 'Active task category ID (e.g. code-review, debugging, scout, deep, frontend-engineering).' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints, and acceptance criteria (or follow-up prompt when resume_run_id is provided).' },
-        description: { type: 'string', required: true, description: 'Short task summary (up to 200 characters).' },
+        description: { type: 'string', required: true, description: 'Short user-facing task title displayed in the UI (up to 200 characters). Write it in the user\'s conversation language (e.g., concise Simplified Chinese when conversing in Chinese), plain and readable.' },
         workload: { type: 'string', enum: [...workloads], description: 'Workload kind for model ranking (defaults to repository-code).' },
         depth: { type: 'string', enum: ['routine', 'complex'], description: 'Reasoning complexity (defaults to routine).' },
         focus: { type: 'string', enum: [...focuses], description: 'Optional specific focus for model selection.' },
@@ -1838,13 +2429,14 @@ export class LocalAgentTools {
           if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
           }
-          this.driver.checkAdmission(caller, resumeRunId);
           if (isLocalAgentRunLive(existing.phase)) {
             throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": it is currently active.`);
           }
-          if (!canResumeLocalAgentRun(existing)) {
-            throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": missing threadId or its worktree is closed.`);
+          const blocker = resumeBlocker(existing);
+          if (blocker) {
+            throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${blocker}`);
           }
+          this.driver.checkAdmission(caller, resumeRunId);
           const prepared = this.tracker.prepareResume(resumeRunId, prompt);
           if (!prepared) {
             throw new PreparationRefused(`Failed to prepare resume for local agent run "${resumeRunId}".`);

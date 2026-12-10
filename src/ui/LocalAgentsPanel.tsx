@@ -5,6 +5,7 @@ import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
   MAX_LOCAL_AGENT_EXCEPTIONS,
+  DEFAULT_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS, MIN_WORKTREE_AUTO_CLEAN_DAYS,
   MAX_WORKTREE_SETUP_COMMAND_CHARS,
   MAX_WORKTREE_SHARED_DIRS,
   effectiveLocalAgentWritePolicy,
@@ -511,6 +512,13 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           })}
         </div>
 
+        <label className="dtr-field">
+          {t('wtDays')}
+          <input type="number" min={MIN_WORKTREE_AUTO_CLEAN_DAYS} max={MAX_WORKTREE_AUTO_CLEAN_DAYS} step={1}
+            disabled={disabled} value={Number.isNaN(localCfg.worktreeAutoCleanDays) ? '' : localCfg.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS}
+            onChange={event => update({ worktreeAutoCleanDays: event.currentTarget.valueAsNumber })}/>
+          <span className="dtr-muted">{t('wtDaysHint')}</span>
+        </label>
         <label className="dtr-field">
           {t('localAgentsWorktreeSharedDirs')}
           <input type="text" disabled={disabled}

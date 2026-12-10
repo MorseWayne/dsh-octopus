@@ -12,6 +12,11 @@ import {
   LOCAL_AGENT_RESUME_PATH,
   LOCAL_AGENT_RUNS_PATH,
   LOCAL_AGENT_STREAM_PATH,
+  LOCAL_AGENT_WORKTREES_PATH,
+  LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
+  LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
+  type WorktreeStorageSnapshot,
+  type WorktreeCleanupResult,
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
@@ -432,6 +437,52 @@ export async function discardLocalAgentWorktree(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'discard_failed' };
   }
+}
+
+type WorktreeError = { ok: false; error: string };
+type StorageResult = { ok: true; snapshot: WorktreeStorageSnapshot } | WorktreeError;
+type ReconcileResult = { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot } | WorktreeError;
+
+async function worktreeRequest<T>(path: string, payload?: object): Promise<{ ok: true; data: T } | WorktreeError> {
+  try {
+    const response = await fetchWithFallback(octopusRunPath(path), {
+      method: payload ? 'POST' : 'GET',
+      headers: { accept: 'application/json', ...(payload ? { 'content-type': 'application/json' } : {}) },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+    });
+    if (!response) return { ok: false, error: 'unavailable' };
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.ok === false) {
+      return { ok: false, error: typeof data?.error === 'string' ? data.error : `HTTP ${response.status}` };
+    }
+    if (!Array.isArray((payload ? data?.snapshot : data)?.items) || (payload && data?.ok !== true)) {
+      return { ok: false, error: 'invalid_worktree_response' };
+    }
+    return { ok: true, data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
+  }
+}
+
+export async function fetchWorktreeStorage(): Promise<StorageResult> {
+  const result = await worktreeRequest<WorktreeStorageSnapshot>(LOCAL_AGENT_WORKTREES_PATH);
+  return result.ok ? { ok: true, snapshot: result.data } : result;
+}
+
+export async function reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): Promise<ReconcileResult> {
+  const result = await worktreeRequest<Extract<ReconcileResult, { ok: true }>>(LOCAL_AGENT_WORKTREES_RECONCILE_PATH, options ?? {});
+  if (!result.ok) return result;
+  return Array.isArray(result.data.cleaned) && typeof result.data.reconciled === 'number'
+    ? result.data : { ok: false, error: 'invalid_worktree_response' };
+}
+
+export async function cleanupWorktrees(options: { mode: 'safe' } | { mode: 'selected'; ids: string[] }): Promise<WorktreeCleanupResult> {
+  const result = await worktreeRequest<Extract<WorktreeCleanupResult, { ok: true }>>(LOCAL_AGENT_WORKTREES_CLEANUP_PATH, options);
+  if (!result.ok) return result;
+  return Array.isArray(result.data.cleaned) && Array.isArray(result.data.skipped) && typeof result.data.freedBytes === 'number'
+    ? result.data : { ok: false, error: 'invalid_worktree_response' };
 }
 
 // ---------------------------------------------------------------------------

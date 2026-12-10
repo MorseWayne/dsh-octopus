@@ -457,6 +457,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
       sessionId = string(session.sessionId);
       if (!sessionId) throw new Error('AGY ACP session/new returned no sessionId');
     }
+    request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId: sessionId });
     await configure(rpc, sessionId, session, request);
     events.init(sessionId);
     if (systemDelivery === 'prompt_prefix') prompt = `[System Instructions]\n${system}\n\n${prompt}`;

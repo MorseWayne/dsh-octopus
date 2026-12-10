@@ -357,7 +357,13 @@ test('shipped client registers native slots, navigates the global layout and ret
       getSnapshot: () => ({ status: 'ready', writable: true, value: {}, revision: 1 }),
       subscribe: () => () => {},
     };
+    let observeActivity!: (sessionId: string) => { subscribe(notify: () => void): () => void };
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
     const ctx = {
+      sessionActivities: { registerSource(source: { observe: typeof observeActivity }) {
+        observeActivity = source.observe;
+        return () => {};
+      } },
       ...(hasLayout
         ? {
             layout: {
@@ -385,7 +391,9 @@ test('shipped client registers native slots, navigates the global layout and ret
       effect(fn: () => () => void) {
         cleanup.push(fn());
       },
-      inject() {},
+      inject(keys: string[], register: (scope: unknown) => void) {
+        if (keys.includes('sessionActivities')) register(ctx);
+      },
       on() {},
       get() {},
       remote: { models: { catalog() {} } },
@@ -412,6 +420,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       console,
       URL,
       TextEncoder,
+      TextDecoder,
       AbortController,
       setTimeout,
       clearTimeout,
@@ -421,6 +430,10 @@ test('shipped client registers native slots, navigates the global layout and ret
         }
       },
       async fetch(url: string, init: RequestInit) {
+        if (url.includes('/runs/stream')) {
+          assert.equal(new URL(url).searchParams.get('sessionId'), 'dock-session');
+          return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
+        }
         requests.push({ url, body: JSON.parse(String(init.body)) });
         return Response.json({
           ok: true,
@@ -429,6 +442,70 @@ test('shipped client registers native slots, navigates the global layout and ret
         });
       },
     });
+    for (const name of ['local_agent_delegate', 'local_agent_status', 'local_agent_worktree']) {
+      assert.ok(slots.has('tool.call.toolview/' + name));
+    }
+    const dock = slots.get('conversation.input.dock/local-agent-worktrees')!;
+    assert.equal(renderToStaticMarkup(React.createElement(dock, { sessionId: 'empty', t })), '');
+    const sessionId = 'dock-session';
+    const run = { runId: 'first', sessionId, description: 'Fix toolbar', finishedAt: 1, phase: 'completed', worktree: { status: 'active', branch: 'toolbar' } };
+    const foreignRun = { ...run, runId: 'foreign', sessionId: 'other-session', description: 'Foreign leak' };
+    let updated = Promise.withResolvers<void>();
+    const unsubscribe = observeActivity(sessionId).subscribe(() => updated.resolve());
+    const publish = async (...runs: object[]) => {
+      updated = Promise.withResolvers<void>();
+      stream.enqueue(new TextEncoder().encode('event: snapshot\ndata: ' + JSON.stringify({ runs }) + '\n\n'));
+      await updated.promise;
+    };
+    const renderDock = () => renderToStaticMarkup(React.createElement(dock, { sessionId, t }));
+    try {
+      await publish(run, foreignRun, { ...run, runId: 'live', phase: 'running' });
+      const single = renderDock();
+      for (const pattern of [/Fix toolbar · toolbar/, />View Diff</, />Merge</, />Discard</, />Reconcile</]) assert.match(single, pattern);
+      assert.doesNotMatch(single, /Foreign leak/);
+      assert.match(single, /<section class="wt-dock-shell"/);
+      assert.match(single, /<div class="wt-dock"><div class="wt-dock-row">/);
+      const activity = slots.get('conversation.session.panel.section/local-agents')!;
+      const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
+      assert.doesNotMatch(sidebar, /Foreign leak/);
+      assert.match(sidebar, /<\/button><\/div><div class="dtr-la-wt-subrow"><div class="wt-actions"/);
+      await publish(run, ...Array.from({ length: 11 }, (_, i) => ({
+        ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
+      })));
+      assert.match(renderDock(), /class="wt-dock-summary"[^>]*>Fix menu 10</);
+      assert.doesNotMatch(renderDock(), /Fix toolbar|Fix menu 9/);
+      assert.match(renderDock(), /aria-expanded="false"/);
+      assert.doesNotMatch(renderDock(), />Discard</);
+      const delegate = slots.get('tool.call.toolview/local_agent_delegate')!;
+      const renderDelegate = () => renderToStaticMarkup(React.createElement(delegate, {
+        t, sessionId, phase: 'result', useDisclosure: () => ({ expanded: false, toggle() {} }),
+        block: { content: [{ type: 'text', text: JSON.stringify({ runId: 'first' }) }] },
+      }));
+      assert.match(renderDelegate(), />Pending merge</);
+      for (const [via, expected] of [['external', 'Merged externally'], ['agent', 'Merged by assistant'], ['ui', 'Merged']]) {
+        await publish({ ...run, worktree: { ...run.worktree, status: 'merged', mergedVia: via } });
+        assert.equal(renderDock(), '');
+        assert.match(renderDelegate(), new RegExp('>' + expected + '<'));
+      }
+    } finally {
+      unsubscribe();
+      stream.close();
+    }
+    const worktreeTool = slots.get('tool.call.toolview/local_agent_worktree')!;
+    for (const [action, result, expected] of [
+      ['merge', { ok: false, conflict: true, error: 'conflicting file' }, /Merge conflict/],
+      ['merge', { ok: true }, /Merged by assistant/],
+      ['mark_merged', { ok: true, verified: false }, /Merge could not be verified/],
+      ['discard', { ok: true }, /Discarded/],
+      ['reconcile', { ok: true, reconcile: { state: 'diverged' } }, /Diverged/],
+    ] as const) {
+      const markup = renderToStaticMarkup(React.createElement(worktreeTool, {
+        t, phase: 'result', block: { content: [{ type: 'text', text: JSON.stringify({ action, runId: 'demo', ...result }) }] },
+      }));
+      assert.match(markup, expected);
+      assert.match(markup, /demo/);
+      if (!result.ok) assert.match(markup, /conflicting file/);
+    }
     assert.ok(slots.has('plugins.bundle.config/dsh-octopus'));
     assert.ok(slots.has('plugins.bundle.config/dsh-team-router'));
     assert.equal(slots.has('settings.section/agy-acp'), false);
@@ -461,6 +538,10 @@ test('shipped client registers native slots, navigates the global layout and ret
         assert.match(markup, new RegExp(label.replace('&', '&amp;')));
         assert.doesNotMatch(markup, /name="prompt"/);
       }
+      buttons.get('Worktrees')!();
+      const storageMarkup = renderToStaticMarkup(React.createElement(main, { t }));
+      assert.match(storageMarkup, /Refresh &amp; reconcile/);
+      assert.match(storageMarkup, /Clean safe worktrees/);
       const formEvent = (fields: Record<string, string>) => ({ preventDefault() {}, currentTarget: { fields: Object.entries(fields), reset() {} } });
       const simulation = renderToStaticMarkup(React.createElement(taskForm!, taskFormProps!));
       assert.match(simulation, /Routine task/);
@@ -477,7 +558,7 @@ test('shipped client registers native slots, navigates the global layout and ret
         body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree' },
       });
       buttons.get('Back to chat')!();
-      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
+      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
     } else assert.equal(section, slots.get('plugins.bundle.config/dsh-team-router'));
     for (const dispose of cleanup.reverse()) dispose?.();
   }

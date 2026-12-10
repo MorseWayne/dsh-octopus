@@ -348,6 +348,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     } else opened = await start();
 
     threadId = requiredId(opened.thread, 'thread');
+    event({ kind: 'meta', summary: 'Codex thread ready', threadId });
     status('codex-init', 'Codex session initialized');
     if (req.fastMode) status('codex-fast', fastApplied ? 'Codex Fast mode enabled (priority)' :
       'Codex Fast mode skipped: selected model does not advertise priority tier', fastApplied ? 'info' : 'warning');

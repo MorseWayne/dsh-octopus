@@ -12,6 +12,8 @@ import {
   openLocalAgentRunInSidebar,
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
+import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
 
@@ -122,6 +124,8 @@ const TOOL_VIEW_STYLES = `
   background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,.06));
   overflow: hidden;
 }
+.dtr-tv-card .wt-actions { flex-wrap: wrap; }
+.dtr-tv-card > .dtr-tv-head { padding-inline: 12px; }
 .dtr-tv-facts {
   display: flex;
   flex-wrap: wrap;
@@ -352,7 +356,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const category = (typeof data?.category === 'string' ? data.category : undefined)
     ?? liveRun?.category
     ?? (typeof args.category === 'string' ? args.category : undefined);
-  const hasWorktree = Boolean(data?.worktree || liveRun?.worktree);
+  const worktree = liveRun?.worktree ?? (data?.worktree as LocalAgentRunSnapshot['worktree']);
+  const hasWorktree = Boolean(worktree);
   const readOnly = typeof data?.readOnly === 'boolean'
     ? data.readOnly
     : liveRun ? liveRun.readOnly : true;
@@ -395,7 +400,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   return (
     <div className="dtr-tv">
-      <style>{TOOL_VIEW_STYLES}</style>
+      <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>
       <div className="dtr-tv-head">
         <button
           type="button"
@@ -424,6 +429,14 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           </button>
         )}
       </div>
+
+      {!supersededTurn && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
+        <span className="wt-pill">{t('wtPending')}</span>
+        {(resultRunId || (blockCallId && liveRun.callId === blockCallId)) && <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>}
+      </div>}
+      {worktree?.status === 'merged' && <div className="dtr-tv-meta">{t(
+        worktree.mergedVia === 'external' ? 'wtMergedExternal' : worktree.mergedVia === 'agent' ? 'wtMergedAgent' : 'localAgentsWorktreeMerged'
+      )}</div>}
 
       {expanded && (
         <div className="dtr-tv-card">
@@ -584,4 +597,47 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
       )}
     </div>
   );
+}
+
+const worktreeActionLabels = {
+  merge: 'wtMerge', mark_merged: 'wtMarkMerged', discard: 'wtDiscard', reconcile: 'wtReconcile',
+} as const;
+
+export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
+  const { block, t, phase } = props;
+  const args = readBlockArgs(props);
+  const raw = readResultText(props);
+  const data = parseJsonObject(raw);
+  const action = data?.action ?? args.action ?? block.args?.text?.('action');
+  const runId = data?.runId ?? args.run_id ?? block.args?.text?.('run_id');
+  const title = typeof action === 'string' && Object.hasOwn(worktreeActionLabels, action)
+    ? worktreeActionLabels[action as keyof typeof worktreeActionLabels] : 'wtWorktrees';
+  const wt = data?.worktree as { branch?: string; baseBranch?: string; mergeCommit?: string } | undefined;
+  const rec = data?.reconcile as { state?: string; detail?: string } | undefined;
+  const error = data?.ok === false || block.isError || (phase === 'result' && data?.ok !== true);
+  const summary = phase !== 'result' ? t('localAgentsPhaseRunning') : error
+    ? t(data?.conflict ? 'wtConflict' : 'localAgentsPhaseFailed')
+    : data?.alreadyMerged ? t('wtAlreadyMerged') : action === 'mark_merged' ? t(data?.verified ? 'wtVerified' : 'wtUnverified')
+    : action === 'discard' ? t('localAgentsWorktreeDiscarded') : action === 'merge' ? t('wtMergedAgent') : t('wtReconciled');
+  const detail = error ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
+    : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
+  return <div className="dtr-tv">
+    <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>
+    <div className="dtr-tv-card">
+      <div className="dtr-tv-head"><span className="dtr-tv-dot" data-state={phase !== 'result' ? 'ongoing' : error ? 'error' : 'done'}/>
+        <strong>{t(title)}</strong><span>{summary}</span>
+      </div>
+      <div className="dtr-tv-facts">
+        {typeof runId === 'string' && <span><span className="dtr-tv-fact-k">{t('localAgentsFactRun')}</span><code>{runId}</code></span>}
+        {wt?.branch && <code>{wt.branch}{wt.baseBranch && <> → {wt.baseBranch}</>}</code>}
+        {wt?.mergeCommit && <code>{wt.mergeCommit.slice(0, 12)}</code>}
+        {rec?.state && Object.hasOwn(classificationLabels, rec.state) && <span>{t(classificationLabels[rec.state as keyof typeof classificationLabels])}</span>}
+        {data?.cleaned === true && <span>{t('wtCleaned')}</span>}
+      </div>
+      {detail && <div className={error ? 'dtr-tv-error' : 'dtr-tv-body'}>{detail}</div>}
+      {typeof runId === 'string' && canOpenLocalAgentRunInSidebar() && <div className="wt-card-status wt-actions">
+        <button type="button" className="wt-view" onClick={() => openLocalAgentRunInSidebar(runId)}>{t('wtInspect')}</button>
+      </div>}
+    </div>
+  </div>;
 }

@@ -9,7 +9,9 @@ type Props = {
     editor: React.ReactNode;
 };
 export declare function OctopusIcon(): React.JSX.Element;
-export declare function ActiveRunsBadge(): React.JSX.Element | null;
+export declare function ActiveRunsBadge({ t }: {
+    t: Translate;
+}): React.JSX.Element | null;
 export declare function WorkbenchLauncher({ t, config, editor }: Props): React.JSX.Element;
 export declare function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit<Props, 'editor'> & {
     renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode;

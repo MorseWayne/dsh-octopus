@@ -180,6 +180,8 @@ test('live steer and interrupt only target the active turn', async t => {
   const handle = Promise.withResolvers<CodexLiveTurnHandle>();
   const run = f.run({ onHandleReady:handle.resolve });
   const h = await handle.promise;
+  assert.equal(f.events[0]?.kind, 'meta');
+  assert.equal(f.events[0]?.threadId, 'thread');
   assert.equal(await h.steer('more'),true);
   assert.equal(await h.steer('reject'),false);
   await h.interrupt();
