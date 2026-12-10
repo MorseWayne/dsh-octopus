@@ -1,5 +1,6 @@
 import { hasTerminalOverrides, terminalAction } from '../../core/agy-terminal-action.ts';
 export { terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
+import { isSensitivePathSegment } from '../engines/agy/runtime/permission-manager.ts';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, sep } from 'node:path';
 
@@ -41,10 +42,10 @@ export function terminalFamily(call: Dict) {
 class OutsideWorkspace extends Error {}
 function local(root: string, cwd: string, name: string): string | undefined {
   if (!name || name.includes('\0')) return;
-  if (name.split('/').some(p => p === '..' || p.toLowerCase() === '.git')) throw new OutsideWorkspace();
+  if (name.split('/').some(p => p === '..' || isSensitivePathSegment(p))) throw new OutsideWorkspace();
   const path = realpathSync(isAbsolute(name) ? name : `${cwd}/${name}`);
   const rel = relative(root, path);
-  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) || rel.split(sep).some(p => p.toLowerCase() === '.git')) throw new OutsideWorkspace();
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) || rel.split(sep).some(p => isSensitivePathSegment(p))) throw new OutsideWorkspace();
   return path;
 }
 
@@ -132,7 +133,7 @@ export function classifyAgyTerminal(call: Dict, workspace: string, allowWrite: b
     if (['mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir'].includes(program!)) {
       if (!allowWrite) return { kind: 'deny', reason: 'write operation in read-only turn' };
       const inspect = (s: string) => {
-        if (!s || s.startsWith('-') || s.endsWith('/') || s.includes('*') || ['.', '..', '.git'].includes(basename(s).toLowerCase())) return;
+        if (!s || s.startsWith('-') || s.endsWith('/') || s.includes('*') || ['.', '..'].includes(basename(s)) || isSensitivePathSegment(basename(s))) return;
         const parent = path(dirname(s));
         if (!parent || !statSync(parent).isDirectory()) return;
         const absolute = `${parent}/${basename(s)}`;

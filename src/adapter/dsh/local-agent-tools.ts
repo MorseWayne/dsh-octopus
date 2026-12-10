@@ -971,7 +971,7 @@ export class LocalAgentTools {
   private worktreeCreateOptions(config: LocalAgentsConfig) {
     return {
       ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
-      ...(config.worktreeSharedDirs ? { sharedDirs: config.worktreeSharedDirs } : {}),
+      ...(config.worktreeSharedDirs !== undefined ? { sharedDirs: config.worktreeSharedDirs } : {}),
       ...(config.worktreeSetupCommand ? { setupCommand: config.worktreeSetupCommand } : {}),
     };
   }

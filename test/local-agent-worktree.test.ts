@@ -4,6 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { parseLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createLocalAgentWorktree, getLocalAgentWorktreeDiff, mergeLocalAgentWorktree, preflightLocalAgentWorktreeMerge, prepareLocalAgentWorktreeConflictResolution } from '../src/adapter/dsh/local-agent-worktree.ts';
 
 for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
@@ -320,4 +321,35 @@ test('identical dirty edits are already merged and an empty worktree has no chan
   assert.equal(mainGit('rev-parse', 'HEAD'), head);
   assert.equal(readFileSync(join(repo, 'same'), 'utf8'), 'already present');
   assert.equal(existsSync(info.path), false);
+});
+
+test('gitignored node_modules is shared by default, opt-out via [], and yields to .worktreeinclude', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'router-shared-nm-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  mkdirSync(join(repo, 'node_modules', 'demo'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@local');
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(repo, 'node_modules', 'demo', 'index.js'), 'module.exports = 1;\n');
+  git('add', '.gitignore');
+  git('commit', '-qm', 'base');
+
+  // Default behavior links gitignored root node_modules
+  const auto = await createLocalAgentWorktree(repo, 'auto-nm', { worktreeBaseDir: join(root, 'runs') });
+  assert.equal(lstatSync(join(auto.path, 'node_modules')).isSymbolicLink(), true);
+  assert.equal(readlinkSync(join(auto.path, 'node_modules')), join(repo, 'node_modules'));
+
+  // Explicit empty array disables implicit node_modules linking and survives config parsing
+  assert.deepEqual(parseLocalAgentsConfig({ worktreeSharedDirs: [] }).worktreeSharedDirs, []);
+  const disabled = await createLocalAgentWorktree(repo, 'no-nm', { worktreeBaseDir: join(root, 'runs'), sharedDirs: [] });
+  assert.equal(existsSync(join(disabled.path, 'node_modules')), false);
+
+  // Explicit .worktreeinclude wins over the implicit shared default with a private copy
+  writeFileSync(join(repo, '.worktreeinclude'), 'node_modules\n');
+  const copied = await createLocalAgentWorktree(repo, 'copy-nm', { worktreeBaseDir: join(root, 'runs') });
+  assert.equal(lstatSync(join(copied.path, 'node_modules')).isSymbolicLink(), false);
+  assert.equal(readFileSync(join(copied.path, 'node_modules', 'demo', 'index.js'), 'utf8'), 'module.exports = 1;\n');
 });

@@ -67,6 +67,9 @@ const MAX_DIR_SCAN_DEPTH = 64;
 const MAX_DIR_SCAN_ENTRIES = 200_000;
 const WORKTREE_BRANCH_PREFIX = 'team-router/';
 
+/** Gitignored root dependency directory linked into isolated worktrees unless `sharedDirs` is configured explicitly (pass `[]` to disable). */
+export const DEFAULT_WORKTREE_SHARED_DIRS = ['node_modules'] as const;
+
 export interface WorktreeReconcileOutcome {
   state: WorktreeReconcileState;
   hasChanges: boolean;
@@ -347,16 +350,19 @@ async function prepareWorktreeEnvironment(
   branch: string,
   options?: Pick<WorktreeCreateOptions, 'sharedDirs' | 'setupCommand'>,
 ): Promise<LocalAgentWorktreeSetupSummary | undefined> {
+  const includeCandidates = parseWorktreeIncludeFile(repoRoot);
+  const includeSet = new Set(includeCandidates);
+  const usingDefaultSharedDirs = options?.sharedDirs === undefined;
   const sharedCandidates: string[] = [];
   const sharedSeen = new Set<string>();
-  for (const raw of options?.sharedDirs ?? []) {
+  for (const raw of options?.sharedDirs ?? DEFAULT_WORKTREE_SHARED_DIRS) {
     const norm = normalizeWorktreeRelativePath(raw);
-    if (norm && !sharedSeen.has(norm)) {
-      sharedSeen.add(norm);
-      sharedCandidates.push(norm);
-    }
+    if (!norm || sharedSeen.has(norm)) continue;
+    // Explicit .worktreeinclude copy directives take precedence over the implicit shared default.
+    if (usingDefaultSharedDirs && includeSet.has(norm)) continue;
+    sharedSeen.add(norm);
+    sharedCandidates.push(norm);
   }
-  const includeCandidates = parseWorktreeIncludeFile(repoRoot);
   const allCandidates = [...new Set([...sharedCandidates, ...includeCandidates])];
   const ignoredSet = allCandidates.length > 0 ? await runGitCheckIgnore(repoRoot, allCandidates) : new Set<string>();
 

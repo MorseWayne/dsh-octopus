@@ -62,9 +62,17 @@ if [ "$2" = --version ]; then
   case "\${HOME##*/}" in acct-a|acct-b) printf 'agy 1.5.26\\n';; *) exit 1;; esac
   exit
 fi
-shift 2
-test "$1" = --chdir && cd "$2" || exit 1
-shift 3
+saw_chdir=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --chdir) cd "$2" || exit 1; saw_chdir=1; shift 2 ;;
+    --) shift; break ;;
+    --ro-bind|--bind) shift 3 ;;
+    --tmpfs|--remount-ro) shift 2 ;;
+    *) shift ;;
+  esac
+done
+test "$saw_chdir" -eq 1 || exit 1
 exec "$@"
 `, { mode: 0o700 });
   h.ctx.provide('sandbox', { confine: async (argv: string[], p: {workspaceRoot: string; additionalWritableRoots?: string[]}) => {
@@ -104,9 +112,9 @@ exec "$@"
   });
   for (const [id, model, method] of [['acct-a', 'claude-opus', 'load'], ['acct-b', 'gemini-pro', 'resume']] as const) {
     const first = await invoke('first', { account_id: id, model, worktree: true });
-    assert.equal(first.response, 'allowed,denied,denied,denied,allowed,denied,denied,allowed,denied,denied');
+    assert.equal(first.response, 'allowed,denied,denied,denied,allowed,denied,denied,allowed,allowed,allowed');
     assert.equal(first.receipt?.delivery, 'missing', 'worktree changes and worker text cannot substitute for the required task report');
-    assert.equal(first.receipt?.policyDenials, 7);
+    assert.equal(first.receipt?.policyDenials, 5);
     assert.equal(first.receipt?.acceptance, 'incomplete');
     const evidence = { accountId: id, threadId: first.threadId, writeBoundary: 'worktree', approvalPolicy: 'auto',
       continuationMode: 'new_thread', changedFiles: ['one'] };
@@ -138,7 +146,10 @@ exec "$@"
         });
       }
       const valid = await invoke('next', { ...resume, prompt: 'receipt-case valid' });
+      const recovered = await invoke('next', { ...resume, prompt: 'receipt-case recover' });
       const report = await invoke('next', { ...resume, prompt: 'receipt-case report' });
+      assert.equal(recovered.response, 'Completed edits; git push was blocked by policy.');
+      assert.equal(recovered.receipt?.policyDenials, 1);
       assert.equal(report.receipt?.delivery, 'report');
       assert.equal(report.receipt?.acceptance, 'pending_review');
       assert.equal(report.receipt?.policyDenials, 1);

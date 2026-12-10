@@ -46,6 +46,7 @@ const selectors = [selector('model', 'gemini-pro', ['gemini-pro', 'claude-opus',
   selector('mode', startupMode, ['default', 'plan', 'auto']), selector('thought_level', 'high', ['high'])];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 let pending;
+let lastReceiptMode;
 function checkNext() {
   const probe = pending.checks.shift();
   if (probe) {
@@ -114,8 +115,19 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
     }
   } else if (method === 'session/prompt') {
     assert.equal(params.sessionId, sid);
-    const receiptCase = /receipt-case (valid|report|intro|empty|rpc|cancel)/.exec(params.prompt[0].text);
+    if (params.prompt[0].text.startsWith('[System notice] The earlier tool denial')) {
+      const mode = lastReceiptMode;
+      lastReceiptMode = undefined;
+      if (mode === 'recover') {
+        send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Completed edits; git push was blocked by policy.' } } } });
+      }
+      send({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 } } });
+      continue;
+    }
+    const receiptCase = /receipt-case (valid|report|intro|empty|recover|rpc|cancel)/.exec(params.prompt[0].text);
     if (receiptCase) {
+      lastReceiptMode = receiptCase[1];
       send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: 'I will inspect the files.' } } } });
       const identity = receiptCase[1] === 'report' ? JSON.parse(/```task-report\n([^\n]+)\n```/.exec(params.prompt[0].text)[1]) : undefined;

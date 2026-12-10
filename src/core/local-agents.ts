@@ -430,7 +430,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
         dirs.push(norm);
       }
     }
-    if (dirs.length > 0) worktreeSharedDirs = dirs;
+    worktreeSharedDirs = dirs;
   }
 
   let worktreeSetupCommand: string | undefined;
@@ -464,7 +464,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     writePolicy,
     timeoutSeconds,
     worktreeAutoCleanDays,
-    ...(worktreeSharedDirs ? { worktreeSharedDirs } : {}),
+    ...(worktreeSharedDirs !== undefined ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),
   };
 }

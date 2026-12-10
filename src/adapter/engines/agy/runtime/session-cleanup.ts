@@ -1,6 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isSensitivePathSegment } from './permission-manager.ts'
 
 const LINUX_CA_BUNDLE_CANDIDATES = [
   '/etc/ssl/certs/ca-bundle.crt',
@@ -98,6 +99,178 @@ export function hasPrivateTmpMount(argv: readonly string[] | undefined, hostTmpR
     }
   }
   return false
+}
+
+const HOST_MASKED_DIRS = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  path.join('.config', 'gh'),
+  '.codex',
+  '.gemini',
+  '.claude',
+] as const
+
+const HOST_MASKED_FILES = [
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+] as const
+
+const WORKSPACE_SCAN_SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.next', 'target', 'vendor'])
+const MAX_WORKSPACE_MASK_DEPTH = 4
+const MAX_WORKSPACE_MASK_ENTRIES = 4_000
+
+export interface DelegatedBwrapMaskOptions {
+  workspaceRoot: string
+  mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+  hostHome?: string | undefined
+  activeAccountHome?: string | undefined
+  executablePath?: string | undefined
+  additionalWritableRoots?: readonly string[] | undefined
+  additionalReadRoots?: readonly string[] | undefined
+  privateTmpRoot?: string | undefined
+}
+
+function canonicalIfExists(target: string | undefined): string | null {
+  if (!target) return null
+  try {
+    return realpathSync.native(target)
+  } catch {
+    return null
+  }
+}
+
+function isSubpath(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child)
+  return rel !== '' && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
+}
+
+/**
+ * Builds Linux bubblewrap mount arguments that hide host credential stores, sibling AGY accounts,
+ * and workspace sensitive files (such as `.env*`) inside the mount namespace, while remounting
+ * workspace `.git` entries read-only in `workspace-write` mode.
+ */
+export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions): string[] {
+  const keepVisible = [
+    options.workspaceRoot,
+    options.activeAccountHome,
+    options.executablePath,
+    ...(options.additionalWritableRoots ?? []),
+    ...(options.additionalReadRoots ?? []),
+  ]
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null)
+
+  const realPrivateTmp = canonicalIfExists(options.privateTmpRoot)
+  const mountedUnderTmp = [options.workspaceRoot, ...(options.additionalWritableRoots ?? [])]
+    .map(canonicalIfExists)
+    .filter((entry): entry is string => entry !== null)
+
+  const blocksKeepVisible = (realTarget: string) =>
+    keepVisible.some(root => realTarget === root || isSubpath(root, realTarget))
+
+  const hiddenByPrivateTmp = (realTarget: string) =>
+    Boolean(
+      realPrivateTmp &&
+      isSubpath(realTarget, realPrivateTmp) &&
+      !mountedUnderTmp.some(root => realTarget === root || isSubpath(realTarget, root)),
+    )
+
+  const args: string[] = []
+  const seen = new Set<string>()
+
+  const canMount = (targetPath: string): { realPath: string; stats: Stats } | null => {
+    const realPath = canonicalIfExists(targetPath)
+    if (!realPath || seen.has(realPath) || blocksKeepVisible(realPath) || hiddenByPrivateTmp(realPath)) {
+      return null
+    }
+    try {
+      return { realPath, stats: statSync(realPath) }
+    } catch {
+      return null
+    }
+  }
+
+  const maskEntry = (targetPath: string, expectedKind?: 'dir' | 'file') => {
+    const resolved = canMount(targetPath)
+    if (!resolved) return
+    const isDir = resolved.stats.isDirectory()
+    if (expectedKind === 'dir' && !isDir) return
+    if (expectedKind === 'file' && isDir) return
+    seen.add(resolved.realPath)
+    if (isDir) args.push('--tmpfs', resolved.realPath, '--remount-ro', resolved.realPath)
+    else args.push('--ro-bind', '/dev/null', resolved.realPath)
+  }
+
+  const protectReadOnly = (targetPath: string) => {
+    const resolved = canMount(targetPath)
+    if (!resolved) return
+    seen.add(resolved.realPath)
+    args.push('--ro-bind', resolved.realPath, resolved.realPath)
+  }
+
+  const hostHome = canonicalIfExists(options.hostHome ?? os.homedir())
+  if (hostHome) {
+    for (const rel of HOST_MASKED_DIRS) maskEntry(path.join(hostHome, rel), 'dir')
+    for (const rel of HOST_MASKED_FILES) maskEntry(path.join(hostHome, rel), 'file')
+
+    const agyRoot = path.join(hostHome, '.dsh', 'agy-acp')
+    try {
+      for (const entry of readdirSync(agyRoot, { withFileTypes: true })) {
+        const entryPath = path.join(agyRoot, entry.name)
+        if (entry.name === 'accounts') {
+          try {
+            for (const acct of readdirSync(entryPath, { withFileTypes: true })) {
+              maskEntry(path.join(entryPath, acct.name))
+            }
+          } catch { /* ignore unreadable accounts directory */ }
+          continue
+        }
+        if (!entry.isDirectory()) maskEntry(entryPath, 'file')
+      }
+    } catch { /* ignore missing host agy-acp directory */ }
+  }
+
+  const realWorkspace = canonicalIfExists(options.workspaceRoot)
+  if (realWorkspace) {
+    let remaining = MAX_WORKSPACE_MASK_ENTRIES
+    const scanWorkspace = (dir: string, depth: number) => {
+      if (depth > MAX_WORKSPACE_MASK_DEPTH || remaining <= 0) return
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (--remaining < 0) return
+        const fullPath = path.join(dir, entry.name)
+        if (entry.name === '.git') {
+          if (options.mode === 'workspace-write') protectReadOnly(fullPath)
+          continue
+        }
+        if (isSensitivePathSegment(entry.name)) {
+          maskEntry(fullPath)
+          continue
+        }
+        if (entry.isDirectory() && !entry.isSymbolicLink() && !WORKSPACE_SCAN_SKIP_DIRS.has(entry.name)) {
+          scanWorkspace(fullPath, depth + 1)
+        }
+      }
+    }
+    scanWorkspace(realWorkspace, 0)
+  }
+
+  return args
 }
 
 /** Each process gets an exclusive temp root. Never use an account's TMP, scan sibling roots,

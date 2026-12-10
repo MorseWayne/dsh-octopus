@@ -8,7 +8,7 @@ import { decidePermission, cancelled, canFinishConfinedTurn, isInteractionQuesti
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
 import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
@@ -74,7 +74,7 @@ import {
   requireFileCredentialMode,
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
-import { createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { buildDelegatedBwrapMaskArgs, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
@@ -1063,7 +1063,7 @@ export class AcpSessionPool extends EventEmitter {
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
     source?: CatalogProbeSource,
-    delegation?: { validate(): void; bin: string },
+    delegation?: { validate(): void; bin: string; additionalReadRoots?: readonly string[] | undefined },
   ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = delegation?.bin ?? (typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin)
@@ -1077,13 +1077,29 @@ export class AcpSessionPool extends EventEmitter {
     const filePolicy = home && env?.HOME === resolve(home)
       ? { ...policy, additionalWritableRoots: delegatedStateRoots(env.HOME, policy.workspaceRoot) } : policy
     let argv = await this.deps.prepareArgv(command, filePolicy, signal)
-    // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs.
-    if (process.platform === 'linux' && delegation && policy.mode === 'workspace-write') {
-      const separator = argv.indexOf('--')
-      if (separator < 0 || !hasPrivateTmpMount(argv, '/tmp'))
+    // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs,
+    // and all delegated Linux bwrap launches receive mount-namespace masks for host credentials, sibling
+    // AGY accounts, workspace sensitive files (e.g. `.env*`), and read-only `.git` protection on writes.
+    if (process.platform === 'linux' && delegation) {
+      const isBwrap = basename(argv[0] ?? '') === 'bwrap'
+      const separator = isBwrap ? argv.indexOf('--') : -1
+      const privateTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
+      if (policy.mode === 'workspace-write' && (separator < 0 || !privateTmp))
         throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
-      // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace.
-      argv = [...argv.slice(0, separator), '--chdir', policy.workspaceRoot, ...argv.slice(separator)]
+      if (separator >= 0) {
+        const masks = buildDelegatedBwrapMaskArgs({
+          workspaceRoot: policy.workspaceRoot,
+          mode: policy.mode,
+          activeAccountHome: home ?? env?.HOME,
+          executablePath: bin,
+          additionalWritableRoots: filePolicy.additionalWritableRoots,
+          additionalReadRoots: delegation.additionalReadRoots,
+          ...(privateTmp ? { privateTmpRoot: '/tmp' } : {}),
+        })
+        // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace for writes.
+        const chdirArgs = policy.mode === 'workspace-write' ? ['--chdir', policy.workspaceRoot] : []
+        argv = [...argv.slice(0, separator), ...masks, ...chdirArgs, ...argv.slice(separator)]
+      }
     }
     delegation?.validate()
     signal.throwIfAborted()
@@ -1631,7 +1647,11 @@ export class AcpSessionPool extends EventEmitter {
         }
         return decision
       }
-      const launched = await this.newClient(accountId, validate(), lease.env, signal, observePermission, undefined, undefined, { bin, validate })
+      const launched = await this.newClient(accountId, validate(), lease.env, signal, observePermission, undefined, undefined, {
+        bin,
+        validate,
+        additionalReadRoots: options.additionalReadRoots,
+      })
       client = launched.client
       closed = launched.closed
       if (options.images?.length && launched.initResult.agentCapabilities?.promptCapabilities?.image !== true)
@@ -1721,6 +1741,7 @@ export class AcpSessionPool extends EventEmitter {
         if (!signal.aborted) options.onUpdate?.(update)
       })
       stage = 'prompt execution'
+      const promptStartedAt = Date.now()
       const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
       const result = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(prompt, options.images) }, timeoutMs)
       const cwd = actualCwd()
@@ -1731,9 +1752,67 @@ export class AcpSessionPool extends EventEmitter {
       if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.code, policyDenials), { resetAt: failure.resetAt })
       if (!['end_turn', 'stop'].includes(result.stopReason))
         throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
-      const answer = text.slice(denialOffset)
+      let answer = text.slice(denialOffset)
+      let usage = result.usage
       if (isAgyProviderFailureNotice(answer))
         throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
+      if (policyDenials && !hasPostDenialAnswer(answer) && !signal.aborted) {
+        // AGY formats `reject_once` as a user refusal, which often makes the worker exit silently even
+        // after completing its edits. Give it one bounded turn to summarize completed work and gaps.
+        const recoveryTimeoutMs = Math.min(timeoutMs - (Date.now() - promptStartedAt), 45_000)
+        if (recoveryTimeoutMs >= 5_000) {
+          const summary = recentDenials.join('; ')
+          const recoveryPrompt =
+            `[System notice] The earlier tool denial (${summary || 'plugin policy'}) was enforced by automated Team Router policy, not by the user. ` +
+            'Do not retry the denied tool call or attempt to circumvent the policy. ' +
+            'Using only what you have already completed and inspected, provide your concise final response now (including the required task-report block if requested), stating completed changes, verification performed, and the blocked step as a gap.'
+          denialOffset = text.length
+          const recoveryWatcher = createTurnOutcomeWatcher(sessionId, lease.env)
+          try {
+            validate()
+            const recoveryResult = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(recoveryPrompt) }, recoveryTimeoutMs)
+            actualCwd()
+            const recoveryFailure = recoveryWatcher.check(recoveryResult)
+            this.recordTurnUsage(recoveryResult.usage, { accountId: lease.accountId, model: actualModel, countRequest: !recoveryFailure })
+            if (recoveryResult.stopReason === 'cancelled' || recoveryResult.stopReason === 'aborted') {
+              throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
+            }
+            if (!recoveryFailure && ['end_turn', 'stop'].includes(recoveryResult.stopReason)) {
+              const recovered = text.slice(denialOffset)
+              if (!isAgyProviderFailureNotice(recovered) && hasPostDenialAnswer(recovered)) {
+                answer = recovered
+                if (recoveryResult.usage) {
+                  if (!usage) {
+                    usage = recoveryResult.usage
+                  } else {
+                    const addOpt = (a: number | undefined, b: number | undefined) =>
+                      a !== undefined || b !== undefined ? (a ?? 0) + (b ?? 0) : undefined
+                    const inputTokens = addOpt(usage.inputTokens, recoveryResult.usage.inputTokens)
+                    const outputTokens = addOpt(usage.outputTokens, recoveryResult.usage.outputTokens)
+                    const cachedReadTokens = addOpt(usage.cachedReadTokens, recoveryResult.usage.cachedReadTokens)
+                    const cachedWriteTokens = addOpt(usage.cachedWriteTokens, recoveryResult.usage.cachedWriteTokens)
+                    const thoughtTokens = addOpt(usage.thoughtTokens, recoveryResult.usage.thoughtTokens)
+                    const totalTokens = addOpt(usage.totalTokens, recoveryResult.usage.totalTokens)
+                    usage = {
+                      ...(inputTokens !== undefined ? { inputTokens } : {}),
+                      ...(outputTokens !== undefined ? { outputTokens } : {}),
+                      ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+                      ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+                      ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+                      ...(totalTokens !== undefined ? { totalTokens } : {}),
+                    }
+                  }
+                }
+              }
+            }
+          } catch (recoveryErr) {
+            if (signal.aborted || (recoveryErr instanceof LocalTurnFailure && recoveryErr.source === 'peer_cancel')) {
+              throw recoveryErr
+            }
+            // Fall through to report the original host_policy failure.
+          }
+        }
+      }
       if (policyDenials && !hasPostDenialAnswer(answer)) {
         const denialDetail = recentDenials.length
           ? `Team Router denied ${policyDenials} AGY tool request(s); ${policyDenials > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent answer. Side effects unknown.`
@@ -1743,7 +1822,7 @@ export class AcpSessionPool extends EventEmitter {
       if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
       this.reportAccountSuccess(lease.accountId, model)
       validate()
-      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(answer), ...(policyDenials ? { policyDenials } : {}), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(result.usage ? { usage: result.usage } : {}) }
+      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(answer), ...(policyDenials ? { policyDenials } : {}), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(usage ? { usage } : {}) }
     } catch (err) {
       if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
         this.reportAccountFailure(accountId, model, err)
