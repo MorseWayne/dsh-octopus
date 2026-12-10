@@ -174,13 +174,13 @@ export class NativeHarness {
     this.defaultEnabled = defaultEnabled;
   }
 
-  static async create(policy: HarnessConfig = {}, defaultEnabled = true) {
+  static async create(policy: HarnessConfig = {}, defaultEnabled = true, { mountRouter = true } = {}) {
     const harness = new NativeHarness(await mkdtemp(join(tmpdir(), 'dsh-team-router-native-')), policy, defaultEnabled);
-    try { await harness.mount(); return harness; }
+    try { await harness.mount(mountRouter); return harness; }
     catch (error) { await harness.close(); throw error; }
   }
 
-  private async mount() {
+  private async mount(mountRouter: boolean) {
     const { ctx } = this;
     // Mount service providers in dependency order; namespace plugins retain inject/Config metadata.
     this.fibers.push(await ctx.plugin(SessionStore));
@@ -215,7 +215,7 @@ export class NativeHarness {
     const selection = await ctx.plugin(SubagentModelSelectionConfig, { enabled: false });
     this.selection = selection.effectiveConfig as SelectionConfig;
     this.fibers.push(selection);
-    await this.reloadRouter();
+    if (mountRouter) await this.reloadRouter();
   }
 
   async unloadRouter() {

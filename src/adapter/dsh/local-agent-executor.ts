@@ -65,6 +65,8 @@ export interface LocalAgentExecutionRequest {
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;
+  /** Time between SIGTERM and forced termination. */
+  killGraceMs?: number;
   signal: AbortSignal;
   /** Optional existing CLI thread/conversation ID to continue in-place. */
   resumeThreadId?: string;
@@ -1082,7 +1084,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
           child.unref();
           rejectRun(new Error(`${err.message}; could not confirm CLI close after forced termination`));
         }, KILL_CLOSE_MS);
-      }, KILL_GRACE_MS);
+      }, request.killGraceMs ?? KILL_GRACE_MS);
     };
 
     const onAbort = () => stop(new Error(`Local agent ${request.agent} execution cancelled`));

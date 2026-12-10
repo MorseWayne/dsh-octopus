@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { createReadStream, existsSync, readFileSync, unlinkSync, watch, writeFileSync, writeSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { setTimeout } from 'node:timers/promises';
 
 const legacy = basename(process.argv[1]) === 'cli-only.mjs';
 const account = legacy ? 'host-cli' : basename(process.env.HOME);
@@ -179,10 +178,19 @@ for await (const line of createInterface({ input: createReadStream(null, { fd: 0
         content: { type: 'text', text: 'waiting' } } } });
       continue;
     }
-    if (params.prompt[0].text === 'check asynchronous roots') {
-      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk',
-        content: { type: 'text', text: 'waiting' } } } });
-      await setTimeout(250);
+    const authorityPrefix = 'check asynchronous roots ';
+    if (params.prompt[0].text.startsWith(authorityPrefix)) {
+      const marker = params.prompt[0].text.slice(authorityPrefix.length);
+      await new Promise((resolve, reject) => {
+        const watcher = watch(dirname(marker), () => {
+          if (!existsSync(marker)) return;
+          watcher.close();
+          resolve();
+        });
+        watcher.once('error', reject);
+        send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'waiting' } } } });
+      });
     }
     send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: [account, selectors[0].currentValue, strict ? 'child' : 'primary'].join('/') } } } });

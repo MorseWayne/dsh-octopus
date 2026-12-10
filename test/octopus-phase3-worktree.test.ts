@@ -50,14 +50,23 @@ function config(dir: string, repo: string) {
 }
 
 test('named accounts resume in their managed worktree with per-turn approval and change evidence', async t => {
-  const h = await NativeHarness.create();
+  const h = await NativeHarness.create({}, true, { mountRouter: false });
   t.after(() => h.close());
-  await h.unloadRouter();
   const repo = await makeRepo(h.directory);
   const settings = config(h.directory, repo);
-  // Only the offline permission contract uses this transparent launcher. The installed-host test mounts sandbox-local.
+  // Only the offline permission contract uses this launcher. Each turn still
+  // probes the account's CLI version, which the fixture can return without Node startup.
   const launcher = join(h.directory, 'bwrap');
-  writeFileSync(launcher, '#!/bin/sh\nshift 2\ntest "$1" = --chdir && cd "$2" || exit 1\nshift 3\nexec "$@"\n', { mode: 0o700 });
+  writeFileSync(launcher, `#!/bin/sh
+if [ "$2" = --version ]; then
+  case "\${HOME##*/}" in acct-a|acct-b) printf 'agy 1.5.26\\n';; *) exit 1;; esac
+  exit
+fi
+shift 2
+test "$1" = --chdir && cd "$2" || exit 1
+shift 3
+exec "$@"
+`, { mode: 0o700 });
   h.ctx.provide('sandbox', { confine: async (argv: string[], p: {workspaceRoot: string; additionalWritableRoots?: string[]}) => {
     assert.equal(argv[0], peer);
     if (argv.includes('--settings')) {
@@ -67,7 +76,9 @@ test('named accounts resume in their managed worktree with per-turn approval and
       assert.deepEqual(roots, [...stateDirs.map(name => join(cli, name)), join(cli, '..', 'config')]);
       assert.match(p.workspaceRoot, /worktrees\/lar-/);
     }
-    return { argv: argv.includes('--settings') ? [launcher, '--tmpfs', '/tmp', '--', ...argv] : argv, enforcement: 'full' };
+    const wrapped = argv.includes('--settings') ? [launcher, '--tmpfs', '/tmp', '--', ...argv]
+      : argv[1] === '--version' ? [launcher, ...argv] : argv;
+    return { argv: wrapped, enforcement: 'full' };
   } });
   let parentMode = 'workspace-write';
   const common = join(repo, '.git');
@@ -195,12 +206,14 @@ test('named accounts resume in their managed worktree with per-turn approval and
       }
 
       childRoots = [];
+      const authorityReady = join(h.directory, 'authority-ready');
       let injected = false;
-      const asyncGit = await delegate('check asynchronous roots', {
+      const asyncGit = await delegate(`check asynchronous roots ${authorityReady}`, {
         onUpdate(update) {
           if (update.sessionUpdate !== 'agent_thought_chunk') return;
           childRoots = [common];
           injected = true;
+          writeFileSync(authorityReady, '');
         },
       });
       assert.ok(injected);

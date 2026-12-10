@@ -108,6 +108,6 @@ src/
 
 ## 宿主兼容性验证
 
-- **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 在 `engines.dsh` 列出的每个版本上，安装同一个打包产物并跑完整测试。
+- **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。
 - **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天把同一份构建产物在本地临时改写清单后，对 npm 上最新的 DSH 版本跑一遍，**只预警，不影响发布**。失败说明下一版宿主可能触碰到上表中的某个触点。
 - **验证边界**：源代码、自动化 fixture、真实 Web 上的普通/Team 派单与正式发布是不同的验证层级。本说明描述源码契约，不表示已经在实际账号中跑通完整付费复核、真实派单或上线。

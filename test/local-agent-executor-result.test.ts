@@ -92,17 +92,25 @@ const slowStop = `
   const fs = require('node:fs');
   fs.writeFileSync('pid', String(process.pid));
   process.on('SIGTERM', () => setTimeout(() => { fs.writeFileSync('closed', 'done'); process.exit(0); }, 100));
-  emit({type:'turn.started'});
+  fs.writeSync(1, JSON.stringify({type:'turn.started'}) + '\\n');
   setInterval(() => {}, 1000);
 `;
 
 for (const mode of ['abort', 'timeout'] as const) {
-  test(`${mode} waits until the mock CLI actually closes before handing back the run`, posix, async t => {
+  test(`${mode} waits until the mock CLI actually closes before handing back the run`, { ...posix, timeout: 5000 }, async t => {
     const request = mock(t, 'codex', slowStop);
     const ac = new AbortController();
+    t.after(() => {
+      t.mock.timers.reset();
+      ac.abort();
+    });
     request.signal = ac.signal;
     if (mode === 'abort') request.onEvent = () => ac.abort();
-    else request.timeoutMs = 1000;
+    else {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      // Advance the deadline only once the child has installed its signal handler.
+      request.onEvent = () => t.mock.timers.tick(request.timeoutMs);
+    }
     await assert.rejects(runLocalAgentTask(request), mode === 'abort' ? /cancelled/ : /timed out/);
     assert.equal(readFileSync(join(request.cwd, 'closed'), 'utf8'), 'done');
     const pid = Number(readFileSync(join(request.cwd, 'pid'), 'utf8'));
@@ -110,15 +118,19 @@ for (const mode of ['abort', 'timeout'] as const) {
   });
 }
 
-test('SIGTERM-resistant child is force-stopped before cancellation completes', posix, async t => {
+test('SIGTERM-resistant child is force-stopped before cancellation completes', { ...posix, timeout: 5000 }, async t => {
   const request = mock(t, 'codex', `
-    require('node:fs').writeFileSync('pid', String(process.pid));
+    const fs = require('node:fs');
+    fs.writeFileSync('pid', String(process.pid));
     process.on('SIGTERM', () => {});
-    emit({type:'turn.started'}); setInterval(() => {}, 1000);
+    fs.writeSync(1, JSON.stringify({type:'turn.started'}) + '\\n');
+    setInterval(() => {}, 1000);
   `);
   const ac = new AbortController();
+  t.after(() => ac.abort());
   request.signal = ac.signal;
   request.onEvent = () => ac.abort();
+  request.killGraceMs = 150;
   await assert.rejects(runLocalAgentTask(request), /cancelled/);
   const pid = Number(readFileSync(join(request.cwd, 'pid'), 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });

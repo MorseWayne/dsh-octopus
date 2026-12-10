@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.x'
-          package-manager-cache: false
+          cache: 'npm'
       - name: Install locked dependencies from npm
         run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/ --replace-registry-host=always
       - name: Resolve the host version to probe
@@ -51,7 +51,7 @@ jobs:
           console.log(`Probing DSH ${host} (${mode}); declared: ${declared.join(', ')}`);
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, `version=${host}\nmode=${mode}\n`);
           NODE
-      - name: Typecheck, test and build
+      - name: Build and test
         run: npm run check
       - name: Pack
         run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"

@@ -30,6 +30,10 @@ export interface AgyAcpTurnRequest {
   agyPermissionReview?: boolean;
   agyLiveTerminalPolicy?: LiveTerminalPolicy;
   timeoutMs: number;
+  /** Time for the ACP peer to acknowledge cancellation before SIGTERM. */
+  cancelGraceMs?: number;
+  /** Time between SIGTERM and forced termination. */
+  killGraceMs?: number;
   signal: AbortSignal;
   resumeThreadId?: string;
   turnIndex?: number;
@@ -525,10 +529,10 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     clearTimeout(deadline);
     clearTimeout(idle);
     request.signal.removeEventListener('abort', abort);
-    if (cancelling && sessionId) await Promise.race([closed, delay(1500, undefined, { ref: false })]);
+    if (cancelling && sessionId) await Promise.race([closed, delay(request.cancelGraceMs ?? 1500, undefined, { ref: false })]);
     child.stdin.end();
     if (signalGroup('SIGTERM')) {
-      await Promise.race([closed, delay(500, undefined, { ref: false })]);
+      await Promise.race([closed, delay(request.killGraceMs ?? 500, undefined, { ref: false })]);
       if (signalGroup(0)) signalGroup('SIGKILL');
     }
     await Promise.race([closed, delay(1000, undefined, { ref: false })]);

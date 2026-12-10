@@ -238,10 +238,17 @@ test('stale resume without history reports the error and never starts an empty s
   assert.deepEqual(frames().map(f => f.method), ['initialize', 'session/resume']);
 });
 for (const mode of ['abort', 'timeout']) {
-  test(mode + ' during an active tool sends cancellation and reaps the ACP process', async t => {
+  test(mode + ' during an active tool sends cancellation and reaps the ACP process', { timeout: 5000 }, async t => {
     const { request, controller, frames } = fixture(t, mode);
     if (mode === 'abort') request.onEvent = e => { if (e.kind === 'tool') controller.abort(); };
-    else request.timeoutMs = 1200;
+    else {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      t.after(() => {
+        t.mock.timers.reset();
+        controller.abort();
+      });
+      request.onEvent = e => { if (e.kind === 'tool') t.mock.timers.tick(request.timeoutMs); };
+    }
     await assert.rejects(runAgyAcpTurn(request), mode === 'abort' ? /aborted/ : /timeout/);
     assert.ok(existsSync(join(request.cwd, 'pid')));
     const pid = Number(readFileSync(join(request.cwd, 'pid'), 'utf8'));
@@ -253,6 +260,8 @@ for (const mode of ['abort', 'timeout']) {
 test('an uncooperative ACP process receives SIGTERM and is reaped after cancellation grace', { skip: process.platform === 'win32' }, async t => {
   const { request, controller, frames } = fixture(t, 'stubborn');
   request.onEvent = e => { if (e.kind === 'tool') controller.abort(); };
+  request.cancelGraceMs = 150;
+  request.killGraceMs = 150;
   await assert.rejects(runAgyAcpTurn(request), /aborted/);
   assert.deepEqual(frames().slice(-2), [
     { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'new' } },

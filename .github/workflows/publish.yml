@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,7 +25,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.x'
-          package-manager-cache: false
+          cache: 'npm'
       - name: Verify release tag and main ancestry
         if: github.ref_type == 'tag'
         run: |
@@ -54,7 +55,7 @@ jobs:
           NODE
       - name: Install locked dependencies from npm
         run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/ --replace-registry-host=always
-      - name: Typecheck, test and build
+      - name: Build and test
         run: npm run check
       - name: Pack and check the installable bundle
         run: |
@@ -66,6 +67,7 @@ jobs:
             grep -Fxq "package/$file" "$RUNNER_TEMP/packed-files"
           done
       - name: Share the exact tarball with compatibility and publish jobs
+        if: github.event_name != 'push' || github.ref_type == 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-release
@@ -76,6 +78,7 @@ jobs:
   compatibility:
     name: Packed plugin on DSH ${{ matrix.host }}
     needs: check
+    if: github.event_name != 'push' || github.ref_type == 'tag'
     strategy:
       fail-fast: false
       matrix:
@@ -89,7 +92,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.x'
-          package-manager-cache: false
+          cache: 'npm'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-release

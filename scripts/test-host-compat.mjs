@@ -6,10 +6,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // No checkout dependencies are needed to start the probe. Accept a canonical
@@ -34,22 +34,31 @@ const dir = mkdtempSync(join(tempParent, 'team-router-compat-'));
 try {
   const packed = join(dir, 'bundle.tgz');
   copyFileSync(artifact, packed);
+  const readPackedManifest = () => JSON.parse(execFileSync('tar', ['-xOzf', packed, 'package/package.json'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+  let manifest = readPackedManifest();
+  assert.equal(manifest.name, pkg);
+  let supported = manifest.engines.dsh.split('||').map(s => s.trim());
+  assert.ok(supported.every(v => exactVersion.test(v)) && new Set(supported).size === supported.length,
+    'Packed engines.dsh must explicitly enumerate distinct exact versions');
+  for (const [name, range] of Object.entries(manifest.peerDependencies)) {
+    if (isDsh(name)) assert.equal(range, manifest.engines.dsh, `Mismatched packed host peer: ${name}`);
+  }
   if (canary) {
     const stage = join(dir, 'canary');
     mkdirSync(stage);
-    execFileSync('tar', ['-xzf', packed, '-C', stage]);
+    execFileSync('tar', ['-xzf', packed, '-C', stage], { stdio: ['ignore', 'inherit', 'inherit'] });
     const file = join(stage, 'package', 'package.json');
     const repinned = json(file);
     repinned.engines.dsh = host;
     for (const name of Object.keys(repinned.peerDependencies)) if (isDsh(name)) repinned.peerDependencies[name] = host;
     writeFileSync(file, JSON.stringify(repinned, null, 2) + '\n');
-    execFileSync('tar', ['-czf', packed, '-C', stage, 'package']);
-    console.log(`Canary: probing undeclared DSH ${host} with the built code; manifest re-pinned locally only.`);
+    execFileSync('tar', ['-czf', packed, '-C', stage, 'package'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    manifest = readPackedManifest();
+    supported = [host];
+    console.log(`Canary: probing DSH ${host} with the built code; manifest re-pinned locally only.`);
   }
-  const manifest = JSON.parse(execFileSync('tar', ['-xOzf', packed, 'package/package.json'], { encoding: 'utf8' }));
-  assert.equal(manifest.name, pkg);
-  const supported = manifest.engines.dsh.split('||').map(s => s.trim());
-  assert.ok(supported.every(v => exactVersion.test(v)), 'Packed engines.dsh must explicitly enumerate exact versions');
   assert.ok(supported.includes(host), `Host ${host} is not declared in ${manifest.engines.dsh}`);
   const deps = { ...manifest.devDependencies, ...manifest.peerDependencies };
   const pinned = Object.keys(deps).filter(isDsh);
@@ -62,7 +71,7 @@ try {
   const userConfig = join(dir, 'user.npmrc');
   writeFileSync(userConfig, `registry=${registry}\n@deepseek-ai:registry=${registry}\nstrict-peer-deps=true\nlegacy-peer-deps=false\nforce=false\n`);
   execFileSync('npm', ['install', '--ignore-scripts', '--strict-peer-deps', '--no-audit', '--no-fund', `--userconfig=${userConfig}`, `--registry=${registry}`],
-    { cwd: dir, stdio: 'inherit', env: { ...process.env, npm_config_cache: process.env.npm_config_cache ?? join(dir, 'npm-cache') } });
+    { cwd: dir, stdio: 'inherit' });
   const lock = json(join(dir, 'package-lock.json')).packages;
   const integrity = 'sha512-' + createHash('sha512').update(readFileSync(packed)).digest('base64');
   assert.equal(lock[`node_modules/${pkg}`].integrity, integrity, 'Must install the supplied tarball unchanged');
@@ -125,30 +134,29 @@ try {
   for (const stop of stops.reverse()) stop();
   assert.equal(slots.size, 0);
 
-  // Reuse the full suite without copying src/. Tests import ../src/<layer>/*.ts.
-  // Private-module tests forward to the packed JS; the main and published subpaths
-  // load via real package exports. Both see exactly the same module instances.
-  // layering.test.ts inspects source files and is meaningless against stubs.
-  cpSync(join(repo, 'test'), join(dir, 'test'), { recursive: true });
-  mkdirSync(join(dir, 'scripts'));
-  copyFileSync(join(repo, 'scripts', 'reviewer-probe.mjs'), join(dir, 'scripts', 'reviewer-probe.mjs'));
-  copyFileSync(join(installed, 'scripts', 'agy-readonly-metrics.mjs'), join(dir, 'scripts', 'agy-readonly-metrics.mjs'));
-  rmSync(join(dir, 'test', 'layering.test.ts'), { force: true });
-  const publicModules = { index: pkg, 'core/categories': `${pkg}/categories`, 'core/active-registry': `${pkg}/active-registry`, 'core/routing-policy': `${pkg}/routing-policy` };
-  const libRoot = join(installed, 'lib');
-  for (const rel of readdirSync(libRoot, { recursive: true }).map(String).sort()) {
-    if (!rel.endsWith('.js') || rel === 'client.js') continue;
-    const id = rel.slice(0, -3).split(sep).join('/');
-    const stub = join(dir, 'src', `${id}.ts`);
-    mkdirSync(dirname(stub), { recursive: true });
-    const target = relative(dirname(stub), join(libRoot, rel)).split(sep).join('/');
-    writeFileSync(stub, `export * from ${JSON.stringify(publicModules[id] ?? target)};\n`);
+  const metrics = await import(pathToFileURL(join(installed, 'scripts', 'agy-readonly-metrics.mjs')).href);
+  assert.equal(typeof metrics.readMetrics, 'function');
+
+  const tests = [
+    'integration.test.ts',
+    'settings.test.ts',
+    'local-agent-structured-integration.test.ts',
+    'worktree-lifecycle.test.ts',
+    'octopus-phase4-workbench.test.ts',
+  ];
+  // These contracts exercise native services and checks pinned specifically to
+  // alpha.4. Keep them in the release gate. A future canary uses the portable suites.
+  if (!canary || host === '0.2.3-alpha.4') {
+    tests.push('activation-preflight.test.ts', 'native-auto-review.test.ts', 'reviewed-readiness.test.ts', 'smart-dispatch.test.ts');
   }
-  const tests = readdirSync(join(dir, 'test')).filter(file => file.endsWith('.test.ts')).sort();
-  assert.ok(tests.includes('integration.test.ts') && tests.includes('settings.test.ts'));
+  mkdirSync(join(dir, 'test'));
+  for (const file of ['helpers.ts', ...tests]) copyFileSync(join(repo, 'test', file), join(dir, 'test', file));
+  copyFileSync(join(repo, 'scripts', 'packed-test-imports.mjs'), join(dir, 'packed-test-imports.mjs'));
   console.log(`Testing ${pkg}@${manifest.version} (${integrity}) against real DSH ${host}: ${tests.length} suites`);
-  execFileSync(process.execPath, ['--experimental-strip-types', '--test', '--test-isolation=none', ...tests.map(file => `test/${file}`)], {
-    cwd: dir, env: { ...process.env, DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home'), DTR_TEST_UI_SOURCE_URL: pathToFileURL(join(repo, 'src', 'ui') + sep).href }, stdio: 'inherit',
+  execFileSync(process.execPath, ['--experimental-strip-types', '--import', './packed-test-imports.mjs', '--test', ...tests.map(file => `test/${file}`)], {
+    cwd: dir,
+    env: { ...process.env, DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home') },
+    stdio: 'inherit',
   });
 } finally {
   assert.equal(dirname(realpathSync(dir)), tempParent);

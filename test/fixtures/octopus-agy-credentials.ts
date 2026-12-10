@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { Context } from '@deepseek-ai/cordis';
+import Commands from '@deepseek-ai/dsh-commands';
+import * as router from '../../src/index.ts';
+import { createDefaultRoutingConfig } from '../../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig, type LocalAgentStatusResponse } from '../../src/core/local-agents.ts';
+import type { ExactRouteSpec } from '../../src/adapter/engines/agy/transport/sse.ts';
+import { MultiAccountPool } from '../../src/adapter/engines/agy/runtime/account-pool.ts';
+import { CredentialSlotLeaseManager } from '../../src/adapter/engines/agy/runtime/credential-lease.ts';
+import { UsageStore } from '../../src/adapter/engines/agy/runtime/usage-store.ts';
+import { NativeHarness } from '../helpers.ts';
+
+interface Receipt {
+  response: string;
+  runId: string;
+  threadId: string;
+  continuationMode: string;
+  accountId?: string;
+  usage: { totalTokens: number };
+}
+
+const peer = fileURLToPath(new URL('./octopus-agy-peer.mjs', import.meta.url));
+const provider = 'antigravity-acp';
+const files = ['accounts.json', 'config.json', 'sessions.json', 'usage.json'];
+const routing = createDefaultRoutingConfig();
+routing.localAgents = createDefaultLocalAgentsConfig();
+routing.localAgents.priority = 'local-first';
+routing.localAgents.agents.codex.enabled = false;
+
+export async function verifyNativeCredentialRouting(t: TestContext, source: 'host' | 'managed') {
+  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  t.after(() => h.close());
+  h.fibers.push(await h.ctx.plugin(Commands));
+  const stateDir = source === 'host' ? join(h.directory, 'state') : undefined;
+  const storage = join(stateDir ?? join(h.directory, '.dsh'), 'agy-acp');
+  if (!stateDir) {
+    const original = new Map<string, string | undefined>();
+    for (const key of ['HOME', 'USERPROFILE', 'DSH_HOME', ...files.map(file =>
+      'DSH_AGY_ACP_' + file.replace('.json', '').toUpperCase() + '_PATH')]) {
+      original.set(key, process.env[key]);
+      delete process.env[key];
+    }
+    process.env.HOME = process.env.USERPROFILE = h.directory;
+    process.env.DSH_HOME = join(h.directory, '.dsh');
+    t.after(() => {
+      for (const [key, value] of original) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+  }
+  for (const id of ['acct-a', 'acct-b']) {
+    const dir = join(storage, 'accounts', id, '.gemini', 'antigravity-cli');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
+  }
+  writeFileSync(join(storage, 'accounts.json'), JSON.stringify({ version: 1, accounts:
+    ['acct-a', 'acct-b'].map(id => ({ id, label: id, enabled: true, createdAt: 1, updatedAt: 1 })) }));
+  const historical = new UsageStore({ filePath: join(storage, 'usage.json') });
+  historical.recordTurn({ accountId: 'acct-a', model: 'gemini-pro', countRequest: true, usage: { outputTokens: 11 } });
+  historical.dispose();
+
+  // The fake sandbox accepts only the fixed offline executable and this workspace.
+  // No live host policy or credentials are involved.
+  h.ctx.provide('sandbox', { confine: async (argv: string[], policy: { workspaceRoot: string }) => {
+    assert.equal(argv[0], peer);
+    assert.equal(policy.workspaceRoot, h.directory);
+    return { argv, enforcement: 'full' };
+  } });
+  h.ctx.provide('sandboxPolicy', { resolve: ({ session }: { session: { id: string } }) => ({ sessionId: session.id, workspaceRoot: h.directory, mode: 'read-only' }) });
+  h.ctx.provide('approval', { overrideOf: () => 'never' });
+  h.ctx.provide('permissionPresets', { current: () => 'custom' });
+  const web = new Map<string, ExactRouteSpec>();
+  h.ctx.provide('webServer', { register(route: ExactRouteSpec) {
+    assert.ok(!web.has(route.path));
+    web.set(route.path, route);
+    return () => web.delete(route.path);
+  } });
+  let runtime!: router.TeamRouter;
+  h.routerFiber = await h.ctx.plugin({ ...router, apply: async (ctx: Context, config: router.Config) => {
+    runtime = new router.TeamRouter(ctx, config);
+    await runtime.start();
+  } }, { routing, ...(stateDir ? { stateDir } : {}), agyAcp: {
+    ...(source === 'host' ? { accounts: ['acct-a', 'acct-b'].map(id => ({
+      id, homeDir: join(storage, 'accounts', id), env: { SSH_CONNECTION: 'isolated-fixture' },
+    })) } : {}),
+    agyBin: peer, credentialSlotDir: join(storage, 'slots'), workspaceRoot: h.directory,
+    geoFenceMode: 'off', mcpBridge: false, quotaAwareScheduling: true,
+  } });
+  const root = await h.lead();
+  assert.ok(h.ctx.llm.listProviders().some(p => p.id === provider));
+  assert.ok(h.ctx.tools.get('agy_acp_tool', root));
+  assert.ok(h.ctx.tools.get('agy_read_history', root));
+  assert.ok(web.has('/api/agy-acp/events'));
+  const statusRoute = web.get('/api/agy-acp/status');
+  assert.ok(statusRoute);
+  assert.equal(statusRoute.auth, 'required');
+  const response = { writeHead(code: number) { assert.equal(code, 200); }, end(body: string) {
+    assert.deepEqual((JSON.parse(body) as {accounts: Array<{id: string}>}).accounts.map(a => a.id), ['acct-a', 'acct-b']);
+  } };
+  await statusRoute.handler({ method: 'GET' } as IncomingMessage, response as unknown as ServerResponse, { principal: { kind: 'owner' } });
+  const command = await h.ctx.commands.execute(root, '/agy-acp status', [], h.signals.signal);
+  assert.equal(command?.result.kind, 'success');
+  assert.match(command.result.text ?? '', /acct-a/);
+  assert.match(command.result.text ?? '', /acct-b/);
+  const { agents } = await h.tool<LocalAgentStatusResponse>(root, 'local_agent_status', { refresh: true });
+  const agy = agents.find(s => s.id === 'agy');
+  assert.ok(agy?.accounts);
+  assert.deepEqual(agy.accounts.map(a => [a.accountId, a.signedIn, a.modelGroupQuotas?.gemini, a.modelGroupQuotas?.claude]),
+    [['acct-a', true, 'exhausted', 'ok'], ['acct-b', true, 'ok', 'exhausted']]);
+  const engine = runtime.agyEngine;
+  assert.ok(engine.active);
+  assert.equal(engine.accountStore.filePath, join(storage, 'accounts.json'));
+  assert.equal(engine.usageStore.getSnapshot().allTime.totals.outputTokens, 11);
+
+  const primaryLease = t.mock.method(MultiAccountPool.prototype, 'acquire');
+  const delegatedLease = t.mock.method(MultiAccountPool.prototype, 'acquireQuotaLease');
+  const slotLease = t.mock.method(CredentialSlotLeaseManager.prototype, 'acquire');
+  const chunks = [];
+  for await (const chunk of h.ctx.llm.stream({ provider, model: 'gemini-pro', sessionId: root.id,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Report identity' }] }] })) chunks.push(chunk);
+  assert.match(JSON.stringify(chunks), /acct-b\/gemini-pro\/primary/);
+  const primaryPool = primaryLease.mock.calls.at(-1)!.this;
+  const primarySlots = slotLease.mock.calls.at(-1)!.this;
+  const delegate = (model: string, extra = {}) => h.tool<Receipt>(root, 'local_agent_delegate', { category: 'code-review', agent: 'agy',
+    model, description: 'Check account', prompt: 'Report identity', run_in_background: false, ...extra });
+  for (const [model, id] of [['gemini-pro', 'acct-b'], ['claude-opus', 'acct-a']] as const) {
+    const result = await delegate(model, { constraints: { requiresStrictReadOnly: true } });
+    assert.equal(result.response, [id, model, 'child'].join('/'));
+    assert.equal(result.accountId, id);
+    assert.match(result.threadId, new RegExp('^' + id));
+    assert.equal(result.usage.totalTokens, 7);
+    assert.equal(delegatedLease.mock.calls.at(-1)!.this, primaryPool);
+    assert.equal(slotLease.mock.calls.at(-1)!.this, primarySlots);
+    assert.equal(slotLease.mock.calls.at(-1)!.arguments[0], id);
+    if (id === 'acct-b') {
+      const resumed = await delegate(model, { resume_run_id: result.runId, accountId: id });
+      assert.equal(resumed.threadId, result.threadId);
+      assert.equal(resumed.continuationMode, 'resumed_thread');
+    }
+  }
+  await assert.rejects(delegate('gemini-pro', { accountId: 'acct-a' }), /exhausted|unavailable/i);
+  assert.equal(engine.usageStore.getSnapshot().allTime.totals.requests, 5);
+  writeFileSync(join(h.directory, 'sample'), 'ordinary data');
+  symlinkSync(join(h.directory, '..', 'outside'), join(h.directory, 'escape'));
+  const read = { parent: root, accountId: 'acct-b', model: 'gemini-pro', cwd: h.directory, signal: h.signals.signal };
+  const checked = await h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'check read permissions' });
+  assert.equal(checked.text, 'allowed,denied,denied,denied,denied');
+
+  const controller = new AbortController();
+  const events: string[] = [];
+  const adapter = runtime.localAgents.adapterRegistry.get('agy');
+  const bridge = await adapter.executeTurn({ parentAgent: root, agent: 'agy', accountId: 'acct-b', cliModel: 'gemini-pro',
+    command: peer, signal: controller.signal, timeoutMs: 5000, allowWrite: false, cwd: h.directory, prompt: 'report bridge',
+    capabilityBridge: { serverName: 'fixture', toAcpMcpServer: () => ({ name: 'fixture', command: peer, args: [], env: [] }),
+      toCodexServerConfig: () => assert.fail() } });
+  assert.deepEqual(JSON.parse(bridge.response), ['fixture']);
+  const stopped = adapter.executeTurn({ parentAgent: root, agent: 'agy', accountId: 'acct-b', cliModel: 'gemini-pro',
+    command: peer, signal: controller.signal, timeoutMs: 5000, allowWrite: false, cwd: h.directory,
+    prompt: 'hold until cancelled', onEvent(event) {
+      events.push(event.kind);
+      if (event.kind === 'meta') assert.match(event.threadId!, /^acct-b/);
+      if (event.kind === 'thinking') controller.abort();
+    } });
+  await assert.rejects(stopped, /abort|stopped/i);
+  assert.deepEqual(events, ['meta', 'thinking']);
+  assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === 'acct-b')?.activeLeases, 0);
+  assert.deepEqual(agy.accounts.map(a => [a.modelsComplete, a.models?.includes('gpt-exclusive'), a.modelGroupQuotas?.gpt]),
+    [[true, false, 'ok'], [true, true, 'ok']]);
+  const direct = delegatedLease.mock.callCount();
+  assert.equal((await delegate('gpt-exclusive')).accountId, 'acct-b');
+  assert.deepEqual(delegatedLease.mock.calls.slice(direct).map(c => c.arguments[0]), ['acct-b']);
+
+  const invalidations = t.mock.method(runtime.localAgents.discovery, 'invalidate');
+  const beforeRetry = delegatedLease.mock.callCount();
+  const retried = await delegate('gpt-stale');
+  assert.deepEqual(delegatedLease.mock.calls.slice(beforeRetry).map(c => c.arguments[0]), ['acct-a', 'acct-b']);
+  assert.ok(invalidations.mock.callCount());
+  const snapshot = runtime.localAgents.tracker.get(retried.runId)!;
+  assert.equal(snapshot.accountId, 'acct-b');
+  assert.equal(snapshot.evidence?.accountId, 'acct-b');
+  assert.match(snapshot.routeSummary!, /account acct-b/);
+  assert.ok(snapshot.transcript?.some(item => item.title?.includes('Retrying on acct-b')));
+
+  engine.accounts.setModelRouting({ models: { 'claude-opus': { accountId: 'acct-b', fallback: 'strict' } } });
+  const strictStatus = await adapter.probe({ enabled: true });
+  assert.ok(strictStatus.accounts?.[0]?.unsupportedModels?.includes('claude-opus'));
+  assert.ok(!strictStatus.accounts?.[0]?.models?.includes('claude-opus'));
+  engine.accounts.setModelRouting(undefined);
+  const beforeLimit = delegatedLease.mock.callCount();
+  await assert.rejects(h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'rate limit this account' }));
+  assert.deepEqual(delegatedLease.mock.calls.slice(beforeLimit).map(call => call.arguments[0]), ['acct-b']);
+  await h.unloadRouter();
+  const saved = new UsageStore({ filePath: join(storage, 'usage.json') });
+  saved.load();
+  assert.equal(saved.getSnapshot().allTime.totals.rateLimited, 1);
+  assert.ok(saved.getSnapshot().allTime.totals.outputTokens >= 11 + 3 * 4);
+  saved.dispose();
+}

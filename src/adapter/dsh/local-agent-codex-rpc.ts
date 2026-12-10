@@ -158,7 +158,7 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
         child.stdin.destroy();
         child.stdout.destroy();
         child.stderr.destroy();
-      }, 1000);
+      }, req.killGraceMs ?? 1000);
       try { await closed.promise; } finally {
         clearTimeout(grace);
         // The leader may have exited while descendants still own the process group.

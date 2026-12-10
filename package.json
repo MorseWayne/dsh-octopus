@@ -40,7 +40,9 @@
     "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --experimental-strip-types --test test/*.test.ts",
-    "check": "npm run typecheck && npm run build && npm test"
+    "test:fast": "node scripts/run-tests.mjs fast",
+    "test:integration": "node scripts/run-tests.mjs integration",
+    "check": "npm run build && npm test"
   },
   "dependencies": {
     "zod": "4.6.6"

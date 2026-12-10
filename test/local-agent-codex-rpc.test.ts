@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { watch } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -11,7 +12,7 @@ const mode = fs.readFileSync('mode', 'utf8');
 if (process.argv[2] !== 'app-server') process.exit(17);
 fs.writeFileSync('pid', String(process.pid));
 if (mode === 'ignore-term') process.on('SIGTERM', () => {});
-const send = frame => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+const send = frame => fs.writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 const notify = (method, params) => send({ method, params: { threadId: 'thread', turnId: 'turn', ...params } });
 const item = (method, id, type, data) => notify(method, { item: { id, type, ...data } });
 const finish = (status, message) => notify('turn/completed', { turn: { id: 'turn', status, error: {message} } });
@@ -39,7 +40,7 @@ function transcript() {
 let resumes = 0, replies = 0;
 const requests = ['item/commandExecution/requestApproval','item/fileChange/requestApproval',
   'mcpServer/elicitation/request','item/tool/requestUserInput','unknown'];
-require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+require('node:readline').createInterface({input:fs.createReadStream(null, { fd: 0, autoClose: false })}).on('line', line => {
   const {method,params,id} = JSON.parse(line);
   fs.appendFileSync('frames', line + '\n');
   const ok = result => send({id,result});
@@ -202,14 +203,27 @@ test('server failure propagates its message', async t => {
 test('abort kills a TERM-resistant server and invalidates its handle', async t => {
   const f = await fixture(t,'ignore-term');
   let handle: CodexLiveTurnHandle | undefined;
-  await assert.rejects(f.run({onHandleReady:h => {handle = h; f.controller.abort();}}),/cancelled/);
+  await assert.rejects(f.run({killGraceMs: 150, onHandleReady:h => {handle = h; f.controller.abort();}}),/cancelled/);
   assert.equal(await handle?.steer('late'),false);
   await f.assertExited();
 });
 
-test('timeout during initialize releases process and pending call', async t => {
+test('timeout during initialize releases process and pending call', { timeout: 5000 }, async t => {
   const f = await fixture(t,'hang');
-  await assert.rejects(f.run({timeoutMs: 1200}),/timed out/);
+  const timeoutMs = 1200;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const watcher = watch(f.cwd, (event, name) => {
+    if (event !== 'change' || name !== 'frames') return;
+    watcher.close();
+    t.mock.timers.tick(timeoutMs);
+  });
+  t.after(() => {
+    watcher.close();
+    t.mock.timers.reset();
+    f.controller.abort();
+  });
+  await assert.rejects(f.run({timeoutMs}),/timed out/);
+  assert.equal((await f.frames())[0]?.method, 'initialize');
   await f.assertExited();
 });
 
