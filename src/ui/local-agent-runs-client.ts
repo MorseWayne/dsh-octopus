@@ -14,6 +14,7 @@ import {
   LOCAL_AGENT_STREAM_PATH,
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
+  type LocalAgentFileDiffResponse,
   type LocalAgentRunSnapshot,
   type LocalAgentWorktreeMergeStrategy,
 } from '../core/local-agent-runs.ts';
@@ -72,14 +73,13 @@ export function openLocalAgentRunInSidebar(runId: string): boolean {
 
 function buildRouteUrls(
   pathname: string,
-  query?: { sessionId?: string; runId?: string },
+  query?: Record<string, string>,
 ): { primary?: URL; fallback?: URL } {
   if (typeof window === 'undefined') return {};
   const origin = window.location.origin;
   const baseHref = typeof document !== 'undefined' && document.baseURI ? document.baseURI : window.location.href;
   const applyQuery = (url: URL) => {
-    if (query?.runId) url.searchParams.set('runId', query.runId);
-    else if (query?.sessionId) url.searchParams.set('sessionId', query.sessionId);
+    for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
     return url;
   };
   let primary: URL | undefined;
@@ -130,7 +130,7 @@ export function localAgentCancelUrl(baseHref: string, origin: string): URL | und
 async function fetchWithFallback(
   pathname: string,
   init: RequestInit,
-  query?: { sessionId?: string; runId?: string },
+  query?: Record<string, string>,
 ): Promise<Response | undefined> {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return undefined;
   const { primary, fallback } = buildRouteUrls(pathname, query);
@@ -335,10 +335,10 @@ export async function handoffLocalAgentRun(
   }
 }
 
-export async function fetchLocalAgentDiff(
-  runId: string,
+async function fetchDiff<T>(
+  query: Record<string, string>,
   signal?: AbortSignal,
-): Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; error: string }> {
+): Promise<{ ok: true; diff: T } | { ok: false; error: string }> {
   try {
     const res = await fetchWithFallback(
       octopusRunPath(LOCAL_AGENT_DIFF_PATH),
@@ -349,16 +349,26 @@ export async function fetchLocalAgentDiff(
         cache: 'no-store',
         ...(signal ? { signal } : {}),
       },
-      { runId },
+      query,
     );
     if (!res) return { ok: false, error: 'unavailable' };
-    const body = await res.json().catch(() => ({})) as LocalAgentDiffResponse & { error?: string };
+    const body = await res.json() as T & { error?: string; diff?: unknown };
     if (!res.ok) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+    if (typeof body?.diff !== 'string') return { ok: false, error: 'Invalid diff response' };
     return { ok: true, diff: body };
   } catch (err) {
     if (signal?.aborted) return { ok: false, error: 'aborted' };
     return { ok: false, error: err instanceof Error ? err.message : 'fetch_failed' };
   }
+}
+
+export function fetchLocalAgentDiff(runId: string, options?: { mode?: 'summary' | 'full'; signal?: AbortSignal } | AbortSignal) {
+  const opts = options && 'aborted' in options ? { signal: options } : options;
+  return fetchDiff<LocalAgentDiffResponse>({ runId, ...(opts?.mode ? { mode: opts.mode } : {}) }, opts?.signal);
+}
+
+export function fetchLocalAgentFileDiff(runId: string, path: string, options?: { force?: boolean; signal?: AbortSignal }) {
+  return fetchDiff<LocalAgentFileDiffResponse>({ runId, file: path, ...(options?.force ? { force: '1' } : {}) }, options?.signal);
 }
 
 export async function mergeLocalAgentWorktree(

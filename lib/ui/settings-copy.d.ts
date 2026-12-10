@@ -21,6 +21,11 @@ export declare const en: {
     octopusFlatFiles: string;
     octopusGroupedFiles: string;
     octopusNoFiles: string;
+    octopusToggleSidebar: string;
+    octopusResizeSidebar: string;
+    octopusExpandDiff: string;
+    octopusHideGenerated: string;
+    octopusShowGenerated: string;
     quickReady: string;
     quickManage: string;
     octopusSmartOn: string;

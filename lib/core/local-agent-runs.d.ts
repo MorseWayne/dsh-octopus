@@ -95,12 +95,25 @@ export interface LocalAgentQueuedPrompt {
     effort?: string;
 }
 export interface LocalAgentDiffFile {
+    oldPath?: string;
+    binary?: boolean;
+    generated?: boolean;
+    sizeBytes?: number;
     path: string;
     status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
     additions: number;
     deletions: number;
 }
+export interface LocalAgentFileDiffResponse extends Omit<LocalAgentDiffFile, 'generated'> {
+    runId: string;
+    diff: string;
+    binary: boolean;
+    truncated: boolean;
+    tooLarge?: boolean;
+    missing?: boolean;
+}
 export interface LocalAgentDiffResponse {
+    mode?: 'summary' | 'full';
     runId: string;
     worktree: LocalAgentWorktreeInfo;
     files: LocalAgentDiffFile[];

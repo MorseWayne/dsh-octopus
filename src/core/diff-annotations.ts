@@ -40,7 +40,7 @@ function stripQuotedPath(raw: string): string {
   return trimmed;
 }
 
-export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
+export function parseUnifiedDiff(diffText: string, filePath?: string): ParsedDiffFile[] {
   if (!diffText.trim()) return [];
   const rawLines = diffText.replace(/\r\n/g, '\n').split('\n');
   // Drop a single trailing empty line produced by a final newline.
@@ -56,7 +56,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   let lineIndex = 0;
 
   const ensureFile = (path: string): ParsedDiffFile => {
-    const file: ParsedDiffFile = { path, lines: [] };
+    const file: ParsedDiffFile = { path: filePath ?? path, lines: [] };
     files.push(file);
     current = file;
     inHunk = false;
@@ -66,7 +66,8 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   };
 
   for (const line of rawLines) {
-    const idx = lineIndex++;
+    const index = lineIndex++;
+    const idx = filePath ? `${filePath}:${index}` : index;
     const diffMatch = DIFF_GIT_RE.exec(line);
     if (diffMatch) {
       const nextPath = stripQuotedPath(diffMatch[2] || diffMatch[1] || 'unknown');
@@ -85,9 +86,9 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       current = ensureFile('diff');
     }
 
-    if (line.startsWith('+++ ')) {
+    if (!inHunk && line.startsWith('+++ ')) {
       const target = stripQuotedPath(line.slice(4));
-      if (target && target !== '/dev/null') {
+      if (!filePath && target && target !== '/dev/null') {
         current.path = target.startsWith('b/') ? target.slice(2) : target;
       }
       current.lines.push({
@@ -101,7 +102,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
     }
 
     if (
-      line.startsWith('--- ')
+      (!inHunk && line.startsWith('--- '))
       || line.startsWith('index ')
       || line.startsWith('new file mode ')
       || line.startsWith('deleted file mode ')

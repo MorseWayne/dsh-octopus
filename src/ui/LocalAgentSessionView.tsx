@@ -8,8 +8,16 @@ import {
   formatDiffAnnotationsPrompt,
   parseUnifiedDiff,
   type DiffAnnotation,
+  type ParsedDiffFile,
   type ParsedDiffLine,
 } from '../core/diff-annotations.ts';
+import {
+  buildDiffFileTree,
+  buildDiffFileViewModel,
+  diffstatSegments,
+  partitionDiffFiles,
+  type DiffTreeNode,
+} from '../core/diff-view-model.ts';
 import {
   formatRunDuration,
   isLocalAgentRunLive,
@@ -32,6 +40,7 @@ import {
 import {
   discardLocalAgentWorktree,
   fetchLocalAgentDiff,
+  fetchLocalAgentFileDiff,
   mergeLocalAgentWorktree,
   openLocalAgentRunInSidebar,
   parseLocalAgentRunAddress,
@@ -39,8 +48,18 @@ import {
 } from './local-agent-runs-client.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
+import {
+  readStoredBoolean,
+  readStoredDiffMode,
+  STORAGE_DIFF_HIDE_GENERATED,
+  STORAGE_DIFF_WRAP,
+  writeStoredBoolean,
+  writeStoredDiffMode,
+} from './workbench-layout.ts';
+import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeFileDiffState } from './WorktreeDiffReviewer.tsx';
 
 const SESSION_VIEW_STYLES = `
 .dtr-sv {
@@ -101,13 +120,13 @@ const SESSION_VIEW_STYLES = `
   color: var(--dsw-alias-label-primary, inherit);
 }
 .dtr-sv-btn-danger {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 45%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 40%, transparent);
   color: var(--dsw-alias-state-error-primary, #e5534b);
 }
 .dtr-sv-btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 12%, transparent);
 }
-.dtr-sv-btn:disabled { opacity: 0.5; cursor: default; }
+.dtr-sv-btn:disabled { opacity: 0.48; cursor: default; }
 .dtr-sv-meta {
   display: flex;
   flex-wrap: wrap;
@@ -127,6 +146,7 @@ const SESSION_VIEW_STYLES = `
   color: var(--dsw-alias-label-secondary, inherit);
   font-size: 11px;
   line-height: 16px;
+  white-space: nowrap;
 }
 .dtr-sv-scroll {
   flex: 1 1 auto;
@@ -196,7 +216,7 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
   width: 100%;
   min-height: 26px;
-  padding: 2px 4px;
+  padding: 2px 5px;
   border: 0;
   border-radius: var(--dsw-radius-sm, 6px);
   background: transparent;
@@ -213,7 +233,7 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-row-title {
   color: var(--dsw-alias-label-secondary, inherit);
   flex: none;
-  font-weight: 450;
+  font-weight: 460;
 }
 .dtr-sv-row-sep {
   flex: none;
@@ -300,7 +320,7 @@ const SESSION_VIEW_STYLES = `
   margin-left: 3px;
   vertical-align: -2px;
   border-radius: 1px;
-  background: var(--dsw-alias-brand-primary, #58a6ff);
+  background: var(--dsw-alias-state-business-primary, #58a6ff);
   animation: dtr-sv-blink 1s ease-in-out infinite;
 }
 @keyframes dtr-sv-blink {
@@ -328,8 +348,8 @@ const SESSION_VIEW_STYLES = `
   background: var(--dsw-alias-label-tertiary, #888);
 }
 .dtr-sv-dot[data-state="ongoing"] {
-  background: var(--dsw-alias-brand-primary, #58a6ff);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 25%, transparent);
+  background: var(--dsw-alias-state-business-primary, #58a6ff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 24%, transparent);
   animation: dtr-sv-pulse 1.6s ease-in-out infinite;
 }
 .dtr-sv-dot[data-state="done"] { background: var(--dsw-alias-state-success-primary, #3fb950); }
@@ -374,7 +394,7 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
   padding: 8px 16px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 5%, transparent);
+  background: var(--dsw-alias-bg-layer-1, color-mix(in srgb, currentColor 3%, transparent));
   font-size: 12px;
 }
 .dtr-sv-wt-row {
@@ -386,7 +406,7 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-wt-branch {
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
-  color: var(--dsw-alias-brand-primary, #58a6ff);
+  color: var(--dsw-alias-label-primary, inherit);
 }
 .dtr-sv-wt-stats {
   display: inline-flex;
@@ -403,12 +423,15 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
 }
 .dtr-sv-btn-primary {
-  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 50%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 14%, transparent);
-  color: var(--dsw-alias-brand-primary, #58a6ff);
+  border-color: transparent;
+  background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-state-business-primary, #3b82f6));
+  color: var(--dsw-alias-label-primary-foreground, #ffffff);
+  font-weight: 540;
 }
 .dtr-sv-btn-primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 22%, transparent);
+  background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-button-primary-fill, #2563eb));
+  color: var(--dsw-alias-label-primary-foreground, #ffffff);
+  opacity: 0.92;
 }
 .dtr-sv-wt-msg {
   font-size: 11.5px;
@@ -422,7 +445,7 @@ const SESSION_VIEW_STYLES = `
   overflow: auto;
   border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
   border-radius: var(--dsw-radius-md, 8px);
-  background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,.08));
+  background: var(--dsw-alias-bg-base, rgba(128,128,128,.06));
 }
 .dtr-sv-diff-toolbar {
   position: sticky;
@@ -435,7 +458,7 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
   padding: 6px 10px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
-  background: var(--dsw-alias-bg-surface, rgba(24,24,28,.96));
+  background: var(--dsw-alias-bg-layer-1, Canvas);
   font-size: 11.5px;
 }
 .dtr-sv-diff-files {
@@ -451,8 +474,8 @@ const SESSION_VIEW_STYLES = `
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
   border: 0.5px solid transparent;
   background: transparent;
   color: inherit;
@@ -463,16 +486,23 @@ const SESSION_VIEW_STYLES = `
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
 }
 .dtr-sv-diff-file-chip[data-active="1"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 45%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 14%, transparent);
-  color: var(--dsw-alias-brand-primary, #58a6ff);
+  border-color: var(--dsw-alias-border-l2, rgba(128,128,128,.3));
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14));
+}
+.dtr-sv-diff-file-head {
+  padding: 5px 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16));
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.08));
+  font-weight: 600;
+  font-size: 11px;
 }
 .dtr-sv-diff-code {
   margin: 0;
-  padding: 4px 0;
+  padding: 0;
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
-  line-height: 1.45;
+  line-height: 1.48;
 }
 .dtr-sv-diff-line {
   display: flex;
@@ -484,14 +514,14 @@ const SESSION_VIEW_STYLES = `
   cursor: pointer;
 }
 .dtr-sv-diff-line[data-annotatable="1"]:hover {
-  outline: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 35%, transparent);
+  background-image: linear-gradient(color-mix(in srgb, currentColor 4%, transparent), color-mix(in srgb, currentColor 4%, transparent));
 }
 .dtr-sv-diff-gutter {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-width: 50px;
+  min-width: 56px;
   padding-right: 8px;
   color: var(--dsw-alias-label-caption, #888);
   user-select: none;
@@ -506,39 +536,34 @@ const SESSION_VIEW_STYLES = `
   border-radius: 3px;
   font-size: 11px;
   font-weight: 700;
-  opacity: 0.25;
-  color: var(--dsw-alias-brand-primary, #58a6ff);
+  opacity: 0;
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
 }
 .dtr-sv-diff-line[data-annotatable="1"]:hover .dtr-sv-diff-plus {
   opacity: 1;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 16%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 16%, transparent);
 }
 .dtr-sv-diff-text {
   flex: 1 1 auto;
   min-width: 0;
 }
 .dtr-sv-diff-line[data-kind="add"] {
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 14%, transparent);
-  color: var(--dsw-alias-state-success-primary, #3fb950);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 12%, transparent);
 }
 .dtr-sv-diff-line[data-kind="del"] {
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 14%, transparent);
-  color: var(--dsw-alias-state-error-primary, #e5534b);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 12%, transparent);
 }
 .dtr-sv-diff-line[data-kind="hunk"] {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 12%, transparent);
-  color: var(--dsw-alias-brand-primary, #58a6ff);
-}
-.dtr-sv-diff-line[data-kind="meta"] {
-  color: var(--dsw-alias-label-tertiary, #888);
-  font-weight: 600;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 9%, transparent);
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
+  padding-block: 2px;
 }
 .dtr-sv-note-box {
   margin: 4px 10px 6px 54px;
   padding: 7px 9px;
-  border-radius: 6px;
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 42%, transparent);
-  background: var(--dsw-alias-bg-surface, rgba(24,24,28,.9));
+  border-radius: 7px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.3));
+  background: var(--dsw-alias-bg-layer-1, Canvas);
   font-family: inherit;
   font-size: 12px;
   white-space: normal;
@@ -549,9 +574,9 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-note-card {
   margin: 3px 10px 5px 54px;
   padding: 6px 9px;
-  border-left: 2.5px solid var(--dsw-alias-brand-primary, #58a6ff);
+  border-left: 2.5px solid var(--dsw-alias-state-business-primary, #58a6ff);
   border-radius: 0 6px 6px 0;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 9%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 8%, transparent);
   font-family: inherit;
   font-size: 12px;
   white-space: normal;
@@ -574,47 +599,44 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-merge-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 7px 9px;
-  border-radius: 6px;
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
-  background: var(--dsw-alias-bg-surface, transparent);
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
+  background: var(--dsw-alias-bg-base, transparent);
 }
 .dtr-sv-merge-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 .dtr-sv-merge-input {
-  flex: 1 1 180px;
+  flex: 1 1 160px;
   min-width: 0;
-  padding: 4px 8px;
-  border-radius: 5px;
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
   background: var(--dsw-alias-bg-base, transparent);
   color: var(--dsw-alias-label-primary, inherit);
   font: inherit;
   font-size: 12px;
+  outline: none;
+}
+.dtr-sv-merge-input:focus {
+  border-color: var(--dsw-alias-border-l3, rgba(128,128,128,.4));
 }
 .dtr-sv-select {
-  padding: 2px 6px;
-  border-radius: 5px;
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
-  background: var(--dsw-alias-bg-base, transparent);
-  color: var(--dsw-alias-label-primary, inherit);
-  font: inherit;
-  font-size: 11.5px;
-  max-width: 190px;
+  max-width: 210px;
 }
 .dtr-sv-queue-strip {
   display: flex;
   flex-direction: column;
   gap: 5px;
   padding: 7px 10px;
-  border-radius: 7px;
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.26));
-  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.07));
+  border-radius: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
+  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.06));
   font-size: 12px;
 }
 .dtr-sv-queue-head {
@@ -630,7 +652,7 @@ const SESSION_VIEW_STYLES = `
   align-items: center;
   gap: 6px;
   padding: 4px 7px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--dsw-alias-bg-base, rgba(128,128,128,.06));
 }
 .dtr-sv-queue-text {
@@ -644,18 +666,24 @@ const SESSION_VIEW_STYLES = `
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: 11.5px;
 }
 .dtr-sv-handoff-bar {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 9px 16px;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 6%, transparent);
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16));
+  background: var(--dsw-alias-bg-layer-1, color-mix(in srgb, currentColor 3%, transparent));
   font-size: 12px;
+}
+.dtr-sv-handoff-approval {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary, inherit);
 }
 .dtr-sv-stepgroup {
   border-left: 1.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
@@ -672,10 +700,10 @@ const SESSION_VIEW_STYLES = `
   flex-direction: column;
   gap: 6px;
   margin-top: 4px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.26));
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 5%, transparent);
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.04));
   font-size: 12px;
 }
 .dtr-sv-changes-head {
@@ -691,7 +719,7 @@ const SESSION_VIEW_STYLES = `
   flex-direction: column;
   gap: 6px;
   padding: 10px 14px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2));
   background: var(--dsw-alias-bg-surface, transparent);
 }
 .dtr-sv-composer-row {
@@ -707,20 +735,22 @@ const SESSION_VIEW_STYLES = `
   flex: 1 1 auto;
   min-width: 0;
   min-height: 36px;
-  max-height: 120px;
+  max-height: 140px;
   padding: 7px 10px;
-  border-radius: var(--dsw-radius-md, 8px);
-  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
   background: var(--dsw-alias-bg-base, transparent);
   color: var(--dsw-alias-label-primary, inherit);
   font: inherit;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.48;
   resize: vertical;
+  outline: none;
 }
-.dtr-sv-textarea:focus {
-  outline: 1.5px solid var(--dsw-alias-brand-primary, #58a6ff);
-  outline-offset: -1px;
+.dtr-sv-textarea:focus,
+.dtr-sv-textarea:focus-visible {
+  border-color: var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 32%, transparent));
+  outline: none;
 }
 `;
 
@@ -732,7 +762,11 @@ function dotStateForRun(phase?: LocalAgentRunSnapshot['phase']): 'ongoing' | 'do
 }
 
 function SendArrow() {
-  return <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>;
+  return <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>;
+}
+
+function ExpandDiffIcon() {
+  return <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 8.8 7.2M6.5 13.5h-4v-4M2.5 13.5l4.7-4.7"/></svg>;
 }
 
 function ChevronSvg({ open }: { open: boolean }) {
@@ -907,7 +941,42 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
   );
 }
 
-function WorktreePanel({
+interface SharedWorktreeReview {
+  diffData: LocalAgentDiffResponse | null;
+  parsedFiles: ParsedDiffFile[];
+  fileDiffStates: Record<string, WorktreeFileDiffState>;
+  loadFileDiff: (path: string, options?: { force?: boolean }) => Promise<void>;
+  loadingDiff: boolean;
+  loadDiff: () => Promise<void>;
+  confirmAction: 'merge' | 'discard' | null;
+  setConfirmAction: (action: 'merge' | 'discard' | null) => void;
+  mergeStrategy: LocalAgentWorktreeMergeStrategy;
+  setMergeStrategy: (strategy: LocalAgentWorktreeMergeStrategy) => void;
+  commitMessage: string;
+  setCommitMessage: (msg: string) => void;
+  busyAction: 'merge' | 'discard' | 'resolve' | 'notes' | null;
+  feedback: { tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean } | null;
+  annotations: DiffAnnotation[];
+  saveAnnotation: (line: ParsedDiffLine, note: string, existingId: string | null) => void;
+  deleteAnnotation: (id: string) => void;
+  clearAnnotations: () => void;
+  handleSendAnnotations: () => Promise<void>;
+  handleMerge: () => Promise<void>;
+  handleDiscard: () => Promise<void>;
+  handleResolveConflict: () => Promise<void>;
+  viewedFiles: ReadonlySet<string>;
+  toggleViewed: (filePath: string) => void;
+  diffMode: 'split' | 'unified';
+  setDiffMode: (mode: 'split' | 'unified') => void;
+  wrapLines: boolean;
+  setWrapLines: (wrap: boolean) => void;
+  ignoreWhitespace: boolean;
+  setIgnoreWhitespace: (ignore: boolean) => void;
+  hideGenerated: boolean;
+  setHideGenerated: (hide: boolean) => void;
+}
+
+function useWorktreeReview({
   runId,
   worktree,
   live,
@@ -915,28 +984,18 @@ function WorktreePanel({
   t,
   onMutated,
   onSendFollowUp,
-  diffOpen,
-  onDiffOpenChange,
-  selectedFile,
-  onSelectedFileChange,
-  onDiffLoaded,
+  onCloseViews,
 }: {
   runId: string;
-  worktree: LocalAgentWorktreeInfo;
+  worktree: LocalAgentWorktreeInfo | undefined;
   live: boolean;
   canResume: boolean;
   t: Translate;
   onMutated: () => void;
   onSendFollowUp: (prompt: string) => Promise<{ ok: true } | { ok: false; error: string }>;
-  diffOpen: boolean;
-  onDiffOpenChange: (open: boolean) => void;
-  selectedFile: string | null;
-  onSelectedFileChange: (file: string | null) => void;
-  onDiffLoaded: (diff: LocalAgentDiffResponse | null) => void;
-}) {
+  onCloseViews: () => void;
+}): SharedWorktreeReview {
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
-  const [fileQuery, setFileQuery] = React.useState('');
-  const [flatFiles, setFlatFiles] = React.useState(false);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const [confirmAction, setConfirmAction] = React.useState<'merge' | 'discard' | null>(null);
   const [mergeStrategy, setMergeStrategy] = React.useState<LocalAgentWorktreeMergeStrategy>('merge');
@@ -944,50 +1003,133 @@ function WorktreePanel({
   const [busyAction, setBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
   const [feedback, setFeedback] = React.useState<{ tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean } | null>(null);
   const [annotations, setAnnotations] = React.useState<DiffAnnotation[]>([]);
-  const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
-  const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = React.useState('');
+  const [viewedFiles, setViewedFiles] = React.useState<Set<string>>(() => new Set());
+  const [diffMode, setDiffModeState] = React.useState<'split' | 'unified'>(() => readStoredDiffMode('split'));
+  const [wrapLines, setWrapLinesState] = React.useState(() => readStoredBoolean(STORAGE_DIFF_WRAP, false));
+  const [ignoreWhitespace, setIgnoreWhitespace] = React.useState(false);
+  const [hideGenerated, setHideGeneratedState] = React.useState(() => readStoredBoolean(STORAGE_DIFF_HIDE_GENERATED, true));
+
+  const setDiffMode = React.useCallback((mode: 'split' | 'unified') => {
+    setDiffModeState(mode);
+    writeStoredDiffMode(mode);
+  }, []);
+
+  const setWrapLines = React.useCallback((wrap: boolean) => {
+    setWrapLinesState(wrap);
+    writeStoredBoolean(STORAGE_DIFF_WRAP, wrap);
+  }, []);
+
+  const setHideGenerated = React.useCallback((hide: boolean) => {
+    setHideGeneratedState(hide);
+    writeStoredBoolean(STORAGE_DIFF_HIDE_GENERATED, hide);
+  }, []);
+
+  const toggleViewed = React.useCallback((filePath: string) => {
+    setViewedFiles(prev => {
+      const next = new Set(prev);
+      if (next.has(filePath)) next.delete(filePath);
+      else next.add(filePath);
+      return next;
+    });
+  }, []);
+
+  const wtStatus = worktree?.status;
+  const generation = React.useRef(0);
+  const controller = React.useRef<AbortController | null>(null);
+  const states = React.useRef<Record<string, WorktreeFileDiffState>>(Object.create(null));
+  const [fileDiffStates, setFileDiffStates] = React.useState(states.current);
 
   const loadDiff = React.useCallback(async () => {
-    if (worktree.status !== 'active') return;
-    setLoadingDiff(true);
-    const res = await fetchLocalAgentDiff(runId);
+    const current = ++generation.current;
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
+    states.current = Object.create(null);
+    setFileDiffStates(states.current);
+    setDiffData(null);
+    setLoadingDiff(wtStatus === 'active');
+    if (wtStatus !== 'active') return;
+    const res = await fetchLocalAgentDiff(runId, { mode: 'summary', signal: abort.signal });
+    if (current !== generation.current) return;
     setLoadingDiff(false);
     if (res.ok) {
       setDiffData(res.diff);
-      onDiffLoaded(res.diff);
     } else if (res.error !== 'aborted') {
       setFeedback({ tone: 'error', text: res.error });
     }
-  }, [runId, worktree.status, onDiffLoaded]);
+  }, [runId, wtStatus]);
 
   React.useEffect(() => {
-    if (worktree.status === 'active') {
-      void loadDiff();
+    void loadDiff();
+    return () => {
+      generation.current++;
+      controller.current?.abort();
+    };
+  }, [live, loadDiff]);
+
+  React.useEffect(() => {
+    setAnnotations([]);
+    setViewedFiles(new Set());
+  }, [runId]);
+
+  const loadFileDiff = React.useCallback(async (path: string, options: { force?: boolean } = {}) => {
+    const prior = states.current[path];
+    const signal = controller.current?.signal;
+    if (!signal || signal.aborted || prior?.status === 'loading' || (prior?.status === 'loaded' && !options.force)) return;
+    const current = generation.current;
+    const update = (state: WorktreeFileDiffState) => {
+      states.current = Object.assign(Object.create(null), states.current, { [path]: state });
+      setFileDiffStates(states.current);
+    };
+    const forced = options.force === true;
+    update({ status: 'loading', forced });
+    const res = await fetchLocalAgentFileDiff(runId, path, { force: forced, signal });
+    if (current !== generation.current) return;
+    if (!res.ok || res.diff.missing) {
+      update({ status: 'error', forced, error: res.ok ? (t('language') === 'zh' ? '文件已无改动或不存在。' : 'File changed or no longer exists.') : res.error });
+      return;
     }
-  }, [live, worktree.status, loadDiff]);
+    const { binary, truncated, tooLarge, sizeBytes, diff } = res.diff;
+    const parsed = parseUnifiedDiff(diff, path)[0];
+    update({ status: 'loaded', binary, truncated, forced, ...(tooLarge ? { tooLarge } : {}),
+      ...(parsed ? { parsed } : {}), ...(sizeBytes !== undefined ? { sizeBytes } : {}) });
+  }, [runId, t]);
 
   const parsedFiles = React.useMemo(
     () => (diffData?.diff ? parseUnifiedDiff(diffData.diff) : []),
     [diffData?.diff],
   );
-  const visibleFiles = React.useMemo(
-    () => (selectedFile ? parsedFiles.filter(f => f.path === selectedFile) : parsedFiles),
-    [parsedFiles, selectedFile],
-  );
 
-  const totalAdd = diffData ? diffData.files.reduce((sum, f) => sum + f.additions, 0) : 0;
-  const totalDel = diffData ? diffData.files.reduce((sum, f) => sum + f.deletions, 0) : 0;
+  const saveAnnotation = React.useCallback((line: ParsedDiffLine, note: string, existingId: string | null) => {
+    const trimmed = note.trim();
+    if (!line.annotatable || !trimmed) return;
+    const lineNum = line.kind === 'del' ? line.oldLine : (line.newLine ?? line.oldLine);
+    const side: 'new' | 'old' = line.kind === 'del' ? 'old' : 'new';
+    const nextItem: DiffAnnotation = {
+      id: existingId ?? `${line.id}-${Date.now()}`,
+      file: line.file,
+      ...(lineNum !== undefined ? { line: lineNum } : {}),
+      side,
+      code: line.text.replace(/^[+\- ]/, ''),
+      note: trimmed,
+    };
+    setAnnotations(prev => (
+      existingId
+        ? prev.map(item => (item.id === existingId ? nextItem : item))
+        : [...prev, nextItem]
+    ));
+  }, []);
 
-  const statusLabel = worktree.status === 'merged'
-    ? t('localAgentsWorktreeMerged')
-    : worktree.status === 'discarded'
-      ? t('localAgentsWorktreeDiscarded')
-      : worktree.status === 'handed_off'
-        ? t('localAgentsWorktreeHandedOff')
-        : t('localAgentsWorktreeActive');
+  const deleteAnnotation = React.useCallback((id: string) => {
+    setAnnotations(prev => prev.filter(item => item.id !== id));
+  }, []);
 
-  const handleMerge = async () => {
+  const clearAnnotations = React.useCallback(() => {
+    setAnnotations([]);
+  }, []);
+
+  const handleMerge = React.useCallback(async () => {
+    if (!worktree) return;
     setBusyAction('merge');
     setFeedback(null);
     const res = await mergeLocalAgentWorktree(runId, {
@@ -998,16 +1140,18 @@ function WorktreePanel({
     setConfirmAction(null);
     if (res.ok) {
       setFeedback({ tone: 'success', text: res.message });
-      onDiffOpenChange(false);
-      onDiffLoaded(null);
+      setDiffData(null);
       setAnnotations([]);
+      setViewedFiles(new Set());
+      onCloseViews();
       onMutated();
     } else {
       setFeedback({ tone: 'error', text: res.error, ...(res.conflict ? { conflict: true } : {}) });
     }
-  };
+  }, [commitMessage, mergeStrategy, onCloseViews, onMutated, runId, worktree]);
 
-  const handleDiscard = async () => {
+  const handleDiscard = React.useCallback(async () => {
+    if (!worktree) return;
     setBusyAction('discard');
     setFeedback(null);
     const res = await discardLocalAgentWorktree(runId);
@@ -1015,28 +1159,504 @@ function WorktreePanel({
     setConfirmAction(null);
     if (res.ok) {
       setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
-      onDiffOpenChange(false);
-      onDiffLoaded(null);
+      setDiffData(null);
       setAnnotations([]);
+      setViewedFiles(new Set());
+      onCloseViews();
       onMutated();
     } else {
       setFeedback({ tone: 'error', text: res.error });
     }
-  };
+  }, [onCloseViews, onMutated, runId, t, worktree]);
 
-  const handleResolveConflict = async () => {
-    if (!canResume || busyAction) return;
+  const handleResolveConflict = React.useCallback(async () => {
+    if (!worktree || !canResume || busyAction) return;
     setBusyAction('resolve');
     const prompt = buildConflictResolutionPrompt(worktree.branch, worktree.baseBranch, feedback?.text);
     const res = await onSendFollowUp(prompt);
     setBusyAction(null);
     if (res.ok) {
       setFeedback({ tone: 'info', text: t('localAgentsWorktreeResolvingConflict') });
-      onDiffOpenChange(false);
+      onCloseViews();
     } else {
       setFeedback({ tone: 'error', text: res.error });
     }
+  }, [busyAction, canResume, feedback?.text, onCloseViews, onSendFollowUp, t, worktree]);
+
+  const handleSendAnnotations = React.useCallback(async () => {
+    if (!worktree || !canResume || annotations.length === 0 || busyAction) return;
+    const prompt = formatDiffAnnotationsPrompt(annotations, worktree.branch);
+    if (!prompt) return;
+    setBusyAction('notes');
+    const res = await onSendFollowUp(prompt);
+    setBusyAction(null);
+    if (res.ok) {
+      setAnnotations([]);
+      onCloseViews();
+    } else {
+      setFeedback({ tone: 'error', text: res.error });
+    }
+  }, [annotations, busyAction, canResume, onCloseViews, onSendFollowUp, worktree]);
+
+  return {
+    diffData,
+    parsedFiles,
+    fileDiffStates,
+    loadFileDiff,
+    loadingDiff,
+    loadDiff,
+    confirmAction,
+    setConfirmAction,
+    mergeStrategy,
+    setMergeStrategy,
+    commitMessage,
+    setCommitMessage,
+    busyAction,
+    feedback,
+    annotations,
+    saveAnnotation,
+    deleteAnnotation,
+    clearAnnotations,
+    handleSendAnnotations,
+    handleMerge,
+    handleDiscard,
+    handleResolveConflict,
+    viewedFiles,
+    toggleViewed,
+    diffMode,
+    setDiffMode,
+    wrapLines,
+    setWrapLines,
+    ignoreWhitespace,
+    setIgnoreWhitespace,
+    hideGenerated,
+    setHideGenerated,
   };
+}
+
+function worktreeStatusLabel(worktree: LocalAgentWorktreeInfo, t: Translate): string {
+  return worktree.status === 'merged'
+    ? t('localAgentsWorktreeMerged')
+    : worktree.status === 'discarded'
+      ? t('localAgentsWorktreeDiscarded')
+      : worktree.status === 'handed_off'
+        ? t('localAgentsWorktreeHandedOff')
+        : t('localAgentsWorktreeActive');
+}
+
+function worktreeSetupChips(worktree: LocalAgentWorktreeInfo, t: Translate): string[] {
+  const setupChips: string[] = [];
+  if (worktree.syncedDirtyFiles) setupChips.push(t('localAgentsWorktreeSynced', { count: worktree.syncedDirtyFiles }));
+  if (worktree.setup?.linked.length) setupChips.push(`linked: ${worktree.setup.linked.join(', ')}`);
+  if (worktree.setup?.copied.length) setupChips.push(`copied: ${worktree.setup.copied.join(', ')}`);
+  if (worktree.setup?.setupRan) setupChips.push('setup');
+  return setupChips;
+}
+
+/** Compact overview drawer rendered inside the workbench right sidebar; clicking expand or any file launches Full-Page Diff. */
+function WorktreeInspectorOverview({
+  runId,
+  worktree,
+  live,
+  canResume,
+  t,
+  review,
+  onOpenFullDiff,
+}: {
+  runId: string;
+  worktree: LocalAgentWorktreeInfo;
+  live: boolean;
+  canResume: boolean;
+  t: Translate;
+  review: SharedWorktreeReview;
+  onOpenFullDiff: (file?: string | null) => void;
+}) {
+  const [fileQuery, setFileQuery] = React.useState('');
+  const [flatFiles, setFlatFiles] = React.useState(false);
+  const [collapsedDirs, setCollapsedDirs] = React.useState<Record<string, boolean>>({});
+  const allFiles = review.diffData?.files ?? [];
+  const partitioned = React.useMemo(
+    () => partitionDiffFiles(allFiles, review.hideGenerated),
+    [allFiles, review.hideGenerated],
+  );
+  const totalAdd = partitioned.visible.reduce((sum, f) => sum + f.additions, 0);
+  const totalDel = partitioned.visible.reduce((sum, f) => sum + f.deletions, 0);
+  const pips = diffstatSegments(totalAdd, totalDel);
+  const filtered = React.useMemo(() => {
+    const q = fileQuery.trim().toLocaleLowerCase();
+    if (!q) return partitioned.visible;
+    return partitioned.visible.filter(f => f.path.toLocaleLowerCase().includes(q));
+  }, [partitioned.visible, fileQuery]);
+  const treeNodes = React.useMemo(() => buildDiffFileTree(filtered), [filtered]);
+  const setupChips = worktreeSetupChips(worktree, t);
+  const viewedCount = partitioned.visible.filter(f => review.viewedFiles.has(f.path)).length;
+  const isZh = t('language') === 'zh';
+
+  const renderFileRow = (file: typeof allFiles[number], compactName: boolean, depth = 0) => {
+    const noteCount = review.annotations.filter(a => a.file === file.path).length;
+    const viewed = review.viewedFiles.has(file.path);
+    const slash = file.path.lastIndexOf('/');
+    const filename = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+    const directory = !compactName && slash >= 0 ? file.path.slice(0, slash) : '';
+    return (
+      <button
+        key={file.path}
+        type="button"
+        className="oct-ins-file-row"
+        data-viewed={viewed}
+        style={depth > 0 ? { paddingLeft: 7 + depth * 12 } : undefined}
+        title={file.path}
+        onClick={() => onOpenFullDiff(file.path)}
+      >
+        <span className="oct-ins-status" data-status={file.status}>{statusInitial(file.status)}</span>
+        <span className="dtr-sv-file-name">
+          <strong>{filename}</strong>
+          {directory && <span className="dtr-sv-file-dir"> {directory}</span>}
+        </span>
+        {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
+        <span className="dtr-sv-file-counts">
+          {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
+          {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+        </span>
+        {viewed && (
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="var(--oct-success, #3fb950)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3.2 8.4 6.4 11.4 12.8 4.6" />
+          </svg>
+        )}
+      </button>
+    );
+  };
+
+  const renderTree = (nodes: readonly DiffTreeNode[], depth: number): React.ReactNode =>
+    nodes.map(node => {
+      if (node.kind === 'file') return renderFileRow(node.file, true, depth);
+      const isOpen = fileQuery.trim() ? true : !collapsedDirs[node.path];
+      return (
+        <React.Fragment key={`ins-dir:${node.path}`}>
+          <button
+            type="button"
+            className="oct-ins-dir-summary"
+            style={{ paddingLeft: 6 + depth * 12, border: 0, background: 'transparent', width: '100%', textAlign: 'start', font: 'inherit' }}
+            aria-expanded={isOpen}
+            title={node.path}
+            onClick={() => setCollapsedDirs(prev => ({ ...prev, [node.path]: isOpen }))}
+          >
+            <ChevronSvg open={isOpen} />
+            <span className="dtr-sv-file-name">{node.name}</span>
+            <span className="dtr-sv-file-dir">{node.fileCount}</span>
+          </button>
+          {isOpen && renderTree(node.children, depth + 1)}
+        </React.Fragment>
+      );
+    });
+
+  return (
+    <div className="oct-ins-overview">
+      <div className="oct-ins-card">
+        <div className="oct-ins-branch-row">
+          <span className="dtr-sv-pill">{worktreeStatusLabel(worktree, t)}</span>
+          <span className="oct-ins-branch" title={worktree.path}>{worktree.branch}</span>
+        </div>
+        {setupChips.length > 0 && (
+          <span className="dtr-sv-wt-msg" title={worktree.setup?.warnings?.join('\n') || setupChips.join(' · ')}>
+            {setupChips.join(' · ')}
+          </span>
+        )}
+        {worktree.status === 'active' && (
+          <div className="oct-ins-stat-row">
+            <span>
+              {review.loadingDiff && !review.diffData
+                ? t('localAgentsWorktreeLoadingDiff')
+                : review.diffData?.hasChanges
+                  ? t('localAgentsWorktreeFilesCount', { count: partitioned.visible.length })
+                  : t('localAgentsWorktreeNoChanges')}
+              {viewedCount > 0 && ` · ${viewedCount}/${partitioned.visible.length}`}
+            </span>
+            {(totalAdd > 0 || totalDel > 0) && (
+              <span className="dtr-sv-wt-stats">
+                {totalAdd > 0 && <span className="dtr-sv-add">+{totalAdd}</span>}
+                {totalDel > 0 && <span className="dtr-sv-del">-{totalDel}</span>}
+                <span className="oct-ins-pips" aria-hidden="true">
+                  {pips.map((kind, i) => <span key={i} className="oct-ins-pip" data-kind={kind} />)}
+                </span>
+              </span>
+            )}
+          </div>
+        )}
+        {worktree.status === 'active' && (
+          <button
+            type="button"
+            className="oct-ins-expand-btn"
+            disabled={review.loadingDiff && !review.diffData}
+            onClick={() => {
+              onOpenFullDiff(null);
+            }}
+          >
+            <ExpandDiffIcon />
+            <span>{t('octopusExpandDiff')}</span>
+          </button>
+        )}
+        {worktree.status === 'handed_off' && worktree.handedOffToRunId && (
+          <button
+            type="button"
+            className="dtr-sv-btn dtr-sv-btn-primary"
+            onClick={() => openWorkbench('tasks', worktree.handedOffToRunId!)}
+          >
+            {t('localAgentsWorktreeOpenHandoff')}
+          </button>
+        )}
+        {!live && worktree.status === 'active' && review.confirmAction === null && (
+          <div className="oct-ins-actions">
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={review.busyAction !== null || (review.diffData !== null && !review.diffData.hasChanges)}
+              onClick={() => review.setConfirmAction('merge')}
+            >
+              {t('localAgentsWorktreeMerge')}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-danger"
+              disabled={review.busyAction !== null}
+              onClick={() => review.setConfirmAction('discard')}
+            >
+              {t('localAgentsWorktreeDiscard')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!live && worktree.status === 'active' && review.confirmAction === 'discard' && (
+        <div className="dtr-sv-merge-panel">
+          <span className="dtr-sv-wt-msg" data-tone="error">
+            {t('localAgentsWorktreeDiscard')}: <code>{worktree.branch}</code>
+          </span>
+          <div className="oct-ins-actions">
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-danger"
+              disabled={review.busyAction !== null}
+              onClick={() => { void review.handleDiscard(); }}
+            >
+              {t('localAgentsWorktreeConfirmDiscard')}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={review.busyAction !== null}
+              onClick={() => review.setConfirmAction(null)}
+            >
+              {t('localAgentsWorktreeCancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!live && worktree.status === 'active' && review.confirmAction === 'merge' && (
+        <div className="dtr-sv-merge-panel">
+          <div className="dtr-sv-merge-row">
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 12 }}>
+              <input
+                type="radio"
+                name={`dtr-merge-${runId}`}
+                checked={review.mergeStrategy === 'merge'}
+                onChange={() => review.setMergeStrategy('merge')}
+              />
+              {t('localAgentsWorktreeMergeStrategyMerge')}
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 12 }}>
+              <input
+                type="radio"
+                name={`dtr-merge-${runId}`}
+                checked={review.mergeStrategy === 'squash'}
+                onChange={() => review.setMergeStrategy('squash')}
+              />
+              {t('localAgentsWorktreeMergeStrategySquash')}
+            </label>
+          </div>
+          <input
+            type="text"
+            className="dtr-sv-merge-input"
+            value={review.commitMessage}
+            disabled={review.busyAction !== null}
+            placeholder={t('localAgentsWorktreeCommitPlaceholder')}
+            onChange={e => review.setCommitMessage(e.currentTarget.value)}
+          />
+          <div className="oct-ins-actions">
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={review.busyAction !== null}
+              onClick={() => { void review.handleMerge(); }}
+            >
+              {t('localAgentsWorktreeConfirmMerge')}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={review.busyAction !== null}
+              onClick={() => review.setConfirmAction(null)}
+            >
+              {t('localAgentsWorktreeCancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {review.annotations.length > 0 && (
+        <div className="oct-ins-notes-bar">
+          <span>
+            {isZh
+              ? `已暂存 ${review.annotations.length} 条行内批注`
+              : `${review.annotations.length} draft review ${review.annotations.length === 1 ? 'note' : 'notes'}`}
+          </span>
+          <div className="oct-ins-actions">
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={!canResume || live || review.busyAction !== null}
+              onClick={() => { void review.handleSendAnnotations(); }}
+            >
+              {review.busyAction === 'notes'
+                ? t('localAgentsDiffSendingNotes')
+                : review.annotations.length === 1
+                  ? t('localAgentsDiffSendNotesSingle')
+                  : t('localAgentsDiffSendNotes', { count: review.annotations.length })}
+            </button>
+            <button
+              type="button"
+              className="dtr-sv-btn"
+              disabled={review.busyAction !== null}
+              onClick={review.clearAnnotations}
+            >
+              {t('localAgentsDiffClearNotes')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {review.feedback && (
+        <div className="dtr-sv-merge-panel">
+          <div className="dtr-sv-wt-msg" data-tone={review.feedback.tone}>{review.feedback.text}</div>
+          {review.feedback.conflict && canResume && !live && worktree.status === 'active' && (
+            <button
+              type="button"
+              className="dtr-sv-btn dtr-sv-btn-primary"
+              disabled={review.busyAction !== null}
+              onClick={() => { void review.handleResolveConflict(); }}
+            >
+              {review.busyAction === 'resolve'
+                ? t('localAgentsWorktreeResolvingConflict')
+                : t('localAgentsWorktreeResolveConflict')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {worktree.status === 'active' && allFiles.length > 0 && (
+        <div className="oct-ins-files">
+          <label className="oct-search">
+            <input
+              type="text"
+              value={fileQuery}
+              onChange={e => setFileQuery(e.currentTarget.value)}
+              placeholder={t('octopusSearchFiles')}
+              aria-label={t('octopusSearchFiles')}
+            />
+            {fileQuery && (
+              <button type="button" aria-label={t('octopusClearSearch')} onClick={() => setFileQuery('')}>×</button>
+            )}
+          </label>
+          {partitioned.generatedCount > 0 && (
+            <button
+              type="button"
+              className="oct-ins-gen-btn"
+              aria-pressed={review.hideGenerated}
+              onClick={() => review.setHideGenerated(!review.hideGenerated)}
+            >
+              <span>
+                {review.hideGenerated
+                  ? t('octopusShowGenerated', { count: partitioned.hiddenGeneratedCount })
+                  : t('octopusHideGenerated', { count: partitioned.generatedCount })}
+              </span>
+            </button>
+          )}
+          {filtered.length > 6 && (
+            <button
+              type="button"
+              className="oct-ins-gen-btn"
+              aria-pressed={flatFiles}
+              onClick={() => setFlatFiles(v => !v)}
+            >
+              <span>{t(flatFiles ? 'octopusGroupedFiles' : 'octopusFlatFiles')}</span>
+            </button>
+          )}
+          <div className="oct-ins-file-list">
+            {filtered.length === 0 ? (
+              <p className="oct-inspector-empty">
+                {partitioned.hiddenGeneratedCount > 0 && !fileQuery
+                  ? t('octopusShowGenerated', { count: partitioned.hiddenGeneratedCount })
+                  : t('octopusNoFiles')}
+              </p>
+            ) : flatFiles || filtered.length <= 5 ? (
+              filtered.map(file => renderFileRow(file, false))
+            ) : (
+              renderTree(treeNodes, 0)
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Inline compact worktree panel for standalone narrow right-sidebar tabs outside OctopusWorkbench. */
+function WorktreePanel({
+  runId,
+  worktree,
+  live,
+  canResume,
+  t,
+  review,
+  diffOpen,
+  onDiffOpenChange,
+  selectedFile,
+  onSelectedFileChange,
+}: {
+  runId: string;
+  worktree: LocalAgentWorktreeInfo;
+  live: boolean;
+  canResume: boolean;
+  t: Translate;
+  review: SharedWorktreeReview;
+  diffOpen: boolean;
+  onDiffOpenChange: (open: boolean) => void;
+  selectedFile: string | null;
+  onSelectedFileChange: (file: string | null) => void;
+}) {
+  const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
+  const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = React.useState('');
+
+  const { diffData, parsedFiles, fileDiffStates, loadFileDiff, loadingDiff, annotations } = review;
+  const summary = diffData?.mode === 'summary';
+  React.useEffect(() => {
+    if (summary && diffOpen && selectedFile) void loadFileDiff(selectedFile);
+  }, [summary, diffData, diffOpen, selectedFile, loadFileDiff]);
+  const visibleMetas = React.useMemo(() => {
+    const all = diffData?.files ?? [];
+    return selectedFile ? all.filter(f => f.path === selectedFile) : all;
+  }, [diffData?.files, selectedFile]);
+  const parsedMap = React.useMemo(() => new Map(parsedFiles.map(f => [f.path, f])), [parsedFiles]);
+  const viewModels = React.useMemo(
+    () => visibleMetas.map(meta => buildDiffFileViewModel(meta, fileDiffStates[meta.path]?.parsed ?? parsedMap.get(meta.path))),
+    [visibleMetas, fileDiffStates, parsedMap],
+  );
+
+  const totalAdd = diffData ? diffData.files.reduce((sum, f) => sum + f.additions, 0) : 0;
+  const totalDel = diffData ? diffData.files.reduce((sum, f) => sum + f.deletions, 0) : 0;
+  const setupChips = worktreeSetupChips(worktree, t);
 
   const openEditorForLine = (line: ParsedDiffLine, existing?: DiffAnnotation) => {
     if (!line.annotatable) return;
@@ -1046,56 +1666,17 @@ function WorktreePanel({
   };
 
   const saveCurrentNote = () => {
-    const trimmed = noteDraft.trim();
-    if (!editingLine || !trimmed) return;
-    const lineNum = editingLine.kind === 'del' ? editingLine.oldLine : (editingLine.newLine ?? editingLine.oldLine);
-    const side: 'new' | 'old' = editingLine.kind === 'del' ? 'old' : 'new';
-    const nextItem: DiffAnnotation = {
-      id: editingNoteId ?? `${editingLine.id}-${Date.now()}`,
-      file: editingLine.file,
-      ...(lineNum !== undefined ? { line: lineNum } : {}),
-      side,
-      code: editingLine.text.replace(/^[+\- ]/, ''),
-      note: trimmed,
-    };
-    setAnnotations(prev => (
-      editingNoteId
-        ? prev.map(item => (item.id === editingNoteId ? nextItem : item))
-        : [...prev, nextItem]
-    ));
+    if (!editingLine || !noteDraft.trim()) return;
+    review.saveAnnotation(editingLine, noteDraft, editingNoteId);
     setEditingLine(null);
     setEditingNoteId(null);
     setNoteDraft('');
   };
 
-  const handleSendAnnotations = async () => {
-    if (!canResume || annotations.length === 0 || busyAction) return;
-    const prompt = formatDiffAnnotationsPrompt(annotations, worktree.branch);
-    if (!prompt) return;
-    setBusyAction('notes');
-    const res = await onSendFollowUp(prompt);
-    setBusyAction(null);
-    if (res.ok) {
-      setAnnotations([]);
-      setEditingLine(null);
-      setEditingNoteId(null);
-      setNoteDraft('');
-      onDiffOpenChange(false);
-    } else {
-      setFeedback({ tone: 'error', text: res.error });
-    }
-  };
-
-  const setupChips: string[] = [];
-  if (worktree.syncedDirtyFiles) setupChips.push(t('localAgentsWorktreeSynced', { count: worktree.syncedDirtyFiles }));
-  if (worktree.setup?.linked.length) setupChips.push(`linked: ${worktree.setup.linked.join(', ')}`);
-  if (worktree.setup?.copied.length) setupChips.push(`copied: ${worktree.setup.copied.join(', ')}`);
-  if (worktree.setup?.setupRan) setupChips.push('setup');
-
   return (
     <div className="dtr-sv-wt-bar">
       <div className="dtr-sv-wt-row">
-        <span className="dtr-sv-pill">{statusLabel}</span>
+        <span className="dtr-sv-pill">{worktreeStatusLabel(worktree, t)}</span>
         <span className="dtr-sv-wt-branch" title={worktree.path}>{worktree.branch}</span>
         {setupChips.length > 0 && (
           <span className="dtr-sv-pill" title={worktree.setup?.warnings?.join('\n') || setupChips.join(' · ')}>
@@ -1127,7 +1708,6 @@ function WorktreePanel({
               className="dtr-sv-btn"
               disabled={loadingDiff}
               onClick={() => {
-                if (!diffOpen) void loadDiff();
                 onDiffOpenChange(!diffOpen);
               }}
             >
@@ -1137,40 +1717,40 @@ function WorktreePanel({
                   ? t('localAgentsWorktreeHideDiff')
                   : t('localAgentsWorktreeShowDiff')}
             </button>
-            {!live && confirmAction === 'discard' ? (
+            {!live && review.confirmAction === 'discard' ? (
               <>
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-danger"
-                  disabled={busyAction !== null}
-                  onClick={() => { void handleDiscard(); }}
+                  disabled={review.busyAction !== null}
+                  onClick={() => { void review.handleDiscard(); }}
                 >
                   {t('localAgentsWorktreeConfirmDiscard')}
                 </button>
                 <button
                   type="button"
                   className="dtr-sv-btn"
-                  disabled={busyAction !== null}
-                  onClick={() => setConfirmAction(null)}
+                  disabled={review.busyAction !== null}
+                  onClick={() => review.setConfirmAction(null)}
                 >
                   {t('localAgentsWorktreeCancel')}
                 </button>
               </>
-            ) : !live && confirmAction !== 'merge' ? (
+            ) : !live && review.confirmAction !== 'merge' ? (
               <>
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={busyAction !== null || (diffData !== null && !diffData.hasChanges)}
-                  onClick={() => setConfirmAction('merge')}
+                  disabled={review.busyAction !== null || (diffData !== null && !diffData.hasChanges)}
+                  onClick={() => review.setConfirmAction('merge')}
                 >
                   {t('localAgentsWorktreeMerge')}
                 </button>
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-danger"
-                  disabled={busyAction !== null}
-                  onClick={() => setConfirmAction('discard')}
+                  disabled={review.busyAction !== null}
+                  onClick={() => review.setConfirmAction('discard')}
                 >
                   {t('localAgentsWorktreeDiscard')}
                 </button>
@@ -1180,15 +1760,15 @@ function WorktreePanel({
         )}
       </div>
 
-      {!live && worktree.status === 'active' && confirmAction === 'merge' && (
+      {!live && worktree.status === 'active' && review.confirmAction === 'merge' && (
         <div className="dtr-sv-merge-panel">
           <div className="dtr-sv-merge-row">
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
               <input
                 type="radio"
                 name={`dtr-merge-${runId}`}
-                checked={mergeStrategy === 'merge'}
-                onChange={() => setMergeStrategy('merge')}
+                checked={review.mergeStrategy === 'merge'}
+                onChange={() => review.setMergeStrategy('merge')}
               />
               {t('localAgentsWorktreeMergeStrategyMerge')}
             </label>
@@ -1196,8 +1776,8 @@ function WorktreePanel({
               <input
                 type="radio"
                 name={`dtr-merge-${runId}`}
-                checked={mergeStrategy === 'squash'}
-                onChange={() => setMergeStrategy('squash')}
+                checked={review.mergeStrategy === 'squash'}
+                onChange={() => review.setMergeStrategy('squash')}
               />
               {t('localAgentsWorktreeMergeStrategySquash')}
             </label>
@@ -1206,24 +1786,24 @@ function WorktreePanel({
             <input
               type="text"
               className="dtr-sv-merge-input"
-              value={commitMessage}
-              disabled={busyAction !== null}
+              value={review.commitMessage}
+              disabled={review.busyAction !== null}
               placeholder={t('localAgentsWorktreeCommitPlaceholder')}
-              onChange={e => setCommitMessage(e.currentTarget.value)}
+              onChange={e => review.setCommitMessage(e.currentTarget.value)}
             />
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => { void handleMerge(); }}
+              disabled={review.busyAction !== null}
+              onClick={() => { void review.handleMerge(); }}
             >
               {t('localAgentsWorktreeConfirmMerge')}
             </button>
             <button
               type="button"
               className="dtr-sv-btn"
-              disabled={busyAction !== null}
-              onClick={() => setConfirmAction(null)}
+              disabled={review.busyAction !== null}
+              onClick={() => review.setConfirmAction(null)}
             >
               {t('localAgentsWorktreeCancel')}
             </button>
@@ -1231,19 +1811,19 @@ function WorktreePanel({
         </div>
       )}
 
-      {feedback && (
+      {review.feedback && (
         <div className="dtr-sv-wt-row">
-          <div className="dtr-sv-wt-msg" data-tone={feedback.tone} style={{ flex: '1 1 auto' }}>
-            {feedback.text}
+          <div className="dtr-sv-wt-msg" data-tone={review.feedback.tone} style={{ flex: '1 1 auto' }}>
+            {review.feedback.text}
           </div>
-          {feedback.conflict && canResume && !live && worktree.status === 'active' && (
+          {review.feedback.conflict && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => { void handleResolveConflict(); }}
+              disabled={review.busyAction !== null}
+              onClick={() => { void review.handleResolveConflict(); }}
             >
-              {busyAction === 'resolve'
+              {review.busyAction === 'resolve'
                 ? t('localAgentsWorktreeResolvingConflict')
                 : t('localAgentsWorktreeResolveConflict')}
             </button>
@@ -1263,10 +1843,10 @@ function WorktreePanel({
                   <button
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-primary"
-                    disabled={!canResume || live || busyAction !== null}
-                    onClick={() => { void handleSendAnnotations(); }}
+                    disabled={!canResume || live || review.busyAction !== null}
+                    onClick={() => { void review.handleSendAnnotations(); }}
                   >
-                    {busyAction === 'notes'
+                    {review.busyAction === 'notes'
                       ? t('localAgentsDiffSendingNotes')
                       : annotations.length === 1
                         ? t('localAgentsDiffSendNotesSingle')
@@ -1275,9 +1855,9 @@ function WorktreePanel({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={busyAction !== null}
+                    disabled={review.busyAction !== null}
                     onClick={() => {
-                      setAnnotations([]);
+                      review.clearAnnotations();
                       setEditingLine(null);
                       setEditingNoteId(null);
                       setNoteDraft('');
@@ -1290,93 +1870,87 @@ function WorktreePanel({
             </div>
           )}
 
-          {diffData.files.length > 0 && (() => {
-            const files = diffData.files.filter(file => file.path.toLocaleLowerCase().includes(fileQuery.trim().toLocaleLowerCase()));
-            const groups = new Map<string, typeof files>();
-            for (const file of files) {
-              const slash = file.path.lastIndexOf('/');
-              const folder = slash < 0 ? (t('language') === 'zh' ? '根目录' : 'Root') : file.path.slice(0, slash);
-              groups.set(folder, [...(groups.get(folder) ?? []), file]);
-            }
-            const fileButton = (file: typeof files[number], compactName = false) => {
-              const noteCount = annotations.filter(a => a.file === file.path).length;
-              const slash = file.path.lastIndexOf('/');
-              const filename = slash >= 0 ? file.path.slice(slash + 1) : file.path;
-              const directory = !compactName && slash >= 0 ? file.path.slice(0, slash) : '';
-              return <button key={file.path} type="button" className="dtr-sv-diff-file-chip" title={file.path}
-                data-active={selectedFile === file.path ? '1' : '0'}
-                onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}>
-                <span className="dtr-sv-file-status" data-status={file.status}>{file.status[0]?.toUpperCase()}</span>
-                <span className="dtr-sv-file-name"><strong>{filename}</strong>{directory && <span className="dtr-sv-file-dir"> {directory}</span>}</span>
-                <span className="dtr-sv-file-counts">{file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}{file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}</span>
-                {noteCount > 0 && <span className="dtr-sv-pill">{noteCount}</span>}
-              </button>;
-            };
-            return <div className="dtr-sv-file-browser">
-              <input type="search" value={fileQuery} onChange={e => setFileQuery(e.currentTarget.value)} placeholder={t('octopusSearchFiles')} aria-label={t('octopusSearchFiles')} />
-              <div className="dtr-sv-file-controls">
-                <button type="button" className="dtr-sv-btn" onClick={() => onSelectedFileChange(null)}>{t('localAgentsDiffAllFiles')} ({diffData.files.length})</button>
-                {diffData.files.length > 6 && <button type="button" className="dtr-sv-btn" aria-pressed={flatFiles} onClick={() => setFlatFiles(value => !value)}>{t(flatFiles ? 'octopusGroupedFiles' : 'octopusFlatFiles')}</button>}
-              </div>
-              <div className="dtr-sv-diff-files">
-                {diffData.files.length <= 6 || flatFiles ? files.map(file => fileButton(file, false)) : [...groups].map(([folder, items]) =>
-                  <details key={folder} open={fileQuery ? true : undefined}><summary>{folder} <span>({items.length})</span></summary>{items.map(file => fileButton(file, true))}</details>)}
-                {!files.length && <span>{t('octopusNoFiles')}</span>}
-              </div>
-            </div>;
-          })()}
+          {diffData.files.length > 0 && (
+            <div className="dtr-sv-diff-files">
+              <button
+                type="button"
+                className="dtr-sv-diff-file-chip"
+                data-active={selectedFile === null ? '1' : '0'}
+                onClick={() => onSelectedFileChange(null)}
+              >
+                {t('localAgentsDiffAllFiles')} ({diffData.files.length})
+              </button>
+              {diffData.files.map(file => (
+                <button
+                  key={file.path}
+                  type="button"
+                  className="dtr-sv-diff-file-chip"
+                  data-active={selectedFile === file.path ? '1' : '0'}
+                  onClick={() => onSelectedFileChange(selectedFile === file.path ? null : file.path)}
+                >
+                  <span>[{statusInitial(file.status)}]</span>
+                  <span>{file.path}</span>
+                  {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
+                  {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
+                </button>
+              ))}
+            </div>
+          )}
 
-          {visibleFiles.length > 0 ? (
+          {viewModels.length > 0 ? (
             <div className="dtr-sv-diff-code">
-              {visibleFiles.map(file => (
-                <React.Fragment key={file.path}>
-                  {file.lines.map(line => {
-                    const lineNum = line.kind === 'del' ? line.oldLine : (line.newLine ?? line.oldLine);
-                    const lineSide: 'new' | 'old' = line.kind === 'del' ? 'old' : 'new';
-                    const attachedNotes = line.annotatable
-                      ? annotations.filter(a => a.file === line.file && a.line === lineNum && a.side === lineSide)
+              {viewModels.map(vm => (
+                <React.Fragment key={vm.path}>
+                  <div className="dtr-sv-diff-file-head">{vm.path}</div>
+                  {summary && <FileDiffLoadNotice compact file={vm.meta} state={fileDiffStates[vm.path]} isZh={t('language') === 'zh'}
+                    onRequest={force => { void loadFileDiff(vm.path, { force: !!force }); }} />}
+                  {vm.unifiedRows.map(row => {
+                    if (row.kind === 'hunk') {
+                      return (
+                        <div key={row.id} className="dtr-sv-diff-line" data-kind="hunk">
+                          <span className="dtr-sv-diff-text">{row.rangeText} {row.contextText}</span>
+                        </div>
+                      );
+                    }
+                    if (row.kind === 'notice') {
+                      return (
+                        <div key={row.id} className="dtr-sv-wt-msg" style={{ padding: '2px 10px' }}>{row.text}</div>
+                      );
+                    }
+                    const { line } = row;
+                    const attachedNotes = line.raw.annotatable
+                      ? annotations.filter(a => a.file === line.raw.file && a.line === line.anchorLine && a.side === line.side)
                       : [];
-                    const isEditing = editingLine?.id === line.id;
+                    const isEditing = editingLine?.id === line.raw.id;
                     return (
-                      <React.Fragment key={line.id}>
+                      <React.Fragment key={row.id}>
                         <div
                           className="dtr-sv-diff-line"
                           data-kind={line.kind}
-                          data-annotatable={line.annotatable ? '1' : '0'}
-                          title={line.annotatable ? t('localAgentsDiffAddNote') : undefined}
-                          onClick={() => {
-                            if (line.annotatable) openEditorForLine(line);
-                          }}
+                          data-annotatable={line.raw.annotatable ? '1' : '0'}
+                          title={line.raw.annotatable ? t('localAgentsDiffAddNote') : undefined}
+                          onClick={() => { if (line.raw.annotatable) openEditorForLine(line.raw); }}
                         >
                           <span className="dtr-sv-diff-gutter">
-                            <span className="dtr-sv-diff-plus">{line.annotatable ? '+' : ''}</span>
-                            <span>{lineNum ?? ''}</span>
+                            <span className="dtr-sv-diff-plus">{line.raw.annotatable ? '+' : ''}</span>
+                            <span>{line.oldLine ?? ''}</span>
+                            <span>{line.newLine ?? ''}</span>
                           </span>
-                          <span className="dtr-sv-diff-text">{line.text || ' '}</span>
+                          <span className="dtr-sv-diff-text">{line.content || ' '}</span>
                         </div>
-
                         {attachedNotes.map(note => (
                           <div key={note.id} className="dtr-sv-note-card">
                             <div className="dtr-sv-note-text">{note.note}</div>
                             <div className="dtr-sv-note-actions">
-                              <button
-                                type="button"
-                                className="dtr-sv-btn"
-                                onClick={() => openEditorForLine(line, note)}
-                              >
+                              <button type="button" className="dtr-sv-btn" onClick={() => openEditorForLine(line.raw, note)}>
                                 {t('localAgentsDiffEditNote')}
                               </button>
-                              <button
-                                type="button"
-                                className="dtr-sv-btn dtr-sv-btn-danger"
-                                onClick={() => setAnnotations(prev => prev.filter(a => a.id !== note.id))}
-                              >
+                              <button type="button" className="dtr-sv-btn dtr-sv-btn-danger" onClick={() => review.deleteAnnotation(note.id)}>
                                 {t('localAgentsDiffDeleteNote')}
                               </button>
                             </div>
                           </div>
                         ))}
-
                         {isEditing && (
                           <div className="dtr-sv-note-box">
                             <textarea
@@ -1399,23 +1973,10 @@ function WorktreePanel({
                               }}
                             />
                             <div className="dtr-sv-wt-actions" style={{ marginLeft: 0 }}>
-                              <button
-                                type="button"
-                                className="dtr-sv-btn dtr-sv-btn-primary"
-                                disabled={!noteDraft.trim()}
-                                onClick={saveCurrentNote}
-                              >
+                              <button type="button" className="dtr-sv-btn dtr-sv-btn-primary" disabled={!noteDraft.trim()} onClick={saveCurrentNote}>
                                 {t('localAgentsDiffSaveNote')}
                               </button>
-                              <button
-                                type="button"
-                                className="dtr-sv-btn"
-                                onClick={() => {
-                                  setEditingLine(null);
-                                  setEditingNoteId(null);
-                                  setNoteDraft('');
-                                }}
-                              >
+                              <button type="button" className="dtr-sv-btn" onClick={() => { setEditingLine(null); setEditingNoteId(null); setNoteDraft(''); }}>
                                 {t('localAgentsWorktreeCancel')}
                               </button>
                             </div>
@@ -1451,7 +2012,31 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
   return <LocalAgentSessionInner key={runId} runId={runId} t={t} />;
 }
 
-export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestDelete, parentSessionTitle }: { runId: string; t: Translate; workbench?: boolean; onRequestDelete?: (run: LocalAgentRunSnapshot) => void; parentSessionTitle?: string | undefined }) {
+export interface LocalAgentSessionInnerProps {
+  runId: string;
+  t: Translate;
+  workbench?: boolean;
+  onRequestDelete?: (run: LocalAgentRunSnapshot) => void;
+  parentSessionTitle?: string | undefined;
+  fullDiffOpen?: boolean;
+  fullDiffFocusFile?: string | null;
+  onOpenFullDiff?: (file?: string | null) => void;
+  onCloseFullDiff?: () => void;
+  onFullDiffFocusHandled?: () => void;
+}
+
+export function LocalAgentSessionInner({
+  runId,
+  t,
+  workbench = false,
+  onRequestDelete,
+  parentSessionTitle,
+  fullDiffOpen = false,
+  fullDiffFocusFile = null,
+  onOpenFullDiff,
+  onCloseFullDiff,
+  onFullDiffFocusHandled,
+}: LocalAgentSessionInnerProps) {
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
   const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
@@ -1471,9 +2056,8 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
-  const [diffOpen, setDiffOpen] = React.useState(workbench);
+  const [diffOpen, setDiffOpen] = React.useState(false);
   const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
-  const [worktreeDiff, setWorktreeDiff] = React.useState<LocalAgentDiffResponse | null>(null);
   const [inspectorChoice, setInspectorChoice] = React.useState<boolean | null>(null);
   const inspectorOpen = inspectorChoice ?? (run?.worktree?.status === 'active');
   React.useEffect(() => { setInspectorChoice(null); }, [runId]);
@@ -1481,6 +2065,33 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
   const pinnedRef = React.useRef(true);
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
+
+  const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
+    pinnedRef.current = true;
+    setResumeError(null);
+    const res = await resume(promptText);
+    if (!res.ok) {
+      setResumeError(res.error);
+      return { ok: false, error: res.error };
+    }
+    return { ok: true };
+  }, [resume]);
+
+  const closeReviewViews = React.useCallback(() => {
+    setDiffOpen(false);
+    onCloseFullDiff?.();
+  }, [onCloseFullDiff]);
+
+  const review = useWorktreeReview({
+    runId,
+    worktree: run?.worktree,
+    live,
+    canResume: Boolean(run?.canResume),
+    t,
+    onMutated: refresh,
+    onSendFollowUp: sendReviewFollowUp,
+    onCloseViews: closeReviewViews,
+  });
 
   React.useEffect(() => {
     sharedLocalAgentUnread.setActiveRun(runId);
@@ -1666,32 +2277,37 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];
   const showComposer = Boolean(run.canResume || live);
+  const worktreeDiff = review.diffData;
 
   const inspector = run.worktree ? (
-        <WorktreePanel
-          runId={run.runId}
-          worktree={run.worktree}
-          live={live}
-          canResume={Boolean(run.canResume)}
-          t={t}
-          onMutated={refresh}
-          diffOpen={diffOpen}
-          onDiffOpenChange={setDiffOpen}
-          selectedFile={selectedDiffFile}
-          onSelectedFileChange={setSelectedDiffFile}
-          onDiffLoaded={setWorktreeDiff}
-          onSendFollowUp={async (promptText) => {
-            pinnedRef.current = true;
-            setResumeError(null);
-            const res = await resume(promptText);
-            if (!res.ok) {
-              setResumeError(res.error);
-              return { ok: false, error: res.error };
-            }
-            return { ok: true };
-          }}
-        />
-      ) : workbench ? <p>{run.readOnly ? t('octopusReadOnly') : t('octopusDirectWrite')}</p> : null;
+    workbench ? (
+      <WorktreeInspectorOverview
+        runId={run.runId}
+        worktree={run.worktree}
+        live={live}
+        canResume={Boolean(run.canResume)}
+        t={t}
+        review={review}
+        onOpenFullDiff={(file) => onOpenFullDiff?.(file ?? null)}
+      />
+    ) : (
+      <WorktreePanel
+        runId={run.runId}
+        worktree={run.worktree}
+        live={live}
+        canResume={Boolean(run.canResume)}
+        t={t}
+        review={review}
+        diffOpen={diffOpen}
+        onDiffOpenChange={setDiffOpen}
+        selectedFile={selectedDiffFile}
+        onSelectedFileChange={setSelectedDiffFile}
+      />
+    )
+  ) : workbench ? (
+    <p className="oct-inspector-empty">{run.readOnly ? t('octopusReadOnly') : t('octopusDirectWrite')}</p>
+  ) : null;
+
   const session = (
     <div className="dtr-sv">
       <style>{SESSION_VIEW_STYLES}</style>
@@ -1735,7 +2351,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
             <button type="button" className="dtr-sv-btn" onClick={refresh}>
               {t('localAgentsRefresh')}
             </button>
-            {workbench && onRequestDelete && <button type="button" className="dtr-sv-btn oct-header-delete" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={() => onRequestDelete(run)}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></svg></button>}
+            {workbench && onRequestDelete && <button type="button" className="dtr-sv-btn oct-header-delete" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={() => onRequestDelete(run)}><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></svg></button>}
           </div>
         </div>
         {workbench ? <div className="dtr-sv-meta oct-session-meta">
@@ -1770,50 +2386,65 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
 
       {handoffOpen && !live && (
         <div className="dtr-sv-handoff-bar">
-          <div className="dtr-sv-wt-row" style={{ fontWeight: 500 }}>
+          <div className="dtr-sv-wt-row" style={{ fontWeight: 550 }}>
             <span>{t('localAgentsHandoffTitle')}</span>
           </div>
           <div className="dtr-sv-merge-row">
-            <select
+            <OctopusSelect
               className="dtr-sv-select"
+              variant="inline"
+              size="sm"
+              searchable={false}
               aria-label={t('localAgentsHandoffTarget')}
               value={handoffTarget}
-              onChange={e => {
-                setHandoffTarget(e.currentTarget.value as LocalAgentId);
+              onChange={next => {
+                setHandoffTarget(next as LocalAgentId);
                 setHandoffModel('');
                 setHandoffEffort('');
               }}
-            >
-              {agentStatuses.map(({ id, label }) => (
-                <option key={id} value={id}>{formatLocalAgentLabel(id, label)}</option>
-              ))}
-            </select>
+              options={agentStatuses.map(({ id, label }) => ({
+                value: id,
+                label: formatLocalAgentLabel(id, label),
+              }))}
+            />
 
-            <select
+            <OctopusSelect
               className="dtr-sv-select"
+              variant="inline"
+              size="sm"
+              minMenuWidth={240}
+              searchPlaceholder={t('searchModels')}
+              emptyText={t('noModels')}
               aria-label={t('localAgentsModelLabel')}
               value={handoffModel}
-              onChange={e => {
-                setHandoffModel(e.currentTarget.value);
+              onChange={next => {
+                setHandoffModel(next);
                 setHandoffEffort('');
               }}
-            >
-              <option value="">{t('localAgentsHandoffModelAuto')}</option>
-              {handoffModels.map(m => (
-                <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
-              ))}
-            </select>
+              options={[
+                { value: '', label: t('localAgentsHandoffModelAuto') },
+                ...handoffModels.map(m => ({
+                  value: m.id,
+                  label: m.label,
+                  detail: m.label === m.id ? undefined : m.id,
+                })),
+              ]}
+            />
 
             {handoffModel && handoffEfforts.length > 0 && (
-              <select
+              <OctopusSelect
                 className="dtr-sv-select"
+                variant="inline"
+                size="sm"
+                searchable={false}
                 aria-label={t('localAgentsEffortLabel')}
                 value={handoffEffort}
-                onChange={e => setHandoffEffort(e.currentTarget.value)}
-              >
-                <option value="">{t('localAgentsSwitchEffortKeep')}</option>
-                {handoffEfforts.map(level => <option key={level} value={level}>{level}</option>)}
-              </select>
+                onChange={setHandoffEffort}
+                options={[
+                  { value: '', label: t('localAgentsSwitchEffortKeep') },
+                  ...handoffEfforts.map(level => ({ value: level, label: level })),
+                ]}
+              />
             )}
           </div>
 
@@ -1854,8 +2485,24 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
               {t('localAgentsWorktreeCancel')}
             </button>
           </div>
-          {handoffTarget === 'agy' && <label>{t('octopusApproval')} <select value={handoffApproval} onChange={e => setHandoffApproval(e.target.value as DelegatedApprovalPolicy)}>
-            {(['auto','review','file-only'] as const).map(p => <option key={p}>{p}</option>)}</select></label>}
+          {handoffTarget === 'agy' && (
+            <label className="dtr-sv-handoff-approval">
+              <span>{t('octopusApproval')}</span>
+              <OctopusSelect
+                variant="inline"
+                size="sm"
+                searchable={false}
+                aria-label={t('octopusApproval')}
+                value={handoffApproval}
+                onChange={next => setHandoffApproval(next as DelegatedApprovalPolicy)}
+                options={(['auto', 'review', 'file-only'] as const).map(p => ({
+                  value: p,
+                  label: executionLabel(p, t),
+                  detail: p,
+                }))}
+              />
+            </label>
+          )}
           {handoffError && <div className="dtr-sv-wt-msg" data-tone="error">{handoffError}</div>}
         </div>
       )}
@@ -1944,7 +2591,7 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
                       setDiffOpen(true);
                     }}
                   >
-                    <strong>[{file.status[0]?.toUpperCase()}]</strong> {file.path}{' '}
+                    <strong>[{statusInitial(file.status)}]</strong> {file.path}{' '}
                     {file.additions > 0 && <span className="dtr-sv-add">+{file.additions}</span>}
                     {file.deletions > 0 && <span className="dtr-sv-del">-{file.deletions}</span>}
                   </button>
@@ -2044,66 +2691,87 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
                 }
               }}
             />
-          {currentAgentModels.length > 0 && (
-            <div className="dtr-sv-composer-controls">
-              <select
-                className="dtr-sv-select"
-                aria-label={t('localAgentsModelLabel')}
-                value={selectedModel}
-                onChange={e => {
-                  setSelectedModel(e.currentTarget.value);
-                  setSelectedEffort('');
-                }}
-              >
-                <option value="">{t('localAgentsSwitchModelKeep')}{run.model ? ` (${run.model})` : ''}</option>
-                {currentAgentModels.map(m => (
-                  <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
-                ))}
-              </select>
-              {currentEfforts.length > 0 && (
-                <select
-                  className="dtr-sv-select"
-                  aria-label={t('localAgentsEffortLabel')}
-                  value={selectedEffort}
-                  onChange={e => setSelectedEffort(e.currentTarget.value)}
-                >
-                  <option value="">{t('localAgentsSwitchEffortKeep')}{run.effort ? ` (${run.effort})` : ''}</option>
-                  {currentEfforts.map(level => <option key={level} value={level}>{level}</option>)}
-                </select>
-              )}
-            </div>
-          )}
+            {currentAgentModels.length > 0 && (
+              <div className="dtr-sv-composer-controls">
+                <OctopusSelect
+                  variant="compact"
+                  size="sm"
+                  minMenuWidth={250}
+                  searchPlaceholder={t('searchModels')}
+                  emptyText={t('noModels')}
+                  aria-label={t('localAgentsModelLabel')}
+                  value={selectedModel}
+                  onChange={next => {
+                    setSelectedModel(next);
+                    setSelectedEffort('');
+                  }}
+                  options={[
+                    {
+                      value: '',
+                      label: run.model ? (currentAgentModels.find(m => m.id === run.model)?.label ?? run.model) : t('localAgentsSwitchModelKeep'),
+                      detail: run.model ? `${t('localAgentsSwitchModelKeep')} · ${run.model}` : undefined,
+                    },
+                    ...currentAgentModels.map(m => ({
+                      value: m.id,
+                      label: m.label,
+                      detail: m.label === m.id ? undefined : m.id,
+                    })),
+                  ]}
+                />
+                {currentEfforts.length > 0 && (
+                  <OctopusSelect
+                    variant="compact"
+                    size="sm"
+                    minMenuWidth={148}
+                    searchable={false}
+                    aria-label={t('localAgentsEffortLabel')}
+                    value={selectedEffort}
+                    onChange={setSelectedEffort}
+                    options={[
+                      {
+                        value: '',
+                        label: run.effort ? run.effort : t('localAgentsSwitchEffortKeep'),
+                        detail: run.effort ? t('localAgentsSwitchEffortKeep') : undefined,
+                      },
+                      ...currentEfforts.map(level => ({ value: level, label: level })),
+                    ]}
+                  />
+                )}
+              </div>
+            )}
 
-            <div className="dtr-sv-composer-actions">{workbench && <span className="oct-enter-hint">Enter</span>}
-            {live ? (
-              <div className="dtr-sv-send-actions">
+            <div className="dtr-sv-composer-actions">
+              {workbench && <span className="oct-enter-hint">Enter</span>}
+              {live ? (
+                <div className="dtr-sv-send-actions">
+                  <button
+                    type="button"
+                    className="dtr-sv-btn dtr-sv-btn-primary"
+                    disabled={sending || steering || !draft.trim()}
+                    onClick={() => { void handleSendFollowUp(); }}
+                  >
+                    {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}{workbench && <SendArrow/>}
+                  </button>
+                  <button
+                    type="button"
+                    className="dtr-sv-btn"
+                    disabled={sending || steering || !draft.trim()}
+                    onClick={() => { void handleSteerNow(); }}
+                  >
+                    {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={sending || steering || !draft.trim()}
+                  disabled={sending || !draft.trim()}
                   onClick={() => { void handleSendFollowUp(); }}
                 >
-                  {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}{workbench && <SendArrow/>}
+                  {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}{workbench && <SendArrow/>}
                 </button>
-                <button
-                  type="button"
-                  className="dtr-sv-btn"
-                  disabled={sending || steering || !draft.trim()}
-                  onClick={() => { void handleSteerNow(); }}
-                >
-                  {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="dtr-sv-btn dtr-sv-btn-primary"
-                disabled={sending || !draft.trim()}
-                onClick={() => { void handleSendFollowUp(); }}
-              >
-                {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}{workbench && <SendArrow/>}
-              </button>
-            )}</div>
+              )}
+            </div>
           </div>
         </div></div>
       ) : (
@@ -2126,8 +2794,67 @@ export function LocalAgentSessionInner({ runId, t, workbench = false, onRequestD
       )}
     </div>
   );
-  return workbench ? <div className="oct-session" data-inspector-open={inspectorOpen}>
-    <section className="oct-control">{session}</section>
-    <aside className="oct-inspector" hidden={!inspectorOpen}><div className="oct-inspector-head"><h3>{t('octopusChanges')}</h3><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={() => setInspectorChoice(false)}>×</button></div>{inspector}</aside>
-  </div> : session;
+
+  if (!workbench) return session;
+
+  const showingFullDiff = Boolean(fullDiffOpen && run.worktree);
+
+  return (
+    <>
+      <div className="oct-session" data-inspector-open={inspectorOpen} hidden={showingFullDiff}>
+        <section className="oct-control">{session}</section>
+        <aside className="oct-inspector" hidden={!inspectorOpen}>
+          <div className="oct-inspector-head">
+            <h3>{t('octopusChanges')}</h3>
+            <button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={() => setInspectorChoice(false)}>×</button>
+          </div>
+          {inspector}
+        </aside>
+      </div>
+      {showingFullDiff && run.worktree && (
+        <WorktreeDiffReviewer
+          runId={run.runId}
+          worktree={run.worktree}
+          diffData={review.diffData}
+          parsedFiles={review.parsedFiles}
+          fileDiffStates={review.fileDiffStates}
+          loadFileDiff={review.loadFileDiff}
+          loadingDiff={review.loadingDiff}
+          live={live}
+          canResume={Boolean(run.canResume)}
+          t={t}
+          focusFile={fullDiffFocusFile}
+          onFocusFileHandled={onFullDiffFocusHandled}
+          onClose={() => onCloseFullDiff?.()}
+          onRefresh={() => { void review.loadDiff(); }}
+          diffMode={review.diffMode}
+          onDiffModeChange={review.setDiffMode}
+          wrapLines={review.wrapLines}
+          onWrapLinesChange={review.setWrapLines}
+          ignoreWhitespace={review.ignoreWhitespace}
+          onIgnoreWhitespaceChange={review.setIgnoreWhitespace}
+          hideGenerated={review.hideGenerated}
+          onHideGeneratedChange={review.setHideGenerated}
+          viewedFiles={review.viewedFiles}
+          onToggleViewed={review.toggleViewed}
+          annotations={review.annotations}
+          onSaveAnnotation={review.saveAnnotation}
+          onDeleteAnnotation={review.deleteAnnotation}
+          onClearAnnotations={review.clearAnnotations}
+          onSendAnnotations={review.handleSendAnnotations}
+          confirmAction={review.confirmAction}
+          onConfirmActionChange={review.setConfirmAction}
+          mergeStrategy={review.mergeStrategy}
+          onMergeStrategyChange={review.setMergeStrategy}
+          commitMessage={review.commitMessage}
+          onCommitMessageChange={review.setCommitMessage}
+          busyAction={review.busyAction}
+          feedback={review.feedback}
+          onMerge={review.handleMerge}
+          onDiscard={review.handleDiscard}
+          onResolveConflict={review.handleResolveConflict}
+        />
+      )}
+    </>
+  );
 }

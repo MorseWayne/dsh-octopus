@@ -194,8 +194,6 @@ const SAFE_EDIT_META_KEYS = new Set([
   'Replacement',
   'TargetContent',
   'ReplacementContent',
-  'ReplacementChunks',
-  'chunks',
   'old_string',
   'new_string',
   'oldText',
@@ -217,6 +215,54 @@ const SAFE_EDIT_META_KEYS = new Set([
   'WaitForPreviousTools',
 ])
 
+const STRUCTURED_EDIT_ARRAY_KEYS = new Set([
+  'Edits',
+  'edits',
+  'ReplacementChunks',
+  'chunks',
+])
+
+const REPLACEMENT_VALUE_KEYS = [
+  'Replacement',
+  'ReplacementContent',
+  'new_string',
+  'newString',
+  'newText',
+] as const
+
+const SAFE_EDIT_CHUNK_KEYS = new Set([
+  'Replacement',
+  'TargetContent',
+  'ReplacementContent',
+  'old_string',
+  'new_string',
+  'oldString',
+  'newString',
+  'oldText',
+  'newText',
+  'StartLine',
+  'EndLine',
+  'startLine',
+  'endLine',
+  'start_line',
+  'end_line',
+  'line',
+  'Line',
+  'AllowMultiple',
+  'allowMultiple',
+  'allow_multiple',
+  'replaceAll',
+  'replace_all',
+  'text',
+  'Text',
+  'content',
+  'Content',
+  'Description',
+  'description',
+  'Instruction',
+  'instruction',
+])
+
 const SUSPICIOUS_PATH_OR_PATCH_KEY_RE =
   /(?:path|file|dir|root|dest|target|source|src|from|to|patch|diff|edits|changes|rename|move)/i
 
@@ -236,11 +282,49 @@ function isValidPathString(v: unknown): v is string {
   return typeof v === 'string' && v.trim() !== '' && !v.includes('\0')
 }
 
+function extractStructuredEditArray(
+  val: unknown,
+  out: string[],
+  singlePathKeys: ReadonlySet<string>,
+): boolean {
+  if (!Array.isArray(val) || val.length === 0) return false
+  for (const item of val) {
+    const itemRec = asRecord(item)
+    if (!itemRec) return false
+    let hasSafeEditField = false
+    for (const [entryKey, entryVal] of Object.entries(itemRec)) {
+      if (entryVal === undefined) continue
+      if (singlePathKeys.has(entryKey)) {
+        if (!isValidPathString(entryVal)) return false
+        out.push(entryVal)
+        continue
+      }
+      if (entryKey === 'Target') {
+        if (typeof entryVal !== 'string' || !REPLACEMENT_VALUE_KEYS.some((k) => typeof itemRec[k] === 'string')) {
+          return false
+        }
+        hasSafeEditField = true
+        continue
+      }
+      if (!SAFE_EDIT_CHUNK_KEYS.has(entryKey)) {
+        return false
+      }
+      if (typeof entryVal !== 'string' && typeof entryVal !== 'number' && typeof entryVal !== 'boolean') {
+        return false
+      }
+      hasSafeEditField = true
+    }
+    if (!hasSafeEditField) return false
+  }
+  return true
+}
+
 function extractPathsFromObject(
   obj: Record<string, unknown>,
   out: string[],
   safeMetaKeys: ReadonlySet<string> = SAFE_EDIT_META_KEYS,
   singlePathKeys: ReadonlySet<string> = SINGLE_PATH_KEYS,
+  allowStructuredEdits = true,
 ): boolean {
   for (const [key, val] of Object.entries(obj)) {
     if (val === undefined) continue
@@ -258,9 +342,13 @@ function extractPathsFromObject(
           const itemRec = asRecord(item)
           if (!itemRec) return false
           const before = out.length
-          if (!extractPathsFromObject(itemRec, out, safeMetaKeys, singlePathKeys) || out.length === before) return false
+          if (!extractPathsFromObject(itemRec, out, safeMetaKeys, singlePathKeys, allowStructuredEdits) || out.length === before) return false
         }
       }
+      continue
+    }
+    if (allowStructuredEdits && STRUCTURED_EDIT_ARRAY_KEYS.has(key)) {
+      if (!extractStructuredEditArray(val, out, singlePathKeys)) return false
       continue
     }
     if (key === 'Target' && typeof obj.Replacement === 'string') {
@@ -297,7 +385,7 @@ export function extractEditTargets(req: RequestPermissionParams): string[] | nul
     if (src === undefined) continue
     const rec = asRecord(src)
     if (!rec) return null
-    if (!extractPathsFromObject(rec, targets, SAFE_EDIT_META_KEYS, SINGLE_PATH_KEYS)) return null
+    if (!extractPathsFromObject(rec, targets, SAFE_EDIT_META_KEYS, SINGLE_PATH_KEYS, true)) return null
   }
 
   if (targets.length === 0) return null
@@ -325,7 +413,7 @@ export function extractReadTargets(req: RequestPermissionParams): string[] | nul
     if (src === undefined) continue
     const rec = asRecord(src)
     if (!rec) return null
-    if (!extractPathsFromObject(rec, targets, SAFE_READ_META_KEYS, READ_SINGLE_PATH_KEYS)) return null
+    if (!extractPathsFromObject(rec, targets, SAFE_READ_META_KEYS, READ_SINGLE_PATH_KEYS, false)) return null
   }
 
   return Array.from(new Set(targets))
@@ -419,6 +507,16 @@ export function isWithinRoots(targets: readonly string[], workspaceRoot: string,
   })
 }
 
+/** Checks whether a single path segment names a sensitive config, repo-admin, or credential entry. */
+export function isSensitivePathSegment(segment: string): boolean {
+  const lower = segment.toLowerCase()
+  return (
+    SENSITIVE_PATH_SEGMENTS.has(lower) ||
+    lower === '.env' ||
+    (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.sample' && lower !== '.env.template')
+  )
+}
+
 /**
  * Fail-closed check whether any resolved target path touches a sensitive segment (e.g. `.git/`, `.ssh/`,
  * shell RC files, or credential dotfiles) relative to the authorized workspace roots.
@@ -446,15 +544,8 @@ export function hasSensitiveTargetInRoots(
     if (!matchingRoot) return true
     const rel = path.relative(matchingRoot, realTarget)
     const segments = rel.split(/[\\/]+/).filter(Boolean)
-    for (const seg of segments) {
-      const lower = seg.toLowerCase()
-      if (
-        SENSITIVE_PATH_SEGMENTS.has(lower) ||
-        lower === '.env' ||
-        (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.sample' && lower !== '.env.template')
-      ) {
-        return true
-      }
+    if (segments.some(isSensitivePathSegment)) {
+      return true
     }
   }
   return false
@@ -528,12 +619,12 @@ function safeJsonPreview(val: unknown, maxChars: number): string {
 
 function extractEditBody(input: Record<string, unknown> | null): { text: string; chunksCount?: number } | null {
   if (!input) return null
-  const chunks = input.ReplacementChunks ?? input.chunks
+  const chunks = input.Edits ?? input.edits ?? input.ReplacementChunks ?? input.chunks
   if (Array.isArray(chunks) && chunks.length > 0) {
     const parts: string[] = []
     for (const c of chunks) {
       const rec = asRecord(c)
-      const rep = firstString(rec, ['ReplacementContent', 'newText', 'new_string'])
+      const rep = firstString(rec, ['Replacement', 'ReplacementContent', 'newText', 'new_string', 'newString', 'text', 'Text', 'content', 'Content'])
       if (rep !== undefined) parts.push(rep)
     }
     if (parts.length > 0) return { text: parts.join('\n---\n'), chunksCount: chunks.length }
@@ -566,7 +657,7 @@ export interface ExtractedExecuteCommand {
   readonly hasDangerousEnv: boolean
 }
 
-const DANGEROUS_ENV_KEYS = new Set([
+export const DANGEROUS_ENV_KEYS = new Set([
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
   'DYLD_INSERT_LIBRARIES',

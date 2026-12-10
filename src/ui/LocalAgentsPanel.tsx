@@ -20,6 +20,7 @@ import {
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import { Icon } from './ModelPicker.tsx';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import { HostCapabilitiesSection } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
 import { executionLabel } from './octopus-labels.ts';
@@ -379,61 +380,87 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
               const scopeInList = scopeOptions.some(opt => opt.id === rule.scope);
 
               return <div key={`${rule.agent}-${rule.scope}-${index}`} className={`dtr-exception-row${isDup ? ' dtr-exception-row-dup' : ''}`}>
-                <select aria-label={t('localAgentsAgentLabel')} value={rule.agent} onChange={e => {
-                  const nextAgent = e.currentTarget.value as LocalAgentId;
-                  const first = modelsFor(nextAgent)[0];
-                  updateException(index, {
-                    agent: nextAgent,
-                    scope: rule.scope,
-                    model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : nextAgent === 'agy' ? 'gemini-4-neon' : ''),
-                    ...(first?.defaultEffort ? { effort: first.defaultEffort } : {}),
-                  });
-                }}>
-                  {agentIds.map(id => <option key={id} value={id}>{formatLocalAgentLabel(id, statusById.get(id)?.label)}</option>)}
-                </select>
+                <OctopusSelect
+                  aria-label={t('localAgentsAgentLabel')}
+                  disabled={disabled}
+                  searchable={false}
+                  value={rule.agent}
+                  onChange={next => {
+                    const nextAgent = next as LocalAgentId;
+                    const first = modelsFor(nextAgent)[0];
+                    updateException(index, {
+                      agent: nextAgent,
+                      scope: rule.scope,
+                      model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : nextAgent === 'agy' ? 'gemini-4-neon' : ''),
+                      ...(first?.defaultEffort ? { effort: first.defaultEffort } : {}),
+                    });
+                  }}
+                  options={agentIds.map(id => ({ value: id, label: formatLocalAgentLabel(id, statusById.get(id)?.label) }))}
+                />
 
-                <select aria-label={t('localAgentsScopeLabel')} value={rule.scope} onChange={e => {
-                  updateException(index, { ...rule, scope: e.currentTarget.value });
-                }}>
-                  {!scopeInList && <option value={rule.scope}>{rule.scope}</option>}
-                  {scopeOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-                </select>
+                <OctopusSelect
+                  aria-label={t('localAgentsScopeLabel')}
+                  disabled={disabled}
+                  minMenuWidth={200}
+                  value={rule.scope}
+                  onChange={next => {
+                    updateException(index, { ...rule, scope: next });
+                  }}
+                  options={[
+                    ...(!scopeInList ? [{ value: rule.scope, label: rule.scope }] : []),
+                    ...scopeOptions.map(opt => ({ value: opt.id, label: opt.label })),
+                  ]}
+                />
 
                 {liveModels.length > 0 ? (
-                  <select aria-label={t('localAgentsModelLabel')} value={rule.model} onChange={e => {
-                    const nextModelId = e.currentTarget.value;
-                    const found = liveModels.find(m => m.id === nextModelId);
-                    const nextEffort = found?.efforts.length
-                      ? (rule.effort && found.efforts.includes(rule.effort) ? rule.effort : found.defaultEffort ?? found.efforts[0])
-                      : undefined;
-                    updateException(index, {
-                      agent: rule.agent,
-                      scope: rule.scope,
-                      model: nextModelId,
-                      ...(nextEffort ? { effort: nextEffort } : {}),
-                    });
-                  }}>
-                    {!matchedModel && <option value={rule.model}>{t('localAgentsModelNotLive', { model: rule.model })}</option>}
-                    {liveModels.map(m => <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>)}
-                  </select>
+                  <OctopusSelect
+                    aria-label={t('localAgentsModelLabel')}
+                    disabled={disabled}
+                    minMenuWidth={240}
+                    searchPlaceholder={t('searchModels')}
+                    emptyText={t('noModels')}
+                    value={rule.model}
+                    onChange={nextModelId => {
+                      const found = liveModels.find(m => m.id === nextModelId);
+                      const nextEffort = found?.efforts.length
+                        ? (rule.effort && found.efforts.includes(rule.effort) ? rule.effort : found.defaultEffort ?? found.efforts[0])
+                        : undefined;
+                      updateException(index, {
+                        agent: rule.agent,
+                        scope: rule.scope,
+                        model: nextModelId,
+                        ...(nextEffort ? { effort: nextEffort } : {}),
+                      });
+                    }}
+                    options={[
+                      ...(!matchedModel ? [{ value: rule.model, label: t('localAgentsModelNotLive', { model: rule.model }) }] : []),
+                      ...liveModels.map(m => ({
+                        value: m.id,
+                        label: m.label,
+                        detail: m.label === m.id ? undefined : m.id,
+                      })),
+                    ]}
+                  />
                 ) : (
                   <input type="text" aria-label={t('localAgentsModelLabel')} value={rule.model}
                     onChange={e => updateException(index, { ...rule, model: e.currentTarget.value })} />
                 )}
 
-                <select aria-label={t('localAgentsEffortLabel')} value={rule.effort ?? ''}
+                <OctopusSelect
+                  aria-label={t('localAgentsEffortLabel')}
+                  searchable={false}
+                  value={rule.effort ?? ''}
                   disabled={disabled || (liveModels.length > 0 && matchedModel !== undefined && efforts.length === 0)}
-                  onChange={e => {
-                    const val = e.currentTarget.value;
+                  onChange={val => {
                     const { effort: _prev, ...rest } = rule;
                     updateException(index, val ? { ...rest, effort: val } : rest);
-                  }}>
-                  <option value="">{t('localAgentsEffortDefault')}</option>
-                  {rule.effort && efforts.length > 0 && !efforts.includes(rule.effort) && <option value={rule.effort}>{rule.effort}</option>}
-                  {(efforts.length > 0 ? efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(level => (
-                    <option key={level} value={level}>{level}</option>
-                  ))}
-                </select>
+                  }}
+                  options={[
+                    { value: '', label: t('localAgentsEffortDefault') },
+                    ...(rule.effort && efforts.length > 0 && !efforts.includes(rule.effort) ? [{ value: rule.effort, label: rule.effort }] : []),
+                    ...(efforts.length > 0 ? efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(level => ({ value: level, label: level })),
+                  ]}
+                />
 
                 <button type="button" className="dtr-icon-button dtr-danger-button"
                   aria-label={t('localAgentsRemoveException')} title={t('localAgentsRemoveException')}

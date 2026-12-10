@@ -4,6 +4,7 @@ import { routingEditorMode, stageRoutingMode, stageSmartReviewer, type Selectabl
 import type { ActivationFormBlock } from './activation-feedback.ts';
 import { possibleReviewer, type ReviewerRoute } from './activation-request.ts';
 import type { CatalogIndex } from './catalog-index.ts';
+import { OctopusSelect, type OctopusSelectOption } from './OctopusSelect.tsx';
 import type { FieldNode, RegisterField } from './RouteRow.tsx';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
@@ -72,7 +73,8 @@ export function SmartControls({
         options: [...p.models.values()].map(m => ({
           provider: p.id,
           model: m.model.id,
-          label: m.model.name && m.model.name !== m.model.id ? `${m.model.name} (${m.model.id})` : m.model.id,
+          label: m.model.name || m.model.id,
+          detail: m.model.name && m.model.name !== m.model.id ? m.model.id : undefined,
           key: reviewerKey({ provider: p.id, model: m.model.id }),
         })),
       }));
@@ -86,6 +88,24 @@ export function SmartControls({
   const currentReviewer = smart?.reviewer;
   const currentReviewerKey = currentReviewer ? reviewerKey(currentReviewer) : '';
   const currentInCatalog = currentReviewer ? allReviewers.some(r => r.key === currentReviewerKey) : false;
+
+  const reviewerOptions = React.useMemo<OctopusSelectOption[]>(() => [
+    { value: '', label: t('reviewOff') },
+    ...(currentReviewer && !currentInCatalog
+      ? [{
+          value: currentReviewerKey,
+          label: `${currentReviewer.provider} / ${currentReviewer.model}${catalogReady ? ` (${t('unavailableOption', { name: '' }).replace(/[()（）\s]/g, '')})` : ''}`,
+        }]
+      : []),
+    ...reviewerGroups.flatMap(group =>
+      group.options.map(option => ({
+        value: option.key,
+        label: option.label,
+        detail: option.detail,
+        group: group.providerName,
+      })),
+    ),
+  ], [catalogReady, currentInCatalog, currentReviewer, currentReviewerKey, reviewerGroups, t]);
 
   const reviewerNotice = catalogBusy
     ? 'smartReviewerCatalogLoading'
@@ -277,31 +297,22 @@ export function SmartControls({
                 <span>{t('smartReviewerTitle')}</span>
                 <span className="dtr-required-mark" aria-hidden="true">*</span>
               </label>
-              <select
-                ref={registerReviewer}
+              <OctopusSelect
+                triggerRef={registerReviewer}
                 id={`${panel}-reviewer`}
                 className={`dtr-reviewer-select${!currentReviewer || reviewerInvalid ? ' dtr-field-attention' : ''}`}
                 disabled={disabled || (!catalogReady && !currentReviewer)}
                 aria-required="true"
-                aria-invalid={reviewerInvalid || (!currentReviewer && undefined) || undefined}
+                aria-invalid={reviewerInvalid || undefined}
                 aria-describedby={reviewerIssueId ? `${reviewerIssueId} ${panel}-reviewer-hint` : `${panel}-reviewer-hint`}
+                searchPlaceholder={t('searchModels')}
+                emptyText={t('noModels')}
+                minMenuWidth={280}
+                showDetailInTrigger
                 value={currentReviewerKey}
-                onChange={event => handleReviewerSelect(event.currentTarget.value)}
-              >
-                <option value="">{t('reviewOff')}</option>
-                {currentReviewer && !currentInCatalog && (
-                  <option value={currentReviewerKey}>
-                    {`${currentReviewer.provider} / ${currentReviewer.model}${catalogReady ? ` (${t('unavailableOption', { name: '' }).replace(/[()（）\s]/g, '')})` : ''}`}
-                  </option>
-                )}
-                {reviewerGroups.map(group => (
-                  <optgroup key={group.providerId} label={group.providerName}>
-                    {group.options.map(option => (
-                      <option key={option.key} value={option.key}>{option.label}</option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+                onChange={handleReviewerSelect}
+                options={reviewerOptions}
+              />
               <p id={`${panel}-reviewer-hint`} className={`dtr-smart-micro${!currentReviewer ? ' dtr-text-warn' : ' dtr-muted'}`}>
                 {reviewerNotice && <>{t(reviewerNotice)} </>}{t('smartReviewerHint')}
               </p>

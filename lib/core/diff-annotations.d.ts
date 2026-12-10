@@ -24,7 +24,7 @@ export interface DiffAnnotation {
     code: string;
     note: string;
 }
-export declare function parseUnifiedDiff(diffText: string): ParsedDiffFile[];
+export declare function parseUnifiedDiff(diffText: string, filePath?: string): ParsedDiffFile[];
 export declare function formatDiffAnnotationsPrompt(annotations: readonly DiffAnnotation[], worktreeBranch?: string): string;
 export declare function buildConflictResolutionPrompt(branch: string, baseBranch: string, errorDetail?: string): string;
 export interface HandoffPromptInput {

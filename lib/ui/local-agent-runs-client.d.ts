@@ -1,4 +1,4 @@
-import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentRunSnapshot, type LocalAgentWorktreeMergeStrategy } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 export declare const LOCAL_AGENT_RUN_TAB_ID = "dsh-team-router:local-agent-run";
 export declare const LOCAL_AGENT_RUN_TAB_KIND = "local-agent-run";
@@ -74,12 +74,25 @@ export declare function handoffLocalAgentRun(runId: string, req: {
     ok: false;
     error: string;
 }>;
-export declare function fetchLocalAgentDiff(runId: string, signal?: AbortSignal): Promise<{
-    ok: true;
-    diff: LocalAgentDiffResponse;
-} | {
+export declare function fetchLocalAgentDiff(runId: string, options?: {
+    mode?: 'summary' | 'full';
+    signal?: AbortSignal;
+} | AbortSignal): Promise<{
     ok: false;
     error: string;
+} | {
+    ok: true;
+    diff: LocalAgentDiffResponse;
+}>;
+export declare function fetchLocalAgentFileDiff(runId: string, path: string, options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+}): Promise<{
+    ok: false;
+    error: string;
+} | {
+    ok: true;
+    diff: LocalAgentFileDiffResponse;
 }>;
 export declare function mergeLocalAgentWorktree(runId: string, options?: {
     strategy?: LocalAgentWorktreeMergeStrategy;

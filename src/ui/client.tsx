@@ -25,6 +25,7 @@ import {
   MODEL_AUTHORIZATION_ENTRY, planModelGrant,
   type ModelAuthorizationForm,
 } from './model-grants.ts';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import { Icon, type ModelChoice } from './ModelPicker.tsx';
 import { fieldKey, RouteRow, targetSummary, type FieldNode, type RegisterField } from './RouteRow.tsx';
 import {
@@ -610,11 +611,19 @@ export function apply(ctx: Context): void {
                   <button type="button" onClick={() => applyPreset('classic7')}>{t('presetClassic7')}</button>
                 </div>
                 <div className="dtr-inline dtr-toolset">
-                  <select aria-label={t('recommendationScope')} className="dtr-scope-select" value={scope}
-                    onChange={event => setScope(event.currentTarget.value as 'all' | BuiltinGroupId)}>
-                    <option value="all">{t('scopeAll')}</option>
-                    {GROUP_ORDER.map(groupId => <option key={groupId} value={groupId}>{BUILTIN_GROUPS[groupId][locale]}</option>)}
-                  </select>
+                  <OctopusSelect
+                    aria-label={t('recommendationScope')}
+                    className="dtr-scope-select"
+                    variant="inline"
+                    searchable={false}
+                    disabled={disabled}
+                    value={scope}
+                    onChange={next => setScope(next as 'all' | BuiltinGroupId)}
+                    options={[
+                      { value: 'all', label: t('scopeAll') },
+                      ...GROUP_ORDER.map(groupId => ({ value: groupId, label: BUILTIN_GROUPS[groupId][locale] })),
+                    ]}
+                  />
                   <button type="button" ref={previewButton} disabled={!catalogReady || state.stale} onClick={makePreview}
                     aria-describedby={`dtr-${instance}-recommendation-help`}>{t('recommendations')}</button>
                   <span id={`dtr-${instance}-recommendation-help`} className="dtr-sr-only">{t('recommendationHint', { version: RECOMMENDATION_VERSION })}</span>

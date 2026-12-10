@@ -69,6 +69,8 @@ import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,
   getLocalAgentWorktreeDiff,
+  getLocalAgentWorktreeFileDiff,
+  InvalidDiffPath,
   mergeLocalAgentWorktree,
   verifyManagedWorktree,
 } from './local-agent-worktree.ts';
@@ -403,7 +405,7 @@ export class LocalAgentTools {
       if (worktree?.status === 'active') {
         try {
           if (request.agent === 'agy') await verifyManagedWorktree(worktree);
-          const diff = await getLocalAgentWorktreeDiff(runId, worktree);
+          const diff = await getLocalAgentWorktreeDiff(runId, worktree, { mode: 'summary' });
           evidence.changedFiles = diff.files.slice(0, 256).map(file => file.path);
         } catch { /* An absent list means change inspection was unavailable. */ }
       }
@@ -1517,12 +1519,22 @@ export class LocalAgentTools {
         this.tracker.delete(runId);
         return { ok: true, runId };
       },
-      diff: async (runId) => {
+      fileDiff: async (runId, path, options) => {
         const run = this.tracker.get(runId, false);
         if (!run) return { ok: false, status: 404, error: 'Run not found' };
         if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
         try {
-          const diff = await getLocalAgentWorktreeDiff(runId, run.worktree);
+          return { ok: true, diff: await getLocalAgentWorktreeFileDiff(runId, run.worktree, path, options) };
+        } catch (err) {
+          return { ok: false, status: err instanceof InvalidDiffPath ? 400 : 500, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      diff: async (runId, options) => {
+        const run = this.tracker.get(runId, false);
+        if (!run) return { ok: false, status: 404, error: 'Run not found' };
+        if (!run.worktree) return { ok: false, status: 400, error: 'Run does not use an isolated worktree' };
+        try {
+          const diff = await getLocalAgentWorktreeDiff(runId, run.worktree, options);
           return { ok: true, diff };
         } catch (err) {
           return { ok: false, status: 500, error: err instanceof Error ? err.message : String(err) };

@@ -5,6 +5,7 @@ import type { ReviewedPolicy } from '../core/reviewed-routing.ts';
 import { previewSample,samples,type GrantSnapshot } from './preview-evidence.ts';
 import type { CatalogIndex } from './catalog-index.ts';
 import { emptySampleReason } from './empty-sample.ts';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Pool } from './pool-selection.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -22,7 +23,7 @@ export function TaskPreview({t,catalog,ready,grants,priority,policy,candidatePoo
   const historyOnly=unavailable.length>0&&unavailable.every(historical)&&!undocumented.length&&!view.rows.length;
   const score=sample==='terminal'?top?.benchmark?.terminalPct:top?.benchmark?.codingPct;
   return <section className="dtr-bench">
-    <div className="dtr-sample"><label className="dtr-field">{t('sampleKnob')}<select value={sample} onChange={e=>setSample(e.currentTarget.value as keyof typeof samples)}>{(Object.keys(samples) as (keyof typeof samples)[]).map(s=><option key={s} value={s}>{t(s)}</option>)}</select></label>
+    <div className="dtr-sample"><label className="dtr-field">{t('sampleKnob')}<OctopusSelect searchable={false} value={sample} onChange={next=>setSample(next as keyof typeof samples)} options={(Object.keys(samples) as (keyof typeof samples)[]).map(s=>({value:s,label:t(s)}))}/></label>
     <div className="dtr-result" aria-live="polite"><small>{t('sampleNominee')}</small><strong>{disabledCategory?(zh?'此任务类别未启用':'This category is disabled'):top?`${top.provider} / ${top.model} · ${top.effort}`:historyOnly?historyNote:t(noNominee)}</strong></div></div>
     {top&&<p className="dtr-bench-reason">{sample!=='prose'&&(score==null?(zh?'依据静态任务能力资料；此档没有对应的公开跑分。':'Based on documented task fit; no matching benchmark for this effort.'):t('sampleCodeReason',{suite:sample==='terminal'?'Terminal-Bench 4.1':'FrontierCode-AA 2.0',score:String(score)}))} {t('samplePoolReason',{priority:t(priority==='speed'?'reviewSpeed':priority==='quality'?'reviewQuality':priority==='cost'?'reviewCost':'reviewBalanced')})}</p>}
     <p className="dtr-smart-micro dtr-muted">{t('sampleDraft')} {zh?'仅本地试选，不派单、不调用裁判。':'Local preview only: no delegation or reviewer call.'}</p>

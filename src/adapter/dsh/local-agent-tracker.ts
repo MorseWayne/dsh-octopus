@@ -21,6 +21,7 @@ import {
   safeSlice,
   truncateRunText,
   type LocalAgentDiffResponse,
+  type LocalAgentFileDiffResponse,
   type LocalAgentQueuedPrompt,
   type LocalAgentRunEvent,
   type LocalAgentRunEventKind,
@@ -130,7 +131,8 @@ export interface LocalAgentRouteActions {
   resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
   handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
-  diff?: (runId: string) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
+  fileDiff?: (runId: string, path: string, options: { force: boolean }) => Promise<{ ok: true; diff: LocalAgentFileDiffResponse } | { ok: false; status: number; error: string }>;
+  diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
 }
@@ -1235,12 +1237,17 @@ export function localAgentDiffRoute(actions: LocalAgentRouteActions) {
     methods: ['GET'] as const,
     requestBody: 'buffered' as const,
     async fetch(request: Request): Promise<Response> {
-      if (request.signal.aborted || request.method !== 'GET' || !actions.diff) {
+      if (request.signal.aborted || request.method !== 'GET') {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
-      const runId = new URL(request.url).searchParams.get('runId')?.trim() ?? '';
+      const query = new URL(request.url).searchParams;
+      const runId = query.get('runId')?.trim() ?? '';
       if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-      const result = await actions.diff(runId);
+      const file = query.get('file');
+      const result = file !== null
+        ? await actions.fileDiff?.(runId, file, { force: ['1', 'true'].includes(query.get('force') ?? '') })
+        : await actions.diff?.(runId, { mode: query.get('mode') === 'summary' ? 'summary' : 'full' });
+      if (!result) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       if (!result.ok) {
         return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
       }
@@ -1387,7 +1394,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.resume ? [localAgentResumeRoute(actions)] : []),
       ...(actions.queue ? [localAgentQueueRoute(actions)] : []),
       ...(actions.handoff ? [localAgentHandoffRoute(actions)] : []),
-      ...(actions.diff ? [localAgentDiffRoute(actions)] : []),
+      ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),

@@ -6,6 +6,7 @@ import {
 import type {
   AccountHealthSnapshot, AccountRouteFallback, AccountRouteRule, AcpModelOption, ModelAccountRoutingConfig, StatusSnapshot,
 } from '../../core/agy-types.ts'
+import { OctopusSelect, type OctopusSelectOption } from '../OctopusSelect.tsx'
 import { saveModelAccountRouting } from './panel-actions.ts'
 import { theme } from './theme.ts'
 import { SegmentedControl } from './ui-primitives.ts'
@@ -85,16 +86,28 @@ function ruleControls(
   const selected = accounts.find(a => a.id === id)
   const unavailable = specific && !selected?.enabled
   const strict = rule?.fallback === 'strict'
+  const accountOptions: OctopusSelectOption[] = [
+    ...(globalSummary ? [{ value: '', label: `跟随全局默认（${globalSummary}）` }] : []),
+    { value: AUTO_ACCOUNT_ID, label: '自动按余量轮换（忽略全局主力）' },
+    ...accounts.map(a => ({
+      value: a.id,
+      label: `${a.label || a.id}${a.enabled ? '' : '（已停用）'}`,
+      detail: a.label && a.label !== a.id ? a.id : undefined,
+    })),
+    ...(specific && !selected ? [{ value: id, label: `${id}（账号已移除）` }] : []),
+  ]
   return h('div', { className: 'agy-acp-route-controls' },
-    h('select', {
-      className: 'agy-acp-select agy-acp-select--sm', 'aria-label': `${label}首选账号`, value: id,
-      onChange: ({ target: { value } }: { target: { value: string } }) => onChange(!value ? undefined :
+    h(OctopusSelect, {
+      className: 'agy-acp-select agy-acp-select--sm',
+      variant: 'inline',
+      size: 'sm',
+      minMenuWidth: 220,
+      'aria-label': `${label}首选账号`,
+      value: id,
+      options: accountOptions,
+      onChange: (value: string) => onChange(!value ? undefined :
         { accountId: value, ...(value !== AUTO_ACCOUNT_ID && strict ? { fallback: 'strict' } : {}) }),
-    },
-    globalSummary ? h('option', { value: '' }, `跟随全局默认（${globalSummary}）`) : null,
-    h('option', { value: AUTO_ACCOUNT_ID }, '自动按余量轮换（忽略全局主力）'),
-    ...accounts.map(a => h('option', { key: a.id, value: a.id }, `${a.label || a.id}${a.enabled ? '' : '（已停用）'}`)),
-    specific && !selected ? h('option', { value: id }, `${id}（账号已移除）`) : null),
+    }),
     specific ? h(SegmentedControl<AccountRouteFallback>, {
       ariaLabel: `${label}共享策略`, options: policies, value: rule?.fallback ?? 'auto',
       onChange: (fallback: AccountRouteFallback) => onChange({ accountId: id, fallback }),
@@ -172,10 +185,25 @@ export function renderRoutingEditor(props: ModelRoutingPanelProps, state: Editor
       h('div', { className: 'agy-acp-route-add-bar' },
         manual ? h('input', { className: 'agy-acp-input agy-acp-input--sm', 'aria-label': '新增模型 ID',
           value: modelInput, placeholder: '输入模型 ID，例如 gemini-4-neon', onChange: (e: { target: { value: string } }) => editForm({ model: e.target.value, manual: true }) })
-          : h('select', { className: 'agy-acp-select agy-acp-select--sm', 'aria-label': '新增具体模型', value: modelInput,
-              onChange: (e: { target: { value: string } }) => editForm({ model: e.target.value }) },
-            h('option', { value: '' }, availableModels.length ? '选择要添加的模型' : '目录中的模型均已添加'),
-            ...availableModels.map(m => h('option', { key: m.value, value: m.value }, `${m.name} (${m.value})`))),
+          : h(OctopusSelect, {
+              className: 'agy-acp-select agy-acp-select--sm',
+              variant: 'inline',
+              size: 'sm',
+              minMenuWidth: 230,
+              searchPlaceholder: '搜索模型…',
+              emptyText: '无匹配模型',
+              'aria-label': '新增具体模型',
+              value: modelInput,
+              onChange: (value: string) => editForm({ model: value }),
+              options: [
+                { value: '', label: availableModels.length ? '选择要添加的模型' : '目录中的模型均已添加' },
+                ...availableModels.map(m => ({
+                  value: m.value,
+                  label: m.name,
+                  detail: m.name === m.value ? undefined : m.value,
+                })),
+              ],
+            }),
         models.length ? h('button', { className: btn, type: 'button', onClick: () => editForm({ manual: !manual, model: '' }) }, manual ? '返回下拉' : '手动输入')
           : onRefreshModels ? h('button', { className: btn, type: 'button', onClick: onRefreshModels, disabled: refreshingModels }, refreshingModels ? '刷新中…' : '刷新模型目录') : null,
         ruleControls(accounts, '新增规则', newRule, rule => editForm({ rule })),

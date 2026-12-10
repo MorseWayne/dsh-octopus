@@ -17,6 +17,7 @@ import {
   type ToolExposureMode,
 } from '../../core/agy-mcp-tool-policy.ts'
 import type { McpToolCatalogEntry, McpToolCatalogSnapshot } from '../../core/agy-types.ts'
+import { OctopusSelect } from '../OctopusSelect.tsx'
 import { theme } from './theme.ts'
 import { ProgressBar, SegmentedControl, type SegmentOption } from './ui-primitives.ts'
 
@@ -132,21 +133,23 @@ const ToolOverrideRow = React.memo(function ToolOverrideRow({
           )
         : null,
     ),
-    h(
-      'select',
-      {
-        'aria-label': `工具 ${tool.name} 暴露模式`,
-        value: explicit,
-        onChange: (e: { target: { value: string } }) =>
-          onChangeOverride(tool.name, e.target.value as ToolExposureMode | ''),
-        className: 'agy-acp-select agy-acp-select--sm',
-        style: { width: 'auto', minWidth: '132px' },
-      },
-      h('option', { value: '' }, `跟随分组（${modeLabel(inheritedMode)}）`),
-      h('option', { value: 'eager' }, '强制直出'),
-      h('option', { value: 'lazy' }, '强制按需'),
-      h('option', { value: 'off' }, '强制关闭'),
-    ),
+    h(OctopusSelect, {
+      'aria-label': `工具 ${tool.name} 暴露模式`,
+      value: explicit,
+      onChange: (value: string) => onChangeOverride(tool.name, value as ToolExposureMode | ''),
+      className: 'agy-acp-select agy-acp-select--sm',
+      variant: 'inline',
+      size: 'sm',
+      align: 'end',
+      searchable: false,
+      style: { width: 'auto', minWidth: '136px' },
+      options: [
+        { value: '', label: `跟随分组（${modeLabel(inheritedMode)}）` },
+        { value: 'eager', label: '强制直出' },
+        { value: 'lazy', label: '强制按需' },
+        { value: 'off', label: '强制关闭' },
+      ],
+    }),
   )
 })
 

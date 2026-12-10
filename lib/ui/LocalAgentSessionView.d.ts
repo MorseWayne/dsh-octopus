@@ -11,10 +11,16 @@ export interface LocalAgentSidebarTabProps {
 }
 export declare function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTabProps): React.JSX.Element;
 export declare function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabProps): React.JSX.Element;
-export declare function LocalAgentSessionInner({ runId, t, workbench, onRequestDelete, parentSessionTitle }: {
+export interface LocalAgentSessionInnerProps {
     runId: string;
     t: Translate;
     workbench?: boolean;
     onRequestDelete?: (run: LocalAgentRunSnapshot) => void;
     parentSessionTitle?: string | undefined;
-}): React.JSX.Element;
+    fullDiffOpen?: boolean;
+    fullDiffFocusFile?: string | null;
+    onOpenFullDiff?: (file?: string | null) => void;
+    onCloseFullDiff?: () => void;
+    onFullDiffFocusHandled?: () => void;
+}
+export declare function LocalAgentSessionInner({ runId, t, workbench, onRequestDelete, parentSessionTitle, fullDiffOpen, fullDiffFocusFile, onOpenFullDiff, onCloseFullDiff, onFullDiffFocusHandled, }: LocalAgentSessionInnerProps): React.JSX.Element;

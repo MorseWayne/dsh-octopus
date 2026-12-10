@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { Binding, Target } from '../core/routing-policy.ts';
 import type { CatalogIndex } from './catalog-index.ts';
 import { Icon, ModelPicker, type ModelChoice } from './ModelPicker.tsx';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import type { RoutingField, RoutingSection } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 
@@ -83,7 +84,7 @@ export const RouteRow = React.memo(function RouteRow({
     registerField(section, 'model', node);
     registerField(section, 'provider', node);
   }, [registerField, section]);
-  const registerEffort = React.useCallback((node: HTMLSelectElement | null) => registerField(section, 'effort', node), [registerField, section]);
+  const registerEffort = React.useCallback((node: HTMLButtonElement | null) => registerField(section, 'effort', node), [registerField, section]);
   const chooseModel = React.useCallback((choice: ModelChoice) => onModel(section, choice), [onModel, section]);
   const dormantSummary = !enabled && customized
     ? (model === undefined ? t('inherit') : `${display.label}${display.detail ? ` · ${display.detail}` : ''}${effort ? ` · ${effort}` : ''}`)
@@ -124,14 +125,21 @@ export const RouteRow = React.memo(function RouteRow({
           disabled={disabled} register={registerModel} onSelect={chooseModel}
         />
         {showEffort && <label className="dtr-field dtr-effort">{t('effort')}
-          <select ref={registerEffort} id={`${baseId}-effort`} aria-invalid={issueField === 'effort' || undefined}
-            aria-describedby={issueField === 'effort' ? issueId : undefined} value={effort ?? ''}
+          <OctopusSelect
+            triggerRef={registerEffort}
+            id={`${baseId}-effort`}
+            searchable={false}
+            aria-invalid={issueField === 'effort' || undefined}
+            aria-describedby={issueField === 'effort' ? issueId : undefined}
+            value={effort ?? ''}
             disabled={disabled || !catalogReady || !catalogModel || group?.failed}
-            onChange={event => onEffort(section, provider, model, event.currentTarget.value)}>
-            <option value="">{t('modelDefault')}</option>
-            {effort && !efforts.some(item => item.id === effort) && <option value={effort}>{t('unavailableOption', { name: effort })}</option>}
-            {efforts.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-          </select>
+            onChange={next => onEffort(section, provider, model, next)}
+            options={[
+              { value: '', label: t('modelDefault') },
+              ...(effort && !efforts.some(item => item.id === effort) ? [{ value: effort, label: t('unavailableOption', { name: effort }) }] : []),
+              ...efforts.map(item => ({ value: item.id, label: item.name })),
+            ]}
+          />
         </label>}
         {customized && <button type="button" className="dtr-icon-button" title={t('reset')} aria-label={t('reset')} disabled={disabled}
           onClick={() => chooseModel({ mode: 'default' })}><Icon name="reset" /></button>}

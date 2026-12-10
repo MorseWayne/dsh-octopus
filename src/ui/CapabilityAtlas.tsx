@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { ATLAS_MODELS, type AtlasFamily, type AtlasModel, type SubscriptionPlanId } from '../core/capability-atlas.ts';
 import type { CatalogIndex } from './catalog-index.ts';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
 import { formatAtlasCopy, type AtlasCopyKey, type AtlasLocale } from './capability-atlas-copy.ts';
 import { atlasStyles } from './capability-atlas-styles.tsx';
@@ -517,41 +518,41 @@ export function CapabilityAtlas({ t, catalog, ready }: CapabilityAtlasProps) {
 
         <div className="dtr-atlas-filter-controls">
           {ALL_SUBSCRIPTIONS.length > 0 && (
-            <select
+            <OctopusSelect
               aria-label={copy('subscriptionLabel')}
               className="dtr-atlas-select"
+              variant="inline"
+              size="sm"
+              minMenuWidth={185}
               value={filters.subscription ?? 'all'}
-              onChange={event => setSubscription(event.currentTarget.value as AtlasSubscriptionFilter)}
-            >
-              <option value="all">{copy('subscriptionAll')}</option>
-              {ALL_SUBSCRIPTIONS.map(plan => {
-                const count = subscriptionCounts.get(plan) ?? 0;
-                return (
-                  <option key={plan} value={plan}>
-                    {copy(subscriptionCopyKey(plan))} ({count})
-                  </option>
-                );
-              })}
-            </select>
+              onChange={next => setSubscription(next as AtlasSubscriptionFilter)}
+              options={[
+                { value: 'all', label: copy('subscriptionAll') },
+                ...ALL_SUBSCRIPTIONS.map(plan => ({
+                  value: plan,
+                  label: `${copy(subscriptionCopyKey(plan))} (${subscriptionCounts.get(plan) ?? 0})`,
+                })),
+              ]}
+            />
           )}
 
           {ALL_TASKS.length > 0 && (
-            <select
+            <OctopusSelect
               aria-label={copy('taskLabel')}
               className="dtr-atlas-select"
+              variant="inline"
+              size="sm"
+              minMenuWidth={195}
               value={filters.task}
-              onChange={event => setTask(event.currentTarget.value)}
-            >
-              <option value="all">{copy('taskAll')}</option>
-              {ALL_TASKS.map(taskId => {
-                const count = taskCounts.get(taskId) ?? 0;
-                return (
-                  <option key={taskId} value={taskId}>
-                    {formatTaskLabel(taskId, locale)} ({count})
-                  </option>
-                );
-              })}
-            </select>
+              onChange={setTask}
+              options={[
+                { value: 'all', label: copy('taskAll') },
+                ...ALL_TASKS.map(taskId => ({
+                  value: taskId,
+                  label: `${formatTaskLabel(taskId, locale)} (${taskCounts.get(taskId) ?? 0})`,
+                })),
+              ]}
+            />
           )}
 
           <input

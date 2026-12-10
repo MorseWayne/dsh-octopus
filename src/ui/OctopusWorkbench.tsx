@@ -14,11 +14,25 @@ import { previewWorkbenchRoute, startWorkbenchRun, useLocalAgentRuns } from './l
 import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
 import { AgyAcpSettingsSection } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel } from './octopus-labels.ts';
 import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
 import { formatCompactRelativeTime, groupWorkbenchRuns, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
+import {
+  clampRailWidth,
+  RAIL_DEFAULT_WIDTH,
+  RAIL_MAX_WIDTH,
+  RAIL_MIN_WIDTH,
+  readStoredBoolean,
+  readStoredNumber,
+  shouldToggleRailOnKeydown,
+  STORAGE_RAIL_COLLAPSED,
+  STORAGE_RAIL_WIDTH,
+  writeStoredBoolean,
+  writeStoredNumber,
+} from './workbench-layout.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
 
 const tabOrder = ['tasks', 'basics', 'agents', 'routing'] as const;
@@ -128,9 +142,14 @@ function TaskForm({
 }) {
   const categories = React.useMemo(() => resolveActiveRegistry(config), [config]);
   const [agent, setAgent] = React.useState('');
+  const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
   const [selection, setSelection] = React.useState<LocalAgentPreviewSelection>();
+  const clearFeedback = React.useCallback(() => {
+    setSelection(undefined);
+    setError('');
+  }, []);
   const accounts = [
     ...new Set(
       agents.filter((a) => !agent || a.id === agent).flatMap((a) => a.accounts?.map((ac) => ac.accountId) ?? []),
@@ -166,6 +185,7 @@ function TaskForm({
         });
         form.reset();
         setAgent('');
+        setResetEpoch((n) => n + 1);
         openWorkbench('tasks', result.runId);
         onStarted?.();
       }
@@ -179,34 +199,45 @@ function TaskForm({
     <>
       <label>
         {t('octopusExecutor')}
-        <select name="agent" value={agent} onChange={(e) => setAgent(e.target.value)}>
-          <option value="">{t('octopusAuto')}</option>
-          {agents.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.label}
-            </option>
-          ))}
-        </select>
+        <OctopusSelect
+          name="agent"
+          aria-label={t('octopusExecutor')}
+          disabled={busy}
+          searchable={false}
+          value={agent}
+          onChange={(next) => {
+            setAgent(next);
+            clearFeedback();
+          }}
+          options={[
+            { value: '', label: t('octopusAuto') },
+            ...agents.map((a) => ({ value: a.id, label: a.label })),
+          ]}
+        />
       </label>
       <label>
         {t('octopusAccount')}
-        <select name="accountId" key={agent}>
-          <option value="">{t('octopusAuto')}</option>
-          {accounts.map((a) => (
-            <option key={a}>{a}</option>
-          ))}
-        </select>
+        <OctopusSelect
+          key={`${resetEpoch}:${agent}`}
+          name="accountId"
+          aria-label={t('octopusAccount')}
+          disabled={busy}
+          defaultValue=""
+          onChange={clearFeedback}
+          options={[
+            { value: '', label: t('octopusAuto') },
+            ...accounts.map((a) => ({ value: a, label: a })),
+          ]}
+        />
       </label>
     </>
   );
+  const defaultCategory = categories.byId.has('deep') ? 'deep' : (categories.entries[0]?.id ?? '');
   return (
     <form
       className="oct-form"
       onSubmit={submit}
-      onChange={() => {
-        setSelection(undefined);
-        setError('');
-      }}
+      onChange={clearFeedback}
     >
       <fieldset disabled={busy}>
         {!simulator && (
@@ -217,31 +248,55 @@ function TaskForm({
         )}
         <label>
           {t('localAgentsFactCategory')}
-          <select name="category" defaultValue={categories.byId.has('deep') ? 'deep' : categories.entries[0]?.id}>
-            {categories.entries.map((c) => (
-              <option key={c.id} value={c.id}>
-                {t('language') === 'zh' ? c.nameZh : c.nameEn}
-              </option>
-            ))}
-          </select>
+          <OctopusSelect
+            key={`cat:${resetEpoch}`}
+            name="category"
+            aria-label={t('localAgentsFactCategory')}
+            disabled={busy}
+            defaultValue={defaultCategory}
+            minMenuWidth={210}
+            onChange={clearFeedback}
+            options={categories.entries.map((c) => ({
+              value: c.id,
+              label: t('language') === 'zh' ? c.nameZh : c.nameEn,
+              detail: c.id,
+            }))}
+          />
         </label>
         {simulator ? (
           <>
             {pins}
             <label>
               {t('octopusDepth')}
-              <select name="depth">
-                <option value="routine">{t('octopusRoutine')}</option>
-                <option value="complex">{t('octopusComplex')}</option>
-              </select>
+              <OctopusSelect
+                key={`depth:${resetEpoch}`}
+                name="depth"
+                aria-label={t('octopusDepth')}
+                disabled={busy}
+                searchable={false}
+                defaultValue="routine"
+                onChange={clearFeedback}
+                options={[
+                  { value: 'routine', label: t('octopusRoutine') },
+                  { value: 'complex', label: t('octopusComplex') },
+                ]}
+              />
             </label>
             <label>
               {t('octopusWorkload')}
-              <select name="workload">
-                {(['repository-code', 'general', 'terminal', 'visual', 'prose'] as const).map((w, i) => (
-                  <option key={w} value={w}>{t((['octopusWorkCode', 'octopusWorkGeneral', 'octopusWorkTerminal', 'octopusWorkVisual', 'octopusWorkProse'] as const)[i]!)}</option>
-                ))}
-              </select>
+              <OctopusSelect
+                key={`workload:${resetEpoch}`}
+                name="workload"
+                aria-label={t('octopusWorkload')}
+                disabled={busy}
+                searchable={false}
+                defaultValue="repository-code"
+                onChange={clearFeedback}
+                options={(['repository-code', 'general', 'terminal', 'visual', 'prose'] as const).map((w, i) => ({
+                  value: w,
+                  label: t((['octopusWorkCode', 'octopusWorkGeneral', 'octopusWorkTerminal', 'octopusWorkVisual', 'octopusWorkProse'] as const)[i]!),
+                }))}
+              />
             </label>
             <label>
               <input type="checkbox" name="strict" />
@@ -266,21 +321,41 @@ function TaskForm({
             </label>
             <label>
               {t('localAgentsFactMode')}
-              <select name="writeMode">
-                <option value="">{t('octopusDefaultWrite')}</option>
-                {['worktree', 'read-only', 'workspace-write'].map((w) => (
-                  <option key={w} value={w}>{executionLabel(w, t)}</option>
-                ))}
-              </select>
+              <OctopusSelect
+                key={`write:${resetEpoch}`}
+                name="writeMode"
+                aria-label={t('localAgentsFactMode')}
+                disabled={busy}
+                searchable={false}
+                defaultValue=""
+                onChange={clearFeedback}
+                options={[
+                  { value: '', label: t('octopusDefaultWrite') },
+                  ...['worktree', 'read-only', 'workspace-write'].map((w) => ({
+                    value: w,
+                    label: executionLabel(w, t),
+                  })),
+                ]}
+              />
             </label>
             <label>
               {t('octopusApproval')}
-              <select name="approvalPolicy">
-                <option value="">{t('octopusDefault')}</option>
-                {['auto', 'review', 'file-only'].map((p) => (
-                  <option key={p} value={p}>{executionLabel(p, t)}</option>
-                ))}
-              </select>
+              <OctopusSelect
+                key={`approval:${resetEpoch}`}
+                name="approvalPolicy"
+                aria-label={t('octopusApproval')}
+                disabled={busy}
+                searchable={false}
+                defaultValue=""
+                onChange={clearFeedback}
+                options={[
+                  { value: '', label: t('octopusDefault') },
+                  ...['auto', 'review', 'file-only'].map((p) => ({
+                    value: p,
+                    label: executionLabel(p, t),
+                  })),
+                ]}
+              />
             </label>
             <label>
               {t('octopusCwd')}
@@ -317,13 +392,14 @@ function TaskForm({
   );
 }
 
-function WorkbenchIcon({ name }: { name: 'search' | 'branch' | 'trash' | 'chevron' | 'session' }) {
+function WorkbenchIcon({ name }: { name: 'search' | 'branch' | 'trash' | 'chevron' | 'session' | 'sidebar' }) {
   const paths = {
     search: <><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.2 3.2"/></>,
     branch: <><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></>,
     trash: <><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></>,
     chevron: <path d="m6 4 4 4-4 4"/>,
     session: <path d="M3 3.5h10v7H8l-3 2v-2H3z"/>,
+    sidebar: <><rect x="2" y="2.75" width="12" height="10.5" rx="1.8"/><path d="M6 2.75v10.5"/></>,
   };
   return <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
 }
@@ -335,11 +411,15 @@ function WorkbenchModal({ title, close, children }: { title: string; close: () =
   React.useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const modal = ref.current;
-    modal?.querySelector<HTMLElement>('button, input, textarea, select')?.focus();
+    modal?.querySelector<HTMLElement>('button, input, textarea')?.focus();
     const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); closeRef.current(); }
+      if (event.key === 'Escape') {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        closeRef.current();
+      }
       if (event.key !== 'Tab' || !modal) return;
-      const focusable = Array.from(modal.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]'));
+      const focusable = Array.from(modal.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]'));
       if (!focusable.length) { event.preventDefault(); modal.focus(); return; }
       const first = focusable[0]!, last = focusable[focusable.length - 1]!;
       if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
@@ -371,13 +451,82 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
   const [deleting, setDeleting] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState('');
   const [collapsed, setCollapsed] = React.useState<Record<string, boolean>>({});
+  const [railCollapsed, setRailCollapsed] = React.useState(() => readStoredBoolean(STORAGE_RAIL_COLLAPSED, false));
+  const [railWidth, setRailWidth] = React.useState(() => readStoredNumber(STORAGE_RAIL_WIDTH, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH, RAIL_DEFAULT_WIDTH));
+  const [draggingRail, setDraggingRail] = React.useState(false);
+  const [fullDiffOpen, setFullDiffOpen] = React.useState(false);
+  const [fullDiffFocusFile, setFullDiffFocusFile] = React.useState<string | null>(null);
   const [now, setNow] = React.useState(() => Date.now());
   const [agentsVisited, setAgentsVisited] = React.useState(activeTab === 'agents');
-  React.useEffect(() => { if (activeTab === 'agents') setAgentsVisited(true); }, [activeTab]);
+  React.useEffect(() => {
+    if (activeTab === 'agents') setAgentsVisited(true);
+    if (activeTab !== 'tasks') {
+      setFullDiffOpen(false);
+      setFullDiffFocusFile(null);
+    }
+  }, [activeTab]);
   React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(timer); }, []);
+  const toggleRail = React.useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      writeStoredBoolean(STORAGE_RAIL_COLLAPSED, next);
+      return next;
+    });
+  }, []);
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (shouldToggleRailOnKeydown(event, {
+        tasksActive: activeTab === 'tasks',
+        fullDiffOpen,
+        modalOpen: newTaskOpen || target !== null,
+      })) {
+        event.preventDefault();
+        toggleRail();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, fullDiffOpen, newTaskOpen, target, toggleRail]);
+  const startRailResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || railCollapsed) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = railWidth;
+    let latest = startWidth;
+    setDraggingRail(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (moveEvent: PointerEvent) => {
+      latest = clampRailWidth(startWidth + (moveEvent.clientX - startX));
+      setRailWidth(latest);
+    };
+    const onUp = () => {
+      setDraggingRail(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      writeStoredNumber(STORAGE_RAIL_WIDTH, latest);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
   const closeNew = React.useCallback(() => setNewTaskOpen(false), []);
   const closeDelete = React.useCallback(() => { if (!deleting) { setTarget(null); setDeleteError(''); } }, [deleting]);
   const requestDelete = (next: DeleteTarget) => { setDiscardBranch(''); setDeleteError(''); setTarget(next); };
+  const openFullDiff = React.useCallback((file?: string | null) => {
+    setFullDiffFocusFile(file ?? null);
+    setFullDiffOpen(true);
+  }, []);
+  const closeFullDiff = React.useCallback(() => {
+    setFullDiffOpen(false);
+  }, []);
+  const clearFullDiffFocus = React.useCallback(() => {
+    setFullDiffFocusFile(null);
+  }, []);
   const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(r => r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)).length };
   const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : r.worktree?.status === 'active' && !isLocalAgentRunLive(r.phase)));
   const options = { locale: t('language'), unreadIds: unread.unreadIds };
@@ -385,6 +534,10 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
   const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
   const recentGroups = new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key));
   const selected = selectedRunId && (list.loading || list.runs.some(run => run.runId === selectedRunId)) ? selectedRunId : list.runs[0]?.runId;
+  React.useEffect(() => {
+    setFullDiffOpen(false);
+    setFullDiffFocusFile(null);
+  }, [selected]);
   const selectedGroup = allGroups.find(group => group.runs.some(run => run.runId === selected));
   const targetRun = target?.kind === 'run' ? list.runs.find(run => run.runId === target.run.runId) ?? target.run : undefined;
   const confirmDelete = async () => {
@@ -404,17 +557,37 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
       if (target.kind === 'group') setTarget({ kind: 'group', group: { ...target.group, settledDeletableIds: ids.filter(id => !deleted.has(id)) } });
     } else setTarget(null);
   };
+  const showFullDiff = Boolean(fullDiffOpen && selected);
   return <main className="oct-workbench">
     <style>{workbenchStyles}</style>
     <header className="oct-bar">
-      <h1><OctopusIcon /> {t('octopusWorkbenchTitle')}</h1>
+      <div className="oct-bar-brand">
+        {activeTab === 'tasks' && !showFullDiff && (
+          <button
+            type="button"
+            className="oct-rail-toggle"
+            aria-label={t('octopusToggleSidebar')}
+            title={t('octopusToggleSidebar')}
+            aria-expanded={!railCollapsed}
+            onClick={toggleRail}
+          >
+            <WorkbenchIcon name="sidebar" />
+          </button>
+        )}
+        <h1><OctopusIcon /> {t('octopusWorkbenchTitle')}</h1>
+      </div>
       <nav className="oct-tabs" aria-label={t('octopusNavLabel')}>
-        {tabOrder.map(tab => <button key={tab} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => openWorkbench(tab)}>{t(tabs[tab])}</button>)}
+        {tabOrder.map(tab => <button key={tab} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => { setFullDiffOpen(false); openWorkbench(tab); }}>{t(tabs[tab])}</button>)}
       </nav>
       <button className="oct-back" onClick={backToChat}>{t('octopusBack')}</button>
     </header>
-    {activeTab === 'tasks' ? <div className="oct-tasks">
-      <aside className="oct-rail">
+    {activeTab === 'tasks' ? <div
+      className="oct-tasks"
+      data-rail-collapsed={railCollapsed}
+      data-full-diff={showFullDiff}
+      style={{ '--oct-rail-width': `${railWidth}px` } as React.CSSProperties}
+    >
+      <aside className="oct-rail" hidden={railCollapsed || showFullDiff}>
         <div className="oct-rail-toolbar">
           <label className="oct-search"><WorkbenchIcon name="search"/><input aria-label={t('octopusSearchRuns')} placeholder={t('octopusSearchRuns')} value={query} onChange={event => setQuery(event.currentTarget.value)}/>{query && <button type="button" aria-label={t('octopusClearSearch')} onClick={() => setQuery('')}>×</button>}</label>
           <button className="oct-new" type="button" aria-expanded={newTaskOpen} onClick={() => setNewTaskOpen(true)}>+ {t('octopusNew')}</button>
@@ -444,8 +617,50 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
             })}</div>}
           </section>;
         })}
+        {!railCollapsed && !showFullDiff && (
+          <div
+            className="oct-rail-resizer"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label={t('octopusResizeSidebar')}
+            aria-valuenow={railWidth}
+            aria-valuemin={RAIL_MIN_WIDTH}
+            aria-valuemax={RAIL_MAX_WIDTH}
+            data-dragging={draggingRail}
+            onPointerDown={startRailResize}
+            onDoubleClick={() => {
+              setRailWidth(RAIL_DEFAULT_WIDTH);
+              writeStoredNumber(STORAGE_RAIL_WIDTH, RAIL_DEFAULT_WIDTH);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                event.preventDefault();
+                const next = clampRailWidth(railWidth + (event.key === 'ArrowRight' ? 12 : -12));
+                setRailWidth(next);
+                writeStoredNumber(STORAGE_RAIL_WIDTH, next);
+              }
+            }}
+          />
+        )}
       </aside>
-      {selected ? <LocalAgentSessionInner workbench key={selected} runId={selected} t={t} parentSessionTitle={selectedGroup?.title} onRequestDelete={run => requestDelete({ kind: 'run', run })}/> : <p className="oct-empty">{t('octopusEmpty')}</p>}
+      {selected ? (
+        <LocalAgentSessionInner
+          workbench
+          key={selected}
+          runId={selected}
+          t={t}
+          parentSessionTitle={selectedGroup?.title}
+          onRequestDelete={run => requestDelete({ kind: 'run', run })}
+          fullDiffOpen={showFullDiff}
+          fullDiffFocusFile={fullDiffFocusFile}
+          onOpenFullDiff={openFullDiff}
+          onCloseFullDiff={closeFullDiff}
+          onFullDiffFocusHandled={clearFullDiffFocus}
+        />
+      ) : (
+        <p className="oct-empty">{t('octopusEmpty')}</p>
+      )}
     </div> : null}
     <div className="oct-page" hidden={activeTab === 'tasks'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
     {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}

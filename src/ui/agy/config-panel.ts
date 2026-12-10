@@ -26,6 +26,7 @@ import {
   type ReviewProviderOption,
   type StatusSnapshot,
 } from '../../core/agy-types.ts'
+import { OctopusSelect } from '../OctopusSelect.tsx'
 import { McpToolPolicyPanel } from './mcp-tool-panel.ts'
 import { fetchReviewModels, postJson, type ReviewModelOption, type SessionResetTarget } from './panel-actions.ts'
 import { theme } from './theme.ts'
@@ -161,6 +162,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
   onDirtyChange,
 }: ConfigPanelProps): React.ReactNode {
   const busy = operation !== null
+  const writing = operation === 'save' || operation === 'resetConfig'
   const [savedMsg, setSavedMsg] = React.useState('')
   const [effortNotice, setEffortNotice] = React.useState('')
   const [needsSessionResetHint, setNeedsSessionResetHint] = React.useState(false)
@@ -350,6 +352,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
 
   const handleDefaultModelChange = React.useCallback(
     (nextModel: string) => {
+      setSavedMsg('')
       setDefaultModel(nextModel)
       setEffortNotice('')
       const nextTrimmed = nextModel.trim()
@@ -366,6 +369,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
 
   const handleInternalReviewModelChange = React.useCallback(
     (nextModel: string) => {
+      setSavedMsg('')
       setAutoReviewModel(nextModel)
       const nextTrimmed = nextModel.trim()
       const nextSelected = models.find(m => m.value === nextTrimmed)
@@ -532,21 +536,27 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           null,
           h('div', { className: 'agy-acp-field-label' }, '默认模型（留空自动）'),
           models.length > 0
-            ? h(
-                'select',
-                {
-                  value: defaultModel,
-                  onChange: (e: { target: { value: string } }) => handleDefaultModelChange(e.target.value),
-                  className: 'agy-acp-select',
-                },
-                h('option', { value: '' }, '自动（使用 ACP 默认）'),
-                customModelNotInCatalog
-                  ? h('option', { value: defaultModel }, `${defaultModel}（当前已存，不在目录中）`)
-                  : null,
-                ...models.map(m =>
-                  h('option', { key: m.value, value: m.value }, m.name === m.value ? m.value : `${m.name} (${m.value})`),
-                ),
-              )
+            ? h(OctopusSelect, {
+                'aria-label': '默认模型',
+                disabled: writing,
+                value: defaultModel,
+                onChange: handleDefaultModelChange,
+                className: 'agy-acp-select',
+                minMenuWidth: 240,
+                searchPlaceholder: '搜索模型…',
+                emptyText: '无匹配模型',
+                options: [
+                  { value: '', label: '自动（使用 ACP 默认）' },
+                  ...(customModelNotInCatalog
+                    ? [{ value: defaultModel, label: `${defaultModel}（当前已存，不在目录中）` }]
+                    : []),
+                  ...models.map(m => ({
+                    value: m.value,
+                    label: m.name,
+                    detail: m.name === m.value ? undefined : m.value,
+                  })),
+                ],
+              })
             : h('input', {
                 type: 'text',
                 value: defaultModel,
@@ -560,22 +570,25 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           null,
           h('div', { className: 'agy-acp-field-label' }, '默认推理强度'),
           knownEfforts
-            ? h(
-                'select',
-                {
-                  className: 'agy-acp-select',
-                  value: defaultEffort,
-                  onChange: (e: { target: { value: string } }) => {
-                    setEffortNotice('')
-                    setDefaultEffort(e.target.value)
-                  },
+            ? h(OctopusSelect, {
+                'aria-label': '默认推理强度',
+                disabled: writing,
+                searchable: false,
+                className: 'agy-acp-select',
+                value: defaultEffort,
+                onChange: (next: string) => {
+                  setSavedMsg('')
+                  setEffortNotice('')
+                  setDefaultEffort(next)
                 },
-                h('option', { value: '' }, '使用模型默认档位'),
-                incompatible
-                  ? h('option', { value: defaultEffort, disabled: true }, `${defaultEffort}（不适用于当前选择）`)
-                  : null,
-                ...effortChoices.map(id => h('option', { key: id, value: id }, effortLabel(id))),
-              )
+                options: [
+                  { value: '', label: '使用模型默认档位' },
+                  ...(incompatible
+                    ? [{ value: defaultEffort, label: `${defaultEffort}（不适用于当前选择）`, disabled: true }]
+                    : []),
+                  ...effortChoices.map(id => ({ value: id, label: effortLabel(id) })),
+                ],
+              })
             : h('input', {
                 type: 'text',
                 value: defaultEffort,
@@ -605,27 +618,31 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           'label',
           null,
           h('div', { className: 'agy-acp-field-label' }, '审查 Provider'),
-          h(
-            'select',
-            {
-              'aria-label': '自动审查 Provider',
-              value: autoReviewProvider,
-              onChange: (e: { target: { value: string } }) => {
-                setAutoReviewProvider(e.target.value)
-                setAutoReviewModel('')
-                setAutoReviewEffort('')
-                setManualReviewModel(false)
-              },
-              className: 'agy-acp-select',
+          h(OctopusSelect, {
+            'aria-label': '自动审查 Provider',
+            disabled: writing,
+            value: autoReviewProvider,
+            onChange: (next: string) => {
+              setSavedMsg('')
+              setAutoReviewProvider(next)
+              setAutoReviewModel('')
+              setAutoReviewEffort('')
+              setManualReviewModel(false)
             },
-            h('option', { value: '' }, '当前插件（Antigravity ACP）'),
-            customReviewProviderNotInList
-              ? h('option', { value: autoReviewProvider }, `${autoReviewProvider}（已存，当前未注册）`)
-              : null,
-            ...filteredReviewProviders.map(p =>
-              h('option', { key: p.id, value: p.id }, p.name === p.id ? p.id : `${p.name} (${p.id})`),
-            ),
-          ),
+            className: 'agy-acp-select',
+            minMenuWidth: 210,
+            options: [
+              { value: '', label: '当前插件（Antigravity ACP）' },
+              ...(customReviewProviderNotInList
+                ? [{ value: autoReviewProvider, label: `${autoReviewProvider}（已存，当前未注册）` }]
+                : []),
+              ...filteredReviewProviders.map(p => ({
+                value: p.id,
+                label: p.name,
+                detail: p.name === p.id ? undefined : p.id,
+              })),
+            ],
+          }),
         ),
         h(
           'div',
@@ -651,22 +668,27 @@ export const ConfigPanel = React.memo(function ConfigPanel({
             ),
             !isExternalReviewProvider
               ? models.length > 0
-                ? h(
-                    'select',
-                    {
-                      'aria-label': '自动审查模型',
-                      value: autoReviewModel,
-                      onChange: (e: { target: { value: string } }) => handleInternalReviewModelChange(e.target.value),
-                      className: 'agy-acp-select',
-                    },
-                    h('option', { value: '' }, '跟随当前对话主模型'),
-                    customInternalReviewModelNotInCatalog
-                      ? h('option', { value: autoReviewModel }, `${autoReviewModel}（当前已存，不在目录中）`)
-                      : null,
-                    ...models.map(m =>
-                      h('option', { key: m.value, value: m.value }, m.name === m.value ? m.value : `${m.name} (${m.value})`),
-                    ),
-                  )
+                ? h(OctopusSelect, {
+                    'aria-label': '自动审查模型',
+                    disabled: writing,
+                    value: autoReviewModel,
+                    onChange: handleInternalReviewModelChange,
+                    className: 'agy-acp-select',
+                    minMenuWidth: 230,
+                    searchPlaceholder: '搜索模型…',
+                    emptyText: '无匹配模型',
+                    options: [
+                      { value: '', label: '跟随当前对话主模型' },
+                      ...(customInternalReviewModelNotInCatalog
+                        ? [{ value: autoReviewModel, label: `${autoReviewModel}（当前已存，不在目录中）` }]
+                        : []),
+                      ...models.map(m => ({
+                        value: m.value,
+                        label: m.name,
+                        detail: m.name === m.value ? undefined : m.value,
+                      })),
+                    ],
+                  })
                 : h('input', {
                     type: 'text',
                     'aria-label': '自动审查模型',
@@ -676,22 +698,30 @@ export const ConfigPanel = React.memo(function ConfigPanel({
                     className: 'agy-acp-input',
                   })
               : !manualReviewModel && externalReviewModels.length > 0
-                ? h(
-                    'select',
-                    {
-                      'aria-label': '自动审查模型',
-                      value: autoReviewModel,
-                      onChange: (e: { target: { value: string } }) => setAutoReviewModel(e.target.value),
-                      className: 'agy-acp-select',
+                ? h(OctopusSelect, {
+                    'aria-label': '自动审查模型',
+                    disabled: writing,
+                    value: autoReviewModel,
+                    onChange: (next: string) => {
+                      setSavedMsg('')
+                      setAutoReviewModel(next)
                     },
-                    h('option', { value: '' }, '请选择审查模型…'),
-                    customExternalReviewModelNotInList
-                      ? h('option', { value: autoReviewModel }, `${autoReviewModel}（当前已存）`)
-                      : null,
-                    ...externalReviewModels.map(m =>
-                      h('option', { key: m.id, value: m.id }, m.name === m.id ? m.id : `${m.name} (${m.id})`),
-                    ),
-                  )
+                    className: 'agy-acp-select',
+                    minMenuWidth: 230,
+                    searchPlaceholder: '搜索模型…',
+                    emptyText: '无匹配模型',
+                    options: [
+                      { value: '', label: '请选择审查模型…' },
+                      ...(customExternalReviewModelNotInList
+                        ? [{ value: autoReviewModel, label: `${autoReviewModel}（当前已存）` }]
+                        : []),
+                      ...externalReviewModels.map(m => ({
+                        value: m.id,
+                        label: m.name,
+                        detail: m.name === m.id ? undefined : m.id,
+                      })),
+                    ],
+                  })
                 : h('input', {
                     type: 'text',
                     'aria-label': '自动审查模型',
@@ -710,20 +740,24 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           null,
           h('div', { className: 'agy-acp-field-label' }, '审查推理强度'),
           !isExternalReviewProvider && knownReviewEfforts
-            ? h(
-                'select',
-                {
-                  'aria-label': '自动审查推理强度',
-                  value: autoReviewEffort,
-                  onChange: (e: { target: { value: string } }) => setAutoReviewEffort(e.target.value),
-                  className: 'agy-acp-select',
+            ? h(OctopusSelect, {
+                'aria-label': '自动审查推理强度',
+                disabled: writing,
+                searchable: false,
+                value: autoReviewEffort,
+                onChange: (next: string) => {
+                  setSavedMsg('')
+                  setAutoReviewEffort(next)
                 },
-                h('option', { value: '' }, '自动（最低档位，推荐）'),
-                incompatibleReviewEffort
-                  ? h('option', { value: autoReviewEffort, disabled: true }, `${autoReviewEffort}（不适用于当前选择）`)
-                  : null,
-                ...reviewEffortChoices.map(id => h('option', { key: id, value: id }, effortLabel(id))),
-              )
+                className: 'agy-acp-select',
+                options: [
+                  { value: '', label: '自动（最低档位，推荐）' },
+                  ...(incompatibleReviewEffort
+                    ? [{ value: autoReviewEffort, label: `${autoReviewEffort}（不适用于当前选择）`, disabled: true }]
+                    : []),
+                  ...reviewEffortChoices.map(id => ({ value: id, label: effortLabel(id) })),
+                ],
+              })
             : h('input', {
                 type: 'text',
                 'aria-label': '自动审查推理强度',
@@ -768,15 +802,22 @@ export const ConfigPanel = React.memo(function ConfigPanel({
       }),
       geoFenceMode !== 'off' && h('label', null,
         h('span', { className: 'agy-acp-field-label' }, '检查策略'),
-        h('select', {
+        h(OctopusSelect, {
+          'aria-label': '检查策略',
+          disabled: writing,
+          searchable: false,
           value: geoFenceMode,
-          onChange: (e: { target: { value: string } }) => {
-            if (isGeoFenceMode(e.target.value)) setGeoFenceMode(e.target.value)
-          }, className: 'agy-acp-select',
-        },
-        h('option', { value: 'block' }, '拦截受限地区（推荐，默认）'),
-        h('option', { value: 'strict' }, '严格模式（受限与未知均拦截）'),
-        h('option', { value: 'warn' }, '仅告警不拦截')),
+          onChange: (next: string) => {
+            setSavedMsg('')
+            if (isGeoFenceMode(next)) setGeoFenceMode(next)
+          },
+          className: 'agy-acp-select',
+          options: [
+            { value: 'block', label: '拦截受限地区（推荐，默认）' },
+            { value: 'strict', label: '严格模式（受限与未知均拦截）' },
+            { value: 'warn', label: '仅告警不拦截' },
+          ],
+        }),
       ),
     ),
 

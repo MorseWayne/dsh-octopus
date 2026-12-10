@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import { type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentDiffResponse, type LocalAgentFileDiffResponse, type LocalAgentQueuedPrompt, type LocalAgentRunEventKind, type LocalAgentRunPhase, type LocalAgentRunReviewInfo, type LocalAgentRunSnapshot, type LocalAgentTranscriptItem, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import { type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { type LocalAgentTurnResult } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
@@ -111,7 +111,19 @@ export interface LocalAgentRouteActions {
         status: number;
         error: string;
     }>;
-    diff?: (runId: string) => Promise<{
+    fileDiff?: (runId: string, path: string, options: {
+        force: boolean;
+    }) => Promise<{
+        ok: true;
+        diff: LocalAgentFileDiffResponse;
+    } | {
+        ok: false;
+        status: number;
+        error: string;
+    }>;
+    diff?: (runId: string, options?: {
+        mode?: 'summary' | 'full';
+    }) => Promise<{
         ok: true;
         diff: LocalAgentDiffResponse;
     } | {

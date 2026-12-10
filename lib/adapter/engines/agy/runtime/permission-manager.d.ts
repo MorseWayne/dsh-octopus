@@ -39,6 +39,8 @@ export declare function extractEditTargets(req: RequestPermissionParams): string
  */
 export declare function extractReadTargets(req: RequestPermissionParams): string[] | null;
 export declare function isWithinRoots(targets: readonly string[], workspaceRoot: string, additionalRoots?: readonly string[]): boolean;
+/** Checks whether a single path segment names a sensitive config, repo-admin, or credential entry. */
+export declare function isSensitivePathSegment(segment: string): boolean;
 /**
  * Fail-closed check whether any resolved target path touches a sensitive segment (e.g. `.git/`, `.ssh/`,
  * shell RC files, or credential dotfiles) relative to the authorized workspace roots.
@@ -55,6 +57,7 @@ export interface ExtractedExecuteCommand {
     readonly bytes: number;
     readonly hasDangerousEnv: boolean;
 }
+export declare const DANGEROUS_ENV_KEYS: Set<string>;
 /** Fail-closed extraction of command metadata across `rawInput` and `args`. */
 export declare function extractExecuteCommand(req: RequestPermissionParams): ExtractedExecuteCommand | null;
 /** Assess whether a shell command hits any high-risk guard requiring human confirmation. */

@@ -1,6 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
+  constants,
+  openSync,
+  readSync,
   mkdtempSync,
   copyFileSync,
   existsSync,
@@ -15,23 +19,29 @@ import {
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, posix, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   safeSlice,
   type LocalAgentDiffFile,
   type LocalAgentDiffResponse,
+  type LocalAgentFileDiffResponse,
   type LocalAgentWorktreeInfo,
   type LocalAgentWorktreeMergeStrategy,
   type LocalAgentWorktreeSetupSummary,
 } from '../../core/local-agent-runs.ts';
 import { normalizeWorktreeRelativePath } from '../../core/local-agents.ts';
 
+import { isGeneratedDiffPath } from '../../core/diff-view-model.ts';
+
 const execFileAsync = promisify(execFile);
 
 const MAX_DIFF_CHARS = 180_000;
-const MAX_UNTRACKED_FILE_BYTES = 128 * 1024;
+const MAX_SINGLE_FILE_DIFF_CHARS = 1_000_000;
+const MAX_SINGLE_FILE_DIFF_FORCE_CHARS = 4_000_000;
+const MAX_UNTRACKED_FILE_BYTES = 512 * 1024;
+const MAX_UNTRACKED_FORCE_BYTES = 2 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 20_000;
 const SETUP_COMMAND_TIMEOUT_MS = 120_000;
 const MAX_WORKTREEINCLUDE_BYTES = 256 * 1024;
@@ -527,40 +537,6 @@ export async function verifyManagedWorktree(info: LocalAgentWorktreeInfo): Promi
   }) || directoryIdentity(info.path) !== identity) throw new PreparationRefused('Managed worktree registration changed.');
 }
 
-function buildUntrackedDiff(worktreePath: string, relPath: string): { additions: number; patch: string } {
-  const fullPath = join(worktreePath, relPath);
-  try {
-    const stat = lstatSync(fullPath);
-    if (stat.isSymbolicLink()) {
-      return { additions: 1, patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 120000\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1 @@\n+${readlinkSync(fullPath)}\n` };
-    }
-    if (!stat.isFile()) return { additions: 0, patch: '' };
-    if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
-      return {
-        additions: 0,
-        patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1 @@\n+[file too large to preview: ${stat.size} bytes]\n`,
-      };
-    }
-    const buf = readFileSync(fullPath);
-    if (buf.includes(0)) {
-      return {
-        additions: 0,
-        patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary file ${relPath} added (${buf.length} bytes)\n`,
-      };
-    }
-    const text = buf.toString('utf8').replace(/\r\n/g, '\n');
-    const lines = text.length === 0 ? [] : (text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n'));
-    const header = `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n`;
-    const body = lines.map(line => `+${line}`).join('\n');
-    return {
-      additions: lines.length,
-      patch: `${header}${body}${lines.length > 0 ? '\n' : ''}`,
-    };
-  } catch {
-    return { additions: 0, patch: '' };
-  }
-}
-
 function parseNameStatusCode(code: string): LocalAgentDiffFile['status'] {
   const c = code.charAt(0).toUpperCase();
   if (c === 'A') return 'added';
@@ -585,92 +561,214 @@ function gitPathspecWithExcludes(excludes: Iterable<string>): string[] {
   return specs.length > 0 ? ['--', '.', ...specs] : [];
 }
 
-export async function getLocalAgentWorktreeDiff(
-  runId: string,
-  info: LocalAgentWorktreeInfo,
-): Promise<LocalAgentDiffResponse> {
-  if (info.status !== 'active' || !existsSync(info.path)) {
-    return {
-      runId,
-      worktree: { ...info },
-      files: [],
-      diff: '',
-      truncated: false,
-      hasChanges: false,
-    };
+export class InvalidDiffPath extends Error {}
+
+function normalizeDiffPath(root: string, input: string): string {
+  if (!input.trim() || input.includes('\0') || win32.isAbsolute(input) || /^[A-Za-z]:/.test(input)
+    || input.split(/[\\/]/).some(part => part === '..' || part.toLowerCase() === '.git')) {
+    throw new InvalidDiffPath('Invalid worktree file path');
   }
+  const path = posix.normalize(sep === '\\' ? input.replaceAll('\\', '/') : input).replace(/\/$/, '');
+  if (path === '.' || !isWithinRoot(root, resolve(root, path))) throw new InvalidDiffPath('Invalid worktree file path');
+  // Check existing ancestors even for deleted files. The final component can itself be a symlink.
+  let parent = dirname(join(root, path));
+  while (parent !== root && !existsSync(parent) && parent !== dirname(parent)) parent = dirname(parent);
+  if (existsSync(root) && !isWithinRoot(realpathSync(root), realpathSync(parent))) {
+    throw new InvalidDiffPath('File path leaves the worktree');
+  }
+  return path;
+}
 
-  const linkedSymlinks = activeLinkedSymlinks(info);
-  const diffBase = info.baselineCommit || info.baseCommit;
-  const fileMap = new Map<string, LocalAgentDiffFile>();
-
-  // 1) Tracked changes (committed on the worktree branch + staged/unstaged in worktree) vs baseCommit.
-  const [nameStatusRes, numstatRes, trackedDiffRes, untrackedRes] = await Promise.all([
-    runGit(info.path, ['diff', '--name-status', '-z', diffBase]),
-    runGit(info.path, ['diff', '--numstat', '-z', diffBase]),
-    runGit(info.path, ['diff', diffBase]),
-    runGit(info.path, ['ls-files', '--others', '--exclude-standard', '-z']),
-  ]);
-
-  const statusByPath = new Map<string, LocalAgentDiffFile['status']>();
-  const names = nameStatusRes.stdout.split('\0');
+function trackedChanges(output: string): Map<string, LocalAgentDiffFile> {
+  const files = new Map<string, LocalAgentDiffFile>();
+  const names = output.split('\0');
   for (let i = 0; names[i];) {
     const code = names[i++]!;
-    if (/^[RC]/.test(code)) i++; // old path
-    statusByPath.set(names[i++]!, parseNameStatusCode(code));
+    const oldPath = /^[RC]/.test(code) ? names[i++] : undefined;
+    const path = names[i++]!;
+    files.set(path, { path, status: parseNameStatusCode(code), ...(oldPath ? { oldPath } : {}),
+      additions: 0, deletions: 0, generated: isGeneratedDiffPath(path) });
   }
+  return files;
+}
 
-  const stats = numstatRes.stdout.split('\0');
+function applyNumstat(files: Map<string, LocalAgentDiffFile>, output: string): void {
+  const stats = output.split('\0');
   for (let i = 0; stats[i];) {
     const [added, removed, ...parts] = stats[i++]!.split('\t');
-    let filePath = parts.join('\t');
-    if (!filePath) {
-      i++; // Rename/copy records are followed by the old and new names.
-      filePath = stats[i++]!;
+    let path = parts.join('\t');
+    if (!path) {
+      i++; // old path in a NUL-delimited rename record
+      path = stats[i++]!;
     }
-    const additions = Number(added) || 0;
-    const deletions = Number(removed) || 0;
-    fileMap.set(filePath, {
-      path: filePath,
-      status: statusByPath.get(filePath) ?? 'modified',
-      additions,
-      deletions,
-    });
+    const file = files.get(path);
+    if (file) {
+      file.additions = Number(added) || 0;
+      file.deletions = Number(removed) || 0;
+      file.binary = added === '-' && removed === '-';
+    }
   }
+}
 
-  const patchChunks: string[] = [];
-  if (trackedDiffRes.stdout.trim()) {
-    patchChunks.push(trackedDiffRes.stdout);
+function inspectUntracked(root: string, path: string, byteLimit: number, patch: boolean) {
+  const full = join(root, path);
+  const file: LocalAgentDiffFile = { path, status: 'untracked', additions: 0, deletions: 0, generated: isGeneratedDiffPath(path) };
+  let diff = '';
+  let tooLarge = false;
+  let missing = false;
+  try {
+    if (!isWithinRoot(realpathSync(root), realpathSync(dirname(full)))) throw new InvalidDiffPath('File path leaves the worktree');
+    const stat = lstatSync(full);
+    file.sizeBytes = stat.size;
+    const quote = (name: string) => /[\t\n\r"\\]/.test(name) ? JSON.stringify(name) : name;
+    const target = quote('b/' + path);
+    const header = `diff --git ${quote('a/' + path)} ${target}\n`;
+    if (stat.isSymbolicLink()) {
+      file.additions = 1;
+      if (patch) diff = header + `new file mode 120000\n--- /dev/null\n+++ ${target}\n@@ -0,0 +1 @@\n+${readlinkSync(full)}\n`;
+    } else if (stat.isFile()) {
+      const fd = openSync(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
+      let bytes: Buffer;
+      try {
+        const buffer = Buffer.allocUnsafe(stat.size > byteLimit ? 8192 : stat.size);
+        bytes = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+      } finally {
+        closeSync(fd);
+      }
+      file.binary = bytes.includes(0);
+      tooLarge = !file.binary && stat.size > byteLimit;
+      if (file.binary) {
+        if (patch) diff = header + `Binary file ${path} added (${stat.size} bytes)\n`;
+      } else if (!tooLarge) {
+        for (const byte of bytes) if (byte === 10) file.additions++;
+        if (bytes.length && bytes.at(-1) !== 10) file.additions++;
+        if (patch) {
+          const content = bytes.toString('utf8').replace(/\r\n/g, '\n');
+          const body = content ? '+' + content.replace(/\n$/, '').replaceAll('\n', '\n+') + '\n' : '';
+          diff = header + `new file mode ${stat.mode & 0o111 ? '100755' : '100644'}\n--- /dev/null\n+++ ${target}\n`;
+          if (body) {
+            diff += `@@ -0,0 +1,${file.additions} @@\n` + body;
+            if (!content.endsWith('\n')) diff += '\\ No newline at end of file\n';
+          }
+        }
+      }
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') missing = true;
+    else if (patch || code !== 'EACCES') throw err;
   }
+  return { file, diff, tooLarge, missing };
+}
 
-  // 2) Untracked files created inside the worktree (skip linked shared directory symlinks).
-  for (const relPath of untrackedRes.stdout.split('\0')) {
-    if (!relPath || linkedSymlinks.has(relPath)) continue;
-    const { additions, patch } = buildUntrackedDiff(info.path, relPath);
-    fileMap.set(relPath, {
-      path: relPath,
-      status: 'untracked',
-      additions,
-      deletions: 0,
-    });
-    if (patch) patchChunks.push(patch);
+async function trackedPatch(root: string, base: string, paths: string[], limit: number) {
+  const args = ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', base, '--', ...paths];
+  let patch: string;
+  try {
+    patch = (await execFileAsync('git', args, { cwd: root, timeout: GIT_TIMEOUT_MS,
+      encoding: 'utf8', maxBuffer: 4 * (limit + 1) })).stdout;
+  } catch (err) {
+    const failure = err as NodeJS.ErrnoException & { stdout: string };
+    if (failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw err;
+    patch = failure.stdout;
   }
+  return { diff: safeSlice(patch, limit), truncated: patch.length > limit };
+}
 
-  const combinedDiff = patchChunks.join(patchChunks.length > 1 ? '\n' : '');
-  const truncated = combinedDiff.length > MAX_DIFF_CHARS;
-  const diff = truncated
-    ? `${safeSlice(combinedDiff, MAX_DIFF_CHARS)}\n… (diff truncated at ${MAX_DIFF_CHARS} chars)`
-    : combinedDiff;
-  const files = [...fileMap.values()].sort((a, b) => a.path.localeCompare(b.path));
+export async function getLocalAgentWorktreeDiff(
+  runId: string, info: LocalAgentWorktreeInfo, options: { mode?: 'summary' | 'full' } = {},
+): Promise<LocalAgentDiffResponse> {
+  const mode = options.mode ?? 'full';
+  const result: LocalAgentDiffResponse = { runId, worktree: { ...info }, files: [], diff: '', truncated: false, hasChanges: false, mode };
+  if (info.status !== 'active' || !existsSync(info.path)) return result;
 
-  return {
-    runId,
-    worktree: { ...info },
-    files,
-    diff,
-    truncated,
-    hasChanges: files.length > 0,
-  };
+  const base = info.baselineCommit || info.baseCommit;
+  const [names, stats, others] = await Promise.all([
+    runGit(info.path, ['diff', '--name-status', '-z', base]),
+    runGit(info.path, ['diff', '--numstat', '-z', base]),
+    runGit(info.path, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const files = trackedChanges(names.stdout);
+  applyNumstat(files, stats.stdout);
+  const linked = activeLinkedSymlinks(info);
+  for (const path of others.stdout.split('\0')) {
+    if (!path || linked.has(path)) continue;
+    const { file, missing } = inspectUntracked(info.path, path, MAX_UNTRACKED_FILE_BYTES, false);
+    if (!missing) files.set(path, file);
+  }
+  for (const path of linked) files.delete(path);
+  result.files = [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
+  result.hasChanges = result.files.length > 0;
+  if (mode === 'summary') return result;
+
+  // Batch tracked paths, spending the shared legacy budget on source (including untracked source) first.
+  for (const generated of [false, true]) {
+    const group = result.files.filter(file => file.generated === generated);
+    const tracked = group.filter(file => file.status !== 'untracked');
+    for (let i = 0; i < tracked.length && !result.truncated; i += 64) {
+      const paths = tracked.slice(i, i + 64).flatMap(file => file.oldPath ? [file.oldPath, file.path] : [file.path]);
+      const part = await trackedPatch(info.path, base, paths, MAX_DIFF_CHARS - result.diff.length);
+      result.diff += part.diff;
+      result.truncated = part.truncated;
+    }
+    for (const file of group) {
+      if (result.truncated) break;
+      if (file.status !== 'untracked') continue;
+      const part = inspectUntracked(info.path, file.path, MAX_UNTRACKED_FILE_BYTES, true);
+      const patch = part.tooLarge ? `diff --git a/${file.path} b/${file.path}\n[file too large to preview: ${file.sizeBytes} bytes]\n` : part.diff;
+      const remaining = MAX_DIFF_CHARS - result.diff.length;
+      result.diff += safeSlice(patch, remaining);
+      result.truncated = patch.length > remaining;
+    }
+    if (result.truncated) break;
+  }
+  if (result.truncated) result.diff += `\n… (diff truncated at ${MAX_DIFF_CHARS} chars)`;
+  return result;
+}
+
+async function readFileDiff(info: LocalAgentWorktreeInfo, base: string, path: string, force: boolean): Promise<Omit<LocalAgentFileDiffResponse, 'runId'>> {
+  const missing = { path, status: 'modified' as const, additions: 0, deletions: 0, diff: '', binary: false, truncated: false, missing: true };
+  if (info.status !== 'active' || !existsSync(info.path) || activeLinkedSymlinks(info).has(path)) return missing;
+  const git = (args: string[]) => runGit(info.path, ['--literal-pathspecs', ...args]);
+  const others = await git(['ls-files', '--others', '--exclude-standard', '-z', '--', path]);
+  const limit = force ? MAX_SINGLE_FILE_DIFF_FORCE_CHARS : MAX_SINGLE_FILE_DIFF_CHARS;
+  if (others.stdout.split('\0').includes(path)) {
+    const part = inspectUntracked(info.path, path, force ? MAX_UNTRACKED_FORCE_BYTES : MAX_UNTRACKED_FILE_BYTES, true);
+    const truncated = part.tooLarge || part.diff.length > limit;
+    return { ...part.file, diff: safeSlice(part.diff, limit), binary: !!part.file.binary, truncated, tooLarge: truncated, missing: part.missing };
+  }
+  const names = await git(['diff', '--name-status', '-z', base, '--', path]);
+  let files = trackedChanges(names.stdout);
+  if (files.get(path)?.status === 'added') {
+    // A destination-only pathspec makes a rename look like an addition.
+    files = trackedChanges((await git(['diff', '--name-status', '-z', base])).stdout);
+  }
+  const file = files.get(path);
+  if (!file) return missing;
+  const paths = file.oldPath ? [file.oldPath, path] : [path];
+  const [stats, patch] = await Promise.all([
+    git(['diff', '--numstat', '-z', base, '--', ...paths]),
+    trackedPatch(info.path, base, paths, limit),
+  ]);
+  applyNumstat(files, stats.stdout);
+  return { ...file, ...patch, binary: !!file.binary, tooLarge: patch.truncated };
+}
+
+const inFlightFileDiffs = new Map<string, ReturnType<typeof readFileDiff>>();
+
+export async function getLocalAgentWorktreeFileDiff(
+  runId: string, info: LocalAgentWorktreeInfo, filePath: string, options: { force?: boolean } = {},
+): Promise<LocalAgentFileDiffResponse> {
+  const path = normalizeDiffPath(info.path, filePath);
+  const base = info.baselineCommit || info.baseCommit;
+  const force = options.force === true;
+  const key = JSON.stringify([info.path, base, path, force]);
+  let pending = inFlightFileDiffs.get(key);
+  if (!pending) {
+    pending = readFileDiff(info, base, path, force).finally(() => inFlightFileDiffs.delete(key));
+    inFlightFileDiffs.set(key, pending);
+  }
+  return { runId, ...await pending };
 }
 
 export interface WorktreeMergeResult {
@@ -714,7 +812,7 @@ export async function mergeLocalAgentWorktree(
   const commitMessage = normalizeCommitMessage(options?.commitMessage, defaultMsg);
   const hasCustomMessage = Boolean(options?.commitMessage?.trim());
 
-  const diffPreview = await getLocalAgentWorktreeDiff(runId, info);
+  const diffPreview = await getLocalAgentWorktreeDiff(runId, info, { mode: 'summary' });
   if (!diffPreview.hasChanges) {
     await discardLocalAgentWorktree(info);
     return { ok: true, filesChanged: 0, strategy, message: 'No changes to merge; cleaned up empty worktree.' };
