@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -31,8 +31,8 @@ import {
   writeStoredNumber,
 } from '../src/ui/workbench-layout.ts';
 
-const rootDir = fileURLToPath(new URL('..', import.meta.url));
-const uiDir = join(rootDir, 'src', 'ui');
+const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
+const rootDir = resolve(uiDir, '..', '..');
 const require = createRequire(import.meta.url);
 
 function walkSourceFiles(dir: string): string[] {
