@@ -416,6 +416,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     id, label: id, enabled: true, available: true, command: id, probedAt: 1,
     models: [{ id: 'fixture', label: 'fixture', efforts: [] }],
   }) });
+  await discovery.probeAll(cfg.localAgents);
   const turns: Array<{ prompt: string; cwd: string; thread?: string }> = [];
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir } as never, {
     localAgentDiscovery: discovery,

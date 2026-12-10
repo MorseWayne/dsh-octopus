@@ -15,6 +15,7 @@ import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewe
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
@@ -126,6 +127,7 @@ it('dispatches a mixed DSH/local rule through the declared local tool and return
   const model = 'gpt-6.2-sol';
   const discovery = new LocalAgentDiscovery({probeFn:async id=>({id,label:id,enabled:true,available:id==='codex',
     signedIn:true,command:'fixture',probedAt:1,models:id==='codex'?[{id:model,label:model,efforts:['low','high']}]:[]})});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
   const {h,invoke}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
     localAgentRunner:async req=>{ calls++;assert.equal(req.cliModel,model);return {durationMs:1,response:'done'}; }});
   t.after(()=>h.close());
@@ -951,6 +953,7 @@ for (const pin of ['auto','rule','call'] as const) it(`checks DSH tool capabilit
     accounts:[{accountId:'preferred',preferred:true,signedIn:true,models:[model],quotaState:'warning'},
       {accountId:'other',signedIn:true,models:[model],quotaState:'ok'}],
   })});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
   const calls:string[] = [];
   const {h,root,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,localAgentRunner:async req=>{
     calls.push(req.accountId!);

@@ -2091,7 +2091,15 @@ export class LocalAgentTools {
     let config: RoutingConfig;
     try { config = this.access.config(); } catch { return []; }
     const localCfg = effectiveLocalAgentsConfig(config.localAgents);
-    return this.discovery.detectActiveAgents(localCfg);
+    const active = new Set<LocalAgentId>(this.discovery.detectActiveAgents(localCfg));
+    for (const rule of Object.values(config.scenarioRoutes ?? {})) {
+      for (const endpoint of [rule?.primary, rule?.fallback]) {
+        if (endpoint?.channel === 'local' && (localCfg.agents[endpoint.agent]?.enabled ?? true)) {
+          active.add(endpoint.agent);
+        }
+      }
+    }
+    return [...active];
   }
 
   localConfig(): LocalAgentsConfig {
