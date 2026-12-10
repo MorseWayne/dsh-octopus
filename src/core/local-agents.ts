@@ -1,4 +1,5 @@
-import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
+import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -792,6 +793,8 @@ export type LocalAgentSelectionMode =
   | 'fallback-default';
 
 export interface LocalAgentSelectionRequest {
+  writeBoundary?: LocalAgentWritePolicy;
+  approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
   constraints?: TaskConstraints;
   manifests?: Readonly<Record<string, AgentCapabilityManifest>>;
@@ -952,7 +955,11 @@ export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: read
     const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;
     if (requestedModel && explicit?.entry.id !== match.entry.id) continue;
     const model = match.entry;
-    const manifest = request.manifests?.[agent] ?? status.manifest ?? (isBuiltinLocalAgentId(agent) ? BUILTIN_AGENT_MANIFESTS[agent] : undefined);
+    const advertised = request.manifests?.[agent] ?? status.manifest;
+    const manifest = advertised ?? (isBuiltinLocalAgentId(agent) ? BUILTIN_AGENT_MANIFESTS[agent] : undefined);
+    const missing = unavailableOperations(agent, advertised?.workspaceOperations, (request.writeBoundary ?? constraints?.writeMode ?? 'read-only') === 'read-only',
+      request.approvalPolicy === 'file-only', constraints);
+    if (missing) { reject('missing-capability', missing); continue; }
     if ((constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly)
       || (constraints?.requiresResume && !manifest?.supportsNativeResume)
       || (constraints?.requiresMcpBridge && !manifest?.supportsMcpBridge.length)
@@ -1027,6 +1034,7 @@ export function buildLocalAgentsGuidance(
     ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
   const list = readyAgents.join(', ');
   const writePolicy = effectiveLocalAgentWritePolicy(config);
+  const agyGuidance = readyAgents.includes('agy') ? [agyDispatchGuidance] : [];
   const writeBoundary = writePolicy === 'workspace-write'
     ? 'Workspace writes are enabled for local agents (pass `worktree: true` for isolated Git branch edits with UI diff/merge).'
     : writePolicy === 'worktree'
@@ -1036,7 +1044,7 @@ export function buildLocalAgentsGuidance(
   if (options?.unified) return [
     `[team-router: local-agents (${list}) · ${config.priority}]`,
     'Use smart_subagent for scenario routing. Use local_agent_delegate for an explicitly local task or to resume a local run.',
-    writeBoundary, backgroundContract,
+    writeBoundary, ...agyGuidance, backgroundContract,
   ].join('\n');
   const preflight = 'The listed CLIs are enabled candidates, not a live readiness claim. For ordinary local-first work, local_agent_delegate checks readiness. Explain a confirmed pre-start unavailability before using DSH; never switch on uncertain readiness, a started run, or an empty answer.';
   if (config.priority === 'local-first') {
@@ -1044,7 +1052,7 @@ export function buildLocalAgentsGuidance(
       return [
         `[team-router: local-agents (${list}) · local-first]`,
         writeBoundary,
-        backgroundContract,
+        ...agyGuidance, backgroundContract,
         preflight,
         'Always honor explicit user requests naming a local agent or DSH subagent directly.',
       ].join('\n');
@@ -1052,7 +1060,7 @@ export function buildLocalAgentsGuidance(
     return [
       `[team-router: local-agents (${list}) · local-first]`,
       `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; runs in the background by default, supports \`worktree: true\` for isolated branch edits and \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
-      backgroundContract,
+      ...agyGuidance, backgroundContract,
       preflight,
       'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming a local agent or DSH subagent directly.',
     ].join('\n');
@@ -1061,7 +1069,7 @@ export function buildLocalAgentsGuidance(
     `[team-router: local-agents (${list}) · dsh-first]`,
     `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names a local agent (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
     'Select the model by scenario, then resolve effort from task difficulty.',
-    backgroundContract,
+    ...agyGuidance, backgroundContract,
   ].join('\n');
 }
 

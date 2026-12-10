@@ -1,3 +1,4 @@
+import { operationParameters, requiredOperations, type WorkspaceRequirements } from '../../core/local-task-capabilities.ts';
 import type { LocalAgentPreviewRequest, LocalAgentPreviewSelection } from '../../core/local-agent-runs.ts';
 import type { RouteEndpoint } from '../../core/scenario-routing.ts';
 import { scenarioRule, endpointRank, selectedModelEffort, IncompatibleEffortProfile, type Difficulty } from '../../core/scenario-routing.ts';
@@ -590,7 +591,7 @@ export class ReviewedDispatcher {
         agent:{type:'string',description:'Select a local executor declared in the matched scenario rule.'},model:{type:'string',description:'Explicit model for this task.'},
         accountId:{type:'string',description:'Explicit local account.'},
         constraints:{type:'object',additionalProperties:false,properties:{
-          requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
+          ...operationParameters, requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
           requiresStrictReadOnly:{type:'boolean'}, requiresMcpBridge:{type:'boolean'}}},
         focus:{type:'string',enum:[...focuses],description:'Optional task focus.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
         requestedTarget:{type:'object',additionalProperties:false,
@@ -679,7 +680,7 @@ export class ReviewedDispatcher {
     const oneTime = requested ?? (typeof modelId === 'string' || effort !== undefined
       ? {provider:undefined, model:typeof modelId === 'string' ? modelId : undefined, reasoningEffort:effort}
       : undefined);
-    const constraints = (rawConstraints ?? {}) as Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
+    const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
     setStage('Validating scenario attributes');
     const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image,minContextTokens});
     const args = fields as unknown as DelegateArgs;
@@ -813,6 +814,7 @@ export class ReviewedDispatcher {
         }
       }
     }
+    const workspaceNeeds = requiredOperations(constraints);
     const excluded: string[] = [];
     let selected: Explicit | undefined;
     for (const candidate of options) {
@@ -860,6 +862,10 @@ export class ReviewedDispatcher {
       }
       const {provider,model} = candidate;
       if (agentId || accountId || (oneTime?.model && oneTime.model !== model)) continue;
+      if (workspaceNeeds.length) {
+        excluded.push(provider + '/' + model + ': child workspace operations unverified (' + workspaceNeeds.join(', ') + ')');
+        continue;
+      }
       if (constraints.requiresWorktree || constraints.requiresMcpBridge || constraints.requiresResume || constraints.requiresStrictReadOnly) {
         excluded.push(provider + '/' + model + ': required local execution capability unavailable');
         continue;

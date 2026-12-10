@@ -1,3 +1,4 @@
+import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
@@ -508,9 +509,18 @@ export class LocalAgentTools {
     readOnlyRun: boolean,
     fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined) => Promise<T>,
   ): Promise<T> {
+    const manifest = this.adapterRegistry.get(executor).manifest;
+    const literalListing = manifest.workspaceOperations?.readOnly.includes('requiresDirectoryListing') === true;
+    const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
+      const supplement = [
+        executor === 'agy' && readOnlyRun ? agyReadOnlyGuidance(resolve(cwd), literalListing, bridge) : undefined,
+        bridge?.buildCapabilityPromptSupplement(),
+      ].filter(Boolean).join('\n');
+      return fn(bridge, supplement || undefined);
+    };
     const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
-    if (!this.adapterRegistry.get(executor).manifest.supportsMcpBridge.length || !policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
-      return await fn(undefined, undefined);
+    if (!manifest.supportsMcpBridge.length || !policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
+      return await run();
     }
     let bridge: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>> | undefined;
     try {
@@ -525,14 +535,14 @@ export class LocalAgentTools {
       });
     } catch (err) {
       this.ctx.logger?.warn?.(`Could not start per-run DSH capability bridge: ${err instanceof Error ? err.message : String(err)}`);
-      return await fn(undefined, undefined);
+      return await run();
     }
     if (bridge.listedToolsCount === 0) {
       await bridge.dispose().catch(() => {});
-      return await fn(undefined, undefined);
+      return await run();
     }
     try {
-      return await fn(bridge, bridge.buildCapabilityPromptSupplement());
+      return await run(bridge);
     } finally {
       await bridge.dispose().catch(() => {});
     }
@@ -657,7 +667,8 @@ export class LocalAgentTools {
       ? true
       : !existing.readOnly && existing.evidence?.writeBoundary !== 'worktree';
 
-    checkWriteBoundary(options?.constraints, existing.worktree?.status === 'active' ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only');
+    const writeBoundary = existing.worktree?.status === 'active' ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only';
+    checkWriteBoundary(options?.constraints, writeBoundary);
     let displayModel = existing.model ?? existing.cliModel ?? '';
     let displayEffort: string | null = existing.effort ?? null;
     let cliModel = existing.cliModel ?? existing.model ?? '';
@@ -694,6 +705,8 @@ export class LocalAgentTools {
         agent: existing.agent, category: existing.category, ...(displayModel ? { requestedModel: displayModel } : {}),
         ...(existing.accountId ? { accountId: existing.accountId } : {}),
         ...(displayEffort ? { requestedEffort: displayEffort } : {}),
+        approvalPolicy: options?.approvalPolicy ?? existing.evidence?.approvalPolicy ?? 'auto',
+        ...this.operationManifests(options?.constraints), writeBoundary,
         constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume) },
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
       });
@@ -846,6 +859,14 @@ export class LocalAgentTools {
       try {
         this.driver.checkAdmission(owner, runId);
         foreground?.throwIfAborted();
+        if (run.agent && requiredOperations(options?.constraints).length) {
+          const writable = run.worktree
+            ? run.worktree.status === 'active' || isEmptyCleanedWorktree(run.worktree)
+            : !run.readOnly && run.evidence?.writeBoundary !== 'worktree';
+          const missing = unavailableOperations(run.agent, this.adapterRegistry.get(run.agent).manifest.workspaceOperations, !writable,
+            (options?.approvalPolicy ?? run.evidence?.approvalPolicy) === 'file-only', options?.constraints);
+          if (missing) throw new PreparationRefused(missing);
+        }
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
           if (run.agent && cfg.agents[run.agent]?.enabled === false)
@@ -1174,6 +1195,11 @@ export class LocalAgentTools {
     return { ok: true, runId: newRunId, turn: 1 };
   }
 
+  private operationManifests(constraints?: TaskConstraints) {
+    if (!requiredOperations(constraints).length) return {};
+    return { manifests: Object.fromEntries(this.adapterRegistry.ids().map(id => [id, this.adapterRegistry.get(id).manifest])) };
+  }
+
   private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, fromWorkbench: boolean) {
     const routing = this.access.config();
     const registry = resolveActiveRegistry(routing);
@@ -1200,7 +1226,7 @@ export class LocalAgentTools {
     const initialAllowWrite = requestedWorktree || (policy === 'workspace-write' && args.writeMode !== 'read-only'
       && (cat.id !== 'code-review' || args.writeMode === 'workspace-write'));
     const writeBoundary: LocalAgentWritePolicy = requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only';
-    const constraints: TaskConstraints = { ...args.constraints,
+    const constraints: TaskConstraints = { ...args.constraints, ...workspaceRequirements(args),
       ...(args.writeMode ? { writeMode: args.writeMode } : {}),
       ...(args.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
       ...(args.requiresResume ? { requiresResume: true } : {}),
@@ -1227,12 +1253,13 @@ export class LocalAgentTools {
         if (!eligible.some(s => s.available && s.models.length)) {
           const known = eligible.every(s => !!s.unavailableReason);
           const details = eligible.map(s => `${s.id}: ${s.unavailableReason ?? 'probe inconclusive'}`).join('; ') || 'disabled in settings';
-          const canFallback = known && !requestedAgent && !requestedModel && !requestedEffort && accountId === undefined;
+          const canFallback = known && !requiredOperations(constraints).length && !requestedAgent && !requestedModel && !requestedEffort && accountId === undefined;
           throw new PreparationRefused(`No CLI task started. ${known ? 'Local unavailable' : 'Local readiness unconfirmed'} (${details}). ${canFallback ? 'Report the reason before using the configured DSH fallback.' : 'Do not switch channels.'}`);
         }
       }
       const selection = selectLocalAgentTarget(localCfg, statuses, {
         ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
+        ...this.operationManifests(constraints), approvalPolicy, writeBoundary,
         constraints: requestedWorktree ? { ...constraints, writeMode: 'worktree' } : constraints,
         ...(accountId !== undefined ? { accountId } : {}),
         ...(requestedAgent ? { agent: requestedAgent } : {}),
@@ -1252,8 +1279,10 @@ export class LocalAgentTools {
     try {
       const route = this.prepareRoute(args, true);
       const { selection } = await route.prepare(AbortSignal.any([signal, this.lifetime.signal]));
-      const target = selection;
-      const result: LocalAgentPreviewSelection = { ...target, agentLabel: selection.explanation.chosen.label,
+      const manifest = this.adapterRegistry.get(selection.agent).manifest;
+      const result: LocalAgentPreviewSelection = { ...selection,
+        workspaceOperations: availableOperations(selection.agent, manifest.workspaceOperations, route.writeBoundary === 'read-only', route.approvalPolicy === 'file-only'),
+        agentLabel: selection.explanation.chosen.label,
         writeBoundary: route.writeBoundary, approvalPolicy: selection.agent === 'agy' ? route.approvalPolicy : 'auto' };
       return { ok: true as const, selection: result };
     } catch (error) {
@@ -1283,10 +1312,11 @@ export class LocalAgentTools {
     validateDelegateArgs({ category: cat.id, prompt, description });
     const explicitFast = args.fast;
     const baseCwd = resolveWorkingDirectory(this.ctx, caller, args.cwd);
-    const prepared = callId ? undefined : await prepare(signal);
+    const prepared = callId && !requiredOperations(constraints).length ? undefined : await prepare(signal);
     if (!caller && prepared) {
       const { selection } = prepared;
-      const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent;
+      const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent ||
+        (selection.agent === 'agy' && requiredOperations(constraints).length > 0);
       if (parentRequired && !this.ctx.agents?.create)
         throw new PreparationRefused('Open a local root session for AGY delegation.');
       if (parentRequired && this.ctx.agents?.create) {
@@ -1410,6 +1440,12 @@ export class LocalAgentTools {
             throw err;
           }
         }
+      }
+
+      if (requiredOperations(constraints).length) {
+        const missing = unavailableOperations(finalAgent, this.adapterRegistry.get(finalAgent).manifest.workspaceOperations,
+          !effectiveAllowWrite, approvalPolicy === 'file-only', constraints);
+        if (missing) throw new PreparationRefused(missing);
       }
 
       const boundaryLine = useWorktree
@@ -2350,6 +2386,7 @@ export class LocalAgentTools {
           properties: {
             writeMode: { type: 'string', enum: ['read-only', 'worktree', 'workspace-write'] },
             requiresWorktree: { type: 'boolean' }, requiresResume: { type: 'boolean' }, requiresStrictReadOnly: { type: 'boolean' },
+            ...operationParameters,
             requiresImage: { type: 'boolean' }, requiresMcpBridge: { type: 'boolean' },
           },
         },

@@ -1,3 +1,4 @@
+import type { WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
 import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
@@ -58,7 +59,7 @@ export interface WorktreeConflictPreparation {
   message: string;
 }
 
-export interface LocalAgentPreviewRequest {
+export interface LocalAgentPreviewRequest extends WorkspaceRequirements {
   category?: string;
   agent?: string;
   accountId?: string;
@@ -87,6 +88,7 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
 }
 
 export interface LocalAgentPreviewSelection {
+  workspaceOperations?: readonly WorkspaceRequirement[];
   agent: string;
   agentLabel: string;
   accountId?: string;

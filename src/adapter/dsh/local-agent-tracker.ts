@@ -1159,6 +1159,12 @@ export function localAgentCancelRoute(tracker: LocalAgentRunTracker) {
   };
 }
 
+const workspaceRequirementSchema = z.object({
+  requiresShell: z.boolean().optional(),
+  requiresDirectoryListing: z.boolean().optional(),
+  requiresWorkspaceSearch: z.boolean().optional(),
+});
+
 export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_RESUME_PATH}`,
@@ -1182,7 +1188,12 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const accountId = body.accountId;
         if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim()))
           return Response.json({ ok: false, error: 'invalid_account_id' }, { status: 400 });
-        const options = (model || effort || approvalPolicy || accountId) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        if (Object.hasOwn(body, 'constraints')) return Response.json({ ok: false, error: 'Pass workspace requirements as top-level fields.' }, { status: 400, headers: noStore });
+        const requirements = workspaceRequirementSchema.safeParse(body);
+        if (!requirements.success) return Response.json({ ok: false, error: 'invalid_workspace_requirements' }, { status: 400, headers: noStore });
+        const hasRequirements = Object.keys(requirements.data).length > 0;
+        const options = (model || effort || approvalPolicy || accountId || hasRequirements) ? {
+          ...(hasRequirements ? { constraints: requirements.data } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           ...(approvalPolicy ? { approvalPolicy } : {}), ...(accountId ? { accountId } : {}) } : undefined;
         const result = await actions.resume(runId, prompt, options);
         if (!result.ok) {
@@ -1558,6 +1569,7 @@ export function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions)
 
 const optionalText = z.string().trim().min(1).optional();
 const previewSchema = z.strictObject({
+  ...workspaceRequirementSchema.shape,
   category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
   approvalPolicy: z.enum(['auto', 'review', 'file-only']).optional(),
   writeMode: z.enum(['read-only', 'workspace-write', 'worktree']).optional(), worktree: z.boolean().optional(),
