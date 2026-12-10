@@ -343,11 +343,14 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
 test('scenario editor renders seven primary rows and folds category overrides in both languages', async () => {
   const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
   const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
-  const draft = routingConfigToDraft({version:3});
+  const draft = routingConfigToDraft({version:3,scenarioRoutes:{engineering:{effort:'max'},architecture:{primary:{channel:'local',agent:'agy',model:'unknown-efforts'}},'*':{fallback:{channel:'local',agent:'codex',model:'gpt-6.2-astra'}}}});
   for (const dict of [en, zh]) {
     const html = renderToStaticMarkup(React.createElement(ScenarioRoutes, {t:makeT(dict), draft, editor:{}, disabled:false}));
     const [visible, details] = html.split('<details');
-    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 21);
+    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 22);
+    assert.match(visible!, /Use model default|使用模型默认强度/);
+    assert.match(visible!, /global fallback model is configured|已设置全局兜底模型/);
+    assert.match(visible!, /max · (saved|已保存)/);
     assert.ok(visible!.includes(dict.scenarioFill));
     for (const label of [dict.routePrimary,dict.routeFallback,dict.routeEffort]) {
       assert.equal(visible!.split(`class="dtr-scenario-label">${label}</span>`).length-1,7);
@@ -357,4 +360,42 @@ test('scenario editor renders seven primary rows and folds category overrides in
     assert.ok(details!.includes(dict.scenarioDetail));
     assert.equal((details!.match(/type="checkbox"/g) ?? []).length, 13);
   }
+});
+
+test('benchmark board shows source-specific controls, aligned score bars and account-eligible combinations', async () => {
+  const {BenchmarkBoard}=await loadUiModule('src/ui/BenchmarkBoard.tsx');
+  const id='gpt-6.2-astra';
+  const date='2026-11-01T00:00:00.000Z';
+  const mkRow=(suite:string,effort:string,score:number)=>({suite,agent:'codex',model:id,effort,score,samples:132,url:'https://example.test/data',cost:2});
+  const local=[{id:'codex',enabled:true,available:true,models:[{id,efforts:['high','max']},{id:'gpt-6.2-sol',efforts:['low']}],
+    accounts:[{accountId:'usable',modelsComplete:true,signedIn:true,models:[id],modelEfforts:{[id]:['high']},quotaState:'ok'},
+      {accountId:'exhausted',signedIn:true,quotaState:'exhausted'}]}];
+  const render=(snapshot:unknown)=>renderToStaticMarkup(React.createElement(BenchmarkBoard,{locale:'en',local,disabled:false,
+    recommendations:{engineering:{primary:{endpoint:{channel:'local',agent:'codex',model:id},effort:'high',basis:'insufficient'}}},
+    source:{snapshot,load:async()=>{},error:''}}));
+  const cold=render({terminal:{rows:[]},frontier:{rows:[]}});
+  assert.doesNotMatch(cold,/Untested/);
+  assert.match(cold,/No data loaded/);
+  const html=render({terminal:{fetchedAt:date,skipped:1,rows:[mkRow('terminal','high',61)]},
+    frontier:{fetchedAt:date,rows:[mkRow('frontier','high',43),mkRow('frontier','max',99)]}});
+  assert.match(html,/aria-label="Refresh Terminal-Bench 4.1.0"/);
+  assert.match(html,/aria-label="Refresh FrontierCode 2.0 · main"/);
+  assert.match(html,/Unattributable records skipped: 1/);
+  assert.match(html,/fewer than two comparable/);
+  assert.match(html,/gpt-6.2-astra \(high\)/);
+  assert.equal((html.match(/<meter /g) ?? []).length,2);
+  assert.match(html,/61.0%/);
+  assert.match(html,/43.0%/);
+  assert.doesNotMatch(html,/99.0%|gpt-6.2-sol/);
+});
+
+test('editing a scenario clears only an incompatible lock on a changed selection, including unknown models',async ()=>{
+  const {editScenarioRule}=await loadUiModule('src/ui/ScenarioRoutes.tsx');
+  const endpoint=(model:string)=>({channel:'local',agent:'codex',model});
+  const supported=(e:{model:string}|undefined)=>e?.model==='strong'?['high','max']:e?.model==='light'?['low']:[];
+  const original={primary:endpoint('strong'),effort:'max'};
+  assert.equal(editScenarioRule(original,'primary',JSON.stringify(endpoint('light')),supported).effort,undefined);
+  assert.equal(editScenarioRule(original,'primary',JSON.stringify(endpoint('unknown')),supported).effort,undefined);
+  assert.equal(editScenarioRule(original,'fallback',JSON.stringify(endpoint('light')),supported).effort,'max');
+  assert.equal(editScenarioRule({effort:'max'},'effort','',supported).effort,undefined);
 });

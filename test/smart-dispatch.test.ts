@@ -98,7 +98,7 @@ it('smart routing rejects incomplete standalone briefs before any target call', 
   assert.equal(h.created.length, 1);
 });
 
-it('keeps DSH-only dispatch inside DSH even when a ready local executor is available', async t => {
+it('keeps explicit DSH routes closed and only crosses channels for open DSH-first dispatch', async t => {
   const local = {channel:'local' as const,agent:'codex',model:'gpt-6.2-sol'};
   const endpoint = {channel:'dsh' as const,...chosen};
   const discovery = new LocalAgentDiscovery({probeFn:async id => ({
@@ -113,13 +113,10 @@ it('keeps DSH-only dispatch inside DSH even when a ready local executor is avail
   assert.equal(success.isError,false,JSON.stringify(success));
   assert.equal(success.value.selectedTarget.provider,acp);
 
-  t.mock.method(bridge,'listModels',async () => []);
+  const catalog = t.mock.method(bridge,'listModels',async () => []);
   for (const policy of [
-    config,
-    {...config,scenarioRoutes:{}},
     {...config,builtins:{'visual-engineering':{binding:{mode:'explicit',...chosen}}}},
     {...config,scenarioRoutes:{'*':{primary:local},'frontend-visual':{primary:endpoint}}},
-    {...config,scenarioRoutes:{engineering:{primary:local}}},
   ]) {
     h.updatePolicy({routing:policy});
     const denied = await invoke(SMART_TOOL);
@@ -130,6 +127,16 @@ it('keeps DSH-only dispatch inside DSH even when a ready local executor is avail
   assert.equal(pinned.isError,true);
   assert.equal(discover.mock.callCount(),0,'DSH-only calls must never probe the local catalog');
   assert.equal(runner.mock.callCount(),0);
+  h.updatePolicy({routing:{...config,scenarioRoutes:{engineering:{primary:local}}}});
+  catalog.mock.mockImplementation(async()=>{throw Error('catalog disconnected')});
+  const unknown = await invoke(SMART_TOOL);
+  assert.equal(unknown.isError,true);
+  assert.match(unknown.error.message,/DSH readiness unconfirmed/);
+  assert.equal(discover.mock.callCount(),0);
+  catalog.mock.mockImplementation(async()=>[]);
+  const switched = await invoke(SMART_TOOL);
+  assert.equal(switched.value.channel,'local');
+  assert.match(switched.value.explanation.excluded.join(' '),/model offline/);
   assert.equal(h.created.length,2,'only the original authorized DSH child started');
 });
 
@@ -1070,4 +1077,64 @@ it('preserves required operations across smart preview and the admitted local to
     const off=tracker.subscribe(()=>{if (tracker.turnResult(result.value.runId,1)) {off();resolve();}});
   });
   assert.equal(tracker.turnResult(result.value.runId,1)?.receipt?.delivery, 'missing');
+});
+
+for (const requestedEffort of [undefined,'high'] as const) it(`local-first open dispatch uses cached evidence and never retries after start (effort: ${requestedEffort ?? 'automatic'})`,async t=>{
+  const {BenchmarkStore,frontierUrl}=await import('../src/adapter/dsh/benchmark-store.ts');
+  const models=['GPT-6.2 Astra','Gemini 4 Neon'];
+  const data=Object.fromEntries(models.map((m,i)=>[m,{high:{main:{new_score:i?0.62:0.4,correct:0.5,cost:1,tokens:123}}}]));
+  const discovery=new LocalAgentDiscovery({ttlMs:0,probeFn:async id=>({
+    id,label:id,enabled:true,available:true,command:'fixture',probedAt:1,
+    models:[{id:id==='agy'?neon:'gpt-6.2-astra',label:id,efforts:['high']}],
+  })});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
+  const calls:string[]=[];
+  const {h,invoke,runtime}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,localAgentRunner:async req=>{
+    calls.push(req.agent); throw Error('runner ended after start');
+  }});
+  t.after(()=>h.close());
+  const cache=new BenchmarkStore(join(h.directory,'routes'),async input=>{
+    assert.equal(input,frontierUrl);
+    return Response.json({models,harness:{[models[0]]:'Codex',[models[1]]:'Antigravity CLI'},
+      efforts:Object.fromEntries(models.map(m=>[m,['high']])),subsets:{main:132},data});
+  });
+  assert.equal((await cache.refresh('frontier')).frontier.rows.length,2);
+  h.updatePolicy({routing:{...config,localAgents:{...createDefaultLocalAgentsConfig(),priority:'local-first'}}});
+  const request={...task,category:'deep',workload:'repository-code',...(requestedEffort && {effort:requestedEffort})};
+  const started=await invoke(SMART_TOOL,request);
+  assert.equal(started.isError,false,JSON.stringify(started));
+  assert.equal(started.value.channel,'local');
+  assert.equal(started.value.explanation.chosen.agent,'agy');
+  assert.match(started.value.explanation.summary,/FrontierCode 2.0.*high/);
+  const tracker=runtime.localAgents.tracker;
+  if (!tracker.turnResult(started.value.runId,1)) await new Promise<void>(resolve=>{
+    const off=tracker.subscribe(()=>{if (tracker.turnResult(started.value.runId,1)) {off();resolve();}});
+  });
+  assert.deepEqual(calls,['agy']);
+  assert.equal(h.created.length,1);
+});
+
+it('local-first crosses to DSH only on confirmed pre-start unavailability',async t=>{
+  let outcome:'ready'|'missing'|'unknown'='ready';
+  const discovery=new LocalAgentDiscovery({ttlMs:0,probeFn:async id=>({
+    id,label:id,enabled:true,available:outcome==='ready',command:'fixture',probedAt:1,
+    ...(outcome==='missing' && {unavailableReason:'missing-executable' as const}),
+    models:outcome==='ready'?[{id:neon,label:id,efforts:['high']}]:[],
+  })});
+  await discovery.probeAll(createDefaultLocalAgentsConfig());
+  const {h,invoke}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
+    localAgentRunner:async ()=>assert.fail('unexpected local run')});
+  h.updatePolicy({routing:{...config,localAgents:{...createDefaultLocalAgentsConfig(),priority:'local-first'}}});
+  t.after(()=>h.close());
+  const request={...task,category:'deep',workload:'repository-code'};
+  outcome='unknown';
+  const blocked=await invoke(SMART_TOOL,request);
+  assert.match(blocked.error.message,/readiness unconfirmed/);
+  assert.equal(h.created.length,1);
+  outcome='missing';
+  const native=await invoke(SMART_TOOL,request);
+  assert.equal(native.isError,false,JSON.stringify(native));
+  assert.equal(native.value.selectedTarget.model,neon);
+  assert.match(native.value.explanation.excluded.join(' '),/missing-executable/);
+  assert.equal(h.created.length,2);
 });

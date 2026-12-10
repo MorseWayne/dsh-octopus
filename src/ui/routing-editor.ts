@@ -610,7 +610,7 @@ export class RoutingEditor {
     this.edit({...draft,scenarioRoutes:routes});
   }
 
-  async fillScenarioRoutes(load: () => Promise<Record<string, ScenarioRouteRule>>): Promise<'filled'|'empty'|'stale'> {
+  async fillScenarioRoutes(load: () => Promise<Record<string, ScenarioRouteRule>>, supported?: (endpoint: ScenarioRouteRule['primary']) => string[]): Promise<'filled'|'empty'|'stale'> {
     const {draft,revision} = this.state;
     if (!draft || this.state.stale || this.state.saving) return 'stale';
     const edited = new Set<string>();
@@ -629,7 +629,7 @@ export class RoutingEditor {
         const row = proposed[id];
         if (!row?.primary || edited.has(id)) continue;
         const effort = routes[id]?.effort;
-        routes[id] = {primary:row.primary, ...(row.fallback && {fallback:row.fallback}), ...(effort && {effort})};
+        routes[id] = {primary:row.primary, ...(row.fallback && {fallback:row.fallback}), ...(effort && (!supported || supported(row.primary).includes(effort)) && {effort})};
       }
       this.edit({...current.draft,scenarioRoutes:routes},revision);
       return 'filled';

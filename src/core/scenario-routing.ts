@@ -39,6 +39,11 @@ export function endpointRank(category: string, endpoint: RouteEndpoint): number 
   if (endpoint.channel === 'dsh') return 100 + pos;
   return (endpoint.agent === (endpoint.model.startsWith('gpt-') ? 'codex' : 'agy') ? 0 : 200) + pos;
 }
+/** A tied model preset must not depend on grant or catalog insertion order. */
+export function compareDshEndpoints(category:string, a:Extract<RouteEndpoint,{channel:'dsh'}>, b:Extract<RouteEndpoint,{channel:'dsh'}>) {
+  return endpointRank(category,a) - endpointRank(category,b)
+    || a.provider.localeCompare(b.provider,'en') || a.model.localeCompare(b.model,'en');
+}
 export const EFFORT_PRESETS = {
   balanced: { light: 'low', standard: 'high', heavy: 'xhigh' },
   fast: { light: 'low', standard: 'medium', heavy: 'high' },

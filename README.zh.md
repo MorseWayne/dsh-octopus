@@ -178,6 +178,16 @@ DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研
   <img src="docs/images/delegation-modes.svg" alt="三种委派模式对比：被动路由、专长优先、主助手统筹" width="100%" />
 </p>
 
+### 组合跑分看板与开放选路
+
+在**调度中心 → 场景路由**分别手动刷新两个官方源。Terminal-Bench 每次刷新先解析当前提交，再按该提交读取目录和文件，以正文的 `leaderboard` 识别 4-1-0；无法归属到代理或模型的提交会计入跳过数量。FrontierCode 按代理、模型和档位展示 132 道 main 任务的加权成绩。Terminal-Bench 的美元成本是整次评测总额，FrontierCode 的成本是每题均值。[Terminal-Bench 官方提交](https://github.com/harbor-framework/terminal-bench/tree/main/leaderboard/submissions) · [FrontierCode 官方数据](https://cognition.com/data/frontier-code-2.0/data.json)
+
+主机在 `<stateDir>/benchmarks/` 分源原子保存校验后的汇总与出处。打开看板和派单只读缓存。首次使用从空缓存开始，刷新失败会显示原因；离线或重启后可继续读取上次成功结果。同源刷新合并请求，最多并行读取八份提交，整次刷新限时两分钟。
+
+**未指定模型时**沿用已保存的本地优先或 DSH 优先。开放候选在启动前确认首选通道不可用后才尝试另一通道；显式指定、场景主备、旧绑定和 Team 任务仍走各自的派单检查。看板按常规文本任务、当前强度策略和已知授权预览；自动填表写入草稿，实际派单会复核账号额度、档位、能力和工具。
+
+开发与重构类仓库改码可参考 FrontierCode，开发或排错类终端任务可参考 Terminal-Bench。审查、架构、视觉和写作沿用场景预设。系统在就绪候选的预设顺序中比较连续、同评测且代理、模型、实际档位均匹配的记录。首名领先其余候选须超过 2 个百分点，且超过已报告的置信区间半宽之和。缺测、归属含糊或分差不足时保留预设顺序。Capability Atlas 的 AA 数据仅作模型级参考。
+
 ---
 
 ## 🛠️ 开发与文档

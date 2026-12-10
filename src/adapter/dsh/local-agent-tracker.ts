@@ -47,7 +47,7 @@ import {
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
-import { hostPackageSources } from './reviewed-coverage.ts';
+import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 
 export type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
@@ -1616,7 +1616,7 @@ export function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflic
   const method = read ? 'GET' : 'POST';
   return {
     path: '/' + (read ? LOCAL_AGENT_PREFLIGHT_PATH : LOCAL_AGENT_PREPARE_CONFLICT_PATH),
-    methods: [method],
+    methods: [method] as const,
     requestBody: 'buffered' as const,
     auth: 'required' as const,
     async fetch(request: Request) {
@@ -1897,15 +1897,9 @@ export function installLocalAgentRunRoutes(
   tracker: LocalAgentRunTracker,
   actions: LocalAgentRouteActions = {},
 ): void {
-  const pkg = '@deepseek-ai/dsh-client-connection';
-  for (const req of hostPackageSources(ctx)) {
-    try { req(pkg); break; } catch { /* host may not expose web connection service */ }
-  }
   ctx.inject(['connection'], (child) => {
-    const connection = child.get('connection') as {
-      fetch?: { register?(route: unknown): () => unknown };
-    } | undefined;
-    if (!connection?.fetch?.register) return;
+    const registry = localAgentFetchRegistry(child);
+    if (!registry) return;
     const routes = [
       localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker), localAgentImageRoute(tracker),
       ...(actions.start ? [workbenchRoute('start', actions)] : []),
@@ -1924,7 +1918,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.cleanupWorktrees ? [localAgentWorktreesCleanupRoute(actions)] : []),
     ];
     const disposers = routes.flatMap(route => [route, { ...route, path: octopusRunPath(route.path) }])
-      .map(route => connection.fetch!.register!(route));
+      .map(route => registry.register(route));
     child.effect(() => () => {
       tracker.flushToDisk();
       for (const dispose of disposers) {

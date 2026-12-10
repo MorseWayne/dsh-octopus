@@ -1,3 +1,4 @@
+import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
@@ -7,7 +8,7 @@ import { HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilit
 import type { Scenario, RankingPolicy } from './reviewed-routing.ts';
 import type { ModelCatalog } from './recommendations.ts';
 import {
-  endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
+  IncompatibleEffortProfile, compareDshEndpoints, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
   type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
 } from './scenario-routing.ts';
 export * from './agent-adapter.ts';
@@ -793,6 +794,7 @@ export type LocalAgentSelectionMode =
   | 'fallback-default';
 
 export interface LocalAgentSelectionRequest {
+  benchmarks?: readonly Measurement[];
   writeBoundary?: LocalAgentWritePolicy;
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
@@ -816,6 +818,8 @@ export interface LocalAgentSelectionRequest {
 }
 
 export interface LocalAgentSelectionResult {
+  basis?:SelectionBasis;
+  comparison?:string;
   accountPinned?: boolean;
   accountId?: string;
   explanation: RouteDecisionExplanation;
@@ -873,10 +877,12 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   const available = [];
   for (const account of matches) {
     let detail: string | undefined;
+    const advertisedEfforts = account.modelEfforts?.[model.id];
     if (account.unsupportedModels?.includes(model.id) || (account.modelsComplete && !account.models?.includes(model.id))) {
       detail = `${account.accountId} does not advertise ${model.id}.`;
-    } else if (requestedEffort && account.modelEfforts && Object.hasOwn(account.modelEfforts, model.id)
-      && !account.modelEfforts[model.id]!.includes(requestedEffort)) {
+    } else if (model.efforts.length && advertisedEfforts && !model.efforts.some(e=>advertisedEfforts.includes(e))) {
+      detail = `${account.accountId} has no supported effort for ${model.id}.`;
+    } else if (requestedEffort && advertisedEfforts && !advertisedEfforts.includes(requestedEffort)) {
       detail = `${account.accountId} does not support effort "${requestedEffort}" for ${model.id}.`;
     }
     if (detail) {
@@ -902,11 +908,25 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   return { accountId: best.account.accountId, quotaState: best.quotaState };
 }
 
+/** Advertised efforts for which at least one matching account can run the model. */
+export function availableModelEfforts(status:LocalAgentStatus, model:LocalAgentModelEntry, accountId?:string):string[] | undefined {
+  if (!status.enabled || !status.available || (status.signedIn===false && !status.accounts?.some(a=>a.signedIn))) return;
+  const manifest = status.manifest ?? (isBuiltinLocalAgentId(status.id) ? BUILTIN_AGENT_MANIFESTS[status.id] : undefined);
+  const available = (effort?:string) => {
+    const choice = chooseAccount(status,model,manifest,accountId,effort,[]);
+    return !!choice && choice.quotaState !== 'exhausted';
+  };
+  const efforts = model.efforts.filter(available);
+  if (efforts.length || (!model.efforts.length && available())) return efforts;
+}
+
 type LocalEndpoint = Extract<RouteEndpoint, { channel: 'local' }>;
 type LocalOption = { endpoint: LocalEndpoint; mode: LocalAgentSelectionMode; lock?: string };
 
-export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
-  request: LocalAgentSelectionRequest): LocalAgentSelectionResult {
+export class LocalCandidatesUnavailable extends PreparationRefused {}
+
+function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
+  request: LocalAgentSelectionRequest): LocalAgentSelectionResult[] {
   const { category, requestedModel, requestedEffort, constraints } = request;
   const rule = scenarioRule(request.scenarioRoutes, category);
   const excluded: Exclusion[] = [];
@@ -936,6 +956,7 @@ export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: read
   const matches = requestedModel ? statuses.filter(s => (!request.agent || s.id === request.agent) && s.enabled && s.available
     && config.agents[s.id]?.enabled !== false && findModelInAgent(s, requestedModel)) : [];
   if (requestedModel && matches.length > 1 && !request.accountId) throw new PreparationRefused('Requested model matched multiple local agents; specify agent explicitly.');
+  const ready: LocalAgentSelectionResult[] = [];
   const seen = new Set<string>();
   for (const {endpoint, mode, lock} of options) {
     const agent = endpoint.agent;
@@ -976,45 +997,119 @@ export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: read
     const accountEfforts = status.accounts?.find(a => a.accountId === choice.accountId)?.modelEfforts?.[model.id];
     const efforts = accountEfforts ? model.efforts.filter(e => accountEfforts.includes(e)) : model.efforts;
     if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
-    const effort = selectedModelEffort(model.id, efforts, category, request.scenario.depth, request.difficulty,
-      request.effortProfile, lock ?? match.impliedEffort, override);
+    let effort;
+    try {
+      effort = selectedModelEffort(model.id, efforts, category, request.scenario.depth, request.difficulty,
+        request.effortProfile, lock ?? match.impliedEffort, override);
+    } catch (error) {
+      if (!ready.length || !(error instanceof IncompatibleEffortProfile)) throw error;
+      continue;
+    }
     if (!effort && (efforts.length || (model.cliModelByEffort && !efforts.length))) { reject('model-mismatch', model.id + ' has no eligible effort.'); continue; }
     const selectionMode = requestedModel || requestedEffort ? 'requested-once' : mode;
     const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort})};
-    return { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
+    const result = { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
       ...resolveCliModelInvocation(model, effort), selectionMode,
       explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
+    if (mode !== 'auto-ranked' && mode !== 'fallback-default' || requestedModel) return [result];
+    ready.push(result);
+  }
+  if (ready.length) {
+    const candidates = ready.map(result => ({endpoint:{channel:'local' as const,agent:result.agent,model:result.model},effort:result.effort,result}));
+    const {ordered,reason,basis} = benchmarkOrder(candidates,request.benchmarks ?? [],category,request.scenario.workload);
+    const first = ordered[0]!.result;
+    first.basis = basis;
+    if (reason) first.comparison = reason;
+    first.explanation.summary += ' · ' + basisCopy[basis].en + (reason ? ' · '+reason : '');
+    return ordered.map(c=>c.result);
   }
   const reasons = excluded.map(e => e.detail).join(' ');
   if (requestedModel && !matches.length) {
     const executor = request.agent ? ' on ' + formatLocalAgentLabel(request.agent, byId.get(request.agent)?.label) : '';
     throw new PreparationRefused([`Requested model "${requestedModel}" is not available${executor}.`, reasons].filter(Boolean).join(' '));
   }
-  throw new PreparationRefused(reasons || 'No enabled local agent is ready.');
+  const inconclusive = statuses.some(s => s.enabled && config.agents[s.id]?.enabled !== false && (!request.agent || request.agent === s.id)
+    && (!s.available || !s.models.length) && !s.unavailableReason);
+  if (inconclusive) throw new PreparationRefused('Local readiness unconfirmed. '+reasons);
+  throw new LocalCandidatesUnavailable(reasons || 'No enabled local agent is ready.');
+}
+
+export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
+  request: LocalAgentSelectionRequest): LocalAgentSelectionResult {
+  return rankedLocalTargets(config,statuses,request)[0]!;
 }
 
 export function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string {
   return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ' (' + chosen.effort + ')' : ''}${chosen.accountId ? ' · account ' + chosen.accountId : ''} · quota ${chosen.quotaState}`;
 }
 
-export function recommendScenarioRoutes(statuses: readonly LocalAgentStatus[], catalog?: ModelCatalog): Record<string, ScenarioRouteRule> {
-  const endpoints: RouteEndpoint[] = [];
-  for (const status of statuses.filter(s => s.enabled && s.available && (s.signedIn !== false || s.accounts?.some(a => a.signedIn)))) {
-    for (const model of status.models) {
-      const choice = chooseAccount(status, model, status.manifest ?? (isBuiltinLocalAgentId(status.id) ? BUILTIN_AGENT_MANIFESTS[status.id] : undefined), undefined, undefined, []);
-      if (choice && choice.quotaState !== 'exhausted') endpoints.push({channel:'local', agent:status.id, model:model.id});
-    }
-  }
-  for (const provider of catalog?.groups ?? []) {
-    if (!catalog!.failures.some(f => f.id === provider.id)) for (const model of provider.models) endpoints.push({channel:'dsh', provider:provider.id, model:model.id});
-  }
+export function previewWorkload(group:string): Scenario['workload'] {
+  if (group === 'debugging-qa') return 'terminal';
+  if (group === 'engineering') return 'repository-code';
+  return 'general';
+}
+interface PreviewCandidate {
+  endpoint: RouteEndpoint;
+  effort?: string | undefined;
+  basis: SelectionBasis;
+  comparison?: string | undefined;
+}
+export interface ScenarioPreview {
+  primary?: PreviewCandidate;
+  fallback?: PreviewCandidate;
+  blocked?: string;
+}
+export function scenarioPreviews(statuses: readonly LocalAgentStatus[], catalog?: ModelCatalog,
+  config = createDefaultLocalAgentsConfig(), benchmarks: readonly Measurement[] = [], profile?: EffortProfile,
+  routes?: Record<string,ScenarioRouteRule>, localError?:string): Record<string,ScenarioPreview> {
   const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
-  return Object.fromEntries(SCENARIO_GROUPS.map(({id}) => {
-    const ranked = [...endpoints].sort((a,b) => endpointRank(id,a)-endpointRank(id,b));
-    const primary = ranked[0];
-    const fallback = primary && (ranked.find(e => owner(e) !== owner(primary)) ?? ranked[1]);
-    return [id, {...(primary && {primary}), ...(fallback && {fallback})}];
-  }));
+  function preview(group: typeof SCENARIO_GROUPS[number]): ScenarioPreview {
+    const category = group.categories[0]!;
+    const lock = scenarioRule(routes,category)?.effort;
+    const scenario:Scenario = {workload:previewWorkload(group.id),depth:'routine',focus:'none',image:false,minContextTokens:0};
+    const ranked:PreviewCandidate[] = [];
+    // Evaluate channels in dispatch order. An incompatible first choice stops selection.
+    for (const channel of config.priority === 'local-first' ? ['local','dsh'] : ['dsh','local']) {
+      try {
+        if (channel === 'local') {
+          if (localError) throw new PreparationRefused(localError);
+          const writeMode=effectiveLocalAgentWritePolicy(config);
+          const worktree=shouldAutoWorktree(writeMode,category);
+          const local = rankedLocalTargets(config,statuses,{category,scenario,benchmarks,
+            ...(worktree && {constraints:{requiresWorktree:true}}),
+            writeBoundary:worktree ? 'worktree' : writeMode==='workspace-write' && category!=='code-review' ? 'workspace-write':'read-only',
+            ...(profile && {effortProfile:profile}),
+            ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
+          for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
+            effort:choice.effort,basis:choice.basis ?? 'configured',comparison:choice.comparison});
+        } else {
+          const pairs = (catalog?.groups ?? []).filter(g=>!catalog?.failures.some(f=>f.id===g.id))
+            .flatMap(g=>g.models.map(m=>({endpoint:{channel:'dsh' as const,provider:g.id,model:m.id},efforts:m.reasoning?.efforts.map(e=>e.id) ?? []})));
+          pairs.sort((a,b)=>compareDshEndpoints(category,a.endpoint,b.endpoint));
+          for (const {endpoint,efforts} of pairs) {
+            const effort=selectedModelEffort(endpoint.model,efforts,category,scenario.depth,undefined,profile,lock,undefined);
+            if (effort || !efforts.length) ranked.push({endpoint,effort,basis:'dsh'});
+          }
+          if (!ranked.length && catalog?.failures.length) throw new PreparationRefused('DSH catalog readiness unconfirmed.');
+        }
+      } catch (error) {
+        if (error instanceof LocalCandidatesUnavailable) continue;
+        if (!(error instanceof PreparationRefused)) throw error;
+        if (!ranked.length) return {blocked:error.message};
+        break;
+      }
+    }
+    const primary=ranked[0];
+    if (!primary) return {};
+    const fallback=ranked.find(c=>c.endpoint.channel===primary.endpoint.channel && owner(c.endpoint)!==owner(primary.endpoint)) ?? ranked[1];
+    return {primary,...(fallback && {fallback})};
+  }
+  return Object.fromEntries(SCENARIO_GROUPS.map(g=>[g.id,preview(g)]));
+}
+
+export function recommendScenarioRoutes(...args:Parameters<typeof scenarioPreviews>): Record<string,ScenarioRouteRule> {
+  return Object.fromEntries(Object.entries(scenarioPreviews(...args)).map(([id,{primary,fallback}]) =>
+    [id,{...(primary && {primary:primary.endpoint}),...(fallback && {fallback:fallback.endpoint})}]));
 }
 
 /** Concise write-policy summary reused across local-first guidance and reminders. */

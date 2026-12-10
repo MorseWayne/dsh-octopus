@@ -1,3 +1,4 @@
+import { BenchmarkStore } from './benchmark-store.ts';
 import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
 import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
@@ -48,7 +49,7 @@ import {
   isLocalAgentId,
   isLocalAgentWritePolicy,
   resolveCliModelInvocation,
-  selectLocalAgentTarget,
+  selectLocalAgentTarget, LocalCandidatesUnavailable,
   shouldAutoWorktree,
   type HostToolCatalogItem,
   type DelegatedApprovalPolicy,
@@ -348,6 +349,7 @@ export class LocalAgentTools {
   private readonly access: LocalAgentAccess;
   readonly adapterRegistry: AgentAdapterRegistry;
   readonly discovery: LocalAgentDiscovery;
+  readonly benchmarks: BenchmarkStore | undefined;
   readonly tracker: LocalAgentRunTracker;
   private readonly runner: LocalAgentRunner;
   private readonly worktreeBaseDir: string | undefined;
@@ -378,6 +380,7 @@ export class LocalAgentTools {
   ) {
     this.ctx = ctx;
     this.access = access;
+    this.benchmarks = dependencies?.stateDir ? new BenchmarkStore(dependencies.stateDir) : undefined;
     const shared = dependencies?.discovery?.adapterRegistry;
     if (shared && dependencies?.adapterRegistry && shared !== dependencies.adapterRegistry) {
       throw new TypeError('Discovery and execution require the same adapter registry');
@@ -1408,10 +1411,15 @@ export class LocalAgentTools {
           const known = eligible.every(s => !!s.unavailableReason);
           const details = eligible.map(s => `${s.id}: ${s.unavailableReason ?? 'probe inconclusive'}`).join('; ') || 'disabled in settings';
           const canFallback = known && !requiredOperations(constraints).length && !requestedAgent && !requestedModel && !requestedEffort && accountId === undefined;
-          throw new PreparationRefused(`No CLI task started. ${known ? 'Local unavailable' : 'Local readiness unconfirmed'} (${details}). ${canFallback ? 'Report the reason before using the configured DSH fallback.' : 'Do not switch channels.'}`);
+          const Refusal = known ? LocalCandidatesUnavailable : PreparationRefused;
+          throw new Refusal(`No CLI task started. ${known ? 'Local unavailable' : 'Local readiness unconfirmed'} (${details}). ${canFallback ? 'Report the reason before using the configured DSH fallback.' : 'Do not switch channels.'}`);
         }
       }
+      const evidence = await this.benchmarks?.snapshot();
+      runSignal.throwIfAborted();
+      assertPolicy();
       const selection = selectLocalAgentTarget(localCfg, statuses, {
+        ...(evidence && {benchmarks:[...evidence.terminal.rows,...evidence.frontier.rows]}),
         ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
         ...this.operationManifests(constraints), approvalPolicy, writeBoundary,
         constraints: requestedWorktree ? { ...constraints, writeMode: 'worktree' } : constraints,
@@ -1440,7 +1448,7 @@ export class LocalAgentTools {
         writeBoundary: route.writeBoundary, approvalPolicy: selection.agent === 'agy' ? route.approvalPolicy : 'auto' };
       return { ok: true as const, selection: result };
     } catch (error) {
-      if (error instanceof PreparationRefused) return { ok: false as const, refused: true as const, error: error.message, ...(error instanceof IncompatibleEffortProfile && {reason:'effort-profile' as const}) };
+      if (error instanceof PreparationRefused) return { ok: false as const, refused: true as const, error: error.message, ...(error instanceof IncompatibleEffortProfile && {reason:'effort-profile' as const}), ...(error instanceof LocalCandidatesUnavailable && {reason:'unavailable' as const}) };
       throw error;
     }
   }

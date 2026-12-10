@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -16,6 +18,7 @@ import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { LocalAgentDiscovery, installLocalAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { BenchmarkStore } from '../src/adapter/dsh/benchmark-store.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import { LocalAgentRunTracker, installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
@@ -365,59 +368,146 @@ test('AGY starts resolve the requested live root and create a parent only when n
 test(
   'installed DSH exact routes authorize the owner on both namespaces',
   { skip: !process.env.DSH_INSTALL_DIR },
-  async () => {
+  async (t) => {
     const require = createRequire(join(process.env.DSH_INSTALL_DIR!, 'package.json'));
-    const { HostConnectionService, ConnectionAuthentication } = require('@deepseek-ai/dsh-client-connection');
-    const ctx = new (require('@deepseek-ai/cordis').Context)();
-    let connection: InstanceType<typeof HostConnectionService>;
-    try {
-      await ctx.plugin(ConnectionAuthentication);
-      await ctx.plugin({
-        inject: ['connection.authentication'],
-        apply(scope: Context) {
-          connection = new HostConnectionService(scope, []);
-        },
-      });
-      const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
-      const tracker = new LocalAgentRunTracker();
-      await ctx.plugin({
-        apply(scope: Context) {
-          installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => []);
-          installLocalAgentRunRoutes(scope, tracker, {
-            start: async () => ({ ok: false, status: 409, error: 'fixture' }),
-            preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
-            handoff: async () => ({ ok: false, status: 409, error: 'fixture' }),
+    const connectionPackage = '@deepseek-ai/dsh-client-connection';
+    const { HostConnectionService, ConnectionAuthentication } = require(connectionPackage);
+    class WrappedConnection extends HostConnectionService {
+      get fetch() {
+        const registry = super.fetch;
+        return { register: (route: Route) => registry.register(route) };
+      }
+    }
+    const connectionModule = pathToFileURL(require.resolve(connectionPackage));
+    connectionModule.hash = 'independent-host-module';
+    const separateModule = await import(connectionModule.href);
+    assert.notEqual(separateModule.HostConnectionService.prototype, HostConnectionService.prototype);
+    const legacyStatus = '/api/team-router/local-agents/status';
+    for (const [variant, Connection] of [
+      ['direct', HostConnectionService],
+      ['wrapped', WrappedConnection],
+      ['separate module instance', separateModule.HostConnectionService],
+      ['existing exact route', HostConnectionService],
+      ['late Connection', HostConnectionService],
+    ] as const) {
+      await t.test(variant, async (t) => {
+        const ctx: Context = new (require('@deepseek-ai/cordis').Context)();
+        const dir = await mkdtemp(join(tmpdir(), 'octopus-host-routes-'));
+        t.after(async () => {
+          await ctx.fiber.dispose();
+          await rm(dir, { recursive: true, force: true });
+        });
+        let connection: InstanceType<typeof HostConnectionService>;
+        const mountConnection = async () => {
+          await ctx.plugin(ConnectionAuthentication);
+          await ctx.plugin({
+            inject: ['connection.authentication'],
+            apply(scope: Context) {
+              connection = new Connection(scope, []);
+            },
           });
-        },
-      });
-      const fetch = connection!.createSharedFetchHandler('/api').fetch;
-      for (const prefix of ['/api/octopus/', '/api/team-router/local-agents/']) {
-        for (const suffix of [
-          'status',
-          'host-tools',
-          'runs',
-          'runs/start',
-          'runs/handoff',
-          prefix.includes('octopus') ? 'routing/preview' : 'preview',
-        ]) {
-          const post = suffix.includes('start') || suffix.includes('preview') || suffix.includes('handoff');
-          const request = () =>
-            new Request(
-              'http://localhost' + prefix + suffix,
-              post ? { method: 'POST', body: suffix === 'runs/start' ? '{"prompt":"fixture"}' : suffix === 'runs/handoff' ? '{"runId":"x","targetAgent":"agy"}' : '{}' } : {},
-            );
-          assert.equal((await fetch(request(), { principal: { kind: 'guest' } })).status, 403);
-          assert.equal(
-            (await fetch(request(), connection!.browserPeer)).status,
-            suffix === 'runs/start' || suffix === 'runs/handoff' ? 409 : 200,
+        };
+        if (variant !== 'late Connection') await mountConnection();
+        if (variant === 'existing exact route') {
+          await ctx.plugin({
+            inject: ['connection'],
+            apply(scope: Context) {
+              const host = scope.get('connection');
+              host.fetch.register({
+                path: legacyStatus, methods: ['GET'], requestBody: 'buffered',
+                fetch: async () => Response.json({ existing: true }),
+              });
+            },
+          });
+        }
+        const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
+        const tracker = new LocalAgentRunTracker();
+        const benchmarks = new BenchmarkStore(dir, async () => assert.fail('GET must read only the benchmark cache'));
+        const plugin = await ctx.plugin({
+          apply(scope: Context) {
+            installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, discovery, () => [], benchmarks);
+            installLocalAgentRunRoutes(scope, tracker, {
+              start: async () => ({ ok: false, status: 409, error: 'fixture' }),
+              preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
+              handoff: async () => ({ ok: false, status: 409, error: 'fixture' }),
+              worktrees: async () => ({ ok: true, snapshot: {
+                baseDir: dir, totalCount: 0, totalBytes: 0, safeCleanCount: 0, safeCleanBytes: 0,
+                pendingCount: 0, orphanCount: 0, liveCount: 0, autoCleanDays: 7, items: [], scannedAt: 0,
+              } }),
+            });
+          },
+        });
+        if (variant === 'late Connection') {
+          assert.ok(ctx.logger.buffer.some(log => log.type === 'warn' && log.args[0].includes('waiting for the Host Connection service')));
+          await mountConnection();
+        }
+        const fetch = connection!.createSharedFetchHandler('/api').fetch;
+        const guest = connection!.createPeer({ principal: { kind: 'guest' } });
+        const request = (path: string, body?: string) =>
+          new Request('http://localhost' + path, body === undefined ? {} : { method: 'POST', body });
+        const routes: Array<[string, number, string?]> = [
+          ['/api/octopus/benchmarks', 200],
+          ['/api/octopus/benchmarks', 400, '{}'],
+        ];
+        for (const prefix of ['/api/octopus/', '/api/team-router/local-agents/']) {
+          routes.push(
+            [prefix + 'status?snapshot=1', 200],
+            [prefix + 'host-tools', 200],
+            [prefix + 'runs', 200],
+            [prefix + 'worktrees', 200],
+            [prefix + 'runs/start', 409, '{"prompt":"fixture"}'],
+            [prefix + 'runs/handoff', 409, '{"runId":"x","targetAgent":"agy"}'],
+            [prefix + (prefix.includes('octopus') ? 'routing/preview' : 'preview'), 200, '{}'],
           );
         }
-      }
-    } finally {
-      await ctx.fiber.dispose();
+        const statuses = await Promise.all(routes.map(async ([path, , body]) => [
+          path,
+          (await fetch(request(path, body), guest)).status,
+          (await fetch(request(path, body), connection!.browserPeer)).status,
+        ]));
+        assert.deepEqual(statuses, routes.map(([path, status]) => [path, 403, status]));
+        const owner = connection!.browserPeer;
+        assert.deepEqual(await (await fetch(request('/api/octopus/status?snapshot=1'), owner)).json(), { agents: [] });
+        assert.deepEqual(await (await fetch(request('/api/octopus/benchmarks'), owner)).json(), {
+          terminal: { rows: [] }, frontier: { rows: [] },
+        });
+        if (variant === 'existing exact route') {
+          assert.deepEqual(await (await fetch(request(legacyStatus), owner)).json(), { existing: true });
+          assert.ok(ctx.logger.buffer.some(log => log.type === 'warn' && log.args.length === 1 &&
+            log.args[0].includes(`could not register the Host Connection exact route ${legacyStatus}`)));
+        } else {
+          assert.deepEqual(await (await fetch(request(legacyStatus + '?snapshot=1'), owner)).json(), { agents: [] });
+        }
+        await plugin.dispose();
+        for (const path of ['/api/octopus/status', '/api/octopus/benchmarks', '/api/octopus/worktrees', '/api/octopus/runs']) {
+          assert.equal((await fetch(request(path), owner)).status, 404, path);
+        }
+        if (variant === 'existing exact route') assert.equal((await fetch(request(legacyStatus), owner)).status, 200);
+      });
     }
   },
 );
+
+test('a missing Host Fetch registry reports only a sanitized diagnostic', async (t) => {
+  const { Context } = createRequire(import.meta.url)('@deepseek-ai/cordis');
+  const ctx: Context = new Context();
+  t.after(() => ctx.fiber.dispose());
+  await ctx.plugin({
+    apply(scope: Context) {
+      scope.provide('connection', {
+        get fetch() { throw new Error('PRIVATE_HOST_DETAILS'); },
+      });
+    },
+  });
+  await ctx.plugin({
+    apply(scope: Context) {
+      installLocalAgentStatusRoute(scope, createDefaultLocalAgentsConfig, new LocalAgentDiscovery());
+    },
+  });
+  assert.deepEqual(ctx.logger.buffer.map(log => log.args), [
+    ['Octopus cannot mount discovery routes without the Host Connection exact Fetch registry.'],
+  ]);
+});
 
 test('shipped client registers native slots, navigates the global layout and retains the headless editor', async () => {
   const require = createRequire(import.meta.url);

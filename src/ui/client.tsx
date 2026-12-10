@@ -263,6 +263,7 @@ export function apply(ctx: Context): void {
           </label>)}</div>}
       </fieldset>}
       {(!view || view === 'routing') && <ScenarioRoutes t={t} editor={editor} draft={draft} catalog={catalog} disabled={disabled}
+        grants={grantSnapshot.status==='ready' && grantSnapshot.value?.enabled ? grantSnapshot.value.allowedModels : []}
         savedAgents={host.value?.routing?.localAgents}>
         <CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={indexCatalog(catalog)}
           catalogReady={catalogReady} catalogStatus={catalogError} defaultSummary={undefined} disabled={disabled} issue={state.issue}

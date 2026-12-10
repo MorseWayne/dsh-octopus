@@ -1,7 +1,7 @@
 import { operationParameters, requiredOperations, type WorkspaceRequirements } from '../../core/local-task-capabilities.ts';
 import type { LocalAgentPreviewRequest, LocalAgentPreviewSelection } from '../../core/local-agent-runs.ts';
 import type { RouteEndpoint } from '../../core/scenario-routing.ts';
-import { scenarioRule, endpointRank, selectedModelEffort, IncompatibleEffortProfile, type Difficulty } from '../../core/scenario-routing.ts';
+import { scenarioRule, compareDshEndpoints, selectedModelEffort, IncompatibleEffortProfile, type Difficulty } from '../../core/scenario-routing.ts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
@@ -29,7 +29,7 @@ type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'team_route_deleg
 export const SMART_HINT = 'For new delegations use smart_subagent with an active category. The scenario primary and fallback are checked in order. Effort follows task difficulty unless explicitly set.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
-  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'}>;
+  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
   config(): RoutingConfig; root(agent: Agent): boolean; teamLead(agent: Agent): boolean;
   teamTool(agent: Agent): ToolDefinition | undefined;
   checkTeamTask(agent: Agent, taskId: string, expectedRevision?: number): number;
@@ -728,7 +728,12 @@ export class ReviewedDispatcher {
     const targetName = team ? 'team_route_delegate' : 'subagent';
     const definition = liveTool(targetName);
     const rule = scenarioRule(initial.config.scenarioRoutes, cat.id);
-    const localTool = rule?.primary?.channel === 'local' || rule?.fallback?.channel === 'local'
+    const saved = legacyScenarioTarget(cat, initial.config);
+    // An effort alone constrains eligible models; it does not select a delegation channel.
+    const open = !oneTime?.model && !agentId && !accountId && !rule?.primary && !rule?.fallback
+      && saved?.mode !== 'explicit' && !(saved?.mode === 'inherit' && cat.bindingSource === 'category');
+    const allowOpenLocal = open && !team && !taskId && toolName === SMART_TOOL;
+    const localTool = allowOpenLocal || rule?.primary?.channel === 'local' || rule?.fallback?.channel === 'local'
       ? liveTool('local_agent_delegate') : undefined;
     const selectedParent = agent.model?.current()?.provider ?? parent.provider;
     if (!selectedParent) throw new PreparationRefused('Parent model is unknown');
@@ -797,9 +802,16 @@ export class ReviewedDispatcher {
         throw new DispatchChanged('team_task_changed', 'Read the current Team task before dispatching its changed brief');
       }
     };
-    const saved = legacyScenarioTarget(cat, initial.config);
-    type Option = RouteEndpoint & {lock?: string};
+    type Option = (RouteEndpoint & {lock?: string}) | {channel:'local'; agent?:undefined; model?:undefined; accountId?:undefined};
     const options: Option[] = [];
+    const appendAuthorized = () => {
+      const pool = this.access.grants(agent) ?? (parent.provider && parent.model ? [{provider:parent.provider,model:parent.model}] : []);
+      const eligible = pool.filter(p => !oneTime?.model || p.model === oneTime.model)
+        .map(p => ({channel:'dsh' as const,...p})).sort((a,b) => compareDshEndpoints(cat.id,a,b));
+      for (const route of eligible) {
+        if (!options.some(o => o.channel === 'dsh' && o.provider === route.provider && o.model === route.model)) options.push(route);
+      }
+    };
     if (oneTime?.provider && oneTime.model) {
       options.push({channel:'dsh', provider:oneTime.provider, model:oneTime.model});
     } else {
@@ -813,31 +825,40 @@ export class ReviewedDispatcher {
         }
       }
       // A named model can override the saved chain. Without that override only an open choice uses the allowlist.
-      if (!agentId && !accountId && (!options.length || (oneTime?.model && !options.some(o => o.model === oneTime.model)))) {
-        const pool = this.access.grants(agent) ?? (parent.provider && parent.model ? [{provider:parent.provider,model:parent.model}] : []);
-        const eligible = pool.filter(p => !oneTime?.model || p.model === oneTime.model)
-          .map(p => ({channel:'dsh' as const,...p})).sort((a,b) => endpointRank(cat.id,a)-endpointRank(cat.id,b));
-        for (const route of eligible) {
-          if (!options.some(o => o.channel === 'dsh' && o.provider === route.provider && o.model === route.model)) options.push(route);
-        }
+      if (!open && !agentId && !accountId && (!options.length || (oneTime?.model && !options.some(o => o.model === oneTime.model)))) {
+        appendAuthorized();
       }
     }
+    const channelPriority = initial.config.localAgents?.priority ?? 'dsh-first';
+    const hasOpenLocal = allowOpenLocal && localTool && isDeclared(localTool);
+    function* orderedOptions(): Generator<Option> {
+      if (hasOpenLocal && channelPriority === 'local-first') yield {channel:'local'};
+      if (open) {
+        appendAuthorized();
+        if (!options.length && hasOpenLocal && channelPriority === 'dsh-first') excluded.push('No authorized DSH candidates');
+      }
+      yield* options;
+      if (hasOpenLocal && channelPriority === 'dsh-first') yield {channel:'local'};
+    }
+    let dshUnconfirmed = false;
     const workspaceNeeds = requiredOperations(constraints);
     const excluded: string[] = [];
+    if (allowOpenLocal && !hasOpenLocal && channelPriority === 'local-first') excluded.push('Local delegation unavailable in this step');
     let selected: Explicit | undefined;
-    for (const candidate of options) {
+    for (const candidate of orderedOptions()) {
       check(null);
       const window = preparationWindow();
       try { checkChannel(candidate.channel); }
       catch (error) {
         // Keep the locally authored coverage diagnostic when there is no alternative.
-        if (error instanceof DispatchChanged || options.length === 1) throw error;
+        if (error instanceof DispatchChanged || (!hasOpenLocal && options.length === 1) || (open && candidate.channel === 'dsh' && definition && isDeclared(definition))) throw error;
         excluded.push(candidate.channel + ': execution channel unavailable');
         continue;
       }
       if (candidate.channel === 'local') {
+        if (open && dshUnconfirmed) throw new PreparationRefused('DSH readiness unconfirmed. '+excluded.join(' '));
         if (taskId || !this.access.previewLocal || !localTool || !isDeclared(localTool) || scenario.minContextTokens) {
-          excluded.push(candidate.agent + ': local execution unavailable for this task');
+          excluded.push((candidate.agent ?? 'local') + ': local execution unavailable for this task');
           continue;
         }
         if ((agentId && candidate.agent !== agentId) || (modelId && candidate.model !== modelId)) continue;
@@ -845,17 +866,19 @@ export class ReviewedDispatcher {
         let preview;
         try {
           preview = await bounded(window,this.access.previewLocal({
-            category:cat.id, ...constraints, agent:candidate.agent, model:candidate.model,
+            category:cat.id, ...constraints, ...(candidate.agent && {agent:candidate.agent,model:candidate.model}),
             ...(pinnedAccount && {accountId:pinnedAccount}),
             workload:scenario.workload,depth:scenario.depth,focus:scenario.focus,requiresImage:scenario.image,
             ...(difficulty !== undefined && {difficulty:difficulty as Difficulty}),...(effort && {effort})},window));
         } catch {
           signal.throwIfAborted();
+          if (open) throw new PreparationRefused('Local readiness unconfirmed.');
           excluded.push(candidate.agent + (window.aborted ? ': preflight timed out' : ': local catalog unavailable'));
           continue;
         }
         if (!preview.ok) {
           if (preview.reason === 'effort-profile') throw new IncompatibleEffortProfile(preview.error);
+          if (open && preview.reason !== 'unavailable') throw new PreparationRefused(preview.error);
           excluded.push(preview.error);
           continue;
         }
@@ -867,7 +890,7 @@ export class ReviewedDispatcher {
         const checkLocal = () => check(null,'local');
         checkLocal();
         return this.submitDelegation(agent,exec,signal,step,initialRoot,toolName,localTool,'local_agent_delegate',body,cat.id,
-          undefined,checkLocal,{...choice.explanation,excluded:[...excluded,...choice.explanation.excluded]});
+          undefined,checkLocal,{...choice.explanation,...(open && {priority:channelPriority}),excluded:[...excluded,...choice.explanation.excluded]});
       }
       const {provider,model} = candidate;
       if (agentId || accountId || (oneTime?.model && oneTime.model !== model)) continue;
@@ -883,9 +906,10 @@ export class ReviewedDispatcher {
         excluded.push(provider + '/' + model + ': required local execution capability unavailable');
         continue;
       }
+      const grants = this.access.grants(agent);
       let reason = 'not authorized';
       try {
-        assertAuthorizedRoute(this.access.grants(agent),parent,candidate);
+        assertAuthorizedRoute(grants,parent,candidate);
         reason = 'model catalog unavailable';
         const catalog = await bounded(window,this.ctx.llm.listModels(provider));
         reason = 'model offline';
@@ -911,6 +935,8 @@ export class ReviewedDispatcher {
         signal.throwIfAborted();
         if (error instanceof IncompatibleEffortProfile) throw error;
         if (window.aborted) reason = 'preflight timed out';
+        if (['preflight timed out','model catalog unavailable','live capabilities unavailable','model invocation unavailable'].includes(reason))
+          dshUnconfirmed = true;
         excluded.push(provider + '/' + model + ': ' + reason);
       }
     }
@@ -972,7 +998,7 @@ export class ReviewedDispatcher {
     const checkFixedFinal = () => { check(fixedProviders,'dsh'); checkFixedAuth(); checkTaskRevision(); };
     prepareSignal.throwIfAborted();
     checkFixedFinal();
-    const explanation = {category:cat.id, excluded, selected:effectiveTarget};
+    const explanation = {category:cat.id, excluded, selected:effectiveTarget, reason: open ? channelPriority + ' · authorized scenario preset' : 'configured or requested route'};
     const name = team ? 'team_route_delegate' : 'subagent';
     let body: string;
     if (team) {

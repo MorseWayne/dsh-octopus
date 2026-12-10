@@ -178,6 +178,16 @@ Switch freely between **3 delegation modes** depending on how proactive you want
   <img src="docs/images/delegation-modes.en.svg" alt="Comparison of three delegation modes: Passive, Specialist-first, Orchestrator" width="100%" />
 </p>
 
+### Benchmark board and open routing
+
+In **Dispatch Center → Scenario routing**, refresh either official source manually. Each Terminal-Bench refresh resolves the current commit and reads its submission tree at that revision. The board selects leaderboard `4-1-0` from the file contents and reports submissions skipped for an unattributable agent or model. FrontierCode uses the weighted main score for each harness, model and effort on 132 tasks. Terminal-Bench costs cover the entire evaluation. FrontierCode costs are per task. [Terminal-Bench submissions](https://github.com/harbor-framework/terminal-bench/tree/main/leaderboard/submissions) · [FrontierCode data](https://cognition.com/data/frontier-code-2.0/data.json)
+
+The host stores validated summaries and source URLs under `<stateDir>/benchmarks/`, one atomic snapshot per source. Opening the board or dispatching a task reads the cache. A failed refresh shows its error and retains the last successful snapshot, including after restart. First use starts empty. Manual imports share concurrent requests for the same source, allow up to eight concurrent submissions and time out after two minutes.
+
+**When no model is specified** uses the saved local-first or DSH-first preference for open choices. Explicit routes and Team task ownership retain their existing dispatch boundaries. A channel change requires a confirmed pre-start exclusion. Account quota, supported effort, task capabilities and declared tools are checked at dispatch. The board previews a routine text task with the current effort policy and known grants. Filling the table edits the draft.
+
+FrontierCode informs repository implementation work in the development group. Terminal-Bench informs terminal work in development and debugging. Review, architecture, visual and writing tasks use scenario presets. A score can move a candidate only among consecutive eligible combinations with matching suite, agent, model and actual effort. The leader must exceed every comparator by more than two percentage points and, where reported, the sum of their confidence half-widths. Missing or ambiguous measurements retain preset order. Capability Atlas and Artificial Analysis remain model-level references.
+
 ---
 
 ## 🛠️ Development &amp; References

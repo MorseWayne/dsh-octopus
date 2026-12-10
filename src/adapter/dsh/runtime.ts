@@ -577,6 +577,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),
     router.localAgents.discovery,
     () => router.localAgents.listShareableHostTools(),
+    router.localAgents.benchmarks,
   );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {

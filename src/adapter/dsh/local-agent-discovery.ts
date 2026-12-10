@@ -1,7 +1,8 @@
+import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { OCTOPUS_STATUS_PATH, OCTOPUS_HOST_TOOLS_PATH, LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
   localDiscoveryKey, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
-import { hostPackageSources } from './reviewed-coverage.ts';
+import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { resolveAdapterRegistry, AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 export { candidateBinaryPaths, envForLocalAgent, envWithBinaryDir, resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -179,39 +180,36 @@ export function localAgentHostToolsRoute(
   };
 }
 
-type ExactOwnerConnection = { fetch: { register(route: ReturnType<typeof localAgentStatusRoute>): () => Promise<void> } };
-
-function verifiedOwnerConnection(ctx: Context, value: unknown): ExactOwnerConnection | undefined {
-  if (!value || typeof value !== 'object') return undefined;
-  const sources = hostPackageSources(ctx);
-  const pkg = '@deepseek-ai/dsh-client-connection';
-  for (const req of sources) try {
-    if (req(`${pkg}/package.json`).version !== '0.2.3-alpha.4') continue;
-    const { API_PATH, HostConnectionService } = req(pkg);
-    if (API_PATH === '/api' && HostConnectionService?.prototype === Object.getPrototypeOf(value)
-      && !['fetch', 'createSharedFetchHandler', 'admit'].some(key => Object.hasOwn(value, key))) {
-      return value as ExactOwnerConnection;
-    }
-  } catch { /* Optional owner route unavailable on older or mock hosts. */ }
-  return undefined;
-}
-
 export function installLocalAgentStatusRoute(
   ctx: Context,
   getConfig: () => LocalAgentsConfig,
   discovery: LocalAgentDiscovery,
   listHostTools?: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>,
+  benchmarks?: BenchmarkStore,
 ): void {
+  if (!ctx.get('connection', false)) {
+    ctx.logger.warn('Octopus discovery routes are waiting for the Host Connection service.');
+  }
   ctx.inject(['connection'], child => {
-    const connection = verifiedOwnerConnection(child, child.get('connection'));
-    if (!connection) return;
-    const register = (route: ReturnType<typeof localAgentStatusRoute>, alias: string) => {
-      for (const path of [route.path, '/' + alias]) {
-        const dispose = connection.fetch.register({ ...route, path });
-        child.effect(() => () => { void dispose(); }, 'teamRouter.localAgentDiscoveryRoute');
-      }
-    };
-    register(localAgentStatusRoute(getConfig, discovery), OCTOPUS_STATUS_PATH);
-    if (listHostTools) register(localAgentHostToolsRoute(listHostTools), OCTOPUS_HOST_TOOLS_PATH);
+    let registry: ReturnType<typeof localAgentFetchRegistry>;
+    try { registry = localAgentFetchRegistry(child); }
+    catch { /* Report the unavailable registry without logging host internals. */ }
+    if (!registry) {
+      child.logger.warn('Octopus cannot mount discovery routes without the Host Connection exact Fetch registry.');
+      return;
+    }
+    const status = localAgentStatusRoute(getConfig, discovery);
+    const routes: LocalAgentFetchRoute[] = [
+      status, { ...status, path: '/' + OCTOPUS_STATUS_PATH },
+    ];
+    if (benchmarks) routes.push(benchmarkRoute(benchmarks));
+    if (listHostTools) {
+      const tools = localAgentHostToolsRoute(listHostTools);
+      routes.push(tools, { ...tools, path: '/' + OCTOPUS_HOST_TOOLS_PATH });
+    }
+    for (const route of routes) {
+      try { registry.register(route); }
+      catch { child.logger.warn(`Octopus could not register the Host Connection exact route ${route.path}.`); }
+    }
   });
 }
