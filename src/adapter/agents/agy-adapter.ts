@@ -91,6 +91,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
   });
   return {
     response: outcome.response,
+    ...(outcome.policyDenials ? { policyDenials: outcome.policyDenials } : {}),
     durationMs: outcome.durationMs,
     ...(outcome.threadId ? { threadId: outcome.threadId } : {}),
     ...(outcome.usage ? { usage: outcome.usage } : {}),
@@ -238,7 +239,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         ? await delegation.runWorktree({ ...childRequest, inWorktree: request.inWorktree === true }, opts)
         : await delegation.runReadOnly(childRequest, opts);
       events.finishText();
-      return { response: receipt.text, durationMs: Date.now() - start, threadId: receipt.acpSessionId,
+      return { response: receipt.text, ...(receipt.policyDenials ? { policyDenials: receipt.policyDenials } : {}), durationMs: Date.now() - start, threadId: receipt.acpSessionId,
         ...(receipt.resumedVia ? { resumedVia: receipt.resumedVia } : {}),
         continuationMode: request.resumeThreadId ? 'resumed_thread' : 'new_thread',
         ...(receipt.usage ? { usage: { ...receipt.usage } } : {}) };

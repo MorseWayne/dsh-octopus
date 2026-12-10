@@ -1,4 +1,6 @@
 import type { WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
+import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
+export type { LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
 import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
@@ -81,6 +83,7 @@ export interface LocalAgentPreviewRequest extends WorkspaceRequirements {
 }
 
 export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
+  requireTaskReport?: boolean;
   prompt: string;
   description?: string;
   cwd?: string;
@@ -310,9 +313,13 @@ export interface LocalAgentRunReviewInfo {
 }
 
 export interface LocalAgentRunSnapshot {
+  receipt?: LocalTurnReceipt;
+  taskReport?: LocalTaskReport;
+  requireTaskReport?: boolean;
   evidence?: LocalAgentRunEvidence;
   runId: string;
   callId?: string;
+  turnCallId?: string;
   jobId?: string;
   sessionId?: string;
   background: boolean;
@@ -352,6 +359,7 @@ export interface LocalAgentRunSnapshot {
   continuationMode?: 'new_thread' | 'resumed_thread' | 'restarted_with_history';
   fastApplied?: boolean;
   canCancel: boolean;
+  cancelRequested?: boolean;
   canResume?: boolean;
 }
 

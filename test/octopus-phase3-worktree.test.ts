@@ -94,6 +94,9 @@ test('named accounts resume in their managed worktree with per-turn approval and
   for (const [id, model, method] of [['acct-a', 'claude-opus', 'load'], ['acct-b', 'gemini-pro', 'resume']] as const) {
     const first = await invoke('first', { account_id: id, model, worktree: true });
     assert.equal(first.response, 'allowed,denied,denied,denied,allowed,denied,denied,allowed,denied,denied');
+    assert.equal(first.receipt?.delivery, 'missing', 'worktree changes and worker text cannot substitute for the required task report');
+    assert.equal(first.receipt?.policyDenials, 7);
+    assert.equal(first.receipt?.acceptance, 'incomplete');
     const evidence = { accountId: id, threadId: first.threadId, writeBoundary: 'worktree', approvalPolicy: 'auto',
       continuationMode: 'new_thread', changedFiles: ['one'] };
     assert.deepEqual(first.evidence, evidence);
@@ -111,6 +114,27 @@ test('named accounts resume in their managed worktree with per-turn approval and
       assert.deepEqual(runtime.localAgents.tracker.get(first.runId)?.evidence, next.evidence);
       const retained = await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: i + 2 });
       assert.deepEqual(retained.evidence, next.evidence);
+    }
+    if (method === 'load') {
+      for (const [mode, source] of [['empty', 'host_policy'], ['intro', 'host_policy'], ['rpc', 'upstream'], ['cancel', 'peer_cancel']]) {
+        await assert.rejects(invoke('next', { ...resume, prompt: 'receipt-case ' + mode }), (err: Error) => {
+          const terminal = JSON.parse(err.message);
+          assert.equal(terminal.status, source === 'peer_cancel' ? 'killed' : 'failed');
+          assert.deepEqual(terminal.receipt, { source, delivery: 'missing', acceptance: 'incomplete',
+            sideEffects: 'unknown', policyDenials: 1 });
+          assert.deepEqual(runtime.localAgents.tracker.turnResult(first.runId, terminal.turn)?.receipt, terminal.receipt);
+          return true;
+        });
+      }
+      const valid = await invoke('next', { ...resume, prompt: 'receipt-case valid' });
+      const report = await invoke('next', { ...resume, prompt: 'receipt-case report' });
+      assert.equal(report.receipt?.delivery, 'report');
+      assert.equal(report.receipt?.acceptance, 'pending_review');
+      assert.equal(report.receipt?.policyDenials, 1);
+      assert.deepEqual(report.taskReport?.evidence, ['Read one: first']);
+      assert.equal(valid.response, 'Two files match.');
+      assert.equal(valid.receipt?.policyDenials, 1);
+      assert.equal(valid.receipt?.acceptance, 'incomplete', 'answer after denial is available but this write task requires a report');
     }
     if (method === 'resume') {
       writeFileSync(join(first.worktree.path, 'load-only'), '');

@@ -1,9 +1,13 @@
+import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export interface LocalAgentTurnResult {
+  receipt?: LocalTurnReceipt;
+  taskReport?: LocalTaskReport;
+  callId?: string;
   evidence?: LocalAgentRunEvidence;
   runId: string;
   turn: number;
@@ -16,7 +20,7 @@ export interface LocalAgentTurnResult {
 }
 
 // The run index contains only these small references, never raw CLI output.
-export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'persistenceWarning'>;
+export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'receipt' | 'callId' | 'persistenceWarning'>;
 const MAX_RETAINED_TURNS = 32;
 
 export function writePrivateJson(path: string, data: unknown): void {
@@ -54,7 +58,7 @@ export class LocalAgentTurnHistory {
         if (!ref || !Number.isSafeInteger(ref.turn) || ref.turn < 1 ||
             (ref.status !== 'completed' && ref.status !== 'failed' && ref.status !== 'killed')) continue;
         this.refs.set(ref.turn, {
-          turn: ref.turn, status: ref.status,
+          turn: ref.turn, status: ref.status, ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
           ...(typeof ref.persistenceWarning === 'string' ? { persistenceWarning: ref.persistenceWarning } : {}),
         });
       }
@@ -69,7 +73,7 @@ export class LocalAgentTurnHistory {
     if (!this.dir) return undefined;
     try {
       const result = this.readFile(turn);
-      this.remember({ turn, status: result.status });
+      this.remember({ turn, status: result.status, ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) });
       return result;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(persistenceWarning('Cannot recover the turn result', err));
@@ -83,6 +87,9 @@ export class LocalAgentTurnHistory {
         (data.response !== undefined && typeof data.response !== 'string') ||
         (data.error !== undefined && typeof data.error !== 'string')) throw new Error('Invalid turn result');
     return { runId: this.runId, turn, status: data.status,
+      ...(data.callId ? { callId: data.callId } : {}),
+      ...(data.taskReport ? { taskReport: data.taskReport } : {}),
+      ...(data.receipt ? { receipt: data.receipt } : {}),
       ...(data.evidence ? { evidence: data.evidence } : {}),
       ...(typeof data.routeSummary === 'string' ? { routeSummary: data.routeSummary } : {}),
       ...(typeof data.accountId === 'string' ? { accountId: data.accountId } : {}),
@@ -91,7 +98,7 @@ export class LocalAgentTurnHistory {
 
   save(result: LocalAgentTurnResult): LocalAgentTurnResult {
     const { turn, status } = result;
-    const ref: TurnReference = { turn, status };
+    const ref: TurnReference = { turn, status, ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
       try {
         writePrivateJson(join(this.dir, `${turn}.json`), result);
@@ -103,7 +110,7 @@ export class LocalAgentTurnHistory {
     const saved = { ...result, ...ref };
     if (!this.dir || ref.persistenceWarning) this.volatile.set(turn, saved);
     this.remember(ref);
-    return { ...saved };
+    return structuredClone(saved);
   }
 
   private remember(ref: TurnReference): void {
@@ -121,15 +128,15 @@ export class LocalAgentTurnHistory {
     const ref = this.refs.get(turn);
     if (!ref) return undefined;
     const inMemory = this.volatile.get(turn) ?? (this.cached?.turn === turn ? this.cached : undefined);
-    if (inMemory) return { ...inMemory };
-    const metadata = { runId: this.runId, ...ref };
+    if (inMemory) return structuredClone(inMemory);
+    const metadata = { runId: this.runId, ...structuredClone(ref) };
     // A previous process could not persist this result; do not substitute UI text.
     if (!this.dir || ref.persistenceWarning) return metadata;
     try {
       const data = this.readFile(turn);
       if (data.status !== ref.status) throw new Error('Turn status does not match index');
       this.cached = data;
-      return { ...this.cached };
+      return structuredClone(this.cached);
     } catch (err) {
       return { ...metadata, persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };
     }

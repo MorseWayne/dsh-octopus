@@ -1,3 +1,4 @@
+import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { z } from 'zod';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import { randomUUID } from 'node:crypto';
@@ -78,6 +79,7 @@ interface PersistedRunsEnvelope {
 }
 
 export interface StartTrackedRunInput {
+  requireTaskReport?: boolean;
   sessionId?: string;
   callId?: string;
   background: boolean;
@@ -105,6 +107,7 @@ export interface LocalAgentTrackerChange {
 }
 
 export interface LocalAgentResumeOptions {
+  requireTaskReport?: boolean;
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
   constraints?: TaskConstraints;
@@ -122,6 +125,7 @@ export interface LocalAgentQueueRequest {
 }
 
 export interface LocalAgentHandoffRequest {
+  requireTaskReport?: boolean;
   accountId?: string;
   targetAgent: LocalAgentId;
   model?: string;
@@ -302,12 +306,24 @@ export class LocalAgentRunTracker {
         const wasLive = isLocalAgentRunLive(item.phase);
         const history = new LocalAgentTurnHistory(item.runId, this.storagePath,
           parsed.version === 2 ? parsed.turnIndex?.[item.runId] : undefined);
-        const committed = wasLive && parsed.version === 2 ? history.recoverCommitted(item.turns ?? 1) : undefined;
+        const cancelled = wasLive && item.cancelRequested === true;
+        const archived = wasLive && parsed.version === 2 ? history.recoverCommitted(item.turns ?? 1) : undefined;
+        const committed = cancelled && !(archived?.status === 'killed' && archived.receipt?.source === 'host_cancel')
+          ? undefined : archived;
         const phase = committed?.status ?? (wasLive ? 'killed' : item.phase);
-        const restartDetail = committed ? `Recovered ${committed.status} turn after restart` : 'Interrupted by DSH restart';
+        const restartDetail = committed ? `Recovered ${committed.status} turn after restart`
+          : cancelled ? 'Cancellation requested before DSH restart' : 'Interrupted by DSH restart';
+        const receipt: LocalTurnReceipt | undefined = wasLive
+          ? committed ? committed.receipt : { source: cancelled ? 'host_cancel' : 'host_restart', delivery: 'missing',
+            acceptance: item.requireTaskReport ? 'incomplete' : 'not_requested', sideEffects: 'unknown' }
+          : item.receipt;
         if (wasLive) {
           reconciledAny = true;
-          if (!committed) history.save({ runId: item.runId, turn: item.turns ?? 1, status: 'killed', error: restartDetail });
+          if (!committed) history.save({
+            runId: item.runId, turn: item.turns ?? 1, status: 'killed', error: restartDetail,
+            ...(item.turnCallId ? { callId: item.turnCallId } : {}), ...(receipt ? { receipt } : {}),
+            ...(item.evidence ? { evidence: item.evidence } : {}),
+          });
           settleTranscriptItems(transcript, committed?.status ?? 'killed');
           transcript.push({
             id: `phase-restart-${now}`,
@@ -320,6 +336,8 @@ export class LocalAgentRunTracker {
         const nextSeq = events.reduce((max, e) => Math.max(max, typeof e.seq === 'number' ? e.seq + 1 : 1), 1);
         const snapshot: LocalAgentRunSnapshot = {
           ...item,
+          ...(receipt ? { receipt } : {}),
+          ...(wasLive && item.queuedPrompts?.length ? { queuePaused: true } : {}),
           phase,
           ...(wasLive ? {
             phaseDetail: restartDetail,
@@ -335,10 +353,14 @@ export class LocalAgentRunTracker {
             ...(item.worktree ? { worktree: item.worktree } : {}),
           }),
         };
+        delete snapshot.cancelRequested;
         delete snapshot.transcript;
         delete snapshot.prompt;
         delete snapshot.response;
         if (wasLive) delete snapshot.responsePreview;
+        if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
+        if (committed?.evidence) snapshot.evidence = committed.evidence;
+        if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
         this.records.set(item.runId, {
@@ -367,6 +389,7 @@ export class LocalAgentRunTracker {
       ...(input.callId ? { callId: input.callId } : {}),
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       background: input.background,
+      ...(input.requireTaskReport ? { requireTaskReport: true } : {}),
       category: input.category,
       description: truncateRunText(input.description, 200),
       ...(input.agent ? { agent: input.agent } : {}),
@@ -429,8 +452,8 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId,
-  }: { recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+    recreated, queuedItemId, callId, requireTaskReport,
+  }: { callId?: string | undefined; requireTaskReport?: boolean | undefined; recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
@@ -458,6 +481,12 @@ export class LocalAgentRunTracker {
         title: 'Recreated the isolated worktree after empty cleanup', detail: recreated.path,
       });
     }
+    delete rec.snapshot.receipt;
+    delete rec.snapshot.taskReport;
+    if (requireTaskReport) rec.snapshot.requireTaskReport = true;
+    else delete rec.snapshot.requireTaskReport;
+    if (callId) rec.snapshot.turnCallId = callId;
+    else delete rec.snapshot.turnCallId;
     rec.snapshot.turns = nextTurn;
     rec.snapshot.phase = 'running';
     rec.snapshot.phaseDetail = `Resuming session (turn ${nextTurn})…`;
@@ -512,7 +541,7 @@ export class LocalAgentRunTracker {
     runId: string,
     patch: Partial<Pick<
       LocalAgentRunSnapshot,
-      'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
+      'requireTaskReport' | 'evidence' | 'accountId' | 'routeSummary' | 'background' | 'jobId' | 'agent' | 'agentLabel' | 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'selectionMode' | 'cwd' | 'readOnly' | 'threadId' | 'usage' | 'continuationMode' | 'fastApplied'
     >> & { review?: LocalAgentRunReviewInfo; worktree?: LocalAgentWorktreeInfo },
   ): void {
     const rec = this.records.get(runId);
@@ -670,6 +699,8 @@ export class LocalAgentRunTracker {
     runId: string,
     outcome: {
       phase: 'completed' | 'failed' | 'killed';
+      source?: LocalTurnReceipt['source'];
+      policyDenials?: number;
       phaseDetail?: string;
       durationMs?: number;
       threadId?: string;
@@ -684,6 +715,19 @@ export class LocalAgentRunTracker {
     const turn = rec.snapshot.turns ?? 1;
     if (expectedTurn !== undefined && expectedTurn !== turn) return undefined;
     const now = Date.now();
+    if (rec.cancelling && outcome.source !== 'host_cancel') {
+      outcome = { phase: 'killed', source: 'host_cancel', error: 'Cancelled by owner' };
+    }
+    delete rec.snapshot.cancelRequested;
+    const required = rec.snapshot.requireTaskReport === true;
+    const { receipt, taskReport }: { receipt: LocalTurnReceipt; taskReport?: LocalTaskReport } = outcome.phase === 'completed'
+      ? assessLocalDelivery(runId, turn, required, outcome.response ?? '',
+        rec.snapshot.evidence?.changedFilesTruncated ? undefined : rec.snapshot.evidence?.changedFiles)
+      : { receipt: { source: outcome.source ?? (outcome.phase === 'killed' ? 'host_cancel' : 'host'), delivery: 'missing',
+        acceptance: required ? 'incomplete' : 'not_requested', sideEffects: 'unknown' } };
+    if (taskReport) rec.snapshot.taskReport = taskReport;
+    if (outcome.policyDenials) receipt.policyDenials = outcome.policyDenials;
+    rec.snapshot.receipt = receipt;
     rec.snapshot.phase = outcome.phase;
     rec.snapshot.finishedAt = now;
     rec.snapshot.updatedAt = now;
@@ -744,7 +788,8 @@ export class LocalAgentRunTracker {
     }
 
     const saved = rec.history.save({
-      runId, turn, status: outcome.phase,
+      runId, turn, status: outcome.phase, receipt, ...(taskReport ? { taskReport } : {}),
+      ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
       ...(rec.snapshot.routeSummary ? { routeSummary: rec.snapshot.routeSummary } : {}),
       ...(rec.snapshot.accountId ? { accountId: rec.snapshot.accountId } : {}),
@@ -766,9 +811,24 @@ export class LocalAgentRunTracker {
     return this.withIndexWarning(saved);
   }
 
+  isLiveTurn(runId: string, turn: number): boolean {
+    const run = this.records.get(runId)?.snapshot;
+    return !!run && (run.turns ?? 1) === turn && isLocalAgentRunLive(run.phase);
+  }
+
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {
     const result = this.records.get(runId)?.history.get(turn);
     return result && this.withIndexWarning(result);
+  }
+
+  admittedCall(sessionId: string, callId: string): { runId: string; turn: number } | undefined {
+    for (const { snapshot, history } of this.records.values()) {
+      if (snapshot.sessionId !== sessionId) continue;
+      if (snapshot.callId === callId) return { runId: snapshot.runId, turn: 1 };
+      if (snapshot.turnCallId === callId) return { runId: snapshot.runId, turn: snapshot.turns ?? 1 };
+      const prior = history.index().find(ref => ref.callId === callId);
+      if (prior) return { runId: snapshot.runId, turn: prior.turn };
+    }
   }
 
   enqueuePrompt(
@@ -883,6 +943,8 @@ export class LocalAgentRunTracker {
     if (!cancelThisTurn) return 'already-finished';
     if (rec.cancelling) return 'requested';
     rec.cancelling = true;
+    rec.snapshot.cancelRequested = true;
+    this.schedulePersist(true);
     const now = Date.now();
     this.appendEvent(runId, 'phase', `Stopping (${reason})`);
     this.upsertTranscript(runId, {
@@ -964,9 +1026,11 @@ export class LocalAgentRunTracker {
 }
 
 function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgentRunSnapshot {
-  const snapshot = rec.snapshot;
+  const { taskReport, ...snapshot } = rec.snapshot;
   return {
     ...snapshot,
+    ...(includeDetail && taskReport ? { taskReport: structuredClone(taskReport) } : {}),
+    ...(snapshot.receipt ? { receipt: structuredClone(snapshot.receipt) } : {}),
     ...(snapshot.evidence ? { evidence: deepCloneJson(snapshot.evidence) } : {}),
     ...(snapshot.review ? { review: deepCloneJson(snapshot.review) } : {}),
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
@@ -1175,7 +1239,7 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown; accountId?: unknown; approval_policy?: unknown };
+        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown; accountId?: unknown; requireTaskReport?: unknown; approval_policy?: unknown };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
@@ -1188,11 +1252,14 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const accountId = body.accountId;
         if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim()))
           return Response.json({ ok: false, error: 'invalid_account_id' }, { status: 400 });
+        if (body.requireTaskReport !== undefined && typeof body.requireTaskReport !== 'boolean')
+          return Response.json({ ok: false, error: 'invalid_report_requirement' }, { status: 400, headers: noStore });
         if (Object.hasOwn(body, 'constraints')) return Response.json({ ok: false, error: 'Pass workspace requirements as top-level fields.' }, { status: 400, headers: noStore });
         const requirements = workspaceRequirementSchema.safeParse(body);
         if (!requirements.success) return Response.json({ ok: false, error: 'invalid_workspace_requirements' }, { status: 400, headers: noStore });
         const hasRequirements = Object.keys(requirements.data).length > 0;
-        const options = (model || effort || approvalPolicy || accountId || hasRequirements) ? {
+        const options = (model || effort || approvalPolicy || accountId || hasRequirements || body.requireTaskReport) ? {
+          ...(body.requireTaskReport ? { requireTaskReport: true } : {}),
           ...(hasRequirements ? { constraints: requirements.data } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           ...(approvalPolicy ? { approvalPolicy } : {}), ...(accountId ? { accountId } : {}) } : undefined;
         const result = await actions.resume(runId, prompt, options);
@@ -1271,6 +1338,7 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
           effort?: unknown;
           prompt?: unknown;
           shareWorktree?: unknown;
+          requireTaskReport?: unknown;
           approvalPolicy?: unknown;
         };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
@@ -1282,6 +1350,8 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
         const prompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined;
         const shareWorktree = body?.shareWorktree === true;
+        if (body.requireTaskReport !== undefined && typeof body.requireTaskReport !== 'boolean')
+          return Response.json({ ok: false, error: 'invalid_report_requirement' }, { status: 400 });
         if (body.approvalPolicy !== undefined && !isDelegatedApprovalPolicy(body.approvalPolicy))
           return Response.json({ ok: false, error: 'invalid_approval_policy' }, { status: 400, headers: noStore });
         if (body.accountId !== undefined && (typeof body.accountId !== 'string' || !body.accountId.trim()))
@@ -1289,6 +1359,7 @@ export function localAgentHandoffRoute(actions: LocalAgentRouteActions) {
         const result = await actions.handoff(runId, {
           targetAgent: body.targetAgent,
           ...(body.accountId ? { accountId: body.accountId } : {}),
+          ...(body.requireTaskReport ? { requireTaskReport: true } : {}),
           ...(body.approvalPolicy ? { approvalPolicy: body.approvalPolicy } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
@@ -1578,7 +1649,7 @@ const previewSchema = z.strictObject({
   refresh: z.boolean().optional(), requiresStrictReadOnly: z.boolean().optional(), requiresResume: z.boolean().optional(),
   requiresImage: z.boolean().optional(), requiresMcpBridge: z.boolean().optional(),
 });
-const startSchema = previewSchema.extend({ prompt: z.string().trim().min(1).max(200000), description: optionalText,
+const startSchema = previewSchema.extend({ requireTaskReport: z.boolean().optional(), prompt: z.string().trim().min(1).max(200000), description: optionalText,
   sessionId: optionalText, cwd: optionalText });
 
 export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions) {

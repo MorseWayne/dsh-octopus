@@ -1,3 +1,5 @@
+import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../core/local-turn-receipt.ts';
+import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
 import { spawn } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
@@ -36,6 +38,7 @@ export interface AgyAcpTurnRequest {
 }
 
 export interface AgyAcpTurnResult {
+  policyDenials?: number;
   response: string;
   durationMs: number;
   threadId?: string;
@@ -203,7 +206,8 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
   let sequence = 0;
   let response = '';
   let denied = 0;
-  let textAfterDenial = false;
+  let denialOffset = 0;
+  let terminalDenialsOnly = true;
   const recentDenials: string[] = [];
   let usage: Dict | undefined;
 
@@ -232,7 +236,6 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
         if (!text) return;
         if (kind === 'message') {
           response += text;
-          if (denied && text.trim()) textAfterDenial = true;
           if (response.length > 8 * 1024 * 1024) throw new Error('AGY ACP response exceeds size limit');
         }
         if (block?.kind !== kind) finishText();
@@ -275,22 +278,24 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
       }
     }
   }
-  return { update, finishText, active, get response() { return response; }, get usage() { return usage; },
-    noteDenial(n: number, family: ReturnType<typeof terminalFamily>, reason: NonNullable<TerminalReply['denied']>) {
-      ++denied; textAfterDenial = false;
+  return { update, finishText, active, get response() { return response.slice(denialOffset); }, get policyDenials() { return denied; }, get usage() { return usage; },
+    noteDenial(n: number, family: ReturnType<typeof terminalFamily> | 'tool', reason: NonNullable<TerminalReply['denied']> | 'permission policy') {
+      ++denied;
+      denialOffset = response.length;
+      if (family === 'tool') terminalDenialsOnly = false;
       const detail = `#${n} (${family}): ${reason}`;
       recentDenials.push(detail);
       if (recentDenials.length > 4) recentDenials.shift();
-      emit({ kind: 'status', id: prefix + 'terminal-denial', at: Date.now(), title: 'Team Router denied an AGY terminal request', detail, tone: 'warning' });
+      emit({ kind: 'status', id: prefix + 'terminal-denial', at: Date.now(), title: 'Team Router denied an AGY tool request', detail, tone: 'warning' });
     },
     failureReceipt() {
-      if (!denied || textAfterDenial) return;
+      if (!denied || hasPostDenialAnswer(response.slice(denialOffset))) return;
       let completed = 0, failed = 0;
       for (const tool of tools.values()) {
         if (tool.status === 'completed') ++completed;
         if (tool.status === 'failed') ++failed;
       }
-      return `Team Router denied ${denied} AGY terminal request(s); ${denied > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent AGY answer. ACP tool statuses observed: ${completed} completed, ${failed} failed, ${active.size} unfinished. File changes or other side effects not verified. No automatic retry.`;
+      return `Team Router denied ${denied} AGY ${terminalDenialsOnly ? 'terminal' : 'tool'} request(s); ${denied > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent AGY answer. ACP tool statuses observed: ${completed} completed, ${failed} failed, ${active.size} unfinished. File changes or other side effects not verified. No automatic retry.`;
     },
     init(sid: string) {
       emit({ kind: 'status', id: prefix + 'agy-init', at: Date.now(), title: 'AGY ACP session initialized', detail: `session: ${sid}`, tone: 'info' }, sid);
@@ -390,7 +395,12 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
               send({ id: frame.id, result: reply.decision });
               if (reply.denied) events.noteDenial(n, family, reply.denied);
             }).catch(() => fail(new Error('AGY terminal permission handling failed')));
-          } else send({ id: frame.id, result: own && prompting ? evaluateAgyPermissionRequest(params, request) : cancelled() });
+          } else {
+            const decision = own && prompting ? evaluateAgyPermissionRequest(params, request) : cancelled();
+            if (own && prompting && permissionWasDenied(decision.outcome, records(params.options)))
+              events.noteDenial(++permissionSequence, 'tool', 'permission policy');
+            send({ id: frame.id, result: decision });
+          }
         } else send({ id: frame.id, error: { code: -32601, message: 'Method not found' } });
       } else if (own && prompting && frame.method === 'session/update') events.update(record(params.update));
     } else if (typeof frame.id === 'number') {
@@ -470,17 +480,21 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     const stopReason = string(result.stopReason);
     terminalEnd = ['end_turn', 'cancelled', 'error', 'failed', 'max_tokens', 'max_turn_requests'].includes(stopReason)
       ? `ACP stop reason: ${stopReason}.` : 'ACP returned a prompt result.';
-    if (stopReason === 'cancelled') throw new Error('AGY ACP prompt cancelled');
-    if (stopReason === 'error' || stopReason === 'failed') {
-      throw new Error(`AGY ACP prompt failed (stopReason: ${stopReason})`);
+    if (stopReason === 'cancelled' || stopReason === 'aborted')
+      throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', events.policyDenials);
+    if (stopReason === 'error' || stopReason === 'failed' || stopReason === 'refusal') {
+      throw new LocalTurnFailure('upstream', `AGY ACP prompt failed (stopReason: ${stopReason})`, events.policyDenials);
     }
     events.finishText();
-    if (events.failureReceipt()) throw new Error('AGY did not answer after a terminal denial');
+    if (isAgyProviderFailureNotice(events.response))
+      throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', events.policyDenials);
+    const denial = events.failureReceipt();
+    if (denial) throw new LocalTurnFailure('host_policy', denial, events.policyDenials);
     if (!events.response.trim()) {
-      throw new Error(`AGY ACP completed without a text response${stopReason ? ` (stopReason: ${stopReason})` : ''}`);
+      throw new LocalTurnFailure('worker', `AGY ACP completed without a text response${stopReason ? ` (stopReason: ${stopReason})` : ''}`);
     }
     const usage = result.usage ?? events.usage;
-    return { threadId: sessionId, durationMs: Date.now() - started, response: events.response, continuationMode: mode,
+    return { threadId: sessionId, durationMs: Date.now() - started, response: events.response, ...(events.policyDenials ? { policyDenials: events.policyDenials } : {}), continuationMode: mode,
       ...(usage ? { usage: record(usage) } : {}), ...(systemDelivery ? { systemDelivery } : {}) };
   }
   function signalGroup(signal: NodeJS.Signals | 0) {
@@ -497,7 +511,10 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     return await Promise.race([turn(), stopped]);
   } catch (err) {
     const receipt = events.failureReceipt();
-    if (receipt && !request.signal.aborted) throw new Error(`${receipt} ${err instanceof RpcError ? 'ACP returned a prompt error.' : terminalEnd}`);
+    if (request.signal.aborted || err instanceof LocalTurnFailure) throw err;
+    if (err instanceof RpcError) throw new LocalTurnFailure('upstream',
+      receipt ? `ACP returned a prompt error. ${receipt}` : err.message, events.policyDenials);
+    if (receipt) throw new LocalTurnFailure('host', `${terminalEnd} ${receipt}`, events.policyDenials);
     throw err;
   } finally {
     closing = true;

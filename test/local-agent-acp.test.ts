@@ -79,11 +79,11 @@ test('workspace writes check all targets including missing leaves and symlink an
 // Node executes the fixture named "acp" in cwd, so argv exercises the real launch path.
 const server = `
 const { createInterface } = require('node:readline');
-const { appendFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, writeFileSync, writeSync, createReadStream } = require('node:fs');
 const mode = process.argv[2];
 const sessionId = mode === 'resume' || mode === 'load' ? 'old' : 'new';
 const log = data => appendFileSync('frames', JSON.stringify(data) + '\\n');
-const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
+const send = data => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...data }) + '\\n');
 const update = (sessionUpdate, fields, sid = sessionId) => send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate, ...fields } } });
 const text = text => ({ content: { type: 'text', text } });
 const configOptions = [{id:'model', currentValue:'other', options:[{groupId:'g', options:[{value:'gemini'}]}]},
@@ -94,7 +94,7 @@ if (mode === 'stubborn') {
   process.on('SIGTERM', () => log({signal:'SIGTERM'}));
   setInterval(() => {}, 1000);
 }
-createInterface({ input: process.stdin }).on('line', line => {
+createInterface({ input: createReadStream(null, { fd: 0, autoClose: false }) }).on('line', line => {
   const frame = JSON.parse(line);
   log(frame);
   const { id, method, params } = frame;
@@ -119,7 +119,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       update('agent_thought_chunk', text('thinking'));
       update('tool_call', {toolCallId:'1', name:'run_command', rawInput:{CommandLine:'git status'}});
        if (['abort', 'timeout', 'stubborn'].includes(mode)) break;
-      if (mode === 'denied-empty') {
+      if (mode.startsWith('denied-')) {
+        update('agent_message_chunk', text('I will inspect the workspace.'));
         send({id:'denied',method:'session/request_permission',params:{sessionId,toolCall:{kind:'execute',toolCallId:'1',rawInput:{CommandLine:'npm test'}},options:[{kind:'reject_once',optionId:'no'}]}});
         break;
       }
@@ -128,7 +129,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'session/cancel': if (mode !== 'stubborn') process.exit(0); break;
     default:
       if (id === 'denied' && frame.result.outcome.optionId === 'no') {
-        send({id:promptId,error:{code:-32000,message:'SYNTHETIC PRIVATE DIAGNOSTIC'}}); break;
+        if (mode === 'denied-rpc') send({id:promptId,error:{code:-32000,message:'SYNTHETIC PRIVATE DIAGNOSTIC'}});
+        else {
+          if (mode === 'denied-answer') update('agent_message_chunk', text('Two files match.'));
+          if (mode === 'denied-intro') update('agent_message_chunk', text("I'll check now."));
+          send({id:promptId,result:{stopReason:mode === 'denied-cancel' ? 'cancelled' : 'end_turn'}});
+        }
+        break;
       }
       if (id !== 'permission' || frame.result.outcome.optionId !== 'yes') process.exit(3);
       update('tool_call_update', {toolCallId:'1',status:'completed',rawOutput:'clean',durationMs:123});
@@ -189,14 +196,29 @@ test('prompt-prefix delivery preserves instructions and usage notifications', as
 });
 
 test('zero assistant text after a terminal refusal preserves bounded host facts, not the peer error', async t => {
-  const { request } = fixture(t, 'denied-empty');
+  const { request } = fixture(t, 'denied-rpc');
   await assert.rejects(runAgyAcpTurn(request), (e: Error) => {
+    assert.equal((e as Error & { source: string }).source, 'upstream');
     assert.match(e.message, /Team Router denied 1.*not a user refusal.*1 unfinished/);
     assert.doesNotMatch(e.message, /PRIVATE|git status|npm test/);
     assert.ok(e.message.length < 512);
     return true;
   });
 });
+
+for (const mode of ['empty', 'intro', 'cancel', 'answer']) {
+  test('legacy ACP attributes the final result after a denial: ' + mode, async t => {
+    const { request } = fixture(t, 'denied-' + mode);
+    const run = runAgyAcpTurn(request);
+    if (mode === 'answer') {
+      const result = await run;
+      assert.equal(result.response, 'Two files match.');
+      assert.equal(result.policyDenials, 1);
+    } else {
+      await assert.rejects(run, { source: mode === 'cancel' ? 'peer_cancel' : 'host_policy', policyDenials: 1 });
+    }
+  });
+}
 
 for (const mode of ['resume', 'load', 'stale']) {
   test('ACP continuation via ' + mode, async t => {

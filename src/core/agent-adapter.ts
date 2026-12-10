@@ -19,6 +19,7 @@ export type LocalAgentRunEvidence = {
   continuationMode?: LocalAgentContinuationMode;
   resumedVia?: 'resume' | 'load';
   changedFiles?: string[];
+  changedFilesTruncated?: boolean;
 };
 
 export type AgentId = string;

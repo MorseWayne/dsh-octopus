@@ -1,4 +1,5 @@
 import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
+import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
@@ -93,6 +94,10 @@ import {
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
+
+function retainWorktree(run: LocalAgentRunSnapshot): boolean {
+  return !!run.receipt && (run.requireTaskReport === true || run.phase === 'killed' || run.receipt.source === 'host_policy' || (!!run.agent && run.phase === 'failed'));
+}
 
 function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
   if (run.worktree && isWorktreeClosedForResume(run.worktree)) return 'The worktree is closed.';
@@ -388,7 +393,7 @@ export class LocalAgentTools {
         }
       },
       onRunEvicted: snapshot => {
-        if (snapshot.worktree?.status === 'active') {
+        if (snapshot.worktree?.status === 'active' && !retainWorktree(snapshot)) {
           void this.reconcileEvictedWorktree(snapshot.worktree);
         }
       },
@@ -460,11 +465,19 @@ export class LocalAgentTools {
       ...(request.accountId ? { accountId: request.accountId } : {}),
       ...(request.resumeThreadId ? { threadId: request.resumeThreadId } : {}),
     };
-    this.tracker.updateMeta(runId, { evidence });
+    const requireTaskReport = request.requireTaskReport === true || (request.agent === 'agy' && request.allowWrite);
+    this.tracker.updateMeta(runId, { evidence, requireTaskReport });
+    if (requireTaskReport) {
+      // The user prompt is delivered on native resume too (system instructions may be session-scoped).
+      request = { ...request, requireTaskReport, prompt: request.prompt + '\n\n' + taskReportPrompt(runId, request.turnIndex ?? 1) };
+    }
     if (request.agent === 'agy' && worktree) await verifyManagedWorktree(worktree);
+    const turn = request.turnIndex ?? 1;
+    let collecting = true;
     try {
       const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
         onEvent: event => {
+          if (!collecting || request.signal.aborted || !this.tracker.isLiveTurn(runId, turn)) return;
           if (request.agent === 'agy' && !request.allowWrite && !worktree && (event.threadId || event.agyTerminalRequested || event.agyCliVersion)) {
             const probe = evidence.agyReadOnlyProbe ??= { observedTerminalRequest: false };
             if (event.agyTerminalRequested) probe.observedTerminalRequest = true;
@@ -480,14 +493,16 @@ export class LocalAgentTools {
       if (execution.resumedVia) evidence.resumedVia = execution.resumedVia;
       return { ...execution, continuationMode: evidence.continuationMode, evidence };
     } finally {
+      collecting = false;
       if (worktree?.status === 'active') {
         try {
           if (request.agent === 'agy') await verifyManagedWorktree(worktree);
           const diff = await getLocalAgentWorktreeDiff(runId, worktree, { mode: 'summary' });
           evidence.changedFiles = diff.files.slice(0, 256).map(file => file.path);
+          if (diff.files.length > 256 || diff.truncated) evidence.changedFilesTruncated = true;
         } catch { /* An absent list means change inspection was unavailable. */ }
       }
-      this.tracker.updateMeta(runId, { evidence });
+      if (this.tracker.isLiveTurn(runId, turn)) this.tracker.updateMeta(runId, { evidence });
     }
   }
 
@@ -568,13 +583,15 @@ export class LocalAgentTools {
   ): Promise<CompletedLocalTurn> {
     const done = this.driver.launch(owner, runId, turn, notify, work, foreground);
     void done.then(
-      () => this.afterTurnSettled(owner, runId, true),
-      () => this.afterTurnSettled(owner, runId, false),
+      payload => this.afterTurnSettled(owner, runId, turn,
+        payload.receipt?.acceptance !== 'incomplete' && payload.receipt?.delivery !== 'missing'),
+      () => this.afterTurnSettled(owner, runId, turn, false),
     );
     return done;
   }
 
-  private afterTurnSettled(owner: Agent | undefined, runId: string, succeeded: boolean): void {
+  private afterTurnSettled(owner: Agent | undefined, runId: string, turn: number, succeeded: boolean): void {
+    if (this.tracker.get(runId, false)?.turns !== turn) return;
     if (this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
       this.pendingSteers.delete(runId);
       return;
@@ -770,6 +787,7 @@ export class LocalAgentTools {
       const approvalPolicy = options?.approvalPolicy ?? existing.evidence?.approvalPolicy;
       return await this.runTurn(runId, existing.worktree?.status === 'active' ? existing.worktree : undefined, {
         ...(approvalPolicy ? { approvalPolicy } : {}),
+        ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
         agent: existing.agent!,
         ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
         ...route,
@@ -838,6 +856,7 @@ export class LocalAgentTools {
       durationMs: execution.durationMs,
       ...(execution.threadId ? { threadId: execution.threadId } : {}),
       ...(execution.usage ? { usage: execution.usage } : {}),
+      ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
       evidence: execution.evidence,
       response: execution.response,
     };
@@ -852,7 +871,7 @@ export class LocalAgentTools {
   }
 
   private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options?: LocalAgentResumeOptions,
-    launch: { notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string } = {}) {
+    launch: { callId?: string; notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string } = {}) {
     const { foreground, evidence, queuedItemId } = launch;
     // Cleanup and resume must agree on which checkout is active. Release the
     // repository lock as soon as the driver owns the turn, before awaiting it.
@@ -895,7 +914,10 @@ export class LocalAgentTools {
           this.driver.checkAdmission(owner, runId);
           foreground?.throwIfAborted();
         }
-        const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId });
+        if (owner && launch.callId && this.tracker.admittedCall(String(owner.id), launch.callId))
+          throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
+        const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, callId: launch.callId,
+          requireTaskReport: options?.requireTaskReport || (run.agent === 'agy' && !run.readOnly) });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         recreated = undefined; // The tracker now owns the new checkout.
         if (evidence) this.tracker.updateMeta(runId, { evidence });
@@ -1089,6 +1111,7 @@ export class LocalAgentTools {
       cwd: effectiveCwd,
       ...(transferredWorktree ? { worktree: transferredWorktree } : {}),
       handoffFromRunId: sourceRunId,
+      requireTaskReport: req.requireTaskReport === true || (req.targetAgent === 'agy' && effectiveAllowWrite),
       agent: req.targetAgent,
       ...route,
       agentLabel: targetStatus.label,
@@ -1133,6 +1156,7 @@ export class LocalAgentTools {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection.explanation.chosen,
           selectionMode, selection.accountPinned === true, route, {
+          ...(req.requireTaskReport ? { requireTaskReport: true } : {}),
           agent: req.targetAgent,
           ...(req.approvalPolicy ? { approvalPolicy: req.approvalPolicy } : {}),
           ...route,
@@ -1197,6 +1221,7 @@ export class LocalAgentTools {
         durationMs: execution.durationMs,
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
+        ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
         evidence: execution.evidence,
         response: execution.response,
       };
@@ -1341,6 +1366,7 @@ export class LocalAgentTools {
     const runId = this.tracker.start({
       ...(caller ? { sessionId: String(caller.id) } : {}),
       ...(callId ? { callId } : {}),
+      ...(args.requireTaskReport ? { requireTaskReport: true } : {}),
       background: runInBackground,
       category: cat.id,
       description,
@@ -1371,6 +1397,7 @@ export class LocalAgentTools {
       const route = {routeSummary: selection.explanation.summary, ...(chosen.accountId && {accountId: chosen.accountId})};
       this.tracker.updateMeta(runId, {
         agent: finalAgent,
+        requireTaskReport: args.requireTaskReport === true || (finalAgent === 'agy' && initialAllowWrite),
         ...route,
         agentLabel: chosen.label,
         model: finalModel,
@@ -1474,6 +1501,7 @@ export class LocalAgentTools {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, selection.accountPinned === true, route, {
           approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
+          ...(args.requireTaskReport ? { requireTaskReport: true } : {}),
           agent: finalAgent,
           ...(constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
           ...route,
@@ -1541,6 +1569,7 @@ export class LocalAgentTools {
         durationMs: execution.durationMs,
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
+        ...(execution.policyDenials ? { policyDenials: execution.policyDenials } : {}),
         evidence: execution.evidence,
         response: execution.response,
       };
@@ -1659,7 +1688,7 @@ export class LocalAgentTools {
       const run = this.tracker.get(runId, false);
       if (!run || isLocalAgentRunLive(run.phase) || run.worktree?.status !== 'active') return;
       if (this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
-      void this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, { autoClean: true, preserveResumableEmpty: true })).catch(() => {});
+      void this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true })).catch(() => {});
     });
     handle.unref();
     this.pendingReconcileTimers.set(runId, handle);
@@ -1918,7 +1947,7 @@ export class LocalAgentTools {
     return snapshot;
   }
 
-  async reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }): Promise<
+  async reconcileWorktrees(options?: { runId?: string; autoClean?: boolean }, scheduled = false): Promise<
     | { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot }
     | { ok: false; status: number; error: string }
   > {
@@ -1940,7 +1969,7 @@ export class LocalAgentTools {
           && existsSync(run.worktree.path);
         if (run.worktree.status !== 'active' && !isLingeringClosed) continue;
         const wtPath = run.worktree.path;
-        const res = await this.reconcileSingleRun(run.runId, { autoClean });
+        const res = await this.reconcileSingleRun(run.runId, { autoClean: autoClean && !(scheduled && retainWorktree(run)) });
         if (res.ok) {
           if (res.outcome) reconciled++;
           if (res.cleaned) cleaned.push(basename(wtPath));
@@ -1974,7 +2003,7 @@ export class LocalAgentTools {
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
     if (this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
-    const result = await this.reconcileWorktrees({ autoClean: true });
+    const result = await this.reconcileWorktrees({ autoClean: true }, true);
     if (!result.ok || this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
     const cleaned = [...result.cleaned];
     const autoCleanDays = this.readAutoCleanDays();
@@ -2409,6 +2438,7 @@ export class LocalAgentTools {
         fast: { type: 'boolean', description: 'Optional one-time Codex Fast Mode override (true enables priority 2x speed tier when supported by the model; false forces standard speed).' },
         cwd: { type: 'string', description: 'Optional working directory; defaults to the current session working directory.' },
         worktree: { type: 'boolean', description: 'Set true to run inside an isolated Git worktree branch (enables safe workspace edits with UI diff/merge/discard without touching the main working tree).' },
+        require_task_report: { type: 'boolean', description: 'Require a turn-bound task report for a deliverable. Enabled automatically for writable AGY turns.' },
         resume_run_id: { type: 'string', description: 'Optional existing runId to continue in the same CLI thread/conversation instead of starting a new session.' },
         run_in_background: { type: 'boolean', description: 'Defaults to true (returns runId and turn immediately; completion and stall notices are delivered to this session). Pass false only to wait synchronously for a short task (auto-detaches to background after 90s).' },
       },
@@ -2463,6 +2493,21 @@ export class LocalAgentTools {
           : undefined;
         const runInBackground = args.run_in_background !== false;
 
+        const callId = exec.callId ? String(exec.callId) : randomUUID();
+        const admitted = this.tracker.admittedCall(String(caller.id), callId);
+        if (admitted) {
+          const prior = this.tracker.turnResult(admitted.runId, admitted.turn);
+          if (prior && !runInBackground) {
+            if (prior.status !== 'completed') throw new Error(JSON.stringify(prior));
+            return resultPage(prior, 0);
+          }
+          const current = this.tracker.get(admitted.runId, false);
+          const status = prior?.status ?? (current?.turns === admitted.turn && isLocalAgentRunLive(current.phase)
+            ? current.phase : 'result_unavailable');
+          return { ...admitted, status, replayed: true,
+            ...(prior?.receipt ? { receipt: prior.receipt } : {}), readWith: { tool: LOCAL_AGENT_RESULT_TOOL, run_id: admitted.runId, turn: admitted.turn } };
+        }
+
         // Fast path: continue an existing local agent session via resume_run_id.
         if (resumeRunId) {
           const existing = this.tracker.get(resumeRunId, false);
@@ -2480,6 +2525,7 @@ export class LocalAgentTools {
             ...(existing.accountId ? { accountId: existing.accountId } : {}), ...(existing.threadId ? { threadId: existing.threadId } : {}),
           };
           const resumeOpts: LocalAgentResumeOptions = {
+            ...(args.require_task_report ? { requireTaskReport: true } : {}),
             ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
             ...(accountId ? { accountId } : {}),
             ...(args.constraints ? { constraints: args.constraints } : {}),
@@ -2488,7 +2534,7 @@ export class LocalAgentTools {
             ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
           };
           const started = await this.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
-            notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }), evidence,
+            callId, notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }), evidence,
           });
           if (!started.ok) throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${started.error}`);
           const { turn: resumeTurn, snapshot, done } = started;
@@ -2505,11 +2551,12 @@ export class LocalAgentTools {
         }
 
         return this.startPreparedTurn({
+          ...(args.require_task_report ? { requireTaskReport: true } : {}),
           ...args, category: cat.id, prompt, description,
           ...(requestedAgent ? { agent: requestedAgent } : {}),
           ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
           ...(accountId ? { accountId } : {}),
-        }, caller, String(exec.callId), runInBackground, exec.signal);
+        }, caller, callId, runInBackground, exec.signal);
       },
     });
     let removeDelegate = this.registry.register(delegateTool());
