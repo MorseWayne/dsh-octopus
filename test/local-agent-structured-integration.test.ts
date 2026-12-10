@@ -622,6 +622,7 @@ test('explicit reports stay bound to an admitted turn across delivery, resume an
   config.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'read-only' };
   const discovery = new LocalAgentDiscovery({ probeFn: async id => ({ id, label: id, enabled: true, available: true,
     command: id, models: [{ id: 'model', label: 'fixture', efforts: [] }], probedAt: 1 }) });
+  await discovery.probeAll(config.localAgents);
   const storagePath = join(dir, 'runs.json');
   const tracker = new LocalAgentRunTracker({ storagePath });
   let executions = 0;
