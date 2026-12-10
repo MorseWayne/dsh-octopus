@@ -456,13 +456,22 @@ export class LocalAgentTools {
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
+      ...(request.agent === 'agy' && !request.allowWrite && !worktree ? {
+        agyReadOnlyProbe: { observedTerminalRequest: false },
+      } : {}),
       ...(request.accountId ? { accountId: request.accountId } : {}),
       ...(request.resumeThreadId ? { threadId: request.resumeThreadId } : {}),
     };
     this.tracker.updateMeta(runId, { evidence });
     if (request.agent === 'agy' && worktree) await verifyManagedWorktree(worktree);
     try {
-      const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active' });
+      const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
+        onEvent: event => {
+          if (event.agyTerminalRequested && evidence.agyReadOnlyProbe) evidence.agyReadOnlyProbe.observedTerminalRequest = true;
+          if (event.agyCliVersion && evidence.agyReadOnlyProbe) evidence.agyReadOnlyProbe.cliVersion = event.agyCliVersion.slice(0, 80);
+          request.onEvent?.(event);
+        },
+      });
       if (execution.threadId) evidence.threadId = execution.threadId;
       evidence.continuationMode = coldRecovery ? 'restarted_with_history'
         : execution.continuationMode ?? (request.resumeThreadId ? 'resumed_thread' : 'new_thread');

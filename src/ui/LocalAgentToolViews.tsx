@@ -1,4 +1,5 @@
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
+import { phaseLabel, receiptLabel } from './octopus-labels.ts';
 import * as React from 'react';
 import {
   formatRunDuration,
@@ -332,14 +333,17 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     : (typeof args.resume_run_id === 'string' && args.resume_run_id.trim() ? args.resume_run_id.trim() : undefined);
   const blockCallId = block.callId ?? block.call?.callId ?? block.id ?? block.call?.id;
   const runningCall = phase === 'preparing' || phase === 'start';
-  const liveRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
-  const effectiveRunId = resultRunId ?? liveRun?.runId;
+  const latestRun = findMatchingRun(runs, resultRunId, blockCallId, description, runningCall);
+  const effectiveRunId = resultRunId ?? latestRun?.runId;
 
   const status = typeof data?.status === 'string' ? data.status : undefined;
-  const isBackground = status === 'background' || (status !== 'completed' && args.run_in_background !== false);
+  const isBackground = status === 'background' || (!status && args.run_in_background !== false);
   const turn = typeof data?.turn === 'number' ? data.turn : status === 'background' && data?.jobId ? 1 : undefined;
-  const supersededTurn = turn !== undefined && typeof liveRun?.turns === 'number' && liveRun.turns > turn;
-  const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase) && !supersededTurn);
+  const supersededTurn = turn !== undefined && typeof latestRun?.turns === 'number' && latestRun.turns > turn;
+  // The snapshot belongs to the latest turn. Never borrow its account, receipt,
+  // actions or permissions for an older card when the same run was resumed.
+  const liveRun = supersededTurn ? undefined : latestRun;
+  const effectiveLive = runningCall || Boolean(liveRun && isLocalAgentRunLive(liveRun.phase));
 
   const agentId = (typeof data?.agent === 'string' && isLocalAgentId(data.agent) ? data.agent : undefined)
     ?? liveRun?.agent
@@ -380,9 +384,11 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const responseText = typeof data?.response === 'string' ? data.response : undefined;
   const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
 
-  const dotState = isError || (!supersededTurn && liveRun?.phase === 'failed')
+  const receipt = data?.receipt ?? liveRun?.receipt;
+  const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
+  const dotState = isError || settledPhase === 'failed'
     ? 'error'
-    : (!supersededTurn && liveRun?.phase === 'killed')
+    : settledPhase === 'killed'
       ? 'warning'
       : effectiveLive
         ? 'ongoing'
@@ -392,6 +398,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
     : description || (category ?? t('localAgentsPanelSectionTitle'));
   const trailingMeta = [
+    settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
     model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
     durationMs !== undefined ? formatRunDuration(durationMs) : (effectiveLive ? t('localAgentsPhaseRunning') : ''),
   ].filter(Boolean).join(' · ');
@@ -480,7 +487,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
               ) : liveRun && !isLocalAgentRunLive(liveRun.phase)
                 ? (liveRun.responsePreview
                   ? <SimpleMarkdown text={liveRun.responsePreview} onOpenFile={openFile} />
-                  : <div>{liveRun.phaseDetail ?? t('localAgentsPhaseCompleted')}</div>)
+                   : <div>{liveRun.phaseDetail ?? phaseLabel(liveRun.phase, t, receipt)}</div>)
                 : <div>{liveRun?.phaseDetail ?? t('localAgentsBackgroundHint')}</div>}
             </div>
           ) : runningCall ? (

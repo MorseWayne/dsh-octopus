@@ -78,7 +78,8 @@ import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {
-  onSessionReady?: (sessionId: string) => void
+  onSessionReady?: (sessionId: string, cliVersion?: string) => void
+  observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
   timeoutMs?: number
   validate?(): void
   effort?: string
@@ -1593,6 +1594,7 @@ export class AcpSessionPool extends EventEmitter {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
+          options.observeToolRequest?.(req.toolCall)
           if (!readOnly || options.bridgeServerName || options.approvalPolicy) return delegatedPermission(req, current, options)
           if (!isSafeDelegatedRead(req, current)) return cancelled()
           const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
@@ -1629,7 +1631,7 @@ export class AcpSessionPool extends EventEmitter {
       } else setup = await client.sessionNew(params)
       if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
       sessionId = setup.sessionId
-      options.onSessionReady?.(sessionId)
+      options.onSessionReady?.(sessionId, launched.initResult.agentInfo?.version)
       // Confirm a safe read-only mode ('default' or 'plan') before any prompt. If the peer started
       // in an auto-approving mode (e.g. 'auto' / 'accept-edits'), explicitly switch back to 'default'
       // (or 'plan') via ACP set_config_option and verify the returned configOptions confirm it.

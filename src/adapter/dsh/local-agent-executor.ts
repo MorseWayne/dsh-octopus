@@ -12,6 +12,10 @@ import { envForLocalAgent } from '../agents/cli.ts';
 
 export interface LocalAgentStreamEvent {
   kind: LocalAgentRunEventKind;
+  /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
+  agyTerminalRequested?: true;
+  /** Agent version from this ACP connection's initialize response, not a cached probe. */
+  agyCliVersion?: string;
   summary: string;
   detail?: string;
   threadId?: string;

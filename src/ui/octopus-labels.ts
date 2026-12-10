@@ -16,6 +16,21 @@ export function executionLabel(value: string | undefined, t: Translate): string 
   const labels = t('language') === 'zh' ? zhTokens : enTokens;
   return value.replace(/\b(?:new_thread|resume_native|resume_replay|worktree|read-only|workspace-write|auto|review|file-only)\b/g, token => labels[token] ?? token);
 }
-export function phaseLabel(phase: LocalAgentRunPhase, t: Translate): string {
+// Tool results may be legacy JSON. Don't infer a delivery when there was no receipt.
+export function receiptLabel(receipt: unknown, t: Translate): string | undefined {
+  if (typeof receipt !== 'object' || !receipt) return;
+  const { delivery, acceptance, report } = receipt as Record<string, unknown>;
+  switch (delivery) {
+    case 'answer': return t('receiptAnswer');
+    case 'missing': return t('receiptMissing');
+    case 'invalid_report': return t('receiptInvalid');
+    case 'report': return t(acceptance === 'pending_review' ? 'receiptPending' : (report as { outcome?: string } | null)?.outcome === 'blocked' ? 'receiptBlocked' : 'receiptPartial');
+  }
+}
+export function phaseLabel(phase: LocalAgentRunPhase, t: Translate, receipt?: unknown): string {
+  if (phase !== 'killed') {
+    const label = receiptLabel(receipt, t);
+    if (label) return label;
+  }
   return t(phase === 'completed' ? 'localAgentsPhaseCompleted' : phase === 'failed' ? 'localAgentsPhaseFailed' : phase === 'killed' ? 'octopusStopped' : 'octopusRunning');
 }

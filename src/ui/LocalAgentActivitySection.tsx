@@ -419,11 +419,13 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   let active = 0;
   let completed = 0;
   let failed = 0;
+  let stopped = 0;
   let unread = 0;
   for (const run of runs) {
     if (unreadIds.has(run.runId)) unread++;
     if (isLocalAgentRunLive(run.phase)) active++;
     else if (run.phase === 'completed') completed++;
+    else if (run.phase === 'killed') stopped++;
     else failed++;
   }
   const parts: string[] = [];
@@ -432,7 +434,8 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
   if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));
-  if (failed > 0 && active === 0 && completed === 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
+  if (failed > 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
+  if (stopped > 0) parts.push(t('localAgentsProgressStopped', { count: stopped }));
   if (parts.length === 0) return null;
   return (
     <>

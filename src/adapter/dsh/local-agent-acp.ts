@@ -97,7 +97,7 @@ function isAgyMcpSchemaPath(target: string): boolean {
   return /(?:^|\/)(?:\.gemini|\.dsh\/agy-acp)\/(?:[^/]+\/)*mcp\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.json$/.test(normalized);
 }
 
-function isTerminal(call: Dict): boolean {
+export function isAgyTerminalCall(call: Dict): boolean {
   // Genuine MCP calls may be tagged execute but their arguments belong to the
   // user's server, not our shell parser. Never classify native commands by a
   // contradictory read/edit label.
@@ -115,7 +115,7 @@ export function evaluateAgyPermissionRequest(params: unknown, policy: Policy): D
   const kind = string(call.kind);
   const toolId = string(call.toolCallId);
   if (/^(?:interaction_|ask_user|ask_question)/i.test(toolId) || /^ask_(?:user|question)/i.test(name)) return cancelled();
-  if (isTerminal(call)) return staticTerminalReply(frame, { ...policy, reviewEnabled: false, active: true }).decision;
+  if (isAgyTerminalCall(call)) return staticTerminalReply(frame, { ...policy, reviewEnabled: false, active: true }).decision;
   const inputs = [record(call.rawInput), record(call.args)];
   const mutation = /^(?:edit|delete|move)$/.test(kind) || /^(?:write_file|edit_file|delete_file|create_file|apply_patch)$/.test(name);
   const isMcpCall = !mutation && (/^(?:mcp_.+|call_mcp_tool|list_resources|read_resource)$/.test(name) || /^MCP Tool [A-Za-z0-9_.:-]+\??$/.test(string(call.title)));
@@ -207,11 +207,12 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
   const recentDenials: string[] = [];
   let usage: Dict | undefined;
 
-  function emit(item: LocalAgentTranscriptItem, currentSessionId?: string) {
+  function emit(item: LocalAgentTranscriptItem, currentSessionId?: string, terminal = false) {
     const kind = item.kind === 'status' || item.kind === 'user' ? 'phase' : item.kind;
     request.onEvent?.({
       kind,
       summary: 'title' in item && item.title ? item.title : kind,
+      ...(terminal ? { agyTerminalRequested: true as const } : {}),
       ...(currentSessionId ? { threadId: currentSessionId } : {}),
       transcript: item,
     });
@@ -264,7 +265,7 @@ export function agyTranscript(request: Pick<AgyAcpTurnRequest, 'turnIndex' | 'on
           item.durationMs = typeof data.durationMs === 'number' ? data.durationMs : now - item.startedAt;
         }
         tools.set(key, item);
-        emit(item);
+        emit(item, undefined, isAgyTerminalCall(data));
         break;
       }
       case 'usage_update': {
@@ -379,7 +380,8 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
       const own = !!sessionId && params.sessionId === sessionId;
       if (frame.id !== undefined) {
         if (frame.method === 'session/request_permission') {
-          if (own && prompting && isTerminal(record(params.toolCall))) {
+          if (own && prompting && isAgyTerminalCall(record(params.toolCall))) {
+            request.onEvent?.({ kind: 'meta', summary: 'AGY requested terminal permission', agyTerminalRequested: true });
             const n = ++permissionSequence;
             const family = terminalFamily(record(params.toolCall));
             void terminalPermission(params).then(reply => {
@@ -457,7 +459,8 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
       sessionId = string(session.sessionId);
       if (!sessionId) throw new Error('AGY ACP session/new returned no sessionId');
     }
-    request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId: sessionId });
+    const version = string(record(init.agentInfo).version);
+    request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId: sessionId, ...(version ? { agyCliVersion: version } : {}) });
     await configure(rpc, sessionId, session, request);
     events.init(sessionId);
     if (systemDelivery === 'prompt_prefix') prompt = `[System Instructions]\n${system}\n\n${prompt}`;

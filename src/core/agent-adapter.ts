@@ -11,6 +11,8 @@ export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'rest
 export type LocalAgentRunEvidence = {
   writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
   approvalPolicy: DelegatedApprovalPolicy;
+  /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
+  agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
   accountId?: string;
   threadId?: string;
   continuationMode?: LocalAgentContinuationMode;

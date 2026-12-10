@@ -13,6 +13,10 @@ test('execution evidence and task phases are localized without exposing internal
   assert.equal(phaseLabel('killed', translate(zh)), '已停止');
   assert.equal(phaseLabel('failed', translate(zh)), '失败');
   assert.equal(phaseLabel('reviewing', translate(en)), 'Running');
+  assert.equal(phaseLabel('completed', translate(zh), { delivery: 'report', acceptance: 'pending_review' }), '已交报告 · 待验收');
+  assert.equal(phaseLabel('failed', translate(zh), { delivery: 'missing' }), '未交付');
+  assert.equal(phaseLabel('killed', translate(zh), { delivery: 'missing' }), '已停止');
+  assert.equal(phaseLabel('failed', translate(zh), { delivery: 'report', report: { outcome: 'blocked' } }), '已报告阻碍');
 });
 
 test('all four workbench views navigate through the same layout and keep the selected run', () => {

@@ -2391,7 +2391,7 @@ export function LocalAgentSessionInner({
           <div role="status" className="dtr-sv-wt-msg">{review.feedback.text}</div>
         )}
         {workbench ? <div className="dtr-sv-meta oct-session-meta">
-          <span>{[phaseLabel(run.phase, t), agentName, run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '', run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</span>
+          <span>{[phaseLabel(run.phase, t, run.receipt), agentName, run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '', run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</span>
           <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray">
             {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
             {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
@@ -2401,7 +2401,7 @@ export function LocalAgentSessionInner({
             {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
           </div></details>
         </div> : <div className="dtr-sv-meta">
-          <span>{phaseLabel(run.phase, t)} · {agentName}</span>
+          <span>{phaseLabel(run.phase, t, run.receipt)} · {agentName}</span>
           {modelSpec && <span className="dtr-sv-pill">{modelSpec}</span>}
           <span className="dtr-sv-pill">{isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category}</span>
           <span className="dtr-sv-pill">
@@ -2815,6 +2815,7 @@ export function LocalAgentSessionInner({
           <span>
             {live
               ? t('localAgentsFooterRunning', { agent: agentName })
+              : run.receipt ? `${phaseLabel(run.phase, t, run.receipt)} · ${formatRunDuration(elapsedMs)}`
               : run.phase === 'completed'
                 ? t('localAgentsFooterCompleted', { duration: formatRunDuration(elapsedMs) })
                 : run.phase === 'killed'

@@ -9,7 +9,7 @@ import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { agyTranscript, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
+import { agyTranscript, isAgyTerminalCall, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
 import { parseAgyModelsOutput, parseAgyUsageOutput, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import { staticTerminalReply } from '../dsh/agy-terminal-permission.ts';
 import { cliProbe, envForLocalAgent } from './cli.ts';
@@ -202,7 +202,11 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const events = agyTranscript(request);
       const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
       const opts: DelegatedTurnOptions = {
-        onSessionReady: threadId => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId }),
+        onSessionReady: (threadId, version) => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId,
+          ...(typeof version === 'string' ? { agyCliVersion: version } : {}) }),
+        observeToolRequest: call => {
+          if (isAgyTerminalCall({ ...call })) request.onEvent?.({ kind: 'meta', summary: 'AGY requested terminal permission', agyTerminalRequested: true });
+        },
         timeoutMs: request.timeoutMs,
         validate() {
           check();
