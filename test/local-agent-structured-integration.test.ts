@@ -558,7 +558,7 @@ const ask = (id, cmd) => send({id, method:'session/request_permission',params:{s
   options:[{kind:'allow_once',optionId:'yes'},{kind:'reject_once',optionId:'no'}]}});
 const update = u => send({method:'session/update',params:{sessionId:sid,update:u}});
 rl.on('line', line => {const m=JSON.parse(line);
-  if(m.method==='initialize') send({id:m.id,result:{}});
+  if(m.method==='initialize') send({id:m.id,result:{agentInfo:{name:'agy',version:'1.9.8'}}});
   if(m.method==='session/new') send({id:m.id,result:{sessionId:sid}});
   if(m.method==='session/prompt') {prompt=m.id;ask('query',${JSON.stringify(workspaceQuery)});}
   if(m.id==='query') {
@@ -600,6 +600,8 @@ rl.on('line', line => {const m=JSON.parse(line);
     assert.match(receipt.body, /not a user refusal.*1 completed, 1 failed, 0 unfinished.*not verified.*No automatic retry/s);
     assert.doesNotMatch(receipt.body, /sample\.ts|synthetic|npm test|privatefile|privateprogram|fixturesecret|sort -o|prior .*draft/i);
     assert.equal(tracker.turnResult(bg.runId, 1)?.error, receipt.body);
+    const probe = tracker.turnResult(bg.runId, 1)?.evidence?.agyReadOnlyProbe;
+    if (!write) assert.deepEqual(probe, { cliVersion:'1.9.8', observedTerminalRequest: true });
     assert.equal(notices, 1);
   });
 });

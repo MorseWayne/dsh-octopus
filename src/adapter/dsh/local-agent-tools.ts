@@ -456,9 +456,6 @@ export class LocalAgentTools {
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
-      ...(request.agent === 'agy' && !request.allowWrite && !worktree ? {
-        agyReadOnlyProbe: { observedTerminalRequest: false },
-      } : {}),
       ...(request.accountId ? { accountId: request.accountId } : {}),
       ...(request.resumeThreadId ? { threadId: request.resumeThreadId } : {}),
     };
@@ -467,8 +464,12 @@ export class LocalAgentTools {
     try {
       const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
         onEvent: event => {
-          if (event.agyTerminalRequested && evidence.agyReadOnlyProbe) evidence.agyReadOnlyProbe.observedTerminalRequest = true;
-          if (event.agyCliVersion && evidence.agyReadOnlyProbe) evidence.agyReadOnlyProbe.cliVersion = event.agyCliVersion.slice(0, 80);
+          if (request.agent === 'agy' && !request.allowWrite && !worktree && (event.threadId || event.agyTerminalRequested || event.agyCliVersion)) {
+            const probe = evidence.agyReadOnlyProbe ??= { observedTerminalRequest: false };
+            if (event.agyTerminalRequested) probe.observedTerminalRequest = true;
+            if (typeof event.agyCliVersion === 'string' && event.agyCliVersion.length <= 48 &&
+                /^v?\d+(?:\.\d+){1,4}(?:-(?:alpha|beta|rc|dev)(?:[.-]?\d+)?)?$/.test(event.agyCliVersion)) probe.cliVersion = event.agyCliVersion;
+          }
           request.onEvent?.(event);
         },
       });
