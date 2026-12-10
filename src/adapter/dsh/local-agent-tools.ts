@@ -11,9 +11,9 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { defineTool, type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
-import { isBuiltinId } from '../../core/categories.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
 import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
+import { IncompatibleEffortProfile } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
@@ -22,14 +22,12 @@ import {
   summarizeRunTokens,
   truncateRunText,
   type LocalAgentRunEvidence,
-  type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection,
-  type LocalAgentRunReviewInfo,
-  type LocalAgentRunSnapshot,
+  type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection, type LocalAgentRunSnapshot,
   type LocalAgentWorktreeInfo,
   type WorktreeCleanupResult,
   type WorktreeReconcileState,
   type WorktreeStorageItem,
-  type WorktreeStorageSnapshot,
+  type WorktreeStorageSnapshot
 } from '../../core/local-agent-runs.ts';
 import {
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
@@ -56,7 +54,7 @@ import {
   type LocalAgentStatus,
   type LocalAgentsConfig,
 } from '../../core/local-agents.ts';
-import { scenarioSchema, tupleKey, workloads, focuses } from '../../core/reviewed-routing.ts';
+import { scenarioSchema, workloads, focuses } from '../../core/reviewed-routing.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../core/routing-policy.ts';
 import { listShareableHostToolsCatalog, startLocalAgentCapabilityBridge } from './local-agent-bridge.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
@@ -90,7 +88,6 @@ import {
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
-import { reviewShortlist } from './reviewed-dispatch.ts';
 
 function resumeBlocker(run: LocalAgentRunSnapshot): string | undefined {
   if (run.worktree && run.worktree.status !== 'active') return 'The worktree is closed.';
@@ -416,7 +413,7 @@ export class LocalAgentTools {
     return { ...(owner ? { parentAgent: owner } : {}), agyPermissionReview: localCfg.agyPermissionReview === true, agyLiveTerminalPolicy: () => {
       const routing = this.access.config();
       const current = effectiveLocalAgentsConfig(routing.localAgents);
-      return { active: !this.lifetime.signal.aborted && !!owner && this.access.root(owner) && !routing.reviewed && current.agents.agy.enabled &&
+      return { active: !this.lifetime.signal.aborted && !!owner && this.access.root(owner) && current.agents.agy.enabled &&
           current.agents.agy.command === localCfg.agents.agy.command,
         allowWrite: inWorktree || effectiveLocalAgentWritePolicy(current) === 'workspace-write',
         reviewEnabled: current.agyPermissionReview === true };
@@ -639,7 +636,7 @@ export class LocalAgentTools {
       throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
     const routing = this.access.config();
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-    if (routing.reviewed || localCfg.agents[existing.agent]?.enabled === false) {
+    if (localCfg.agents[existing.agent]?.enabled === false) {
       throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
     }
     const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
@@ -687,10 +684,11 @@ export class LocalAgentTools {
     let summary = existing.routeSummary;
     if ((cold && !cliModel) || options?.constraints || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
       const selection = selectLocalAgentTarget(localCfg, statuses, {
+        ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
         agent: existing.agent, category: existing.category, ...(displayModel ? { requestedModel: displayModel } : {}),
         ...(existing.accountId ? { accountId: existing.accountId } : {}),
         ...(displayEffort ? { requestedEffort: displayEffort } : {}),
-        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume) }, priority: routing.preference ?? 'balanced',
+        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume) },
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
       });
       if (cold && !resumeAccount) resumeAccount = selection.accountId;
@@ -959,9 +957,6 @@ export class LocalAgentTools {
       return { ok: false, status: 409, error: 'Open the owning session before handing off this run' };
     }
     const routing = this.access.config();
-    if (routing.reviewed) {
-      return { ok: false, status: 409, error: 'Local agent handoff is unavailable while strict reviewed routing is active' };
-    }
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
     if (req.approvalPolicy && req.approvalPolicy !== 'auto' && req.targetAgent !== 'agy')
       return { ok: false, status: 400, error: 'This approval policy requires AGY.' };
@@ -980,10 +975,10 @@ export class LocalAgentTools {
     let selection;
     try {
       selection = selectLocalAgentTarget(localCfg, statuses, {
+        ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
         agent: req.targetAgent, category: source.category,
         ...(req.accountId !== undefined ? { accountId: req.accountId } : {}),
         scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
-        priority: routing.preference ?? 'balanced',
         ...(req.model ? { requestedModel: req.model } : {}), ...(req.effort ? { requestedEffort: req.effort } : {}),
       });
     } catch (error) {
@@ -1062,7 +1057,7 @@ export class LocalAgentTools {
       const execution = await this.withTurnCapabilityBridge(req.targetAgent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(newRunId, transferredWorktree, targetStatus, selection.explanation.chosen,
-          selectionMode, req.accountId !== undefined, route, {
+          selectionMode, selection.accountPinned === true, route, {
           agent: req.targetAgent,
           ...(req.approvalPolicy ? { approvalPolicy: req.approvalPolicy } : {}),
           ...route,
@@ -1137,7 +1132,6 @@ export class LocalAgentTools {
 
   private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, fromWorkbench: boolean) {
     const routing = this.access.config();
-    if (routing.reviewed) throw new PreparationRefused('Local agent delegation is unavailable while strict reviewed routing is active.');
     const registry = resolveActiveRegistry(routing);
     const cat = registry.byId.get(args.category ?? (registry.byId.has('deep') ? 'deep' : registry.entries[0]?.id ?? ''));
     if (!cat) throw new PreparationRefused('Inactive or unknown category: ' + (args.category ?? 'deep'));
@@ -1156,8 +1150,11 @@ export class LocalAgentTools {
     if (args.writeMode && args.worktree !== undefined && args.worktree !== (args.writeMode === 'worktree'))
       throw new PreparationRefused('Conflicting worktree and writeMode constraints.');
     const requestedWorktree = shouldAutoWorktree(policy, cat.id, args.writeMode ? args.writeMode === 'worktree' : args.worktree);
-    const autoWorktree = requestedWorktree && !args.writeMode && args.worktree !== true;
-    const initialAllowWrite = requestedWorktree || (policy === 'workspace-write' && args.writeMode !== 'read-only');
+    if ((args.constraints?.requiresWorktree || args.requiresWorktree) && !requestedWorktree)
+      throw new PreparationRefused('Task requires an isolated worktree.');
+    const autoWorktree = requestedWorktree && !args.writeMode && args.worktree !== true && !args.requiresWorktree && !args.constraints?.requiresWorktree;
+    const initialAllowWrite = requestedWorktree || (policy === 'workspace-write' && args.writeMode !== 'read-only'
+      && (cat.id !== 'code-review' || args.writeMode === 'workspace-write'));
     const writeBoundary: LocalAgentWritePolicy = requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only';
     const constraints: TaskConstraints = { ...args.constraints,
       ...(args.writeMode ? { writeMode: args.writeMode } : {}),
@@ -1170,7 +1167,6 @@ export class LocalAgentTools {
     if (constraints.requiresMcpBridge && !effectiveHostCapabilitiesConfig(localCfg.hostCapabilities).enabled)
       throw new PreparationRefused('Required MCP bridge is disabled in settings.');
     const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none' });
-    const priority = routing.preference ?? 'balanced';
     const fingerprint = routingConfigFingerprint(routing);
     const assertPolicy = () => {
       if (routingConfigFingerprint(this.access.config()) !== fingerprint) {
@@ -1192,31 +1188,32 @@ export class LocalAgentTools {
         }
       }
       const selection = selectLocalAgentTarget(localCfg, statuses, {
-        constraints: fromWorkbench && requestedWorktree ? { ...constraints, writeMode: 'worktree' } : constraints,
+        ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
+        constraints: requestedWorktree ? { ...constraints, writeMode: 'worktree' } : constraints,
         ...(accountId !== undefined ? { accountId } : {}),
         ...(requestedAgent ? { agent: requestedAgent } : {}),
         category: cat.id,
+        ...(args.difficulty && {difficulty:args.difficulty}),
         scenario,
-        priority,
         ...(requestedModel ? { requestedModel } : {}),
         ...(requestedEffort ? { requestedEffort } : {}),
       });
       return { statuses, selection };
     };
     return { routing, cat, localCfg, approvalPolicy, requestedWorktree, initialAllowWrite, autoWorktree,
-      requestedAgent, requestedModel, requestedEffort, accountId, scenario, priority, constraints, prepare, assertPolicy, writeBoundary };
+      requestedAgent, requestedModel, requestedEffort, accountId, scenario, constraints, prepare, assertPolicy, writeBoundary };
   }
 
-  async previewRoute(args: LocalAgentPreviewRequest) {
+  async previewRoute(args: LocalAgentPreviewRequest, signal = this.lifetime.signal) {
     try {
       const route = this.prepareRoute(args, true);
-      const { selection } = await route.prepare(this.lifetime.signal);
-      const { candidates, candidateMap, quotaAvoidedAgents, ...target } = selection;
+      const { selection } = await route.prepare(AbortSignal.any([signal, this.lifetime.signal]));
+      const target = selection;
       const result: LocalAgentPreviewSelection = { ...target, agentLabel: selection.explanation.chosen.label,
         writeBoundary: route.writeBoundary, approvalPolicy: selection.agent === 'agy' ? route.approvalPolicy : 'auto' };
       return { ok: true as const, selection: result };
     } catch (error) {
-      if (error instanceof PreparationRefused) return { ok: false as const, refused: true as const, error: error.message };
+      if (error instanceof PreparationRefused) return { ok: false as const, refused: true as const, error: error.message, ...(error instanceof IncompatibleEffortProfile && {reason:'effort-profile' as const}) };
       throw error;
     }
   }
@@ -1236,7 +1233,7 @@ export class LocalAgentTools {
   private async startPreparedTurn(args: LocalAgentStartRequest & { constraints?: TaskConstraints; fast?: boolean },
     caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal) {
     const { cat, routing, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, requestedAgent, requestedModel,
-      requestedEffort, accountId, approvalPolicy, scenario, priority, constraints, prepare, assertPolicy } = this.prepareRoute(args, !callId);
+      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args, !callId);
     const prompt = args.prompt;
     const description = args.description ?? prompt.trim().slice(0, 200);
     validateDelegateArgs({ category: cat.id, prompt, description });
@@ -1246,11 +1243,9 @@ export class LocalAgentTools {
     if (!caller && prepared) {
       const { selection } = prepared;
       const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent;
-      const reviewersMayChooseChild = routing.smart?.reviewer &&
-        [...selection.candidateMap?.values() ?? []].some(ref => this.adapterRegistry.get(ref.agent).requiresParent);
       if (parentRequired && !this.ctx.agents?.create)
         throw new PreparationRefused('Open a local root session for AGY delegation.');
-      if ((parentRequired || reviewersMayChooseChild) && this.ctx.agents?.create) {
+      if (parentRequired && this.ctx.agents?.create) {
         const handle = await this.ctx.agents.create({ sessionId: SessionId(randomUUID()), meta: { cwd: resolve(baseCwd) }, signal });
         this.uiRootHandles.add(handle);
         caller = handle.agent;
@@ -1283,104 +1278,13 @@ export class LocalAgentTools {
       runSignal.throwIfAborted();
       const { statuses, selection } = prepared ?? await prepare(runSignal);
       assertPolicy();
-      if (selection.quotaAvoidedAgents?.length) {
-        this.tracker.upsertTranscript(runId, {
-          id: 'quota-avoided',
-          kind: 'status',
-          at: Date.now(),
-          title: `Auto-routing avoided tight/exhausted quota (${selection.quotaAvoidedAgents.map(a => formatLocalAgentLabel(a)).join(', ')})`,
-          tone: 'info',
-        });
+      const chosen = selection.explanation.chosen;
+      const {agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort} = selection;
+      if (selection.explanation.excluded.length) {
+        this.tracker.upsertTranscript(runId, {id:'route-selection',kind:'status',at:Date.now(),
+          title:selection.explanation.summary,detail:selection.explanation.excluded.map(e => e.detail).join(' ')});
       }
-
-      let chosen = selection.explanation.chosen;
-      let finalAgent = selection.agent;
-      let finalModel = selection.model;
-      let finalEffort = selection.effort;
-      let finalCliModel = selection.cliModel;
-      let finalCliEffort = selection.cliEffort;
-      let reviewInfo: LocalAgentRunReviewInfo = { status: 'not-configured' };
-
-      this.tracker.updateMeta(runId, {
-        agent: finalAgent,
-        ...(chosen.accountId ? { accountId: chosen.accountId } : {}),
-        agentLabel: chosen.label,
-        model: finalModel,
-        effort: finalEffort ?? null,
-        cliModel: finalCliModel,
-        ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
-        selectionMode: selection.selectionMode,
-      });
-
-      const reviewer = routing.smart?.reviewer;
-      if (reviewer && selection.candidates && selection.candidates.length === 1) {
-        reviewInfo = {
-          status: 'single-candidate',
-          reviewer: `${reviewer.provider}/${reviewer.model}`,
-          candidates: 1,
-        };
-      } else if (reviewer && selection.candidates && selection.candidates.length > 1 && selection.candidateMap) {
-        const categoryForRank = isBuiltinId(cat.id) ? cat.id : 'custom';
-        const reviewLabel = `Reviewing ${selection.candidates.length} candidates with ${reviewer.provider}/${reviewer.model}…`;
-        this.tracker.setPhase(runId, 'reviewing', reviewLabel);
-        try {
-          const outcome = await reviewShortlist(
-            this.ctx,
-            reviewer,
-            selection.candidates,
-            categoryForRank,
-            scenario,
-            priority,
-            runSignal,
-          );
-          const chosenRef = selection.candidateMap.get(tupleKey(outcome.candidate.card));
-          if (chosenRef) {
-            const inv = resolveCliModelInvocation(chosenRef.entry, chosenRef.effort);
-            chosen = chosenRef.chosen!;
-            finalAgent = chosenRef.agent;
-            finalModel = chosenRef.entry.id;
-            finalEffort = chosenRef.effort;
-            finalCliModel = inv.cliModel;
-            finalCliEffort = inv.cliEffort;
-          }
-          reviewInfo = {
-            status: 'reviewed',
-            reviewer: `${reviewer.provider}/${reviewer.model}`,
-            decision: outcome.verdict,
-            candidates: selection.candidates.length,
-          };
-          const verdict = typeof outcome.verdict?.decision === 'string' ? outcome.verdict.decision : 'approved';
-          const verdictLine = `Review ${verdict}: ${chosen.label} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''}`;
-          this.tracker.upsertTranscript(runId, {
-            id: 'phase-reviewing',
-            kind: 'status',
-            at: Date.now(),
-            title: verdictLine,
-            detail: `reviewer: ${reviewer.provider}/${reviewer.model}`,
-            tone: 'success',
-          });
-        } catch (error) {
-          if (runSignal.aborted) throw error;
-          const reason = error instanceof Error ? error.message.slice(0, 160) : 'reviewer_unavailable';
-          reviewInfo = {
-            status: 'fallback',
-            reviewer: `${reviewer.provider}/${reviewer.model}`,
-            reason,
-            candidates: selection.candidates.length,
-          };
-          this.tracker.upsertTranscript(runId, {
-            id: 'phase-reviewing',
-            kind: 'status',
-            at: Date.now(),
-            title: `Review fallback (${chosen.label} · ${finalModel})`,
-            detail: reason,
-            tone: 'warning',
-          });
-        }
-      }
-
-      const route = { routeSummary: routeSummary(chosen, selection.selectionMode),
-        ...(chosen.accountId ? { accountId: chosen.accountId } : {}) };
+      const route = {routeSummary: selection.explanation.summary, ...(chosen.accountId && {accountId: chosen.accountId})};
       this.tracker.updateMeta(runId, {
         agent: finalAgent,
         ...route,
@@ -1390,7 +1294,6 @@ export class LocalAgentTools {
         cliModel: finalCliModel,
         ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
         selectionMode: selection.selectionMode,
-        review: reviewInfo,
       });
 
       const chosenStatus = statuses.find(s => s.id === finalAgent);
@@ -1483,7 +1386,7 @@ export class LocalAgentTools {
       const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, async (bridge, supplement) => {
         if (constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-        return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, accountId !== undefined, route, {
+        return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, selection.accountPinned === true, route, {
           approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
           agent: finalAgent,
           ...(constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
@@ -1550,7 +1453,6 @@ export class LocalAgentTools {
         readOnly: !effectiveAllowWrite,
         ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
         durationMs: execution.durationMs,
-        review: reviewInfo,
         ...(execution.threadId ? { threadId: execution.threadId } : {}),
         ...(execution.usage ? { usage: execution.usage } : {}),
         evidence: execution.evidence,
@@ -2094,7 +1996,6 @@ export class LocalAgentTools {
   activeAgents(): LocalAgentId[] {
     let config: RoutingConfig;
     try { config = this.access.config(); } catch { return []; }
-    if (config.reviewed) return [];
     const localCfg = effectiveLocalAgentsConfig(config.localAgents);
     return this.discovery.detectActiveAgents(localCfg);
   }
@@ -2300,10 +2201,7 @@ export class LocalAgentTools {
           writePolicy,
           allowWrite: writePolicy === 'workspace-write',
           timeoutSeconds: localCfg.timeoutSeconds,
-          sharedPreference: routing.preference ?? routing.reviewed?.priority ?? 'balanced',
-          sharedReviewer: routing.smart?.reviewer
-            ? { provider: routing.smart.reviewer.provider, model: routing.smart.reviewer.model }
-            : null,
+          effortProfile: routing.effortProfile ?? {preset:'balanced'},
           exceptions: localCfg.exceptions,
           agents: agents.map(s => ({
             id: s.id,
@@ -2336,19 +2234,20 @@ export class LocalAgentTools {
 
     const delegateTool = () => defineTool({
       name: LOCAL_AGENT_DELEGATE_TOOL,
-      description: 'Delegate a self-contained task to a local CLI agent, or continue an existing local agent session via resume_run_id. Automatically selects the best model and effort from live CLI catalogs using saved exception rules, capability evidence, and optional reviewer approval unless overridden. Runs in the background by default (returning runId and turn immediately with automatic completion and stall notices), and supports worktree: true for isolated Git branch edits with UI diff/merge.',
+      description: 'Delegate a self-contained task to a local CLI agent, or continue an existing local agent session via resume_run_id. Automatically selects the best model and effort from live CLI catalogs using scenario primary/fallback rules and task difficulty. Runs in the background by default (returning runId and turn immediately with automatic completion and stall notices), and supports worktree: true for isolated Git branch edits with UI diff/merge.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active task category ID (e.g. code-review, debugging, scout, deep, frontend-engineering).' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints, and acceptance criteria (or follow-up prompt when resume_run_id is provided).' },
         description: { type: 'string', required: true, description: 'Short user-facing task title displayed in the UI (up to 200 characters). Write it in the user\'s conversation language (e.g., concise Simplified Chinese when conversing in Chinese), plain and readable.' },
         workload: { type: 'string', enum: [...workloads], description: 'Workload kind for model ranking (defaults to repository-code).' },
+        difficulty: { type: 'string', enum: ['light','standard','heavy'], description: 'Task difficulty for automatic effort.' },
         depth: { type: 'string', enum: ['routine', 'complex'], description: 'Reasoning complexity (defaults to routine).' },
         focus: { type: 'string', enum: [...focuses], description: 'Optional specific focus for model selection.' },
         constraints: { type: 'object', additionalProperties: false,
           description: 'Required execution capabilities. A write mode must match the effective turn policy.',
           properties: {
             writeMode: { type: 'string', enum: ['read-only', 'worktree', 'workspace-write'] },
-            requiresResume: { type: 'boolean' }, requiresStrictReadOnly: { type: 'boolean' },
+            requiresWorktree: { type: 'boolean' }, requiresResume: { type: 'boolean' }, requiresStrictReadOnly: { type: 'boolean' },
             requiresImage: { type: 'boolean' }, requiresMcpBridge: { type: 'boolean' },
           },
         },
@@ -2377,9 +2276,6 @@ export class LocalAgentTools {
         this.lifetime.signal.throwIfAborted();
 
         const routing = this.access.config();
-        if (routing.reviewed) {
-          throw new PreparationRefused('Local agent delegation is unavailable while strict reviewed routing is active.');
-        }
         const registry = resolveActiveRegistry(routing);
         const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
 

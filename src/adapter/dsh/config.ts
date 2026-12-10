@@ -17,7 +17,11 @@ export type Config = ReturnType<typeof Config>;
 
 export function readRoutingConfig(config: Config): RoutingConfig {
   const raw: unknown = config.routing.get();
-  return raw === undefined ? createDefaultRoutingConfig() : parseRoutingConfig(raw);
+  const parsed = raw === undefined ? createDefaultRoutingConfig() : parseRoutingConfig(raw);
+  const {reviewed, smart, preference, candidatePool, ...current} = parsed;
+  const usedAutomaticPool = !!smart || reviewed?.useAutomaticPool === true ||
+    (reviewed !== undefined && current.defaultTarget.mode === 'inherit');
+  return usedAutomaticPool ? {...current, smart:{mode:'best-effort'}} : current;
 }
 
 // T8: replace this Cordis-internal hook when the Host offers public pre-save validation.

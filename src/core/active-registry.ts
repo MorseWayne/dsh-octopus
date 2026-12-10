@@ -1,3 +1,4 @@
+import { scenarioRule } from './scenario-routing.ts';
 import { BUILTIN_LIST } from './categories.ts';
 import type { BuiltinGroupId } from './categories.ts';
 import { parseRoutingConfig } from './routing-policy.ts';
@@ -99,17 +100,24 @@ export function usesSmartPool(category: ActiveCategory, config: RoutingConfig): 
   return false;
 }
 
+/** A legacy smart pool leaves the default route open; explicit category bindings still apply. */
+export function legacyScenarioTarget(category: ActiveCategory, config: RoutingConfig) {
+  if (category.bindingSource === 'default' && (config.smart || config.reviewed?.useAutomaticPool)) return undefined;
+  return category.effectiveTarget;
+}
+
 export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {
-  // Legacy automatic pool requires no fixed grants. Never turn research cards into session grants.
-  if (registry.config.reviewed?.useAutomaticPool) return [];
   const pairs = new Map<string, { provider: string; model: string }>();
-  for (const entry of registry.entries) {
-    // In smart mode, categories following default use the smart candidate pool rather than defaultTarget.
-    if (registry.config.smart && entry.bindingSource !== 'category') continue;
-    const { effectiveTarget } = entry;
-    if (effectiveTarget.mode !== 'explicit') continue;
-    const { provider, model } = effectiveTarget;
-    pairs.set(JSON.stringify([provider, model]), { provider, model });
+  const add = ({provider, model}: {provider: string; model: string}) =>
+    pairs.set(JSON.stringify([provider, model]), {provider, model});
+  for (const category of registry.entries) {
+    const rule = scenarioRule(registry.config.scenarioRoutes, category.id);
+    if (rule?.primary || rule?.fallback) {
+      for (const endpoint of [rule.primary, rule.fallback]) if (endpoint?.channel === 'dsh') add(endpoint);
+    } else {
+      const target = legacyScenarioTarget(category, registry.config);
+      if (target?.mode === 'explicit') add(target);
+    }
   }
   return [...pairs.values()];
 }

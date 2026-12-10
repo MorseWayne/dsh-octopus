@@ -80,22 +80,7 @@ export function assertReviewedReadiness(ctx: Context, policy: { reviewer: { prov
 export function installReviewedReadiness(ctx: Context): void {
   ctx.on('internal/config', (fiber, next) => {
     const candidate = next();
-    if (fiber === ctx.fiber) {
-      const after = readRoutingConfig(candidate as Config);
-      if (!after.reviewed && !after.smart) return candidate;
-      const previous = fiber.effectiveConfig as Config | undefined;
-      if (!previous) return candidate; // Mount the settings recovery UI even when a saved reviewer is missing or unavailable.
-      if (after.smart && !after.smart.reviewer) {
-        throw new TypeError('routing.smart.reviewer: a reviewer model is required when smart routing is enabled');
-      }
-      const before = readRoutingConfig(previous);
-      if (after.reviewed && needsReviewedReadiness(before, after)) assertReviewedReadiness(ctx, after.reviewed);
-      // Managed routing does not claim control over other adapters or root sessions. Only
-      // a newly configured reviewer must be positively attested; removal is always allowed.
-      if (after.smart?.reviewer && !isDeepStrictEqual(before?.smart?.reviewer, after.smart.reviewer)) {
-        verifyNative('adapter-unverified', () => alpha4Coverage(ctx).assertReviewer(after.smart!.reviewer!.provider));
-      }
-    }
+    if (fiber === ctx.fiber) readRoutingConfig(candidate as Config);
     return candidate;
   }, { prepend: true });
 }

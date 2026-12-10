@@ -293,7 +293,7 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
   ].join('\n');
 }
 
-const SMART_CONTRACT = 'For plugin-managed new delegations use `smart_subagent` with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.';
+const SMART_CONTRACT = 'For new delegations use smart_subagent with an active category. The scenario primary and fallback are checked in order. Effort follows task difficulty unless explicitly set.';
 
 function smartProactiveInstruction(mode: 'specialist-first' | 'orchestrator', localFirst = false): string {
   const primaryTool = localFirst ? '`local_agent_delegate`' : '`smart_subagent`';
@@ -304,8 +304,7 @@ function smartProactiveInstruction(mode: 'specialist-first' | 'orchestrator', lo
 }
 
 function smartRunnableCategories(config: RoutingConfig, entries: readonly ActiveCategory[], localFirst = false) {
-  const hasSmartPool = Boolean(config.smart?.reviewer) && (config.candidatePool?.length ?? 0) > 0;
-  const runnable = localFirst ? entries : entries.filter(entry => entry.bindingSource === 'category' || hasSmartPool);
+  const runnable = entries;
   return {
     proactive: runnable.filter(entry => entry.proactive),
     onDemand: runnable.filter(entry => !entry.proactive),
@@ -314,11 +313,6 @@ function smartRunnableCategories(config: RoutingConfig, entries: readonly Active
 
 export function buildSmartSubagentGuidance(config: RoutingConfig, local?: LocalAgentsPromptContext): string {
   const entries = resolveActiveRegistry(config).entries;
-  const smartIds = entries.filter(entry => entry.bindingSource === 'default').map(entry => entry.id);
-  const fixedIds = entries.filter(entry => entry.bindingSource === 'category').map(entry => entry.id);
-  const reviewerNote = config.smart?.reviewer
-    ? `Independent review is required (${config.smart.reviewer.provider}/${config.smart.reviewer.model}) for smart-routed categories.`
-    : 'Smart routing requires a reviewer model to be selected in Team Router settings before smart-routed categories can run.';
   const mode = config.behavior.delegationMode;
   const localFirst = isLocalFirstActive(config, local) ? local : undefined;
   const { proactive, onDemand } = smartRunnableCategories(config, entries, Boolean(localFirst));
@@ -340,17 +334,15 @@ export function buildSmartSubagentGuidance(config: RoutingConfig, local?: LocalA
   // The runtime calls the smart builders only for the live root.
   if (config.behavior.guidance) lines.push(localFirst ? WAIT_GUIDANCE_LOCAL : WAIT_GUIDANCE);
   if (localFirst) {
-    lines.push(`${localFirstLine(localFirst, '`smart_subagent`')} Do not bypass plugin routing with raw \`subagent\`. ${reviewerNote}`);
+    lines.push(`${localFirstLine(localFirst, '`smart_subagent`')} Do not bypass plugin routing with raw \`subagent\`.`);
   } else {
-    lines.push(`${SMART_CONTRACT} ${reviewerNote}`);
+    lines.push(`${SMART_CONTRACT}`);
   }
   const activePart = `Active category IDs: ${entries.map(entry => entry.id).join(', ')}.`;
-  const smartPart = smartIds.length ? ` Smart-routed: ${smartIds.join(', ')}.` : '';
-  const fixedPart = fixedIds.length ? ` Fixed-preference category IDs (honored directly): ${fixedIds.join(', ')}.` : '';
   const onDemandPart = config.behavior.guidance && mode !== 'passive' && onDemand.length
     ? ` On-demand only (prefer direct): ${onDemand.map(entry => entry.id).join(', ')}.`
     : '';
-  lines.push(`${activePart}${smartPart}${fixedPart}${onDemandPart}`);
+  lines.push(`${activePart}${onDemandPart}`);
   const custom = entries.filter(entry => entry.origin === 'custom');
   if (config.behavior.guidance && custom.length) {
     lines.push(`JSON [id,purpose,avoid?]. ${CATEGORY_METADATA_BOUNDARY}`);
@@ -364,7 +356,7 @@ export function buildSmartSubagentGuidance(config: RoutingConfig, local?: LocalA
 
 export function buildSmartSubagentReminder(config: RoutingConfig, local?: LocalAgentsPromptContext): string {
   const { guidance, delegationMode } = config.behavior;
-  if (!config.smart || !guidance || delegationMode === 'passive') return '';
+  if (!guidance || delegationMode === 'passive') return '';
   const entries = resolveActiveRegistry(config).entries;
   const localFirst = isLocalFirstActive(config, local) ? local : undefined;
   const { proactive, onDemand } = smartRunnableCategories(config, entries, Boolean(localFirst));

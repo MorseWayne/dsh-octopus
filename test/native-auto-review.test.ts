@@ -11,8 +11,7 @@ import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import * as router from '../src/index.ts';
 import { alpha4Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
-import { REVIEWED_TOOL, SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
-import type { ModelEvidence } from '../src/core/model-evidence.ts';
+import { SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import { OfflineAdapter, safeRouting, text } from './helpers.ts';
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
@@ -21,17 +20,12 @@ const pinnedHost = '0.2.3-alpha.4';
 const fixed = { provider: 'offline', model: 'fast', reasoningEffort: 'low' };
 const pooled = { provider: 'offline-pool', model: 'fast', reasoningEffort: 'high' };
 const reviewer = { provider: 'offline', model: 'review', allowScenarioData: true } as const;
-const evidence: ModelEvidence = {
-  provider: pooled.provider, model: pooled.model, effort: pooled.reasoningEffort,
-  strengths: ['verification-automation'], evidence: 'local-policy', summary: 'Offline integration fixture.',
-  costUsdPerTask: null, durationSeconds: null, imageInput: false, contextTokens: 65_536,
-};
 const childBrief = 'PRIVATE_DELEGATION_FIXTURE: Verify the small sample.';
 const autoDenialReason = 'Offline Auto Review fixture denied the nested call';
 const routeCases = [
-  { label: 'smart fixed', wrapper: SMART_TOOL, category: 'quick', target: fixed, routeReview: false },
-  { label: 'smart routed', wrapper: SMART_TOOL, category: 'verification-automation', target: pooled, routeReview: true },
-  { label: 'reviewed', wrapper: REVIEWED_TOOL, category: 'verification-automation', target: pooled, routeReview: true },
+  { label: 'smart fixed', category: 'quick', target: fixed },
+  { label: 'smart routed', category: 'verification-automation', target: pooled },
+  { label: 'legacy reviewed profile', category: 'verification-automation', target: pooled },
 ] as const;
 type RouteCase = typeof routeCases[number];
 type Session = Agent['session'];
@@ -143,25 +137,20 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   await mount('dsh-permission-presets');
   await mount('dsh-experimental-auto-review', undefined, true);
   const routing = safeRouting();
-  routing.candidatePool = [{ provider: pooled.provider, model: pooled.model, effort: pooled.reasoningEffort }];
-  if (route.wrapper === REVIEWED_TOOL) {
+  if (route.label === 'legacy reviewed profile') {
     routing.reviewed = { mode: 'required', reviewer, priority: 'balanced', useAutomaticPool: true };
-  } else {
+    routing.candidatePool = [{ provider: pooled.provider, model: pooled.model, effort: pooled.reasoningEffort }];
+    routing.builtins[route.category] = { binding: { mode: 'explicit', ...route.target } };
+  } else if (route.label === 'smart fixed') {
     routing.smart = { mode: 'best-effort', reviewer };
     routing.builtins.quick = { binding: { mode: 'explicit', ...fixed } };
+  } else {
+    routing.scenarioRoutes = { 'debugging-qa': {
+      primary: { channel: 'dsh', provider: pooled.provider, model: pooled.model }, effort: pooled.reasoningEffort,
+    } };
   }
   fibers.push(await ctx.plugin({ ...router, apply: async (scoped: Context, config: Parameters<typeof router.apply>[1]) => {
-    const coverage = alpha4Coverage(scoped);
-    // Attest only the controlled transport for this test. Production registry,
-    // native tool identity, spawn provider, and authorization checks stay intact.
-    await new router.TeamRouter(scoped, config, { cards: [evidence], coverage: {
-      ...coverage,
-      assertReviewer: provider => assert.equal(provider, reviewer.provider),
-      assertCaller: (agent, provider) => {
-        assert.equal(provider, reviewer.provider);
-        coverage.assertNativeRegistry(agent);
-      },
-    } }).start();
+    await new router.TeamRouter(scoped, config).start();
   } }, { routing, stateDir: join(directory, 'routes') }));
 
   const children: Agent[] = [];
@@ -181,29 +170,23 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   assert.equal(ctx.agentTeams.isEnabled(root), team);
   assert.equal(alpha4Coverage(ctx).auditedRoot?.(root)?.kind, 'native');
   const targetName = team ? 'team_route_delegate' : 'subagent';
-  const run = async (name: string, taskId?: string, expectedRouteReviews = route.routeReview ? 1 : 0) => {
+  const run = async (name: string, taskId?: string) => {
     const args = { category: route.category, workload: 'general', depth: 'routine',
       prompt: childBrief, description: 'Verify fixture', name, ...(taskId === undefined ? {} : { taskId }) };
     const since = root.session.seq;
     const requestStart = transport.requests.length;
-    transport.callToolOnNextRequest(root.id, route.wrapper, args);
+    transport.callToolOnNextRequest(root.id, SMART_TOOL, args);
     root.followup(createUserMessage({ content: text('Delegate the fixture verification once.'), source: { kind: 'user' } }));
     await root.whenIdle();
     assert.deepEqual(errors, [], 'The native AgentLoop turn must not fail');
     const events = root.session.snapshotEvents(since);
     const calls = events.filter(event => event.type === 'tool/call');
-    assert.deepEqual(calls.map(event => event.data.name), [route.wrapper], 'Only the real model call is a native root call');
+    assert.deepEqual(calls.map(event => event.data.name), [SMART_TOOL], 'Only the real model call is a native root call');
     const callId = calls[0]!.data.callId;
     const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === callId);
     assert.ok(result?.type === 'tool/result', 'The AgentLoop must publish the wrapper result');
     const requests = transport.requests.slice(requestStart);
-    const reviews = requests.filter(request => request.purpose === 'team-router-review');
-    assert.equal(reviews.length, expectedRouteReviews, 'No paid reviewer for a fixed route or an inadmissible task');
-    for (const review of reviews) {
-      assert.equal(review.model, reviewer.model);
-      assert.equal(review.sessionId, undefined);
-      assert.doesNotMatch(JSON.stringify(review.messages), /PRIVATE_DELEGATION_FIXTURE/);
-    }
+    assert.deepEqual(requests.filter(request => request.purpose === 'team-router-review'), []);
     return { args, callId, events, requests, message: result.data.message };
   };
 
@@ -255,11 +238,9 @@ function assertNested(run: Run, route: RouteCase, targetName: string, isError: b
   return settle;
 }
 
-function assertAutoReviews(run: Run, route: RouteCase, targetName: string, id: string, nestedArgs: unknown) {
+function assertAutoReviews(run: Run, targetName: string, id: string, nestedArgs: unknown) {
   const auto = run.requests.filter(request => String(request.purpose) === 'auto-review');
-  const order = run.requests.flatMap(request => String(request.purpose) === 'auto-review' ? [pendingAction(request).name]
-    : request.purpose === 'team-router-review' ? [request.purpose] : []);
-  assert.deepEqual(order, [route.wrapper, ...(route.routeReview ? ['team-router-review'] : []), targetName]);
+  assert.deepEqual(auto.map(request => pendingAction(request).name), [SMART_TOOL, targetName]);
   for (const [index, request] of auto.entries()) {
     assert.equal(request.sessionId, id);
     assert.equal(request.model, 'strong');
@@ -281,7 +262,7 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
   const { ctx, root, run, transport, targetName, children, ended } = await installedFixture(t, true, route, true);
   const blocker = await ctx.agentTeams.createTask(root, { subject: 'Reproduce', description: 'Find the failing check' });
   const task = await ctx.agentTeams.createTask(root, { subject: 'Verify fix', description: 'Report remaining failures', blockedBy: [blocker.id] });
-  const refused = await run('too-early', task.id, 0);
+  const refused = await run('too-early', task.id);
   assert.equal(refused.message.isError, true);
   assert.match(JSON.stringify(refused.message.content), /not_started.*dependencies/);
   assert.equal(children.length, 0);
@@ -310,7 +291,7 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
   const board = ctx.agentTeams.getTask(root, task.id);
   assert.equal(board.ownerId, completed.id);
   assert.equal(board.status, 'in_progress', 'A normal worker exit does not accept the deliverable');
-  const duplicate = await run('replacement', task.id, 0);
+  const duplicate = await run('replacement', task.id);
   assert.equal(duplicate.message.isError, true);
   assert.equal(children.length, 1, 'A new name cannot bypass the existing owner');
   // Drive the public status and messaging tools via real AgentLoop turns, not
@@ -342,7 +323,7 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
     await Promise.all([received.started, follow]);
   } finally { received.release(); }
   assert.equal(new Set(children.map(child => child.id)).size, 1);
-  assert.equal(transport.requests.filter(req => req.purpose === 'team-router-review').length, 1);
+  assert.equal(transport.requests.filter(req => req.purpose === 'team-router-review').length, 0);
 });
 
 it('refuses the installed environment registry even with the local machine selected', hostOnly, async t => {
@@ -360,26 +341,35 @@ it('refuses the installed environment registry even with the local machine selec
 
 it('installed ordinary root: a Team task id is rejected before route review or child creation', hostOnly, async t => {
   const { run, children } = await installedFixture(t, false, routeCases[1]);
-  const denied = await run('wrong-mode', 'task-1', 0);
+  const denied = await run('wrong-mode', 'task-1');
   assert.equal(denied.message.isError, true);
   assert.match(JSON.stringify(denied.message.content), /Team/);
   assert.deepEqual(children, []);
 });
 
 for (const route of [routeCases[1], routeCases[2]]) {
-  it(`installed Team: ${route.label} refuses a brief revised while the model reviewer is running`, hostOnly, async t => {
+  it(`installed Team: ${route.label} refuses a brief revised during target model preflight`, hostOnly, async t => {
     const { ctx, root, run, transport, children } = await installedFixture(t, true, route);
     const task = await ctx.agentTeams.createTask(root, { subject: 'Verify sample', description: 'Original brief' });
-    const gate = transport.holdNextRequest(req => req.purpose === 'team-router-review');
-    const pending = run('stale-review', task.id);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const listModels = transport.listModels.bind(transport);
+    t.mock.method(transport, 'listModels', async (provider: string) => {
+      if (provider === route.target.provider) {
+        entered.resolve();
+        await release.promise;
+      }
+      return listModels(provider);
+    });
+    const pending = run('stale-brief', task.id);
     try {
-      await gate.started;
+      await Promise.race([entered.promise, pending.then(() => assert.fail('Expected target model preflight'))]);
       await ctx.agentTeams.updateTask(root, { taskId: task.id, expectedRevision: task.revision, action: 'edit', description: 'Different deliverable' });
-    } finally { gate.release(); }
+    } finally { release.resolve(); }
     const result = await pending;
     assert.equal(result.message.isError, true);
     assert.match(JSON.stringify(result.message.content), /team_task_changed/);
-    assert.equal(children.length, 0, 'A paid review of the old brief is not authority for the new one');
+    assert.equal(children.length, 0, 'A revised task must be re-read before starting its child');
   });
 }
 
@@ -395,7 +385,7 @@ for (const team of [false, true]) {
       const allowed = await run('allowed');
       assert.notEqual(allowed.message.isError, true, JSON.stringify(allowed.message.content));
       const innerAllowed = assertNested(allowed, route, targetName, false);
-      assertAutoReviews(allowed, route, targetName, root.id, innerAllowed.arguments);
+      assertAutoReviews(allowed, targetName, root.id, innerAllowed.arguments);
       assert.deepEqual(allowed.events.filter(event => event.type === 'approval/asked'), []);
       await assertChild('danger-full-access'); // Actual Auto preset semantics on alpha.4.
 
@@ -409,7 +399,7 @@ for (const team of [false, true]) {
         assert.equal(denied.message.isError, true);
         assert.match(JSON.stringify(denied.message.content), /no child was started/i);
         const inner = assertNested(denied, route, targetName, true);
-        assertAutoReviews(denied, route, targetName, root.id, inner.arguments);
+        assertAutoReviews(denied, targetName, root.id, inner.arguments);
         assert.equal(inner.error?.code, code);
         assert.equal(children.length, 1, 'A denied invocation must not add a child');
         const asked = denied.events.filter(event => event.type === 'approval/asked').map(event => event.data);

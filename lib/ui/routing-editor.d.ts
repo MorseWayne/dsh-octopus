@@ -2,6 +2,7 @@ import type { BuiltinId } from '../core/categories.ts';
 import { type LocalAgentsConfig } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import type { Binding, RoutingBehavior, RoutingConfig, Target } from '../core/routing-policy.ts';
+import { type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import type { ModelAuthorizationForm, Route } from './model-grants.ts';
 export interface RoutingFormValue {
     routing?: RoutingConfig | null;
@@ -41,6 +42,8 @@ export interface SmartDraft {
     reviewer?: NonNullable<RoutingConfig['smart']>['reviewer'];
 }
 export interface RoutingDraft {
+    scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
+    effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
     candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
     preference?: NonNullable<RoutingConfig['preference']>;
     reviewed?: NonNullable<RoutingConfig['reviewed']>;
@@ -89,13 +92,7 @@ export declare function routingConfigToDraft(input: unknown, persistedCustomIds?
 export declare function routingDraftToConfig(draft: RoutingDraft): RoutingConfig;
 export declare function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean;
 export declare function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean;
-/** Shared by the Save button and the writer. Saving a pool edit authorizes its explicit
- * selections. An unchanged form can repair the visible pool; merely editing a reviewer,
- * preference, or mode is not consent to grant a previously saved pool. */
-export declare function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig): {
-    readonly provider: string;
-    readonly model: string;
-}[];
+export declare function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig): Route[];
 export declare function routingConfigMutations(input: unknown): RoutingMutation[];
 export declare function routingDraftIssue(draft: RoutingDraft, catalog?: ModelCatalog, catalogReady?: boolean, ignoreSavedTargets?: boolean): RoutingValidationIssue | undefined;
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */
@@ -135,6 +132,8 @@ export declare class RoutingEditor {
     addCustomCategory(seed?: CustomCategorySeed, revision?: number | undefined): string | undefined;
     updateCustomCategory(id: string, patch: Partial<Pick<CustomCategoryDraft, 'id' | 'name' | 'purpose' | 'avoid' | 'enabled' | 'proactive' | 'binding'>>, revision?: number | undefined): void;
     removeCustomCategory(id: string, revision?: number | undefined): void;
+    setScenarioRule(id: string, rule: ScenarioRouteRule): void;
+    fillScenarioRoutes(load: () => Promise<Record<string, ScenarioRouteRule>>): Promise<'filled' | 'empty' | 'stale'>;
     discard(): void;
     applyRecommendations(preview: RecommendationPreview, revision?: number | undefined): boolean;
     save(options?: {

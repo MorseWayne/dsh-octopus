@@ -1,3 +1,4 @@
+import { endpointRank, resolveScenarioEffort } from './scenario-routing.ts';
 import { z } from 'zod';
 import type { ModelEvidence } from './model-evidence.ts';
 import { isBuiltinId } from './categories.ts';
@@ -28,47 +29,28 @@ export function tupleKey(card: Pick<ModelEvidence, 'provider' | 'model' | 'effor
   return JSON.stringify([card.provider, card.model, card.effort]);
 }
 const finite = (n: number | null | undefined): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
-const normalized = (n: number | null | undefined) => finite(n) ? Math.min(1, n / 100) : 0;
-
-/** Only published same-track estimates enter hard caps. Benchmark prices/timings are never account data. */
+/** Legacy evidence previews use the same model order and difficulty mapping as dispatch. */
 export function rankCandidates(cards: readonly ModelEvidence[], capabilities: ReadonlyMap<string, LiveCapability>,
   policy: RankingPolicy, category: string, scenario: Scenario): Candidate[] {
-  const software = scenario.workload === 'repository-code' || scenario.workload === 'terminal';
-  const weighted = cards.flatMap(card => {
+  const pairs = new Map<string, ModelEvidence[]>();
+  for (const card of cards) {
     const cap = capabilities.get(tupleKey(card));
-    const taskScore = scenario.workload === 'repository-code' ? card.benchmark?.codingPct : scenario.workload === 'terminal' ? card.benchmark?.terminalPct : null;
-    if (policy.minTaskBenchmarkPct !== undefined && (!finite(taskScore) || taskScore < policy.minTaskBenchmarkPct)) return [];
-    if (card.retired || !cap || !cap.efforts.includes(card.effort) || (scenario.image && (!cap.image || card.imageInput === false))
-      || (scenario.minContextTokens > 0 && (cap.contextTokens === null || cap.contextTokens < scenario.minContextTokens
-        || (card.contextTokens !== null && card.contextTokens < scenario.minContextTokens)))
-      || (policy.maxEstimatedUsd !== undefined && (!finite(card.costUsdPerTask) || card.costUsdPerTask > policy.maxEstimatedUsd))
-      || (policy.maxEstimatedSeconds !== undefined && (!finite(card.durationSeconds) || card.durationSeconds > policy.maxEstimatedSeconds))) return [];
-    // Constant weights are versioned heuristics, not success probabilities; a coding benchmark says nothing about prose or art.
-    const bench = card.benchmark;
-    const prior = card.strengths.includes(category);
-    const workPrior = scenario.workload === 'visual' ? card.strengths.some(s=>s==='artistry' || s==='visual-engineering')
-      : scenario.workload === 'prose' ? card.strengths.includes('writing') : false;
-    // Explicit cold-start competence floors for these two unrelated suites. Never let a poor singleton qualify by default.
-    const floor = scenario.workload==='repository-code' ? (scenario.depth==='complex'?44:40) : (scenario.depth==='complex'?60:57);
-    if (software ? !finite(taskScore) || taskScore<floor : !prior && !workPrior) return [];
-    const fit = (software ? taskScore! : 50) + (prior ? 4 : 0) + (workPrior ? 4 : 0)
-      + (scenario.depth === 'complex' && software ? normalized(bench?.index) * 4 : 0);
-    return [{ card, fit }];
+    if (!cap || card.retired || !cap.efforts.includes(card.effort)
+      || (scenario.image && (!cap.image || card.imageInput === false))
+      || scenario.minContextTokens > Math.min(cap.contextTokens ?? 0,card.contextTokens ?? Infinity)) continue;
+    const key = JSON.stringify([card.provider,card.model]);
+    const pair = pairs.get(key) ?? [];
+    pair.push(card);
+    pairs.set(key,pair);
+  }
+  const results = [...pairs.values()].flatMap(pair => {
+    const effort = resolveScenarioEffort(pair.map(c => c.effort),category,scenario.depth);
+    const card = pair.find(c => c.effort === effort);
+    return card ? [card] : [];
   });
-  // Two points of task-fit is the published equivalence band. Do not exchange material quality for price.
-  const floor = Math.max(...weighted.map(x=>x.fit)) - (policy.priority === 'quality' ? 0 : 2);
-  const scopedWork = scenario.depth==='routine' && software && ['quick','debugging','verification-automation','scout'].includes(category);
-  const qualifiedSpecialists = weighted.filter(x=>x.card.strengths.includes(category));
-  const peers = scopedWork && qualifiedSpecialists.length && policy.priority!=='quality' ? qualifiedSpecialists : weighted.filter(x=>x.fit >= floor);
-  const localCost = peers.some(x=>finite(x.card.costUsdPerTask));
-  const localTime = peers.some(x=>finite(x.card.durationSeconds));
-  const metric = (a:number|null,b:number|null) => a===b ? 0 : a===null ? 1 : b===null ? -1 : a-b;
-  return peers.map(x=>({...x, priority:policy.priority,
-    cost: localCost ? x.card.costUsdPerTask : software ? x.card.benchmark?.usdPerTask ?? null : null,
-    seconds: localTime ? x.card.durationSeconds : software && finite(x.card.benchmark?.minutesPerTask) ? x.card.benchmark!.minutesPerTask! * 60 : null,
-  })).sort((a,b) => (policy.priority==='speed' ? metric(a.seconds,b.seconds) || metric(a.cost,b.cost)
-    : metric(a.cost,b.cost) || metric(a.seconds,b.seconds)) || b.fit-a.fit || (tupleKey(a.card)<tupleKey(b.card)?-1:1))
-    .map((x,i)=>({...x, token:`c${i+1}`}));
+  const order = (card: ModelEvidence) => endpointRank(category,{channel:'dsh',provider:card.provider,model:card.model});
+  return results.sort((a,b) => order(a)-order(b) || tupleKey(a).localeCompare(tupleKey(b))).map((card,i) =>
+    ({card,priority:policy.priority,fit:0,token:'c'+(i+1),cost:null,seconds:null}));
 }
 
 export function reviewerPayload(ranked: readonly Candidate[], category: string, scenario: Scenario, priority: ReviewedPolicy['priority']) {
@@ -94,24 +76,6 @@ export function applyVerdict(text: string, candidates: readonly Candidate[], cat
   if (verdict.decision === 'abstain') throw new Error('Reviewer abstained; no delegation was started');
   const candidate = verdict.decision === 'approve' ? candidates[0] : candidates.find(x => x.token === verdict.id);
   if (!candidate || (verdict.decision === 'switch' && candidate === candidates[0])) throw new Error('Reviewer did not select a valid alternative; no delegation was started');
-  if (verdict.decision === 'switch') {
-    const a = candidates[0]!.card, b = candidate.card;
-    const cheaper = (x: number | null | undefined, y: number | null | undefined) => finite(x) && finite(y) && x < y;
-    const software = scenario.workload === 'repository-code' || scenario.workload === 'terminal';
-    const suite = scenario.workload === 'repository-code' ? 'codingPct' : 'terminalPct';
-    const focus = focusPrior[scenario.focus];
-    const supported = verdict.reason === 'task-fit' ? (!!focus && b.strengths.includes(focus) && !a.strengths.includes(focus))
-      : verdict.reason === 'quality' ? software && cheaper(a.benchmark?.[suite], b.benchmark?.[suite])
-      : verdict.reason === 'cost' ? cheaper(b.costUsdPerTask, a.costUsdPerTask)
-        || (software && a.costUsdPerTask === null && b.costUsdPerTask === null && cheaper(b.benchmark?.usdPerTask, a.benchmark?.usdPerTask))
-      : cheaper(b.durationSeconds, a.durationSeconds)
-        || (software && a.durationSeconds === null && b.durationSeconds === null && cheaper(b.benchmark?.minutesPerTask, a.benchmark?.minutesPerTask));
-    const nominee = candidates[0]!;
-    const adverse = (x:number|null,y:number|null)=>y!==null && (x===null || x>y);
-    const dominates = nominee.cost!==null && candidate.cost!==null && nominee.seconds!==null && candidate.seconds!==null
-      && nominee.cost<=candidate.cost && nominee.seconds<=candidate.seconds && (nominee.cost<candidate.cost || nominee.seconds<candidate.seconds);
-    const violatesPriority = candidate.priority==='speed' ? adverse(candidate.seconds,nominee.seconds) : adverse(candidate.cost,nominee.cost);
-    if (!supported || violatesPriority || dominates) throw new Error('Reviewer switch has no matching comparative evidence within task quality and priority policy; no delegation was started');
-  }
+  if (verdict.decision === 'switch') throw new Error('The diagnostic probe accepts no alternate route.');
   return { candidate, verdict };
 }

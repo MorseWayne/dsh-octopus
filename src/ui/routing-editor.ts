@@ -14,8 +14,8 @@ import {
 import type {
   Binding, BuiltinOverride, CustomCategory, RoutingBehavior, RoutingConfig, Target,
 } from '../core/routing-policy.ts';
-import { isSmartReviewerInCatalog, sameReviewerRoute } from './activation-request.ts';
-import { selectedModelPairs } from './pool-selection.ts';
+import { sameReviewerRoute } from './activation-request.ts';
+import { SCENARIO_GROUPS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { planModelGrant, requiredModelRoutes } from './model-grants.ts';
 import type { ModelAuthorizationForm, Route } from './model-grants.ts';
 
@@ -54,6 +54,8 @@ export interface SmartDraft {
   reviewer?: NonNullable<RoutingConfig['smart']>['reviewer'];
 }
 export interface RoutingDraft {
+  scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
+  effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
   candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
   preference?: NonNullable<RoutingConfig['preference']>;
   reviewed?: NonNullable<RoutingConfig['reviewed']>;
@@ -135,6 +137,8 @@ export function routingConfigToDraft(input: unknown, persistedCustomIds?: Readon
     binding: structuredClone(entry.binding),
   }));
   return {
+    ...(config.scenarioRoutes && {scenarioRoutes: structuredClone(config.scenarioRoutes)}),
+    ...(config.effortProfile && {effortProfile: structuredClone(config.effortProfile)}),
     defaultTarget: structuredClone(config.defaultTarget),
     behavior: { ...config.behavior },
     ...(config.candidatePool === undefined ? {} : {candidatePool: structuredClone(config.candidatePool)}),
@@ -169,6 +173,8 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   }));
   return parseRoutingConfig({
     version: 3,
+    ...(draft.scenarioRoutes && {scenarioRoutes: draft.scenarioRoutes}),
+    ...(draft.effortProfile && {effortProfile: draft.effortProfile}),
     defaultTarget: draft.defaultTarget,
     behavior: draft.behavior,
     ...(draft.candidatePool === undefined ? {} : {candidatePool: draft.candidatePool}),
@@ -199,29 +205,22 @@ export function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): bo
   } catch { return false; }
 }
 
-function fixedBindingsSignature(config: RoutingConfig): string {
-  return JSON.stringify([
-    config.defaultTarget,
-    BUILTIN_IDS.map(id => [id, config.builtins[id]?.enabled, config.builtins[id]?.binding]),
-    config.custom.map(x => [x.id, x.enabled, x.binding]),
-  ]);
+function configForSave(draft: RoutingDraft, baseline?: RoutingConfig): RoutingConfig {
+  const config = routingDraftToConfig(draft);
+  if (baseline && routingConfigFingerprint(config) === routingConfigFingerprint(baseline)) return config;
+  // A legacy smart profile can have a dormant explicit default. Keep that choice dormant on edit.
+  const keepSmartDefault = config.defaultTarget.mode === 'explicit' && (config.smart || config.reviewed?.useAutomaticPool);
+  delete config.smart;
+  delete config.reviewed;
+  delete config.preference;
+  delete config.candidatePool;
+  if (keepSmartDefault) config.smart = {mode:'best-effort'};
+  return config;
 }
 
-/** Shared by the Save button and the writer. Saving a pool edit authorizes its explicit
- * selections. An unchanged form can repair the visible pool; merely editing a reviewer,
- * preference, or mode is not consent to grant a previously saved pool. */
 export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig) {
-  let resolved = config;
-  if (!resolved) {
-    try { resolved = routingDraftToConfig(draft); }
-    catch { return []; }
-  }
-  const unchanged = !!baseline && routingConfigFingerprint(baseline) === routingConfigFingerprint(resolved);
-  const poolEdited = JSON.stringify(resolved.candidatePool) !== JSON.stringify(baseline?.candidatePool);
-  const pool = poolEdited || (unchanged && (resolved.smart || resolved.reviewed)) ? resolved.candidatePool : undefined;
-  const skipFixed = baseline && fixedBindingsSignature(baseline) === fixedBindingsSignature(resolved)
-    && (changesPolicy(draft, baseline) || (resolved.smart && !unchanged));
-  return [...selectedModelPairs([...(pool ?? []), ...(skipFixed ? [] : requiredModelRoutes(resolved))])];
+  try { return requiredModelRoutes(config ?? configForSave(draft,baseline)); }
+  catch { return []; } // An incomplete draft cannot authorize routes.
 }
 
 export function routingConfigMutations(input: unknown): RoutingMutation[] {
@@ -257,9 +256,6 @@ export function routingDraftIssue(
   catalogReady = catalog !== undefined,
   ignoreSavedTargets = draft.reviewed?.useAutomaticPool === true,
 ): RoutingValidationIssue | undefined {
-  if (draft.smart && !draft.smart.reviewer) {
-    return { section: 'default', field: 'reviewer', reason: 'required' };
-  }
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
     return { section: 'default', field: 'historyLimit', reason: 'history' };
@@ -467,6 +463,7 @@ export class RoutingEditor {
     if (this.disposed || this.state.saving || host.status !== 'ready' || !host.writable) return;
     const stale = host.revision !== revision || this.baselineChanged(host);
     const cloned = structuredClone(draft);
+    if (cloned.scenarioRoutes && !Object.keys(cloned.scenarioRoutes).length) delete cloned.scenarioRoutes;
     this.remember(cloned);
     this.publish({
       ...this.state, draft: cloned, revision, dirty: this.computeDirty(cloned), stale,
@@ -587,7 +584,9 @@ export class RoutingEditor {
     const nextEntry: CustomCategoryDraft = { ...current, ...patch, id: nextId, persisted: current.persisted };
     const nextCustom = [...draft.custom];
     nextCustom[index] = nextEntry;
-    this.edit({ ...draft, custom: nextCustom }, revision);
+    const routes = {...draft.scenarioRoutes};
+    if (nextId !== id && routes[id]) { routes[nextId] = routes[id]; delete routes[id]; }
+    this.edit({ ...draft, ...(draft.scenarioRoutes && {scenarioRoutes:routes}), custom: nextCustom }, revision);
   }
 
   removeCustomCategory(id: string, revision = this.state.revision): void {
@@ -597,7 +596,44 @@ export class RoutingEditor {
     if (nextCustom.length === draft.custom.length) return;
     this.customBindings.delete(id);
     this.explicitTargets.delete(id);
-    this.edit({ ...draft, custom: nextCustom }, revision);
+    const routes = {...draft.scenarioRoutes};
+    delete routes[id];
+    this.edit({ ...draft, ...(draft.scenarioRoutes && {scenarioRoutes:routes}), custom: nextCustom }, revision);
+  }
+
+  setScenarioRule(id: string, rule: ScenarioRouteRule): void {
+    const draft = this.state.draft;
+    if (!draft) return;
+    const routes = {...draft.scenarioRoutes};
+    if (rule.primary || rule.fallback || rule.effort) routes[id] = rule;
+    else delete routes[id];
+    this.edit({...draft,scenarioRoutes:routes});
+  }
+
+  async fillScenarioRoutes(load: () => Promise<Record<string, ScenarioRouteRule>>): Promise<'filled'|'empty'|'stale'> {
+    const {draft,revision} = this.state;
+    if (!draft || this.state.stale || this.state.saving) return 'stale';
+    const edited = new Set<string>();
+    const stop = this.subscribe(() => {
+      for (const {id} of SCENARIO_GROUPS) {
+        if (JSON.stringify(this.state.draft?.scenarioRoutes?.[id]) !== JSON.stringify(draft.scenarioRoutes?.[id])) edited.add(id);
+      }
+    });
+    try {
+      const proposed = await load();
+      const current = this.state;
+      if (this.disposed || !current.draft || current.stale || current.saving || current.revision !== revision) return 'stale';
+      if (!Object.values(proposed).some(row => row.primary)) return 'empty';
+      const routes = {...current.draft.scenarioRoutes};
+      for (const {id} of SCENARIO_GROUPS) {
+        const row = proposed[id];
+        if (!row?.primary || edited.has(id)) continue;
+        const effort = routes[id]?.effort;
+        routes[id] = {primary:row.primary, ...(row.fallback && {fallback:row.fallback}), ...(effort && {effort})};
+      }
+      this.edit({...current.draft,scenarioRoutes:routes},revision);
+      return 'filled';
+    } finally { stop(); }
   }
 
   discard(): void { if (!this.disposed && !this.state.saving) this.accept(); }
@@ -639,11 +675,6 @@ export class RoutingEditor {
       }
     })();
 
-    if (state.draft.smart && !state.draft.smart.reviewer) {
-      this.publish({ ...state, issue: { section: 'default', field: 'reviewer', reason: 'required' }, error: undefined, notice: undefined });
-      return false;
-    }
-
     const catalogReady = options.catalogReady ?? options.catalog !== undefined;
     const policyOnly = this.savedConfig !== undefined && policyOnlyEdit(state.draft, this.savedConfig);
     const policyChange = !!this.savedConfig && changesPolicy(state.draft, this.savedConfig);
@@ -657,7 +688,7 @@ export class RoutingEditor {
           return targets(before) === targets(after);
         } catch { return false; }
       })();
-      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || ((policyChange || !!state.draft.smart) && sameBindings));
+      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || ((policyChange || !!state.draft.smart || !!state.draft.scenarioRoutes) && sameBindings));
       if (issue) {
         this.publish({ ...state, issue, error: undefined, notice: undefined });
         return false;
@@ -665,16 +696,9 @@ export class RoutingEditor {
     }
 
     let parsedConfig: RoutingConfig;
-    try { parsedConfig = routingDraftToConfig(state.draft); }
+    try { parsedConfig = configForSave(state.draft,this.savedConfig); }
     catch (error) {
       this.publish({ ...state, error: { kind: 'validation', detail: error instanceof Error ? error.message : String(error) } });
-      return false;
-    }
-
-    const reviewer = parsedConfig.smart?.reviewer;
-    if (reviewer && !sameReviewerRoute(reviewer, this.savedConfig?.smart?.reviewer)
-        && !isSmartReviewerInCatalog(options.catalog, catalogReady, reviewer)) {
-      this.publish({ ...state, error: { kind: 'smartReviewerUnavailable', detail: '' }, issue: undefined, notice: undefined });
       return false;
     }
 
@@ -707,6 +731,16 @@ export class RoutingEditor {
 
     try {
       if (grant.kind === 'write') {
+        // The two settings entries have separate revisions. A newer routing edit may have disabled a category.
+        const live = this.form.getSnapshot();
+        if (live.revision !== state.revision) {
+          const active = live.value && requiredModelRoutes(routingFormConfig(live.value));
+          if (!active || required.some(r => !active.some(a => a.provider === r.provider && a.model === r.model))) {
+            this.accept();
+            this.publish({...this.state,error:{kind:'refused',detail:''}});
+            return false;
+          }
+        }
         const accepted = await this.grants.mutate([
           { op: 'set', path: ['enabled'], value: true },
           { op: 'set', path: ['allowedModels'], value: grant.routes },

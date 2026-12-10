@@ -103,8 +103,8 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
       <style>{workbenchStyles}</style>
       <h2>{t('title')}</h2>
       <p>
-        {config.reviewed ? t('legacyMode') : config.smart ? t('octopusSmart') : t('octopusFixed')} ·{' '}
-        {t(effectiveLocalAgentsConfig(config.localAgents).priority === 'local-first' ? 'localAgentsPriorityLocal' : 'localAgentsPriorityDsh')}
+        {t(config.behavior.delegationMode === 'passive' ? 'delegationPassive' :
+          config.behavior.delegationMode === 'orchestrator' ? 'delegationOrchestrator' : 'delegationSpecialistFirst')}
       </p>
       <p>
         {adapters.error ??

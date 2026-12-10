@@ -144,7 +144,7 @@ it('requires a direct live API instance in both roles, not a decorated adapter u
   assert.doesNotThrow(() => coverage.assertReviewer('api'));
 });
 
-it('native Settings refuses an unsafe activation before writing, preserves CAS, and can recover an old mixed profile', async t => {
+it('native Settings validates malformed selections before writing, preserves CAS, and can recover an old mixed profile', async t => {
   const root = await mkdtemp(join(tmpdir(), 'team-router-readiness-'));
   const dir = join(root, 'profile'), home = join(root, 'home');
   const patchPath = join(dir, 'cordis.patch.yml'), base = join(root, 'cordis.yml');
@@ -181,8 +181,8 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   assert.match(await readFile(patchPath,'utf8'), /candidatePool/);
   const managed = {...dormant, smart:{mode:'best-effort', reviewer:{provider:'api',model:'judge',allowScenarioData:true}}};
   h.adapters.set('antigravity-acp',{});
-  await assert.rejects(save({...dormant, smart:{mode:'best-effort'}}), /reviewer model is required/);
-  await assert.rejects(save({...managed,smart:{...managed.smart,reviewer:{provider:'antigravity-acp',model:'judge',allowScenarioData:true}}}),/not a verified/);
+  await save({...dormant, smart:{mode:'best-effort'}});
+  await save({...managed,smart:{...managed.smart,reviewer:{provider:'antigravity-acp',model:'judge',allowScenarioData:true}}});
   if (api) {
     h.adapters.set('api',api);
     await save(managed); // No whole-profile transport or idle-root gate in best-effort mode when reviewer is verified.
@@ -193,7 +193,7 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   h.adapters.delete('antigravity-acp');
   const descriptorBefore = descriptor(), bytesBefore = await readFile(patchPath);
   await assert.rejects(save({...dormant,candidatePool:[...dormant.candidatePool,...dormant.candidatePool]}), /duplicate candidate/);
-  await assert.rejects(save(automatic), /not a verified/);
+
   assert.deepEqual(await readFile(patchPath), bytesBefore);
   // alpha.4 allocates fresh Schemastery node ids on describe(); compare the persisted
   // layers, effective runtime form and CAS revision, not transient schema references.
@@ -211,7 +211,7 @@ it('native Settings refuses an unsafe activation before writing, preserves CAS, 
   }
 });
 
-it('boots a pre-upgrade smart config without a reviewer for recovery, then requires a reviewer or disable on save', async t => {
+it('boots a pre-upgrade smart config without a reviewer for recovery, then permits editing without a reviewer', async t => {
   const root = await mkdtemp(join(tmpdir(), 'team-router-smart-recovery-'));
   const dir = join(root, 'profile'), home = join(root, 'home');
   const patchPath = join(dir, 'cordis.patch.yml'), base = join(root, 'cordis.yml');
@@ -241,7 +241,8 @@ it('boots a pre-upgrade smart config without a reviewer for recovery, then requi
   const save = (value: unknown) => ctx!.settings.mutate(ns, [{ op: 'set', path: ['routing'], value }], descriptor().revision);
   assert.ok(descriptor(), 'legacy smart config without reviewer must still mount Settings for recovery');
   assert.deepEqual(descriptor().value.routing.smart, { mode: 'best-effort' });
-  await assert.rejects(save({ ...legacySmart, historyLimit: 50 }), /reviewer model is required/);
+  await save({ ...legacySmart, historyLimit: 50 });
+  assert.equal(descriptor().value.routing.historyLimit,50);
   await save({ ...createDefaultRoutingConfig(), candidatePool: legacySmart.candidatePool });
   assert.equal(descriptor().value.routing.smart, undefined);
 });

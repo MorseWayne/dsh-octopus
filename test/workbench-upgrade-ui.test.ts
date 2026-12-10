@@ -331,3 +331,22 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
   );
   assert.match(onlyGenHtml, /显示全部 1 个生成文件/);
 });
+
+test('scenario editor renders seven primary rows and folds category overrides in both languages', async () => {
+  const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
+  const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
+  const draft = routingConfigToDraft({version:3});
+  for (const dict of [en, zh]) {
+    const html = renderToStaticMarkup(React.createElement(ScenarioRoutes, {t:makeT(dict), draft, editor:{}, disabled:false}));
+    const [visible, details] = html.split('<details');
+    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 21);
+    assert.ok(visible!.includes(dict.scenarioFill));
+    for (const label of [dict.routePrimary,dict.routeFallback,dict.routeEffort]) {
+      assert.equal(visible!.split(`class="dtr-scenario-label">${label}</span>`).length-1,7);
+    }
+    assert.match(visible!, /@media\(max-width:640px\).*\.dtr-scenario-label\{display:block\}/);
+
+    assert.ok(details!.includes(dict.scenarioDetail));
+    assert.equal((details!.match(/type="checkbox"/g) ?? []).length, 13);
+  }
+});

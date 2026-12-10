@@ -72,6 +72,7 @@ export interface AgentAccountStatus {
 export declare function inferModelQuotaGroup(modelId: string): string | undefined;
 export interface TaskConstraints {
     writeMode?: LocalAgentWritePolicy;
+    requiresWorktree?: boolean;
     requiresResume?: boolean;
     requiresStrictReadOnly?: boolean;
     requiresImage?: boolean;

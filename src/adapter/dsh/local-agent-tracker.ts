@@ -1509,6 +1509,7 @@ const previewSchema = z.strictObject({
   category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
   approvalPolicy: z.enum(['auto', 'review', 'file-only']).optional(),
   writeMode: z.enum(['read-only', 'workspace-write', 'worktree']).optional(), worktree: z.boolean().optional(),
+  requiresWorktree: z.boolean().optional(), difficulty: z.enum(['light', 'standard', 'heavy']).optional(),
   workload: z.enum(workloads).optional(), focus: z.enum(focuses).optional(), depth: z.enum(['routine', 'complex']).optional(),
   refresh: z.boolean().optional(), requiresStrictReadOnly: z.boolean().optional(), requiresResume: z.boolean().optional(),
   requiresImage: z.boolean().optional(), requiresMcpBridge: z.boolean().optional(),

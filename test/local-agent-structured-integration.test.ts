@@ -165,6 +165,29 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     assert.equal(gh?.serverName, 'github');
   });
 
+  test('preflight reports the pinned executor and honors direct write policy for AGY scout turns', async () => {
+    const {ctx} = makeRichFakeContext({id:'owner', session:{header:{}}});
+    const routing = createDefaultRoutingConfig();
+    routing.localAgents = {...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write'};
+    const discovery = new LocalAgentDiscovery({probeFn:async id => ({
+      id, label:id === 'codex' ? 'Codex CLI' : 'AGY', enabled:true, available:true, signedIn:true, probedAt:1,
+      models:[{id:'ready',label:'Ready',efforts:[]}],
+    })});
+    const tools = new LocalAgentTools(ctx, {config:() => routing, root:() => true}, {discovery});
+    const missing = await tools.previewRoute({category:'deep', agent:'codex', model:'absent'});
+    assert.deepEqual(missing, {ok:false,refused:true,error:'Requested model "absent" is not available on Codex CLI.'});
+    const request = {category:'scout', agent:'agy'};
+    for (const [args, expected] of [
+      [request,'workspace-write'],
+      [{...request, writeMode:'read-only'},'read-only'],
+      [{...request, category:'code-review'},'read-only'],
+    ] as const) {
+      const result = await tools.previewRoute(args);
+      assert.ok(result.ok);
+      assert.equal(result.selection.writeBoundary,expected);
+    }
+  });
+
   test('preflight failure before worktree creation leaves zero orphan Git worktrees or branches', async () => {
     const { repo, worktrees, cleanup } = makeTempGitRepo();
     try {

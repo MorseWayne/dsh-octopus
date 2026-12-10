@@ -37,8 +37,8 @@ export declare const scenarioSchema: z.ZodObject<{
         prose: "prose";
     }>;
     depth: z.ZodEnum<{
-        routine: "routine";
         complex: "complex";
+        routine: "routine";
     }>;
     image: z.ZodDefault<z.ZodBoolean>;
     minContextTokens: z.ZodDefault<z.ZodNumber>;
@@ -63,16 +63,12 @@ export interface LiveCapability {
     efforts: readonly string[];
 }
 export declare function tupleKey(card: Pick<ModelEvidence, 'provider' | 'model' | 'effort'>): string;
-/** Only published same-track estimates enter hard caps. Benchmark prices/timings are never account data. */
+/** Legacy evidence previews use the same model order and difficulty mapping as dispatch. */
 export declare function rankCandidates(cards: readonly ModelEvidence[], capabilities: ReadonlyMap<string, LiveCapability>, policy: RankingPolicy, category: string, scenario: Scenario): Candidate[];
 export declare function reviewerPayload(ranked: readonly Candidate[], category: string, scenario: Scenario, priority: ReviewedPolicy['priority']): string;
 export declare function applyVerdict(text: string, candidates: readonly Candidate[], category: string, scenario: Scenario): {
     candidate: Candidate;
     verdict: {
         decision: "approve";
-    } | {
-        decision: "switch";
-        id: string;
-        reason: "quality" | "cost" | "speed" | "task-fit";
     };
 };

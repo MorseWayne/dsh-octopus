@@ -1,31 +1,22 @@
 import * as React from 'react';
-import { BUILTINS, BUILTIN_IDS } from '../core/categories.ts';
 import {
   formatLocalAgentLabel,
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
-  MAX_LOCAL_AGENT_EXCEPTIONS,
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS, MIN_WORKTREE_AUTO_CLEAN_DAYS,
   MAX_WORKTREE_SETUP_COMMAND_CHARS,
   MAX_WORKTREE_SHARED_DIRS,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
   localDiscoveryKey,
-  normalizeWorktreeRelativePath,
-  type LocalAgentException,
-  type LocalAgentId,
-  type LocalAgentModelEntry,
-  type LocalAgentPriority,
-  type LocalAgentStatus,
+  normalizeWorktreeRelativePath, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
-  type LocalAgentsConfig,
+  type LocalAgentsConfig
 } from '../core/local-agents.ts';
 import { Icon } from './ModelPicker.tsx';
-import { OctopusSelect } from './OctopusSelect.tsx';
 import { HostCapabilitiesSection } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
 import { executionLabel } from './octopus-labels.ts';
-import { openWorkbench } from './octopus-navigation.ts';
 import { localStatusView } from './local-agent-status.ts';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
@@ -68,43 +59,14 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     [statuses],
   );
 
-  const agentIds = [...new Set([...Object.keys(localCfg.agents), ...statusById.keys(), ...localCfg.exceptions.map(rule => rule.agent)])];
+  const agentIds = [...new Set([...Object.keys(localCfg.agents), ...statusById.keys()])];
   const entryFor = (id: string) => localCfg.agents[id] ?? { enabled: true };
-
-  const scopeOptions = React.useMemo(() => {
-    const items: Array<{ id: string; label: string }> = [{ id: '*', label: t('localAgentsScopeAll') }];
-    for (const id of BUILTIN_IDS) {
-      if (draft.builtins[id]?.enabled) {
-        items.push({ id, label: BUILTINS[id][locale].name });
-      }
-    }
-    for (const custom of draft.custom) {
-      if (custom.enabled) {
-        items.push({ id: custom.id, label: custom.name || custom.id });
-      }
-    }
-    return items;
-  }, [draft.builtins, draft.custom, locale, t]);
-
-  const duplicateKeys = React.useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const rule of localCfg.exceptions) {
-      const key = `${rule.agent}:${rule.scope}`;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
-  }, [localCfg.exceptions]);
-
 
   const update = (patch: Partial<LocalAgentsConfig>) => {
     onChange({ ...localCfg, ...patch });
   };
 
   const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
-
-  const setPriority = (priority: LocalAgentPriority) => {
-    if (priority !== localCfg.priority) update({ priority });
-  };
 
   const setWritePolicy = (next: LocalAgentWritePolicy) => {
     if (next !== writePolicy || localCfg.writePolicy !== next) {
@@ -140,89 +102,10 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
     update({ agents: { ...localCfg.agents, [id]: nextEntry } });
   };
 
-  const modelsFor = (id: LocalAgentId): LocalAgentModelEntry[] => statusById.get(id)?.models ?? [];
-
-  const addException = () => {
-    if (localCfg.exceptions.length >= MAX_LOCAL_AGENT_EXCEPTIONS) return;
-    const taken = new Set(localCfg.exceptions.map(r => `${r.agent}:${r.scope}`));
-    const preferredAgents: LocalAgentId[] = [
-      ...agentIds.filter(id => entryFor(id).enabled && (statusById.get(id)?.models.length ?? 0) > 0),
-      ...agentIds,
-    ];
-    let chosenAgent: LocalAgentId = preferredAgents[0] ?? 'codex';
-    let chosenScope = scopeOptions[1]?.id ?? '*';
-    outer: for (const agentId of new Set(preferredAgents)) {
-      for (const scopeOpt of [scopeOptions[1], ...scopeOptions].filter((x): x is { id: string; label: string } => Boolean(x))) {
-        if (!taken.has(`${agentId}:${scopeOpt.id}`)) {
-          chosenAgent = agentId;
-          chosenScope = scopeOpt.id;
-          break outer;
-        }
-      }
-    }
-    const firstModel = modelsFor(chosenAgent)[0];
-    const nextRule: LocalAgentException = {
-      agent: chosenAgent,
-      scope: chosenScope,
-      model: firstModel?.id ?? (chosenAgent === 'codex' ? 'gpt-6.2-sol' : chosenAgent === 'agy' ? 'gemini-4-neon' : ''),
-      ...(firstModel?.defaultEffort ? { effort: firstModel.defaultEffort } : {}),
-    };
-    update({ exceptions: [...localCfg.exceptions, nextRule] });
-  };
-
-  const updateException = (index: number, next: LocalAgentException) => {
-    const rows = [...localCfg.exceptions];
-    rows[index] = next;
-    update({ exceptions: rows });
-  };
-
-  const removeException = (index: number) => {
-    update({ exceptions: localCfg.exceptions.filter((_, i) => i !== index) });
-  };
-
   return <div className="dtr-local-pane">
-    {draft.reviewed && <p className="dtr-warning" role="status">{t('localAgentsStrictBlocked')}</p>}
     {probeError && <p className="dtr-muted dtr-warning" role="status">{t('localAgentsProbeUnavailable', { error: probeError })}</p>}
 
-    {view === 'basics' && <div className="dtr-readiness" role="status">
-      <span><i className="dtr-status-dot" data-active={statuses?.some(a => a.available && entryFor(a.id).enabled) ? 'true' : 'warn'} />{statuses ? t('quickReady', { count: statuses.filter(a => a.available && entryFor(a.id).enabled).length }) : t('localAgentsRefreshing')}</span>
-      <span>{t(writePolicy === 'worktree' ? 'localAgentsWritePolicyWorktree' : writePolicy === 'read-only' ? 'localAgentsWritePolicyReadOnly' : 'localAgentsWritePolicyDirect')}</span>
-      <span>{t(draft.behavior.delegationMode === 'orchestrator' ? 'delegationOrchestrator' : draft.behavior.delegationMode === 'specialist-first' ? 'delegationSpecialistFirst' : 'delegationPassive')}</span>
-      <span><i className="dtr-status-dot" data-active={draft.smart ? 'true' : 'false'} />{t(draft.smart ? 'octopusSmartOn' : 'octopusSmartOff')}</span>
-    </div>}
-    {/* Priority and write safety */}
     {(view === 'basics' || view === 'all') && <fieldset disabled={disabled}>
-      <section className="dtr-section" style={{ marginBlockStart: 0 }} aria-labelledby={`${instance}-local-priority`}>
-        <h3 id={`${instance}-local-priority`}>{t('localAgentsPriorityLabel')}</h3>
-        <div role="radiogroup" aria-labelledby={`${instance}-local-priority`} className="dtr-local-priority-grid" onKeyDown={e => radioKeys(e, ['local-first', 'dsh-first'] as const, localCfg.priority, setPriority)}>
-          {([
-            { id: 'local-first', title: t('localAgentsPriorityLocal'), note: t('localAgentsPriorityLocalHint') },
-            { id: 'dsh-first', title: t('localAgentsPriorityDsh'), note: t('localAgentsPriorityDshHint') },
-          ] as const).map(opt => {
-            const active = localCfg.priority === opt.id;
-            return <button key={opt.id} type="button" role="radio" aria-checked={active} tabIndex={active ? 0 : -1} className="dtr-mode"
-              onClick={() => setPriority(opt.id)}>
-              <span className="dtr-mode-title">{opt.title}</span>
-              {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
-              <span className="dtr-mode-copy">{opt.note}</span>
-            </button>;
-          })}
-        </div>
-        {view === 'basics' && <div className="dtr-quick-agents">
-          {(['codex', 'agy'] as const).map(id => {
-            const status = statusById.get(id);
-            const enabled = entryFor(id).enabled;
-            return <div key={id} className="dtr-quick-agent">
-              <i className="dtr-status-dot" data-active={enabled && status?.available ? 'true' : 'false'} />
-              <strong>{formatLocalAgentLabel(id, status?.label)}</strong>
-              <span className="dtr-muted">{t(!enabled ? 'localAgentsStatusDisabled' : status?.available ? 'localAgentsStatusReady' : busy ? 'localAgentsStatusLoading' : 'localAgentsUnconfirmed')}</span>
-              <button type="button" role="switch" aria-label={t('localAgentsEnableToggle', { agent: formatLocalAgentLabel(id, status?.label) })} aria-checked={enabled} className="dtr-switch dtr-switch-sm" disabled={disabled} onClick={() => toggleAgent(id)} />
-            </div>;
-          })}
-          <button type="button" className="dtr-link" onClick={() => openWorkbench('agents')}>{t('quickManage')} →</button>
-        </div>}
-      </section>
-
       {/* 1b. File write policy: read-only / isolated worktree / direct workspace write */}
       <section className="dtr-section" aria-labelledby={`${instance}-local-write-policy`}>
         <h3 id={`${instance}-local-write-policy`}>{t('localAgentsWritePolicyLabel')}</h3>
@@ -258,7 +141,6 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
           const entry = entryFor(id);
           const status = statusById.get(id);
           const effectiveFast = entry.fastMode ?? (status?.defaultServiceTier === 'priority');
-          const ruleCount = localCfg.exceptions.filter(r => r.agent === id).length;
           const badge = !entry.enabled
             ? { label: t('localAgentsStatusDisabled'), cls: 'dtr-pill-muted' }
             : busy && !status
@@ -326,11 +208,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
               ) : (
                 <span>{busy ? t('localAgentsStatusLoading') : t('localAgentsStatusMissing')}</span>
               )}
-              <span>
-                {ruleCount > 0
-                  ? t('localAgentsStrategyExceptions', { count: ruleCount })
-                  : t('localAgentsStrategyAuto')}
-              </span>
+              <span>{status?.models.map(m => m.label).join(' · ')}</span>
             </div>
             {id === 'codex' && <div className="dtr-local-fast dtr-local-card-head">
               <div className="dtr-stack">
@@ -348,132 +226,6 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
         })}
       </div>
     </section>}
-
-    {/* Incremental model exception rules */}
-    {(view === 'routing' || view === 'all') && <fieldset disabled={disabled}>
-      <section className="dtr-section" aria-labelledby={`${instance}-local-exceptions`}>
-        <div className="dtr-local-cards-head">
-          <div className="dtr-stack">
-            <div className="dtr-inline">
-              <h3 id={`${instance}-local-exceptions`}>{t('localAgentsExceptionsTitle')}</h3>
-              {localCfg.exceptions.length > 0 && <span className="dtr-pill dtr-pill-brand">{localCfg.exceptions.length}</span>}
-            </div>
-            <p className="dtr-muted">{t('localAgentsExceptionsPriority')}</p>
-          </div>
-          <button type="button" disabled={disabled || localCfg.exceptions.length >= MAX_LOCAL_AGENT_EXCEPTIONS} onClick={addException}>
-            {t('localAgentsAddException')}
-          </button>
-        </div>
-
-        {duplicateKeys.size > 0 && <p role="alert" className="dtr-error">{t('localAgentsDuplicateRule')}</p>}
-
-        {localCfg.exceptions.length === 0 ? (
-          <div className="dtr-exception-empty">
-            <p className="dtr-muted">{t('localAgentsExceptionsEmpty')}</p>
-          </div>
-        ) : (
-          <div className="dtr-exception-list">
-            {localCfg.exceptions.map((rule, index) => {
-              const liveModels = modelsFor(rule.agent);
-              const matchedModel = liveModels.find(m => m.id === rule.model);
-              const efforts = matchedModel?.efforts ?? [];
-              const isDup = duplicateKeys.has(`${rule.agent}:${rule.scope}`);
-              const scopeInList = scopeOptions.some(opt => opt.id === rule.scope);
-
-              return <div key={`${rule.agent}-${rule.scope}-${index}`} className={`dtr-exception-row${isDup ? ' dtr-exception-row-dup' : ''}`}>
-                <OctopusSelect
-                  aria-label={t('localAgentsAgentLabel')}
-                  disabled={disabled}
-                  searchable={false}
-                  value={rule.agent}
-                  onChange={next => {
-                    const nextAgent = next as LocalAgentId;
-                    const first = modelsFor(nextAgent)[0];
-                    updateException(index, {
-                      agent: nextAgent,
-                      scope: rule.scope,
-                      model: first?.id ?? (nextAgent === 'codex' ? 'gpt-6.2-sol' : nextAgent === 'agy' ? 'gemini-4-neon' : ''),
-                      ...(first?.defaultEffort ? { effort: first.defaultEffort } : {}),
-                    });
-                  }}
-                  options={agentIds.map(id => ({ value: id, label: formatLocalAgentLabel(id, statusById.get(id)?.label) }))}
-                />
-
-                <OctopusSelect
-                  aria-label={t('localAgentsScopeLabel')}
-                  disabled={disabled}
-                  minMenuWidth={200}
-                  value={rule.scope}
-                  onChange={next => {
-                    updateException(index, { ...rule, scope: next });
-                  }}
-                  options={[
-                    ...(!scopeInList ? [{ value: rule.scope, label: rule.scope }] : []),
-                    ...scopeOptions.map(opt => ({ value: opt.id, label: opt.label })),
-                  ]}
-                />
-
-                {liveModels.length > 0 ? (
-                  <OctopusSelect
-                    aria-label={t('localAgentsModelLabel')}
-                    disabled={disabled}
-                    minMenuWidth={240}
-                    searchPlaceholder={t('searchModels')}
-                    emptyText={t('noModels')}
-                    value={rule.model}
-                    onChange={nextModelId => {
-                      const found = liveModels.find(m => m.id === nextModelId);
-                      const nextEffort = found?.efforts.length
-                        ? (rule.effort && found.efforts.includes(rule.effort) ? rule.effort : found.defaultEffort ?? found.efforts[0])
-                        : undefined;
-                      updateException(index, {
-                        agent: rule.agent,
-                        scope: rule.scope,
-                        model: nextModelId,
-                        ...(nextEffort ? { effort: nextEffort } : {}),
-                      });
-                    }}
-                    options={[
-                      ...(!matchedModel ? [{ value: rule.model, label: t('localAgentsModelNotLive', { model: rule.model }) }] : []),
-                      ...liveModels.map(m => ({
-                        value: m.id,
-                        label: m.label,
-                        detail: m.label === m.id ? undefined : m.id,
-                      })),
-                    ]}
-                  />
-                ) : (
-                  <input type="text" aria-label={t('localAgentsModelLabel')} value={rule.model}
-                    onChange={e => updateException(index, { ...rule, model: e.currentTarget.value })} />
-                )}
-
-                <OctopusSelect
-                  aria-label={t('localAgentsEffortLabel')}
-                  searchable={false}
-                  value={rule.effort ?? ''}
-                  disabled={disabled || (liveModels.length > 0 && matchedModel !== undefined && efforts.length === 0)}
-                  onChange={val => {
-                    const { effort: _prev, ...rest } = rule;
-                    updateException(index, val ? { ...rest, effort: val } : rest);
-                  }}
-                  options={[
-                    { value: '', label: t('localAgentsEffortDefault') },
-                    ...(rule.effort && efforts.length > 0 && !efforts.includes(rule.effort) ? [{ value: rule.effort, label: rule.effort }] : []),
-                    ...(efforts.length > 0 ? efforts : ['low', 'medium', 'high', 'xhigh', 'max']).map(level => ({ value: level, label: level })),
-                  ]}
-                />
-
-                <button type="button" className="dtr-icon-button dtr-danger-button"
-                  aria-label={t('localAgentsRemoveException')} title={t('localAgentsRemoveException')}
-                  onClick={() => removeException(index)}>
-                  ✕
-                </button>
-              </div>;
-            })}
-          </div>
-        )}
-      </section>
-    </fieldset>}
 
     {(view === 'agents' || view === 'all') && <>
     <HostCapabilitiesSection config={localCfg.hostCapabilities} disabled={disabled} t={t} locale={locale}

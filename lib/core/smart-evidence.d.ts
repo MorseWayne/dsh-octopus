@@ -1,5 +1,5 @@
 import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
-import { type Candidate, type LiveCapability, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
+import { rankCandidates } from './reviewed-routing.ts';
 /**
  * Resolves smart-routing cards for a live (provider, model) route across its advertised efforts.
  * Exact route-specific cards in `base` win first (preserving channel context caps and overrides).
@@ -12,4 +12,4 @@ export declare function smartCardsForRoute(provider: string, model: string, effo
 /** Strict mode is unchanged. Best effort first uses the established measured ranking. If no
  * measured software nominee exists, permit only a documented task match with no contradictory
  * measurement. Never turn an absent score into a number or bypass a price/time/score ceiling. */
-export declare function rankSmartCandidates(cards: readonly ModelEvidence[], caps: ReadonlyMap<string, LiveCapability>, policy: RankingPolicy, category: string, scenario: Scenario): Candidate[];
+export declare const rankSmartCandidates: typeof rankCandidates;

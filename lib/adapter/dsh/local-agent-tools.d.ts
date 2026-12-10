@@ -92,12 +92,11 @@ export declare class LocalAgentTools {
         error: string;
     }>;
     private prepareRoute;
-    previewRoute(args: LocalAgentPreviewRequest): Promise<{
+    previewRoute(args: LocalAgentPreviewRequest, signal?: AbortSignal): Promise<{
         ok: true;
         selection: LocalAgentPreviewSelection;
-        refused?: never;
-        error?: never;
     } | {
+        reason?: "effort-profile";
         ok: false;
         refused: true;
         error: string;

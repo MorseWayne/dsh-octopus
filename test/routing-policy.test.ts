@@ -107,7 +107,7 @@ describe('V3 strict parsing and fingerprint', () => {
       assert.notEqual(routingConfigFingerprint(off),routingConfigFingerprint(fixed));
     }
     assert.equal(parseRoutingConfig({...auto,preference:'cost'}).reviewed!.priority,'cost');
-    rejectConfig({...old,preference:'quality'},/must match/); rejectConfig({...fixed,preference:'fast'},/priority/);
+    assert.equal(parseRoutingConfig({...old,preference:'quality'}).preference,'quality'); rejectConfig({...fixed,preference:'fast'},/priority/);
     rejectConfig({...fixed,preference:undefined},/priority/); rejectConfig({...fixed,useAutomaticPool:true},/unknown/);
   });
   it('defaults omitted top-level fields only, validates version, and detaches views', () => {

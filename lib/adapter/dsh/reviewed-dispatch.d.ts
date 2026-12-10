@@ -1,10 +1,9 @@
+import type { LocalAgentPreviewRequest, LocalAgentPreviewSelection } from '../../core/local-agent-runs.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
-import { type ModelEvidence } from '../../core/model-evidence.ts';
 import { type RoutingConfig } from '../../core/routing-policy.ts';
-import { type Candidate, type Scenario } from '../../core/reviewed-routing.ts';
 import { type AuthorizedRoute } from './authorization.ts';
 import { type ReviewedCoverage } from './reviewed-coverage.ts';
 declare module '@deepseek-ai/dsh-llm' {
@@ -14,9 +13,17 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 export declare const REVIEWED_TOOL = "reviewed_subagent";
 export declare const SMART_TOOL = "smart_subagent";
-export declare const SMART_HINT = "For plugin-managed new delegations use smart_subagent with an active category, workload and depth. Categories without a fixed model preference use the saved candidate list with required reviewer approval; categories with an explicit fixed preference honor their fixed model directly. If selection fails, report it; do not fall back to a different tool. Continue existing agents normally.";
-export declare const REVIEWED_HINT = "For every new delegation call reviewed_subagent: choose an active category and structured workload/depth. Never start a child via raw subagent, fork, team_route_delegate, workflow or an adapter-native delegate. Continue existing agents normally.";
+type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'team_route_delegate';
+export declare const SMART_HINT = "For new delegations use smart_subagent with an active category. The scenario primary and fallback are checked in order. Effort follows task difficulty unless explicitly set.";
 interface Access {
+    previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal): Promise<{
+        ok: true;
+        selection: LocalAgentPreviewSelection;
+    } | {
+        ok: false;
+        error: string;
+        reason?: 'effort-profile';
+    }>;
     config(): RoutingConfig;
     root(agent: Agent): boolean;
     teamLead(agent: Agent): boolean;
@@ -25,25 +32,6 @@ interface Access {
     grants(agent: Agent): readonly AuthorizedRoute[] | null;
 }
 export declare function bounded<T>(signal: AbortSignal, promise: Promise<T>): Promise<T>;
-declare function checkedVerdict(text: string, ranked: readonly Candidate[], category: string, scenario: Scenario): {
-    candidate: Candidate;
-    verdict: {
-        decision: "approve";
-    } | {
-        decision: "switch";
-        id: string;
-        reason: "quality" | "cost" | "speed" | "task-fit";
-    };
-};
-export interface ShortlistReviewOutcome {
-    candidate: Candidate;
-    verdict: ReturnType<typeof checkedVerdict>['verdict'];
-}
-/** Reuses the existing reviewer protocol to review a bounded candidate shortlist. */
-export declare function reviewShortlist(ctx: Pick<Context, 'llm'>, reviewer: Readonly<{
-    provider: string;
-    model: string;
-}>, ranked: readonly Candidate[], category: string, scenario: Scenario, priority: 'balanced' | 'quality' | 'cost' | 'speed', signal: AbortSignal): Promise<ShortlistReviewOutcome>;
 export interface ReviewerProbeResult {
     /** prepareCall returned the requested single-use call, not proof of upstream delivery. */
     prepared: boolean;
@@ -87,7 +75,6 @@ export declare class ReviewedDispatcher {
     private readonly coverage;
     private readonly batchErrorTypes;
     private readonly hostPipeline?;
-    private readonly cards;
     private readonly tickets;
     private readonly lifetime;
     private generation;
@@ -103,12 +90,9 @@ export declare class ReviewedDispatcher {
     liveAgentTool(agent: Agent, name: string): ToolDefinition | undefined;
     private executeDelegation;
     private submitDelegation;
-    private readonly parentSteps;
-    constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage, cards?: readonly ModelEvidence[]);
+    constructor(ctx: Context, access: Access, coverage?: ReviewedCoverage);
     private partialBatch;
-    assertCoverage(agent: Agent, provider: string): void;
     install(): void;
-    private rawName;
     takeTeamBinding(exec: Readonly<ToolExecution>): {
         entering: () => void;
         accepted: (name: string, executionId: string, task?: {
@@ -126,91 +110,106 @@ export declare class ReviewedDispatcher {
         check: () => void;
     } | undefined;
     guard(exec: Readonly<ToolExecution>): string | undefined;
-    run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: typeof REVIEWED_TOOL | typeof SMART_TOOL): Promise<{
-        selectedTarget: {
-            mode: "explicit";
-            provider: string;
-            model: string;
-            reasoningEffort?: string;
+    run(raw: Record<string, unknown>, exec: ToolRunContext, toolName?: ManagedEntry): Promise<{
+        runId: string;
+        turn: number;
+        channel: string;
+        explanation: {
+            excluded: (string | {
+                agent: import("../../index.ts").AgentId;
+                accountId?: string;
+                reason: "disabled" | "unavailable" | "missing-capability" | "account-mismatch" | "account-exhausted" | "quota-avoided" | "model-mismatch";
+                detail: string;
+            })[];
+            summary: string;
+            selectionMode: import("../../core/local-agents.ts").LocalAgentSelectionMode;
+            chosen: {
+                agent: import("../../index.ts").AgentId;
+                label: string;
+                model: string;
+                effort?: string;
+                accountId?: string;
+                quotaState: import("../../index.ts").AgentQuotaHealth;
+            };
         };
         activation: {
-            [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
-        };
-        review: {
-            evidenceVersion: string;
-            category: string;
-            scenario: {
-                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
-                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
-                depth: "routine" | "complex";
-                image: boolean;
-                minContextTokens: number;
-            };
-            priority: "quality" | "balanced" | "cost" | "speed";
-            reviewer: null;
-            mode: string;
-            pool: string;
-            selection: string;
-            qualified: number;
-            reviewedCandidates: number;
-            nomination: string;
-            decision: {
-                decision: string;
-            };
-            selected: string;
+            name: string;
+            executionId: string;
         };
         status: "accepted";
         name: string;
         nextAction: "Continue independent work; if only waiting, end the turn for automatic delivery.";
     } | {
-        selectedTarget: {
+        activation: {
+            [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
+        };
+        explanation: {
+            excluded: (string | {
+                agent: import("../../index.ts").AgentId;
+                accountId?: string;
+                reason: "disabled" | "unavailable" | "missing-capability" | "account-mismatch" | "account-exhausted" | "quota-avoided" | "model-mismatch";
+                detail: string;
+            })[];
+            summary: string;
+            selectionMode: import("../../core/local-agents.ts").LocalAgentSelectionMode;
+            chosen: {
+                agent: import("../../index.ts").AgentId;
+                label: string;
+                model: string;
+                effort?: string;
+                accountId?: string;
+                quotaState: import("../../index.ts").AgentQuotaHealth;
+            };
+        };
+        selectedTarget?: {
             mode: "explicit";
             provider: string;
             model: string;
             reasoningEffort?: string;
         };
+        status: "accepted";
+        name: string;
+        nextAction: "Continue independent work; if only waiting, end the turn for automatic delivery.";
+    } | {
+        runId: string;
+        turn: number;
+        channel: string;
+        explanation: {
+            category: string;
+            excluded: string[];
+            selected: {
+                mode: "explicit";
+                provider: string;
+                model: string;
+                reasoningEffort?: string;
+            };
+        };
+        activation: {
+            name: string;
+            executionId: string;
+        };
+        status: "accepted";
+        name: string;
+        nextAction: "Continue independent work; if only waiting, end the turn for automatic delivery.";
+    } | {
         activation: {
             [key: string]: import("@deepseek-ai/dsh-util-values").JsonValue;
         };
-        review: {
-            mode: string;
-            pool: string;
-            selection: string;
-            qualified: number;
-            reviewedCandidates: number;
-            nomination: string;
-            decision: {
-                decision: "approve";
-            } | {
-                decision: "switch";
-                id: string;
-                reason: "quality" | "cost" | "speed" | "task-fit";
-            } | {
-                decision: "not-configured";
-            };
-            selected: string;
-            nominationReason: {
-                taskEvidence: string;
-                categoryPrior: boolean;
-                qualityBand: string;
-                peerOrder: string;
-                costBasis: string;
-                durationBasis: string;
-            };
-            reviewer?: {
+        explanation: {
+            category: string;
+            excluded: string[];
+            selected: {
+                mode: "explicit";
                 provider: string;
                 model: string;
-            } | null;
-            evidenceVersion: string;
-            category: string;
-            scenario: {
-                focus: "debugging" | "none" | "interaction" | "creative-direction" | "explanation" | "cross-module" | "verification" | "data-contract" | "discovery";
-                workload: "general" | "repository-code" | "terminal" | "visual" | "prose";
-                depth: "routine" | "complex";
-                image: boolean;
-                minContextTokens: number;
+                reasoningEffort?: string;
             };
-            priority: "quality" | "balanced" | "cost" | "speed";
+        };
+        selectedTarget?: {
+            mode: "explicit";
+            provider: string;
+            model: string;
+            reasoningEffort?: string;
         };
         status: "accepted";
         name: string;

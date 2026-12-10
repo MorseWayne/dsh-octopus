@@ -50,6 +50,6 @@ test('offline automatic-pool example: exact grants + advertised effort; absences
   assert.equal(previewSample('fix','balanced',catalog,true,{status:'loading',writable:false}).top,undefined);
   assert.equal(previewSample('fix','balanced',catalog,true,{...grants,value:{enabled:false,allowedModels:[{provider,model}]}}).top,undefined);
   const prose=previewSample('prose','balanced',catalog,true,grants);
-  assert.equal(prose.top,undefined);assert.equal(prose.rows.find(r=>r.card.model===model)?.reason,'taskUnsuitable');
+  assert.equal(prose.top?.model,model);assert.equal(prose.rows.find(r=>r.card.model===model)?.reason,'shortlisted');
   assert.equal(prose.rows.find(r=>r.card.model==='gemini-4-argon')?.reason,'personalUnavailable');
 });

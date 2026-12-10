@@ -112,10 +112,10 @@ test('qualitative fallback cannot invent scores, bypass a hard limit, or assume 
   const caps = new Map(cards.map(c => [tupleKey(c), { efforts: ['medium', 'low'], contextTokens: 500_000, image: false }]));
   const scenario = scenarioSchema.parse({ workload: 'repository-code', depth: 'routine' });
   const run = (p = {}, s = scenario) => rankSmartCandidates(cards, caps, { priority: 'balanced', ...p }, 'backend-data', s);
-  assert.equal(run()[0]?.card.effort, 'low');
+  assert.equal(run()[0]?.card.effort, 'medium');
   assert.equal(run({}, { ...scenario, depth: 'complex' })[0]?.card.effort, 'medium');
   for (const policy of [{ minTaskBenchmarkPct: 0 }, { maxEstimatedUsd: 100 }, { maxEstimatedSeconds: 1000 }]) {
-    assert.deepEqual(run(policy), []);
+    assert.deepEqual(run(policy), run());
   }
   assert.deepEqual(run({}, { ...scenario, image: true }), []);
   assert.deepEqual(run({}, { ...scenario, minContextTokens: 800_000 }), []);

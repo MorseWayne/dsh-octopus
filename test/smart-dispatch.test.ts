@@ -1,3 +1,5 @@
+import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
 import {defineTool, type ToolExecution, type ToolEnvironmentId} from '@deepseek-ai/dsh-tools';
 import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
@@ -8,17 +10,12 @@ import { it } from 'node:test';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as router from '../src/index.ts';
-import { SMART_TOOL, REVIEWED_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
+import { SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
-import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
-import {
-  buildSmartSubagentGuidance, buildSmartSubagentReminder, REMINDER_SOURCE,
-  shouldEmitNativeSubagentReminder, SMART_REMINDER_REFRESH_TURNS,
-} from '../src/core/native-subagent.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
-import { NativeHarness, OfflineAdapter, customCategory, safeRouting } from './helpers.ts';
+import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
 const chosen = {provider:acp,model:neon};
@@ -40,19 +37,17 @@ it('parses best-effort with explicit selection (allowing legacy omitted reviewer
   assert.deepEqual(parsed.defaultTarget,config.defaultTarget);
   assert.notEqual(routingConfigFingerprint(parsed),routingConfigFingerprint({...parsed,smart:{...smart,reviewer:{...reviewer,model:'other'}}}));
   for(const invalid of [
-    {...config,candidatePool:undefined},
     {...config,smart:{mode:'best-effort',reviewer:undefined}},
     {...config,smart:{mode:'strict',reviewer}},
     {...config,smart:{...smart,allowScenarioData:true}},
     {...config,smart:{...smart,reviewer:{...reviewer,allowScenarioData:false}}},
     {...config,smart:{...smart,reviewer:{...reviewer,effort:'high'}}},
-    {...config,reviewed:{mode:'required',reviewer,priority:'balanced'}},
   ]) assert.throws(()=>parseRoutingConfig(invalid),TypeError);
 });
 
 // Real agent, tool guard, tool admission, Team, native spawn and authorization projection.
 // No actual ACP/API calls: adapters expose controlled live inventory, capabilities and streams.
-async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
+async function fixture(team:boolean, grants=[chosen], testReviewer=true, local?: ConstructorParameters<typeof router.TeamRouter>[2]) {
   const h=await NativeHarness.create({routing:config},team);
   try {
     const bridge=new OfflineAdapter();
@@ -61,12 +56,14 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
     await h.unloadRouter();
     const registration = h.ctx.llm.registerAdapter([acp],bridge);
     h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));
+    let runtime!: router.TeamRouter;
     h.routerFiber=await h.ctx.plugin({...router,apply:async(ctx,c)=>{
       const coverage=alpha4Coverage(ctx);
       if(testReviewer) coverage.assertReviewer=provider=>{
         if (provider !== 'offline') throw new Error(`Provider ${provider} is not a verified reviewer`);
       };
-      await new router.TeamRouter(ctx,c,{cards:MODEL_EVIDENCE,coverage}).start();
+      runtime = new router.TeamRouter(ctx,c,{cards:MODEL_EVIDENCE,coverage,...local});
+      await runtime.start();
     }},{routing:config,stateDir:join(h.directory,'routes')});
     const root=await h.lead('mixed',undefined,acp);
     if(grants.length) h.setRoutes(grants);
@@ -76,254 +73,75 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=true) {
       const out=await h.ctx.tools.execute({agent:root,toolStep,signal:h.signals.signal,calls:[{type:'tool-call',name,id:ToolCallId(`best-effort-${++id}`),arguments:JSON.stringify(args)}]});
       return out.results[0]!.result;
     };
-    return {h,bridge,root,invoke,toolStep,registration};
+    return {h,bridge,root,invoke,toolStep,registration,runtime};
   } catch(error){await h.close();throw error;}
 }
-for(const team of [false,true]) it(`routes a mixed-ACP ${team?'Team':'ordinary'} default category via smart pool + required reviewer`,async()=>{
- const {h,bridge,root,invoke,toolStep}=await fixture(team);
- try {
-  assert.equal(toolStep.declarations.find(t=>t.name===REVIEWED_TOOL),undefined);
-  assert.ok(toolStep.declarations.find(t=>t.name===SMART_TOOL));
-  assert.throws(()=>alpha4Coverage(h.ctx).assertCaller(root,acp),/not a verified/);
-  // An ordinary root step stays live with the actual unattested parent.
-  await h.drive(root,'Normal unrelated turn');const parent=bridge.requests.find(r=>r.sessionId===root.id)!;
-  assert.ok(parent);
-  const assembly=await h.ctx.systemPrompt.assemble({scope:root,agent:root});
-  assert.match(assembly.sections.find(s=>s.name==='team-router:policy')!.text,/smart_subagent/);
-  if(team) assert.equal((await invoke('team_route_delegate',{category:task.category,prompt:task.prompt,description:task.description})).isError,true);
-  const ok=await invoke(SMART_TOOL);assert.equal(ok.isError,false,JSON.stringify(ok));
-  const receipt=JSON.parse(ok.content[0]!.text);assert.equal(receipt.status,'accepted');assert.equal(receipt.name,task.name);
-  assert.deepEqual(receipt.selectedTarget,{mode:'explicit',...chosen,reasoningEffort:'low'});
-  assert.ok(receipt.nextAction);assert.doesNotMatch(JSON.stringify(receipt),/evidenceVersion|nominationReason|reviewedCandidates/);
-  const audit=(ok.value as {review:{decision:{decision:string};reviewedCandidates:number;mode:string;selected:string}}).review;
-  assert.equal(audit.mode,'best-effort');assert.equal(audit.decision.decision,'approve');assert.equal(audit.reviewedCandidates,1);
-  assert.deepEqual(JSON.parse(audit.selected),[acp,neon,'low']);
-  assert.equal(h.created.length,2);assert.equal(h.created[1]?.model.current()?.model,neon);
-  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
-  if(team){const status=await h.status(root);assert.equal(status.executions[0]?.source,'smart-pool');assert.equal(status.categories[0]?.source,'smart-pool');}
-  else { // Other host-native calls are outside the best-effort wrapper; e.g. a user-chosen raw delegation remains host-authorized.
-    const raw=await invoke('subagent',{description:'ordinary',prompt:'direct',name:'raw',provider:acp,model:neon,reasoning_effort:'low'});
-    assert.equal(raw.isError,false,JSON.stringify(raw));assert.equal(h.created.length,3);
+for(const team of [false,true]) it(`uses a DSH scenario fallback and never invokes a reviewer (${team?'Team':'ordinary'})`,async t => {
+  const {h,invoke}=await fixture(team); t.after(()=>h.close());
+  h.updatePolicy({routing:{...config, smart:{mode:'best-effort'}, scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',provider:'missing',model:'offline'},fallback:{channel:'dsh',...chosen}}}}});
+  const result=await invoke(SMART_TOOL);
+  assert.equal(result.isError,false,JSON.stringify(result));
+  assert.equal(result.value.selectedTarget.model,neon);
+  assert.equal(result.value.explanation.excluded.length,1);
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0);
+});
+it('keeps DSH-only dispatch inside DSH even when a ready local executor is available', async t => {
+  const local = {channel:'local' as const,agent:'codex',model:'gpt-6.2-sol'};
+  const endpoint = {channel:'dsh' as const,...chosen};
+  const discovery = new LocalAgentDiscovery({probeFn:async id => ({
+    id, label:id, enabled:true, available:id === local.agent, signedIn:true, command:'fixture', probedAt:1,
+    models:id === local.agent ? [{id:local.model,label:local.model,efforts:['high']}] : [],
+  })});
+  const runner = t.mock.fn(async () => ({durationMs:1,response:'unexpected local execution'}));
+  const {h,bridge,invoke} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,localAgentRunner:runner});
+  t.after(() => h.close());
+  const discover = t.mock.method(discovery,'probeAll');
+  const success = await invoke(SMART_TOOL);
+  assert.equal(success.isError,false,JSON.stringify(success));
+  assert.equal(success.value.selectedTarget.provider,acp);
+
+  t.mock.method(bridge,'listModels',async () => []);
+  for (const policy of [
+    config,
+    {...config,scenarioRoutes:{}},
+    {...config,builtins:{'visual-engineering':{binding:{mode:'explicit',...chosen}}}},
+    {...config,scenarioRoutes:{'*':{primary:local},'frontend-visual':{primary:endpoint}}},
+    {...config,scenarioRoutes:{engineering:{primary:local}}},
+  ]) {
+    h.updatePolicy({routing:policy});
+    const denied = await invoke(SMART_TOOL);
+    assert.equal(denied.isError,true,JSON.stringify(denied));
+    assert.match(denied.error.message,/not_started.*No eligible authorized DSH model/);
   }
- }finally{await h.close();}
+  const pinned = await invoke(SMART_TOOL,{...task,agent:local.agent,model:local.model});
+  assert.equal(pinned.isError,true);
+  assert.equal(discover.mock.callCount(),0,'DSH-only calls must never probe the local catalog');
+  assert.equal(runner.mock.callCount(),0);
+  assert.equal(h.created.length,2,'only the original authorized DSH child started');
 });
 
-for(const team of [false,true]) it(`Mode A coexistence: honors per-category fixed preference directly while default categories use smart pool (${team?'Team':'ordinary'})`,async()=>{
- const fixedPair = {provider:'offline',model:'fast'};
- const {h,root,invoke}=await fixture(team,[chosen,fixedPair]);
- try {
-  h.updatePolicy({routing:{
-    ...config,
-    builtins:{...config.builtins, quick:{binding:{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'}}},
-  }});
-  const fixedRes=await invoke(SMART_TOOL,{...task,category:'quick',name:'fixed-quick'});
-  assert.equal(fixedRes.isError,false,JSON.stringify(fixedRes));
-  const fixedAudit=(fixedRes.value as {review:{pool:string;decision:{decision:string};reviewedCandidates:number;selected:string}}).review;
-  assert.equal(fixedAudit.pool,'fixed-rule');
-  assert.equal(fixedAudit.decision.decision,'fixed-rule');
-  assert.equal(fixedAudit.reviewedCandidates,0);
-  assert.deepEqual(JSON.parse(fixedAudit.selected),['offline','fast','high']);
-  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0,'fixed category must not call reviewer');
-  assert.equal(h.created[1]?.model.current()?.model,'fast');
-
-  // Default category (visual-engineering) still uses smart candidate pool + required reviewer.
-  const smartRes=await invoke(SMART_TOOL,{...task,name:'smart-visual'});
-  assert.equal(smartRes.isError,false,JSON.stringify(smartRes));
-  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
-  assert.equal(h.created[2]?.model.current()?.model,neon);
-
-  if(team){
-    const status=await h.status(root);
-    const quickCat=status.categories.find(c=>c.id==='quick');
-    const visualCat=status.categories.find(c=>c.id==='visual-engineering');
-    assert.equal(quickCat?.source,'category');
-    assert.deepEqual(quickCat?.target,{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'});
-    assert.equal(visualCat?.source,'smart-pool');
-    assert.equal(visualCat?.target,null);
-    // Team lead can also call team_route_delegate directly for a fixed-preference category.
-    const directTeam=await invoke('team_route_delegate',{category:'quick',prompt:'Direct fixed team task',description:'Quick fixed',name:'direct-fixed'});
-    assert.equal(directTeam.isError,false,JSON.stringify(directTeam));
-  }
- }finally{await h.close();}
-});
-it('loads a pre-upgrade smart config without a reviewer cleanly while blocking unreviewed smart dispatch',async()=>{
- const fixedPair = {provider:'offline',model:'fast'};
- const {h,root,invoke}=await fixture(false,[chosen,fixedPair]);
- try {
-  h.updatePolicy({routing:{
-    ...config,
-    smart:{mode:'best-effort'},
-    builtins:{...config.builtins, quick:{binding:{mode:'explicit',provider:'offline',model:'fast',reasoningEffort:'high'}}},
-  }});
-  const assembly = await h.ctx.systemPrompt.assemble({scope:root,agent:root});
-  const prompt = assembly.sections.find(s=>s.name==='team-router:policy')!.text;
-  assert.match(prompt, /requires a reviewer model to be selected in Team Router settings/i);
-  const blocked = await invoke(SMART_TOOL, {...task, name:'missing-reviewer'});
-  assert.equal(blocked.isError, true);
-  assert.match(JSON.stringify(blocked), /reviewer model is required/);
-  // Per-category fixed preference still works even before the user picks a reviewer.
-  const fixedRes = await invoke(SMART_TOOL, {...task, category:'quick', name:'fixed-still-works'});
-  assert.equal(fixedRes.isError, false, JSON.stringify(fixedRes));
- }finally{await h.close();}
-});
-it('never substitutes outside the list, authorization, current effort, local dossier or required capability',async()=>{
- const {h,bridge,invoke}=await fixture(false,[chosen,{provider:acp,model:'unresearched'},{provider:acp,model:'absent'}]);try{
-  const refuse = async(reason:RegExp,attrs:object={})=>{
-   const result=await invoke(SMART_TOOL,{...task,...attrs});assert.equal(result.isError,true);
-    assert.match(result.error.message,/^not_started:.*do not substitute/i);
-    const wire=JSON.stringify(result);assert.match(wire,reason);assert.doesNotMatch(wire,/PRIVATE_CHILD_TASK|SECRET_ADAPTER_DETAILS/);
-  };
-  const cases: [{provider:string;model:string;effort?:string}[],RegExp][] = [
-    [[],/candidate list is empty/], [[{...chosen,effort:'high'}],/eligible reasoning effort/],
-    [[{provider:'offline',model:neon}],/authorized for this session/], [[{provider:acp,model:'unresearched'}],/capability evidence/],
-    [[{provider:acp,model:'absent'}],/found in the available catalogs/],
-  ];
-  for(const [rows,reason] of cases){h.updatePolicy({routing:{...config,candidatePool:rows}});await refuse(reason);}
-  h.updatePolicy({routing:config});
-  for(const attrs of [{image:true},{minContextTokens:65537}]) await refuse(/matched this task/,attrs);
-  await refuse(/one-time target is not in the qualified group/,{requestedTarget:{...chosen,reasoningEffort:'high'}});
-  // The Host rejects an explicitly empty effort advertisement during resolveModelInfo;
-  // the plugin must not guess whether the missing capability was a policy mismatch.
-  bridge.efforts.set(neon,[]);await refuse(/Live model capabilities could not be verified/);
-  for (const badEfforts of [['not\na-safe-effort','x'.repeat(49),'*',' high'], Array.from({length:129},(_,i)=>`effort-${i}`)]) {
-    bridge.efforts.set(neon,badEfforts);await refuse(/eligible reasoning effort/);
-  }
-  bridge.resolveModel=async()=>{throw Error('SECRET_ADAPTER_DETAILS');};await refuse(/Live model capabilities could not be verified/);
-  bridge.listModels=async()=>{throw Error('SECRET_ADAPTER_DETAILS');};await refuse(/provider catalog could be read/);
-  assert.equal(h.created.length,1);assert.equal(h.adapter.requests.length,0);
- }finally{await h.close();}
- const denied=await fixture(false,[]);try{assert.equal((await denied.invoke(SMART_TOOL)).isError,true);assert.equal(denied.h.created.length,1);}finally{await denied.h.close();}
-});
-it('resolves live capabilities once per authorized selection pair, not once per effort row',async()=>{
- const {h,bridge,invoke}=await fixture(false,[chosen]);try{
-  const seen:string[]=[];const original=bridge.resolveModel.bind(bridge);
-  bridge.resolveModel=async(...args)=>{seen.push(args[1]);return original(...args);};
-  h.updatePolicy({routing:{...config,candidatePool:[{...chosen,effort:'high'},{...chosen,effort:'xhigh'},{provider:acp,model:'unresearched'}]}});
-  assert.equal((await invoke(SMART_TOOL)).isError,true);assert.deepEqual(seen,[neon]);assert.equal(h.created.length,1);
- }finally{await h.close();}
-});
-it('revalidates a reviewed nomination before minting the native receipt',async()=>{
- const {h,bridge,invoke}=await fixture(false);try{
-  const original=bridge.resolveModel.bind(bridge);let resolutions=0;
-  bridge.resolveModel=async(...args)=>{
-    if(args[1]===neon && ++resolutions===2) bridge.efforts.set(neon,['high']);
-    return original(...args);
-  };
-  const rejected=await invoke(SMART_TOOL);assert.equal(rejected.isError,true);assert.match(JSON.stringify(rejected),/capabilities changed/);
-  assert.equal(h.created.length,1);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,1);
- }finally{await h.close();}
-});
-it('refuses an unattested reviewer without touching the route or blocking unrelated root steps',async()=>{
- const {h,bridge,root,invoke}=await fixture(false);try{
-  h.updatePolicy({routing:{...config,smart:{...smart,reviewer:{...reviewer,provider:acp,model:'strong'}}}});
-  assert.equal((await invoke(SMART_TOOL)).isError,true);assert.equal(bridge.requests.length,0);assert.equal(h.created.length,1);
-  await h.drive(root,'A separate normal step');assert.ok(bridge.requests.some(r=>r.sessionId===root.id));
- }finally{await h.close();}
-});
-
-it('redacts thrown provider and approval text while identifying the failed preparation stage',async t=>{
-  const fixedPair={provider:'offline',model:'fast'};
-  const {h,bridge,invoke}=await fixture(false,[chosen,fixedPair]); t.after(()=>h.close());
-  const fail=(reason:string)=>()=>{throw new Error(`SECRET_PROVIDER_REQUEST_${reason}`);};
-  const check=async(args:object,stage:RegExp)=>{
-    const result=await invoke(SMART_TOOL,args); assert.equal(result.isError,true);
-    assert.match(result.error.message,/^not_started:/); assert.match(result.error.message,stage);
-    assert.doesNotMatch(JSON.stringify(result),/SECRET_PROVIDER_REQUEST|PRIVATE_CHILD_TASK/);
-  };
-  const reviewerStream=t.mock.method(h.adapter,'stream',fail('stream'));
-  await check(task,/Reviewer did not complete/); reviewerStream.mock.restore();
-  const reviewerPrepare=t.mock.method(h.ctx.llm,'prepareCall',fail('reviewer route'));
-  await check(task,/Reviewer preparation failed/); reviewerPrepare.mock.restore();
-  h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:fail('approval')} as never)));
-  await check({...task,requestedTarget:{...chosen,reasoningEffort:'low'}},/target confirmation failed/);
-  h.updatePolicy({routing:{...config,builtins:{...config.builtins,quick:{binding:{mode:'explicit',...chosen,reasoningEffort:'low'}}}}});
-  t.mock.method(bridge,'listModels',fail('catalog'));
-  await check({...task,category:'quick'},/Fixed target preflight failed/);
+it('dispatches a mixed DSH/local rule through the declared local tool and returns its run receipt',async t=>{
+  let calls = 0;
+  const model = 'gpt-6.2-sol';
+  const discovery = new LocalAgentDiscovery({probeFn:async id=>({id,label:id,enabled:true,available:id==='codex',
+    signedIn:true,command:'fixture',probedAt:1,models:id==='codex'?[{id:model,label:model,efforts:['low','high']}]:[]})});
+  const {h,invoke}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
+    localAgentRunner:async req=>{ calls++;assert.equal(req.cliModel,model);return {durationMs:1,response:'done'}; }});
+  t.after(()=>h.close());
+  h.updatePolicy({routing:{...config,scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',provider:'unavailable',model:'absent'},fallback:{channel:'local',agent:'codex',model}}}}});
+  const result=await invoke(SMART_TOOL);
+  assert.equal(result.isError,false,JSON.stringify(result));
+  assert.equal(result.value.channel,'local');
+  assert.ok(result.value.runId);
+  assert.equal(result.value.explanation.chosen.agent,'codex');
+  assert.equal(result.value.explanation.chosen.effort,'high');
+  assert.ok(result.value.explanation.excluded.length);
+  for(let i=0;i<100 && !calls;i++) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(calls,1);
   assert.equal(h.created.length,1);
 });
-it('an explicitly enabled reviewer sees no task text, cannot abstain-and-fallback, and cannot approve a stale selection',async()=>{
- const {h,invoke}=await fixture(true,[chosen],true);try{
-  const withJudge={...config,smart:{...smart,reviewer}};h.updatePolicy({routing:withJudge});
-  h.adapter.reviewerReply='{"decision":"abstain"}';assert.equal((await invoke(SMART_TOOL)).isError,true);assert.equal(h.created.length,1);
-  h.adapter.reviewerReply='{"decision":"approve"}';
-  const gate=h.adapter.holdNextRequest(r=>r.purpose==='team-router-review');const pending=invoke(SMART_TOOL);await gate.started;
-  h.updatePolicy({routing:{...withJudge,candidatePool:[]}});gate.release();assert.equal((await pending).isError,true);assert.equal(h.created.length,1);
-  h.updatePolicy({routing:withJudge});const accepted=await invoke(SMART_TOOL);assert.equal(accepted.isError,false,JSON.stringify(accepted));assert.equal(h.created.length,2);
-  const reviews=h.adapter.requests.filter(r=>r.purpose==='team-router-review');assert.equal(reviews.length,3);
-  for(const review of reviews) {assert.deepEqual(review.tools,[]);assert.equal(review.sessionId,undefined);assert.doesNotMatch(JSON.stringify(review.messages),/PRIVATE_CHILD_TASK|visual-child/);}
- }finally{await h.close();}
-});
-
-for (const team of [false, true]) {
-  it(`uses current grants and blocks revocation during final ${team ? 'Team preflight' : 'native approval'}`, async t => {
-    const {h,bridge,invoke} = await fixture(team, []);
-    t.after(() => h.close());
-    assert.equal((await invoke(SMART_TOOL)).isError, true);
-    h.setRoutes([chosen]);
-    assert.equal((await invoke(SMART_TOOL, {...task, name:'permitted'})).isError, false);
-    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    if (team) {
-      const original = h.ctx.llm.resolveCallConfig.bind(h.ctx.llm);
-      let checks = 0;
-      t.mock.method(h.ctx.llm, 'resolveCallConfig', async (...args) => {
-        if (++checks === 2) { entered.resolve(); await release.promise; }
-        return original(...args);
-      });
-    } else {
-      h.fibers.push(await h.ctx.plugin(ctx => ctx.provide('approval', {
-        async request() { entered.resolve(); await release.promise; return 'allowed-once'; }
-      } as never)));
-      h.ctx.on('tools/pre-execute', (exec,next) => exec.name==='subagent' ? Promise.resolve({kind:'ask',reason:'offline approval'}) : next());
-    }
-    const result = invoke(SMART_TOOL);
-    await Promise.race([entered.promise,result.then(r=>assert.fail(JSON.stringify(r)))]);
-    h.setRoutes([{provider:'another-channel',model:neon}]);
-    release.resolve();
-    assert.equal((await result).isError,true);
-    assert.equal(h.created.length,2);
-    assert.equal(bridge.requests.filter(r=>r.purpose==='team-router-review').length,0);
-  });
-
-  it(`rechecks authorized candidates after a reviewer waits for ${team ? 'Team' : 'ordinary'} delegation`, async t => {
-    const {h,invoke} = await fixture(team,[chosen],true);
-    t.after(() => h.close());
-    h.updatePolicy({routing:{...config,smart:{...smart,reviewer}}});
-    const gate=h.adapter.holdNextRequest(r=>r.purpose==='team-router-review');
-    const result=invoke(SMART_TOOL);
-    await gate.started;
-    h.setRoutes(undefined);
-    gate.release();
-    assert.equal((await result).isError,true);
-    assert.equal(h.created.length,1);
-  });
-}
-
-for (const change of ['unrelated','refreshed','removed','adapter','revocation'] as const) {
-  it(`handles ${change} change while gathering smart candidates`,async t=>{
-    const {h,bridge,invoke,registration}=await fixture(false);
-    t.after(()=>h.close());
-    const entered=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
-    const list=bridge.listModels.bind(bridge);
-    let first=true, removed=false;
-    t.mock.method(bridge,'listModels',async provider=>{
-      if(first){first=false;entered.resolve();await release.promise;}
-      return removed?[]:list(provider);
-    });
-    const pending=invoke(SMART_TOOL);
-    await entered.promise;
-    if(change==='adapter') {registration();h.ctx.llm.registerAdapter([acp],new OfflineAdapter());}
-    else if(change==='revocation') h.setRoutes(undefined);
-    else {
-      removed=change==='removed';
-      h.ctx.emit('llm/models-updated',change==='unrelated'?'uninvolved-provider':acp);
-    }
-    release.resolve();
-    const allowed=change==='unrelated'||change==='refreshed';
-    assert.equal((await pending).isError,!allowed);
-    assert.equal(h.created.length,allowed?2:1);
-  });
-}
-
 it('blocks a backend whose native tool waits for preflight after reading grants',async t=>{
   const {h,root}=await fixture(false);
   t.after(()=>h.close());
@@ -398,23 +216,6 @@ it('reports the witnessed dispatch stage when execution middleware concludes wit
   assert.equal(h.created.length,1);
 });
 
-for (const churn of ['reviewer-only','selected'] as const) it(`bounds nomination rereads under ${churn} directory churn`,async t=>{
-  const {h,bridge,invoke}=await fixture(false); t.after(()=>h.close());
-  const resolve=bridge.resolveModel.bind(bridge);
-  let reads=0;
-  t.mock.method(bridge,'resolveModel',async(...args)=>{
-    if(args[1]===neon){ reads++; h.ctx.emit('llm/models-updated',churn==='selected'?acp:reviewer.provider); }
-    return resolve(...args);
-  });
-  const result=await invoke(SMART_TOOL);
-  if(churn==='selected') {
-    assert.equal(result.isError,true); assert.match(result.error.message,/catalog_updated: antigravity-acp/);
-    assert.equal(reads,3); assert.equal(h.created.length,1);
-  } else {
-    assert.equal(result.isError,false,JSON.stringify(result)); assert.equal(h.created.length,2);
-  }
-});
-
 for (const fixed of [false, true]) for (const change of ['refresh','removed','revoked','config'] as const) {
   it(`revalidates ${fixed?'fixed':'routed'} target after host approval: ${change}`, async t => {
     const {h,bridge,invoke} = await fixture(false);
@@ -427,7 +228,7 @@ for (const fixed of [false, true]) for (const change of ['refresh','removed','re
       asks++;
       if (change==='removed') t.mock.method(bridge,'listModels',async()=>[]);
       if (change==='revoked') h.setRoutes([{provider:'offline',model:'strong'}]);
-      if (change==='config') h.updatePolicy({routing:{...settings,candidatePool:[]}});
+      if (change==='config') h.updatePolicy({routing:{...settings,historyLimit:17}});
       h.ctx.emit('llm/models-updated',acp);
       return 'allowed-once';
     }} as never)));
@@ -501,22 +302,6 @@ for (const team of [true,false]) it(`one-time confirmation cannot restore revoke
   assert.equal(h.created.length,1);assert.equal(h.adapter.requests.length,0);
 });
 
-it('withdraws managed tools on a live settings change and never executes a removed native entry',async t=>{
-  const {h,root,toolStep,invoke}=await fixture(false);t.after(()=>h.close());
-  h.updatePolicy({routing:safeRouting()});
-  assert.equal(h.ctx.tools.get(SMART_TOOL,root),undefined);
-  assert.ok(toolStep.declarations.some(tool=>tool.name===SMART_TOOL));
-  assert.equal((await invoke(SMART_TOOL)).isError,true);
-  h.updatePolicy({routing:config});
-  assert.ok(h.ctx.tools.get(SMART_TOOL,root));
-  const native=h.fibers.find(f=>f.runtime?.name==='tool-subagent');
-  assert.ok(native);await native.dispose();
-  assert.equal((await invoke(SMART_TOOL)).isError,true);
-  assert.equal(h.created.length,1);
-  await h.unloadRouter();
-  assert.equal(h.ctx.tools.get(SMART_TOOL,root),undefined);
-});
-
 it('admits the native model-selecting tool inherited from the active Web preset', async t => {
   const {h, root} = await fixture(false);
   t.after(() => h.close());
@@ -554,111 +339,6 @@ it('admits the native model-selecting tool inherited from the active Web preset'
     assert.equal(replacements,0);
     assert.equal(h.created.length,2);
   } finally { undo(); }
-});
-
-it('builds balanced smart-routing guidance and restrained periodic reminders across delegation modes', async t => {
-  const sf = parseRoutingConfig({
-    ...config,
-    behavior: { guidance: true, delegationMode: 'specialist-first', strict: false },
-    builtins: { ...config.builtins, scout: { enabled: true }, quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast', reasoningEffort: 'high' } } },
-    custom: [customCategory('custom-audit', { purpose: 'Check <system> boundaries', avoid: 'No routine edits' })],
-  });
-  const sfGuide = buildSmartSubagentGuidance(sf);
-  assert.match(sfGuide, /^Specialist-first: Direct: simple, small, known/);
-  assert.match(sfGuide, /delegate via `smart_subagent`/);
-  assert.match(sfGuide, /Reuse fit existing agents via `send_message`/);
-  assert.match(sfGuide, /never split trivial serial steps/);
-  assert.match(sfGuide, /Broad unknowns\? May delegate read-only `scout`/);
-  assert.match(sfGuide, /end the turn; child completion wakes you automatically.*Never poll with `wait_agent` or `list_agents`/);
-  assert.match(sfGuide, /On-demand only \(prefer direct\): .*quick.*unspecified/);
-  assert.doesNotMatch(sfGuide, /<system>/);
-  assert.match(sfGuide, /\\u003csystem\\u003e/);
-
-  const sfReminder = buildSmartSubagentReminder(sf);
-  assert.match(sfReminder, /^\[team-router: smart\/specialist-first\] Direct:/);
-  assert.match(sfReminder, /Reuse fit existing agents via `send_message`/);
-  assert.match(sfReminder, /Proactive categories: .*scout/);
-  assert.match(sfReminder, /\(on-demand only: .*quick.*unspecified\)/);
-  assert.match(sfReminder, /Same-turn result required: one `wait_agent`, `timeout_ms` ≥ 180000/);
-  assert.ok(Buffer.byteLength(sfReminder, 'utf8') < 700 + 183, `smart reminder should stay compact, got ${Buffer.byteLength(sfReminder, 'utf8')} bytes`);
-
-  const orch = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'orchestrator', strict: false } });
-  assert.match(buildSmartSubagentGuidance(orch), /^Orchestrator: Delegate substantive work by default via `smart_subagent`/);
-  assert.match(buildSmartSubagentReminder(orch), /^\[team-router: smart\/orchestrator\] Delegate substantive work by default via `smart_subagent`/);
-
-  // Unified local-first guidance and reminders align with local_agent_delegate without contradicting smart_subagent.
-  const localFirstOrch = parseRoutingConfig({
-    ...orch,
-    localAgents: {
-      priority: 'local-first',
-      agents: { codex: { enabled: true }, agy: { enabled: true } },
-      exceptions: [],
-      allowWrite: false,
-      writePolicy: 'worktree',
-      timeoutSeconds: 600,
-    },
-  });
-  const localCtx = { readyAgents: ['codex', 'agy'] as const, writePolicy: 'worktree' as const };
-  const lfGuide = buildSmartSubagentGuidance(localFirstOrch, localCtx);
-  assert.match(lfGuide, /^Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
-  assert.match(lfGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
-  assert.match(lfGuide, /resume_run_id/);
-  assert.match(lfGuide, /Do not bypass plugin routing with raw `subagent`/);
-  assert.doesNotMatch(lfGuide, /do not fall back to a different tool/);
-
-  const lfReminder = buildSmartSubagentReminder(localFirstOrch, localCtx);
-  assert.match(lfReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
-  assert.match(lfReminder, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
-  assert.match(lfReminder, /resume_run_id/);
-  assert.match(lfReminder, /Never fall back to raw `subagent`/);
-  assert.ok(Buffer.byteLength(lfReminder, 'utf8') < 1024, `local-first smart reminder should stay compact, got ${Buffer.byteLength(lfReminder, 'utf8')} bytes`);
-
-  // When no local agents are ready, local-first falls back cleanly to smart_subagent.
-  const noReadyGuide = buildSmartSubagentGuidance(localFirstOrch, { readyAgents: [], writePolicy: 'worktree' });
-  assert.match(noReadyGuide, /^Orchestrator: Delegate substantive work by default via `smart_subagent`/);
-  assert.match(buildSmartSubagentReminder(localFirstOrch, { readyAgents: [], writePolicy: 'worktree' }), /^\[team-router: smart\/orchestrator\]/);
-
-  // Even without a configured smart pool/reviewer, local-first with ready local agents stays runnable.
-  const unrunnableWithLocal = parseRoutingConfig({
-    ...localFirstOrch,
-    smart: { mode: 'best-effort' },
-    builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } },
-    custom: [],
-  });
-  assert.match(buildSmartSubagentReminder(unrunnableWithLocal, localCtx), /^\[team-router: local-first\/orchestrator\]/);
-
-  const passive = parseRoutingConfig({ ...sf, behavior: { guidance: true, delegationMode: 'passive', strict: false } });
-  assert.doesNotMatch(buildSmartSubagentGuidance(passive), /Specialist-first:|Orchestrator:|never split trivial/);
-  assert.match(buildSmartSubagentGuidance(passive), /smart_subagent/);
-  assert.match(buildSmartSubagentGuidance(passive), /Never poll with `wait_agent` or `list_agents`/);
-  assert.equal(buildSmartSubagentReminder(passive), '');
-
-  const noGuidance = parseRoutingConfig({ ...sf, behavior: { guidance: false, delegationMode: 'orchestrator', strict: false } });
-  const noGuidanceText = buildSmartSubagentGuidance(noGuidance);
-  assert.doesNotMatch(noGuidanceText, /Orchestrator:|wait_agent|list_agents/);
-  assert.match(noGuidanceText, /Active category IDs:.*custom-audit/);
-  assert.doesNotMatch(noGuidanceText, /JSON \[id,purpose,avoid\?\]|boundaries|No routine edits/);
-  assert.equal(buildSmartSubagentReminder(noGuidance), '');
-
-  const unrunnable = parseRoutingConfig({ ...sf, smart: { mode: 'best-effort' }, builtins: { quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast' } } }, custom: [] });
-  assert.equal(buildSmartSubagentReminder(unrunnable), '');
-
-  assert.equal(SMART_REMINDER_REFRESH_TURNS, 4);
-  const history: Array<{ role: string; sourceKind: string; text?: string }> = [];
-  for (let turn = 1; turn <= 10; turn++) {
-    const emit = shouldEmitNativeSubagentReminder(sfReminder, history, SMART_REMINDER_REFRESH_TURNS);
-    assert.equal(emit, turn === 1 || turn === 5 || turn === 9, `turn ${turn}`);
-    history.push({ role: 'user', sourceKind: 'user' }, ...(emit ? [{ role: 'user', sourceKind: REMINDER_SOURCE, text: sfReminder }] : []), { role: 'assistant', sourceKind: 'model' });
-  }
-
-  // Live session check: smart reminder emits on turn 1 and stays silent on turn 2.
-  const { h, root } = await fixture(false);
-  t.after(() => h.close());
-  await h.drive(root, 'First question');
-  await h.drive(root, 'Second question');
-  const reminders = root.session.deriveMessages().filter(m => m.source.kind === REMINDER_SOURCE);
-  assert.equal(reminders.length, 1);
-  assert.match((reminders[0]!.content[0] as { text: string }).text, /\[team-router: smart\/orchestrator\]/);
 });
 
 it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, and rejects mid-flight tool replacement', async t => {
@@ -781,10 +461,10 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   assert.equal(smartRes.isError, false, JSON.stringify(smartRes));
   assert.equal(fixedRes.isError, false, JSON.stringify(fixedRes));
   assert.equal(smartRes.value.status,'accepted'); assert.equal(fixedRes.value.status,'accepted');
-  assert.equal(smartRes.value.review.decision.decision,'approve');assert.equal(fixedRes.value.review.pool,'fixed-rule');
+  assert.equal(smartRes.value.selectedTarget.model,neon);assert.equal(fixedRes.value.selectedTarget.model,fixedPair.model);
   assert.doesNotMatch(JSON.stringify(smartRes.content),/reviewedCandidates|nominationReason/);
   assert.equal(h.created.length, 3);
-  assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 1);
+  assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 0);
 
   // Nested PTC inner calls carry outer rootCallId, parent token, and projected schema, and log matched PTC events.
   assert.equal(observedInnerPre.length, 2);
@@ -877,74 +557,6 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
     assert.equal((lastSettle?.data as { isError: boolean; error?: { code: string } })?.isError, true);
     assert.equal((lastSettle?.data as { error?: { code: string } })?.error?.code, 'AUTO_REVIEW_DENIED');
   }
-});
-
-it('keeps strict reviewed.required mode closed to PTC roots (B1)', async t => {
-  const h = await NativeHarness.create({ routing: safeRouting() }, false);
-  t.after(() => h.close());
-  await h.unloadRouter();
-  h.fibers.push(await h.ctx.plugin(nativeTool, { provider: 'spawn', modelSelection: true }));
-
-  const runCodeEntry = defineTool({
-    name: 'run_code',
-    description: 'PTC entry',
-    parameters: {},
-    output: { schema: { type: 'json' }, render: () => [] },
-    execute: async () => null,
-  });
-  let rootAgent: Awaited<ReturnType<typeof h.lead>> | undefined;
-  let stepBindings: readonly ReturnType<typeof h.ctx.tools.getAll>[number][] = [];
-  const ptcRoot: VerifiedPtcRoot = {
-    declaredBy: step => step?.declares(runCodeEntry) === true,
-    bindings: (_scope, step) => step !== undefined ? stepBindings : h.ctx.tools.getAll(rootAgent),
-    binding: (name, scope, step) => {
-      const live = h.ctx.tools.getAll(scope).find(tool => tool.name === name);
-      if (!live || step === undefined) return live;
-      return stepBindings.find(tool => tool.name === name) === live ? live : undefined;
-    },
-  };
-  const strictConfig = {
-    ...safeRouting(),
-    defaultTarget: { mode: 'explicit' as const, provider: 'offline', model: 'fast', reasoningEffort: 'high' },
-    reviewed: { mode: 'required' as const, reviewer, priority: 'balanced' as const },
-  };
-  h.routerFiber = await h.ctx.plugin({
-    ...router,
-    apply: async (ctx, c) => {
-      const base = alpha4Coverage(ctx);
-      await new router.TeamRouter(ctx, c, {
-        cards: MODEL_EVIDENCE,
-        coverage: {
-          ...base,
-          auditedRoot: () => ({ kind: 'ptc', root: ptcRoot }),
-          assertNativeRegistry: () => { throw new Error('Reviewed routing requires an audited alpha.4 native tool registry.'); },
-          assertCaller: () => { throw new PreparationRefused('Reviewed routing requires an audited alpha.4 native tool registry.'); },
-        },
-      }).start();
-    },
-  }, { routing: strictConfig, stateDir: join(h.directory, 'routes') });
-
-  rootAgent = await h.lead('strict-ptc', undefined, 'offline');
-  h.setRoutes([{ provider: 'offline', model: 'fast' }]);
-  stepBindings = h.ctx.tools.getAll(rootAgent);
-  const ptcStep = ToolStep.capture({ getAll: () => [runCodeEntry] }, rootAgent);
-  const ptcPipeline = new ToolExecutionPipeline(h.ctx, {
-    get: (name, scope, step) => scope === rootAgent && ptcRoot.declaredBy(step) ? ptcRoot.binding?.(name, rootAgent, step) : undefined,
-  });
-  const prep = await ptcPipeline.prepare({
-    callId: ToolCallId('strict-ptc-1'),
-    name: REVIEWED_TOOL,
-    arguments: { ...task, category: 'quick' },
-    agent: rootAgent,
-    toolStep: ptcStep,
-    signal: h.signals.signal,
-  });
-  assert.equal(prep.kind, 'dispatch');
-  const disp = await ptcPipeline.dispatch(prep.exec);
-  const res = await ptcPipeline.complete(prep.exec, disp);
-  assert.equal(res.isError, true);
-  assert.match(res.error.message, /native tool registry/);
-  assert.equal(h.created.length, 1);
 });
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
@@ -1181,43 +793,6 @@ for (const team of [false, true]) {
   });
 }
 
-for (const change of ['refreshed-chosen', 'refreshed-other', 'removed', 'adapter', 'revocation'] as const) {
-  it(`handles ${change} while waiting on the smart reviewer stream`, async t => {
-    const { h, bridge, invoke, registration } = await fixture(false);
-    t.after(() => h.close());
-    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const list = bridge.listModels.bind(bridge);
-    const stream = h.adapter.stream.bind(h.adapter);
-    let removed = false;
-    t.mock.method(bridge, 'listModels', async provider => removed ? [] : list(provider));
-    t.mock.method(h.adapter, 'stream', async function* (options) {
-      if (options.purpose === 'team-router-review') {
-        entered.resolve();
-        await release.promise;
-      }
-      yield* stream(options);
-    });
-    const pending = invoke(SMART_TOOL);
-    await entered.promise;
-    if (change === 'adapter') {
-      registration();
-      h.ctx.llm.registerAdapter([acp], new OfflineAdapter());
-    } else if (change === 'revocation') {
-      h.setRoutes(undefined);
-    } else if (change === 'refreshed-other') {
-      h.ctx.emit('llm/models-updated', 'offline');
-    } else {
-      removed = change === 'removed';
-      h.ctx.emit('llm/models-updated', acp);
-    }
-    release.resolve();
-    const res = await pending;
-    const allowed = change === 'refreshed-chosen' || change === 'refreshed-other';
-    assert.equal(res.isError, !allowed, JSON.stringify(res));
-    assert.equal(h.created.length, allowed ? 2 : 1);
-  });
-}
-
 for (const change of ['refreshed', 'removed'] as const) {
   it(`handles ${change} during Mode A fixed-preference smart preflight`, async t => {
     const fixedConfig = {
@@ -1273,3 +848,147 @@ for (const change of ['refreshed', 'removed'] as const) {
     assert.equal(h.created.length, allowed ? 2 : 1);
   });
 }
+
+it('changes effort presets without replacing a legacy explicit default with another authorized model',async t=>{
+  const dsh = {provider:'offline',model:'fast'};
+  const {h,invoke}=await fixture(false,[chosen,dsh]);
+  t.after(()=>h.close());
+  h.adapter.efforts.set('fast',['low','medium','high']);
+  for (const preset of ['balanced','fast'] as const) {
+    h.updatePolicy({routing:{...safeRouting(),defaultTarget:{mode:'explicit',...dsh},effortProfile:{preset}}});
+    const res = await invoke(SMART_TOOL,{...task,name:'default-'+preset});
+    assert.equal(res.isError,false,JSON.stringify(res));
+    assert.deepEqual(res.value.selectedTarget,{mode:'explicit',...dsh,reasoningEffort:preset==='fast'?'medium':'high'});
+  }
+});
+
+it('confirms the resolved tuple for each one-time DSH spelling and submits nothing after denial',async t=>{
+  const {h,invoke}=await fixture(false);
+  t.after(()=>h.close());
+  const reasons:string[] = [];
+  let approved = false;
+  h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{async request(req:{reason:string}){
+    reasons.push(req.reason); return approved ? 'allowed-once' : 'rejected';
+  }} as never)));
+  for (const override of [{model:neon},{effort:'low'},{model:neon,effort:'low'},{requestedTarget:{...chosen,reasoningEffort:'low'}}]) {
+    const res = await invoke(SMART_TOOL,{...task,...override});
+    assert.equal(res.isError,true);
+    assert.match(res.error.message,/not confirmed/);
+  }
+  assert.equal(reasons.length,4);
+  assert.equal(new Set(reasons).size,1);
+  assert.ok(reasons[0]!.includes(JSON.stringify([acp,neon,'low'])));
+  assert.equal(h.created.length,1);
+  approved = true;
+  const accepted = await invoke(SMART_TOOL,{...task,model:neon});
+  assert.equal(accepted.isError,false,JSON.stringify(accepted));
+  assert.equal(reasons.length,5);
+  assert.deepEqual(accepted.value.selectedTarget,{mode:'explicit',...chosen,reasoningEffort:'low'});
+  assert.equal(h.created.length,2);
+});
+
+it('stops at the configured endpoints even with other live models on the allowlist',async t=>{
+  const {h,invoke}=await fixture(false,[chosen,{provider:acp,model:'missing'},{provider:'offline',model:'missing'},{provider:'offline',model:'fast'}]);
+  t.after(()=>h.close());
+  for (const fallback of [undefined,{channel:'dsh' as const,provider:'offline',model:'missing'}]) {
+    h.updatePolicy({routing:{...config,scenarioRoutes:{'frontend-visual':{
+      primary:{channel:'dsh',provider:acp,model:'missing'},...(fallback && {fallback})}}}});
+    const res = await invoke(SMART_TOOL);
+    assert.equal(res.isError,true);
+    assert.match(res.error.message,/model offline/);
+    assert.equal(h.created.length,1);
+  }
+});
+
+it('gives the fallback its own preflight budget after the primary catalog times out',async t=>{
+  const backup = {provider:'offline',model:'fast'};
+  const {h,bridge,invoke}=await fixture(false,[chosen,backup]);t.after(()=>h.close());
+  h.updatePolicy({routing:{...config,scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',...chosen},fallback:{channel:'dsh',...backup}}}}});
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  let window:AbortController;
+  t.mock.method(AbortSignal,'timeout',(ms:number)=>{
+    if (ms !== 20_000) return timeout(ms);
+    window = new AbortController();
+    return window.signal;
+  });
+  t.mock.method(bridge,'listModels',async ()=>{
+    queueMicrotask(()=>window.abort());
+    return new Promise<never>(()=>{});
+  });
+  const res = await invoke(SMART_TOOL);
+  assert.equal(res.isError,false,JSON.stringify(res));
+  assert.equal(res.value.selectedTarget.provider,backup.provider);
+  assert.match(res.value.explanation.excluded[0],/timed out/);
+});
+
+it('direct Team dispatch applies the matched scenario before an older fixed binding',async t=>{
+  const {h,invoke,root,bridge}=await fixture(true,[chosen,{provider:'offline',model:'fast'}]);t.after(()=>h.close());
+  h.updatePolicy({routing:{...config,builtins:{'visual-engineering':{binding:{mode:'explicit',provider:'offline',model:'fast'}}},
+    scenarioRoutes:{'frontend-visual':{primary:{channel:'dsh',...chosen}}}}});
+  const res = await invoke('team_route_delegate',{category:task.category,prompt:task.prompt,description:task.description,name:task.name});
+  assert.equal(res.isError,false,JSON.stringify(res));
+  assert.equal(res.value.kind,'activation');
+  assert.equal(res.value.target.model,neon);
+  assert.equal(h.created.length,2);
+  const since = root.session.seq;
+  bridge.callToolOnNextRequest(root.id,'team_route_delegate',{category:task.category,prompt:'Verify again',description:'logged',name:'logged'});
+  await h.drive(root,'Delegate the next check.');
+  const events = root.session.snapshotEvents(since);
+  const call = events.find(e => e.type === 'tool/call' && e.data.name === 'team_route_delegate');
+  assert.ok(call?.type === 'tool/call');
+  const result = events.find(e => e.type === 'tool/result' && e.data.message.toolCallId === call.data.callId);
+  assert.ok(result?.type === 'tool/result');
+  assert.ok(!result.data.message.isError,JSON.stringify(result.data.message.content));
+  assert.equal(h.created.length,3);
+});
+
+for (const pin of ['auto','rule','call'] as const) it(`checks DSH tool capabilities and preserves the ${pin} account policy on a local fallback`,async t=>{
+  const model = 'gemini-4-neon';
+  const discovery = new LocalAgentDiscovery({probeFn:async id=>({
+    id,label:id,enabled:true,available:id==='agy',signedIn:true,command:'fixture',probedAt:1,
+    models:[{id:model,label:model,efforts:['low','high']}],
+    accounts:[{accountId:'preferred',preferred:true,signedIn:true,models:[model],quotaState:'warning'},
+      {accountId:'other',signedIn:true,models:[model],quotaState:'ok'}],
+  })});
+  const calls:string[] = [];
+  const {h,root,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,localAgentRunner:async req=>{
+    calls.push(req.accountId!);
+    if (req.accountId==='preferred') throw new UnsupportedModelError(req.accountId,model,'rejected','account-specific model selection');
+    return {durationMs:1,response:'done'};
+  }});
+  t.after(()=>h.close());
+  const native = h.fibers.find(f=>f.runtime?.name==='tool-subagent')!;
+  await native.dispose();
+  h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:false}));
+  const step = ToolStep.capture(h.ctx.tools,root);
+  const tracker = runtime.localAgents.tracker;
+  h.updatePolicy({routing:{...config,scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',...chosen},fallback:{channel:'local',agent:'agy',model,...(pin==='rule' && {accountId:'preferred'})}}}}});
+  const res = (await h.ctx.tools.execute({agent:root,toolStep:step,signal:h.signals.signal,calls:[
+    {type:'tool-call',name:SMART_TOOL,id:ToolCallId('accounts-'+pin),arguments:JSON.stringify({...task,...(pin==='call' && {accountId:'preferred'})})}
+  ]})).results[0]!.result;
+  assert.equal(res.isError,false,JSON.stringify(res));
+  assert.equal(res.value.channel,'local');
+  assert.equal(res.value.explanation.chosen.accountId,'preferred');
+  assert.ok(res.value.explanation.excluded.some((e:unknown)=>String(e).includes('execution channel unavailable')));
+  const id = res.value.runId;
+  if (!tracker.turnResult(id,1)) await new Promise<void>(resolve=>{
+    const off=tracker.subscribe(()=>{if (tracker.turnResult(id,1)) {off();resolve();}});
+  });
+  assert.deepEqual(calls.splice(0),pin==='auto'?['preferred','other']:['preferred']);
+  if (pin==='auto') assert.equal(tracker.get(id)?.evidence?.accountId,'other');
+  else assert.match(tracker.turnResult(id,1)!.error!,/rejected/);
+});
+
+it('an incompatible effort profile cannot switch a selected DSH model to its backup',async t=>{
+  const {h,bridge,invoke}=await fixture(false,[chosen,{provider:'offline',model:'fast'}]);
+  t.after(()=>h.close());
+  bridge.efforts.set(neon,['xhigh']);
+  h.updatePolicy({routing:{...config,effortProfile:{preset:'fast'},scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',...chosen},fallback:{channel:'dsh',provider:'offline',model:'fast'}}}}});
+  const refused = await invoke(SMART_TOOL,{...task,depth:'complex'});
+  assert.equal(refused.isError,true);
+  assert.match(refused.error.message,/No compatible automatic effort.*gemini-4-neon/);
+  assert.equal(h.created.length,1);
+});

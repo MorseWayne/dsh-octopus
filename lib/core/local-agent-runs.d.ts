@@ -31,6 +31,8 @@ export interface LocalAgentPreviewRequest {
     writeMode?: LocalAgentWritePolicy;
     approvalPolicy?: DelegatedApprovalPolicy;
     workload?: string;
+    requiresWorktree?: boolean;
+    difficulty?: 'light' | 'standard' | 'heavy';
     depth?: 'routine' | 'complex';
     focus?: string;
     requiresStrictReadOnly?: boolean;

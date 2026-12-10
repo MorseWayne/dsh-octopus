@@ -22,6 +22,8 @@ export function fingerprintNormalized(config: RoutingConfig): string {
     ...(config.smart === undefined ? {} : { smart: config.smart }),
     ...(config.preference === undefined ? {} : { preference: config.preference }),
     ...(config.candidatePool === undefined ? {} : { candidatePool: config.candidatePool }),
+    ...(config.scenarioRoutes && { scenarioRoutes: config.scenarioRoutes }),
+    ...(config.effortProfile && { effortProfile: config.effortProfile }),
     ...(localAgents === undefined ? {} : { localAgents }),
   });
 }

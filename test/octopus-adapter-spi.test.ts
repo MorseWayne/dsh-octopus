@@ -48,7 +48,7 @@ function fixture() {
     adapter(BUILTIN_AGENT_MANIFESTS.codex, ['unmeasured-codex']),
     adapter(BUILTIN_AGENT_MANIFESTS.agy, ['unmeasured-agy']),
   ]);
-  registry.register(adapter(claude, ['claude-opus-4-6', 'claude-sonnet-4-6']));
+  registry.register(adapter(claude, ['claude-opus-5-5', 'claude-sonnet-5-5']));
   registry.register(adapter(multi, ['claude-other', 'gemini-other']));
   return { registry, calls };
 }

@@ -12,6 +12,7 @@ declare const recordSchema: z.ZodObject<{
         category: "category";
         "automatic-pool": "automatic-pool";
         "smart-pool": "smart-pool";
+        scenario: "scenario";
     }>;
     policyDigest: z.ZodString;
     target: z.ZodPipe<z.ZodUnknown, z.ZodTransform<{
@@ -61,7 +62,7 @@ export declare class ExecutionStore {
         categoryId: string;
         categoryNameAtStart: string;
         categoryOrigin: "custom" | "builtin";
-        source: "default" | "category" | "automatic-pool" | "smart-pool";
+        source: "default" | "category" | "automatic-pool" | "smart-pool" | "scenario";
         policyDigest: string;
         target: {
             mode: "inherit";

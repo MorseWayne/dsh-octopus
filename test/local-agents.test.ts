@@ -258,7 +258,7 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
   assert.equal(autoCodex.agent, 'codex');
   assert.equal(autoCodex.selectionMode, 'auto-ranked');
   assert.equal(autoCodex.model, 'gpt-6.2-astra');
-  assert.ok(autoCodex.candidates && autoCodex.candidates.length > 1);
+  assert.equal(autoCodex.explanation.chosen.agent,'codex');
 
   // Tier 4 cross-agent: visual-engineering selects across both Codex & AGY
   const autoCross = selectLocalAgentTarget(baseCfg, statuses, {
@@ -267,7 +267,7 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
     priority: 'quality',
   });
   assert.equal(autoCross.selectionMode, 'auto-ranked');
-  assert.ok(['codex', 'agy'].includes(autoCross.agent));
+  assert.equal(autoCross.agent,'agy');
 
   // Tier 3: Agent-wide exception overrides automatic selection
   const withGlobal = {
@@ -323,7 +323,7 @@ test('4-tier local agent selection honors priority: one-time > category exceptio
     category: 'code-review',
     scenario: reviewScenario,
     priority: 'balanced',
-  }), /disabled.*No fallback/);
+  }), /disabled/);
 
   // Deterministic fallback when live models are unknown to capability-atlas
   const unknownStatuses: LocalAgentStatus[] = [{
@@ -521,8 +521,8 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.equal(result.agent, 'codex');
     assert.equal(result.readOnly, true);
     assert.equal(result.selectionMode, 'auto-ranked');
-    assert.equal(result.review.status, 'reviewed');
-    assert.equal(result.review.decision.decision, 'approve');
+    assert.equal(result.review, undefined);
+    assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 0);
     assert.match(executed[0]!.prompt, /READ-ONLY/);
     assert.equal(executed[0]!.allowWrite, false);
 

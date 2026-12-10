@@ -1,8 +1,9 @@
 import { type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
-export * from './agent-adapter.ts';
 import { type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
-import { type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
-import { type Candidate, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
+import type { Scenario, RankingPolicy } from './reviewed-routing.ts';
+import type { ModelCatalog } from './recommendations.ts';
+import { type Difficulty, type EffortProfile, type ScenarioRouteRule } from './scenario-routing.ts';
+export * from './agent-adapter.ts';
 export * from './host-tool-policy.ts';
 export declare const LOCAL_AGENT_IDS: readonly ["codex", "agy"];
 export type LocalAgentId = string;
@@ -160,7 +161,7 @@ export declare function resolveCliModelInvocation(entry: LocalAgentModelEntry, e
     cliModel: string;
     cliEffort?: string;
 };
-export type LocalAgentSelectionMode = 'requested-once' | 'exception-category' | 'exception-agent' | 'auto-ranked' | 'fallback-default';
+export type LocalAgentSelectionMode = 'scenario-primary' | 'scenario-fallback' | 'requested-once' | 'exception-category' | 'exception-agent' | 'auto-ranked' | 'fallback-default';
 export interface LocalAgentSelectionRequest {
     accountId?: string;
     constraints?: TaskConstraints;
@@ -172,19 +173,17 @@ export interface LocalAgentSelectionRequest {
     /** Scenario attributes shared with smart routing. */
     scenario: Scenario;
     /** Optimization priority inherited from Routing settings. */
-    priority: RankingPolicy['priority'];
+    priority?: RankingPolicy['priority'];
+    scenarioRoutes?: Record<string, ScenarioRouteRule>;
+    effortProfile?: EffortProfile;
+    difficulty?: Difficulty;
     /** Optional one-time model override explicitly named by the user. */
     requestedModel?: string;
     /** Optional one-time reasoning effort override explicitly named by the user. */
     requestedEffort?: string;
 }
-export interface LocalAgentCandidateRef {
-    chosen?: RouteDecisionExplanation['chosen'];
-    agent: LocalAgentId;
-    entry: LocalAgentModelEntry;
-    effort?: string;
-}
 export interface LocalAgentSelectionResult {
+    accountPinned?: boolean;
     accountId?: string;
     explanation: RouteDecisionExplanation;
     agent: LocalAgentId;
@@ -193,9 +192,6 @@ export interface LocalAgentSelectionResult {
     cliModel: string;
     cliEffort?: string;
     selectionMode: LocalAgentSelectionMode;
-    candidates?: readonly Candidate[];
-    candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
-    quotaAvoidedAgents?: readonly LocalAgentId[];
 }
 export declare function findModelInAgent(status: LocalAgentStatus, modelQuery: string): {
     entry: LocalAgentModelEntry;
@@ -207,22 +203,14 @@ type AccountChoice = {
 };
 type Exclusion = RouteDecisionExplanation['excluded'][number];
 export declare function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined, pin: string | undefined, requestedEffort: string | undefined, excluded: Exclusion[]): AccountChoice | undefined;
-/**
- * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
- * 1. Explicit one-time request (requestedModel / requestedEffort)
- * 2. Exact category exception rule (agent + category)
- * 3. Agent-wide exception rule (agent + '*')
- * 4. Automatic capability-library ranking (reusing smart-evidence) with deterministic fallback.
- */
-export declare function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[], request: LocalAgentSelectionRequest, dependencies?: {
-    cards?: readonly ModelEvidence[];
-    benchmarks?: readonly PublicModelBenchmark[];
-}): LocalAgentSelectionResult;
+export declare function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[], request: LocalAgentSelectionRequest): LocalAgentSelectionResult;
 export declare function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string;
+export declare function recommendScenarioRoutes(statuses: readonly LocalAgentStatus[], catalog?: ModelCatalog): Record<string, ScenarioRouteRule>;
 /** Concise write-policy summary reused across local-first guidance and reminders. */
 export declare function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string;
 /** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */
 export declare function buildLocalAgentsGuidance(config: LocalAgentsConfig, readyAgents: readonly LocalAgentId[], options?: {
     compact?: boolean;
+    unified?: boolean;
 }): string;
 export declare function isKnownScope(scope: string, customIds: readonly string[]): boolean;

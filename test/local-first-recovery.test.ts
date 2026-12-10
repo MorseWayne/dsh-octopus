@@ -116,7 +116,7 @@ test('actual registered local-first delegate recovers without opening settings a
       const root = await h.lead('recovery');
       const {sections} = await h.ctx.systemPrompt.assemble({scope:root,agent:root});
       assert.match(sections.find(s=>s.name==='team-router:local-agents')?.text ?? '', /local-first/);
-      assert.match(sections.find(s=>s.name==='team-router:policy')?.text ?? '', /by default via `local_agent_delegate`/);
+      assert.match(sections.find(s=>s.name==='team-router:policy')?.text ?? '', /by default via `smart_subagent`/);
       assert.equal(probes,2);
       const delegate = (extra = {}) => h.tool(root,'local_agent_delegate',{category:'scout',description:'local test',prompt:'inspect',run_in_background:false,...extra});
       await assert.rejects(delegate(),/readiness unconfirmed.*Do not switch/); assert.equal(runs,0);

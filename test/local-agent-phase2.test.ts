@@ -140,16 +140,14 @@ describe('phase 2: quota parsing & quota-aware automatic routing', () => {
       priority: 'balanced',
     });
     assert.equal(auto.agent, 'agy');
-    assert.deepEqual(auto.quotaAvoidedAgents, ['codex']);
+    assert.ok(auto.explanation.excluded.some(e => e.agent === 'codex' && e.reason === 'account-exhausted'));
 
-    // Explicit user request for Codex must still be honored.
-    const explicit = selectLocalAgentTarget(cfg, [codexExhausted, agyHealthy], {
+    assert.throws(() => selectLocalAgentTarget(cfg, [codexExhausted, agyHealthy], {
       agent: 'codex',
       category: 'deep',
       scenario,
       priority: 'balanced',
-    });
-    assert.equal(explicit.agent, 'codex');
+    }), /exhausted/);
   });
 });
 

@@ -1,12 +1,15 @@
 import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
-export * from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
 import { HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
-import { MODEL_BENCHMARKS, MODEL_EVIDENCE, type ModelEvidence, type PublicModelBenchmark } from './model-evidence.ts';
-import { tupleKey, type Candidate, type LiveCapability, type RankingPolicy, type Scenario } from './reviewed-routing.ts';
-import { rankSmartCandidates, smartCardsForRoute } from './smart-evidence.ts';
+import type { Scenario, RankingPolicy } from './reviewed-routing.ts';
+import type { ModelCatalog } from './recommendations.ts';
+import {
+  endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
+  type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
+} from './scenario-routing.ts';
+export * from './agent-adapter.ts';
 
 export * from './host-tool-policy.ts';
 
@@ -762,14 +765,7 @@ export function localAgentQuotaTier(quota?: LocalAgentQuotaInfo): 0 | 1 | 2 {
 }
 
 export function pickEffortForDepth(entry: LocalAgentModelEntry, depth: 'routine' | 'complex'): string | undefined {
-  if (entry.efforts.length === 0) return undefined;
-  const preferred = depth === 'complex'
-    ? ['high', 'xhigh', 'medium', 'max', 'low']
-    : ['medium', 'high', 'low', 'xhigh'];
-  for (const level of preferred) {
-    if (entry.efforts.includes(level)) return level;
-  }
-  return entry.defaultEffort ?? entry.efforts[0];
+  return resolveScenarioEffort(entry.efforts, 'deep', depth);
 }
 
 export function resolveCliModelInvocation(entry: LocalAgentModelEntry, effort?: string): { cliModel: string; cliEffort?: string } {
@@ -788,6 +784,7 @@ export function resolveCliModelInvocation(entry: LocalAgentModelEntry, effort?: 
 }
 
 export type LocalAgentSelectionMode =
+  | 'scenario-primary' | 'scenario-fallback'
   | 'requested-once'
   | 'exception-category'
   | 'exception-agent'
@@ -805,21 +802,18 @@ export interface LocalAgentSelectionRequest {
   /** Scenario attributes shared with smart routing. */
   scenario: Scenario;
   /** Optimization priority inherited from Routing settings. */
-  priority: RankingPolicy['priority'];
+  priority?: RankingPolicy['priority'];
+  scenarioRoutes?: Record<string, ScenarioRouteRule>;
+  effortProfile?: EffortProfile;
+  difficulty?: Difficulty;
   /** Optional one-time model override explicitly named by the user. */
   requestedModel?: string;
   /** Optional one-time reasoning effort override explicitly named by the user. */
   requestedEffort?: string;
 }
 
-export interface LocalAgentCandidateRef {
-  chosen?: RouteDecisionExplanation['chosen'];
-  agent: LocalAgentId;
-  entry: LocalAgentModelEntry;
-  effort?: string;
-}
-
 export interface LocalAgentSelectionResult {
+  accountPinned?: boolean;
   accountId?: string;
   explanation: RouteDecisionExplanation;
   agent: LocalAgentId;
@@ -828,9 +822,7 @@ export interface LocalAgentSelectionResult {
   cliModel: string;
   cliEffort?: string;
   selectionMode: LocalAgentSelectionMode;
-  candidates?: readonly Candidate[];
-  candidateMap?: ReadonlyMap<string, LocalAgentCandidateRef>;
-  quotaAvoidedAgents?: readonly LocalAgentId[];
+
 }
 
 export function findModelInAgent(status: LocalAgentStatus, modelQuery: string): { entry: LocalAgentModelEntry; impliedEffort?: string } | undefined {
@@ -845,99 +837,12 @@ export function findModelInAgent(status: LocalAgentStatus, modelQuery: string): 
   return undefined;
 }
 
-function buildResult(
-  agent: LocalAgentId,
-  entry: LocalAgentModelEntry,
-  effort: string | undefined,
-  selectionMode: LocalAgentSelectionMode,
-  extras?: Pick<LocalAgentSelectionResult, 'candidates' | 'candidateMap' | 'quotaAvoidedAgents'>,
-): Omit<LocalAgentSelectionResult, 'explanation'> {
-  const { cliModel, cliEffort } = resolveCliModelInvocation(entry, effort);
-  return {
-    agent,
-    model: entry.id,
-    ...(effort ? { effort } : {}),
-    cliModel,
-    ...(cliEffort ? { cliEffort } : {}),
-    selectionMode,
-    ...extras,
-  };
-}
-
-function validateExceptionAgainstStatus(
-  exception: LocalAgentException,
-  status: LocalAgentStatus,
-  depth: 'routine' | 'complex',
-): { entry: LocalAgentModelEntry; effort?: string } {
-  const matched = findModelInAgent(status, exception.model);
-  if (!matched) {
-    throw new PreparationRefused(
-      `Local agent exception for ${status.label} (${exception.scope}) specifies model "${exception.model}", which is not in the live available model list. Update or remove that exception in Local Agents settings.`,
-    );
-  }
-  const effort = exception.effort ?? matched.impliedEffort ?? pickEffortForDepth(matched.entry, depth);
-  if (effort !== undefined && matched.entry.efforts.length > 0 && !matched.entry.efforts.includes(effort)) {
-    throw new PreparationRefused(
-      `Local agent exception for ${status.label} (${exception.scope}) specifies effort "${effort}" for "${matched.entry.id}", which is not advertised live (${matched.entry.efforts.join(', ')}).`,
-    );
-  }
-  return { entry: matched.entry, ...(effort !== undefined ? { effort } : {}) };
-}
-
-function rankPoolAcrossLocalAgents(
-  entries: ReadonlyArray<{ agent: LocalAgentId; entry: LocalAgentModelEntry; allowedEfforts?: readonly string[] }>,
-  priority: RankingPolicy['priority'],
-  categoryForRank: string,
-  scenario: Scenario,
-  baseEvidence: readonly ModelEvidence[],
-  benchmarks: readonly PublicModelBenchmark[],
-  providers: ReadonlyMap<string, string>,
-): { ranked: Candidate[]; map: Map<string, LocalAgentCandidateRef> } {
-  const cards: ModelEvidence[] = [];
-  const caps = new Map<string, LiveCapability>();
-  const map = new Map<string, LocalAgentCandidateRef>();
-
-  for (const { agent, entry, allowedEfforts } of entries) {
-    const atlasProvider = providers.get(agent) ?? agent;
-    const localProvider = `local:${agent}`;
-    const rawEfforts = allowedEfforts
-      ? allowedEfforts.filter(e => entry.efforts.length === 0 || entry.efforts.includes(e))
-      : entry.efforts.length > 0 ? entry.efforts : ['default'];
-    // Exclude experimental CLI-only 'ultra' from automatic benchmark matching unless explicitly requested.
-    const liveEfforts = rawEfforts.filter(e => e !== 'ultra');
-    if (liveEfforts.length === 0) continue;
-
-    const routeCards = smartCardsForRoute(atlasProvider, entry.id, liveEfforts, baseEvidence, benchmarks);
-    const atlas = atlasForRoute(atlasProvider, entry.id);
-    for (const card of routeCards) {
-      if (card.retired) continue;
-      const localCard: ModelEvidence = { ...card, provider: localProvider };
-      const key = tupleKey(localCard);
-      if (caps.has(key)) continue;
-      caps.set(key, {
-        efforts: liveEfforts,
-        image: entry.imageInput === true || atlas?.image === true,
-        contextTokens: card.contextTokens ?? atlas?.context ?? null,
-      });
-      cards.push(localCard);
-      map.set(key, {
-        agent,
-        entry,
-        ...(entry.efforts.length > 0 && entry.efforts.includes(card.effort) ? { effort: card.effort } : {}),
-      });
-    }
-  }
-
-  const ranked = rankSmartCandidates(cards, caps, { priority }, categoryForRank, scenario);
-  return { ranked, map };
-}
-
 type AccountChoice = { accountId?: string; quotaState: AgentQuotaHealth };
 type Exclusion = RouteDecisionExplanation['excluded'][number];
 
 function quotaForModel(manifest: AgentCapabilityManifest | undefined, model: LocalAgentModelEntry,
   status: LocalAgentStatus, account?: AgentAccountStatus): AgentQuotaHealth {
-  if (manifest?.quotaGranularity === 'none') return 'unknown';
+  if (manifest?.quotaGranularity === 'none') return account?.quotaState ?? status.quota?.status ?? 'unknown';
   const quota = account ? account.quota : status.quota;
   if (manifest?.quotaGranularity === 'model-group') {
     const group = model.quotaGroup ?? inferModelQuotaGroup(model.id);
@@ -953,7 +858,7 @@ function quotaForModel(manifest: AgentCapabilityManifest | undefined, model: Loc
 }
 
 function quotaTier(health: AgentQuotaHealth): number {
-  return health === 'exhausted' ? 2 : health === 'warning' ? 1 : 0;
+  return health === 'ok' ? 0 : health === 'warning' ? 1 : 2;
 }
 
 export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
@@ -983,8 +888,8 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
     } else available.push({ account, quotaState });
   }
   available.sort((a, b) => Number(!!b.account.models?.includes(model.id)) - Number(!!a.account.models?.includes(model.id))
-    || quotaTier(a.quotaState) - quotaTier(b.quotaState)
-    || Number(!!b.account.preferred) - Number(!!a.account.preferred));
+    || Number(!!b.account.preferred) - Number(!!a.account.preferred)
+    || quotaTier(a.quotaState) - quotaTier(b.quotaState));
   const best = available[0];
   if (!best) return undefined;
   for (const other of available.slice(1)) {
@@ -994,241 +899,115 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   return { accountId: best.account.accountId, quotaState: best.quotaState };
 }
 
-function prepareCandidates(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[], request: LocalAgentSelectionRequest) {
+type LocalEndpoint = Extract<RouteEndpoint, { channel: 'local' }>;
+type LocalOption = { endpoint: LocalEndpoint; mode: LocalAgentSelectionMode; lock?: string };
+
+export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
+  request: LocalAgentSelectionRequest): LocalAgentSelectionResult {
+  const { category, requestedModel, requestedEffort, constraints } = request;
+  const rule = scenarioRule(request.scenarioRoutes, category);
   const excluded: Exclusion[] = [];
-  const providers = new Map<string, string>();
-  const choices = new Map<string, Map<string, AccountChoice>>();
-  const byId = new Map(statuses.map(s => [s.id, s]));
-  if (request.accountId !== undefined && !request.accountId.trim()) throw new PreparationRefused('Expected a non-empty accountId.');
-  const ids = request.agent !== undefined ? [request.agent] : new Set([...Object.keys(config.agents), ...byId.keys()]);
-  const pool: Array<{ status: LocalAgentStatus; model: LocalAgentModelEntry; choice: AccountChoice }> = [];
-  for (const agent of ids) {
-    if (!isValidAgentId(agent)) {
-      if (request.agent !== undefined) throw new PreparationRefused(`Invalid local agent ID: ${agent}`);
-      continue;
+  const options: LocalOption[] = [];
+  const add = (endpoint: RouteEndpoint | undefined, mode: LocalAgentSelectionMode, lock?: string) => {
+    if (endpoint?.channel === 'local') options.push({ endpoint, mode, ...(lock && {lock}) });
+  };
+  add(rule?.primary, 'scenario-primary', rule?.effort);
+  add(rule?.fallback, 'scenario-fallback', rule?.effort);
+  if (!rule?.primary && !rule?.fallback) {
+    for (const scope of [category, '*']) {
+      for (const row of config.exceptions.filter(e => e.scope === scope)) {
+        add({ channel: 'local', agent: row.agent, model: row.model }, scope === '*' ? 'exception-agent' : 'exception-category', rule?.effort ?? row.effort);
+      }
     }
+  }
+  const hasChain = !!(rule?.primary || rule?.fallback);
+  // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
+  if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
+    const defaults = statuses.flatMap(status => status.models.map(model => ({
+      endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
+    }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
+      || Number(b.isDefault) - Number(a.isDefault));
+    for (const {endpoint} of defaults) add(endpoint, endpointRank(category,endpoint) === 1000 ? 'fallback-default' : 'auto-ranked', rule?.effort);
+  }
+  const byId = new Map(statuses.map(s => [s.id,s]));
+  const matches = requestedModel ? statuses.filter(s => (!request.agent || s.id === request.agent) && s.enabled && s.available
+    && config.agents[s.id]?.enabled !== false && findModelInAgent(s, requestedModel)) : [];
+  if (requestedModel && matches.length > 1 && !request.accountId) throw new PreparationRefused('Requested model matched multiple local agents; specify agent explicitly.');
+  const seen = new Set<string>();
+  for (const {endpoint, mode, lock} of options) {
+    const agent = endpoint.agent;
+    if (request.agent && request.agent !== agent) continue;
+    const account = request.accountId ?? endpoint.accountId;
+    const key = JSON.stringify([agent, endpoint.model, account]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     const status = byId.get(agent);
-    const exclude = (reason: Exclusion['reason'], detail: string) => excluded.push({ agent, reason, detail });
-    if (config.agents[agent]?.enabled === false || status?.enabled === false) {
-      exclude('disabled', `${formatLocalAgentLabel(agent)} is disabled. No fallback for a pinned agent.`);
-      continue;
+    const reject = (reason: Exclusion['reason'], detail: string) => excluded.push({agent, reason, detail});
+    if (!status || !status.available || (status.signedIn === false && !status.accounts?.some(a => a.signedIn))) {
+      reject('unavailable', agent + ' is unavailable or signed out.'); continue;
     }
-    if (!status?.available || (!status.accounts && status.signedIn === false) || !status.models.length) {
-      exclude('unavailable', `${agent} is currently unavailable: ${status?.error ?? 'no available models'}.`);
-      continue;
-    }
+    if (!status.enabled || config.agents[agent]?.enabled === false) { reject('disabled', agent + ' is disabled.'); continue; }
+    const match = findModelInAgent(status, endpoint.model);
+    if (!match) { reject('model-mismatch', agent + ' does not advertise ' + endpoint.model); continue; }
+    const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;
+    if (requestedModel && explicit?.entry.id !== match.entry.id) continue;
+    const model = match.entry;
     const manifest = request.manifests?.[agent] ?? status.manifest ?? (isBuiltinLocalAgentId(agent) ? BUILTIN_AGENT_MANIFESTS[agent] : undefined);
-    const provider = request.manifests?.[agent]?.atlasProvider ?? status.atlasProvider ?? manifest?.atlasProvider ?? agent;
-    providers.set(agent, provider);
-    const c = request.constraints;
-    if ((c?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly)
-      || (c?.requiresResume && !manifest?.supportsNativeResume)
-      || (c?.requiresMcpBridge && !manifest?.supportsMcpBridge.length)
-      || (c?.writeMode === 'worktree' && !manifest?.supportsWorktreeConfinement)) {
-      exclude('missing-capability', `${agent} cannot satisfy task constraints ${JSON.stringify(c)}.`);
-      continue;
+    if ((constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly)
+      || (constraints?.requiresResume && !manifest?.supportsNativeResume)
+      || (constraints?.requiresMcpBridge && !manifest?.supportsMcpBridge.length)
+      || ((constraints?.requiresWorktree || constraints?.writeMode === 'worktree') && !manifest?.supportsWorktreeConfinement)
+      || ((constraints?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(manifest?.atlasProvider ?? agent,model.id)?.image))) {
+      reject('missing-capability', agent + '/' + model.id + ' cannot satisfy task constraints.'); continue;
     }
-    const rule = config.exceptions.find(e => e.agent === agent && e.scope === request.category)
-      ?? config.exceptions.find(e => e.agent === agent && e.scope === '*');
-    const pinnedModel = request.requestedModel ?? rule?.model;
-    const matched = pinnedModel ? findModelInAgent(status, pinnedModel) : undefined;
-    if (pinnedModel && !matched) {
-      if (!request.requestedModel && rule) validateExceptionAgainstStatus(rule, status, request.scenario.depth);
-      exclude('model-mismatch', `Requested model "${pinnedModel}" is not available on ${status.label}.`);
-      continue;
-    }
-    const pinnedEffort = request.requestedEffort ?? (!request.requestedModel ? rule?.effort : undefined) ?? matched?.impliedEffort;
-    for (const model of matched ? [matched.entry] : status.models) {
-      if ((c?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(provider, model.id)?.image)) {
-        exclude('missing-capability', `${model.id} lacks image input.`);
-        continue;
-      }
-      if (request.requestedEffort && model.efforts.length && !model.efforts.includes(request.requestedEffort)) {
-        exclude('model-mismatch', `Requested effort "${request.requestedEffort}" is not supported by "${model.id}".`);
-        continue;
-      }
-      const choice = chooseAccount(status, model, manifest, request.accountId, pinnedEffort, excluded);
-      if (choice) pool.push({ status, model, choice });
-    }
+    if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)
+      throw new PreparationRefused('Requested effort conflicts with model variant.');
+    const override = requestedEffort ?? explicit?.impliedEffort;
+    const choice = chooseAccount(status, model, manifest, account, override, excluded);
+    if (!choice) continue;
+    if (choice.quotaState === 'exhausted') { reject('account-exhausted', agent + '/' + model.id + ' is exhausted.'); continue; }
+    const accountEfforts = status.accounts?.find(a => a.accountId === choice.accountId)?.modelEfforts?.[model.id];
+    const efforts = accountEfforts ? model.efforts.filter(e => accountEfforts.includes(e)) : model.efforts;
+    if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
+    const effort = selectedModelEffort(model.id, efforts, category, request.scenario.depth, request.difficulty,
+      request.effortProfile, lock ?? match.impliedEffort, override);
+    if (!effort && (efforts.length || (model.cliModelByEffort && !efforts.length))) { reject('model-mismatch', model.id + ' has no eligible effort.'); continue; }
+    const selectionMode = requestedModel || requestedEffort ? 'requested-once' : mode;
+    const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort})};
+    return { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
+      ...resolveCliModelInvocation(model, effort), selectionMode,
+      explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
   }
-  if (!pool.length) throw new PreparationRefused(excluded.map(e => e.detail).join(' ') || 'No enabled local agent is ready.');
-
-  const bestTier = pool.reduce((best, row) => Math.min(best, quotaTier(row.choice.quotaState)), 2);
-  const eligible = new Map<string, LocalAgentStatus>();
-  const avoided = new Set<string>();
-  for (const { status, model, choice } of pool) {
-    if ((!request.agent && !request.requestedModel || status.accounts) && quotaTier(choice.quotaState) > bestTier) {
-      avoided.add(status.id);
-      excluded.push({ agent: status.id, ...('accountId' in choice ? { accountId: choice.accountId } : {}),
-        reason: 'quota-avoided', detail: `Tighter quota for ${model.id}.` });
-      continue;
-    }
-    if (!eligible.has(status.id)) {
-      eligible.set(status.id, { ...status, models: [] });
-      choices.set(status.id, new Map());
-    }
-    const account = status.accounts?.find(a => a.accountId === choice.accountId);
-    const supported = account?.modelEfforts;
-    const efforts = supported && Object.hasOwn(supported, model.id)
-      ? model.efforts.filter(e => supported[model.id]!.includes(e)) : model.efforts;
-    const narrowed = { ...model, efforts };
-    if (narrowed.defaultEffort && !efforts.includes(narrowed.defaultEffort)) delete narrowed.defaultEffort;
-    eligible.get(status.id)!.models.push(efforts.length === model.efforts.length ? model : narrowed);
-    choices.get(status.id)!.set(model.id, choice);
+  const reasons = excluded.map(e => e.detail).join(' ');
+  if (requestedModel && !matches.length) {
+    const executor = request.agent ? ' on ' + formatLocalAgentLabel(request.agent, byId.get(request.agent)?.label) : '';
+    throw new PreparationRefused([`Requested model "${requestedModel}" is not available${executor}.`, reasons].filter(Boolean).join(' '));
   }
-  return { eligible: [...eligible.values()], providers, choices, excluded,
-    quotaAvoidedAgents: [...avoided].filter(id => !eligible.has(id)) };
-}
-
-/**
- * Selects a concrete local CLI agent, model, and reasoning effort using a strict 4-tier hierarchy:
- * 1. Explicit one-time request (requestedModel / requestedEffort)
- * 2. Exact category exception rule (agent + category)
- * 3. Agent-wide exception rule (agent + '*')
- * 4. Automatic capability-library ranking (reusing smart-evidence) with deterministic fallback.
- */
-export function selectLocalAgentTarget(
-  config: LocalAgentsConfig,
-  statuses: readonly LocalAgentStatus[],
-  request: LocalAgentSelectionRequest,
-  dependencies?: { cards?: readonly ModelEvidence[]; benchmarks?: readonly PublicModelBenchmark[] },
-): LocalAgentSelectionResult {
-  const baseCards = dependencies?.cards ?? MODEL_EVIDENCE;
-  const baseBenchmarks = dependencies?.benchmarks ?? MODEL_BENCHMARKS;
-  const categoryForRank = isBuiltinId(request.category) ? request.category : 'custom';
-
-  const { eligible, providers, choices, excluded, quotaAvoidedAgents } = prepareCandidates(config, statuses, request);
-  const result = selectFromEligible(config, eligible, request, baseCards, baseBenchmarks, categoryForRank, providers, quotaAvoidedAgents);
-  const status = eligible.find(s => s.id === result.agent)!;
-  const choice = choices.get(result.agent)!.get(result.model)!;
-  const chosen = { agent: result.agent, label: status.label, model: result.model, ...choice,
-    ...(result.effort ? { effort: result.effort } : {}) };
-  for (const ref of result.candidateMap?.values() ?? []) {
-    ref.chosen = { agent: ref.agent, label: eligible.find(s => s.id === ref.agent)!.label,
-      model: ref.entry.id, ...choices.get(ref.agent)!.get(ref.entry.id)!, ...(ref.effort ? { effort: ref.effort } : {}) };
-  }
-  const explanation = { selectionMode: result.selectionMode, chosen, excluded,
-    summary: routeSummary(chosen, result.selectionMode) };
-  return { ...result, ...(choice.accountId ? { accountId: choice.accountId } : {}), explanation };
+  throw new PreparationRefused(reasons || 'No enabled local agent is ready.');
 }
 
 export function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string {
-  return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ` (${chosen.effort})` : ''}${chosen.accountId ? ` · account ${chosen.accountId}` : ''} · quota ${chosen.quotaState}`;
+  return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ' (' + chosen.effort + ')' : ''}${chosen.accountId ? ' · account ' + chosen.accountId : ''} · quota ${chosen.quotaState}`;
 }
 
-function selectFromEligible(config: LocalAgentsConfig, eligible: LocalAgentStatus[], request: LocalAgentSelectionRequest,
-  baseCards: readonly ModelEvidence[], baseBenchmarks: readonly PublicModelBenchmark[], categoryForRank: string,
-  providers: ReadonlyMap<string, string>, quotaAvoidedAgents: LocalAgentId[]): Omit<LocalAgentSelectionResult, 'explanation'> {
-  const quotaExtras = quotaAvoidedAgents.length > 0 ? { quotaAvoidedAgents } : undefined;
-
-  // Tier 1: Explicit one-time model override
-  if (request.requestedModel) {
-    const matches: Array<{ status: LocalAgentStatus; entry: LocalAgentModelEntry; impliedEffort?: string }> = [];
-    for (const status of eligible) {
-      const found = findModelInAgent(status, request.requestedModel);
-      if (found) matches.push({ status, ...found });
-    }
-    if (matches.length === 0) {
-      const scopeLabel = request.agent ? formatLocalAgentLabel(request.agent) : 'any ready local agent';
-      throw new PreparationRefused(`Requested model "${request.requestedModel}" is not available on ${scopeLabel}.`);
-    }
-    if (matches.length > 1) {
-      throw new PreparationRefused(`Requested model "${request.requestedModel}" matched multiple local agents (${matches.map(m => m.status.id).join(', ')}); specify agent explicitly.`);
-    }
-    const { status, entry, impliedEffort } = matches[0]!;
-    if (request.requestedEffort && impliedEffort && request.requestedEffort !== impliedEffort) {
-      throw new PreparationRefused(`Requested effort "${request.requestedEffort}" conflicts with model variant "${request.requestedModel}".`);
-    }
-    const effort = request.requestedEffort ?? impliedEffort ?? pickEffortForDepth(entry, request.scenario.depth);
-    if (effort !== undefined && entry.efforts.length > 0 && !entry.efforts.includes(effort)) {
-      throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${entry.id}" on ${status.label} (available: ${entry.efforts.join(', ')}).`);
-    }
-    return buildResult(status.id, entry, effort, 'requested-once');
-  }
-
-  const findException = (agent: LocalAgentId, scope: string) =>
-    config.exceptions.find(e => e.agent === agent && e.scope === scope);
-
-  // Tier 2: Category-specific exception rules
-  const categoryExceptions = eligible
-    .map(status => ({ status, rule: findException(status.id, request.category) }))
-    .filter((item): item is { status: LocalAgentStatus; rule: LocalAgentException } => item.rule !== undefined);
-
-  if (categoryExceptions.length === 1) {
-    const { status, rule } = categoryExceptions[0]!;
-    const resolved = validateExceptionAgainstStatus(rule, status, request.scenario.depth);
-    const effort = request.requestedEffort ?? resolved.effort;
-    if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
-      throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
-    }
-    return buildResult(status.id, resolved.entry, effort, 'exception-category', quotaExtras);
-  }
-  if (categoryExceptions.length > 1) {
-    // Both agents define an exception for this exact category: compare only those pinned exceptions.
-    const pinnedPool = categoryExceptions.map(({ status, rule }) => {
-      const resolved = validateExceptionAgainstStatus(rule, status, request.scenario.depth);
-      const effort = request.requestedEffort ?? resolved.effort;
-      return { agent: status.id, entry: resolved.entry, ...(effort ? { allowedEfforts: [effort] } : {}) };
-    });
-    const { ranked, map } = rankPoolAcrossLocalAgents(pinnedPool, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks, providers);
-    if (ranked.length > 0) {
-      const top = map.get(tupleKey(ranked[0]!.card))!;
-      return buildResult(top.agent, top.entry, top.effort, 'exception-category', { candidates: ranked, candidateMap: map, ...quotaExtras });
-    }
-    const first = pinnedPool[0]!;
-    return buildResult(first.agent, first.entry, first.allowedEfforts?.[0], 'exception-category', quotaExtras);
-  }
-
-  // Tier 3: Agent-wide ('*') exception rules
-  if (eligible.length === 1) {
-    const status = eligible[0]!;
-    const globalRule = findException(status.id, '*');
-    if (globalRule) {
-      const resolved = validateExceptionAgainstStatus(globalRule, status, request.scenario.depth);
-      const effort = request.requestedEffort ?? resolved.effort;
-      if (effort !== undefined && resolved.entry.efforts.length > 0 && !resolved.entry.efforts.includes(effort)) {
-        throw new PreparationRefused(`Requested effort "${effort}" is not supported by "${resolved.entry.id}" on ${status.label}.`);
-      }
-      return buildResult(status.id, resolved.entry, effort, 'exception-agent', quotaExtras);
+export function recommendScenarioRoutes(statuses: readonly LocalAgentStatus[], catalog?: ModelCatalog): Record<string, ScenarioRouteRule> {
+  const endpoints: RouteEndpoint[] = [];
+  for (const status of statuses.filter(s => s.enabled && s.available && (s.signedIn !== false || s.accounts?.some(a => a.signedIn)))) {
+    for (const model of status.models) {
+      const choice = chooseAccount(status, model, status.manifest ?? (isBuiltinLocalAgentId(status.id) ? BUILTIN_AGENT_MANIFESTS[status.id] : undefined), undefined, undefined, []);
+      if (choice && choice.quotaState !== 'exhausted') endpoints.push({channel:'local', agent:status.id, model:model.id});
     }
   }
-
-  // Tier 4: Automatic Plan C ranking (respecting any per-agent '*' exception as that agent's single pinned candidate)
-  const poolEntries: Array<{ agent: LocalAgentId; entry: LocalAgentModelEntry; allowedEfforts?: readonly string[] }> = [];
-  for (const status of eligible) {
-    const globalRule = findException(status.id, '*');
-    if (globalRule) {
-      const resolved = validateExceptionAgainstStatus(globalRule, status, request.scenario.depth);
-      const effort = request.requestedEffort ?? resolved.effort;
-      poolEntries.push({ agent: status.id, entry: resolved.entry, ...(effort ? { allowedEfforts: [effort] } : {}) });
-    } else {
-      for (const entry of status.models) {
-        if (request.requestedEffort !== undefined && entry.efforts.length > 0 && !entry.efforts.includes(request.requestedEffort)) {
-          continue;
-        }
-        poolEntries.push({
-          agent: status.id,
-          entry,
-          ...(request.requestedEffort !== undefined ? { allowedEfforts: [request.requestedEffort] } : {}),
-        });
-      }
-    }
+  for (const provider of catalog?.groups ?? []) {
+    if (!catalog!.failures.some(f => f.id === provider.id)) for (const model of provider.models) endpoints.push({channel:'dsh', provider:provider.id, model:model.id});
   }
-
-  if (poolEntries.length === 0) {
-    throw new PreparationRefused(`No available model supports the requested effort "${request.requestedEffort}".`);
-  }
-
-  const { ranked, map } = rankPoolAcrossLocalAgents(poolEntries, request.priority, categoryForRank, request.scenario, baseCards, baseBenchmarks, providers);
-  if (ranked.length > 0) {
-    const top = map.get(tupleKey(ranked[0]!.card))!;
-    return buildResult(top.agent, top.entry, top.effort, 'auto-ranked', { candidates: ranked, candidateMap: map, ...quotaExtras });
-  }
-
-  // Deterministic fallback when no live model matches capability-atlas entries (never fabricate scores).
-  const preferredEntry = poolEntries.find(p => p.entry.isDefault) ?? poolEntries[0]!;
-  const fallbackEffort = preferredEntry.allowedEfforts?.[0] ?? pickEffortForDepth(preferredEntry.entry, request.scenario.depth);
-  return buildResult(preferredEntry.agent, preferredEntry.entry, fallbackEffort, 'fallback-default', quotaExtras);
+  const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
+  return Object.fromEntries(SCENARIO_GROUPS.map(({id}) => {
+    const ranked = [...endpoints].sort((a,b) => endpointRank(id,a)-endpointRank(id,b));
+    const primary = ranked[0];
+    const fallback = primary && (ranked.find(e => owner(e) !== owner(primary)) ?? ranked[1]);
+    return [id, {...(primary && {primary}), ...(fallback && {fallback})}];
+  }));
 }
 
 /** Concise write-policy summary reused across local-first guidance and reminders. */
@@ -1242,7 +1021,7 @@ export function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy)
 export function buildLocalAgentsGuidance(
   config: LocalAgentsConfig,
   readyAgents: readonly LocalAgentId[],
-  options?: { compact?: boolean },
+  options?: { compact?: boolean; unified?: boolean },
 ): string {
   if (readyAgents.length === 0) return config.priority === 'local-first' && !Object.values(config.agents).some(entry => entry.enabled)
     ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
@@ -1254,6 +1033,11 @@ export function buildLocalAgentsGuidance(
       ? 'Local agents automatically use isolated Git worktree branches with UI diff/merge for non-read-only tasks (code-review and scout stay read-only; pass `worktree: false` to force read-only, or `worktree: true` to force a worktree).'
       : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
   const backgroundContract = 'Local runs execute in the background by default (not DSH jobs). Completion and stall notices are reported to this session; use local_agent_result or local_agent_cancel with the runId and turn from the receipt.';
+  if (options?.unified) return [
+    `[team-router: local-agents (${list}) · ${config.priority}]`,
+    'Use smart_subagent for scenario routing. Use local_agent_delegate for an explicitly local task or to resume a local run.',
+    writeBoundary, backgroundContract,
+  ].join('\n');
   const preflight = 'The listed CLIs are enabled candidates, not a live readiness claim. For ordinary local-first work, local_agent_delegate checks readiness. Explain a confirmed pre-start unavailability before using DSH; never switch on uncertain readiness, a started run, or an empty answer.';
   if (config.priority === 'local-first') {
     if (options?.compact) {
@@ -1276,6 +1060,7 @@ export function buildLocalAgentsGuidance(
   return [
     `[team-router: local-agents (${list}) · dsh-first]`,
     `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names a local agent (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
+    'Select the model by scenario, then resolve effort from task difficulty.',
     backgroundContract,
   ].join('\n');
 }

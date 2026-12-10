@@ -33,6 +33,8 @@ export declare function usesCandidatePool(category: ActiveCategory, reviewed: Re
  * - Legacy required review keeps its previous pool rules.
  */
 export declare function usesSmartPool(category: ActiveCategory, config: RoutingConfig): boolean;
+/** A legacy smart pool leaves the default route open; explicit category bindings still apply. */
+export declare function legacyScenarioTarget(category: ActiveCategory, config: RoutingConfig): FrozenTarget | undefined;
 export declare function requiredGrantPairs(registry: ActiveRegistry): Array<{
     provider: string;
     model: string;

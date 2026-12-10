@@ -56,7 +56,7 @@ assert(modules.has('react-dom/client.js') && modules.has('react/jsx-runtime.js')
   'Installed DSH UI React plugin lacks the expected React CJS source map; no real-DOM test was run');
 const react = (await build({
   stdin: { contents: `globalThis.dtrTestRuntime = {
-    react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'),
+    react: require('react'), 'react/jsx-runtime': require('react/jsx-runtime'), dom: require('react-dom/client'), 'react-dom': require('react-dom'),
   };` },
   bundle: true, write: false, target: 'es2022', platform: 'browser',
   define: { 'process.env.NODE_ENV': '"production"' },
@@ -76,7 +76,7 @@ const react = (await build({
 const client = (await build({
   absWorkingDir: repo, entryPoints: ['src/ui/client.tsx'], bundle: true, write: false,
   platform: 'browser', format: 'cjs', target: 'es2022',
-  external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+  external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
   banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
 })).outputFiles[0].text;
@@ -128,7 +128,7 @@ try {
     { scenario: 'availability', window: '960,850' },
     { scenario: 'legacy', window: '960,850' },
     ...(!previews ? [] : [
-      { scenario: 'atlas-preview', window: '1300,1220', png: join(previews, 'atlas-preview.png') },
+      { scenario: 'routing-preview', window: '1300,1220', png: join(previews, 'routing-preview.png') },
       { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
     ]),
   ];

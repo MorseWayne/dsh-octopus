@@ -1,8 +1,10 @@
+import { SCENARIO_GROUPS, type ScenarioRouteRule, type EffortProfile, type RouteEndpoint } from './scenario-routing.ts';
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
+export * from './scenario-routing.ts';
 
 export const DELEGATION_MODES = Object.freeze(['passive', 'specialist-first', 'orchestrator'] as const);
 export type DelegationMode = typeof DELEGATION_MODES[number];
@@ -36,6 +38,8 @@ export function candidateSelected(pool: readonly CandidatePoolEntry[] | undefine
 export interface SmartPolicy { mode: 'best-effort'; reviewer?: ReviewedPolicy['reviewer'] }
 export interface RoutingConfig {
   version: 3;
+  scenarioRoutes?: Record<string, ScenarioRouteRule>;
+  effortProfile?: EffortProfile;
   /** Absent for every legacy route; enable explicitly for new root delegations. */
   reviewed?: ReviewedPolicy;
   /** Only delegations explicitly routed by this plugin. No profile-wide coverage promise. */
@@ -154,6 +158,19 @@ function target(input: unknown, path: string): Target {
 export function parseTarget(input: unknown): Target { return target(input, 'target'); }
 export function parseBinding(input: unknown): Binding { return route(input, 'binding', true); }
 
+function parseEndpoint(input: unknown, path: string): RouteEndpoint {
+  const row = record(input, path);
+  const model = exactId(row.model, 128, path + '.model');
+  if (row.channel === 'dsh') {
+    onlyFields(row, ['channel', 'provider', 'model'], path);
+    return { channel: 'dsh', provider: exactId(row.provider, 128, path), model };
+  }
+  if (row.channel !== 'local') fail(path, 'invalid channel');
+  onlyFields(row, ['channel', 'agent', 'model', 'accountId'], path);
+  return { channel: 'local', agent: exactId(row.agent, 64, path), model,
+    ...(row.accountId === undefined ? {} : {accountId: exactId(row.accountId, 128, path)}) };
+}
+
 function baseConfig(builtins: RoutingConfig['builtins']): RoutingConfig {
   return {
     version: 3, defaultTarget: { mode: 'inherit' },
@@ -168,7 +185,7 @@ export function createDefaultRoutingConfig(): RoutingConfig {
 
 /** Defaults fill omitted top-level values only; present invalid data is never reset. */
 export function parseRoutingConfig(input: unknown): RoutingConfig {
-  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents']);
+  const source = record(input, 'routing', ['version', 'defaultTarget', 'behavior', 'builtins', 'custom', 'historyLimit', 'reviewed', 'preference', 'candidatePool', 'smart', 'localAgents', 'scenarioRoutes', 'effortProfile']);
   if (source.version !== 3) fail('routing.version', 'must be 3');
   const result = baseConfig({});
   const parsePriority = (v: unknown, path: string): ReviewedPolicy['priority'] =>
@@ -177,13 +194,10 @@ export function parseRoutingConfig(input: unknown): RoutingConfig {
   if (Object.hasOwn(source, 'localAgents') && source.localAgents !== undefined) result.localAgents = parseLocalAgentsConfig(source.localAgents);
   if (Object.hasOwn(source, 'preference')) result.preference = parsePriority(source.preference, 'routing.preference');
   if (Object.hasOwn(source, 'smart')) {
-    if (Object.hasOwn(source, 'reviewed')) fail('routing.smart', 'cannot coexist with reviewed');
-    if (result.candidatePool === undefined) fail('routing.smart', 'requires an explicit candidatePool (which may be empty)');
     const smart = record(source.smart, 'routing.smart', ['mode', 'reviewer']);
     if (smart.mode !== 'best-effort') fail('routing.smart.mode', 'expected best-effort');
     result.smart = { mode: 'best-effort' };
-    // Older saved profiles may have smart routing enabled without a reviewer; allow loading
-    // them so the Settings UI and plugin startup can recover, while save & dispatch enforce a reviewer.
+    // Keep old serialized data stable for V3 fingerprints. Runtime selection ignores it.
     if (Object.hasOwn(smart, 'reviewer')) {
       const path = 'routing.smart.reviewer';
       const r = record(smart.reviewer, path, ['provider', 'model', 'allowScenarioData']);
@@ -198,7 +212,6 @@ export function parseRoutingConfig(input: unknown): RoutingConfig {
     onlyFields(reviewer,['provider','model','allowScenarioData'],'routing.reviewed.reviewer');
     const priority = parsePriority(reviewed.priority, 'routing.reviewed.priority');
     if (reviewed.mode!=='required' || reviewer.allowScenarioData!==true) fail('routing.reviewed','required mode and explicit reviewer data authorization are required');
-    if (result.preference !== undefined && result.preference !== priority) fail('routing.preference','must match routing.reviewed.priority when both are present');
     const routeId = (v:unknown) => typeof v==='string' && /^[A-Za-z0-9][A-Za-z0-9./:_-]{0,127}$/.test(v) ? v : fail('routing.reviewed.reviewer','expected an exact provider/model id');
     const policy:ReviewedPolicy={mode:'required',priority,reviewer:{provider:routeId(reviewer.provider),model:routeId(reviewer.model),allowScenarioData:true}};
     if (Object.hasOwn(reviewed, 'useAutomaticPool')) {
@@ -255,6 +268,31 @@ export function parseRoutingConfig(input: unknown): RoutingConfig {
         binding: route(entry.binding, `${path}.binding`, true),
       };
     });
+  }
+  if (source.scenarioRoutes !== undefined) {
+    const routes = record(source.scenarioRoutes, 'routing.scenarioRoutes');
+    const normalized: Record<string, ScenarioRouteRule> = {};
+    for (const key of Object.keys(routes).sort()) {
+      const path = 'routing.scenarioRoutes.' + key;
+      if (!(key === '*' || isBuiltinId(key) || SCENARIO_GROUPS.some(g => g.id === key) || result.custom.some(c => c.id === key))) fail(path, 'unknown scenario');
+      const rule = record(routes[key], path, ['primary', 'fallback', 'effort']);
+      const parsed: ScenarioRouteRule = {
+        ...(rule.primary === undefined ? {} : {primary: parseEndpoint(rule.primary, path + '.primary')}),
+        ...(rule.fallback === undefined ? {} : {fallback: parseEndpoint(rule.fallback, path + '.fallback')}),
+        ...(rule.effort === undefined ? {} : {effort: exactId(rule.effort, 48, path + '.effort')}),
+      };
+      if (parsed.primary || parsed.fallback || parsed.effort) normalized[key] = parsed;
+    }
+    if (Object.keys(normalized).length) result.scenarioRoutes = normalized;
+  }
+  if (source.effortProfile !== undefined) {
+    const path = 'routing.effortProfile';
+    const row = record(source.effortProfile, path, ['preset', 'light', 'standard', 'heavy']);
+    if (row.preset !== 'balanced' && row.preset !== 'fast' && row.preset !== 'custom') fail(path, 'unknown preset');
+    result.effortProfile = { preset: row.preset };
+    for (const tier of ['light', 'standard', 'heavy'] as const) {
+      if (row[tier] !== undefined) result.effortProfile[tier] = exactId(row[tier], 48, path + '.' + tier);
+    }
   }
   if (Object.hasOwn(source, 'historyLimit')) {
     const limit = source.historyLimit;

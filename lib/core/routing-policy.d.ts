@@ -1,6 +1,8 @@
+import { type ScenarioRouteRule, type EffortProfile } from './scenario-routing.ts';
 import type { BuiltinId } from './categories.ts';
 import { type LocalAgentsConfig } from './local-agents.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
+export * from './scenario-routing.ts';
 export declare const DELEGATION_MODES: readonly ["passive", "specialist-first", "orchestrator"];
 export type DelegationMode = typeof DELEGATION_MODES[number];
 export declare function isDelegationMode(value: unknown): value is DelegationMode;
@@ -48,6 +50,8 @@ export interface SmartPolicy {
 }
 export interface RoutingConfig {
     version: 3;
+    scenarioRoutes?: Record<string, ScenarioRouteRule>;
+    effortProfile?: EffortProfile;
     /** Absent for every legacy route; enable explicitly for new root delegations. */
     reviewed?: ReviewedPolicy;
     /** Only delegations explicitly routed by this plugin. No profile-wide coverage promise. */

@@ -515,7 +515,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.ok(slots.has('sidebar.panellist/octopus'));
       assert.ok(slots.has('sidebar.panellist.trailing/octopus'));
       assert.match(renderToStaticMarkup(React.createElement(section, { t })), /DSH Octopus/);
-      for (const label of ['Workbench', 'Quick setup', 'Agents & accounts', 'Advanced routing']) {
+      for (const label of ['Workbench', 'Work style', 'Agents & accounts', 'Scenario routing']) {
         assert.ok(buttons.has(label), `launcher includes ${label}`);
       }
       buttons.get('Workbench')!();
@@ -532,7 +532,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.doesNotMatch(tasksMarkup, /role="dialog"/);
       assert.doesNotMatch(tasksMarkup, /name="prompt"/);
       assert.match(tasksMarkup, /Ready to merge/);
-      for (const label of ['Quick setup', 'Agents & accounts', 'Advanced routing']) {
+      for (const label of ['Work style', 'Agents & accounts', 'Scenario routing']) {
         buttons.get(label)!();
         const markup = renderToStaticMarkup(React.createElement(main, { t }));
         assert.match(markup, new RegExp(label.replace('&', '&amp;')));
@@ -544,6 +544,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.match(storageMarkup, /Clean safe worktrees/);
       const formEvent = (fields: Record<string, string>) => ({ preventDefault() {}, currentTarget: { fields: Object.entries(fields), reset() {} } });
       const simulation = renderToStaticMarkup(React.createElement(taskForm!, taskFormProps!));
+      assert.match(simulation, /Preview local execution/);
       assert.match(simulation, /Routine task/);
       assert.match(simulation, /Repository development/);
       await submit!(formEvent({ category: 'deep', depth: 'complex', resume: 'on', accountId: 'fixture' }));
