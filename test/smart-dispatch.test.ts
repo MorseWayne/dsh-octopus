@@ -71,7 +71,7 @@ async function fixture(team:boolean, grants=[chosen], testReviewer=true, local?:
     const toolStep=ToolStep.capture(h.ctx.tools, root);
     let id=0;
     const invoke=async(name:string,args:object=task)=>{
-      const out=await h.ctx.tools.execute({agent:root,toolStep,signal:h.signals.signal,calls:[{type:'tool-call',name,id:ToolCallId(`best-effort-${++id}`),arguments:JSON.stringify(args)}]});
+      const out=await h.ctx.tools.execute({agent:root,toolStep:ToolStep.capture(h.ctx.tools, root),signal:h.signals.signal,calls:[{type:'tool-call',name,id:ToolCallId(`best-effort-${++id}`),arguments:JSON.stringify(args)}]});
       return out.results[0]!.result;
     };
     return {h,bridge,root,invoke,toolStep,registration,runtime};
@@ -422,7 +422,7 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
         },
       }).start();
     },
-  }, { routing: { ...config, builtins: { ...config.builtins, quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast', reasoningEffort: 'high' } } } }, stateDir: join(h.directory, 'routes') });
+  }, { routing: { ...config, localAgents: { ...createDefaultLocalAgentsConfig(), agents: { codex: { enabled: false }, agy: { enabled: false } } }, builtins: { ...config.builtins, quick: { binding: { mode: 'explicit', provider: 'offline', model: 'fast', reasoningEffort: 'high' } } } }, stateDir: join(h.directory, 'routes') });
 
   rootAgent = await h.lead('ptc-root', undefined, acp);
   h.setRoutes([chosen, fixedPair]);
