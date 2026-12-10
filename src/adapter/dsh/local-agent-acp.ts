@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import { agyPromptInput } from '../engines/agy/acp/protocol.ts';
+export { agyPromptInput } from '../engines/agy/acp/protocol.ts';
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
-import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
+import { safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 import { terminalFamily, terminalFrame } from './agy-terminal-policy.ts';
 import { agyTerminalGate, staticTerminalReply, type LiveTerminalPolicy, type TerminalReply } from './agy-terminal-permission.ts';
@@ -18,6 +20,7 @@ export interface AgyAcpTurnRequest {
   cliModel: string;
   cliEffort?: string;
   prompt: string;
+  images?: LocalAgentImageAttachment[];
   systemInstructions?: string;
   fallbackHistoryPrompt?: string;
   cwd: string;
@@ -423,6 +426,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     const init = await rpc('initialize', { protocolVersion: 1, clientInfo: { name: 'dsh-octopus', version: '1.1.0' },
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
     const caps = record(init.agentCapabilities);
+    if (request.images?.length && record(caps.promptCapabilities).image !== true) throw new Error('AGY does not advertise image support');
     const mcpHttp = record(caps.mcpCapabilities).http === true;
     const mcpServers = request.resolveMcpServers ? await request.resolveMcpServers({ mcpHttp }) : request.mcpServers ?? [];
     const params: Dict = { cwd: workspace, mcpServers };
@@ -462,7 +466,7 @@ export async function runAgyAcpTurn(request: AgyAcpTurnRequest): Promise<AgyAcpT
     events.init(sessionId);
     if (systemDelivery === 'prompt_prefix') prompt = `[System Instructions]\n${system}\n\n${prompt}`;
     prompting = true;
-    const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+    const result = await rpc('session/prompt', { sessionId, prompt: agyPromptInput(prompt, request.images) });
     prompting = false;
     const stopReason = string(result.stopReason);
     terminalEnd = ['end_turn', 'cancelled', 'error', 'failed', 'max_tokens', 'max_turn_requests'].includes(stopReason)

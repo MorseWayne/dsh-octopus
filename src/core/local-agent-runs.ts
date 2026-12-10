@@ -5,6 +5,7 @@ export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 /** Owner-only read/stream/control routes for live and recent local agent runs. */
 export const LOCAL_AGENT_RUNS_PATH = 'api/team-router/local-agents/runs';
 export const LOCAL_AGENT_STREAM_PATH = 'api/team-router/local-agents/runs/stream';
+export const LOCAL_AGENT_IMAGE_PATH = 'api/team-router/local-agents/runs/image';
 export const LOCAL_AGENT_CANCEL_PATH = 'api/team-router/local-agents/runs/cancel';
 export const LOCAL_AGENT_DELETE_PATH = 'api/team-router/local-agents/runs/delete';
 export const LOCAL_AGENT_RESUME_PATH = 'api/team-router/local-agents/runs/resume';
@@ -79,8 +80,62 @@ export interface LocalAgentPreviewRequest {
   refresh?: boolean;
 }
 
+export interface LocalAgentImageAttachment {
+  id?: string;
+  name?: string;
+  mimeType: string;
+  dataBase64?: string;
+  /** Server-owned execution path; never populated by upload validation. */
+  localPath?: string;
+  width?: number;
+  height?: number;
+}
+
+export const MAX_LOCAL_AGENT_IMAGES = 5;
+export const MAX_LOCAL_AGENT_IMAGE_BYTES = 10 * 1024 * 1024;
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/** Validate untrusted image payloads before storing or sending them. */
+export function validateLocalAgentImages(value: unknown): LocalAgentImageAttachment[] {
+  if (!Array.isArray(value) || value.length > MAX_LOCAL_AGENT_IMAGES) throw new Error('invalid_image_count');
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('invalid_image');
+    const image = entry as Record<string, unknown>;
+    if (typeof image.mimeType !== 'string' || !IMAGE_TYPES.has(image.mimeType)) throw new Error('invalid_image_type');
+    const data = image.dataBase64;
+    if (typeof data !== 'string' || !data.length || data.length % 4 !== 0 || data.length > Math.ceil(MAX_LOCAL_AGENT_IMAGE_BYTES / 3) * 4) throw new Error('invalid_image_data');
+    const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+    for (let i = 0; i < data.length - padding; i++) {
+      const c = data.charCodeAt(i);
+      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 47)) throw new Error('invalid_image_data');
+    }
+    const bytes = data.length / 4 * 3 - padding;
+    if (bytes > MAX_LOCAL_AGENT_IMAGE_BYTES) throw new Error('image_too_large');
+    const result: LocalAgentImageAttachment = { mimeType: image.mimeType, dataBase64: data };
+    for (const key of ['id', 'name'] as const) if (typeof image[key] === 'string') result[key] = image[key].slice(0, 255);
+    for (const key of ['width', 'height'] as const) if (typeof image[key] === 'number' && Number.isSafeInteger(image[key]) && image[key] > 0 && image[key] <= 100000) result[key] = image[key];
+    return result;
+  });
+}
+
+export function dataUrlForImage(image: LocalAgentImageAttachment): string {
+  if (!image.dataBase64) throw new Error('image_data_unavailable');
+  return `data:${image.mimeType};base64,${image.dataBase64}`;
+}
+
+export function validateLocalAgentImageRef(value: unknown): LocalAgentImageAttachment | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const image = value as Record<string, unknown>;
+  if (typeof image.id !== 'string' || !/^[a-f0-9]{32}$/.test(image.id) || typeof image.mimeType !== 'string' || !IMAGE_TYPES.has(image.mimeType)) return undefined;
+  const result: LocalAgentImageAttachment = { id: image.id, mimeType: image.mimeType };
+  if (typeof image.name === 'string' && image.name.length <= 255) result.name = image.name;
+  for (const key of ['width', 'height'] as const) if (typeof image[key] === 'number' && Number.isSafeInteger(image[key]) && image[key] > 0 && image[key] <= 100000) result[key] = image[key];
+  return result;
+}
+
 export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
   prompt: string;
+  images?: LocalAgentImageAttachment[];
   description?: string;
   cwd?: string;
   sessionId?: string;
@@ -213,6 +268,7 @@ export interface LocalAgentWorktreeInfo {
 export interface LocalAgentQueuedPrompt {
   id: string;
   prompt: string;
+  images?: LocalAgentImageAttachment[];
   createdAt: number;
   model?: string;
   effort?: string;
@@ -254,6 +310,7 @@ export type LocalAgentTranscriptItem =
     kind: 'user';
     at: number;
     text: string;
+    images?: LocalAgentImageAttachment[];
     turn?: number;
   }
   | {

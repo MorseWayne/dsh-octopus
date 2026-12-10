@@ -1,7 +1,7 @@
 import * as React from 'react';
 import {
-  octopusRunPath, LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH,
-  type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
+  octopusRunPath, LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
+  type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentImageAttachment,
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DELETE_PATH,
   LOCAL_AGENT_DIFF_PATH,
@@ -28,6 +28,11 @@ import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
+export function localAgentImageUrls(runId: string, imageId: string, baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/', origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'): string[] {
+  return [LOCAL_AGENT_IMAGE_PATH, octopusRunPath(LOCAL_AGENT_IMAGE_PATH)].flatMap(path => {
+    try { const url = new URL(path, baseHref); if (url.origin !== origin) return []; url.searchParams.set('runId', runId); url.searchParams.set('imageId', imageId); return [url.toString()]; } catch { return []; }
+  });
+}
 export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
 export const LOCAL_AGENT_RUN_ADDRESS_PREFIX = 'dsh-resource://local-agent/run/';
 
@@ -240,7 +245,7 @@ export async function deleteLocalAgentRun(runId: string, options?: { discardWork
 export async function resumeLocalAgentRun(
   runId: string,
   prompt: string,
-  options?: { model?: string; effort?: string },
+  options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] },
 ): Promise<{ ok: true; turn: number } | { ok: false; error: string }> {
   try {
     const res = await fetchWithFallback(LOCAL_AGENT_RESUME_PATH, {
@@ -252,6 +257,7 @@ export async function resumeLocalAgentRun(
         prompt,
         ...(options?.model ? { model: options.model } : {}),
         ...(options?.effort ? { effort: options.effort } : {}),
+        ...(options?.images?.length ? { images: options.images } : {}),
       }),
       cache: 'no-store',
     });
@@ -272,6 +278,7 @@ export async function queueLocalAgentAction(
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
     itemId?: string;
     prompt?: string;
+    images?: LocalAgentImageAttachment[];
     model?: string;
     effort?: string;
   },
@@ -828,11 +835,12 @@ export interface LocalAgentRunDetailState {
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
   refresh: (run?: LocalAgentRunSnapshot) => void;
   cancel: () => Promise<boolean>;
-  resume: (prompt: string, options?: { model?: string; effort?: string }) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
+  resume: (prompt: string, options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] }) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
   queueAction: (req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
     itemId?: string;
     prompt?: string;
+    images?: LocalAgentImageAttachment[];
     model?: string;
     effort?: string;
   }) => Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }>;
@@ -969,7 +977,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     return ok;
   }, [runId, state.run]);
 
-  const resume = React.useCallback(async (prompt: string, options?: { model?: string; effort?: string }) => {
+  const resume = React.useCallback(async (prompt: string, options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] }) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await resumeLocalAgentRun(runId, prompt, options);
     if (result.ok) reconnectRef.current?.();
@@ -980,6 +988,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
     itemId?: string;
     prompt?: string;
+    images?: LocalAgentImageAttachment[];
     model?: string;
     effort?: string;
   }) => {

@@ -199,6 +199,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
       cliModel: request.cliModel,
       ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
       prompt: request.prompt,
+      ...(request.images?.length ? { images: request.images } : {}),
       ...(request.systemInstructions ? { developerInstructions: request.systemInstructions } : {}),
       ...(request.policyUpdateNotice ? { policyUpdateNotice: request.policyUpdateNotice } : {}),
       ...(codexFallbackPrompt ? { fallbackHistoryPrompt: codexFallbackPrompt } : {}),

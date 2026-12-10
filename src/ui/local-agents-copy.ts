@@ -1,4 +1,14 @@
 export const localAgentsEn = {
+  localAgentsImageAdd: 'Add image',
+  localAgentsImageCount: '{count} image(s)',
+  localAgentsImageRemove: 'Remove image',
+  localAgentsImagePreview: 'Image preview',
+  localAgentsImageClose: 'Close',
+  localAgentsImageInvalid: 'Use up to five PNG, JPEG, WebP or GIF images, each at most 10 MB.',
+  localAgentsScrollBottom: 'Scroll to bottom',
+  localAgentsCopyMessage: 'Copy message',
+  localAgentsCopiedMessage: 'Copied',
+  localAgentsFootnotes: 'Footnotes',
   tabRouting: 'Model routing (DSH subagents)',
   tabLocalAgents: 'Agents & accounts',
   localAgentsFastMode: 'Fast Mode',
@@ -261,6 +271,16 @@ export const localAgentsEn = {
 };
 
 export const localAgentsZh: Record<keyof typeof localAgentsEn, string> = {
+  localAgentsImageAdd: '添加图片',
+  localAgentsImageCount: '{count} 张图片',
+  localAgentsImageRemove: '移除图片',
+  localAgentsImagePreview: '图片预览',
+  localAgentsImageClose: '关闭',
+  localAgentsImageInvalid: '最多添加五张 PNG、JPEG、WebP 或 GIF 图片，每张不超过 10 MB。',
+  localAgentsScrollBottom: '滚动到底部',
+  localAgentsCopyMessage: '复制消息',
+  localAgentsCopiedMessage: '已复制',
+  localAgentsFootnotes: '脚注',
   tabRouting: '模型路由（DSH 子助手）',
   tabLocalAgents: '代理与账号',
   localAgentsFastMode: '快速模式',

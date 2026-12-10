@@ -112,7 +112,7 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
   ctx.effect(() => () => lifetime.abort())
   async function runConfined({ parent, accountId, model, cwd, prompt, signal, inWorktree }: ReadOnlyRequest & { inWorktree?: boolean },
     mode: 'read-only' | 'workspace-write', options?: DelegatedTurnOptions) {
-    if (!parent?.session || !(signal instanceof AbortSignal) || typeof prompt !== 'string' || !prompt.trim() ||
+    if (!parent?.session || !(signal instanceof AbortSignal) || typeof prompt !== 'string' || (!prompt.trim() && !options?.images?.length) ||
         typeof accountId !== 'string' || !accountId || typeof model !== 'string' || !model.trim() || typeof cwd !== 'string')
       throw new Error('Invalid confined delegation request')
     const parentId = parent.session.id

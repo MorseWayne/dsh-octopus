@@ -22,6 +22,7 @@ import {
 } from '../core/diff-view-model.ts';
 import {
   formatRunDuration,
+  type LocalAgentImageAttachment,
   isLocalAgentRunLive,
   summarizeRunTokens,
   type LocalAgentDiffResponse,
@@ -53,7 +54,8 @@ import {
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
-import { SimpleMarkdown } from './SimpleMarkdown.tsx';
+import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
+import { MarkdownText, UserMessageBubble, DisclosureRow, TerminalBlock, StateDot, writeClipboard } from './dsh-primitives.tsx';
 import type { Translate } from './settings-copy.ts';
 import {
   readStoredBoolean,
@@ -67,6 +69,7 @@ import { FileDiffLoadNotice, statusInitial, WorktreeDiffReviewer, type WorktreeF
 
 const SESSION_VIEW_STYLES = `
 .dtr-sv {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -106,6 +109,12 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
   flex: none;
 }
+.dtr-sv .oct-routing-details { position: relative; }
+.dtr-sv .oct-routing-details summary { cursor: pointer; white-space: nowrap; }
+.dtr-sv .oct-routing-tray { position: absolute; z-index: 5; right: 0; top: 100%; min-width: 220px; max-width: min(340px, 80vw); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-surface, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+.dtr-sv .oct-routing-tray p { margin: 4px 0; }
+.dtr-sv-scroll-wrap { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
+.dtr-sv-scroll-wrap .dtr-sv-scroll-bottom { position: absolute; bottom: 12px; right: 24px; z-index: 2; border-radius: 50%; }
 .dtr-sv-btn {
   display: inline-flex;
   align-items: center;
@@ -164,12 +173,22 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-user-row {
   display: flex;
   justify-content: flex-end;
+  width: 100%;
+  max-width: var(--dsh-chat-content-width, 760px);
+  margin: 0 auto;
 }
+.dtr-sv-copy { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary, #888); cursor: pointer; padding: 4px; }
+@media (hover: hover) { .dtr-sv-copy { opacity: 0; }
+.dtr-sv-msg:hover .dtr-sv-copy, .dtr-sv-msg:focus-within .dtr-sv-copy, .dtr-sv-user-row:hover .dtr-sv-copy, .dtr-sv-user-row:focus-within .dtr-sv-copy { opacity: 1; }
+}
+.dtr-sv-copy:hover, .dtr-sv-copy:focus-visible { color: var(--dsw-alias-label-primary, inherit); }
+.dtr-sv-images { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0; }
+.dtr-sv-image { position:relative; display:inline-flex; }
+.dtr-sv-image img { display:block; width:64px; height:64px; object-fit:cover; border-radius:8px; }
+.dtr-sv-image-preview { padding:0; border:0; background:transparent; cursor:pointer; }
+.dtr-sv-image-remove { position:absolute; right:-5px; top:-5px; border:0; border-radius:50%; cursor:pointer; }
 .dtr-sv-user-bubble {
   max-width: min(88%, 680px);
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: var(--dsw-alias-bg-user-bubble, var(--dsw-alias-bg-subtle, rgba(128,128,128,.14)));
   color: var(--dsw-alias-label-primary, inherit);
   font-size: 13.5px;
   line-height: 1.55;
@@ -191,6 +210,10 @@ const SESSION_VIEW_STYLES = `
   display: flex;
   flex-direction: column;
   gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--dsh-chat-content-width, 760px);
+  margin: 0 auto;
 }
 .dtr-sv-status {
   display: flex;
@@ -213,65 +236,6 @@ const SESSION_VIEW_STYLES = `
 .dtr-sv-row {
   display: flex;
   flex-direction: column;
-}
-.dtr-sv-row-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 26px;
-  padding: 2px 5px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm, 6px);
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary, #888);
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: 22px;
-  text-align: left;
-  cursor: pointer;
-}
-.dtr-sv-row-btn:hover {
-  color: var(--dsw-alias-label-primary, inherit);
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.08));
-}
-.dtr-sv-row-title {
-  color: var(--dsw-alias-label-secondary, inherit);
-  flex: none;
-  font-weight: 460;
-}
-.dtr-sv-row-sep {
-  flex: none;
-  width: 2px;
-  height: 2px;
-  border-radius: 50%;
-  background: var(--dsw-alias-label-caption, currentColor);
-  margin: 0 2px;
-}
-.dtr-sv-row-summary {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--dsw-alias-label-tertiary, #888);
-}
-.dtr-sv-row-meta {
-  flex: none;
-  font-size: 11px;
-  color: var(--dsw-alias-label-tertiary, #888);
-  font-variant-numeric: tabular-nums;
-}
-.dtr-sv-exit {
-  flex: none;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-family: var(--ds-font-family-code, ui-monospace, monospace);
-  background: var(--dsw-alias-bg-subtle, rgba(128,128,128,.14));
-}
-.dtr-sv-exit[data-err="1"] {
-  color: var(--dsw-alias-state-error-primary, #e5534b);
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 14%, transparent);
 }
 .dtr-sv-think-body {
   margin: 4px 0 6px 20px;
@@ -316,20 +280,6 @@ const SESSION_VIEW_STYLES = `
 }
 .dtr-sv-msg {
   padding: 4px 2px;
-}
-.dtr-sv-cursor {
-  display: inline-block;
-  width: 6px;
-  height: 14px;
-  margin-left: 3px;
-  vertical-align: -2px;
-  border-radius: 1px;
-  background: var(--dsw-alias-state-business-primary, #58a6ff);
-  animation: dtr-sv-blink 1s ease-in-out infinite;
-}
-@keyframes dtr-sv-blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.2; }
 }
 .dtr-sv-footer {
   flex: none;
@@ -728,11 +678,21 @@ const SESSION_VIEW_STYLES = `
 }
 .dtr-sv-composer-row {
   display: grid;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--dsh-composer-card-max-width, 760px);
+  margin: 0 auto;
+  padding: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
+  border-radius: 16px;
+  background: var(--dsw-alias-bg-surface, transparent);
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
   gap: 8px;
 }
 .dtr-sv-composer-row .dtr-sv-textarea { grid-column: 1 / -1; width: 100%; box-sizing: border-box; }
+.dtr-sv-composer-row:focus-within { border-color: var(--dsw-alias-border-l3, currentColor); }
+.dtr-sv-composer-row .dtr-sv-textarea { border: 0; background: transparent; resize: none; }
 .dtr-sv-composer-row .dtr-sv-composer-controls { grid-column: 1; min-width: 0; }
 .dtr-sv-composer-row .dtr-sv-composer-actions { grid-column: 2; }
 .dtr-sv-textarea {
@@ -794,134 +754,65 @@ function ThinkingRow({ item, t }: { item: Extract<LocalAgentTranscriptItem, { ki
 
   const title = item.title
     ?? (item.streaming ? t('localAgentsThinkingLive') : t('localAgentsThinkingDone'));
-  const duration = item.durationMs !== undefined ? formatRunDuration(item.durationMs) : undefined;
-  const preview = !open && hasBody ? item.text.split('\n')[0]?.slice(0, 90) : undefined;
-
-  return (
-    <div className="dtr-sv-row">
-      <button
-        type="button"
-        className="dtr-sv-row-btn"
-        aria-expanded={hasBody ? open : undefined}
-        onClick={() => { if (hasBody) setOpen(prev => !prev); }}
-        style={{ cursor: hasBody ? 'pointer' : 'default' }}
-      >
-        {hasBody ? <ChevronSvg open={open} /> : <span className="dtr-sv-dot" data-state={item.streaming ? 'ongoing' : 'done'} />}
-        <span className="dtr-sv-row-title">{title}</span>
-        {preview && <>
-          <span className="dtr-sv-row-sep" aria-hidden />
-          <span className="dtr-sv-row-summary">{preview}</span>
-        </>}
-        {duration && <span className="dtr-sv-row-meta">{duration}</span>}
-      </button>
-      {open && hasBody && (
-        <div className="dtr-sv-think-body">{item.text}</div>
-      )}
-    </div>
-  );
+  return <DisclosureRow className="dtr-sv-row" icon={<StateDot state={item.streaming ? 'ongoing' : 'done'} />} title={title} open={open} expandable={hasBody} onToggle={() => setOpen(!open)} running={Boolean(item.streaming)} previewChevron expandOnRowClick collapsedContent={[item.text.split('\n')[0]?.slice(0, 90), item.durationMs !== undefined ? formatRunDuration(item.durationMs) : undefined].filter(Boolean).join(' · ')}>
+    <div className="dtr-sv-think-body">{item.text}</div>
+  </DisclosureRow>;
 }
 
 function ToolItemRow({ item, t }: { item: Extract<LocalAgentTranscriptItem, { kind: 'tool' }>; t: Translate }) {
   const expandable = Boolean(item.command || item.input || item.output);
   const [open, setOpen] = React.useState(item.status === 'failed');
-
   const dotState = item.status === 'running' ? 'ongoing' : item.status === 'failed' ? 'error' : 'done';
-  const duration = item.durationMs !== undefined ? formatRunDuration(item.durationMs) : undefined;
-
-  return (
-    <div className="dtr-sv-row">
-      <button
-        type="button"
-        className="dtr-sv-row-btn"
-        aria-expanded={expandable ? open : undefined}
-        onClick={() => { if (expandable) setOpen(prev => !prev); }}
-        style={{ cursor: expandable ? 'pointer' : 'default' }}
-      >
-        {expandable ? <ChevronSvg open={open} /> : <span style={{ width: 14, flex: 'none' }} />}
-        <span className="dtr-sv-dot" data-state={dotState} />
-        <span className="dtr-sv-row-title">{item.title}</span>
-        {item.summary && <>
-          <span className="dtr-sv-row-sep" aria-hidden />
-          <span className="dtr-sv-row-summary">{item.summary}</span>
-        </>}
-        {item.exitCode !== undefined && (
-          <span className="dtr-sv-exit" data-err={item.exitCode !== 0 ? '1' : '0'}>
-            exit {item.exitCode}
-          </span>
-        )}
-        {duration && <span className="dtr-sv-row-meta">{duration}</span>}
-      </button>
-      {open && expandable && (
-        <div className="dtr-sv-iocard">
-          {(item.command || item.input) && (
-            <div className="dtr-sv-iosec">
-              <span className="dtr-sv-iolabel">{item.command ? t('localAgentsToolCommand') : t('localAgentsToolInput')}</span>
-              <span className="dtr-sv-iotext">{item.command ?? item.input}</span>
-            </div>
-          )}
-          {item.output && (
-            <div className="dtr-sv-iosec">
-              <span className="dtr-sv-iolabel">{t('localAgentsToolOutput')}</span>
-              <span className="dtr-sv-iotext">{item.output}</span>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
+  const labels = React.useMemo(() => {
+    const zh = t('language') === 'zh';
+    return { commandLine: (n: number) => zh ? `命令行 ${n}` : `Command line ${n}`, signal: (s: string) => s, exitCode: (n: number) => `exit ${n}`, noExitCode: zh ? '无退出码' : 'No exit code', running: zh ? '运行中' : 'Running', failed: zh ? '失败' : 'Failed', done: zh ? '完成' : 'Done', copy: t('localAgentsCopyMessage'), copied: t('localAgentsCopiedMessage'), noOutput: zh ? '无输出' : 'No output', collapseAria: zh ? '收起' : 'Collapse', collapse: zh ? '收起' : 'Collapse', expandAria: (n: number) => zh ? `展开 ${n} 行` : `Expand ${n} lines`, expand: (n: number) => zh ? `展开 ${n} 行` : `Expand ${n} lines` };
+  }, [t]);
+  return <DisclosureRow className="dtr-sv-row" icon={<StateDot state={dotState} />} title={item.title} open={open} expandable={expandable} onToggle={() => setOpen(!open)} running={item.status === 'running'} previewChevron expandOnRowClick collapsedContent={[item.summary, item.exitCode !== undefined ? `exit ${item.exitCode}` : undefined, item.durationMs !== undefined ? formatRunDuration(item.durationMs) : undefined].filter(Boolean).join(' · ')}>
+    {item.command ? <TerminalBlock command={item.command} output={item.output} exitCode={item.exitCode} running={item.status === 'running'} runStateDot={false} labels={labels} /> : <div className="dtr-sv-iocard">{item.input && <div className="dtr-sv-iosec"><span className="dtr-sv-iolabel">{t('localAgentsToolInput')}</span><span className="dtr-sv-iotext">{item.input}</span></div>}{item.output && <div className="dtr-sv-iosec"><span className="dtr-sv-iolabel">{t('localAgentsToolOutput')}</span><span className="dtr-sv-iotext">{item.output}</span></div>}{item.exitCode !== undefined && <span>exit {item.exitCode}</span>}{item.durationMs !== undefined && <span>{formatRunDuration(item.durationMs)}</span>}</div>}
+  </DisclosureRow>;
 }
 
 function StepGroupRow({ group, t }: { group: TranscriptStepGroup; t: Translate }) {
   const [userExpanded, setUserExpanded] = React.useState<boolean | null>(null);
   const open = userExpanded !== null ? userExpanded : !group.defaultCollapsed;
-
   const detailParts: string[] = [];
   if (group.thinkingCount > 0) detailParts.push(t('localAgentsStepGroupThinking', { count: group.thinkingCount }));
   if (group.toolCount > 0) detailParts.push(t('localAgentsStepGroupTools', { count: group.toolCount }));
   if (group.failedToolCount > 0) detailParts.push(t('localAgentsStepGroupFailed', { count: group.failedToolCount }));
   const dotState = group.hasRunning ? 'ongoing' : group.failedToolCount > 0 ? 'warning' : 'done';
-
-  return (
-    <div className="dtr-sv-stepgroup">
-      <button
-        type="button"
-        className="dtr-sv-row-btn"
-        aria-expanded={open}
-        onClick={() => setUserExpanded(!open)}
-      >
-        <ChevronSvg open={open} />
-        <span className="dtr-sv-dot" data-state={dotState} />
-        <span className="dtr-sv-row-title">
-          {t('localAgentsStepGroupSummary', { count: group.items.length, details: detailParts.join(' · ') })}
-        </span>
-      </button>
-      {open && (
-        <div className="dtr-sv-stepgroup-body">
-          {group.items.map(step => (
-            step.kind === 'thinking'
-              ? <ThinkingRow key={step.id} item={step} t={t} />
-              : <ToolItemRow key={step.id} item={step} t={t} />
-          ))}
-        </div>
-      )}
-    </div>
-  );
+  return <DisclosureRow className="dtr-sv-stepgroup" icon={<StateDot state={dotState} />} title={t('localAgentsStepGroupSummary', { count: group.items.length, details: detailParts.join(' · ') })} open={open} expandable onToggle={() => setUserExpanded(!open)} running={group.hasRunning} previewChevron expandOnRowClick>
+    <div className="dtr-sv-stepgroup-body">{group.items.map(step => step.kind === 'thinking' ? <ThinkingRow key={step.id} item={step} t={t} /> : <ToolItemRow key={step.id} item={step} t={t} />)}</div>
+  </DisclosureRow>;
 }
 
-function PromptBubble({ prompt, t }: { prompt: string; t: Translate }) {
+function MessageCopy({ text, t }: { text: string; t: Translate }) {
+  const [copied, setCopied] = React.useState(false);
+  React.useEffect(() => { if (copied) { const timer = setTimeout(() => setCopied(false), 1000); return () => clearTimeout(timer); } }, [copied]);
+  const label = t(copied ? 'localAgentsCopiedMessage' : 'localAgentsCopyMessage');
+  return <button type="button" className="dtr-sv-copy" aria-label={label} title={label} onClick={() => { void writeClipboard(text).then(setCopied); }}>{copied ? '✓' : '⧉'}</button>;
+}
+
+function AssistantMessage({ text, streaming, t }: { text: string; streaming: boolean; t: Translate }) {
+  const labels = React.useMemo(() => ({ code: { copyLabel: t('localAgentsCopyMessage'), copiedLabel: t('localAgentsCopiedMessage') }, footnotes: t('localAgentsFootnotes') }), [t]);
+  return <div className="dtr-sv-msg"><MarkdownText text={text} streaming={streaming} labels={labels} /><MessageCopy text={text} t={t} /></div>;
+}
+
+function PromptBubble({ prompt, images = [], t, runId }: { prompt: string; images?: LocalAgentImageAttachment[] | undefined; t: Translate; runId?: string }) {
   const isLong = prompt.length > 320 || prompt.split('\n').length > 5;
   const [expanded, setExpanded] = React.useState(!isLong);
   const shown = expanded ? prompt : `${prompt.slice(0, 320).trimEnd()}…`;
   return (
     <div className="dtr-sv-user-row">
-      <div className="dtr-sv-user-bubble">
+      <UserMessageBubble className="dtr-sv-user-bubble">
+        {images.length > 0 && <ImageStrip images={images} t={t} {...(runId ? { runId } : {})} />}
         <div>{shown}</div>
         {isLong && (
           <button type="button" className="dtr-sv-user-toggle" onClick={() => setExpanded(v => !v)}>
             {expanded ? t('localAgentsCollapsePrompt') : t('localAgentsExpandPrompt')}
           </button>
         )}
-      </div>
+        {prompt.trim() && <MessageCopy text={prompt} t={t} />}
+      </UserMessageBubble>
     </div>
   );
 }
@@ -2076,6 +1967,9 @@ export function LocalAgentSessionInner({
   const [draft, setDraft] = React.useState('');
   const [sending, setSending] = React.useState(false);
   const [steering, setSteering] = React.useState(false);
+  const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(sending || steering);
+  const [showScrollBottom, setShowScrollBottom] = React.useState(false);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
   const [agentStatuses, setAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
   const [selectedModel, setSelectedModel] = React.useState('');
@@ -2181,6 +2075,7 @@ export function LocalAgentSessionInner({
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     pinnedRef.current = distance < 64;
+    setShowScrollBottom(distance >= 64);
   };
 
   const overrideOptions = () => ({
@@ -2190,14 +2085,15 @@ export function LocalAgentSessionInner({
 
   const handleSendFollowUp = async () => {
     const text = draft.trim();
-    if (!text || sending || steering) return;
+    if ((!text && !images.length) || sending || steering || readingImages) return;
     if (live) {
       setSending(true);
       setResumeError(null);
-      const res = await queueAction({ action: 'enqueue', prompt: text, ...overrideOptions() });
+      const res = await queueAction({ action: 'enqueue', prompt: text, ...(images.length ? { images } : {}), ...overrideOptions() });
       setSending(false);
       if (res.ok) {
         setDraft('');
+        clearImages();
       } else {
         setResumeError(res.error);
       }
@@ -2207,18 +2103,20 @@ export function LocalAgentSessionInner({
     setSending(true);
     setResumeError(null);
     pinnedRef.current = true;
-    const res = await resume(text, overrideOptions());
+    const res = await resume(text, { ...overrideOptions(), ...(images.length ? { images } : {}) });
     setSending(false);
     if (res.ok) {
       setDraft('');
+      clearImages();
     } else {
       setResumeError(res.error);
     }
   };
 
-  const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string) => {
+  const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string, itemImages?: LocalAgentImageAttachment[]) => {
     const text = (overridePrompt ?? draft).trim();
-    if (!text || sending || steering) return;
+    const activeImages = overridePrompt !== undefined ? itemImages ?? [] : images;
+    if ((!text && !activeImages.length) || sending || steering || readingImages) return;
     setSteering(true);
     setResumeError(null);
     pinnedRef.current = true;
@@ -2228,12 +2126,13 @@ export function LocalAgentSessionInner({
     const res = await queueAction({
       action: 'steer',
       prompt: text,
+      ...(activeImages.length && !itemId ? { images: activeImages } : {}),
       ...(itemId ? { itemId } : {}),
       ...opts,
     });
     setSteering(false);
     if (res.ok) {
-      if (overridePrompt === undefined) setDraft('');
+      if (overridePrompt === undefined) { setDraft(''); clearImages(); }
     } else {
       setResumeError(res.error);
     }
@@ -2347,7 +2246,7 @@ export function LocalAgentSessionInner({
 
       <div className="dtr-sv-header">
         <div className="dtr-sv-top">
-          <span className="dtr-sv-dot" data-state={dotStateForRun(run.phase)} />
+          <StateDot state={dotStateForRun(run.phase)} />
           <span className="dtr-sv-title" title={run.description}>{run.description}</span>
           <div className="dtr-sv-actions">
             {!live && readyHandoffAgents.length > 0 && (
@@ -2362,7 +2261,7 @@ export function LocalAgentSessionInner({
                 {t('localAgentsHandoffBtn')}
               </button>
             )}
-            {live && run.canCancel && (
+            {live && run.canCancel && (!showComposer || Boolean(draft.trim() || images.length)) && (
               <button
                 type="button"
                 className="dtr-sv-btn dtr-sv-btn-danger"
@@ -2381,6 +2280,17 @@ export function LocalAgentSessionInner({
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></svg>
               {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}
             </button>}
+            <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray oct-session-meta">
+              <p>{[phaseLabel(run.phase, t), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
+              {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
+              {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
+              {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
+              {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
+              {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
+              {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
+              {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
+              {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId)}>{t('octopusJump')}</button>}
+            </div></details>
             <button type="button" className="dtr-sv-btn" onClick={() => refresh()}>
               {t('localAgentsRefresh')}
             </button>
@@ -2390,34 +2300,7 @@ export function LocalAgentSessionInner({
         {workbench && !inspectorOpen && review.feedback?.tone === 'success' && (
           <div role="status" className="dtr-sv-wt-msg">{review.feedback.text}</div>
         )}
-        {workbench ? <div className="dtr-sv-meta oct-session-meta">
-          <span>{[phaseLabel(run.phase, t), agentName, run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '', run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</span>
-          <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray">
-            {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
-            {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
-            {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
-            {reviewVerdict && <p>✓ {reviewVerdict}{run.review?.reviewer ? ` (${run.review.reviewer})` : ''}</p>}
-            {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
-            {(worktreeDiff || run.evidence?.changedFiles) && <p>{t('octopusFileCount', { count: worktreeDiff?.files.length ?? run.evidence?.changedFiles?.length ?? 0 })}</p>}
-          </div></details>
-        </div> : <div className="dtr-sv-meta">
-          <span>{phaseLabel(run.phase, t)} · {agentName}</span>
-          {modelSpec && <span className="dtr-sv-pill">{modelSpec}</span>}
-          <span className="dtr-sv-pill">{isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category}</span>
-          <span className="dtr-sv-pill">
-            {run.worktree ? t('localAgentsWorktreeTag') : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
-          </span>
-          {run.background && <span className="dtr-sv-pill">{t('localAgentsBackgroundTag')}</span>}
-          <span>{formatRunDuration(elapsedMs)}</span>
-          {tokens && <span>{tokens}</span>}
-          {run.accountId && <span className="dtr-sv-pill">{run.accountId}</span>}
-          {run.evidence?.approvalPolicy && <span>{executionLabel(run.evidence.approvalPolicy, t)}</span>}
-          {hasWorkbench() && !workbench && <button type="button" className="dtr-sv-btn" onClick={() => openWorkbench('tasks', runId)}>{t('octopusJump')}</button>}
-          {!workbench && run.routeSummary && <span>{executionLabel(run.routeSummary, t)}</span>}
-          {run.review?.status === 'reviewed' && (
-            <span>✓ {reviewVerdict}{run.review.reviewer ? ` (${run.review.reviewer})` : ''}</span>
-          )}
-        </div>}
+
       </div>
 
       {handoffOpen && !live && (
@@ -2545,7 +2428,7 @@ export function LocalAgentSessionInner({
 
       {!workbench && inspector}
 
-      <div ref={scrollRef} className="dtr-sv-scroll" onScroll={handleScroll}>
+      <div className="dtr-sv-scroll-wrap"><div ref={scrollRef} className="dtr-sv-scroll" onScroll={handleScroll}>
         {run.prompt && !hasUserItemInTranscript && <PromptBubble prompt={run.prompt} t={t} />}
 
         <div className="dtr-sv-stream">
@@ -2555,7 +2438,7 @@ export function LocalAgentSessionInner({
             }
             const item = entry.item;
             if (item.kind === 'user') {
-              return <PromptBubble key={item.id} prompt={item.text} t={t} />;
+              return <PromptBubble key={item.id} prompt={item.text} images={item.images} runId={runId} t={t} />;
             }
             if (item.kind === 'status') {
               return (
@@ -2572,17 +2455,12 @@ export function LocalAgentSessionInner({
               return <ToolItemRow key={item.id} item={item} t={t} />;
             }
             return (
-              <div key={item.id} className="dtr-sv-msg">
-                <SimpleMarkdown text={item.text} />
-                {item.streaming && live && <span className="dtr-sv-cursor" aria-hidden />}
-              </div>
+              <AssistantMessage key={item.id} text={item.text} streaming={Boolean(item.streaming && live)} t={t} />
             );
           })}
 
           {!hasMessageInTranscript && (run.response ?? run.responsePreview) && (
-            <div className="dtr-sv-msg">
-              <SimpleMarkdown text={run.response ?? run.responsePreview ?? ''} />
-            </div>
+            <AssistantMessage text={run.response ?? run.responsePreview ?? ''} streaming={false} t={t} />
           )}
 
           {!workbench && !live && run.worktree?.status === 'active' && worktreeDiff?.hasChanges && (
@@ -2645,6 +2523,9 @@ export function LocalAgentSessionInner({
         </div>
       </div>
 
+      {showScrollBottom && <button type="button" className="dtr-sv-btn dtr-sv-scroll-bottom" aria-label={t('localAgentsScrollBottom')} onClick={() => { const el = scrollRef.current; if (el) el.scrollTop = el.scrollHeight; pinnedRef.current = true; setShowScrollBottom(false); }}>↓</button>}
+      </div>
+
       {showComposer ? (
         <div className="dtr-sv-composer-shell"><div className="dtr-sv-composer">
           {queuedPrompts.length > 0 && (
@@ -2677,6 +2558,7 @@ export function LocalAgentSessionInner({
               {queuedPrompts.map(item => (
                 <div key={item.id} className="dtr-sv-queue-item">
                   <span className="dtr-sv-queue-text" title={item.prompt}>{item.prompt}</span>
+                  {item.images?.length ? <span className="dtr-sv-pill">{t('localAgentsImageCount', { count: item.images.length })} {item.images.map(image => image.name).filter(Boolean).join(', ')}</span> : null}
                   {(item.model || item.effort) && (
                     <span className="dtr-sv-pill">
                       {[item.model, item.effort].filter(Boolean).join(' · ')}
@@ -2686,7 +2568,7 @@ export function LocalAgentSessionInner({
                     type="button"
                     className="dtr-sv-btn"
                     disabled={steering}
-                    onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort); }}
+                    onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort, item.images); }}
                   >
                     {t('localAgentsQueueSteer')}
                   </button>
@@ -2706,13 +2588,17 @@ export function LocalAgentSessionInner({
           {resumeError && <div className="dtr-sv-wt-msg" data-tone="error">{resumeError}</div>}
 
           <div className="dtr-sv-composer-row">
+            {(images.length > 0 || imageError) && <div style={{ gridColumn: '1 / -1' }}>{images.length > 0 && <ImageStrip images={images} t={t} onRemove={removeImage} />}{imageError && <div role="alert">{t('localAgentsImageInvalid')}</div>}</div>}
             <textarea
               className="dtr-sv-textarea"
               rows={2}
               value={draft}
               disabled={sending || steering}
               placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}
-              onChange={e => setDraft(e.target.value)}
+              onChange={e => { setDraft(e.target.value); e.currentTarget.style.height = 'auto'; e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`; }}
+              onPaste={onPaste}
+              onDragOver={e => { if (!sending && !steering) e.preventDefault(); }}
+              onDrop={onDrop}
               onKeyDown={e => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
                   e.preventDefault();
@@ -2727,8 +2613,10 @@ export function LocalAgentSessionInner({
                 }
               }}
             />
-            {currentAgentModels.length > 0 && (
               <div className="dtr-sv-composer-controls">
+                <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={e => { void addImages(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
+                <button type="button" className="dtr-sv-btn" aria-label={t('localAgentsImageAdd')} title={t('localAgentsImageAdd')} disabled={readingImages || sending || steering} onClick={() => fileInputRef.current?.click()}>＋</button>
+                {currentAgentModels.length > 0 && <>
                 <OctopusSelect
                   variant="compact"
                   size="sm"
@@ -2773,17 +2661,17 @@ export function LocalAgentSessionInner({
                     ]}
                   />
                 )}
+                </>}
               </div>
-            )}
 
             <div className="dtr-sv-composer-actions">
               {workbench && <span className="oct-enter-hint">Enter</span>}
-              {live ? (
+              {live && !draft.trim() && images.length === 0 ? <button type="button" className="dtr-sv-btn dtr-sv-btn-danger" disabled={stopping || !run.canCancel} onClick={() => { setStopping(true); void cancel().then(ok => { if (!ok) setStopping(false); }); }}>{t('localAgentsStop')}</button> : live ? (
                 <div className="dtr-sv-send-actions">
                   <button
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-primary"
-                    disabled={sending || steering || !draft.trim()}
+                    disabled={sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSendFollowUp(); }}
                   >
                     {sending ? t('localAgentsResumeSending') : t('localAgentsQueueAdd')}{workbench && <SendArrow/>}
@@ -2791,7 +2679,7 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={sending || steering || !draft.trim()}
+                    disabled={sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSteerNow(); }}
                   >
                     {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}
@@ -2801,7 +2689,7 @@ export function LocalAgentSessionInner({
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={sending || !draft.trim()}
+                  disabled={sending || readingImages || (!draft.trim() && !images.length)}
                   onClick={() => { void handleSendFollowUp(); }}
                 >
                   {sending ? t('localAgentsResumeSending') : t('localAgentsResumeSend')}{workbench && <SendArrow/>}

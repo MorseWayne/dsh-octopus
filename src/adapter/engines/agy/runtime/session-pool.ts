@@ -1,5 +1,7 @@
 /// <reference lib="es2024.promise" />
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
+import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
+import { agyPromptInput } from '../acp/protocol.ts'
 import { decidePermission, cancelled, canFinishConfinedTurn, isInteractionQuestion, isSafeAutoWorkspaceRead, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
@@ -78,6 +80,7 @@ import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {
+  images?: LocalAgentImageAttachment[]
   onSessionReady?: (sessionId: string) => void
   timeoutMs?: number
   validate?(): void
@@ -1605,6 +1608,8 @@ export class AcpSessionPool extends EventEmitter {
       const launched = await this.newClient(accountId, validate(), lease.env, signal, permission, undefined, undefined, { bin, validate })
       client = launched.client
       closed = launched.closed
+      if (options.images?.length && launched.initResult.agentCapabilities?.promptCapabilities?.image !== true)
+        throw new Error('AGY account does not advertise image support')
       stage = 'session creation'
       const params = { cwd: validate().workspaceRoot, mcpServers: options.mcpServers?.(launched.initResult.agentCapabilities?.mcpCapabilities?.http === true) ?? [] }
       let setup: SessionNewResult | undefined
@@ -1692,7 +1697,7 @@ export class AcpSessionPool extends EventEmitter {
       })
       stage = 'prompt execution'
       const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
-      const result = await client.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: prompt }] }, timeoutMs)
+      const result = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(prompt, options.images) }, timeoutMs)
       const cwd = actualCwd()
       const failure = watcher.check(result)
       this.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })

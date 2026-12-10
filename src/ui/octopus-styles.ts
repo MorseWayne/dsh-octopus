@@ -931,19 +931,12 @@ export const workbenchStyles = `
 .oct-control .dtr-sv-composer-shell,
 .oct-control .dtr-sv-scroll > .dtr-sv-user-row {
   box-sizing: border-box;
-  max-width: 820px;
+  max-width: var(--dsh-chat-content-width, 760px);
   width: 100%;
   margin-inline: auto;
 }
 .oct-control .dtr-sv-stream {
   gap: 10px;
-}
-.oct-control .dtr-sv-user-bubble {
-  border: 1px solid var(--oct-line);
-  border-radius: 15px;
-  padding: 10px 15px;
-  background: var(--oct-rail-bg);
-  line-height: 1.6;
 }
 .oct-control .dtr-sv-msg {
   line-height: 1.65;

@@ -71,6 +71,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
     cliModel: request.cliModel,
     ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
     prompt: request.prompt,
+    ...(request.images?.length ? { images: request.images } : {}),
     ...(request.systemInstructions ? { systemInstructions: request.systemInstructions } : {}),
     ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
     cwd: request.cwd,
@@ -202,6 +203,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const events = agyTranscript(request);
       const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
       const opts: DelegatedTurnOptions = {
+        ...(request.images?.length ? { images: request.images } : {}),
         onSessionReady: threadId => request.onEvent?.({ kind: 'meta', summary: 'AGY session ready', threadId }),
         timeoutMs: request.timeoutMs,
         validate() {

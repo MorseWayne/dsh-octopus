@@ -9,7 +9,7 @@ await build({
   platform: 'browser',
   format: 'cjs',
   target: 'es2022',
-  external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client'],
+  external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/dsh-client-ui-primitives/client'],
   banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
   sourcemap: true,
@@ -19,7 +19,7 @@ await build({
     throw new Error('React runtime was bundled into the client');
   }
   const runtimeImports = Object.values(result.metafile.outputs).flatMap((output) => output.imports);
-  if (runtimeImports.some((entry) => !['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client'].includes(entry.path))) {
+  if (runtimeImports.some((entry) => !['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/dsh-client-ui-primitives/client'].includes(entry.path))) {
     throw new Error('Client bundle contains a non-baseline external import');
   }
 });

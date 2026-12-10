@@ -29,7 +29,7 @@ import {
   type WorktreeCleanupResult,
   type WorktreeReconcileState,
   type WorktreeStorageItem,
-  type WorktreeStorageSnapshot
+  type WorktreeStorageSnapshot, type LocalAgentImageAttachment, validateLocalAgentImages
 } from '../../core/local-agent-runs.ts';
 import {
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
@@ -349,7 +349,8 @@ export class LocalAgentTools {
   private readonly lifetime = new AbortController();
   private readonly driver: LocalAgentTurnDriver;
   private readonly coverage: ReviewedCoverage | undefined;
-  private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string }>();
+  private readonly pendingSteers = new Map<string, { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[]; itemId?: string; releaseImages?: () => void }>();
+  private readonly steeringRuns = new Set<string>();
   private readonly uiRootHandles = new Set<{ dispose(): Promise<void> }>();
   private readonly liveControls = new Map<string, CodexLiveTurnHandle>();
   private readonly pendingReconcileTimers = new Map<string, ReturnType<typeof setImmediate>>();
@@ -556,6 +557,7 @@ export class LocalAgentTools {
 
   private afterTurnSettled(owner: Agent | undefined, runId: string, succeeded: boolean): void {
     if (this.lifetime.signal.aborted || (owner && !this.access.root(owner))) {
+      this.pendingSteers.get(runId)?.releaseImages?.();
       this.pendingSteers.delete(runId);
       return;
     }
@@ -566,20 +568,29 @@ export class LocalAgentTools {
       this.pendingSteers.delete(runId);
       const latest = this.tracker.get(runId, false);
       if (!latest || !canResumeLocalAgentRun(latest)) {
-        this.tracker.upsertTranscript(runId, {
-          id: `steer-skipped-${Date.now()}`,
-          kind: 'status',
-          at: Date.now(),
-          title: 'Could not steer run because it is no longer resumable',
-          tone: 'warning',
-        });
+        try {
+          if (latest && !steer.itemId) { this.tracker.enqueuePrompt(runId, steer); this.tracker.setQueuePaused(runId, true); }
+          this.tracker.upsertTranscript(runId, {
+            id: `steer-skipped-${Date.now()}`,
+            kind: 'status',
+            at: Date.now(),
+            title: 'Could not steer run because it is no longer resumable',
+            tone: 'warning',
+          });
+        } finally { steer.releaseImages?.(); }
         return;
       }
       this.tracker.setQueuePaused(runId, false);
       void this.resumeRunFromUi(runId, steer.prompt, {
+        ...(steer.images?.length ? { images: steer.images } : {}),
         ...(steer.model ? { model: steer.model } : {}),
         ...(steer.effort ? { effort: steer.effort } : {}),
-      });
+      }, steer.itemId).then(result => {
+        if (!result.ok) {
+          if (!steer.itemId) this.tracker.enqueuePrompt(runId, steer);
+          this.tracker.setQueuePaused(runId, true);
+        }
+      }).finally(() => steer.releaseImages?.());
       return;
     }
 
@@ -618,6 +629,7 @@ export class LocalAgentTools {
     const next = latest.queuedPrompts[0];
     if (!next) return;
     void this.resumeRunFromUi(runId, next.prompt, {
+      ...(next.images?.length ? { images: next.images } : {}),
       ...(next.model ? { model: next.model } : {}),
       ...(next.effort ? { effort: next.effort } : {}),
     }, next.id).then(result => {
@@ -688,14 +700,14 @@ export class LocalAgentTools {
     const cold = !existing.threadId;
     let resumeAccount = existing.accountId;
     let summary = existing.routeSummary;
-    if ((cold && !cliModel) || options?.constraints || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
+    if ((cold && !cliModel) || options?.constraints || options?.images?.length || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
       const selection = selectLocalAgentTarget(localCfg, statuses, {
         ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
         agent: existing.agent, category: existing.category, ...(displayModel ? { requestedModel: displayModel } : {}),
         ...(existing.accountId ? { accountId: existing.accountId } : {}),
         ...(displayEffort ? { requestedEffort: displayEffort } : {}),
-        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume) },
-        scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: false, minContextTokens: 0 },
+        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume), ...(options?.images?.length ? { requiresImage: true } : {}) },
+        scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: Boolean(options?.images?.length), minContextTokens: 0 },
       });
       if (cold && !resumeAccount) resumeAccount = selection.accountId;
       if (cold && !cliModel) {
@@ -755,6 +767,7 @@ export class LocalAgentTools {
         cliModel,
         ...(cliEffort ? { cliEffort } : {}),
         prompt: wrappedPrompt,
+        ...(options?.images?.length ? { images: options.images } : {}),
         ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
         ...(policyUpdateNotice ? { policyUpdateNotice } : {}),
         ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
@@ -846,6 +859,20 @@ export class LocalAgentTools {
       try {
         this.driver.checkAdmission(owner, runId);
         foreground?.throwIfAborted();
+        if (options?.images?.length) {
+          const routing = this.access.config();
+          const cfg = effectiveLocalAgentsConfig(routing.localAgents);
+          const statuses = await this.discovery.probeAll(cfg, { signal: foreground ?? this.lifetime.signal });
+          if (!run.agent || !run.model) throw new PreparationRefused('Active model is unavailable for image input');
+          selectLocalAgentTarget(cfg, statuses, {
+            ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
+            ...(routing.effortProfile ? { effortProfile: routing.effortProfile } : {}),
+            agent: run.agent, category: run.category, requestedModel: options.model ?? run.model,
+            ...(run.accountId ? { accountId: run.accountId } : {}),
+            constraints: { ...options.constraints, requiresImage: true, requiresResume: Boolean(run.threadId) },
+            scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: true, minContextTokens: 0 },
+          });
+        }
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
           if (run.agent && cfg.agents[run.agent]?.enabled === false)
@@ -864,12 +891,15 @@ export class LocalAgentTools {
           this.driver.checkAdmission(owner, runId);
           foreground?.throwIfAborted();
         }
-        const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId });
+        const refs = options?.images?.length ? this.tracker.storeImages(runId, options.images) : [];
+        const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, run.agent !== 'codex') : undefined;
+        const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
+        const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
         if (evidence) this.tracker.updateMeta(runId, { evidence });
         const done = this.launchManagedTurn(owner, runId, prepared.turn, launch.notify ?? false,
-          signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, options), foreground);
+          signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, executionOptions), foreground);
         return { ok: true as const, ...prepared, done };
       } catch (err) {
         if (recreated) await discardLocalAgentWorktree(recreated);
@@ -925,6 +955,7 @@ export class LocalAgentTools {
       const next = existing.queuedPrompts?.[0];
       if (!next) return { ok: true, runId, queued: 0 };
       const started = await this.resumeRunFromUi(runId, next.prompt, {
+        ...(next.images?.length ? { images: next.images } : {}),
         ...(next.model ? { model: next.model } : {}),
         ...(next.effort ? { effort: next.effort } : {}),
       }, next.id);
@@ -936,17 +967,23 @@ export class LocalAgentTools {
     }
 
     const promptText = req.prompt?.trim() ?? '';
-    if (!promptText) return { ok: false, status: 400, error: 'Prompt is required' };
+    let images: LocalAgentImageAttachment[];
+    try {
+      const queued = req.itemId ? existing.queuedPrompts?.find(item => item.id === req.itemId) : undefined;
+      images = queued?.images?.length ? this.tracker.resolveImages(runId, queued.images) : validateLocalAgentImages(req.images ?? []);
+    } catch { return { ok: false, status: 400, error: 'Invalid images' }; }
+    if (!promptText && !images.length) return { ok: false, status: 400, error: 'Prompt is required' };
+    let imageOpt: { images?: LocalAgentImageAttachment[] } = images.length ? { images } : {};
     const modelOpt = req.model ? { model: req.model } : {};
     const effortOpt = req.effort ? { effort: req.effort } : {};
 
     if (req.action === 'enqueue') {
       if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
-        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt });
         if (!started.ok) return started;
         return { ok: true, runId, turn: started.turn };
       }
-      const added = this.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt });
+      const added = this.tracker.enqueuePrompt(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt });
       if (!added) return { ok: false, status: 409, error: 'Follow-up queue is full' };
       const latest = this.tracker.get(runId, false);
       return { ok: true, runId, queued: latest?.queuedPrompts?.length ?? 0 };
@@ -954,37 +991,73 @@ export class LocalAgentTools {
 
     // action === 'steer'
     if (!isLocalAgentRunLive(existing.phase)) {
-      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt }, req.itemId);
+      const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
       if (!started.ok) return started;
       return { ok: true, runId, steered: true, turn: started.turn };
     }
-    if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
+    if (this.pendingSteers.has(runId) || this.steeringRuns.has(runId)) return { ok: false, status: 409, error: 'A steer is already pending' };
+    this.steeringRuns.add(runId);
+    const pins: Array<() => void> = [];
+    if (images.some(image => image.id)) pins.push(this.tracker.pinImages(runId, images));
+    let transferred = false;
+    try {
     const observedTurn = existing.turns;
+    if (images.length) {
+      try {
+        const routing = this.access.config();
+        const cfg = effectiveLocalAgentsConfig(routing.localAgents);
+        const statuses = await this.discovery.probeAll(cfg, { signal: this.lifetime.signal });
+        if (!existing.agent || !existing.model) throw new Error('Active model is unavailable');
+        selectLocalAgentTarget(cfg, statuses, {
+          ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
+          ...(routing.effortProfile ? { effortProfile: routing.effortProfile } : {}),
+          agent: existing.agent, category: existing.category, requestedModel: req.model ?? existing.model,
+          ...(existing.accountId ? { accountId: existing.accountId } : {}),
+          constraints: { requiresImage: true },
+          scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: true, minContextTokens: 0 },
+        });
+        const current = this.tracker.get(runId, false);
+        if (!current || !isLocalAgentRunLive(current.phase) || current.turns !== observedTurn) return { ok: false, status: 409, error: 'Active turn changed' };
+      } catch { return { ok: false, status: 400, error: 'Active model or account does not support images' }; }
+    }
     if (!req.model && !req.effort) {
       const liveControl = this.liveControls.get(runId);
-      if (liveControl && await liveControl.steer(promptText)) {
+      const refs = images.length ? this.tracker.storeImages(runId, images) : [];
+      if (refs.length) pins.push(this.tracker.pinImages(runId, refs));
+      if (refs.length) imageOpt = { images: refs };
+      const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
+      if (liveControl && await liveControl.steer(promptText, executionImages)) {
         const now = Date.now();
         this.tracker.upsertTranscript(runId, {
           id: `steer-${now}`,
           kind: 'user',
           at: now,
           text: promptText,
+          ...(refs.length ? { images: refs } : {}),
           ...(observedTurn ? { turn: observedTurn } : {}),
         });
+        if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
         this.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
         return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
       }
       const afterSteer = this.tracker.get(runId, false);
       if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
       if (!isLocalAgentRunLive(afterSteer.phase)) {
-        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt });
+        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
         if (!started.ok) return started;
         return { ok: true, runId, steered: true, turn: started.turn };
       }
     }
-    this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt });
-    this.tracker.cancel(runId, 'Steered by user', observedTurn);
+    const releaseImages = () => { for (const release of pins) release(); };
+    this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(req.itemId ? { itemId: req.itemId } : {}), releaseImages });
+    transferred = true;
+    if (this.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
+      this.pendingSteers.delete(runId);
+      transferred = false;
+      return { ok: false, status: 409, error: 'Could not stop the active turn' };
+    }
     return { ok: true, runId, steered: true };
+    } finally { if (!transferred) for (const release of pins) release(); this.steeringRuns.delete(runId); }
   }
 
   async handoffRunFromUi(
@@ -1210,7 +1283,7 @@ export class LocalAgentTools {
     checkWriteBoundary(constraints, writeBoundary);
     if (constraints.requiresMcpBridge && !effectiveHostCapabilitiesConfig(localCfg.hostCapabilities).enabled)
       throw new PreparationRefused('Required MCP bridge is disabled in settings.');
-    const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none' });
+    const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none', image: Boolean(args.requiresImage || args.constraints?.requiresImage) });
     const fingerprint = routingConfigFingerprint(routing);
     const assertPolicy = () => {
       if (routingConfigFingerprint(this.access.config()) !== fingerprint) {
@@ -1269,7 +1342,7 @@ export class LocalAgentTools {
       const receipt = await this.startPreparedTurn(req, caller, undefined, true, this.lifetime.signal);
       return { ok: true as const, runId: String(receipt.runId), turn: 1 };
     } catch (err) {
-      return { ok: false as const, status: err instanceof PreparationRefused ? 409 : 400,
+      return { ok: false as const, status: err instanceof PreparationRefused ? 409 : 500,
         error: err instanceof Error ? err.message : String(err) };
     }
   }
@@ -1277,10 +1350,11 @@ export class LocalAgentTools {
   private async startPreparedTurn(args: LocalAgentStartRequest & { constraints?: TaskConstraints; fast?: boolean },
     caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal) {
     const { cat, routing, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, requestedAgent, requestedModel,
-      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args, !callId);
+      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args.images?.length ? { ...args, requiresImage: true } : args, !callId);
     const prompt = args.prompt;
-    const description = args.description ?? prompt.trim().slice(0, 200);
-    validateDelegateArgs({ category: cat.id, prompt, description });
+    const images = validateLocalAgentImages(args.images ?? []);
+    const description = args.description ?? (prompt.trim().slice(0, 200) || 'Image');
+    validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
     const baseCwd = resolveWorkingDirectory(this.ctx, caller, args.cwd);
     const prepared = callId ? undefined : await prepare(signal);
@@ -1305,12 +1379,15 @@ export class LocalAgentTools {
       category: cat.id,
       description,
       prompt,
+      ...(images.length ? { images } : {}),
       readOnly: requestedWorktree || !initialAllowWrite,
       cwd: baseCwd,
       ...(requestedAgent ? { agent: requestedAgent, agentLabel: formatLocalAgentLabel(requestedAgent) } : {}),
       ...(requestedModel ? { model: requestedModel } : {}),
       ...(requestedEffort ? { effort: requestedEffort } : {}),
     });
+    const startItem = this.tracker.get(runId, true)?.transcript?.find(entry => entry.kind === 'user' && entry.turn === 1);
+    const startImages = startItem?.kind === 'user' ? startItem.images ?? [] : [];
 
     this.tracker.updateMeta(runId, { evidence: { approvalPolicy,
       writeBoundary: requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only',
@@ -1324,6 +1401,10 @@ export class LocalAgentTools {
       assertPolicy();
       const chosen = selection.explanation.chosen;
       const {agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort} = selection;
+      const executionImages = startImages.length
+        ? finalAgent === 'codex' ? this.tracker.resolveImages(runId, startImages, false)
+          : startImages.map((image, index) => ({ ...image, dataBase64: images[index]!.dataBase64! }))
+        : [];
       if (selection.explanation.excluded.length) {
         this.tracker.upsertTranscript(runId, {id:'route-selection',kind:'status',at:Date.now(),
           title:selection.explanation.summary,detail:selection.explanation.excluded.map(e => e.detail).join(' ')});
@@ -1436,6 +1517,7 @@ export class LocalAgentTools {
           cliModel: finalCliModel,
           ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
           prompt: fullPrompt,
+          ...(executionImages.length ? { images: executionImages } : {}),
           ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
           cwd: effectiveCwd,
           allowWrite: effectiveAllowWrite,

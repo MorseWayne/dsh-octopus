@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DELETE_PATH,
-  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, octopusRunPath,
+  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH, octopusRunPath,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
@@ -23,6 +24,10 @@ import {
   canResumeLocalAgentRun,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
+  validateLocalAgentImages,
+  validateLocalAgentImageRef,
+  MAX_LOCAL_AGENT_IMAGE_BYTES,
+  type LocalAgentImageAttachment,
   safeSlice,
   truncateRunText,
   type LocalAgentDiffResponse,
@@ -84,6 +89,7 @@ export interface StartTrackedRunInput {
   category: string;
   description: string;
   prompt?: string;
+  images?: LocalAgentImageAttachment[];
   readOnly: boolean;
   cwd?: string;
   worktree?: LocalAgentWorktreeInfo;
@@ -105,6 +111,7 @@ export interface LocalAgentTrackerChange {
 }
 
 export interface LocalAgentResumeOptions {
+  images?: LocalAgentImageAttachment[];
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
   constraints?: TaskConstraints;
@@ -117,6 +124,7 @@ export interface LocalAgentQueueRequest {
   action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
   itemId?: string;
   prompt?: string;
+  images?: LocalAgentImageAttachment[];
   model?: string;
   effort?: string;
 }
@@ -194,6 +202,7 @@ function settleTranscriptItems(transcript: LocalAgentTranscriptItem[], phase: 'c
 
 export class LocalAgentRunTracker {
   private readonly records = new Map<string, MutableRunRecord>();
+  private readonly imagePins = new Map<string, Map<string, number>>();
   private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
   private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly storagePath: string | undefined;
@@ -209,6 +218,95 @@ export class LocalAgentRunTracker {
       this.storagePath = options.storagePath;
       this.loadFromDisk();
     }
+  }
+
+  private imagePath(runId: string, imageId: string, mimeType: string): string {
+    if (!/^lar-[a-f0-9]{12}$/.test(runId) || !/^[a-f0-9]{32}$/.test(imageId)) throw new Error('invalid_image_id');
+    const ext: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+    if (!this.storagePath || !ext[mimeType]) throw new Error('image_storage_unavailable');
+    const root = resolve(dirname(this.storagePath), 'images');
+    const path = resolve(root, runId, `${imageId}.${ext[mimeType]}`);
+    if (!path.startsWith(root + sep)) throw new Error('invalid_image_id');
+    return path;
+  }
+
+  storeImages(runId: string, images: readonly LocalAgentImageAttachment[]): LocalAgentImageAttachment[] {
+    const created: string[] = [];
+    try { return images.map(image => {
+      if (!image.dataBase64 || image.localPath) {
+        const ref = validateLocalAgentImageRef(image);
+        if (!ref || !existsSync(this.imagePath(runId, ref.id!, ref.mimeType)) || (image.localPath && image.localPath !== this.imagePath(runId, ref.id!, ref.mimeType))) throw new Error('image_not_found');
+        return ref;
+      }
+      const validated = validateLocalAgentImages([image])[0]!;
+      const id = randomUUID().replaceAll('-', '');
+      const path = this.imagePath(runId, id, validated.mimeType);
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(path, Buffer.from(validated.dataBase64!, 'base64'), { mode: 0o600, flag: 'wx' });
+      created.push(path);
+      const { dataBase64: _data, localPath: _path, ...meta } = validated;
+      return { ...meta, id };
+    }); } catch (error) { for (const path of created) { try { rmSync(path, { force: true }); } catch { /* retain original error */ } } throw error; }
+  }
+
+  resolveImages(runId: string, refs: readonly LocalAgentImageAttachment[], inline = true): LocalAgentImageAttachment[] {
+    return refs.map(image => {
+      const ref = validateLocalAgentImageRef(image);
+      if (!ref) throw new Error('invalid_image_id');
+      const localPath = this.imagePath(runId, ref.id!, ref.mimeType);
+      if (inline) return { ...ref, localPath, dataBase64: this.readImageFile(localPath).toString('base64') };
+      const fd = openSync(localPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { const stat = fstatSync(fd); if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_LOCAL_AGENT_IMAGE_BYTES) throw new Error('invalid_image_file'); } finally { closeSync(fd); }
+      return { ...ref, localPath };
+    });
+  }
+
+  private readImageFile(path: string): Buffer {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_LOCAL_AGENT_IMAGE_BYTES) throw new Error('invalid_image_file');
+      return readFileSync(fd);
+    } finally { closeSync(fd); }
+  }
+
+  readImage(runId: string, imageId: string): { data: Buffer; mimeType: string } | undefined {
+    if (!/^lar-[a-f0-9]{12}$/.test(runId) || !/^[a-f0-9]{32}$/.test(imageId)) throw new Error('invalid_image_id');
+    const rec = this.records.get(runId);
+    if (!rec) return undefined;
+    const images = [...rec.transcript.flatMap(item => item.kind === 'user' ? item.images ?? [] : []), ...(rec.snapshot.queuedPrompts ?? []).flatMap(item => item.images ?? [])];
+    const ref = images.find(image => image.id === imageId);
+    if (!ref) return undefined;
+    try { return { data: this.readImageFile(this.imagePath(runId, imageId, ref.mimeType)), mimeType: ref.mimeType }; } catch { return undefined; }
+  }
+
+  private deleteImages(runId: string): void {
+    if (!this.storagePath || !/^lar-[a-f0-9]{12}$/.test(runId)) return;
+    rmSync(join(dirname(this.storagePath), 'images', runId), { recursive: true, force: true });
+  }
+
+  pinImages(runId: string, images: readonly LocalAgentImageAttachment[]): () => void {
+    const ids = images.map(image => validateLocalAgentImageRef(image)?.id).filter((id): id is string => !!id);
+    const pins = this.imagePins.get(runId) ?? new Map<string, number>();
+    this.imagePins.set(runId, pins);
+    for (const id of ids) pins.set(id, (pins.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of ids) { const count = pins.get(id) ?? 0; if (count <= 1) pins.delete(id); else pins.set(id, count - 1); }
+      if (!pins.size) this.imagePins.delete(runId);
+      this.pruneImages(runId);
+    };
+  }
+
+  private pruneImages(runId: string): void {
+    const rec = this.records.get(runId);
+    if (!rec || !this.storagePath || !/^lar-[a-f0-9]{12}$/.test(runId)) return;
+    const ids = new Set([...rec.transcript.flatMap(item => item.kind === 'user' ? item.images ?? [] : []), ...(rec.snapshot.queuedPrompts ?? []).flatMap(item => item.images ?? [])].map(item => item.id));
+    for (const id of this.imagePins.get(runId)?.keys() ?? []) ids.add(id);
+    const dir = join(dirname(this.storagePath), 'images', runId);
+    try { for (const name of readdirSync(dir)) { const match = /^([a-f0-9]{32})\.(png|jpg|gif|webp)$/.exec(name); if (match && !ids.has(match[1])) rmSync(join(dir, name), { force: true }); } } catch { /* Cleanup is best effort. */ }
   }
 
   subscribe(listener: (change: LocalAgentTrackerChange) => void): () => void {
@@ -293,8 +391,9 @@ export class LocalAgentRunTracker {
       for (const item of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
         if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
+        const cleanRefs = (images: LocalAgentImageAttachment[] | undefined) => (Array.isArray(images) ? images.map(validateLocalAgentImageRef).filter((image): image is LocalAgentImageAttachment => !!image) : []);
         const transcript: LocalAgentTranscriptItem[] = Array.isArray(item.transcript)
-          ? item.transcript.map(entry => ({ ...entry }))
+          ? item.transcript.map(entry => entry.kind === 'user' ? { ...entry, images: cleanRefs(entry.images) } : { ...entry })
           : [];
         const events: LocalAgentRunEvent[] = Array.isArray(item.events)
           ? item.events.map(e => ({ ...e }))
@@ -336,6 +435,7 @@ export class LocalAgentRunTracker {
           }),
         };
         delete snapshot.transcript;
+        if (snapshot.queuedPrompts) snapshot.queuedPrompts = snapshot.queuedPrompts.map(entry => ({ ...entry, images: cleanRefs(entry.images) }));
         delete snapshot.prompt;
         delete snapshot.response;
         if (wasLive) delete snapshot.responsePreview;
@@ -362,6 +462,9 @@ export class LocalAgentRunTracker {
     const now = Date.now();
     const runId = `lar-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const clippedPrompt = input.prompt ? clipBounded(input.prompt, MAX_PROMPT_CHARS) : undefined;
+    const images = input.images?.length ? this.storeImages(runId, input.images) : [];
+    try { if (images.length) this.resolveImages(runId, images, input.agent === 'agy'); }
+    catch (error) { try { this.deleteImages(runId); } catch { /* preserve resolution error */ } throw error; }
     const snapshot: LocalAgentRunSnapshot = {
       runId,
       ...(input.callId ? { callId: input.callId } : {}),
@@ -396,11 +499,12 @@ export class LocalAgentRunTracker {
       canResume: false,
     };
     const transcript: LocalAgentTranscriptItem[] = [
-      ...(clippedPrompt ? [{
+      ...(clippedPrompt || images.length ? [{
         id: 'user-turn-1',
         kind: 'user' as const,
         at: now,
-        text: clippedPrompt,
+        text: clippedPrompt ?? '',
+        ...(images.length ? { images } : {}),
         turn: 1,
       }] : []),
       {
@@ -429,8 +533,8 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId,
-  }: { recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+    recreated, queuedItemId, images,
+  }: { recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined; images?: LocalAgentImageAttachment[] | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
@@ -443,6 +547,7 @@ export class LocalAgentRunTracker {
     const nextTurn = (rec.snapshot.turns ?? 1) + 1;
     if (!Number.isSafeInteger(nextTurn)) return undefined;
     const clippedPrompt = clipBounded(prompt, MAX_PROMPT_CHARS);
+    const storedImages = images?.length ? this.storeImages(runId, images) : [];
     if (queuedItemId) {
       rec.snapshot.queuedPrompts = rec.snapshot.queuedPrompts!.filter(item => item.id !== queuedItemId);
       if (!rec.snapshot.queuedPrompts.length) {
@@ -480,10 +585,12 @@ export class LocalAgentRunTracker {
       kind: 'user',
       at: now,
       text: clippedPrompt,
+      ...(storedImages.length ? { images: storedImages } : {}),
       turn: nextTurn,
     });
     if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
       rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
+      this.pruneImages(runId);
     }
     this.appendEvent(runId, 'phase', `Follow-up prompt (turn ${nextTurn})`);
     this.emitChange({
@@ -585,7 +692,7 @@ export class LocalAgentRunTracker {
     if (!rec) return;
     const normalizedItem: LocalAgentTranscriptItem = item.kind === 'message'
       ? { ...item, text: clipBounded(item.text, MAX_RESPONSE_CHARS) }
-      : { ...item };
+      : item.kind === 'user' && item.images?.length ? { ...item, images: this.storeImages(runId, item.images) } : { ...item };
 
     const idx = rec.transcript.findIndex(existing => existing.id === normalizedItem.id);
     if (idx >= 0) {
@@ -621,6 +728,7 @@ export class LocalAgentRunTracker {
       rec.transcript.push(normalizedItem);
       if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
         rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
+        this.pruneImages(runId);
       }
     }
     rec.snapshot.updatedAt = Date.now();
@@ -773,7 +881,7 @@ export class LocalAgentRunTracker {
 
   enqueuePrompt(
     runId: string,
-    item: { prompt: string; model?: string; effort?: string },
+    item: { prompt: string; model?: string; effort?: string; images?: LocalAgentImageAttachment[] },
   ): LocalAgentQueuedPrompt | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
@@ -782,6 +890,7 @@ export class LocalAgentRunTracker {
     const entry: LocalAgentQueuedPrompt = {
       id: `q-${randomUUID().slice(0, 8)}`,
       prompt: clipBounded(item.prompt, MAX_PROMPT_CHARS),
+      ...(item.images?.length ? { images: this.storeImages(runId, item.images) } : {}),
       createdAt: Date.now(),
       ...(item.model ? { model: item.model } : {}),
       ...(item.effort ? { effort: item.effort } : {}),
@@ -809,6 +918,7 @@ export class LocalAgentRunTracker {
       delete rec.snapshot.queuePaused;
     }
     rec.snapshot.updatedAt = Date.now();
+    this.pruneImages(runId);
     this.emitChange({
       type: 'upsert',
       runId,
@@ -823,6 +933,7 @@ export class LocalAgentRunTracker {
     if (!rec) return;
     delete rec.snapshot.queuedPrompts;
     delete rec.snapshot.queuePaused;
+    this.pruneImages(runId);
     rec.snapshot.updatedAt = Date.now();
     this.emitChange({
       type: 'upsert',
@@ -911,12 +1022,13 @@ export class LocalAgentRunTracker {
 
   delete(runId: string): boolean {
     const rec = this.records.get(runId);
-    if (!rec) return false;
+    if (!rec || this.imagePins.has(runId)) return false;
     this.records.delete(runId);
     const timer = this.pendingNotifyTimers.get(runId);
     if (timer) clearTimeout(timer);
     this.pendingNotifyTimers.delete(runId);
     rec.history.discard();
+    try { this.deleteImages(runId); } catch { /* Cleanup must not block deletion. */ }
     this.emitChange({ type: 'delete', runId, ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}) }, true);
     this.schedulePersist(true);
     return true;
@@ -943,12 +1055,13 @@ export class LocalAgentRunTracker {
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase))
+      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
       this.records.delete(oldest.snapshot.runId);
       oldest.history.discard();
+      try { this.deleteImages(oldest.snapshot.runId); } catch { /* Cleanup must not block eviction callbacks. */ }
       this.emitChange({
         type: 'delete',
         runId: oldest.snapshot.runId,
@@ -1159,21 +1272,48 @@ export function localAgentCancelRoute(tracker: LocalAgentRunTracker) {
   };
 }
 
+const MAX_IMAGE_REQUEST_BYTES = 72 * 1024 * 1024;
+async function readImageRequest(request: Request, limit = MAX_IMAGE_REQUEST_BYTES): Promise<Record<string, unknown>> {
+  if (Number(request.headers.get('content-length')) > limit) throw new Error('request_too_large');
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error('invalid_json');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) { await reader.cancel(); throw new Error('request_too_large'); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>; }
+  catch { throw new Error('invalid_json'); }
+}
+function imageRequestError(error: unknown): Response {
+  const raw = error instanceof Error ? error.message : '';
+  const message = /^(request_too_large|invalid_image_count|invalid_image|invalid_image_type|invalid_image_data|image_too_large|invalid_json)$/.test(raw) ? raw : 'invalid_json';
+  return Response.json({ ok: false, error: message }, { status: message === 'request_too_large' ? 413 : 400, headers: noStore });
+}
+
 export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_RESUME_PATH}`,
     methods: ['POST'] as const,
-    requestBody: 'buffered' as const,
+    requestBody: 'streaming' as const,
     async fetch(request: Request): Promise<Response> {
       if (request.signal.aborted || request.method !== 'POST' || !actions.resume) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as { runId?: unknown; prompt?: unknown; model?: unknown; effort?: unknown; accountId?: unknown; approval_policy?: unknown };
+        const body = await readImageRequest(request);
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
-        if (!prompt) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
+        const images = body.images === undefined ? [] : validateLocalAgentImages(body.images);
+        if (!prompt && !images.length) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
         const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
         const approvalPolicy = body.approval_policy;
@@ -1182,15 +1322,15 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const accountId = body.accountId;
         if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim()))
           return Response.json({ ok: false, error: 'invalid_account_id' }, { status: 400 });
-        const options = (model || effort || approvalPolicy || accountId) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        const options = (model || effort || approvalPolicy || accountId || images.length) ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(images.length ? { images } : {}),
           ...(approvalPolicy ? { approvalPolicy } : {}), ...(accountId ? { accountId } : {}) } : undefined;
-        const result = await actions.resume(runId, prompt, options);
+        const result = await actions.resume(runId, prompt, options).catch(() => ({ ok: false as const, status: 500, error: 'internal_error' }));
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }
         return Response.json(result, { headers: noStore });
-      } catch {
-        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      } catch (error) {
+        return imageRequestError(error);
       }
     },
   };
@@ -1200,19 +1340,20 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_QUEUE_PATH}`,
     methods: ['POST'] as const,
-    requestBody: 'buffered' as const,
+    requestBody: 'streaming' as const,
     async fetch(request: Request): Promise<Response> {
       if (request.signal.aborted || request.method !== 'POST' || !actions.queue) {
         return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
       }
       try {
-        const body = await request.json() as {
+        const body = await readImageRequest(request) as {
           runId?: unknown;
           action?: unknown;
           itemId?: unknown;
           prompt?: unknown;
           model?: unknown;
           effort?: unknown;
+          images?: unknown;
         };
         const runId = typeof body?.runId === 'string' ? body.runId.trim() : '';
         const action = body?.action;
@@ -1221,6 +1362,8 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
           return Response.json({ ok: false, error: 'invalid_action' }, { status: 400, headers: noStore });
         }
         const prompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined;
+        const images = body.images === undefined ? [] : validateLocalAgentImages(body.images);
+        if ((action === 'enqueue' || action === 'steer') && !prompt && !images.length && !(action === 'steer' && body.itemId)) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
         const itemId = typeof body?.itemId === 'string' && body.itemId.trim() ? body.itemId.trim() : undefined;
         const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const effort = typeof body?.effort === 'string' && body.effort.trim() ? body.effort.trim() : undefined;
@@ -1228,16 +1371,30 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
           action,
           ...(itemId ? { itemId } : {}),
           ...(prompt ? { prompt } : {}),
+          ...(images.length ? { images } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
-        });
+        }).catch(() => ({ ok: false as const, status: 500, error: 'internal_error' }));
         if (!result.ok) {
           return Response.json({ ok: false, error: result.error }, { status: result.status, headers: noStore });
         }
         return Response.json(result, { headers: noStore });
-      } catch {
-        return Response.json({ ok: false, error: 'invalid_json' }, { status: 400, headers: noStore });
+      } catch (error) {
+        return imageRequestError(error);
       }
+    },
+  };
+}
+
+export function localAgentImageRoute(tracker: LocalAgentRunTracker) {
+  return { path: `/${LOCAL_AGENT_IMAGE_PATH}`, methods: ['GET'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      const url = new URL(request.url);
+      try {
+        const image = tracker.readImage(url.searchParams.get('runId') ?? '', url.searchParams.get('imageId') ?? '');
+        if (!image) return new Response(null, { status: 404 });
+        return new Response(new Uint8Array(image.data), { headers: { 'Content-Type': image.mimeType, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600' } });
+      } catch { return new Response(null, { status: 400 }); }
     },
   };
 }
@@ -1566,20 +1723,29 @@ const previewSchema = z.strictObject({
   refresh: z.boolean().optional(), requiresStrictReadOnly: z.boolean().optional(), requiresResume: z.boolean().optional(),
   requiresImage: z.boolean().optional(), requiresMcpBridge: z.boolean().optional(),
 });
-const startSchema = previewSchema.extend({ prompt: z.string().trim().min(1).max(200000), description: optionalText,
-  sessionId: optionalText, cwd: optionalText });
+const startSchema = previewSchema.extend({ prompt: z.string().trim().max(200000), description: optionalText,
+  sessionId: optionalText, cwd: optionalText, images: z.unknown().optional() });
 
 export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRouteActions) {
   return {
     path: '/' + (kind === 'start' ? LOCAL_AGENT_START_PATH : LOCAL_AGENT_PREVIEW_PATH),
-    methods: ['POST'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
+    methods: ['POST'] as const, requestBody: 'streaming' as const, auth: 'required' as const,
     async fetch(request: Request) {
-      const input = await request.json().catch(() => null);
+      let input: unknown;
+      try { input = await readImageRequest(request, kind === 'start' ? MAX_IMAGE_REQUEST_BYTES : 256 * 1024); }
+      catch (error) { return imageRequestError(error instanceof SyntaxError ? new Error('invalid_json') : error); }
       const valid = (kind === 'start' ? startSchema : previewSchema).safeParse(input);
       if (request.signal.aborted || request.method !== 'POST' || !valid.success)
         return Response.json({ ok: false, error: valid.error?.issues[0]?.message ?? 'Invalid request' }, { status: 400, headers: noStore });
+      const data = valid.data as LocalAgentStartRequest;
       try {
-        const result = kind === 'start' ? await actions.start!(valid.data as LocalAgentStartRequest)
+        if (kind === 'start') {
+          data.images = data.images === undefined ? [] : validateLocalAgentImages(data.images);
+          if (!data.prompt && !data.images.length) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
+        }
+      } catch (error) { return imageRequestError(error); }
+      try {
+        const result = kind === 'start' ? await actions.start!(data)
           : await actions.preview!(valid.data as LocalAgentPreviewRequest);
         return Response.json(result, { status: 'status' in result ? result.status : 200, headers: noStore });
       } catch (err) {
@@ -1604,7 +1770,7 @@ export function installLocalAgentRunRoutes(
     } | undefined;
     if (!connection?.fetch?.register) return;
     const routes = [
-      localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker),
+      localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker), localAgentImageRoute(tracker),
       ...(actions.start ? [workbenchRoute('start', actions)] : []),
       ...(actions.preview ? [workbenchRoute('preview', actions)] : []),
       ...(actions.resume ? [localAgentResumeRoute(actions)] : []),

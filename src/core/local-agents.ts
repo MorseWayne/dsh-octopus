@@ -586,7 +586,7 @@ export function parseCodexModelList(result: unknown): LocalAgentModelEntry[] {
       cliModel: id,
       ...(serviceTiers.size ? { serviceTiers: [...serviceTiers] } : {}),
       ...(defaultServiceTier ? { defaultServiceTier } : {}),
-      ...(imageInput ? { imageInput: true } : {}),
+      ...(Array.isArray(row.inputModalities) ? { imageInput } : {}),
       ...(isDefault ? { isDefault: true } : {}),
       hidden,
     });

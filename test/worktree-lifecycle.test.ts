@@ -393,7 +393,7 @@ test('zero-change runs without a selected agent auto-clean asynchronously and pr
   assert.equal(tracker.get(evictedEmptyId), undefined);
   assert.equal(tracker.get(evictedDirtyId), undefined);
 
-  await waitFor(() => !existsSync(evictedEmpty.path));
+  await waitFor(() => !existsSync(evictedEmpty.path) && !branchExists(repo, evictedEmpty.branch));
   assert.equal(branchExists(repo, evictedEmpty.branch), false);
   assert.equal(existsSync(evictedDirty.path), true);
   assert.equal(branchExists(repo, evictedDirty.branch), true);

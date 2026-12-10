@@ -180,6 +180,13 @@ export type PromptContentBlock =
   | { type: 'resource_link'; uri: string; name: string; mimeType?: string; size?: number }
   | { type: 'resource'; resource: { uri: string; mimeType?: string } & ({ text: string } | { blob: string }) }
 
+export function agyPromptInput(text: string, images: readonly { mimeType: string; dataBase64?: string }[] = []): PromptContentBlock[] {
+  return [...(text ? [{ type: 'text' as const, text }] : []), ...images.map(image => {
+    if (!image.dataBase64) throw new Error('image_data_unavailable')
+    return { type: 'image' as const, data: image.dataBase64, mimeType: image.mimeType }
+  })]
+}
+
 export interface SessionPromptParams {
   sessionId: string
   prompt: PromptContentBlock[]

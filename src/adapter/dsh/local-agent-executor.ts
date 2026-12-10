@@ -2,9 +2,12 @@ import type { DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { StringDecoder } from 'node:string_decoder';
-import { safeSlice, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
+import { safeSlice, type LocalAgentImageAttachment, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import type { AgyAcpMcpServerSpec } from './local-agent-acp.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
@@ -42,6 +45,7 @@ export interface LocalAgentExecutionRequest {
   cliModel: string;
   cliEffort?: string;
   prompt: string;
+  images?: LocalAgentImageAttachment[];
   /** Separate system/developer instructions delivered via structured protocol channels. */
   systemInstructions?: string;
   /** Policy change notice prepended on thread resume when instructions changed mid-thread. */
@@ -168,6 +172,7 @@ function summarizeToolParameters(toolName: string, params: unknown): string | un
 
 export function buildCodexExecArgs(
   request: Pick<LocalAgentExecutionRequest, 'cliModel' | 'cliEffort' | 'allowWrite' | 'cwd' | 'resumeThreadId'>,
+  imagePaths: readonly string[] = [],
 ): string[] {
   if (request.resumeThreadId) {
     return [
@@ -178,6 +183,7 @@ export function buildCodexExecArgs(
       '-c', `sandbox_mode=${JSON.stringify(request.allowWrite ? 'workspace-write' : 'read-only')}`,
       '--skip-git-repo-check',
       '--json',
+      ...imagePaths.flatMap(path => ['--image', path]),
       request.resumeThreadId,
       '-',
     ];
@@ -189,6 +195,7 @@ export function buildCodexExecArgs(
     '--sandbox', request.allowWrite ? 'workspace-write' : 'read-only',
     '--skip-git-repo-check',
     '--json',
+    ...imagePaths.flatMap(path => ['--image', path]),
     '-C', request.cwd,
     '-',
   ];
@@ -996,9 +1003,24 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
   const startedAt = Date.now();
   if (request.agent !== 'codex' && request.agent !== 'agy') throw new TypeError(`Unsupported CLI: ${request.agent}`);
   const isCodex = request.agent === 'codex';
-  const args = isCodex ? buildCodexExecArgs(request) : buildAgyPrintArgs(request);
+  if (!isCodex && request.images?.length) throw new Error('AGY CLI fallback does not support image attachments');
+  let imageDir: string | undefined;
+  try {
+  const imagePaths: string[] = [];
+  if (isCodex && request.images?.length) {
+    imageDir = await mkdtemp(join(tmpdir(), 'octopus-images-'));
+    for (const [index, image] of request.images.entries()) {
+      const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[image.mimeType];
+      if (!extension) throw new Error('Invalid image type');
+      const path = join(imageDir, `${index}.${extension}`);
+      if (!image.dataBase64) throw new Error('image_data_unavailable');
+      await writeFile(path, Buffer.from(image.dataBase64, 'base64'), { mode: 0o600 });
+      imagePaths.push(path);
+    }
+  }
+  const args = isCodex ? buildCodexExecArgs(request, imagePaths) : buildAgyPrintArgs(request);
 
-  return new Promise<LocalAgentExecutionResult>((resolveRun, rejectRun) => {
+  return await new Promise<LocalAgentExecutionResult>((resolveRun, rejectRun) => {
     if (request.signal.aborted) {
       rejectRun(new Error(`Local agent ${request.agent} execution cancelled before start`));
       return;
@@ -1118,7 +1140,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
 
     if (child.stdin) {
       child.stdin.on('error', () => { /* exit/close handler reports real failure */ });
-      child.stdin.end(isCodex ? request.prompt : buildAgyStreamInput(request.prompt));
+      child.stdin.end(isCodex ? (request.prompt || (request.images?.length ? 'See attached image(s).' : '')) : buildAgyStreamInput(request.prompt));
     }
 
     child.on('close', (code, sig) => {
@@ -1169,6 +1191,7 @@ export async function runLocalAgentTask(request: LocalAgentExecutionRequest): Pr
       });
     });
   });
+  } finally { if (imageDir) await rm(imageDir, { recursive: true, force: true }); }
 }
 
 /** Compatibility entry point for the built-in structured executors. */

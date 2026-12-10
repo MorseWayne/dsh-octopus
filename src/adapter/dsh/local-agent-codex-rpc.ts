@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
-import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
+import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from './local-agent-executor.ts';
 
 type Fields = Record<string, unknown>;
+export function codexUserInput(text: string, images: readonly LocalAgentImageAttachment[] = []) {
+  return [...(text ? [{ type: 'text' as const, text, text_elements: [] }] : []), ...images.map(image => image.localPath ? ({ type: 'localImage' as const, path: image.localPath }) : ({ type: 'image' as const, url: dataUrlForImage(image) }))];
+}
 export interface CodexLiveTurnHandle {
-  steer(promptText: string): Promise<boolean>;
+  steer(promptText: string, images?: LocalAgentImageAttachment[]): Promise<boolean>;
   interrupt(): Promise<void>;
 }
 
@@ -293,7 +296,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }
   const rpc = connect(req, notify);
-  const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
+  const input = codexUserInput;
   async function execute() {
     await rpc.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '1.1.0' }, capabilities: {} });
     rpc.send({ method: 'initialized', params: {} });
@@ -325,7 +328,13 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     let prompt = req.prompt;
     let opened: Fields;
     if (req.resumeThreadId) {
-      const resume = () => rpc.call('thread/resume', { ...threadParams, threadId: req.resumeThreadId });
+      const resume = async () => {
+        try { return await rpc.call('thread/resume', { ...threadParams, threadId: req.resumeThreadId, excludeTurns: true }); }
+        catch (error) {
+          if (!(error instanceof RpcError) || !/excludeTurns|unknown field|unexpected field|invalid params/i.test(error.message)) throw error;
+          return rpc.call('thread/resume', { ...threadParams, threadId: req.resumeThreadId });
+        }
+      };
       let unarchived = false;
       for (;;) {
         try { opened = await resume(); break; } catch (err) {
@@ -362,7 +371,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     }
 
     startingTurn = true;
-    const result = await rpc.call('turn/start', { threadId, input: input(prompt), model: req.cliModel,
+    const result = await rpc.call('turn/start', { threadId, input: input(prompt, req.images), model: req.cliModel,
       ...(req.cliEffort ? { effort: req.cliEffort } : {}), approvalPolicy: 'never',
       sandboxPolicy: req.allowWrite
         ? { type: 'workspaceWrite', writableRoots: [req.cwd], ...(configuredNetworkAccess ? { networkAccess: true } : {}) }
@@ -376,10 +385,10 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     early.length = 0;
     if (active) {
       req.onHandleReady?.({
-        async steer(text) {
+        async steer(text, images) {
           if (!active) return false;
           try {
-            await rpc.call('turn/steer', { threadId, expectedTurnId: turnId, input: input(text) });
+            await rpc.call('turn/steer', { threadId, expectedTurnId: turnId, input: input(text, images) });
             return true;
           } catch { return false; }
         },
