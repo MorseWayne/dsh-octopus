@@ -14,6 +14,7 @@ import {
 import { useLocalAgentUnread } from './local-agent-unread.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import type { Translate } from './settings-copy.ts';
+import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 
 const FOLD_LIMIT = 5;
 
@@ -231,19 +232,13 @@ const PANEL_STYLES = `
 }
 `;
 
-function dotState(phase: LocalAgentRunSnapshot['phase']): 'ongoing' | 'done' | 'error' | 'warning' {
-  if (isLocalAgentRunLive(phase)) return 'ongoing';
-  if (phase === 'completed') return 'done';
-  if (phase === 'killed') return 'warning';
-  return 'error';
-}
-
 function buildRowTooltip(run: LocalAgentRunSnapshot, duration: string, t: Translate): string {
   const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
   const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
   const tokens = summarizeRunTokens(run.usage);
   const parts = [
     run.description,
+    phaseLabel(run.phase, t, run.receipt),
     [agent, model, run.category].filter(Boolean).join(' · '),
     [
       run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'),
@@ -363,7 +358,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
                 onClick={() => openRun(run)}
               >
                 <span className="dtr-la-dot-slot">
-                  <span className="dtr-la-dot" data-state={dotState(run.phase)} />
+                  <span className="dtr-la-dot" data-state={runDotState(run.phase, run.receipt)} />
                 </span>
                 <span className="dtr-la-label">{run.description}</span>
                 {unread && (
@@ -421,11 +416,16 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   let failed = 0;
   let stopped = 0;
   let unread = 0;
+  const deliveryCounts = new Map<string, number>();
   for (const run of runs) {
     if (unreadIds.has(run.runId)) unread++;
     if (isLocalAgentRunLive(run.phase)) active++;
-    else if (run.phase === 'completed') completed++;
     else if (run.phase === 'killed') stopped++;
+    else if (run.receipt) {
+      const label = receiptLabel(run.receipt, t) ?? phaseLabel(run.phase, t);
+      deliveryCounts.set(label, (deliveryCounts.get(label) ?? 0) + 1);
+    }
+    else if (run.phase === 'completed') completed++;
     else failed++;
   }
   const parts: string[] = [];
@@ -433,6 +433,7 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   if (pending) parts.push(t('wtPendingCount', { count: pending }));
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
+  for (const [label, count] of deliveryCounts) parts.push(`${label}: ${count}`);
   if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));
   if (failed > 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
   if (stopped > 0) parts.push(t('localAgentsProgressStopped', { count: stopped }));
@@ -504,7 +505,7 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                 }}
               >
                 <span className="dtr-la-dot-slot">
-                  <span className="dtr-la-dot" data-state={dotState(run.phase)} />
+                  <span className="dtr-la-dot" data-state={runDotState(run.phase, run.receipt)} />
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="dtr-la-label" style={unreadIds.has(run.runId) ? { fontWeight: 600 } : undefined}>

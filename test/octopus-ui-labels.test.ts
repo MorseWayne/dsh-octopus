@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { executionLabel, phaseLabel } from '../src/ui/octopus-labels.ts';
+import { executionLabel, phaseLabel, runDotState } from '../src/ui/octopus-labels.ts';
 import { bindOctopusLayout, backToChat, openWorkbench, workbenchNavigation } from '../src/ui/octopus-navigation.ts';
 import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
 
@@ -17,6 +17,11 @@ test('execution evidence and task phases are localized without exposing internal
   assert.equal(phaseLabel('failed', translate(zh), { delivery: 'missing' }), '未交付');
   assert.equal(phaseLabel('killed', translate(zh), { delivery: 'missing' }), '已停止');
   assert.equal(phaseLabel('failed', translate(zh), { delivery: 'report', workerOutcome: 'blocked' }), '已报告阻碍');
+  assert.equal(runDotState('completed', { delivery: 'report' }), 'warning');
+  assert.equal(runDotState('completed', { delivery: 'missing' }), 'error');
+  assert.equal(runDotState('completed', { delivery: 'invalid_report' }), 'error');
+  assert.equal(runDotState('killed', { delivery: 'missing' }), 'warning');
+  assert.equal(runDotState('completed', { delivery: 'answer' }), 'done');
 });
 
 test('all four workbench views navigate through the same layout and keep the selected run', () => {

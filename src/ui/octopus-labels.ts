@@ -34,3 +34,12 @@ export function phaseLabel(phase: LocalAgentRunPhase, t: Translate, receipt?: un
   }
   return t(phase === 'completed' ? 'localAgentsPhaseCompleted' : phase === 'failed' ? 'localAgentsPhaseFailed' : phase === 'killed' ? 'octopusStopped' : 'octopusRunning');
 }
+
+export function runDotState(phase: LocalAgentRunPhase | undefined, receipt?: unknown) {
+  if (phase === 'killed') return 'warning';
+  if (phase === 'failed') return 'error';
+  if (phase !== 'completed') return 'ongoing';
+  const delivery = (receipt as { delivery?: unknown } | undefined)?.delivery;
+  if (delivery === 'missing' || delivery === 'invalid_report') return 'error';
+  return delivery === 'report' ? 'warning' : 'done';
+}

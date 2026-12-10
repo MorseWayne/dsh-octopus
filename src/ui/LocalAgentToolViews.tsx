@@ -1,5 +1,5 @@
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
-import { phaseLabel, receiptLabel } from './octopus-labels.ts';
+import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
 import {
   formatRunDuration,
@@ -390,9 +390,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
     ? 'warning'
     : isError || settledPhase === 'failed'
       ? 'error'
-      : effectiveLive
-        ? 'ongoing'
-        : 'done';
+      : runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
 
   const summary = isError
     ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))

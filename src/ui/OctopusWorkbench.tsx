@@ -18,7 +18,7 @@ import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import { hasPendingWorktree } from './LocalAgentWorktreeDock.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
-import { executionLabel, phaseLabel } from './octopus-labels.ts';
+import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
 import type { OctopusTab } from './octopus-navigation.ts';
 import { workbenchStyles } from './octopus-styles.ts';
 import { formatCompactRelativeTime, groupWorkbenchRuns, type WorkbenchSessionGroup, type WorkbenchSessions } from './workbench-grouping.ts';
@@ -614,7 +614,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
               const tooltip = [run.description, [run.agentLabel, run.model, run.effort].filter(Boolean).join(' · '), executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t), formatRunDuration(run.durationMs ?? ((run.finishedAt ?? now) - run.startedAt)), run.worktree?.branch].filter(Boolean).join('\n');
               return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
                 <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
-                  <span className="oct-run-dot" data-phase={run.phase} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.description}</span>
+                  <span className="oct-run-dot" data-state={runDotState(run.phase, run.receipt)} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.description}</span>
                   <span className="oct-run-rest">{run.worktree?.status === 'active' && <span className="oct-branch-icon"><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
                 </button>
                 <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>

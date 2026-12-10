@@ -15,6 +15,12 @@
 - 只需读几个文件：派单时给出工作区内的文件路径，不用要求 shell。必须自己找文件时，派单方可在 `constraints` 声明 `requiresDirectoryListing`（列目录）或 `requiresWorkspaceSearch`（跨文件搜内容）。只有确实要执行命令时才声明 `requiresShell`。没法满足的候选在开跑前被筛掉，路由不会因此扩大权限。旧版 POSIX ACP 允许的少数固定目录查询，不等于通用终端或全文搜索。
 - 需要正式产物：`local_agent_delegate` 用 `require_task_report: true`，`smart_subagent` 用 `requireTaskReport: true`。后者不会回退给不支持本地回执的执行器。可写 AGY 自动要求报告；其他执行器也可显式要求，普通问答不必套模板。
 
+## 收到回执后看哪几项
+
+1. **有没有交东西？** `receipt.delivery` 的 `answer` 是普通答复，`report` 是通过格式与本轮身份校验的报告；`missing` 是没收到要求的答复或报告，`invalid_report` 是收到的报告无效。`status: completed` 单独只说明执行结束。正式报告用 `taskReport` 看摘要、检查证据、声明的改动和剩余缺口。
+2. **为什么停？** `receipt.source` 区分宿主策略拒绝 (`host_policy`)、宿主取消 (`host_cancel`)、对端取消 (`peer_cancel`)、上游错误 (`upstream`) 和重启中断 (`host_restart`) 等。拒绝了一次工具请求后如果仍给出了有效答复，可以同时看到已交付与 `policyDenials`；这两件事不矛盾。
+3. **可以合并吗？** `pending_review` 是待验收，`incomplete` 是有缺口，`not_requested` 是普通问答没有要求验收。宿主在取得完整工作树清单时会核对报告所列路径；这不能证明检查结果属实、工作区里没有别的变更或没有外部副作用。先看实际差异和未完成项，再决定是否合并或续跑。
+
 ## 比较 AGY 版本时看什么
 
 在有权读取本地运行历史的机器上，从项目或插件包目录运行：
