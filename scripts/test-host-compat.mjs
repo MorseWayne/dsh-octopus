@@ -132,6 +132,7 @@ try {
   cpSync(join(repo, 'test'), join(dir, 'test'), { recursive: true });
   mkdirSync(join(dir, 'scripts'));
   copyFileSync(join(repo, 'scripts', 'reviewer-probe.mjs'), join(dir, 'scripts', 'reviewer-probe.mjs'));
+  copyFileSync(join(installed, 'scripts', 'agy-readonly-metrics.mjs'), join(dir, 'scripts', 'agy-readonly-metrics.mjs'));
   rmSync(join(dir, 'test', 'layering.test.ts'), { force: true });
   const publicModules = { index: pkg, 'core/categories': `${pkg}/categories`, 'core/active-registry': `${pkg}/active-registry`, 'core/routing-policy': `${pkg}/routing-policy` };
   const libRoot = join(installed, 'lib');
