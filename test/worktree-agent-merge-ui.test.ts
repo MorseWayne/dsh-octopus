@@ -1060,12 +1060,13 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
 
   const entrySource = `
     export { LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
-    export { LocalAgentWorktreeDock } from './src/ui/LocalAgentWorktreeDock.tsx';
+    export { LocalAgentWorktreeDock, dockWorkflowIssues, dockSummary } from './src/ui/LocalAgentWorktreeDock.tsx';
     export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
     export {
       clearSessionSmartMergeState,
       releaseWorktreeAction,
       tryAcquireWorktreeAction,
+      dockIssueId, updateDockDisclosure, getSessionSmartMergeUiState, setSmartMergeHistoryOpen,
     } from './src/ui/worktree-agent-merge.ts';
   `;
   const built = await build({
@@ -1150,6 +1151,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
   const {
     LocalAgentActivitySection,
     LocalAgentWorktreeDock,
+    dockWorkflowIssues, dockSummary, dockIssueId, updateDockDisclosure, getSessionSmartMergeUiState, setSmartMergeHistoryOpen,
     observeLocalAgentRunsList,
     clearSessionSmartMergeState,
     tryAcquireWorktreeAction,
@@ -1158,6 +1160,50 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
 
   const tZh = makeT(zh);
   const tEn = makeT(en);
+  const receipt = (token: string) => JSON.stringify([...Array(17).fill(''), token]);
+  const row = { runId: 'r', turn: 1, batchId: 'batch-a', disposition: 'exception', active: false, stage: 'awaiting_decision', outcome: 'blocked', paths: [], sourceFingerprint: receipt('secret-a') };
+  const view = { kind: 'exceptions', batchKey: 'batch:batch-a', rows: [row], summary: { text: 'needs attention' } };
+  const issueA = dockWorkflowIssues(view);
+  assert.equal(issueA.length, 1, 'Tokenless/manual-inspection decisions are actionable too');
+  assert.ok(!issueA[0].includes('secret-a'));
+  assert.equal(dockWorkflowIssues({ ...view, kind: 'error' }).length, 0);
+  assert.equal(dockWorkflowIssues({ ...view, kind: 'complete_notice' }).length, 0);
+  assert.equal(dockWorkflowIssues({ ...view, rows: [{ ...row, disposition: 'active', active: true, stage: 'reviewing' }] }).length, 0);
+  assert.equal(dockWorkflowIssues({ ...view, rows: [{ ...row, sourceFingerprint: receipt(''), outcome: 'diverged' }] }).length, 1);
+  const sid = 'dock-transition';
+  updateDockDisclosure(sid, { type: 'toggle' });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, true);
+  updateDockDisclosure(sid, { type: 'toggle' });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, false);
+  setSmartMergeHistoryOpen(sid, 'dock', true);
+  setSmartMergeHistoryOpen(sid, 'sidebar', true);
+  updateDockDisclosure(sid, { type: 'issues', ids: issueA });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, true);
+  assert.ok(!JSON.stringify(getSessionSmartMergeUiState(sid).dockDisclosure).includes('secret-a'));
+  assert.equal(getSessionSmartMergeUiState(sid).historyOpenByVariant.dock, undefined);
+  assert.equal(getSessionSmartMergeUiState(sid).historyOpenByVariant.sidebar, true);
+  updateDockDisclosure(sid, { type: 'toggle' });
+  const updatedReceipt = JSON.parse(receipt('secret-a'));
+  updatedReceipt[15] = 12345;
+  updatedReceipt[16] = 67890;
+  updateDockDisclosure(sid, { type: 'issues', ids: dockWorkflowIssues({ ...view, rows: [{ ...row, sourceFingerprint: JSON.stringify(updatedReceipt) }] }) });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, false, 'Identical update after remount stays folded');
+  updateDockDisclosure(sid, { type: 'issues', ids: dockWorkflowIssues({ ...view, rows: [{ ...row, sourceFingerprint: receipt('secret-b') }] }) });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, true, 'New receipt opens');
+  updateDockDisclosure(sid, { type: 'toggle' });
+  updateDockDisclosure(sid, { type: 'issues', ids: dockWorkflowIssues({ ...view, rows: [{ ...row, batchId: 'batch-b' }] }) });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, true, 'New batch opens');
+  const manual = dockIssueId(['manual', 'r', 1, 'conflict', ['a.ts']]);
+  updateDockDisclosure(sid, { type: 'issues', ids: [manual] });
+  updateDockDisclosure(sid, { type: 'toggle' });
+  updateDockDisclosure(sid, { type: 'issues', ids: [manual] });
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, false, 'Repeated manual conflict stays folded');
+  updateDockDisclosure('dock-other', { type: 'issues', ids: issueA });
+  assert.equal(getSessionSmartMergeUiState('dock-other').dockDisclosure.expanded, true);
+  assert.equal(getSessionSmartMergeUiState(sid).dockDisclosure.expanded, false);
+  assert.equal(dockSummary(false, { text: 'merged', error: false }, undefined, '2 pending').text, '2 pending');
+  assert.equal(dockSummary(false, { text: 'manual failed', error: true }, view, '2 pending').text, 'manual failed');
+  assert.equal(dockSummary(true, { text: 'manual failed', error: true }, view, '2 pending').text, 'needs attention');
   const unsubscribers: Array<() => void> = [];
   const waitUpdates = new Map<string, PromiseWithResolvers<void>>();
 
@@ -1225,16 +1271,25 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     ]);
     buttons.length = 0;
     const singleZh = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-single', t: tZh }));
-    assert.match(singleZh, /<li class="smw-row" data-run-id="s-1">/);
+    assert.match(singleZh, /class="smw-dock-disclosure" aria-expanded="false"/);
+    assert.match(singleZh, /class="smw-dock-details" hidden=""/);
+    assert.match(singleZh, /<li class="smw-row smw-pending-row" data-run-id="s-1">/);
     assert.match(singleZh, />查看变更</);
     assert.match(singleZh, />合入主分支</);
     assert.match(singleZh, />丢弃</);
-    assert.match(singleZh, />智能合入（1）<\/button><button[^>]*>刷新对账<\/button>/);
+    assert.match(singleZh, />智能合入（1）<\/button>/);
+    assert.match(singleZh, />刷新对账<\/button>/);
     assert.doesNotMatch(singleZh, /Foreign leak/);
     assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
 
     const singleEn = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-single', t: tEn }));
-    assert.match(singleEn, />Smart merge \(1\)<\/button><button[^>]*>Reconcile<\/button>/);
+    assert.match(singleEn, />Smart merge \(1\)<\/button>/);
+    assert.match(singleEn, />Reconcile<\/button>/);
+    const disclosure = buttons.find(b => b.props.className === 'smw-dock-disclosure');
+    assert.ok(disclosure && disclosure.props['aria-expanded'] === false && disclosure.props['aria-controls']);
+    disclosure.props.onClick();
+    assert.equal(smartPosts.length, 0, 'Disclosure must never start a merge');
+    disclosure.props.onClick();
 
     // Ordinary reconcile button in dock still calls /worktrees/reconcile with autoClean:false and never touches smart-merge.
     buttons.length = 0;
@@ -1278,6 +1333,8 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     const dockBusyReconcileBtn = buttons.find(b => b.text === '刷新对账');
     const dockBusyMergeBtns = buttons.filter(b => b.props.className === 'wt-merge');
     assert.match(dockBusyHtml, />智能合入中…</);
+    assert.match(dockBusyHtml, /class="smw-dock-details" hidden=""/);
+    assert.match(dockBusyHtml, /共4项 · 已处理0项/);
     assert.ok(dockBusySmartBtn && dockBusySmartBtn.props.disabled === true && dockBusySmartBtn.props['aria-busy'] === true);
     assert.ok(dockBusyReconcileBtn && dockBusyReconcileBtn.props.disabled === true);
     assert.ok(dockBusyMergeBtns.length === 0);

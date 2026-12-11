@@ -158,6 +158,7 @@ export interface SessionSmartMergeDecisionOverlay {
 }
 
 export interface SessionSmartMergeUiState {
+  dockDisclosure: DockDisclosureState;
   expandedByBatch: Readonly<Record<string, boolean>>;
   historyOpenByVariant: Readonly<Partial<Record<SmartMergeSurfaceVariant, boolean>>>;
   dismissedBatchKey?: string;
@@ -333,6 +334,7 @@ let sessionSmartMergeVersion = 0;
 
 function emptyUiState(): SessionSmartMergeUiState {
   return {
+    dockDisclosure: { expanded: false, seen: [] },
     expandedByBatch: {},
     historyOpenByVariant: {},
     expandedPaths: {},
@@ -345,6 +347,43 @@ function emptyUiState(): SessionSmartMergeUiState {
     toastedBatchKeys: [],
     observedUnbatchedRunIds: [],
   };
+}
+
+export interface DockDisclosureState { expanded: boolean; seen: readonly string[] }
+export type DockDisclosureEvent = { type: 'toggle' } | { type: 'issues'; ids: readonly string[] };
+
+/** Identities are digests, bounded and kept only in the existing ephemeral session store. */
+export function dockIssueId(parts: readonly unknown[]): string {
+  const input = JSON.stringify(parts);
+  let a = 2166136261, b = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    a = Math.imul(a ^ c, 16777619);
+    b = Math.imul(b ^ c, 2246822519);
+  }
+  return `${a >>> 0}-${b >>> 0}`;
+}
+
+export function reduceDockDisclosure(state: DockDisclosureState, event: DockDisclosureEvent): DockDisclosureState {
+  if (event.type === 'toggle') return { ...state, expanded: !state.expanded };
+  const fresh = event.ids.filter(id => !state.seen.includes(id));
+  if (!fresh.length) return state;
+  return { expanded: true, seen: [...state.seen, ...new Set(fresh)].slice(-128) };
+}
+
+export function updateDockDisclosure(sessionId: string | undefined, event: DockDisclosureEvent): void {
+  const key = normalizeSessionKey(sessionId);
+  if (!key) return;
+  updateSessionSmartMergeUiState(key, prev => {
+    const dockDisclosure = reduceDockDisclosure(prev.dockDisclosure, event);
+    if (dockDisclosure === prev.dockDisclosure) return prev;
+    if (event.type === 'issues') {
+      const historyOpenByVariant = { ...prev.historyOpenByVariant };
+      delete historyOpenByVariant.dock;
+      return { ...prev, dockDisclosure, historyOpenByVariant };
+    }
+    return { ...prev, dockDisclosure };
+  });
 }
 
 function appendBoundedUnique(list: readonly string[], value: string, max = MAX_REMEMBERED_BATCH_KEYS): readonly string[] {

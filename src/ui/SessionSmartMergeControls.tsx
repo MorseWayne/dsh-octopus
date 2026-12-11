@@ -1056,10 +1056,12 @@ export function SessionSmartMergeWorkflow({
   controller,
   t,
   variant = 'dock',
+  inlineDetails = false,
 }: {
   controller: SessionSmartMergeController;
   t: Translate;
   variant?: SmartMergeSurfaceVariant;
+  inlineDetails?: boolean;
 }) {
   const workflow = controller.workflow;
   const cardRef = React.useRef<HTMLElement | null>(null);
@@ -1251,7 +1253,7 @@ export function SessionSmartMergeWorkflow({
           )}
         </div>
         <div className="smw-head-controls">
-          {workflow.canToggleDetails && (
+          {workflow.canToggleDetails && !inlineDetails && (
             <button
               type="button"
               className="smw-icon-btn"
@@ -1300,7 +1302,7 @@ export function SessionSmartMergeWorkflow({
         </div>
       )}
 
-      {workflow.detailsExpanded && workflow.rows.length > 0 && (
+      {(inlineDetails || workflow.detailsExpanded) && workflow.rows.length > 0 && (
         <ul id={listId} className="smw-list">
           {workflow.rows.map(row => {
             const rowBusy = row.submittingAction !== undefined || controller.isRowManualBusy(row.runId);

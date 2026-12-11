@@ -517,6 +517,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     const slots = new Map<string, React.ComponentType<any>>();
     const panels: Array<string | null> = [];
     const buttons = new Map<string, () => void>();
+    let toggleDock: (() => void) | undefined;
     const cleanup: Array<() => void> = [];
     const requests: Array<{ url: string; body: unknown }> = [];
     let submit: (event: unknown) => Promise<void>;
@@ -574,6 +575,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     const capture = (render: typeof jsx.jsx) => (type: unknown, props: any, key: unknown) => {
       if (type === 'form') submit = props.onSubmit;
       if (typeof type === 'function' && props?.simulator && props?.config && props?.agents) { taskForm = type as React.ComponentType<any>; taskFormProps = props; }
+      if (type === 'button' && props.className === 'smw-dock-disclosure') toggleDock = props.onClick;
       if (type === 'button' && typeof props.children === 'string') buttons.set(props.children, props.onClick);
       return render(type, props, key);
     };
@@ -636,11 +638,20 @@ test('shipped client registers native slots, navigates the global layout and ret
     const renderDock = () => renderToStaticMarkup(React.createElement(dock, { sessionId, t }));
     try {
       await publish(run, foreignRun, { ...run, runId: 'live', phase: 'running' });
+      const folded = renderDock();
+      assert.match(folded, /class="smw-dock-disclosure"[^>]*aria-expanded="false"/);
+      assert.match(folded, /class="smw-dock-details" hidden=""/);
+      assert.ok(toggleDock);
+      const requestCount = requests.length;
+      toggleDock();
       const single = renderDock();
+      assert.equal(requests.length, requestCount, 'Opening the list must not submit a merge');
+      assert.match(single, /class="smw-dock-disclosure"[^>]*aria-expanded="true"/);
+      assert.doesNotMatch(single, /class="smw-dock-details" hidden/);
       for (const pattern of [/>Fix toolbar</, />View Diff</, />Merge</, />Discard</, />Reconcile</]) assert.match(single, pattern);
       assert.doesNotMatch(single, /Foreign leak/);
       assert.match(single, /<div class="wt-dock-shell"/);
-      assert.match(single, /<li class="smw-row" data-run-id="first">/);
+      assert.match(single, /<li\b[^>]*\bdata-run-id="first"/);
       externallyMerged = { ...run, worktree: { ...run.worktree, status: 'merged' } };
       updated = Promise.withResolvers<void>();
       const merge = buttons.get(t('wtMerge'));
@@ -658,7 +669,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       await publish(run, ...Array.from({ length: 11 }, (_, i) => ({
         ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
       })));
-      assert.equal((renderDock().match(/<li class="smw-row"/g) ?? []).length, 12);
+      assert.equal((renderDock().match(/<li\b[^>]*\bdata-run-id="/g) ?? []).length, 12);
       assert.match(renderDock(), />Fix menu 10</);
       assert.match(renderDock(), />Discard</);
       const delegate = slots.get('tool.call.toolview/local_agent_delegate')!;

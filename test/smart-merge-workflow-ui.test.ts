@@ -137,6 +137,7 @@ async function createWorkflowHarness(options?: {
       isRunPendingMerge,
       observeSessionSmartMergeRuns,
       registerSmartMergeSurface,
+      setSmartMergeBatchExpanded, getSessionSmartMergeUiState,
       setSessionSmartMergeState,
       tryAcquireWorktreeAction,
       releaseWorktreeAction,
@@ -829,6 +830,15 @@ test('live workflow card renders once in dock and sidebar, streams pending-POST 
     assert.match(dockAwaitingEn.html, /Resume the task/);
     assert.doesNotMatch(dockAwaitingEn.html, /Confirm integrated/);
     assert.match(dockAwaitingEn.html, /Defer/);
+
+    h.exports.setSmartMergeBatchExpanded('sess-live', 'batch:batch-live-1', false);
+    const dockWithCollapsedSharedDetails = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
+    const sidebarWithCollapsedDetails = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-live', t: tZh });
+    assert.match(dockWithCollapsedSharedDetails.html, />解决冲突并合入</);
+    assert.doesNotMatch(dockWithCollapsedSharedDetails.html, /data-smart-merge-toggle="details"/);
+    assert.doesNotMatch(sidebarWithCollapsedDetails.html, />解决冲突并合入</);
+    assert.equal(h.exports.getSessionSmartMergeUiState('sess-live').expandedByBatch['batch:batch-live-1'], false);
+    h.exports.setSmartMergeBatchExpanded('sess-live', 'batch:batch-live-1', true);
 
     for (const html of [dockAwaitingZh.html, dockAwaitingEn.html, sidebarAwaitingZh.html]) {
       assert.ok(!html.includes(conflictToken), 'Conflict decisionToken must never appear in HTML');
