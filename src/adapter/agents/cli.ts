@@ -20,7 +20,7 @@ function isExecutable(filePath: string): boolean {
 export function candidateBinaryPaths(id: LocalAgentId, env: NodeJS.ProcessEnv = process.env): string[] {
   const home = env.HOME || homedir();
   const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
-  const commonDirs = [
+  const commonDirs = id === 'opencode' ? [join(home, '.opencode', 'bin')] : [
     join(home, '.local', 'bin'),
     '/usr/local/bin',
     '/opt/homebrew/bin',
@@ -44,9 +44,9 @@ export function resolveLocalAgentCommand(
   env: NodeJS.ProcessEnv = process.env,
 ): { command?: string; error?: string } {
   const custom = configuredCommand?.trim();
-  if (custom) {
+  if (custom && !(id === 'opencode' && custom === id)) {
     if (custom.includes('/') || custom.includes('\\')) {
-      const full = resolve(custom);
+      const full = id === 'opencode' && custom.startsWith('~/') ? resolve(env.HOME || homedir(), custom.slice(2)) : resolve(custom);
       return isExecutable(full)
         ? { command: full }
         : { error: `Configured ${id} executable not found or not executable: ${custom}` };

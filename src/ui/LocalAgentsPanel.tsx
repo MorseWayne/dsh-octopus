@@ -7,7 +7,7 @@ import {
   MAX_WORKTREE_SETUP_COMMAND_CHARS,
   MAX_WORKTREE_SHARED_DIRS,
   effectiveLocalAgentWritePolicy,
-  effectiveLocalAgentsConfig,
+  effectiveLocalAgentsConfig, localAgentEnabled,
   localDiscoveryKey,
   normalizeWorktreeRelativePath, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
@@ -61,7 +61,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
   );
 
   const agentIds = [...new Set([...Object.keys(localCfg.agents), ...statusById.keys()])];
-  const entryFor = (id: string) => localCfg.agents[id] ?? { enabled: true };
+  const entryFor = (id: string) => localCfg.agents[id] ?? { enabled: localAgentEnabled(localCfg, id) };
 
   const update = (patch: Partial<LocalAgentsConfig>) => {
     onChange({ ...localCfg, ...patch });

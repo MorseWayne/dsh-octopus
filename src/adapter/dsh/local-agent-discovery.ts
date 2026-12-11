@@ -1,7 +1,7 @@
 import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  localDiscoveryKey, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
+  localAgentEnabled, localDiscoveryKey, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { resolveAdapterRegistry, AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
@@ -19,6 +19,7 @@ export class LocalAgentDiscovery {
   readonly adapterRegistry: AgentAdapterRegistry;
   private readonly probeFn: LocalAgentProbeFn;
   private readonly ttlMs: number;
+  private regular: LocalAgentDiscovery | undefined;
   private cacheKey: string | undefined;
   private cached: LocalAgentStatus[] | undefined;
   private cachedAt = 0;
@@ -42,14 +43,15 @@ export class LocalAgentDiscovery {
   }
 
   private applyEnabledFlags(statuses: readonly LocalAgentStatus[], config: LocalAgentsConfig): LocalAgentStatus[] {
-    return statuses.map(s => ({ ...s, enabled: (config.agents[s.id]?.enabled ?? true) }));
+    return statuses.map(s => ({ ...s, enabled: localAgentEnabled(config, s.id) }));
   }
 
   /** Synchronous view of currently cached ready enabled local agents (never blocks prompt rendering). */
   getCachedReadyAgents(config: LocalAgentsConfig): LocalAgentId[] {
-    if (!this.cached || this.cacheKey !== this.key(config) || Date.now() >= this.cachedAt + this.ttlMs) return [];
+    if (this.cacheKey !== this.key(config)) return [];
+    if (!this.cached || Date.now() >= this.cachedAt + this.ttlMs) return this.regular?.getCachedReadyAgents(config) ?? [];
     return this.cached
-      .filter(s => (config.agents[s.id]?.enabled ?? true) && s.available && s.models.length > 0)
+      .filter(s => localAgentEnabled(config, s.id) && s.available && s.models.length > 0)
       .map(s => s.id);
   }
 
@@ -57,24 +59,27 @@ export class LocalAgentDiscovery {
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
     // Under local-first these are candidates, not a readiness assertion. Keep
     // the tool and prompt available until actual dispatch does its preflight.
-    if (config.priority === 'local-first') return this.adapterRegistry.ids().filter(id => (config.agents[id]?.enabled ?? true));
+    if (config.priority === 'local-first') return this.adapterRegistry.ids().filter(id => localAgentEnabled(config, id));
     const key = this.key(config);
     if (this.cached && this.cacheKey === key && Date.now() < this.cachedAt + this.ttlMs) {
       return this.cached
-        .filter(s => (config.agents[s.id]?.enabled ?? true) && s.available && s.models.length > 0)
+        .filter(s => localAgentEnabled(config, s.id) && s.available && s.models.length > 0)
         .map(s => s.id);
     }
-    return this.adapterRegistry.ids().filter(id => (config.agents[id]?.enabled ?? true) && (!isBuiltinLocalAgentId(id) || this.adapterRegistry.get(id).hasConfiguration?.() || Boolean(resolveLocalAgentCommand(id, config.agents[id]?.command).command)));
+    if (this.regular && this.cacheKey === key) return [...this.regular.detectActiveAgents(config), 'opencode'];
+    return this.adapterRegistry.ids().filter(id => localAgentEnabled(config, id) && (!isBuiltinLocalAgentId(id) || this.adapterRegistry.get(id).hasConfiguration?.() || Boolean(resolveLocalAgentCommand(id, config.agents[id]?.command).command)));
   }
 
   invalidate(): void {
+    this.regular?.invalidate();
+    this.regular = undefined;
     this.cached = undefined;
     this.cachedAt = 0;
     this.inflight?.controller.abort();
     this.inflight = undefined;
   }
 
-  async probeAll(config: LocalAgentsConfig, options?: { forceRefresh?: boolean; dispatch?: LocalAgentId | 'auto'; signal?: AbortSignal }): Promise<LocalAgentStatus[]> {
+  async probeAll(config: LocalAgentsConfig, options?: { forceRefresh?: boolean; includeOpenCode?: boolean; dispatch?: LocalAgentId | 'auto'; signal?: AbortSignal }): Promise<LocalAgentStatus[]> {
     const signal = options?.signal;
     signal?.throwIfAborted();
     const key = this.key(config);
@@ -82,10 +87,16 @@ export class LocalAgentDiscovery {
       this.invalidate();
       this.cacheKey = key;
     }
+    if (localAgentEnabled(config, 'opencode') && this.adapterRegistry.ids().includes('opencode')) {
+      this.regular ??= new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry(
+        this.adapterRegistry.ids().filter(id => id !== 'opencode').map(id => this.adapterRegistry.get(id))),
+        probeFn: this.probeFn, ttlMs: this.ttlMs });
+      if (options?.includeOpenCode === false) return this.regular.probeAll(config, options);
+    }
     let run = this.inflight?.promise;
     if (!run) {
       const dispatch = options?.dispatch;
-      const retry = dispatch && !this.cached?.some(s => (config.agents[s.id]?.enabled ?? true) &&
+      const retry = dispatch && !this.cached?.some(s => localAgentEnabled(config, s.id) &&
         (dispatch === 'auto' || dispatch === s.id) && s.available && s.models.length > 0);
       if (!options?.forceRefresh && !retry && this.cached && Date.now() < this.cachedAt + this.ttlMs) {
         return this.applyEnabledFlags(this.cached, config);
@@ -93,15 +104,25 @@ export class LocalAgentDiscovery {
       // The bounded CLI probes belong to discovery, not to the first browser
       // or delegate waiting on them. Discard late results after a key change.
       const controller = new AbortController();
-      const flight = Promise.all(this.adapterRegistry.ids().map(async id => {
+      // Status/explicit requests and normal dispatch share the ordinary adapters' probes.
+      // An auto caller can finish while the OpenCode session is still initializing.
+      const ids = this.adapterRegistry.ids();
+      const { dispatch: target, ...shared } = options ?? {};
+      const regular = ids.length > 1 ? this.regular?.probeAll(config, { ...shared, signal: controller.signal,
+        ...(target && target !== 'opencode' && { dispatch: target }) }) : undefined;
+      const flight = Promise.all(ids.map(async id => {
+        if (regular && id !== 'opencode') return (await regular).find(s => s.id === id)!;
         const { manifest } = this.adapterRegistry.get(id);
+        if (id === 'opencode' && !localAgentEnabled(config, id)) return {
+          id, manifest, label: manifest.label, enabled: false, available: false, models: [], probedAt: Date.now(),
+        };
         try {
           const status = await this.probeFn(id, config, controller.signal);
           return { ...status, id, manifest, atlasProvider: manifest.atlasProvider };
         }
         catch {
           controller.signal.throwIfAborted();
-          return { id, manifest, label: manifest.label, enabled: (config.agents[id]?.enabled ?? true), available:false,
+          return { id, manifest, label: manifest.label, enabled: localAgentEnabled(config, id), available:false,
             models:[], probedAt:Date.now(), error:'CLI probe failed; readiness unconfirmed.' } satisfies LocalAgentStatus;
         }
       }))

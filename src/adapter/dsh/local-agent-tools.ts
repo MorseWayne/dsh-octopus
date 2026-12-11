@@ -16,7 +16,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
 import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
-import { IncompatibleEffortProfile } from '../../core/scenario-routing.ts';
+import { IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
@@ -43,7 +43,7 @@ import {
   createAgyAttemptTimer, type AgyAttemptTiming,
   isDelegatedApprovalPolicy,
   missingManifestCapability,
-  chooseAccount,
+  chooseAccount, localAgentEnabled, requestsOpenCode,
   type LocalAgentSelectionMode,
   routeSummary,
   formatLocalAgentLabel,
@@ -566,7 +566,8 @@ export class LocalAgentTools {
     let promptConfirmed = false;
     const timer = request.agent === 'agy' && request.accountId ? createAgyAttemptTimer() : undefined;
     try {
-      const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
+      const ownerSessionId = request.agent === 'opencode' ? this.tracker.get(runId, false)?.sessionId : undefined;
+      const execution = await this.runner({ ...request, ...(ownerSessionId && { runId, ownerSessionId }), approvalPolicy, inWorktree: worktree?.status === 'active',
         ...(timer ? { onAgyPhase: timer.mark } : {}),
         onEvent: event => {
           if (!collecting || request.signal.aborted || !this.tracker.isLiveTurn(runId, turn)) return;
@@ -614,6 +615,7 @@ export class LocalAgentTools {
     modelId: string,
     explicitFast?: boolean,
   ): { fastMode?: boolean; modelSupportsFastTier?: boolean } {
+    if (agentId === 'opencode' && explicitFast !== undefined) throw new PreparationRefused('OpenCode does not support fast mode.');
     if (agentId !== 'codex') return {};
     const fastMode = explicitFast !== undefined ? explicitFast : localCfg.agents.codex.fastMode;
     const catalogHasTiers = Boolean(chosenStatus?.models.some(m => Array.isArray(m.serviceTiers)));
@@ -637,6 +639,7 @@ export class LocalAgentTools {
     fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
     approvalPolicy?: DelegatedApprovalPolicy,
   ): Promise<T> {
+    if (executor === 'opencode' && explicitReadPaths?.length) throw new PreparationRefused('OpenCode does not support additional read paths.');
     const manifest = this.adapterRegistry.get(executor).manifest;
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, approvalPolicy === 'file-only');
     const shellAccess = readOnlyOps.includes('requiresShell');
@@ -799,10 +802,10 @@ export class LocalAgentTools {
       throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
     const routing = this.access.config();
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-    if (localCfg.agents[existing.agent]?.enabled === false) {
+    if (!localAgentEnabled(localCfg, existing.agent)) {
       throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
     }
-    const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal });
+    const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal, includeOpenCode: existing.agent === 'opencode' });
     const chosenStatus = statuses.find(s => s.id === existing.agent);
     if (!chosenStatus || (this.adapterRegistry.get(chosenStatus.id).requiresExecutable && !chosenStatus.command)) {
       throw new PreparationRefused(`Local agent ${formatLocalAgentLabel(existing.agent, existing.agentLabel)} has no executable path.`);
@@ -1022,7 +1025,7 @@ export class LocalAgentTools {
         if (options?.images?.length) {
           const routing = this.access.config();
           const cfg = effectiveLocalAgentsConfig(routing.localAgents);
-          const statuses = await this.discovery.probeAll(cfg, { signal: foreground ?? this.lifetime.signal });
+          const statuses = await this.discovery.probeAll(cfg, { includeOpenCode: run.agent === 'opencode', signal: foreground ?? this.lifetime.signal });
           if (!run.agent || !run.model) throw new PreparationRefused('Active model is unavailable for image input');
           selectLocalAgentTarget(cfg, statuses, {
             ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
@@ -1041,7 +1044,7 @@ export class LocalAgentTools {
         if (run.agent && run.agent !== 'agy') this.checkRequiredOperations(run.agent, boundary, approval, options?.constraints);
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
-          if (run.agent && cfg.agents[run.agent]?.enabled === false)
+          if (run.agent && !localAgentEnabled(cfg, run.agent))
             throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
           checkWriteBoundary(options?.constraints, 'worktree');
           if (run.agent === 'agy' && owner && this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
@@ -1100,6 +1103,10 @@ export class LocalAgentTools {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
 
+    if (existing.agent === 'opencode' && req.action === 'steer')
+      return { ok: false, status: 400, error: 'OpenCode does not support live steer. Use a follow-up turn.' };
+    if (existing.agent === 'opencode' && req.images?.length)
+      return { ok: false, status: 400, error: 'OpenCode does not support image attachments.' };
     if (req.action === 'remove') {
       if (!req.itemId) return { ok: false, status: 400, error: 'Missing queued item ID' };
       const removed = this.tracker.removeQueuedPrompt(runId, req.itemId);
@@ -1175,7 +1182,7 @@ export class LocalAgentTools {
       try {
         const routing = this.access.config();
         const cfg = effectiveLocalAgentsConfig(routing.localAgents);
-        const statuses = await this.discovery.probeAll(cfg, { signal: this.lifetime.signal });
+        const statuses = await this.discovery.probeAll(cfg, { includeOpenCode: existing.agent === 'opencode', signal: this.lifetime.signal });
         if (!existing.agent || !existing.model) throw new Error('Active model is unavailable');
         selectLocalAgentTarget(cfg, statuses, {
           ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
@@ -1246,11 +1253,11 @@ export class LocalAgentTools {
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
     if (req.approvalPolicy && req.approvalPolicy !== 'auto' && req.targetAgent !== 'agy')
       return { ok: false, status: 400, error: 'This approval policy requires AGY.' };
-    if (localCfg.agents[req.targetAgent]?.enabled === false) {
+    if (!localAgentEnabled(localCfg, req.targetAgent)) {
       return { ok: false, status: 409, error: `${formatLocalAgentLabel(req.targetAgent)} is disabled in settings` };
     }
     const fingerprint = routingConfigFingerprint(routing);
-    const statuses = await this.discovery.probeAll(localCfg, { signal: this.lifetime.signal });
+    const statuses = await this.discovery.probeAll(localCfg, { includeOpenCode: req.targetAgent === 'opencode', signal: this.lifetime.signal });
     return this.withWorktreeWrite(sourceRunId, async () => {
       try {
         const current = this.tracker.get(sourceRunId, false);
@@ -1497,6 +1504,8 @@ export class LocalAgentTools {
     const requestedAgent = args.agent ?? (agyOnly ? 'agy' : undefined);
     if (requestedAgent !== undefined && !this.adapterRegistry.ids().includes(requestedAgent))
       throw new PreparationRefused('Unknown adapter: ' + requestedAgent);
+    if (requestedAgent === 'opencode' && !localAgentEnabled(localCfg, requestedAgent))
+      throw new PreparationRefused('OpenCode is disabled in local agent settings.');
     const requestedModel = args.model?.trim();
     const requestedEffort = args.effort?.trim();
     const accountId = args.accountId;
@@ -1531,12 +1540,13 @@ export class LocalAgentTools {
       }
     };
     const prepare = async (runSignal: AbortSignal) => {
-      const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal, forceRefresh: args.refresh === true,
+      const includeOpenCode = requestsOpenCode(requestedAgent, scenarioRule(routing.scenarioRoutes, cat.id), requestedModel);
+      const statuses = await this.discovery.probeAll(localCfg, { includeOpenCode, signal: runSignal, forceRefresh: args.refresh === true,
         ...(localCfg.priority === 'local-first' ? { dispatch: requestedAgent ?? 'auto' as const } : {}) });
       runSignal.throwIfAborted();
       assertPolicy();
       if (localCfg.priority === 'local-first') {
-        const eligible = statuses.filter(s => s.enabled && (!requestedAgent || s.id === requestedAgent));
+        const eligible = statuses.filter(s => s.enabled && (s.id !== 'opencode' || includeOpenCode) && (!requestedAgent || s.id === requestedAgent));
         if (!eligible.some(s => s.available && s.models.length)) {
           const known = eligible.every(s => !!s.unavailableReason);
           const details = eligible.map(s => `${s.id}: ${s.unavailableReason ?? 'probe inconclusive'}`).join('; ') || 'disabled in settings';
@@ -2580,7 +2590,7 @@ export class LocalAgentTools {
     const active = new Set<LocalAgentId>(this.discovery.detectActiveAgents(localCfg));
     for (const rule of Object.values(config.scenarioRoutes ?? {})) {
       for (const endpoint of [rule?.primary, rule?.fallback]) {
-        if (endpoint?.channel === 'local' && (localCfg.agents[endpoint.agent]?.enabled ?? true)) {
+        if (endpoint?.channel === 'local' && localAgentEnabled(localCfg, endpoint.agent)) {
           active.add(endpoint.agent);
         }
       }
@@ -2837,7 +2847,7 @@ export class LocalAgentTools {
         approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY tool approval policy. Resume inherits the previous policy unless overridden.' },
         account_id: { type: 'string', description: 'Pin an exact advertised account.' },
         accountId: { type: 'string', description: 'Pin an exact advertised account for this turn.' },
-        agent: { type: 'string', enum: this.adapterRegistry.ids(), description: 'Optional explicit local agent. Omit to auto-select across ready enabled local agents.' },
+        agent: { type: 'string', enum: this.adapterRegistry.ids(), description: 'Optional explicit local agent. Omit to auto-select. Use OpenCode only when explicitly named by the user or a saved scenario.' },
         model: { type: 'string', description: 'Optional one-time model override explicitly requested by the user.' },
         effort: { type: 'string', description: 'Optional one-time reasoning effort override explicitly requested by the user.' },
         fast: { type: 'boolean', description: 'Optional one-time Codex Fast Mode override (true enables priority 2x speed tier when supported by the model; false forces standard speed).' },
@@ -2928,6 +2938,8 @@ export class LocalAgentTools {
           if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
           }
+          if (existing.agent === 'opencode' && (args.worktree || args.cwd !== undefined && resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd) !== existing.cwd))
+            throw new PreparationRefused('OpenCode resume requires the original read-only workspace.');
           const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(this.ctx, caller);
           const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd);
           const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd);

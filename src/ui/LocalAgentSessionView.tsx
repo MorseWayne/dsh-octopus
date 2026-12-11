@@ -2014,13 +2014,14 @@ export function LocalAgentSessionInner({
   const { draft, setDraft, sendDraft, pending, error: draftError } = useRunDraft(runId);
   const [steeringQueued, setSteeringQueued] = React.useState(false);
   const sending = pending === 'send';
+  const openCode = run?.agent === 'opencode';
   const steering = pending === 'steer' || steeringQueued;
   const sizeDraftInput = React.useCallback((node: HTMLTextAreaElement | null) => {
     if (!node) return;
     node.style.height = 'auto';
     if (draft) node.style.height = `${node.scrollHeight}px`;
   }, [draft]);
-  const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(sending || steering);
+  const { images, imageError, readingImages, addImages, onPaste, onDrop, clear: clearImages, remove: removeImage } = useImageAttachments(openCode || sending || steering);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
@@ -2606,7 +2607,7 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={steering}
+                    disabled={openCode || steering}
                     onClick={() => { void handleSteerNow(item.prompt, item.id, item.model, item.effort, item.images); }}
                   >
                     {t('localAgentsQueueSteer')}
@@ -2642,7 +2643,7 @@ export function LocalAgentSessionInner({
               onKeyDown={e => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  if (live) {
+                  if (live && !openCode) {
                     void handleSteerNow();
                   } else {
                     void handleSendFollowUp();
@@ -2655,7 +2656,7 @@ export function LocalAgentSessionInner({
             />
               <div className="dtr-sv-composer-controls">
                 <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={e => { void addImages(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
-                <button type="button" className="dtr-sv-btn" aria-label={t('localAgentsImageAdd')} title={t('localAgentsImageAdd')} disabled={readingImages || sending || steering} onClick={() => fileInputRef.current?.click()}>＋</button>
+                <button type="button" className="dtr-sv-btn" aria-label={t('localAgentsImageAdd')} title={t('localAgentsImageAdd')} disabled={openCode || readingImages || sending || steering} onClick={() => fileInputRef.current?.click()}>＋</button>
                 {currentAgentModels.length > 0 && <>
                 <OctopusSelect
                   variant="compact"
@@ -2719,7 +2720,7 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={sending || steering || readingImages || (!draft.trim() && !images.length)}
+                    disabled={openCode || sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSteerNow(); }}
                   >
                     {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}

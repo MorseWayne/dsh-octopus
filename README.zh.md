@@ -179,6 +179,10 @@ DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研
   <img src="docs/images/delegation-modes.svg" alt="三种委派模式对比：被动路由、专长优先、主助手统筹" width="100%" />
 </p>
 
+### OpenCode 只读执行器（可选）
+
+在 Octopus 的「本机 Agent」打开 **OpenCode** 并保存，刷新状态后可查看免密模型的完整 ID。首次启用、沙箱依赖、显式场景配置、后台调用示例和文件可见范围见 [OpenCode 使用说明](docs/opencode.zh.md)。
+
 ### 组合跑分看板与开放选路
 
 在**调度中心 → 场景路由**分别手动刷新两个官方源。Terminal-Bench 每次刷新先解析当前提交，再按该提交读取目录和文件，以正文的 `leaderboard` 识别 4-1-0；无法归属到代理或模型的提交会计入跳过数量。FrontierCode 按代理、模型和档位展示 132 道 main 任务的加权成绩。Terminal-Bench 的美元成本是整次评测总额，FrontierCode 的成本是每题均值。[Terminal-Bench 官方提交](https://github.com/harbor-framework/terminal-bench/tree/main/leaderboard/submissions) · [FrontierCode 官方数据](https://cognition.com/data/frontier-code-2.0/data.json)

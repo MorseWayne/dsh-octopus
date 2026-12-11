@@ -1,0 +1,51 @@
+import { constants } from 'node:fs';
+import { mkdir, open, opendir, readFile, writeFile, type FileHandle } from 'node:fs/promises';
+import { join } from 'node:path';
+
+const fdPath = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
+const mountId = async (handle: FileHandle) => {
+  const id = /^mnt_id:\s*(\d+)$/m.exec(await readFile('/proc/self/fdinfo/' + handle.fd, 'utf8'))?.[1];
+  if (!id) throw new Error('Cannot verify OpenCode workspace mount');
+  return id;
+};
+const rootFiles = /^(README(?:\.[a-zA-Z-]+)?\.md|LICENSE|package\.json|tsconfig\.json)$/;
+const sourceFile = /\.(?:[cm]?[jt]sx?|md|py|rs|go|java|css|html|c|cpp|h)$/i;
+
+// Copy through pinned Linux file descriptors. A path replacement, symlink, bind mount,
+// hard link or socket must never turn a workspace entry into access to a host resource.
+export async function projectWorkspace(root: FileHandle, dest: string, signal: AbortSignal) {
+  const sourceMount = await mountId(root);
+  let entries = 0;
+  let bytes = 0;
+  async function visit(dir: FileHandle, target: string, depth: number) {
+    for await (const entry of await opendir(fdPath(dir))) {
+      signal.throwIfAborted();
+      if (++entries > 30000 || depth > 32) throw new Error('OpenCode workspace exceeds projection limits');
+      if (entry.name.startsWith('.') || ['node_modules', 'AGENTS.md', 'CLAUDE.md'].includes(entry.name)) continue;
+      const directory = entry.isDirectory();
+      if (depth === 0 && !(directory ? ['src', 'docs', 'test', 'tests'].includes(entry.name) : rootFiles.test(entry.name))) continue;
+      if (!directory && (!entry.isFile() || (depth > 0 && !sourceFile.test(entry.name)))) continue;
+      // O_PATH pins even a racing special file without opening its device driver.
+      const pinned = await open(join(fdPath(dir), entry.name), 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW);
+      try {
+        const st = await pinned.stat();
+        if (await mountId(pinned) !== sourceMount) continue;
+        const out = join(target, entry.name);
+        if (directory && st.isDirectory()) {
+          await mkdir(out);
+          await visit(pinned, out, depth + 1);
+        } else if (!directory && st.isFile() && st.nlink === 1 && st.size <= 1024 * 1024) {
+          if ((bytes += st.size) > 32 * 1024 * 1024) throw new Error('OpenCode workspace exceeds 32 MiB');
+          const input = await open(fdPath(pinned), 'r');
+          try {
+            const data = Buffer.alloc(st.size);
+            const { bytesRead } = await input.read(data);
+            if (bytesRead !== st.size) throw new Error('OpenCode workspace changed during projection');
+            await writeFile(out, data, { flag: 'wx', mode: 0o400 });
+          } finally { await input.close(); }
+        }
+      } finally { await pinned.close(); }
+    }
+  }
+  await visit(root, dest, 0);
+}

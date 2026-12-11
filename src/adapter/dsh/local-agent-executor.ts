@@ -39,6 +39,8 @@ export interface LocalAgentBridgeBinding {
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
 export interface LocalAgentExecutionRequest {
+  runId?: string;
+  ownerSessionId?: string;
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
   agent: LocalAgentId;
@@ -96,7 +98,7 @@ export interface LocalAgentExecutionResult {
   continuationMode?: LocalAgentContinuationMode;
   resumedVia?: 'resume' | 'load';
   fastApplied?: boolean;
-  systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions';
+  systemDelivery?: 'meta_append' | 'prompt_prefix' | 'developer_instructions' | 'agents_md';
 }
 
 const MAX_STDERR_CHARS = 16 * 1024;

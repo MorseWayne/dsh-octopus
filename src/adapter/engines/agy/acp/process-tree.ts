@@ -74,7 +74,11 @@ function delegatedLeaf() {
  * kill alone cannot close the PID-reuse race. Cleanup is not a containment boundary.
  */
 export function spawnOwnedProcess(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv,
-  { useDelegation = true }: { useDelegation?: boolean } = {}) {
+  { useDelegation = true, pinnedFile }: { useDelegation?: boolean; pinnedFile?: number } = {}) {
+  // The delegated bootstrap owns descriptor 3. A non-delegated sandbox launcher may
+  // use that slot for a vetted inode instead of reopening a potentially replaced path.
+  if (pinnedFile !== undefined && (useDelegation || !Number.isSafeInteger(pinnedFile) || pinnedFile < 3))
+    throw new Error('Invalid pinned file descriptor for the sandbox launcher');
   const group = useDelegation ? delegatedLeaf() : undefined
   let child: ChildProcessWithoutNullStreams
   try {
@@ -84,7 +88,8 @@ export function spawnOwnedProcess(bin: string, args: string[], cwd: string, env:
     child = group ? spawn('/bin/sh', ['-c',
       `printf '0\\n' >&3 || printf 'ACP cgroup unavailable; process-group cleanup only\\n' >&2; exec 3>&-; exec "$@"`,
       'acp-launch', bin, ...args], { ...options, stdio: ['pipe', 'pipe', 'pipe', group.procs] }) as ChildProcessWithoutNullStreams
-      : spawn(bin, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
+      : pinnedFile === undefined ? spawn(bin, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
+        : spawn(bin, args, { ...options, stdio: ['pipe', 'pipe', 'pipe', pinnedFile] }) as ChildProcessWithoutNullStreams
   } catch (err) { group?.terminate(); throw err } finally { group?.releaseProcs() }
   const pid = child.pid
   const start = pid && process.platform === 'linux' ? leaderStart(pid) : undefined

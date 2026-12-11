@@ -156,6 +156,16 @@ export interface LocalAgentStatusResponse {
   fresh?: boolean;
 }
 
+export function localAgentEnabled(config: LocalAgentsConfig, id: string): boolean {
+  return config.agents[id]?.enabled ?? (id !== 'opencode');
+}
+
+/** OpenCode must be named by the caller or by an effective scenario endpoint. */
+export function requestsOpenCode(agent?: string, rule?: ScenarioRouteRule, model?: string) {
+  if (agent) return agent === 'opencode';
+  return [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === 'opencode' && (!model || e.model === model));
+}
+
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
   const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
   return JSON.stringify([...LOCAL_AGENT_IDS.map(id => [config.agents[id].enabled, config.agents[id].command ?? '']),
@@ -349,6 +359,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
       const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
       if (Object.hasOwn(entry, 'fastMode')) {
         if (typeof entry.fastMode !== 'boolean') fail(`${entryPath}.fastMode`, 'must be a boolean');
+        if (id === 'opencode') fail(entryPath + '.fastMode', 'OpenCode does not support fast mode');
         parsed.fastMode = entry.fastMode;
       }
       if (Object.hasOwn(entry, 'command') && entry.command !== undefined) {
@@ -939,6 +950,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   request: LocalAgentSelectionRequest): LocalAgentSelectionResult[] {
   const { category, requestedModel, requestedEffort, constraints } = request;
   const rule = scenarioRule(request.scenarioRoutes, category);
+  statuses = statuses.filter(s => s.id !== 'opencode' || (localAgentEnabled(config, s.id) && requestsOpenCode(request.agent, rule, requestedModel)));
   const excluded: Exclusion[] = [];
   const options: LocalOption[] = [];
   const add = (endpoint: RouteEndpoint | undefined, mode: LocalAgentSelectionMode, lock?: string) => {
@@ -948,7 +960,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   add(rule?.fallback, 'scenario-fallback', rule?.effort);
   if (!rule?.primary && !rule?.fallback) {
     for (const scope of [category, '*']) {
-      for (const row of config.exceptions.filter(e => e.scope === scope)) {
+      for (const row of config.exceptions.filter(e => e.scope === scope && (e.agent !== 'opencode' || request.agent === e.agent))) {
         add({ channel: 'local', agent: row.agent, model: row.model }, scope === '*' ? 'exception-agent' : 'exception-category', rule?.effort ?? row.effort);
       }
     }
@@ -956,7 +968,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   const hasChain = !!(rule?.primary || rule?.fallback);
   // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
   if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
-    const defaults = statuses.flatMap(status => status.models.map(model => ({
+    const defaults = statuses.filter(s => s.id !== 'opencode' || request.agent === s.id).flatMap(status => status.models.map(model => ({
       endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
     }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
       || Number(b.isDefault) - Number(a.isDefault));
@@ -981,6 +993,9 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       reject('unavailable', agent + ' is unavailable or signed out.'); continue;
     }
     if (!status.enabled || config.agents[agent]?.enabled === false) { reject('disabled', agent + ' is disabled.'); continue; }
+    if (agent === 'opencode' && (request.writeBoundary ?? constraints?.writeMode ?? 'read-only') !== 'read-only') {
+      reject('missing-capability', 'OpenCode requires read-only execution'); continue;
+    }
     const match = findModelInAgent(status, endpoint.model);
     if (!match) { reject('model-mismatch', agent + ' does not advertise ' + endpoint.model); continue; }
     const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;

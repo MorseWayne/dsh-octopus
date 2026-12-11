@@ -117,6 +117,7 @@ Check status or simulate routes without leaving your conversation:
 ### 3. Seamless Main-Session Delegation Tools
 Your lead assistant calls these automatically based on your delegation mode:
 - **`local_agent_delegate`**: Selects the best local agent (Codex / AGY), model, effort, and account; keeps discovery/reviews read-only, isolates code edits in Git worktrees, and supports lossless continuation via `resume_run_id`.
+- **OpenCode 2.5.1 (opt-in, Linux x86-64)**: Enable it under local agents, then explicitly select `agent: "opencode"` for a read-only text task. It reads a limited source snapshot, not your entire checkout. It does not join automatic routing or receive host MCP tools. See the [setup and scope guide (中文)](docs/opencode.zh.md).
 - Team leads use `octopus_delegate`, `octopus_status`, and `octopus_cancel` to start, inspect, and cancel routed team tasks.
 - **`smart_subagent`**: Evidence-backed model selection for DSH native subagents and Agent Teams, with optional independent review.
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**: Inspect live catalogs/quotas, read retained turn outputs, or stop background runs.

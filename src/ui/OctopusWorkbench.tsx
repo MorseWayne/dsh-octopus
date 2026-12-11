@@ -164,7 +164,7 @@ function TaskForm({
   const [agent, setAgent] = React.useState('');
   const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
-  const attachments = useImageAttachments(busy);
+  const attachments = useImageAttachments(busy || agent === 'opencode');
   const imagePicker = React.useRef<HTMLInputElement>(null);
   const [error, setError] = React.useState('');
   const [selection, setSelection] = React.useState<LocalAgentPreviewSelection>();
@@ -288,7 +288,7 @@ function TaskForm({
             {attachments.images.length > 0 && <ImageStrip images={attachments.images} t={t} onRemove={attachments.remove} />}
             {attachments.imageError && <span role="alert">{t('localAgentsImageInvalid')}</span>}
             <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void attachments.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
-            <button type="button" disabled={busy || attachments.readingImages} onClick={() => imagePicker.current?.click()}>{t('localAgentsImageAdd')}</button>
+            <button type="button" disabled={busy || agent === 'opencode' || attachments.readingImages} onClick={() => imagePicker.current?.click()}>{t('localAgentsImageAdd')}</button>
           </div>
         )}
         <label>

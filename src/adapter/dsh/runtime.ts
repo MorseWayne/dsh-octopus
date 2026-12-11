@@ -4,6 +4,7 @@ import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-mi
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
+import { createOpenCodeAdapter } from '../agents/opencode-adapter.ts';
 import { createCodexAdapter } from '../agents/codex-adapter.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 /**
@@ -152,7 +153,7 @@ export class TeamRouter {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
-      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([createCodexAdapter(), createEmbeddedAgyAdapter(this.agyEngine)]),
+      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([createCodexAdapter(), createEmbeddedAgyAdapter(this.agyEngine), createOpenCodeAdapter(stateDir)]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
       policy: configuration.localAgentExecution,
@@ -417,7 +418,7 @@ export class TeamRouter {
   }
   private localPromptContext(config: ReturnType<typeof readRoutingConfig>): LocalAgentsPromptContext | undefined {
     if (config.reviewed) return undefined;
-    const readyAgents = this.localAgents.activeAgents();
+    const readyAgents = this.localAgents.activeAgents().filter(id => id !== 'opencode');
     if (readyAgents.length === 0) return undefined;
     const localCfg = effectiveLocalAgentsConfig(config.localAgents);
     return {
@@ -481,7 +482,7 @@ export class TeamRouter {
           let config: ReturnType<typeof readRoutingConfig>;
           try { config = readRoutingConfig(this.configuration); } catch { return ''; }
           if (!config.behavior.guidance || config.reviewed) return '';
-          const ready = this.localAgents.activeAgents();
+          const ready = this.localAgents.activeAgents().filter(id => id !== 'opencode');
           const localCfg = effectiveLocalAgentsConfig(config.localAgents);
           const unifiedInPolicy = localCfg.priority === 'local-first'
             && ready.length > 0
