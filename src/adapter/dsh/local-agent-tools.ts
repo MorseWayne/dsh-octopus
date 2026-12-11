@@ -1,3 +1,4 @@
+import { defaultCheckBudgetSeconds, defaultScriptSeconds, type CheckRunner, type BaselineCache } from './final-code-checks.ts';
 import { BenchmarkStore } from './benchmark-store.ts';
 import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
 import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
@@ -99,7 +100,7 @@ import {
   type WorktreeMergeOptions,
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
-import { decideSmartMerge, smartMergeBatch, type MergeHost } from './smart-merge.ts';
+import { needsPolicyReview, decideSmartMerge, smartMergeBatch, type MergeHost } from './smart-merge.ts';
 import { resolveConflictText } from './resolve-conflict-text.ts';
 import { proposeConflictText } from './reviewed-dispatch.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
@@ -449,6 +450,7 @@ export class LocalAgentTools {
     access: LocalAgentAccess,
     dependencies?: AdapterOptions & {
       stateDir?: string;
+      checkScript?: CheckRunner | undefined;
       discovery?: LocalAgentDiscovery;
       runner?: LocalAgentRunner;
       tracker?: LocalAgentRunTracker;
@@ -456,6 +458,7 @@ export class LocalAgentTools {
       coverage?: ReviewedCoverage;
     },
   ) {
+    this.checkScript = dependencies?.checkScript;
     this.ctx = ctx;
     this.access = access;
     this.benchmarks = dependencies?.stateDir ? new BenchmarkStore(dependencies.stateDir) : undefined;
@@ -994,17 +997,18 @@ export class LocalAgentTools {
   private worktreeCreateOptions(config: LocalAgentsConfig) {
     return {
       ...(this.worktreeBaseDir ? { worktreeBaseDir: this.worktreeBaseDir } : {}),
+      worktreeSyncUncommitted: config.worktreeSyncUncommitted === true,
       ...(config.worktreeSharedDirs !== undefined ? { sharedDirs: config.worktreeSharedDirs } : {}),
       ...(config.worktreeSetupCommand ? { setupCommand: config.worktreeSetupCommand } : {}),
     };
   }
 
   private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options?: LocalAgentResumeOptions,
-    launch: { callId?: string; notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string } = {}) {
+    launch: { callId?: string; notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string; repair?: NonNullable<LocalAgentWorktreeInfo['agentMerge']> } = {}) {
     const { foreground, evidence, queuedItemId } = launch;
     // Cleanup and resume must agree on which checkout is active. Release the
     // repository lock as soon as the driver owns the turn, before awaiting it.
-    return this.withWorktreeWrite(runId, async () => {
+    const start = async () => {
       const run = this.tracker.get(runId, false);
       if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
       if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Run is currently active' };
@@ -1065,7 +1069,7 @@ export class LocalAgentTools {
         const refs = options?.images?.length ? this.tracker.storeImages(runId, options.images) : [];
         const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, run.agent !== 'codex') : undefined;
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
-          requireTaskReport: options?.requireTaskReport || (run.agent === 'agy' && !run.readOnly) });
+          ...(launch.repair && { resolution: launch.repair }), requireTaskReport: options?.requireTaskReport || (run.agent === 'agy' && !run.readOnly) });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
@@ -1077,7 +1081,8 @@ export class LocalAgentTools {
         if (recreated) await discardLocalAgentWorktree(recreated);
         return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
       }
-    });
+    };
+    return launch.repair ? start() : this.withWorktreeWrite(runId, start);
   }
 
   /** Resume an existing run asynchronously (used by the interactive right-sidebar UI composer). */
@@ -1732,6 +1737,7 @@ export class LocalAgentTools {
           this.tracker.updateMeta(runId, { cwd: effectiveCwd, worktree: worktreeInfo, readOnly: false });
           const setupParts: string[] = [];
           const synced = worktreeInfo.syncedDirtyFiles ?? 0;
+          if (worktreeInfo.omittedDirtyFiles) setupParts.push(`started from HEAD, omitted ${worktreeInfo.omittedDirtyFiles} uncommitted files`);
           if (synced > 0) setupParts.push(`synced ${synced} uncommitted file${synced === 1 ? '' : 's'}`);
           if (worktreeInfo.setup?.linked.length) setupParts.push(`linked: ${worktreeInfo.setup.linked.join(', ')}`);
           if (worktreeInfo.setup?.copied.length) setupParts.push(`copied: ${worktreeInfo.setup.copied.join(', ')}`);
@@ -2286,6 +2292,20 @@ export class LocalAgentTools {
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
     if (this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
+    for (const run of this.tracker.list()) {
+      const receipt = run.worktree?.agentMerge;
+      if (!receipt || !run.sessionId || isLocalAgentRunLive(run.phase)) continue;
+      if (run.worktree?.status === 'merged' && receipt.stage === 'syncing_checkout' &&
+          receipt.decisionToken && receipt.batchId) {
+        const request = { runId: run.runId, sessionId: run.sessionId, turn: receipt.turn, batchId: receipt.batchId,
+          decisionToken: receipt.decisionToken, action: 'revert' as const };
+        await this.withWorktreeWrite(run.runId, () => decideSmartMerge(this.mergeHost(), request));
+      } else if (run.worktree?.status === 'active' && (receipt.stage === 'syncing_checkout' ||
+          ((receipt.retryWhenIdle || (receipt.stage === 'merging' && receipt.plannedCommit) || needsPolicyReview(receipt)) &&
+           (!receipt.automatic || this.access.config().localAgents?.worktreeAutoAgentMerge)))) {
+        await this.smartMerge(run.sessionId, [run], receipt.automatic === true);
+      }
+    }
     const result = await this.reconcileWorktrees({ autoClean: true }, true);
     if (!result.ok || this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
     const cleaned = [...result.cleaned];
@@ -2352,7 +2372,7 @@ export class LocalAgentTools {
     return !this.lifetime.signal.aborted && this.access.config().localAgents?.worktreeCleanupAfterMerge === true;
   }
 
-  private readonly autoMerges = new Map<string, { runs: Map<string, LocalAgentRunSnapshot>; deadline: number; timer: ReturnType<typeof setTimeout> }>();
+  private readonly autoMerges = new Map<string, { runs: Map<string, LocalAgentRunSnapshot>; timer: ReturnType<typeof setTimeout> }>();
 
   private collectSmartMerge(sessionId: string, run?: LocalAgentRunSnapshot) {
     if (this.lifetime.signal.aborted) return;
@@ -2361,10 +2381,6 @@ export class LocalAgentTools {
     if (previous) clearTimeout(previous.timer);
     const runs = previous?.runs ?? new Map<string, LocalAgentRunSnapshot>();
     if (run) runs.set(run.runId, run);
-    // Parallel workers rarely finish in the same event-loop tick. Collect a
-    // wave until its last worker settles, but don't wait forever for a slow one.
-    const deadline = previous?.deadline ?? Date.now() + 30_000;
-    const hasSibling = this.tracker.list(sessionId).some(r => isLocalAgentRunLive(r.phase) && !r.readOnly && r.worktree?.status === 'active');
     const timer = setTimeout(() => {
       this.autoMerges.delete(sessionId);
       if (this.lifetime.signal.aborted) return;
@@ -2373,36 +2389,57 @@ export class LocalAgentTools {
         return;
       }
       void this.smartMerge(sessionId, [...runs.values()]).catch(err => this.ctx.logger.warn(String(err)));
-    }, Math.max(0, Math.min(hasSibling ? 30_000 : 150, deadline - Date.now())));
+    }, 0);
     timer.unref();
-    this.autoMerges.set(sessionId, { runs, deadline, timer });
+    this.autoMerges.set(sessionId, { runs, timer });
   }
 
-  private smartMerge(sessionId: string, completions?: LocalAgentRunSnapshot[]) {
-    const runs = completions ?? this.tracker.list(sessionId).filter(run =>
-      run.sessionId === sessionId && !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active');
+  private smartMerge(sessionId: string, completions?: LocalAgentRunSnapshot[], automatic = !!completions) {
+    const runs = (completions ?? this.tracker.list(sessionId)).filter(run => {
+      const receipt = run.worktree?.agentMerge;
+      if (run.worktree?.acknowledgedWithoutProof || (receipt?.turn === (run.turns ?? 1) && receipt?.stage === 'complete' &&
+          (receipt.outcome === 'acknowledged' || receipt.outcome === 'ai_covered' || receipt.status === 'merged'))) return false;
+      // A skipped item is deferred, not merged. It stays in history but may
+      // not silently join subsequent batches for the same unchanged turn.
+      const deferred = receipt?.turn === (run.turns ?? 1) && receipt?.outcome === 'skipped' && receipt.stage === 'complete';
+      return run.sessionId === sessionId && !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active' && !deferred;
+    });
     const keys = new Set(runs.map(run => run.worktree!.repoRoot));
     keys.add('session:' + sessionId);
-    return this.withWorktreeWrites(keys, () => smartMergeBatch(this.mergeHost(!!completions), sessionId, runs));
+    return this.withWorktreeWrites(keys, () => smartMergeBatch(this.mergeHost(automatic), sessionId, runs));
   }
+
+  private readonly checkBaselines: BaselineCache = new Map();
+  private readonly checkScript: CheckRunner | undefined;
 
   private mergeHost(automatic = false): MergeHost {
     return {
-      ctx: this.ctx, tracker: this.tracker, baseDir: this.worktreeBaseDir, signal: this.lifetime.signal,
+      automatic, ctx: this.ctx, tracker: this.tracker, baseDir: this.worktreeBaseDir, signal: this.lifetime.signal,
       isRoot: owner => this.access.root(owner),
       allowed: id => !this.pendingSteers.has(id) && (!automatic || !!this.access.config().localAgents?.worktreeAutoAgentMerge),
-      cleanup: () => this.cleanupAfterMerge(),
+      finalChecks: { cache: this.checkBaselines, ...(this.checkScript && { run: this.checkScript }),
+        budgetSeconds: this.access.config().localAgents?.worktreeCheckBudgetSeconds ?? defaultCheckBudgetSeconds,
+        timeoutSeconds: this.access.config().localAgents?.worktreeCheckTimeoutSeconds ?? defaultScriptSeconds },
+      maxRepairs: () => this.access.config().localAgents?.worktreeMergeRepairRounds ?? 2,
+      repair: async (run, owner, prompt, receipt) => {
+        if (!run.threadId || effectiveLocalAgentWritePolicy(effectiveLocalAgentsConfig(this.access.config().localAgents)) === 'read-only')
+          throw new Error('original_session_repair_unavailable');
+        const started = await this.startResumedTurn(run.runId, owner, prompt, { requireTaskReport: true },
+          { repair: receipt, foreground: this.lifetime.signal });
+        if (!started.ok) throw new Error(started.error);
+        await started.done;
+      },
       assertReviewer: provider => {
         if (!this.coverage) throw new Error('owner_model_unavailable');
         this.coverage.assertReviewer(provider);
       },
-      resolver: (run, owner) => this.conflictResolver(run, owner),
+      resolver: (run, owner, fragmentOnly) => this.conflictResolver(run, owner, fragmentOnly),
     };
   }
 
-  private conflictResolver(run: LocalAgentRunSnapshot, owner: Agent): ReturnType<MergeHost['resolver']> {
+  private conflictResolver(run: LocalAgentRunSnapshot, owner: Agent, fragmentOnly: boolean): ReturnType<MergeHost['resolver']> {
     const { runId, accountId, cliModel, sessionId } = run;
-    if (run.agent !== 'agy' || !accountId || !cliModel) {
+    if (fragmentOnly || run.agent !== 'agy' || !accountId || !cliModel) {
       // No new CLI/shell is launched for this path. The owner model may propose
       // only replacements for pre-authorized conflict fragments in a private copy.
       const target = owner.model.current();
@@ -2723,7 +2760,7 @@ export class LocalAgentTools {
             const fresh = this.tracker.get(runId, false);
             if (!exec.agent || !fresh?.worktree || fresh.sessionId !== String(exec.agent.id) || !this.access.root(exec.agent) ||
                 fresh.turns !== run.turns || isLocalAgentRunLive(fresh.phase)) throw new PreparationRefused('Run changed');
-            if (fresh.worktree.status === 'merged') return toJsonResult({ ok: true, runId, action, alreadyMerged: true, ...(fresh.worktree.acknowledgedWithoutProof && { verified: false }), worktree: fresh.worktree });
+            if (fresh.worktree.status === 'merged') return toJsonResult({ ok: true, runId, action, alreadyMerged: true, ...((fresh.worktree.acknowledgedWithoutProof || fresh.worktree.agentMerge?.outcome === 'ai_covered') && { verified: false }), worktree: fresh.worktree });
             if (fresh.worktree.status !== 'active') throw new PreparationRefused('Worktree is closed');
             const outcome = await reconcileLocalAgentWorktree(fresh.worktree);
             if (outcome.state !== 'merged_external' || !outcome.branchMerged) {

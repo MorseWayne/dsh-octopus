@@ -16,8 +16,12 @@ import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } fr
 import { AgyAcpSettingsSection } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
-import { hasPendingWorktree } from './LocalAgentWorktreeDock.tsx';
-import { formatWorktreeAgentMergeSummary } from './worktree-agent-merge.ts';
+import {
+  formatWorktreeAgentMergeSummary,
+  getSessionSmartMergeVersion,
+  isRunPendingMerge,
+  subscribeSessionSmartMerge,
+} from './worktree-agent-merge.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
 import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
@@ -569,8 +573,9 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
   const clearFullDiffFocus = React.useCallback(() => {
     setFullDiffFocusFile(null);
   }, []);
-  const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(hasPendingWorktree).length };
-  const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : hasPendingWorktree(r)));
+  React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
+  const counts = { all: list.runs.length, live: list.runs.filter(r => isLocalAgentRunLive(r.phase)).length, changes: list.runs.filter(r => isRunPendingMerge(r)).length };
+  const filteredRuns = list.runs.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : isRunPendingMerge(r)));
   const options = { locale: t('language'), unreadIds: unread.unreadIds };
   const allGroups = groupWorkbenchRuns(list.runs, sessionsById, options);
   const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
@@ -665,7 +670,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
               return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
                 <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
                   <span className="oct-run-dot" data-state={runDotState(run.phase, run.receipt)} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.description}</span>
-                  <span className="oct-run-rest">{run.worktree?.status === 'active' && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} title={agentMergeSummary?.badge} aria-label={agentMergeSummary?.badge}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
+                  <span className="oct-run-rest">{(isLocalAgentRunLive(run.phase) ? run.worktree?.status === 'active' : isRunPendingMerge(run)) && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} title={agentMergeSummary?.badge} aria-label={agentMergeSummary?.badge}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
                 </button>
                 <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>
               </div>;

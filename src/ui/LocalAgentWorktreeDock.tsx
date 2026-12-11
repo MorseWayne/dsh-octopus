@@ -6,7 +6,7 @@ import {
   observeLocalAgentRunsList, openLocalAgentRunInSidebar, reconcileWorktrees,
 } from './local-agent-runs-client.ts';
 import {
-  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
+  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeHistory, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
   useSessionSmartMergeController, type PendingWorktreeRun,
 } from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -241,16 +241,13 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
     () => rawRuns.filter(run => run.sessionId === sessionId),
     [rawRuns, sessionId],
   );
-  const pending = React.useMemo(
-    () => runs.filter((run): run is PendingRun => hasPendingWorktree(run)),
-    [runs],
-  );
-  const smartMerge = useSessionSmartMergeController(sessionId, runs, t);
+  const smartMerge = useSessionSmartMergeController(sessionId, runs, t, { variant: 'dock' });
+  const pending = smartMerge.pendingRuns;
   const [expanded, setExpanded] = React.useState(defaultExpanded);
   const [busy, setBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error: boolean }>();
   if (!pending.length) {
-    if (smartMerge.showButton || smartMerge.showWorkflow) {
+    if (smartMerge.showButton || smartMerge.showWorkflow || smartMerge.historyOpen) {
       return <section className="wt-dock-shell" aria-label={t('wtWorktrees')}>
         <style>{worktreeActionStyles}</style>
         {(smartMerge.showButton || feedback) && <div className="wt-dock">
@@ -262,6 +259,7 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
           {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
         </div>}
         <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
+        <SessionSmartMergeHistory controller={smartMerge} t={t} variant="dock"/>
       </section>;
     }
     return feedback ? <div role="status">{feedback.text}</div> : null;
@@ -329,5 +327,6 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
       {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
     </div>
     <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
+    <SessionSmartMergeHistory controller={smartMerge} t={t} variant="dock"/>
   </section>;
 }

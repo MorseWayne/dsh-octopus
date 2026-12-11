@@ -12,13 +12,20 @@ import {
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
-import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import { WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import {
   SessionSmartMergeButton,
+  SessionSmartMergeHistory,
+  SessionSmartMergeHistoryButton,
   SessionSmartMergeWorkflow,
   useSessionSmartMergeController,
 } from './SessionSmartMergeControls.tsx';
-import { hasVisibleSessionSmartMergeState, subscribeSessionSmartMerge } from './worktree-agent-merge.ts';
+import {
+  getSessionSmartMergeVersion,
+  hasVisibleSessionSmartMergeState,
+  isRunPendingMerge,
+  subscribeSessionSmartMerge,
+} from './worktree-agent-merge.ts';
 import type { Translate } from './settings-copy.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 
@@ -316,11 +323,12 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
     });
   }, [runs]);
 
-  const hasSmartMergeState = React.useSyncExternalStore(
+  React.useSyncExternalStore(
     subscribeSessionSmartMerge,
-    () => hasVisibleSessionSmartMergeState(sessionId),
-    () => hasVisibleSessionSmartMergeState(sessionId),
+    getSessionSmartMergeVersion,
+    getSessionSmartMergeVersion,
   );
+  const hasSmartMergeState = hasVisibleSessionSmartMergeState(sessionId);
   if (runs.length === 0) {
     if (!sessionId || !hasSmartMergeState) return null;
     return (
@@ -367,6 +375,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         const tooltip = buildRowTooltip(run, duration, t);
         const stopping = stoppingIds[run.runId] === (run.turns ?? 1);
         const unread = unreadIds.has(run.runId);
+        const pendingWorktree = isRunPendingMerge(run);
 
         return (
           <div key={run.runId}>
@@ -385,7 +394,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
                 {unread && (
                   <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
                 )}
-                {run.worktree?.status === 'active' && (
+                {(live ? run.worktree?.status === 'active' : pendingWorktree) && run.worktree && (
                   <span className="dtr-la-wt-tag" title={run.worktree.branch}>wt</span>
                 )}
                 <span className="dtr-la-dur">{duration}</span>
@@ -406,7 +415,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
                 </button>
               )}
             </div>
-            {hasPendingWorktree(run) && <div className="dtr-la-wt-subrow">
+            {pendingWorktree && <div className="dtr-la-wt-subrow">
               <WorktreeActions run={run} t={t} mergeLabel="wtMergeShort" onView={() => openRun(run)} />
             </div>}
           </div>
@@ -453,7 +462,7 @@ function formatProgressText(
   }
   const parts: string[] = [];
   if (includePending) {
-    const pending = runs.filter(hasPendingWorktree).length;
+    const pending = runs.filter(run => isRunPendingMerge(run)).length;
     if (pending) parts.push(t('wtPendingCount', { count: pending }));
   }
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
@@ -467,6 +476,7 @@ function formatProgressText(
 
 export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
   const { runs: rawRuns } = useLocalAgentRuns(sessionId);
+  React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
   const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
   const { unreadIds } = useLocalAgentUnread();
   const text = formatProgressText(runs, unreadIds, t, true);
@@ -501,15 +511,17 @@ export function LocalAgentSessionPanelActions({ t, sessionId, dismissOverlay }: 
     scopedSessionId,
     rawRuns,
     t,
-    canInspect ? { onInspectRun } : undefined,
+    { variant: 'sidebar', ...(canInspect ? { onInspectRun } : {}) },
   );
 
-  if (!controller.showButton && !controller.showWorkflow) return null;
+  if (!controller.showButton && !controller.showWorkflow && controller.history.length === 0 && !controller.historyOpen) return null;
 
   return (
     <div className="dtr-la-header-actions" data-session-smart-merge="">
       <SessionSmartMergeButton controller={controller} t={t} />
+      <SessionSmartMergeHistoryButton controller={controller} t={t} />
       <SessionSmartMergeWorkflow controller={controller} t={t} variant="sidebar" />
+      <SessionSmartMergeHistory controller={controller} t={t} variant="sidebar" />
     </div>
   );
 }

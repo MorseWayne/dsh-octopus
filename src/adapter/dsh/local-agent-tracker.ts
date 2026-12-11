@@ -488,8 +488,10 @@ export class LocalAgentRunTracker {
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
-        if (snapshot.worktree?.agentMerge?.status === 'processing') {
-          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', reason: 'review_interrupted',
+        if (snapshot.worktree?.agentMerge?.status === 'processing' && snapshot.worktree.agentMerge.stage !== 'syncing_checkout' &&
+            !(snapshot.worktree.agentMerge.stage === 'merging' && snapshot.worktree.agentMerge.plannedCommit)) {
+          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', actor: 'host', reason: 'review_interrupted',
+            suggestedAction: 'Inspect the target and retained checkout before starting a new review.',
             ...(snapshot.worktree.agentMerge.stage && { stage: 'awaiting_decision', outcome: 'blocked', decisionToken: randomUUID() }) };
           this.dirty.add(item.runId);
         }
@@ -1683,7 +1685,7 @@ export function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflic
 export function localAgentSmartMergeDecisionRoute(actions: LocalAgentRouteActions) {
   const id = z.string().min(1).max(256).refine(s => s === s.trim());
   const schema = z.strictObject({ sessionId: id, runId: id, batchId: id, decisionToken: id,
-    turn: z.number().int().positive(), action: z.enum(['resolve', 'acknowledge', 'skip']) });
+    turn: z.number().int().positive(), action: z.enum(['resolve', 'acknowledge', 'skip', 'revert', 'restore_backups']) });
   return {
     path: '/' + LOCAL_AGENT_SMART_MERGE_PATH + '/decision',
     methods: ['POST'] as const, requestBody: 'buffered' as const, auth: 'required' as const,

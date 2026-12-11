@@ -1,0 +1,180 @@
+import { spawn } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import type { FinalCheck } from '../../core/local-agent-runs.ts';
+
+const order = ['typecheck', 'build', 'test'];
+export const defaultScriptSeconds = 600;
+export const defaultCheckBudgetSeconds = 3600;
+
+export function finalScripts(path: string) {
+  const manifest = join(path, 'package.json');
+  const stat = lstatSync(manifest, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile() || stat.size > 1_048_576) throw new Error('invalid_project_manifest');
+  const scripts = JSON.parse(readFileSync(manifest, 'utf8')).scripts;
+  return order.filter(name => typeof scripts?.[name] === 'string');
+}
+
+// Snapshot the mount plan once for the whole checkout. A bind destination may
+// remain as an empty directory after bwrap exits.
+export function finalSandboxArgs(checkout: string, repo: string) {
+  const runtime = dirname(dirname(realpathSync(process.execPath)));
+  const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
+    '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp',
+    '--ro-bind', '/usr', '/usr'];
+  for (const path of ['/bin', '/lib', '/lib64']) if (existsSync(path)) args.push('--ro-bind', path, path);
+  args.push('--ro-bind', runtime, '/runtime', '--bind', checkout, '/project', '--ro-bind', '/dev/null', '/project/.git');
+  const dependencies = join(repo, 'node_modules');
+  const local = join(checkout, 'node_modules');
+  const stat = lstatSync(local, { throwIfNoEntry: false });
+  if ((!stat || (stat.isDirectory() && !readdirSync(local).length)) &&
+      lstatSync(dependencies, { throwIfNoEntry: false })?.isDirectory())
+    args.push('--ro-bind', dependencies, '/project/node_modules');
+  return [...args, '--setenv', 'PATH', '/runtime/bin:/usr/bin:/bin', '--setenv', 'HOME', '/tmp',
+    '--setenv', 'TMPDIR', '/tmp', '--setenv', 'CI', 'true', '--chdir', '/project'];
+}
+
+export type ScriptResult = {
+  status: 'passed' | 'failed' | 'sandbox_unavailable' | 'timeout' | 'budget_exhausted';
+  output: string;
+  failures?: string[];
+};
+type TimedResult = ScriptResult & { durationMs: number };
+export type CheckRunner = (checkout: string, args: string[], script: string, signal: AbortSignal, timeoutMs: number) => Promise<ScriptResult>;
+
+export function failedTestName(raw: string) {
+  const line = stripVTControlCharacters(raw).trim();
+  if (/^not ok\b/.test(line)) {
+    const name = line.slice(6).trim().replace(/^\d+(?:\s+|$)/, '').replace(/^-\s*/, '');
+    if (name && !/^#/.test(name) && !/\s+#\s*(?:TODO|SKIP)\b/i.test(name)) return name.replace(/\s+#\s*time=.*$/, '').trim();
+  }
+  const name = /^[✖×]\s+(.+)/.exec(line)?.[1];
+  if (name && name !== 'failing tests:') return name.replace(/\s+\([\d.]+\s*(?:ms|s)\)$/, '').trim();
+}
+
+// Collect test identities throughout the stream, while retaining only a bounded
+// output tail. A verbose passing build must not fail because a buffer filled.
+export const runFinalScript: CheckRunner = async (_checkout, args, script, signal, timeoutMs) => {
+  signal.throwIfAborted();
+  const marker = 'octopus-check-started';
+  const child = spawn('/usr/bin/bwrap', [...args, '--', '/bin/sh', '-c',
+    'command -v node >/dev/null && command -v npm >/dev/null || { echo "Missing Node or npm in sandbox" >&2; exit 127; }; echo octopus-check-started >&2; exec npm run "$1"', 'check', script],
+    { env: {}, signal, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', started = false, timedOut = false, complete = true;
+  const names = new Set<string>();
+  function observe(line: string) {
+    if (line.trim() === marker) started = true;
+    const name = failedTestName(line);
+    if (name && name.length <= 512 && names.size < 1024) names.add(name);
+    else if (name) complete = false;
+  }
+  for (const stream of [child.stdout, child.stderr]) {
+    let pending = '';
+    stream.setEncoding('utf8').on('data', (chunk: string) => {
+      output = (output + chunk).slice(-2000);
+      const lines = (pending + chunk).split('\n');
+      pending = lines.pop()!.slice(-16_384);
+      for (const line of lines) observe(line);
+    }).on('end', () => observe(pending));
+  }
+  const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    signal.throwIfAborted();
+    output = stripVTControlCharacters(output).replace(/^octopus-check-started\r?\n/m, '').trim();
+    if (timedOut) return { status: 'timeout', output };
+    if (!started) return { status: 'sandbox_unavailable', output };
+    return { status: code === 0 ? 'passed' : 'failed', output, ...(complete && { failures: [...names] }) };
+  } catch (error) {
+    signal.throwIfAborted();
+    return { status: 'sandbox_unavailable', output: String(error) };
+  } finally { clearTimeout(timer); }
+};
+
+type BaselineResult = Omit<TimedResult, 'status'> & { status: TimedResult['status'] | 'baseline_unavailable' | 'missing_baseline_script' };
+type Results = Map<string, TimedResult>;
+export type BaselineCache = Map<string, Map<string, BaselineResult>>;
+
+export interface FinalCheckOptions {
+  run?: CheckRunner;
+  cache?: BaselineCache;
+  budgetSeconds?: number;
+  timeoutSeconds?: number;
+}
+
+export async function checkFinalDirectory(checkout: string, repo: string, head: string, signal: AbortSignal,
+  withBaseline: (fn: (path: string) => Promise<void>) => Promise<void>,
+  options: FinalCheckOptions = {}): Promise<FinalCheck[]> {
+  signal.throwIfAborted();
+  const budget = options.budgetSeconds ?? defaultCheckBudgetSeconds;
+  if (!Number.isInteger(budget) || budget < 1 || budget > 7200) throw new Error('invalid_check_budget');
+  const perScript = options.timeoutSeconds ?? defaultScriptSeconds;
+  if (!Number.isInteger(perScript) || perScript < 1 || perScript > 7200) throw new Error('invalid_script_timeout');
+  const deadline = performance.now() + budget * 1000;
+  const run = options.run ?? runFinalScript;
+  async function runThrough(path: string, scripts: string[]) {
+    const args = finalSandboxArgs(path, repo);
+    const results: Results = new Map();
+    for (const script of scripts) {
+      signal.throwIfAborted();
+      const start = performance.now();
+      const remaining = Math.floor(deadline - start);
+      const result: ScriptResult = remaining <= 0 ? { status: 'budget_exhausted', output: '' } :
+        await run(path, args, script, signal, Math.min(perScript * 1000, remaining));
+      signal.throwIfAborted();
+      results.set(script, { ...result, durationMs: Math.round(performance.now() - start) });
+    }
+    return results;
+  }
+
+  const candidate = await runThrough(checkout, finalScripts(checkout));
+  const failed = [...candidate.keys()].filter(name => candidate.get(name)!.status === 'failed');
+  const key = JSON.stringify([repo, head]);
+  const baseline = new Map(options.cache?.get(key));
+  const missing = failed.filter(name => !baseline.has(name));
+  if (missing.length && performance.now() < deadline) {
+    try {
+      await withBaseline(async path => {
+        // Recreate build products in this one baseline checkout before testing,
+        // even when a previous checkout already supplied a cached build result.
+        const last = order.indexOf(missing.at(-1)!);
+        const scripts = finalScripts(path).filter(name => order.indexOf(name) <= last);
+        for (const name of missing) {
+          if (!scripts.includes(name)) baseline.set(name, { status: 'missing_baseline_script', output: '', durationMs: 0 });
+        }
+        const fresh = await runThrough(path, scripts);
+        for (const [name, result] of fresh) baseline.set(name, result);
+      });
+      if (options.cache) {
+        const reusable = new Map([...baseline].filter(([, r]) => r.status === 'passed' || r.status === 'failed' || r.status === 'missing_baseline_script'));
+        if (!options.cache.has(key) && options.cache.size >= 32) options.cache.delete(options.cache.keys().next().value!);
+        options.cache.set(key, reusable);
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      for (const name of missing) baseline.set(name, { status: 'baseline_unavailable', output: String(error).slice(-2000), durationMs: 0 });
+    }
+  }
+  return [...candidate].map(([script, result]): FinalCheck => {
+    const row = { script, durationMs: result.durationMs, output: result.output };
+    if (result.status === 'passed') return { ...row, status: 'passed', reason: 'success' };
+    if (result.status !== 'failed') return { ...row, status: 'unverified', reason: result.status };
+    const base = baseline.get(script);
+    if (!base) return { ...row, status: 'unverified', reason: performance.now() >= deadline ? 'budget_exhausted' : 'missing_baseline_script' };
+    if (base.status === 'missing_baseline_script') return { ...row, status: 'unverified', reason: base.status };
+    const compared = { ...row, baselineOutput: base.output, baselineDurationMs: base.durationMs };
+    if (base.status === 'passed') return { ...compared, status: 'regression', reason: 'baseline_passed' };
+    if (base.status !== 'failed') return { ...compared, status: 'unverified', reason: base.status };
+    if (!base.failures?.length || !result.failures?.length)
+      return { ...compared, status: 'unverified', reason: 'inconclusive' };
+    const existing = new Set(base.failures);
+    const added = result.failures.filter(name => !existing.has(name));
+    return added.length ? { ...compared, status: 'regression', reason: 'new_failures', newFailures: added.slice(0, 32) }
+      : { ...compared, status: 'unverified', reason: 'existing_failure' };
+  });
+}

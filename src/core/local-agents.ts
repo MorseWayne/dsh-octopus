@@ -87,6 +87,10 @@ export interface LocalAgentsConfig {
   /** Days before clean orphan worktree directories are automatically removed (0 disables TTL auto-cleanup; default 7). */
   worktreeAutoCleanDays?: number;
   worktreeAutoAgentMerge?: boolean;
+  worktreeMergeRepairRounds?: number;
+  worktreeCheckBudgetSeconds?: number;
+  worktreeCheckTimeoutSeconds?: number;
+  worktreeSyncUncommitted?: boolean;
   worktreeCleanupAfterMerge?: boolean;
 }
 
@@ -225,6 +229,8 @@ export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
     timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
     worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
     worktreeAutoAgentMerge: false,
+    worktreeMergeRepairRounds: 2,
+    worktreeSyncUncommitted: false,
     worktreeCleanupAfterMerge: false,
   };
 }
@@ -331,6 +337,10 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'worktreeSetupCommand',
     'worktreeAutoCleanDays',
     'worktreeAutoAgentMerge',
+    'worktreeMergeRepairRounds',
+    'worktreeCheckBudgetSeconds',
+    'worktreeCheckTimeoutSeconds',
+    'worktreeSyncUncommitted',
     'worktreeCleanupAfterMerge',
   ]);
   const defaults = createDefaultLocalAgentsConfig();
@@ -461,9 +471,16 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     if (trimmed.length > 0) worktreeSetupCommand = trimmed;
   }
 
-  for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge'] as const) {
+  for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge', 'worktreeSyncUncommitted'] as const) {
     if (Object.hasOwn(src, key) && typeof src[key] !== 'boolean') fail(`${basePath}.${key}`, 'must be a boolean');
   }
+  for (const key of ['worktreeCheckBudgetSeconds', 'worktreeCheckTimeoutSeconds'] as const) {
+    const seconds = src[key];
+    if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 7200))
+      fail(basePath + '.' + key, 'expected 1–7200 seconds');
+  }
+  const rounds = src.worktreeMergeRepairRounds ?? 2;
+  if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 0 || rounds > 3) fail(basePath + '.worktreeMergeRepairRounds', 'expected 0–3');
   let worktreeAutoCleanDays = defaults.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
   if (Object.hasOwn(src, 'worktreeAutoCleanDays') && src.worktreeAutoCleanDays !== undefined) {
     const v = src.worktreeAutoCleanDays;
@@ -483,7 +500,11 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     writePolicy,
     timeoutSeconds,
     worktreeAutoCleanDays,
+    worktreeMergeRepairRounds: rounds as number,
+    ...(typeof src.worktreeCheckBudgetSeconds === 'number' && { worktreeCheckBudgetSeconds: src.worktreeCheckBudgetSeconds }),
+    ...(typeof src.worktreeCheckTimeoutSeconds === 'number' && { worktreeCheckTimeoutSeconds: src.worktreeCheckTimeoutSeconds }),
     worktreeAutoAgentMerge: src.worktreeAutoAgentMerge === true,
+    worktreeSyncUncommitted: src.worktreeSyncUncommitted === true,
     worktreeCleanupAfterMerge: src.worktreeCleanupAfterMerge === true,
     ...(worktreeSharedDirs !== undefined ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),

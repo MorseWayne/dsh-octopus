@@ -443,9 +443,20 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>
           : <WorktreeAgentMergeNotice worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
-      {worktree?.status === 'merged' && <div className="dtr-tv-meta">{t(
-        worktree.acknowledgedWithoutProof ? 'wtAgentMergeMarkedOnly' : worktree.mergedVia === 'external' ? 'wtMergedExternal' : worktree.mergedVia === 'agent' ? 'wtMergedAgent' : 'localAgentsWorktreeMerged'
-      )}</div>}
+      {worktree?.status === 'merged' && (() => {
+        const mergedOutcome = readWorktreeAgentMerge(worktree)?.outcome;
+        return <div className="dtr-tv-meta">{t(
+          mergedOutcome === 'ai_covered'
+            ? 'wtSmartMergeOutcomeAiCovered'
+            : worktree.acknowledgedWithoutProof || mergedOutcome === 'acknowledged'
+              ? 'wtAgentMergeMarkedOnly'
+              : worktree.mergedVia === 'external'
+                ? 'wtMergedExternal'
+                : worktree.mergedVia === 'agent'
+                  ? 'wtMergedAgent'
+                  : 'localAgentsWorktreeMerged'
+        )}</div>;
+      })()}
       {!(!supersededTurn && liveRun && hasPendingWorktree(liveRun)) && readWorktreeAgentMerge(worktree) && (
         <div className="dtr-tv-card wt-card-status">
           <WorktreeAgentMergeNotice worktree={worktree} t={t} className="wt-feedback-agent"/>

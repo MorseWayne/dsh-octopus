@@ -72,7 +72,7 @@ export function assessLocalDelivery(runId: string, turn: number, required: boole
     return invalid('invalid_report', 'Reported path lacks corroborating worktree evidence.');
   return {
     receipt: { ...base, delivery: 'report', workerOutcome: report.outcome,
-      acceptance: report.outcome === 'completed' && !report.gaps.length ? 'pending_review' : 'incomplete' },
+      acceptance: report.outcome === 'completed' ? 'pending_review' : 'incomplete' },
     taskReport: report,
   };
 }

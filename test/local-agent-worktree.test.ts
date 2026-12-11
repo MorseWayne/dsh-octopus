@@ -37,7 +37,7 @@ for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
     write('private', 'private');
     const index = () => readFileSync(join(repo, '.git/index'));
     const initialIndex = index();
-    const info = await createLocalAgentWorktree(repo, scenario, { worktreeBaseDir: join(root, 'runs'), sharedDirs: ['shared'] });
+    const info = await createLocalAgentWorktree(repo, scenario, { worktreeBaseDir: join(root, 'runs'), worktreeSyncUncommitted: true, sharedDirs: ['shared'] });
     assert.deepEqual(index(), initialIndex);
     assert.ok(info.baselineCommit && info.baselineCommit !== base);
     assert.equal(info.syncedDirtyFiles, 7);
@@ -114,7 +114,7 @@ test('baseline skips oversized files and embedded repositories with warnings', a
   writeFileSync(join(repo, 'forced'), 'staged despite ignore rule');
   git('add', '-f', 'forced');
   writeFileSync(join(repo, 'small'), 'included');
-  const info = await createLocalAgentWorktree(repo, 'budget', join(root, 'runs'));
+  const info = await createLocalAgentWorktree(repo, 'budget', { worktreeSyncUncommitted: true, worktreeBaseDir: join(root, 'runs') });
   assert.equal(info.syncedDirtyFiles, 3);
   assert.equal(execFileSync('git', ['show', 'HEAD:forced'], {
     cwd: info.path, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -166,7 +166,7 @@ function mergeFixture(t: import('node:test').TestContext) {
   mainGit('config', 'user.email', 'test@local');
   mainGit('config', 'user.name', 'Test');
   const write = (dir: string, path: string, content: string) => writeFileSync(join(dir, path), content);
-  return { root, repo, git, mainGit, write, create: () => createLocalAgentWorktree(repo, 'preview', join(root, 'runs')) };
+  return { root, repo, git, mainGit, write, create: (worktreeSyncUncommitted = false) => createLocalAgentWorktree(repo, 'preview', { worktreeBaseDir: join(root, 'runs'), worktreeSyncUncommitted }) };
 }
 
 for (const committed of [false, true]) {
@@ -176,7 +176,7 @@ for (const committed of [false, true]) {
     mainGit('add', '.');
     mainGit('commit', '-qm', 'base');
     write(repo, 'file', 'a\nb\nc\ndirty baseline\ne\n');
-    const info = await create();
+    const info = await create(true);
     write(info.path, 'file', 'AGENT\nb\nc\ndirty baseline\ne\n');
     write(repo, 'file', 'a\nb\nMAIN\ndirty baseline\ne\n');
     if (committed) mainGit('commit', '-qam', 'main edit');
@@ -287,7 +287,7 @@ test('commit rejection restores patch-applied files, index bytes and HEAD', { sk
   mainGit('add', '.');
   mainGit('commit', '-qm', 'initial');
   write(repo, 'file', 'dirty baseline\n');
-  const info = await create();
+  const info = await create(true);
   write(info.path, 'file', 'agent change\n');
   write(info.path, 'new', 'agent addition\n');
   git(info.path, 'add', '.');

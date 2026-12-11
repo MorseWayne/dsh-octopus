@@ -1194,6 +1194,9 @@ function useWorktreeReview({
 }
 
 function worktreeStatusLabel(worktree: LocalAgentWorktreeInfo, t: Translate): string {
+  const outcome = readWorktreeAgentMerge(worktree)?.outcome;
+  if (outcome === 'ai_covered') return t('wtSmartMergeOutcomeAiCovered');
+  if (worktree.acknowledgedWithoutProof || outcome === 'acknowledged') return t('wtSmartMergeOutcomeAcknowledged');
   return worktree.status === 'merged'
     ? t('localAgentsWorktreeMerged')
     : worktree.status === 'discarded'
@@ -1205,6 +1208,7 @@ function worktreeStatusLabel(worktree: LocalAgentWorktreeInfo, t: Translate): st
 
 function worktreeSetupChips(worktree: LocalAgentWorktreeInfo, t: Translate): string[] {
   const setupChips: string[] = [];
+  if (worktree.omittedDirtyFiles) setupChips.push(t('localAgentsWorktreeOmitted', { count: worktree.omittedDirtyFiles }));
   if (worktree.syncedDirtyFiles) setupChips.push(t('localAgentsWorktreeSynced', { count: worktree.syncedDirtyFiles }));
   if (worktree.setup?.linked.length) setupChips.push(`linked: ${worktree.setup.linked.join(', ')}`);
   if (worktree.setup?.copied.length) setupChips.push(`copied: ${worktree.setup.copied.join(', ')}`);

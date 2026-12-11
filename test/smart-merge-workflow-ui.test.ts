@@ -17,12 +17,21 @@ import {
 } from '../src/ui/local-agent-runs-client.ts';
 import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
 import {
+  SMART_MERGE_TOAST_DURATION_MS,
+  buildSessionSmartMergeHistory,
+  completeSessionSmartMerge,
+  getSessionSmartMergeUiState,
   clearSessionSmartMergeState,
   formatSessionSmartMergeSummary,
+  formatWorktreeAgentMergeSummary,
+  hasPendingWorktree,
+  isPrimarySmartMergeSurface,
   latestSmartMerge,
   parseSessionSmartMergeItem,
   readWorktreeAgentMerge,
+  registerSmartMergeSurface,
 } from '../src/ui/worktree-agent-merge.ts';
+import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
 
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const require = createRequire(import.meta.url);
@@ -90,7 +99,11 @@ async function flushAsync(): Promise<void> {
   }
 }
 
-async function createWorkflowHarness() {
+async function createWorkflowHarness(options?: {
+  now?: () => number;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
+}) {
   const batchPosts: Array<{ url: string; body: any }> = [];
   const decisionPosts: Array<{ url: string; body: any }> = [];
   const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
@@ -111,11 +124,23 @@ async function createWorkflowHarness() {
   };
 
   const entrySource = `
-    export { LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
+    export { LocalAgentActivityBadge, LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
+    export { MergeTimeline } from './src/ui/WorktreeMergeNotice.tsx';
     export { LocalAgentWorktreeDock } from './src/ui/LocalAgentWorktreeDock.tsx';
-    export { sessionSmartMergeStyles } from './src/ui/SessionSmartMergeControls.tsx';
+    export { LocalAgentDelegateToolView } from './src/ui/LocalAgentToolViews.tsx';
+    export { resolveFocusIndexAfterRemoval, sessionSmartMergeStyles } from './src/ui/SessionSmartMergeControls.tsx';
     export { observeLocalAgentRunsList, registerLocalAgentSidebarOpener } from './src/ui/local-agent-runs-client.ts';
-    export { clearSessionSmartMergeState, setSessionSmartMergeState } from './src/ui/worktree-agent-merge.ts';
+    export { groupWorkbenchRuns } from './src/ui/workbench-grouping.ts';
+    export {
+      SMART_MERGE_TOAST_DURATION_MS,
+      clearSessionSmartMergeState,
+      isRunPendingMerge,
+      observeSessionSmartMergeRuns,
+      registerSmartMergeSurface,
+      setSessionSmartMergeState,
+      tryAcquireWorktreeAction,
+      releaseWorktreeAction,
+    } from './src/ui/worktree-agent-merge.ts';
   `;
   const built = await build({
     stdin: { contents: entrySource, resolveDir: rootDir, loader: 'tsx' },
@@ -151,8 +176,10 @@ async function createWorkflowHarness() {
     TextDecoder,
     TextEncoder,
     console,
-    setTimeout,
-    clearTimeout,
+    queueMicrotask,
+    Date: options?.now ? new Proxy(Date, { get: (target, prop) => (prop === 'now' ? options.now : Reflect.get(target, prop)) }) : Date,
+    setTimeout: options?.setTimeoutFn ?? setTimeout,
+    clearTimeout: options?.clearTimeoutFn ?? clearTimeout,
     setInterval,
     clearInterval,
     window: { location: new URL('https://example.test/dsh/chat') },
@@ -380,7 +407,7 @@ test('extended smart-merge DTO parsers preserve fields, drop unknown optional en
   assert.equal(latest?.items?.[0]?.stage, 'reviewing');
   assert.equal(latest?.items?.[0]?.targetBranch, 'release/2.4');
 
-  // Manual acknowledgement is never counted as verified in formatSessionSmartMergeSummary.
+  // Manual acknowledgement and ai_covered are never counted as Git-verified in formatSessionSmartMergeSummary.
   const ackSummaryZh = formatSessionSmartMergeSummary({
     sessionId: 's1',
     phase: 'result',
@@ -389,13 +416,35 @@ test('extended smart-merge DTO parsers preserve fields, drop unknown optional en
       { runId: 'r-1', turn: 1, status: 'merged', outcome: 'newly_merged' },
       { runId: 'r-2', turn: 1, status: 'merged', outcome: 'acknowledged' },
       { runId: 'r-3', turn: 1, status: 'merged', verified: false },
+      { runId: 'r-4', turn: 1, status: 'merged', outcome: 'ai_covered', reviewer: 'openai/gpt-5' },
     ],
   }, makeT(zh));
   assert.equal(ackSummaryZh?.mergedCount, 1);
+  assert.equal(ackSummaryZh?.aiCoveredCount, 1);
   assert.equal(ackSummaryZh?.acknowledgedCount, 1);
   assert.equal(ackSummaryZh?.attentionCount, 1);
-  assert.match(ackSummaryZh?.text ?? '', /已核实合入 1 项/);
-  assert.match(ackSummaryZh?.text ?? '', /1 项仅标记已整合（未核实）/);
+  assert.match(ackSummaryZh?.text ?? '', /Git 核实 1 项/);
+  assert.match(ackSummaryZh?.text ?? '', /AI 判定已覆盖 1 项/);
+  assert.match(ackSummaryZh?.text ?? '', /1 项人工确认已整合（未核实）/);
+
+  // Explicit ai_covered survives even when acknowledgedWithoutProof is set as a checkout-retention safeguard.
+  const aiCoveredInfo = readWorktreeAgentMerge(makeWorktree({
+    status: 'merged',
+    acknowledgedWithoutProof: true,
+    agentMerge: {
+      status: 'merged',
+      turn: 1,
+      stage: 'complete',
+      outcome: 'ai_covered',
+      reviewer: 'openai/gpt-5',
+      reason: 'Covered by refactor commit',
+      decisionToken: 'strip-me',
+    },
+  }));
+  assert.equal(aiCoveredInfo?.outcome, 'ai_covered');
+  assert.equal(aiCoveredInfo?.verified, false);
+  assert.equal(aiCoveredInfo?.decisionToken, undefined);
+  assert.equal(parseSessionSmartMergeItem({ runId: 'r-ai', turn: 1, status: 'merged', outcome: 'ai_covered' })?.outcome, 'ai_covered');
 
   // requestSessionSmartMerge & requestSmartMergeDecision HTTP semantics + per-run dedup.
   const root = globalThis as unknown as { window?: unknown; document?: unknown; fetch: typeof fetch };
@@ -630,7 +679,7 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     assert.match(queuedDock.html, /Backport migration index/);
     assert.match(queuedDock.html, /Drop unused flag/);
     assert.match(queuedDock.html, /等待开始/);
-    assert.match(queuedDock.html, /已核实合入 0\/3/);
+    assert.match(queuedDock.html, /共3项 · 已处理0项/);
     assert.doesNotMatch(queuedDock.html.slice(cardIdx), /<progress|检查中|审查中|合入中|解决冲突中/);
 
     // While batch POST is STILL pending, host streams per-item stages over SSE (using synthetic low batchStartedAt).
@@ -691,11 +740,12 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
       h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-live', t: tZh }),
     ]) {
       assert.match(view.html, /目标 release\/2\.4/);
-      assert.match(view.html, /已核实合入 1\/3/);
+      assert.match(view.html, /共3项 · 已处理1项/);
+      assert.match(view.html, /data-disposed="1" data-total="3" data-verified="1"/);
       assert.match(view.html, /检查中/);
       assert.match(view.html, /审查中/);
-      assert.match(view.html, /已在目标分支/);
-      assert.match(view.html, /112233445566/);
+      // Partial success leaves the actionable inbox immediately instead of lingering as a row.
+      assert.doesNotMatch(view.html, /data-run-id="run-a"/);
       assert.doesNotMatch(view.html, /\/Users\/alice\/secret/);
       assert.doesNotMatch(view.html, /Confidential foreign payroll fix|payroll\/salaries\.csv|foreign-nonce-0001/);
     }
@@ -764,19 +814,22 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     });
 
     assert.equal((dockAwaitingZh.html.match(/data-smart-merge-decision=/g) ?? []).length, 2);
-    assert.match(dockAwaitingZh.html, /仅作用于本任务工作树并合入 release\/2\.4（不推送远程）；解决冲突将调用模型并可能额外耗时。/);
-    assert.match(dockAwaitingZh.html, />让 Agent 解决冲突后合入</);
-    assert.match(dockAwaitingZh.html, /只更新记录，不改代码、不删工作树/);
+    assert.match(dockAwaitingZh.html, /共3项 · 已处理1项/);
+    assert.match(dockAwaitingZh.html, /2 项待处理/);
+    assert.doesNotMatch(dockAwaitingZh.html, /data-run-id="run-a"/);
+    assert.match(dockAwaitingZh.html, /合入 release\/2\.4（可能额外耗时，不推送远程）/);
+    assert.match(dockAwaitingZh.html, />解决冲突并合入</);
+    assert.match(dockAwaitingZh.html, /可续写修正或暂缓处理/);
     assert.match(dockAwaitingZh.html, />查看差异</);
-    assert.match(dockAwaitingZh.html, />确认已整合</);
-    assert.match(dockAwaitingZh.html, />保留待处理</);
+    assert.doesNotMatch(dockAwaitingZh.html, />确认已整合</);
+    assert.match(dockAwaitingZh.html, />暂缓处理</);
     assert.match(dockAwaitingEn.html, /target release\/2\.4/);
-    assert.match(dockAwaitingEn.html, /Verified in target: 1\/3/);
-    assert.match(dockAwaitingEn.html, /Have Agent resolve &amp; merge/);
-    assert.match(dockAwaitingEn.html, /Uses the model and may take extra time/);
-    assert.match(dockAwaitingEn.html, /not counted as verified/);
-    assert.match(dockAwaitingEn.html, /Confirm integrated/);
-    assert.match(dockAwaitingEn.html, /Keep pending/);
+    assert.match(dockAwaitingEn.html, /1 of 3 handled/);
+    assert.match(dockAwaitingEn.html, /Resolve conflict &amp; merge/);
+    assert.match(dockAwaitingEn.html, /uses current model, may take extra time, never pushes/);
+    assert.match(dockAwaitingEn.html, /Resume the task/);
+    assert.doesNotMatch(dockAwaitingEn.html, /Confirm integrated/);
+    assert.match(dockAwaitingEn.html, /Defer/);
 
     for (const html of [dockAwaitingZh.html, dockAwaitingEn.html, sidebarAwaitingZh.html]) {
       assert.ok(!html.includes(conflictToken), 'Conflict decisionToken must never appear in HTML');
@@ -833,28 +886,26 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     const cBusyBtn = dockMidResolve.buttons.find(
       b => b.props['data-smart-merge-decision-action'] === 'resolve' && b.props['data-run-id'] === 'run-c',
     );
-    const dAckBtn = dockMidResolve.buttons.find(
-      b => b.props['data-smart-merge-decision-action'] === 'acknowledge' && b.props['data-run-id'] === 'run-d',
+    const dDeferBtn = dockMidResolve.buttons.find(
+      b => b.props['data-smart-merge-decision-action'] === 'skip' && b.props['data-run-id'] === 'run-d',
     );
     assert.ok(cBusyBtn && cBusyBtn.props.disabled === true && cBusyBtn.props['aria-busy'] === true);
-    assert.ok(dAckBtn && dAckBtn.props.disabled === false, 'Sibling diverged row must stay interactive');
+    assert.ok(dDeferBtn && dDeferBtn.props.disabled === false, 'Sibling diverged row must stay interactive');
 
-    // Submit acknowledge on sibling row run-d while run-c decision POST is still pending!
-    const dAcknowledged = makeRun({
+    // Defer on sibling row run-d while run-c decision POST is still pending!
+    const dDeferred = makeRun({
       ...rDiverged,
       worktree: makeWorktree({
         path: rDiverged.worktree!.path,
         repoRoot: rDiverged.worktree!.repoRoot,
-        status: 'merged',
-        mergedVia: 'agent',
-        acknowledgedWithoutProof: true,
+        status: 'active',
         agentMerge: {
-          status: 'merged',
+          status: 'needs_attention',
           turn: 2,
           batchId: 'batch-live-1',
           batchStartedAt: 100,
           stage: 'complete',
-          outcome: 'acknowledged',
+          outcome: 'skipped',
           targetBranch: 'release/2.4',
         },
       }),
@@ -866,23 +917,23 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
         turn: 2,
         batchId: 'batch-live-1',
         decisionToken: divergedToken,
-        action: 'acknowledge',
+        action: 'skip',
       });
-      h.runsBySession.set('sess-live', [cAwaiting, dAcknowledged, stepAlreadyDone]);
+      h.runsBySession.set('sess-live', [cAwaiting, dDeferred, stepAlreadyDone]);
       return Response.json({
         ok: true,
         item: {
           runId: 'run-d',
           turn: 2,
           batchId: 'batch-live-1',
-          status: 'merged',
+          status: 'needs_attention',
           stage: 'complete',
-          outcome: 'acknowledged',
+          outcome: 'skipped',
           targetBranch: 'release/2.4',
         },
       });
     });
-    dAckBtn.props.onClick({ stopPropagation() {} });
+    dDeferBtn.props.onClick({ stopPropagation() {} });
     await flushAsync();
     assert.equal(h.decisionPosts.length, 2);
 
@@ -905,8 +956,10 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     const resolvingView = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
     assert.match(resolvingView.html, /解决冲突中/);
     assert.doesNotMatch(resolvingView.html, /data-smart-merge-decision-action="resolve"/);
-    assert.match(resolvingView.html, /已标记整合（未核实）/);
-    assert.match(resolvingView.html, /已核实合入 1\/3/);
+    // Acknowledged run-d immediately leaves the actionable inbox and increments disposed count (2/3), NOT Git-verified (1).
+    assert.doesNotMatch(resolvingView.html, /data-run-id="run-d"/);
+    assert.match(resolvingView.html, /共3项 · 已处理2项/);
+    assert.match(resolvingView.html, /data-disposed="2" data-total="3" data-verified="1" data-ai-covered="0" data-acknowledged="0"/);
 
     // Push single-run SSE update advancing run-c to merging, then newly_merged (with low batchStartedAt!).
     await h.publishUpdate('sess-live', makeRun({
@@ -945,24 +998,26 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
       }),
     }));
 
-    // Pending is now 0: bulk button hides, workflow stays visible in both Dock and Sidebar,
-    // newly_merged + already_integrated count as 2/3 settled, manual ack is NOT counted as verified!
-    for (const view of [
-      h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh }),
-      h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-live', t: tZh }),
-    ]) {
-      assert.doesNotMatch(view.html, /data-smart-merge-action="session"/);
-      assert.match(view.html, /data-smart-merge-workflow=""/);
-      assert.match(view.html, /已核实合入 2\/3/);
-      assert.match(view.html, /新合入/);
-      assert.match(view.html, /已在目标分支/);
-      assert.match(view.html, /已标记整合（未核实）/);
-      assert.match(view.html, /仅记录状态 · 保留工作树/);
-      assert.match(view.html, /fedcba987654/);
-      assert.match(view.html, /data-run-id="run-c"[^>]*data-verified="true"/);
-      assert.match(view.html, /data-run-id="run-a"[^>]*data-verified="true"/);
-      assert.match(view.html, /data-run-id="run-d"[^>]*data-verified="false"/);
-    }
+    // Pending is now 0: bulk button hides and live->complete transition shows one concise dismissible notice
+    // distinguishing Git-verified (2) from user-confirmed (1), with 查看记录 opening durable history.
+    const toastDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
+    assert.doesNotMatch(toastDock.html, /data-smart-merge-action="session"/);
+    assert.match(toastDock.html, /data-smart-merge-toast=""/);
+    assert.match(toastDock.html, /2 项已处理，1 项已暂缓/);
+
+    assert.doesNotMatch(toastDock.html, /人工确认 1/);
+    const stripStyles = (html: string) => html.replace(/<style>[\s\S]*?<\/style>/g, '');
+    assert.doesNotMatch(stripStyles(toastDock.html), /data-tone="warning"|data-tone="error"/);
+    const openHistoryBtn = toastDock.buttons.find(b => b.props['data-smart-merge-open-history'] === '');
+    assert.ok(openHistoryBtn);
+    openHistoryBtn.props.onClick({ stopPropagation() {} });
+    const historyDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
+    assert.doesNotMatch(historyDock.html, /data-smart-merge-toast=""/, 'Opening history dismisses the transient toast');
+    assert.match(historyDock.html, /data-smart-merge-history=""/);
+    assert.match(historyDock.html, /fedcba987654/);
+    assert.match(historyDock.html, /data-run-id="run-c"[^>]*data-history-category="git_newly_merged"[^>]*data-verified="true"[^>]*data-tone="success"/);
+    assert.match(historyDock.html, /data-run-id="run-a"[^>]*data-history-category="git_already_integrated"[^>]*data-verified="true"[^>]*data-tone="success"/);
+    assert.match(historyDock.html, /data-run-id="run-d"[^>]*data-history-category="deferred"[^>]*data-verified="false"[^>]*data-tone="neutral"/);
 
     // Foreign session stayed isolated and never gained sess-live's results.
     const foreignDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-foreign', t: tZh });
@@ -1021,9 +1076,12 @@ test('stale 409, partial unsupported_action, token-echoing error sanitization, m
     assert.doesNotMatch(initial.html, /class="smw-branch-chip"/);
     assert.match(initial.html, /→ main/);
     assert.match(initial.html, /→ develop/);
-    // Skipped and blocked are rendered with distinct tones and outcomes.
-    assert.match(initial.html, /data-run-id="r-6" data-tone="neutral"[^>]*data-outcome="skipped"/);
-    assert.match(initial.html, /data-run-id="r-7" data-tone="error"[^>]*data-outcome="blocked"/);
+    // Skipped row r-6 stays out of the actionable inbox (it is deferred and shown in history / pending worktree actions);
+    // blocked row r-7 stays visible as a genuine unresolved exception with specific reason + next step.
+    assert.doesNotMatch(initial.html, /data-run-id="r-6"/);
+    assert.match(initial.html, /data-run-id="r-7"[^>]*data-tone="error"[^>]*data-outcome="blocked"/);
+    assert.match(initial.html, /校验未通过或审查证据不足/);
+    assert.match(initial.html, /下一步：/);
     // Rows lacking decisionToken or stage=awaiting_decision NEVER render mutating buttons.
     assert.equal(initial.buttons.some(b => b.props['data-run-id'] === 'r-3' && b.props['data-smart-merge-decision-action'] === 'resolve'), false);
     assert.equal(initial.buttons.some(b => b.props['data-run-id'] === 'r-4' && b.props['data-smart-merge-decision-action'] === 'acknowledge'), false);
@@ -1066,16 +1124,16 @@ test('stale 409, partial unsupported_action, token-echoing error sanitization, m
 
     // 3. Transient 500 error that echoes decisionToken strips the secret nonce from rendered output.
     h.setDecisionHandler(() => Response.json({ ok: false, error: `rejected token ${tok3} temporarily` }, { status: 500 }));
-    const r5Ack = after404.buttons.find(b => b.props['data-run-id'] === 'r-5' && b.props['data-smart-merge-decision-action'] === 'acknowledge');
-    assert.ok(r5Ack);
-    r5Ack.props.onClick({ stopPropagation() {} });
+    const r5Defer = after404.buttons.find(b => b.props['data-run-id'] === 'r-5' && b.props['data-smart-merge-decision-action'] === 'skip');
+    assert.ok(r5Defer);
+    r5Defer.props.onClick({ stopPropagation() {} });
     await flushAsync();
 
     const afterErr = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-rec', t: tZh });
     assert.match(afterErr.html, /data-notice-kind="error"/);
     assert.ok(!afterErr.html.includes(tok3), 'Error notice must scrub echoed decisionToken');
 
-    // 3b. Diverged "保留待处理" dispatches action: 'skip' and transitions row to skipped without counting as verified.
+    // 3b. Diverged "暂缓处理" dispatches action: 'skip' and immediately removes the row from the exception inbox.
     h.setDecisionHandler(body => {
       assert.equal(body.runId, 'r-5');
       assert.equal(body.action, 'skip');
@@ -1085,11 +1143,12 @@ test('stale 409, partial unsupported_action, token-echoing error sanitization, m
       });
     });
     const r5Skip = afterErr.buttons.find(b => b.props['data-run-id'] === 'r-5' && b.props['data-smart-merge-decision-action'] === 'skip');
-    assert.ok(r5Skip && r5Skip.text === '保留待处理');
+    assert.ok(r5Skip && r5Skip.text === '暂缓处理');
     r5Skip.props.onClick({ stopPropagation() {} });
     await flushAsync();
     const afterR5Skip = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-rec', t: tZh });
-    assert.match(afterR5Skip.html, /data-run-id="r-5" data-tone="neutral"[^>]*data-outcome="skipped" data-verified="false"/);
+    assert.doesNotMatch(afterR5Skip.html, /data-run-id="r-5"/);
+    assert.match(afterR5Skip.html, /data-skipped="2"/);
 
     // 4. Issuing a fresh rotated nonce for r-1 re-enables its decision cleanly; advancing r-1's turn removes it.
     await h.publishUpdate('sess-rec', makeRow('r-1', 'Stale conflict row', 'conflict', { decisionToken: tokFresh }));
@@ -1101,7 +1160,7 @@ test('stale 409, partial unsupported_action, token-echoing error sanitization, m
     const afterTurnBump = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-rec', t: tZh });
     assert.equal(afterTurnBump.buttons.some(b => b.props['data-run-id'] === 'r-1' && b.props['data-smart-merge-decision-action'] === 'resolve'), false);
 
-    // 5. Large cleanly settled batch (> 4 items) defaults to compact collapsed summary, expands and dismisses cleanly.
+    // 5. Large terminal-only batch on initial load is NOT reconstructed in the dock, and is inspectable via sidebar Merge history.
     h.subscribe('sess-compact');
     const settledFive = Array.from({ length: 5 }, (_, i) => makeRun({
       runId: `c-${i + 1}`,
@@ -1126,23 +1185,20 @@ test('stale 409, partial unsupported_action, token-echoing error sanitization, m
     }));
     await h.publish('sess-compact', settledFive);
 
-    const compactEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-compact', t: tEn });
-    assert.match(compactEn.html, /Verified in target: 5\/5/);
-    assert.match(compactEn.html, /4 newly merged/);
-    assert.match(compactEn.html, /1 already in target/);
-    assert.doesNotMatch(compactEn.html, /Settled job 1/);
-    const expandBtn = compactEn.buttons.find(b => b.props['data-smart-merge-toggle'] === 'details');
-    assert.ok(expandBtn && expandBtn.props['aria-expanded'] === false);
-    expandBtn.props.onClick({ stopPropagation() {} });
-
+    assert.equal(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-compact', t: tEn }).html, '');
+    const collapsedSidebar = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-compact', t: tEn });
+    assert.doesNotMatch(collapsedSidebar.html, /data-smart-merge-workflow/);
+    const historyToggle = collapsedSidebar.buttons.find(b => b.props['data-smart-merge-history-toggle'] === '');
+    assert.ok(historyToggle && historyToggle.props['aria-expanded'] === false && historyToggle.text === 'Merge history (5)');
+    historyToggle.props.onClick({ stopPropagation() {} });
     const expandedSidebar = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-compact', t: tEn });
+    assert.match(expandedSidebar.html, /data-smart-merge-history=""/);
     assert.match(expandedSidebar.html, /Settled job 1/);
     assert.match(expandedSidebar.html, /Settled job 5/);
-
-    const dismissBtn = expandedSidebar.buttons.find(b => b.props['data-smart-merge-dismiss'] === '');
-    assert.ok(dismissBtn);
-    dismissBtn.props.onClick({ stopPropagation() {} });
-    assert.equal(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-compact', t: tEn }).html, '');
+    const closeHistoryBtn = expandedSidebar.buttons.find(b => b.props['data-smart-merge-history-close'] === '');
+    assert.ok(closeHistoryBtn);
+    closeHistoryBtn.props.onClick({ stopPropagation() {} });
+    assert.doesNotMatch(h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-compact', t: tEn }).html, /data-smart-merge-history=""/);
 
     // 6. Cached POST result with a token that is absent in live host snapshot never mounts a mutating CTA.
     h.subscribe('sess-nocache');
@@ -1199,4 +1255,384 @@ test('workflow CSS and source preserve compact small-width wrapping, accessible 
   const controlsSrc = readFileSync(join(rootDir, 'src/ui/SessionSmartMergeControls.tsx'), 'utf8');
   assert.doesNotMatch(controlsSrc, /<progress\b|setInterval\(/);
   assert.doesNotMatch(controlsSrc, /data-decision-token/);
+});
+
+test('7 legacy/terminal acknowledged rows hide immediately on fresh load without backend writes and stay inspectable in history', async () => {
+  const h = await createWorkflowHarness();
+  const tZh = makeT(zh);
+  const tEn = makeT(en);
+  try {
+    h.subscribe('sess-legacy-7');
+    const legacySeven = Array.from({ length: 7 }, (_, i) => makeRun({
+      runId: `ack-${i + 1}`,
+      sessionId: 'sess-legacy-7',
+      turns: 1,
+      description: `Legacy acknowledged task ${i + 1}`,
+      worktree: makeWorktree({
+        // Mix persisted status:'merged' and legacy status:'active' with acknowledgedWithoutProof.
+        status: i < 5 ? 'merged' : 'active',
+        acknowledgedWithoutProof: true,
+        mergedAt: 5000 + i,
+        agentMerge: {
+          status: 'merged',
+          turn: 1,
+          batchId: 'batch-legacy-7',
+          batchStartedAt: 4900,
+          stage: 'complete',
+          outcome: 'acknowledged',
+          targetBranch: 'main',
+          cleanup: 'retained',
+        },
+      }),
+    }));
+
+    assert.equal(latestSmartMerge(legacySeven, 'sess-legacy-7'), undefined);
+    assert.equal(legacySeven.filter(hasPendingWorktree).length, 0);
+    assert.equal(groupWorkbenchRuns(legacySeven)[0]?.pendingMergeCount, 0);
+
+    await h.publish('sess-legacy-7', legacySeven);
+    assert.equal(h.batchPosts.length, 0);
+    assert.equal(h.decisionPosts.length, 0);
+
+    // No archive-only dock on reload.
+    assert.equal(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-legacy-7', t: tZh }).html, '');
+    assert.equal(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-legacy-7', t: tEn }).html, '');
+
+    // Activity badge reports zero pending merges.
+    const badgeZh = h.render(h.exports.LocalAgentActivityBadge, { sessionId: 'sess-legacy-7', t: tZh });
+    assert.doesNotMatch(badgeZh.html, /待合入/);
+
+    // Sidebar renders normal runs with no workflow inbox, no toast, no orange/red badges, no 已核实合入 0/7, and a collapsed history toggle.
+    const sidebarZh = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-legacy-7', t: tZh });
+    assert.doesNotMatch(sidebarZh.html, /data-smart-merge-workflow|data-smart-merge-toast|data-smart-merge-history=""/);
+    assert.doesNotMatch(sidebarZh.html, /已核实合入/);
+    const stripStyles = (html: string) => html.replace(/<style>[\s\S]*?<\/style>/g, '');
+    assert.doesNotMatch(stripStyles(sidebarZh.html), /data-tone="warning"|data-tone="error"/);
+    assert.doesNotMatch(stripStyles(sidebarZh.html), /dtr-la-wt-subrow|dtr-la-wt-tag/);
+
+    const toggleBtn = sidebarZh.buttons.find(b => b.props['data-smart-merge-history-toggle'] === '');
+    assert.ok(toggleBtn && toggleBtn.props['aria-expanded'] === false && toggleBtn.text === '合入记录（7）');
+    toggleBtn.props.onClick({ stopPropagation() {} });
+
+    const historyOpen = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-legacy-7', t: tZh });
+    assert.match(historyOpen.html, /data-smart-merge-history=""/);
+    assert.equal((historyOpen.html.match(/<li [^>]*data-history-category="user_acknowledged"/g) ?? []).length, 7);
+    assert.doesNotMatch(stripStyles(historyOpen.html), /data-tone="warning"|data-tone="error"/);
+    assert.match(historyOpen.html, /人工确认（未核实）/);
+    assert.equal(h.batchPosts.length, 0);
+    assert.equal(h.decisionPosts.length, 0);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('mixed 7-item progressing batch counts all disposed items, hides partial completions immediately, distinguishes ai_covered and deferred, expires toast after bounded interval, and never reappears on reload', async () => {
+  let fakeNow = 10_000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const fakeSetTimeout = ((fn: () => void, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { at: fakeNow + ms, fn });
+    return { id, unref() {} } as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  const fakeClearTimeout = ((handle: unknown) => {
+    const id = typeof handle === 'number' ? handle : (handle as { id?: number } | undefined)?.id;
+    if (id !== undefined) timers.delete(id);
+  }) as typeof clearTimeout;
+  const advanceTime = (ms: number) => {
+    fakeNow += ms;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.at <= fakeNow) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+  };
+
+  const h = await createWorkflowHarness({ now: () => fakeNow, setTimeoutFn: fakeSetTimeout, clearTimeoutFn: fakeClearTimeout });
+  const tZh = makeT(zh);
+  const tEn = makeT(en);
+  const itemRun = (id: string, title: string, wtStatus: LocalAgentWorktreeInfo['status'], agentMerge: Record<string, unknown>, extraWt: Record<string, unknown> = {}) =>
+    makeRun({
+      runId: id,
+      sessionId: 'sess-mix7',
+      turns: 1,
+      description: title,
+      worktree: makeWorktree({ status: wtStatus, ...extraWt, agentMerge: { turn: 1, batchId: 'b-mix7', batchStartedAt: 9_000, targetBranch: 'main', ...agentMerge } }),
+    });
+
+  try {
+    h.subscribe('sess-mix7');
+    const midBatch = [
+      itemRun('m1', 'Git newly merged', 'merged', { status: 'merged', stage: 'complete', outcome: 'newly_merged', commit: '1111aaaa2222' }, { mergedVia: 'agent' }),
+      itemRun('m2', 'Git already in main', 'merged', { status: 'merged', stage: 'complete', outcome: 'already_integrated', commit: '3333bbbb4444' }, { mergedVia: 'external' }),
+      itemRun('m3', 'AI covered task', 'merged', { status: 'merged', stage: 'complete', outcome: 'ai_covered', reviewer: 'openai/gpt-5', reason: 'Equivalent fix landed on main' }),
+      itemRun('m4', 'User confirmed task', 'merged', { status: 'merged', stage: 'complete', outcome: 'acknowledged' }, { acknowledgedWithoutProof: true }),
+      itemRun('m5', 'Deferred task', 'active', { status: 'needs_attention', stage: 'complete', outcome: 'skipped', reason: 'user_skipped' }),
+      itemRun('m6', 'Currently merging', 'active', { status: 'processing', stage: 'merging' }),
+      itemRun('m7', 'Currently checking', 'active', { status: 'processing', stage: 'checking' }),
+    ];
+    await h.publish('sess-mix7', midBatch);
+
+    const midZh = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh, defaultExpanded: false });
+    const midEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tEn, defaultExpanded: false });
+    assert.match(midZh.html, /共7项 · 已处理5项/);
+    assert.match(midEn.html, /5 of 7 handled/);
+    assert.match(midZh.html, /role="progressbar"[^>]*aria-valuenow="5"[^>]*aria-valuemin="0"[^>]*aria-valuemax="7"/);
+    assert.match(midZh.html, /data-disposed="5" data-total="7" data-verified="2" data-ai-covered="1" data-acknowledged="1" data-skipped="1"/);
+    for (const hiddenId of ['m1', 'm2', 'm3', 'm4', 'm5']) {
+      assert.doesNotMatch(midZh.html, new RegExp(`data-run-id="${hiddenId}"`), `${hiddenId} must leave default inbox immediately`);
+    }
+    assert.match(midZh.html, /data-run-id="m6"[^>]*data-disposition="active"/);
+    assert.match(midZh.html, /data-run-id="m7"[^>]*data-disposition="active"/);
+
+    // Finish m6 (ai_covered) and m7 (newly_merged) -> live batch transitions to terminal with 6 completed + 1 deferred (NOT reported as all merged).
+    const doneWithDefer = [
+      ...midBatch.slice(0, 5),
+      itemRun('m6', 'AI covered second', 'merged', { status: 'merged', stage: 'complete', outcome: 'ai_covered', reviewer: 'openai/gpt-5', reason: 'Superseded by helper' }),
+      itemRun('m7', 'Git merged second', 'merged', { status: 'merged', stage: 'complete', outcome: 'newly_merged', commit: '5555cccc6666' }, { mergedVia: 'agent' }),
+    ];
+    await h.publish('sess-mix7', doneWithDefer);
+
+    const toastZh = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh });
+    const toastEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tEn });
+    assert.match(toastZh.html, /data-smart-merge-toast=""[^>]*data-tone="neutral"/);
+    assert.match(toastZh.html, /6 项已处理，1 项已暂缓（未合入）· 目标 main/);
+    assert.match(toastEn.html, /6 handled, 1 deferred \(not merged\) · target main/);
+    assert.match(toastZh.html, /Git 核实 3/);
+    assert.match(toastZh.html, /AI 已覆盖 2/);
+    assert.match(toastZh.html, /人工确认 1/);
+    // Deferred is not a merge, and does not remain in the batch admission count.
+    assert.equal(doneWithDefer.filter(run => h.exports.isRunPendingMerge(run)).length, 0);
+
+    // Registering a dock suppresses the duplicate toast and live-region announcement on sidebar; releasing promotes sidebar.
+    const unregisterDock = h.exports.registerSmartMergeSurface('sess-mix7', 'dock-primary', 'dock');
+    const sidebarSuppressed = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-mix7', t: tZh });
+    assert.doesNotMatch(sidebarSuppressed.html, /data-smart-merge-toast=""/);
+    unregisterDock();
+    const sidebarPromoted = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-mix7', t: tZh });
+    assert.match(sidebarPromoted.html, /data-smart-merge-toast=""[^>]*data-live-owner="primary"/);
+
+    // Durable history distinguishes Git-verified, AI-covered, human-acknowledged, and deferred with actor, commit, and reason.
+    const history = buildSessionSmartMergeHistory({ sessionId: 'sess-mix7', runs: doneWithDefer, t: tZh, canInspectRun: true });
+    assert.equal(history.length, 7);
+    const byId = new Map(history.map(entry => [entry.runId, entry]));
+    assert.equal(byId.get('m1')?.category, 'git_newly_merged');
+    assert.equal(byId.get('m1')?.verified, true);
+    assert.equal(byId.get('m1')?.commit, '1111aaaa2222');
+    assert.equal(byId.get('m2')?.category, 'git_already_integrated');
+    assert.equal(byId.get('m3')?.category, 'ai_covered');
+    assert.equal(byId.get('m3')?.verified, false);
+    assert.equal(byId.get('m3')?.actorKind, 'ai');
+    assert.match(byId.get('m3')?.actorLabel ?? '', /openai\/gpt-5/);
+    assert.match(byId.get('m3')?.reasonText ?? '', /Equivalent fix landed on main/);
+    assert.equal(byId.get('m4')?.category, 'user_acknowledged');
+    assert.equal(byId.get('m4')?.actorKind, 'user');
+    assert.equal(byId.get('m5')?.category, 'deferred');
+    assert.ok(history.every(entry => entry.tone === 'success' || entry.tone === 'neutral'));
+
+    // Bounded timer expires the completion notice cleanly, and re-receiving the same terminal SSE snapshot never brings it back.
+    advanceTime(SMART_MERGE_TOAST_DURATION_MS - 1);
+    assert.match(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh }).html, /data-smart-merge-toast=""/);
+    advanceTime(1);
+    assert.doesNotMatch(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh }).html, /data-smart-merge-toast=""/);
+    await h.publish('sess-mix7', doneWithDefer);
+    assert.doesNotMatch(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh }).html, /data-smart-merge-toast=""/);
+
+    // Pure all-completed transition renders concise '7 项已处理，目标 main' with tone="success".
+    h.subscribe('sess-all7');
+    const all7Start = Array.from({ length: 7 }, (_, i) => makeRun({
+      runId: `a${i + 1}`,
+      sessionId: 'sess-all7',
+      turns: 1,
+      worktree: makeWorktree({ status: 'active', agentMerge: { turn: 1, batchId: 'b-all7', batchStartedAt: fakeNow, status: 'processing', stage: 'checking', targetBranch: 'main' } }),
+    }));
+    const all7Done = all7Start.map(r => makeRun({
+      ...r,
+      worktree: makeWorktree({ status: 'merged', mergedVia: 'agent', agentMerge: { turn: 1, batchId: 'b-all7', batchStartedAt: fakeNow, status: 'merged', stage: 'complete', outcome: 'newly_merged', targetBranch: 'main', commit: `deadbeef000${r.runId}` } }),
+    }));
+    await h.publish('sess-all7', all7Start);
+    await h.publish('sess-all7', all7Done);
+    const all7Toast = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-all7', t: tZh });
+    assert.match(all7Toast.html, /data-smart-merge-toast=""[^>]*data-tone="success"/);
+    assert.match(all7Toast.html, />7 项已处理，目标 main</);
+
+    // Simulating a page refresh (fresh runtime harness) never replays the terminal completion toast.
+    const reloaded = await createWorkflowHarness();
+    try {
+      reloaded.subscribe('sess-all7');
+      await reloaded.publish('sess-all7', all7Done);
+      assert.equal(reloaded.render(reloaded.exports.LocalAgentWorktreeDock, { sessionId: 'sess-all7', t: tZh }).html, '');
+      assert.equal(reloaded.batchPosts.length, 0);
+    } finally {
+      reloaded.dispose();
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test('cross-surface pending counts agree for mixed auto/manual runs, blocked awaiting_decision exposes only skip, mixed sessions preserve new batches, focus helper tracks removals, and zh/en copy stays in parity', async () => {
+  const h = await createWorkflowHarness();
+  const tZh = makeT(zh);
+  try {
+    // Primary surface arbiter promotes sidebar only after dock unmounts.
+    const uDock = registerSmartMergeSurface('s-arb', 'd1', 'dock');
+    const uSide = registerSmartMergeSurface('s-arb', 's1', 'sidebar');
+    assert.equal(isPrimarySmartMergeSurface('s-arb', 'd1', 'dock'), true);
+    assert.equal(isPrimarySmartMergeSurface('s-arb', 's1', 'sidebar'), false);
+    uDock();
+    assert.equal(isPrimarySmartMergeSurface('s-arb', 's1', 'sidebar'), true);
+    uSide();
+
+    // Mixed automatic + manual + ai_covered + acknowledged + skipped + live runs agree across dock, badge, sidebar, and workbench grouping.
+    h.subscribe('sess-counts');
+    h.subscribe('sess-b');
+    const mixedRuns: LocalAgentRunSnapshot[] = [
+      makeRun({ runId: 'p-plain', sessionId: 'sess-counts', description: 'Plain pending' }),
+      makeRun({
+        runId: 'p-blocked',
+        sessionId: 'sess-counts',
+        description: 'Blocked overlap',
+        worktree: makeWorktree({
+          status: 'active',
+          agentMerge: { turn: 1, batchId: 'b-cnt', batchStartedAt: 100, status: 'needs_attention', stage: 'awaiting_decision', outcome: 'blocked', reason: 'overlapping_changes', decisionToken: 'tok-blk' },
+        }),
+      }),
+      makeRun({
+        runId: 'p-skipped',
+        sessionId: 'sess-counts',
+        description: 'Deferred branch',
+        worktree: makeWorktree({
+          status: 'active',
+          agentMerge: { turn: 1, batchId: 'b-cnt', batchStartedAt: 100, status: 'needs_attention', stage: 'complete', outcome: 'skipped', reason: 'user_skipped' },
+        }),
+      }),
+      makeRun({ runId: 'done-manual', sessionId: 'sess-counts', description: 'Manual UI merge', worktree: makeWorktree({ status: 'merged', mergedVia: 'ui', mergeCommit: 'abc123456789' }) }),
+      makeRun({ runId: 'done-ai', sessionId: 'sess-counts', description: 'AI covered active flag', worktree: makeWorktree({ status: 'active', agentMerge: { turn: 1, status: 'merged', stage: 'complete', outcome: 'ai_covered' } }) }),
+      makeRun({ runId: 'done-ack', sessionId: 'sess-counts', description: 'Legacy ack', worktree: makeWorktree({ status: 'active', acknowledgedWithoutProof: true }) }),
+      makeRun({ runId: 'live-run', sessionId: 'sess-counts', phase: 'running', description: 'Still executing' }),
+    ];
+    await h.publish('sess-counts', mixedRuns);
+
+    const dock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-counts', t: tZh });
+    const badge = h.render(h.exports.LocalAgentActivityBadge, { sessionId: 'sess-counts', t: tZh });
+    const sidebar = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-counts', t: tZh });
+    const grouped = h.exports.groupWorkbenchRuns(mixedRuns);
+    assert.equal(grouped[0].pendingMergeCount, 2);
+    assert.match(dock.html, /2 个待合入/);
+    assert.match(dock.html, />智能合入（2）</);
+    assert.match(badge.html, /2 个待合入/);
+    assert.match(sidebar.html, />智能合入（2）</);
+    assert.equal((sidebar.html.match(/class="dtr-la-wt-subrow"/g) ?? []).length, 2);
+
+    // Blocked awaiting_decision offers only skip (no resolve / acknowledge) and explains overlapping_changes + next step.
+    const blkActions = dock.buttons.filter(b => b.props['data-run-id'] === 'p-blocked').map(b => b.props['data-smart-merge-decision-action']);
+    assert.deepEqual(blkActions, ['skip', 'inspect']);
+    assert.match(dock.html, /多个任务修改了相同文件路径/);
+    assert.match(dock.html, /先合入其中一项后重试/);
+
+    // Cross-action manual lock disables the per-row decision button and blocks POST.
+    assert.equal(h.exports.tryAcquireWorktreeAction('p-blocked', 'merge'), true);
+    const lockedDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-counts', t: tZh });
+    const lockedSkip = lockedDock.buttons.find(b => b.props['data-run-id'] === 'p-blocked' && b.props['data-smart-merge-decision-action'] === 'skip');
+    assert.ok(lockedSkip && lockedSkip.props.disabled === true);
+    lockedSkip.props.onClick({ stopPropagation() {} });
+    assert.equal(h.decisionPosts.length, 0);
+    h.exports.releaseWorktreeAction('p-blocked');
+
+    // New batch on sess-b while sess-counts has open work stays completely preserved across alternating renders.
+    const sessBProc = makeRun({
+      runId: 'sb-1',
+      sessionId: 'sess-b',
+      description: 'Session B merge',
+      worktree: makeWorktree({ status: 'active', agentMerge: { turn: 1, batchId: 'b-sess-b', batchStartedAt: 200, status: 'processing', stage: 'merging', targetBranch: 'release/3.0' } }),
+    });
+    await h.publish('sess-b', [sessBProc]);
+    const bDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-b', t: tZh });
+    assert.match(bDock.html, /Session B merge/);
+    assert.match(bDock.html, /目标 release\/3\.0/);
+    assert.doesNotMatch(bDock.html, /Blocked overlap/);
+    assert.match(h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-counts', t: tZh }).html, /Blocked overlap/);
+
+    // WorktreeAgentMergeNotice renders calm neutral tones (never warning/error) for ai_covered, acknowledged, and skipped.
+    const aiNotice = formatWorktreeAgentMergeSummary(makeWorktree({ status: 'merged', agentMerge: { status: 'merged', outcome: 'ai_covered', reviewer: 'openai/gpt-5' } }), tZh);
+    const ackNotice = formatWorktreeAgentMergeSummary(makeWorktree({ status: 'merged', acknowledgedWithoutProof: true }), tZh);
+    const skipNotice = formatWorktreeAgentMergeSummary(makeWorktree({ status: 'active', agentMerge: { status: 'needs_attention', outcome: 'skipped', stage: 'complete' } }), tZh);
+    assert.equal(aiNotice?.tone, 'neutral');
+    assert.equal(aiNotice?.outcome, 'ai_covered');
+    assert.equal(ackNotice?.tone, 'neutral');
+    assert.equal(skipNotice?.tone, 'neutral');
+
+    // Focus-index helper picks next sibling on removal, clamps on tail removal, and ignores untouched rows.
+    const resolveIdx = h.exports.resolveFocusIndexAfterRemoval;
+    assert.equal(resolveIdx(['a', 'b', 'c'], ['a', 'c'], 'b'), 1);
+    assert.equal(resolveIdx(['a', 'b', 'c'], ['a', 'b'], 'c'), 1);
+    assert.equal(resolveIdx(['a'], [], 'a'), -1);
+    assert.equal(resolveIdx(['a', 'b'], ['a', 'c'], 'a'), -1);
+
+    // zh/en dictionary parity and no-push / cost / Git-verified cleanup scopes.
+    assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+    assert.match(en.wtAutoAgentMergeHint, /Opt-in/i);
+    assert.match(en.wtAutoAgentMergeHint, /never replays backlog or pushes to remote/i);
+    assert.match(en.wtSmartMergeTitle, /never pushes to remote/i);
+    assert.match(en.wtCleanupAfterMergeHint, /Git-verified/i);
+    assert.match(zh.wtAutoAgentMergeHint, /绝不推送远程/);
+    assert.match(zh.wtSmartMergeTitle, /绝不推送远程/);
+    assert.match(zh.wtCleanupAfterMergeHint, /Git 核实合入/);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('history reconstructs progress, repair count, batch summary and revert affordance from persisted rows', () => {
+  const progress = [
+    { at: 1, step: 'queued', reason: 'queued_for_main' },
+    { at: 2, step: 'repair', reason: 'resuming_agent', detail: 'npm run test failed' },
+    { at: 3, step: 'passed', reason: 'Matches task', checks: [{ script: 'test', durationMs: 91_000, status: 'unverified', reason: 'existing_failure', output: 'test output' }] },
+    { at: 4, step: 'committed', reason: 'Merged', detail: 'abcd1234' },
+  ];
+  const receipt = { turn: 1, batchId: 'batch-progress', stage: 'complete', status: 'merged',
+    outcome: 'newly_merged', decisionToken: 'revert-token-1', progress, repairRounds: 1, commit: 'abcd1234' };
+  const rows = [
+    makeRun({ runId: 'committed', sessionId: 'owner', worktree: makeWorktree({ status: 'merged', agentMerge: receipt }) }),
+    makeRun({ runId: 'exception', sessionId: 'owner', worktree: makeWorktree({ agentMerge: { ...receipt,
+      stage: 'awaiting_decision', status: 'needs_attention', outcome: 'blocked', progress: [{ at: 5, step: 'exception', reason: 'test failed' }] } }) }),
+  ];
+  const entries = buildSessionSmartMergeHistory({ sessionId: 'owner', runs: rows, t: makeT(zh), canInspectRun: true });
+  const committed = entries.find(entry => entry.runId === 'committed')!;
+  assert.deepEqual(committed.progress, progress);
+  assert.equal(committed.repairRounds, 1);
+  assert.equal(committed.revertToken, receipt.decisionToken);
+  assert.deepEqual(entries.filter(entry => entry.batchSummary).map(entry => entry.batchSummary), [{ merged: 1, covered: 0, exceptions: 1, spotChecks: 1 }]);
+});
+
+test('expanded timeline translates host reasons and check results but preserves the review text', async t => {
+  const h = await createWorkflowHarness();
+  t.after(h.dispose);
+  const steps = [
+    { at: 1, step: 'queued', reason: 'queued_for_main' },
+    { at: 2, step: 'review', reason: 'independent_review', checks: [
+      { script: 'test', durationMs: 91_000, status: 'unverified', reason: 'timeout', output: 'last test output' },
+    ] },
+    { at: 3, step: 'passed', reason: 'review_approved', modelText: 'The patch preserves existing results.' },
+  ];
+  const render = (dict: typeof en | typeof zh) => h.render(h.exports.MergeTimeline, { steps, rounds: 0, t: makeT(dict) }).html;
+  for (const label of ['已排队，等待合入本地 main', '建议抽查', '未能验证', '命令超时', '91000 ms', 'The patch preserves existing results.'])
+    assert.ok(render(zh).includes(label), label);
+  assert.match(render(en), /Spot check recommended/);
+});
+
+test('the batch completion notice counts unverified items directly from the response before SSE refresh', t => {
+  const sessionId = 'before-refresh';
+  t.after(() => clearSessionSmartMergeState());
+  completeSessionSmartMerge(sessionId, { runs: [], batchId: 'batch-checks', items: [
+    { runId: 'run-1', turn: 1, status: 'merged', stage: 'complete', outcome: 'newly_merged', progress: [
+      { at: 1, step: 'review', reason: 'independent_review', checks: [
+        { script: 'build', durationMs: 12, status: 'unverified', reason: 'sandbox_unavailable', output: '' },
+        { script: 'test', durationMs: 14, status: 'unverified', reason: 'sandbox_unavailable', output: '' },
+      ] },
+    ] },
+  ] });
+  assert.equal(getSessionSmartMergeUiState(sessionId)?.completionNotice?.spotCheckCount, 1);
 });

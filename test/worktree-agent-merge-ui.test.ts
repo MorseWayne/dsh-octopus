@@ -30,14 +30,16 @@ import {
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const require = createRequire(import.meta.url);
 
-test('a fresh page recovers the current session’s latest automatic batch, not old or foreign results', () => {
+test('a fresh page recovers only actionable automatic batches, skipping terminal-only, old, or foreign results', () => {
   const row = (runId: string, sessionId: string, batchId: string, batchStartedAt: number, status: 'merged' | 'needs_attention') =>
-    makeRun({ runId, sessionId, turns: 1, worktree: makeWorktree({ agentMerge: { status, turn: 1, batchId, batchStartedAt } }) });
+    makeRun({ runId, sessionId, turns: 1, worktree: makeWorktree({ status: status === 'merged' ? 'merged' : 'active', agentMerge: { status, turn: 1, batchId, batchStartedAt } }) });
   const state = latestSmartMerge([
     row('older', 'current', 'old', 1, 'merged'), row('new-a', 'current', 'new', 2, 'merged'),
     row('foreign', 'other', 'foreign', 3, 'merged'), row('new-b', 'current', 'new', 2, 'needs_attention'),
   ], 'current');
-  assert.equal(formatSessionSmartMergeSummary(state, makeT(zh))?.text, '已合入 1 项，1 项需确认');
+  assert.equal(formatSessionSmartMergeSummary(state, makeT(zh))?.text, '已合入 1 项，1 项需处理');
+  // Terminal-only batch is NOT reconstructed on reload.
+  assert.equal(latestSmartMerge([row('done-only', 'current', 'done-b', 5, 'merged')], 'current'), undefined);
   const outstanding = makeRun({ runId: 'waiting', sessionId: 'current', turns: 1, worktree: makeWorktree({
     agentMerge: { status: 'needs_attention', stage: 'awaiting_decision', outcome: 'diverged', decisionToken: 'original-token', turn: 1, batchId: 'old', batchStartedAt: 1 },
   }) });
@@ -290,7 +292,7 @@ test('requestSessionSmartMerge uses prefixed same-origin POST, validates session
         { runId: 'r2', turn: 1, status: 'needs_attention', reason: 'conflict' },
       ],
     }, tZh)?.text,
-    '已合入 1 项，1 项需确认',
+    '已合入 1 项，1 项需处理',
   );
   assert.equal(
     formatSessionSmartMergeSummary({
@@ -593,10 +595,14 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     const mixedZh = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
     const mixedEn = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tEn }));
     assert.match(mixedZh, /role="status"/);
-    assert.match(mixedZh, /data-smart-merge-state="mixed"/);
-    assert.match(mixedZh, /已合入 1 项，1 项需确认/);
+    assert.match(mixedZh, /data-smart-merge-state="needs_attention"/);
+    assert.match(mixedZh, /共2项 · 已处理1项/);
+    assert.match(mixedZh, /1 项待处理/);
+    assert.doesNotMatch(mixedZh, /data-run-id="m-1"/, 'Completed item leaves actionable inbox immediately');
+    assert.match(mixedZh, /data-run-id="m-2"/);
     assert.match(mixedZh, />智能合入（1）</);
-    assert.match(mixedEn, /Merged 1, 1 need attention/);
+    assert.match(mixedEn, /1 of 2 handled/);
+    assert.match(mixedEn, /1 need manual handling/);
     assert.match(mixedEn, />Smart merge \(1\)</);
 
     // Other session still has no stale summary from sess-main.
@@ -625,8 +631,9 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     const zeroPendingAfterMerge = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
     assert.doesNotMatch(zeroPendingAfterMerge, /data-smart-merge-action/, 'Batch button must hide when pending drops to 0');
     assert.match(zeroPendingAfterMerge, /role="status"/);
+    assert.match(zeroPendingAfterMerge, /data-smart-merge-toast=""/);
     assert.match(zeroPendingAfterMerge, /data-smart-merge-state="merged"/);
-    assert.match(zeroPendingAfterMerge, />已合入 1 项</, 'Result summary must stay visible even when pending drops to zero');
+    assert.match(zeroPendingAfterMerge, />1 项已处理，目标 main</, 'Transition to complete renders bounded dismissible completion notice');
 
     // 4. Error failure state is distinct from busy/pending and allows explicit retry.
     nextSmartMergeStatus = 500;
@@ -889,7 +896,8 @@ test('No per-task agent-merge actions anywhere across WorktreeActions, WorktreeD
     },
   }));
   assert.match(settledHtml, />主助手已合并</);
-  assert.match(settledHtml, /已合入 · 保留工作树/);
+  assert.match(settledHtml, /已合入（Git 核实）· 保留工作树/);
+  assert.match(settledHtml, /data-tone="success"/);
   assert.match(settledHtml, /998877665544/);
   assert.match(settledHtml, /Extra untracked artifact kept for inspection/);
   assert.doesNotMatch(settledHtml, /交给 Agent 合入|智能合入/);
@@ -1011,7 +1019,7 @@ test('LocalAgentWorktreeDock standalone styles and zero-HTTP mount/render behavi
 
   const { LocalAgentWorktreeDock, worktreeActionStyles } = dockOnly.exports;
   assert.match(worktreeActionStyles, /\.wt-dock button\.dtr-la-smart-merge-btn/);
-  assert.match(worktreeActionStyles, /\.dtr-la-smart-status\[data-tone="warning"\]/);
+  assert.match(worktreeActionStyles, /\.smw-chip\[data-tone="warning"\]/);
   assert.match(worktreeActionStyles, /\.wt-dock-head-actions/);
   assert.match(worktreeActionStyles, /@container \(max-width: 440px\)/);
 
@@ -1327,11 +1335,11 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     const sidebarMixedHtml = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-shared', t: tZh }));
     for (const html of [dockMixedHtml, sidebarMixedHtml]) {
       assert.match(html, />智能合入（2）</);
-      assert.match(html, /data-smart-merge-state="mixed"/);
+      assert.match(html, /data-smart-merge-state="needs_attention"/);
       assert.match(html, /data-tone="warning"/);
-      assert.match(html, /已合入 2 项，2 项需确认/);
-      assert.match(html, /查看需确认原因/);
-      assert.match(html, /合入时发生冲突/);
+      assert.match(html, /共4项 · 已处理2项/);
+      assert.match(html, /2 项待处理/);
+      assert.match(html, /存在冲突/);
     }
 
     // 5. Trigger from Sidebar -> Dock reflects busy immediately, clicking Dock sends NO second POST;
@@ -1374,10 +1382,12 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     const sidebarZeroAfterMerge = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-shared', t: tZh }));
     for (const html of [dockZeroAfterMerge, sidebarZeroAfterMerge]) {
       assert.doesNotMatch(html, /data-smart-merge-action/, 'Zero pending must hide bulk button');
+      assert.match(html, /data-smart-merge-toast=""/);
       assert.match(html, /data-smart-merge-state="merged"/);
       assert.match(html, /data-tone="success"/);
       assert.match(html, /role="status"/);
-      assert.match(html, />已合入 2 项</);
+      assert.match(html, />2 项已处理，目标 main</);
+      assert.match(html, /data-smart-merge-open-history=""/);
     }
 
     // 6. Empty result (items: []) with zero remaining pending keeps summary usable without bulk button.
@@ -1399,7 +1409,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     const dockEmptyResult = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-empty-res', t: tZh }));
     assert.doesNotMatch(dockEmptyResult, /data-smart-merge-action/);
     assert.match(dockEmptyResult, /data-smart-merge-state="empty"/);
-    assert.match(dockEmptyResult, />暂无可合入项</);
+    assert.match(dockEmptyResult, />暂无可处理项</);
 
     // 7. Manual worktree action lock and server-side processing disable Dock smart-merge button and block POST.
     assert.equal(tryAcquireWorktreeAction('iso-1', 'merge'), true);

@@ -1,7 +1,7 @@
 import * as React from 'react';
-import type { LocalAgentWorktreeInfo, WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
+import type { MergeProgress, LocalAgentWorktreeInfo, WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import type { Translate } from './settings-copy.ts';
-import { formatWorktreeAgentMergeSummary } from './worktree-agent-merge.ts';
+import { agentMergeReason, formatWorktreeAgentMergeSummary, needsMergeSpotCheck } from './worktree-agent-merge.ts';
 
 export const worktreeAgentMergeStyles = `
 .wt-agent-merge-notice {
@@ -31,6 +31,13 @@ export const worktreeAgentMergeStyles = `
   border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 44%, transparent);
   background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 10%, transparent);
 }
+.wt-agent-merge-notice[data-tone="neutral"] {
+  border-color: var(--dsw-alias-border-l2, rgba(128,128,128,.26));
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary, GrayText) 6%, transparent);
+}
+.wt-agent-merge-notice[data-outcome="acknowledged"] {
+  border-style: dashed;
+}
 .wt-agent-merge-head {
   display: flex;
   flex-wrap: wrap;
@@ -50,6 +57,13 @@ export const worktreeAgentMergeStyles = `
 }
 .wt-agent-merge-notice[data-tone="warning"] .wt-agent-merge-badge {
   color: var(--dsw-alias-state-warn-label, #c48f36);
+}
+.wt-agent-merge-notice[data-tone="neutral"] .wt-agent-merge-badge {
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
+.wt-agent-merge-actor {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, GrayText);
 }
 .wt-agent-merge-commit {
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -83,6 +97,32 @@ export function WorktreeMergeNotice({ preview, t }: { preview: WorktreeMergePref
   return <div role="status">{preview.conflicts ? <ConflictFiles conflicts={preview.conflicts} t={t}/> : text}</div>;
 }
 
+export function MergeTimeline({ steps, rounds, t }: { steps: MergeProgress[] | undefined; rounds: number | undefined; t: Translate }) {
+  const last = steps?.at(-1);
+  if (!steps || !last) return null;
+  const label = (event: MergeProgress) => event.step === 'repair' && event.round
+    ? t('mergeRepairRound', { round: event.round })
+    : event.step === 'passed' && needsMergeSpotCheck(steps) ? t('mergeReviewApproved') : t(`merge${event.step}`);
+  return <details>
+    <summary>{label(last)} · {t('mergeRounds')} {rounds ?? 0}{needsMergeSpotCheck(steps) && <> · {t('mergeSpotCheck')}</>}</summary>
+    <ol>{steps.map((event, index) => <li key={index}>
+      <time>{new Date(event.at).toLocaleTimeString()}</time> · <strong>{label(event)}</strong> {agentMergeReason(event.reason, t)}
+      {event.files?.length ? <ul>{event.files.map(file =>
+        <li key={file.path}><code>{file.path}</code> · {t(`sync${file.result}`)}</li>)}</ul> : null}
+      {event.modelText && <div>{event.modelText}</div>}
+      {event.checks?.map(check => <div key={check.script}>
+        <code>npm run {check.script}</code> · {t(`check${check.status}`)} · {check.durationMs} ms
+        {check.status !== 'passed' && <> · {t(`check${check.reason}`)}</>}
+        {check.newFailures?.length ? <ul>{check.newFailures.map(name => <li key={name}>{name}</li>)}</ul> : null}
+        {check.output && <pre style={{ whiteSpace: 'pre-wrap' }}>{check.output}</pre>}
+        {check.baselineDurationMs !== undefined && <details><summary>{t('checkBaseline')} · {check.baselineDurationMs} ms</summary>
+          <pre style={{ whiteSpace: 'pre-wrap' }}>{check.baselineOutput}</pre></details>}
+      </div>)}
+      {event.detail && <pre style={{ whiteSpace: 'pre-wrap' }}>{agentMergeReason(event.detail, t)}</pre>}
+    </li>)}</ol>
+  </details>;
+}
+
 export function WorktreeAgentMergeNotice({
   worktree,
   t,
@@ -98,6 +138,7 @@ export function WorktreeAgentMergeNotice({
     <div
       className={className ? `wt-agent-merge-notice ${className}` : 'wt-agent-merge-notice'}
       data-agent-merge-status={summary.status}
+      data-outcome={summary.outcome}
       data-tone={summary.tone}
       data-worktree-kept={summary.retainedWorktree ? 'true' : 'false'}
       role="status"
@@ -105,12 +146,17 @@ export function WorktreeAgentMergeNotice({
     >
       <div className="wt-agent-merge-head">
         <span className="wt-agent-merge-badge">{summary.badge}</span>
+        {summary.actor && <span className="wt-agent-merge-actor">{summary.actor}</span>}
+        {summary.targetBranch && (
+          <code className="wt-agent-merge-commit" title={summary.targetBranch}>→ {summary.targetBranch}</code>
+        )}
         {summary.commit && (
           <code className="wt-agent-merge-commit" title={summary.commit}>
             {summary.commit.slice(0, 12)}
           </code>
         )}
       </div>
+      <MergeTimeline steps={worktree?.agentMerge?.progress} rounds={worktree?.agentMerge?.repairRounds} t={t}/>
       {summary.detail && <div className="wt-agent-merge-reason">{summary.detail}</div>}
     </div>
   );

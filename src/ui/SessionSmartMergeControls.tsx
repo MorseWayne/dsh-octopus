@@ -1,9 +1,6 @@
 import * as React from 'react';
-import {
-  isLocalAgentRunLive,
-  type LocalAgentRunSnapshot,
-  type LocalAgentWorktreeInfo,
-} from '../core/local-agent-runs.ts';
+import { MergeTimeline } from './WorktreeMergeNotice.tsx';
+import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   observeLocalAgentRunsList,
@@ -14,23 +11,30 @@ import {
 import type { Translate } from './settings-copy.ts';
 import {
   agentMergeReason,
+  buildSessionSmartMergeHistory,
   buildSessionSmartMergeWorkflow,
-  clearSessionSmartMergeState,
+  clearLocalSessionSmartMerge,
+  completeSessionSmartMerge,
   dismissSmartMergeBatch,
   endSmartMergeDecision,
   getActiveWorktreeAction,
   getSessionSmartMergeState,
   getSessionSmartMergeUiState,
+  hasPendingWorktree,
   invalidateSmartMergeDecisionToken,
+  isPrimarySmartMergeSurface,
+  isRunPendingMerge,
   isSessionSmartMergeBusy,
-  latestSmartMerge,
   markSmartMergeDecisionUnsupported,
+  readLatestSmartMergeBatch,
   readWorktreeAgentMerge,
   recordSmartMergeDecisionResult,
+  registerSmartMergeSurface,
   sanitizeSmartMergeErrorText,
   setSessionSmartMergeState,
   setSmartMergeBatchExpanded,
   setSmartMergeDecisionNotice,
+  setSmartMergeHistoryOpen,
   smartMergeBatchSignature,
   smartMergeReceiptFingerprint,
   subscribeSessionSmartMerge,
@@ -40,14 +44,24 @@ import {
   tryBeginSmartMergeDecision,
   type SessionSmartMergeSummary,
   type SmartMergeDecisionAction,
+  type SmartMergeHistoryEntry,
+  type SmartMergeSurfaceVariant,
   type SmartMergeWorkflowRow,
   type SmartMergeWorkflowView,
 } from './worktree-agent-merge.ts';
 
+export { hasPendingWorktree };
 export type PendingWorktreeRun = LocalAgentRunSnapshot & { worktree: LocalAgentWorktreeInfo };
 
-export function hasPendingWorktree(run: LocalAgentRunSnapshot): run is PendingWorktreeRun {
-  return !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active';
+export function resolveFocusIndexAfterRemoval(
+  prevIds: readonly string[],
+  nextIds: readonly string[],
+  focusedRunId: string | undefined,
+): number {
+  if (!focusedRunId || nextIds.length === 0 || nextIds.includes(focusedRunId)) return -1;
+  const prevIndex = prevIds.indexOf(focusedRunId);
+  if (prevIndex < 0) return -1;
+  return Math.min(prevIndex, nextIds.length - 1);
 }
 
 export const sessionSmartMergeStyles = `
@@ -81,10 +95,32 @@ export const sessionSmartMergeStyles = `
 .wt-actions button.dtr-la-smart-merge-btn:enabled:hover {
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4b8fe2) 18%, transparent);
 }
+.smw-history-trigger {
+  flex: none;
+  white-space: nowrap;
+  padding: 1px 7px;
+  min-height: 22px;
+  border-radius: 5px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .24));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.smw-history-trigger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, .1));
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
 .dtr-la-smart-merge-btn:focus-visible,
 .wt-dock button.dtr-la-smart-merge-btn:focus-visible,
 .wt-actions button.dtr-la-smart-merge-btn:focus-visible,
-.smw-card button:focus-visible {
+.smw-history-trigger:focus-visible,
+.smw-card:focus-visible,
+.smw-card button:focus-visible,
+.smw-row:focus-visible {
   outline: 1.5px solid var(--dsw-alias-brand-primary, #58a6ff);
   outline-offset: 1px;
 }
@@ -95,31 +131,6 @@ export const sessionSmartMergeStyles = `
   opacity: 0.55;
   cursor: default;
 }
-.dtr-la-smart-status {
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11.5px;
-  line-height: 18px;
-  font-variant-numeric: tabular-nums;
-  background: color-mix(in srgb, currentColor 8%, transparent);
-  color: var(--dsw-alias-label-secondary, GrayText);
-}
-.dtr-la-smart-status[data-tone="success"] {
-  color: var(--dsw-alias-state-success-primary, #3fb950);
-}
-.dtr-la-smart-status[data-tone="warning"] {
-  color: var(--dsw-alias-state-warn-label, #c48f36);
-}
-.dtr-la-smart-status[data-tone="error"] {
-  color: var(--dsw-alias-state-error-primary, #e5534b);
-}
-.dtr-la-smart-status[data-tone="info"] {
-  color: var(--dsw-alias-brand-primary, #4b8fe2);
-}
-
 .smw-card {
   position: relative;
   isolation: isolate;
@@ -148,7 +159,37 @@ export const sessionSmartMergeStyles = `
   flex: 1 0 100%;
   width: 100%;
   border-radius: var(--dsw-radius-sm, 8px);
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, Canvas) 92%, var(--dsw-alias-label-primary, CanvasText) 2%);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, Canvas) 94%, var(--dsw-alias-label-primary, CanvasText) 2%);
+}
+.smw-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 7px 10px 7px 12px;
+}
+.smw-card[data-variant="sidebar"] .smw-toast {
+  padding: 6px 8px 6px 10px;
+}
+.smw-toast-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+  flex: 1 1 12em;
+  overflow-wrap: anywhere;
+}
+.smw-toast-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-variant-numeric: tabular-nums;
+}
+.smw-toast[data-tone="error"] .smw-toast-text {
+  color: var(--dsw-alias-state-error-primary, #e5534b);
 }
 .smw-head {
   display: flex;
@@ -156,10 +197,10 @@ export const sessionSmartMergeStyles = `
   justify-content: space-between;
   gap: 6px 8px;
   min-width: 0;
-  padding: 7px 10px 4px 11px;
+  padding: 7px 10px 7px 11px;
 }
 .smw-card[data-variant="sidebar"] .smw-head {
-  padding: 6px 8px 4px 9px;
+  padding: 6px 8px 6px 9px;
 }
 .smw-head-main {
   display: flex;
@@ -201,6 +242,17 @@ export const sessionSmartMergeStyles = `
   color: var(--dsw-alias-label-secondary, GrayText);
   white-space: nowrap;
 }
+.smw-progress-track {
+  height: 2px;
+  width: 100%;
+  background: color-mix(in srgb, var(--dsw-alias-border-l2, rgba(128, 128, 128, .22)) 70%, transparent);
+  overflow: hidden;
+}
+.smw-progress-fill {
+  height: 100%;
+  background: var(--dsw-alias-brand-primary, #4b8fe2);
+  transition: width 180ms ease-out;
+}
 .smw-head-controls {
   display: inline-flex;
   align-items: center;
@@ -227,6 +279,14 @@ export const sessionSmartMergeStyles = `
 .smw-icon-btn:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, .1));
   color: var(--dsw-alias-label-primary, CanvasText);
+}
+.smw-link-btn {
+  color: var(--dsw-alias-brand-primary, LinkText);
+  font-weight: 500;
+}
+.smw-link-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4b8fe2) 10%, transparent);
+  color: var(--dsw-alias-brand-primary, LinkText);
 }
 .smw-chevron {
   flex: none;
@@ -268,25 +328,14 @@ button[aria-expanded="true"] > .smw-chevron {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.38; }
 }
-.smw-summary-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 6px;
-  min-width: 0;
-  padding: 0 10px 7px 11px;
-}
-.smw-card[data-variant="sidebar"] .smw-summary-bar {
-  padding: 0 8px 6px 9px;
-}
 .smw-chip {
   font-size: 11px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
-  padding: 1px 5px;
+  padding: 0 5px;
   border-radius: 4px;
   color: var(--dsw-alias-label-secondary, GrayText);
-  background: color-mix(in srgb, currentColor 7%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
   white-space: nowrap;
 }
 .smw-chip[data-tone="success"] {
@@ -295,15 +344,15 @@ button[aria-expanded="true"] > .smw-chevron {
 .smw-chip[data-tone="warning"] {
   color: var(--dsw-alias-state-warn-label, #c48f36);
 }
-.smw-legacy-details {
-  min-width: 0;
-  max-width: 100%;
-  font-size: 11px;
-  color: var(--dsw-alias-label-secondary, GrayText);
-  overflow-wrap: anywhere;
+.smw-chip[data-tone="error"] {
+  color: var(--dsw-alias-state-error-primary, #e5534b);
 }
-.smw-legacy-details summary {
-  cursor: pointer;
+.smw-chip[data-kind="acknowledged"] {
+  background: transparent;
+  border: 0.5px dashed var(--dsw-alias-border-l2, rgba(128, 128, 128, .4));
+}
+.smw-chip[data-kind="ai_covered"] {
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .32));
 }
 .smw-list {
   list-style: none;
@@ -366,22 +415,33 @@ button[aria-expanded="true"] > .smw-chevron {
 .smw-badge[data-tone="success"] {
   color: var(--dsw-alias-state-success-primary, #3fb950);
 }
-.smw-badge[data-outcome="already_integrated"] {
+.smw-badge[data-history-category="git_already_integrated"] {
   background: transparent;
   border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 42%, transparent);
 }
+.smw-badge[data-history-category="ai_covered"] {
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary, GrayText) 12%, transparent);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .32));
+}
+.smw-badge[data-history-category="user_acknowledged"] {
+  color: var(--dsw-alias-label-secondary, GrayText);
+  background: transparent;
+  border: 0.5px dashed var(--dsw-alias-border-l2, rgba(128, 128, 128, .44));
+}
+.smw-badge[data-history-category="deferred"] {
+  color: var(--dsw-alias-label-secondary, GrayText);
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary, GrayText) 8%, transparent);
+}
 .smw-badge[data-tone="warning"] {
   color: var(--dsw-alias-state-warn-label, #c48f36);
-}
-.smw-badge[data-outcome="acknowledged"] {
-  background: transparent;
-  border: 0.5px dashed color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 54%, transparent);
 }
 .smw-badge[data-tone="error"] {
   color: var(--dsw-alias-state-error-primary, #e5534b);
 }
 .smw-meta,
-.smw-reason {
+.smw-reason,
+.smw-next-step {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -392,6 +452,10 @@ button[aria-expanded="true"] > .smw-chevron {
   line-height: 16px;
   color: var(--dsw-alias-label-secondary, GrayText);
   overflow-wrap: anywhere;
+}
+.smw-reason {
+  color: var(--dsw-alias-label-primary, CanvasText);
+  opacity: 0.88;
 }
 .smw-paths {
   padding-left: 13px;
@@ -437,34 +501,13 @@ button[aria-expanded="true"] > .smw-chevron {
   overflow-wrap: anywhere;
   color: var(--dsw-alias-label-primary, CanvasText);
 }
-.smw-decision {
-  margin: 2px 0 0 13px;
-  padding: 7px 8px;
-  border-radius: 6px;
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 36%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 6%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.smw-decision-note {
-  margin: 0;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-secondary, GrayText);
-  overflow-wrap: anywhere;
-}
-.smw-decision-actions,
-.smw-row-links {
+.smw-row-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 2px 0 0 13px;
   min-width: 0;
-}
-.smw-row-links {
-  padding-left: 13px;
 }
 .smw-action-btn {
   display: inline-flex;
@@ -496,12 +539,8 @@ button[aria-expanded="true"] > .smw-chevron {
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4b8fe2) 22%, transparent);
 }
 .smw-action-btn[data-emphasis="caution"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 46%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 11%, transparent);
-  color: var(--dsw-alias-state-warn-label, #c48f36);
-}
-.smw-action-btn[data-emphasis="caution"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 20%, transparent);
+  border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, .42));
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, CanvasText) 6%, transparent);
 }
 .smw-action-btn[data-emphasis="quiet"] {
   border-color: transparent;
@@ -523,6 +562,13 @@ button[aria-expanded="true"] > .smw-chevron {
 .smw-row-notice[data-tone="error"] {
   color: var(--dsw-alias-state-error-primary, #e5534b);
 }
+.smw-empty {
+  margin: 0;
+  padding: 10px 11px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .18));
+}
 @container (max-width: 380px) {
   .smw-row-head {
     flex-wrap: wrap;
@@ -534,13 +580,11 @@ button[aria-expanded="true"] > .smw-chevron {
   .smw-badges {
     padding-left: 13px;
   }
-  .smw-decision {
-    margin-left: 0;
-  }
   .smw-meta,
   .smw-reason,
+  .smw-next-step,
   .smw-paths,
-  .smw-row-links,
+  .smw-row-actions,
   .smw-row-notice {
     padding-left: 0;
     margin-left: 0;
@@ -552,7 +596,8 @@ button[aria-expanded="true"] > .smw-chevron {
 }
 @media (pointer: coarse) {
   .smw-icon-btn,
-  .smw-paths-toggle {
+  .smw-paths-toggle,
+  .smw-history-trigger {
     min-height: 36px;
     padding: 4px 9px;
   }
@@ -566,7 +611,8 @@ button[aria-expanded="true"] > .smw-chevron {
   .smw-row-dot[data-active="true"] {
     animation: none;
   }
-  .smw-chevron {
+  .smw-chevron,
+  .smw-progress-fill {
     transition: none;
   }
 }
@@ -574,19 +620,28 @@ button[aria-expanded="true"] > .smw-chevron {
 
 export interface SessionSmartMergeController {
   scopedSessionId?: string;
+  pendingRuns: readonly PendingWorktreeRun[];
   pendingCount: number;
   submitting: boolean;
   serverProcessing: boolean;
   busy: boolean;
   manualBusy: boolean;
+  isPrimarySurface: boolean;
   showButton: boolean;
   showWorkflow: boolean;
+  history: readonly SmartMergeHistoryEntry[];
+  historyOpen: boolean;
+  historyId: string;
+  historyToggleRef: React.RefObject<HTMLButtonElement | null>;
   summary?: SessionSmartMergeSummary;
   workflow?: SmartMergeWorkflowView;
   trigger: () => Promise<void>;
   submitDecision: (row: SmartMergeWorkflowRow, action: SmartMergeDecisionAction) => Promise<void>;
   toggleExpanded: () => void;
   dismiss: () => void;
+  openHistory: () => void;
+  closeHistory: (restoreFocus?: boolean) => void;
+  toggleHistory: () => void;
   togglePaths: (row: SmartMergeWorkflowRow) => void;
   inspectRun: (runId: string) => void;
   isRowManualBusy: (runId: string) => boolean;
@@ -601,9 +656,22 @@ export function useSessionSmartMergeController(
   sessionId: string | undefined,
   rawRuns: readonly LocalAgentRunSnapshot[],
   t: Translate,
-  options?: { onInspectRun?: (runId: string) => void },
+  options?: { variant?: SmartMergeSurfaceVariant; onInspectRun?: (runId: string) => void },
 ): SessionSmartMergeController {
+  const variant: SmartMergeSurfaceVariant = options?.variant ?? 'dock';
+  const surfaceId = React.useId();
+  const historyToggleRef = React.useRef<HTMLButtonElement | null>(null);
   const scopedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
+
+  React.useEffect(() => () => {
+    setSmartMergeHistoryOpen(scopedSessionId, variant, false);
+  }, [scopedSessionId, variant]);
+
+  React.useEffect(
+    () => registerSmartMergeSurface(scopedSessionId, surfaceId, variant),
+    [scopedSessionId, surfaceId, variant],
+  );
+
   const runs = React.useMemo(
     () => (scopedSessionId ? rawRuns.filter(r => r.sessionId === scopedSessionId) : []),
     [rawRuns, scopedSessionId],
@@ -618,8 +686,17 @@ export function useSessionSmartMergeController(
     () => getSessionSmartMergeUiState(scopedSessionId),
     () => getSessionSmartMergeUiState(scopedSessionId),
   );
+  const isPrimarySurface = React.useSyncExternalStore(
+    subscribeSessionSmartMerge,
+    () => isPrimarySmartMergeSurface(scopedSessionId, surfaceId, variant),
+    () => isPrimarySmartMergeSurface(scopedSessionId, surfaceId, variant),
+  );
 
-  const pendingRuns = React.useMemo(() => runs.filter(hasPendingWorktree), [runs]);
+  const historyOpen = uiState?.historyOpenByVariant[variant] === true;
+  const pendingRuns = React.useMemo(
+    () => runs.filter((run): run is PendingWorktreeRun => isRunPendingMerge(run, uiState)),
+    [runs, uiState],
+  );
   const pendingCount = pendingRuns.length;
   const manualBusyKey = () => pendingRuns.map(r => `${r.runId}:${getActiveWorktreeAction(r.runId) ?? ''}`).join(',');
   React.useSyncExternalStore(subscribeWorktreeAction, manualBusyKey, manualBusyKey);
@@ -637,21 +714,32 @@ export function useSessionSmartMergeController(
     }),
     [scopedSessionId, runs, smartMerge, uiState, t, canInspectRun],
   );
+  const history = React.useMemo(
+    () => buildSessionSmartMergeHistory({
+      sessionId: scopedSessionId,
+      runs,
+      t,
+      canInspectRun,
+    }),
+    [scopedSessionId, runs, t, canInspectRun],
+  );
 
   const submitting = smartMerge?.phase === 'submitting';
   const serverProcessing = pendingRuns.some(r => readWorktreeAgentMerge(r.worktree)?.status === 'processing');
   const decisionInFlight = uiState ? Object.keys(uiState.activeDecisions).length > 0 : false;
   const busy = submitting || serverProcessing || decisionInFlight || Boolean(workflow?.hasActiveItems);
   const showButton = Boolean(scopedSessionId && (pendingCount > 0 || submitting));
-  const showWorkflow = Boolean(workflow && !workflow.dismissed);
+  const suppressedSecondaryToast = workflow?.kind === 'complete_notice' && !isPrimarySurface;
+  const showWorkflow = Boolean(workflow && !workflow.dismissed && !suppressedSecondaryToast);
   const summary = showWorkflow && workflow && !submitting && workflow.summary.kind !== 'processing'
     ? workflow.summary
     : undefined;
+  const historyId = `smw-history-${variant}-${domIdPart(scopedSessionId ?? 'none')}`;
 
   const trigger = React.useCallback(async () => {
     if (!scopedSessionId || busy || !pendingCount || isSessionSmartMergeBusy(scopedSessionId)) return;
     if (pendingRuns.some(r => getActiveWorktreeAction(r.runId))) return;
-    const previousStreamed = latestSmartMerge(runs, scopedSessionId);
+    const previousStreamed = readLatestSmartMergeBatch(runs, scopedSessionId, uiState);
     const previousBatchId = previousStreamed?.batchId ?? smartMerge?.batchId;
     const previousBatchSignature = previousStreamed ? smartMergeBatchSignature(previousStreamed) : undefined;
     const seedItems = pendingRuns.map(run => ({
@@ -669,29 +757,24 @@ export function useSessionSmartMergeController(
     const targetSessionId = scopedSessionId;
     try {
       const res = await requestSessionSmartMerge(targetSessionId);
-      // Both entry points stay locked until the current session's snapshot
-      // has caught up (or its bounded refresh fails).
       await observeLocalAgentRunsList(targetSessionId).refresh();
+      const latestRuns = observeLocalAgentRunsList(targetSessionId).getSnapshot().runs;
       if (res.ok) {
         const resBatchId = res.batchId ?? res.items.find(item => item.batchId)?.batchId;
-        const latestRuns = observeLocalAgentRunsList(targetSessionId).getSnapshot().runs;
         const sawLiveReceipt = Boolean(
           resBatchId && latestRuns.some(r => r.sessionId === targetSessionId && readWorktreeAgentMerge(r.worktree)?.batchId === resBatchId),
         );
-        setSessionSmartMergeState(targetSessionId, {
-          phase: 'result',
+        completeSessionSmartMerge(targetSessionId, {
           items: res.items,
+          runs: latestRuns,
           ...(resBatchId ? { batchId: resBatchId } : {}),
           ...(previousBatchId ? { previousBatchId } : {}),
           ...(previousBatchSignature ? { previousBatchSignature } : {}),
           ...(sawLiveReceipt ? { sawLiveReceipt: true } : {}),
-          openedByTrigger: true,
           seedItems,
         });
       } else if (res.alreadyProcessing) {
-        // The stream reports live work. Don't latch a stale busy message if
-        // the run settles between this response and the next snapshot.
-        if (!res.duplicate) clearSessionSmartMergeState(targetSessionId);
+        if (!res.duplicate) clearLocalSessionSmartMerge(targetSessionId);
       } else {
         setSessionSmartMergeState(targetSessionId, {
           phase: 'error',
@@ -710,7 +793,7 @@ export function useSessionSmartMergeController(
     } finally {
       void observeLocalAgentRunsList().refresh();
     }
-  }, [busy, pendingCount, pendingRuns, runs, scopedSessionId, smartMerge?.batchId]);
+  }, [busy, pendingCount, pendingRuns, runs, scopedSessionId, smartMerge?.batchId, uiState]);
 
   const submitDecision = React.useCallback(async (row: SmartMergeWorkflowRow, action: SmartMergeDecisionAction) => {
     const targetSessionId = scopedSessionId;
@@ -719,7 +802,8 @@ export function useSessionSmartMergeController(
     if (!targetSessionId || !batchId || !token || !row.decisionKind || !row.allowedActions.includes(action)) return;
     if (getActiveWorktreeAction(row.runId)) return;
     const listObserver = observeLocalAgentRunsList(targetSessionId);
-    const beforeRun = listObserver.getSnapshot().runs.find(r => r.runId === row.runId && r.sessionId === targetSessionId);
+    const beforeRuns = listObserver.getSnapshot().runs;
+    const beforeRun = beforeRuns.find(r => r.runId === row.runId && r.sessionId === targetSessionId);
     const beforeFingerprint = beforeRun
       ? smartMergeReceiptFingerprint(readWorktreeAgentMerge(beforeRun.worktree), beforeRun.worktree)
       : row.sourceFingerprint;
@@ -739,19 +823,26 @@ export function useSessionSmartMergeController(
         releaseLock = false;
         return;
       }
+      if (res.ok) {
+        recordSmartMergeDecisionResult(
+          targetSessionId,
+          {
+            item: { ...res.item, batchId: res.item.batchId ?? batchId },
+            replacedToken: token,
+            beforeFingerprint,
+          },
+          beforeRuns,
+        );
+        await listObserver.refresh();
+        return;
+      }
       await listObserver.refresh();
       const afterRun = listObserver.getSnapshot().runs.find(r => r.runId === row.runId && r.sessionId === targetSessionId);
       const afterFingerprint = afterRun
         ? smartMergeReceiptFingerprint(readWorktreeAgentMerge(afterRun.worktree), afterRun.worktree)
         : beforeFingerprint;
 
-      if (res.ok) {
-        recordSmartMergeDecisionResult(targetSessionId, {
-          item: { ...res.item, batchId: res.item.batchId ?? batchId },
-          replacedToken: token,
-          beforeFingerprint,
-        });
-      } else if (res.alreadyProcessing) {
+      if (res.alreadyProcessing) {
         invalidateSmartMergeDecisionToken(targetSessionId, row.runId, token);
       } else if (res.stale) {
         invalidateSmartMergeDecisionToken(targetSessionId, row.runId, token);
@@ -805,6 +896,22 @@ export function useSessionSmartMergeController(
     dismissSmartMergeBatch(scopedSessionId, workflow.batchKey);
   }, [scopedSessionId, workflow]);
 
+  const openHistory = React.useCallback(() => {
+    setSmartMergeHistoryOpen(scopedSessionId, variant, true);
+  }, [scopedSessionId, variant]);
+
+  const closeHistory = React.useCallback((restoreFocus = false) => {
+    setSmartMergeHistoryOpen(scopedSessionId, variant, false);
+    if (restoreFocus && typeof queueMicrotask === 'function') {
+      queueMicrotask(() => historyToggleRef.current?.focus());
+    }
+  }, [scopedSessionId, variant]);
+
+  const toggleHistory = React.useCallback(() => {
+    const currentlyOpen = getSessionSmartMergeUiState(scopedSessionId)?.historyOpenByVariant[variant] === true;
+    setSmartMergeHistoryOpen(scopedSessionId, variant, !currentlyOpen);
+  }, [scopedSessionId, variant]);
+
   const togglePaths = React.useCallback((row: SmartMergeWorkflowRow) => {
     if (!scopedSessionId || !workflow) return;
     toggleSmartMergeRowPaths(scopedSessionId, `${workflow.batchKey}:${row.runId}:${row.turn}`);
@@ -823,19 +930,28 @@ export function useSessionSmartMergeController(
 
   return {
     ...(scopedSessionId ? { scopedSessionId } : {}),
+    pendingRuns,
     pendingCount,
     submitting,
     serverProcessing,
     busy,
     manualBusy,
+    isPrimarySurface,
     showButton,
     showWorkflow,
+    history,
+    historyOpen,
+    historyId,
+    historyToggleRef,
     ...(summary ? { summary } : {}),
     ...(workflow ? { workflow } : {}),
     trigger,
     submitDecision,
     toggleExpanded,
     dismiss,
+    openHistory,
+    closeHistory,
+    toggleHistory,
     togglePaths,
     inspectRun,
     isRowManualBusy,
@@ -879,6 +995,32 @@ export function SessionSmartMergeButton({
   );
 }
 
+export function SessionSmartMergeHistoryButton({
+  controller,
+  t,
+}: {
+  controller: SessionSmartMergeController;
+  t: Translate;
+}) {
+  if (controller.history.length === 0) return null;
+  return (
+    <button
+      ref={controller.historyToggleRef}
+      type="button"
+      className="smw-history-trigger"
+      data-smart-merge-history-toggle=""
+      aria-expanded={controller.historyOpen}
+      aria-controls={controller.historyId}
+      onClick={event => {
+        event?.stopPropagation?.();
+        controller.toggleHistory();
+      }}
+    >
+      {t('wtSmartMergeHistoryButton', { count: controller.history.length })}
+    </button>
+  );
+}
+
 function ChevronIcon({ size = 11 }: { size?: number }) {
   return (
     <svg className="smw-chevron" width={size} height={size} viewBox="0 0 12 12" aria-hidden>
@@ -895,6 +1037,28 @@ function DismissIcon() {
   );
 }
 
+function liveRegionProps(isPrimary: boolean, assertive: boolean): Record<string, string> {
+  if (!isPrimary) return {};
+  return {
+    role: assertive ? 'alert' : 'status',
+    'aria-live': assertive ? 'assertive' : 'polite',
+    'aria-atomic': 'true',
+  };
+}
+
+function actionLabel(action: SmartMergeDecisionAction, submitting: boolean, t: Translate): string {
+  if (submitting) return t('wtSmartMergeSendingAction');
+  if (action === 'resolve') return t('wtSmartMergeResolveAction');
+  if (action === 'acknowledge') return t('wtSmartMergeAckAction');
+  return t('wtSmartMergeSkipAction');
+}
+
+function actionEmphasis(action: SmartMergeDecisionAction): 'primary' | 'caution' | 'quiet' {
+  if (action === 'resolve') return 'primary';
+  if (action === 'acknowledge') return 'caution';
+  return 'quiet';
+}
+
 export function SessionSmartMergeWorkflow({
   controller,
   t,
@@ -902,27 +1066,175 @@ export function SessionSmartMergeWorkflow({
 }: {
   controller: SessionSmartMergeController;
   t: Translate;
-  variant?: 'dock' | 'sidebar';
+  variant?: SmartMergeSurfaceVariant;
 }) {
   const workflow = controller.workflow;
+  const cardRef = React.useRef<HTMLElement | null>(null);
+  const prevRowIdsRef = React.useRef<string[]>([]);
+  const focusedRunIdRef = React.useRef<string | undefined>(undefined);
+  const rowIdsKey = workflow ? workflow.rows.map(row => row.runId).join('\0') : '';
+
+  React.useEffect(() => {
+    const prevIds = prevRowIdsRef.current;
+    const nextIds = rowIdsKey ? rowIdsKey.split('\0') : [];
+    prevRowIdsRef.current = nextIds;
+    const lostRunId = focusedRunIdRef.current;
+    if (!lostRunId || nextIds.includes(lostRunId)) return;
+    focusedRunIdRef.current = undefined;
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const card = cardRef.current;
+    if (active && active !== document.body && card?.contains(active)) return;
+    const nextIndex = resolveFocusIndexAfterRemoval(prevIds, nextIds, lostRunId);
+    if (nextIndex >= 0 && card) {
+      const targetId = nextIds[nextIndex];
+      const rows = card.querySelectorAll<HTMLLIElement>('li[data-run-id]');
+      const rowEl = Array.from(rows).find(el => el.dataset.runId === targetId);
+      const focusable = rowEl?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? rowEl;
+      focusable?.focus();
+    } else if (card) {
+      const fallback = card.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? card;
+      fallback.focus();
+    }
+  }, [rowIdsKey, workflow?.kind]);
+
   if (!controller.showWorkflow || !workflow) return null;
 
+  const spotChecks = workflow.spotCheckCount;
+  const isPrimary = controller.isPrimarySurface;
   const summary = workflow.summary;
+  const ownerAttr = isPrimary ? 'primary' : 'secondary';
+
+  if (workflow.kind === 'complete_notice' && workflow.completionNotice) {
+    const notice = workflow.completionNotice;
+    const showBreakdown = notice.aiCoveredCount > 0 || notice.acknowledgedCount > 0;
+    return (
+      <section
+        ref={cardRef}
+        tabIndex={-1}
+        className="smw-card"
+        data-smart-merge-workflow=""
+        data-smart-merge-toast=""
+        data-variant={variant}
+        data-phase="complete_notice"
+        data-tone={summary.tone}
+        data-live-owner={ownerAttr}
+        aria-label={t('wtSmartMergeCardLabel')}
+      >
+        <div className="smw-toast" data-tone={summary.tone}>
+          <div className="smw-toast-main" {...liveRegionProps(isPrimary, false)}>
+            <span className="smw-dot" data-tone={summary.tone} aria-hidden />
+            <span className="smw-toast-text" data-smart-merge-state={summary.kind}>{controller.history.some(entry => entry.batchId === workflow.batchId && entry.progress) ? t('mergeBatch', { merged: notice.gitVerifiedCount, covered: notice.aiCoveredCount, exceptions: workflow.exceptionCount }) : summary.text}</span>
+            {spotChecks > 0 && <span>{t('mergeBatchSpotChecks', { count: spotChecks })}</span>}
+            {notice.singleCommit && notice.newlyMergedCount === 1 && notice.completedCount === 1 && (
+              <code className="smw-code" title={notice.singleCommit}>{notice.singleCommit.slice(0, 8)}</code>
+            )}
+            {showBreakdown && notice.gitVerifiedCount > 0 && (
+              <span className="smw-chip" data-tone="success" data-kind="git_verified">
+                {t('wtSmartMergeChipGitVerified', { count: notice.gitVerifiedCount })}
+              </span>
+            )}
+            {showBreakdown && notice.aiCoveredCount > 0 && (
+              <span className="smw-chip" data-kind="ai_covered">
+                {t('wtSmartMergeChipAiCovered', { count: notice.aiCoveredCount })}
+              </span>
+            )}
+            {showBreakdown && notice.acknowledgedCount > 0 && (
+              <span className="smw-chip" data-kind="acknowledged">
+                {t('wtSmartMergeChipAcknowledged', { count: notice.acknowledgedCount })}
+              </span>
+            )}
+          </div>
+          <div className="smw-head-controls">
+            {controller.history.length > 0 && (
+              <button
+                type="button"
+                className="smw-icon-btn smw-link-btn"
+                data-smart-merge-open-history=""
+                onClick={event => {
+                  event?.stopPropagation?.();
+                  controller.openHistory();
+                }}
+              >
+                {t('wtSmartMergeViewHistory')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="smw-icon-btn"
+              data-smart-merge-dismiss=""
+              aria-label={t('wtSmartMergeDismiss')}
+              title={t('wtSmartMergeDismiss')}
+              onClick={event => {
+                event?.stopPropagation?.();
+                controller.dismiss();
+              }}
+            >
+              <DismissIcon />
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (workflow.kind === 'error') {
+    return (
+      <section
+        ref={cardRef}
+        tabIndex={-1}
+        className="smw-card"
+        data-smart-merge-workflow=""
+        data-variant={variant}
+        data-phase="error"
+        data-tone="error"
+        data-live-owner={ownerAttr}
+        aria-label={t('wtSmartMergeCardLabel')}
+      >
+        <div className="smw-toast" data-tone="error">
+          <div className="smw-toast-main" {...liveRegionProps(isPrimary, true)}>
+            <span className="smw-dot" data-tone="error" aria-hidden />
+            <span className="smw-toast-text" data-smart-merge-state="error">{summary.text}</span>
+          </div>
+          <div className="smw-head-controls">
+            <button
+              type="button"
+              className="smw-icon-btn"
+              data-smart-merge-dismiss=""
+              aria-label={t('wtSmartMergeDismiss')}
+              title={t('wtSmartMergeDismiss')}
+              onClick={event => {
+                event?.stopPropagation?.();
+                controller.dismiss();
+              }}
+            >
+              <DismissIcon />
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   const listId = `smw-list-${variant}-${domIdPart(workflow.batchKey)}`;
-  const showSplitMergedChips = workflow.newlyMergedCount > 0 && workflow.alreadyIntegratedCount > 0;
-  const showActiveBreakdown = workflow.phase === 'processing' && workflow.totalCount > 0;
-  const verifiedCommits = workflow.rows.filter(r => r.outcome === 'newly_merged' && r.verified && r.commit);
+  const progressPct = workflow.totalCount > 0
+    ? Math.max(0, Math.min(100, Math.round((workflow.disposedCount / workflow.totalCount) * 100)))
+    : 0;
+  const showProgressCounter = workflow.totalCount > 0 && (workflow.kind === 'active' || workflow.disposedCount > 0);
 
   return (
     <section
+      ref={cardRef}
+      tabIndex={-1}
       className="smw-card"
       data-smart-merge-workflow=""
       data-variant={variant}
       data-phase={workflow.phase}
+      data-live-owner={ownerAttr}
       aria-label={t('wtSmartMergeCardLabel')}
     >
       <div className="smw-head">
-        <div className="smw-head-main">
+        <div className="smw-head-main" {...liveRegionProps(isPrimary, false)}>
           <span
             className="smw-dot"
             data-tone={summary.tone}
@@ -935,107 +1247,91 @@ export function SessionSmartMergeWorkflow({
               {t('wtSmartMergeTarget', { branch: workflow.targetBranch })}
             </code>
           )}
-          {workflow.totalCount > 0 && (
-            <span className="smw-counter" data-settled={workflow.settledCount} data-total={workflow.totalCount}>
-              {t('wtSmartMergeSettledCount', { settled: workflow.settledCount, total: workflow.totalCount })}
+          {showProgressCounter && (
+            <span
+              className="smw-counter"
+              data-disposed={workflow.disposedCount}
+              data-total={workflow.totalCount}
+              data-verified={workflow.gitVerifiedCount}
+              data-ai-covered={workflow.aiCoveredCount}
+              data-acknowledged={workflow.acknowledgedCount}
+              data-skipped={workflow.skippedCount}
+            >
+              {t('wtSmartMergeProgressCount', { total: workflow.totalCount, disposed: workflow.disposedCount })}
             </span>
           )}
+          {spotChecks > 0 && <span>{t('mergeBatchSpotChecks', { count: spotChecks })}</span>}
+          {workflow.exceptionCount > 0 && (
+            <span className="smw-chip" data-tone={summary.tone} data-smart-merge-state={summary.kind}>
+              {workflow.rows.some(row => row.progress) ? t('mergeBatch', { merged: workflow.gitVerifiedCount, covered: workflow.aiCoveredCount, exceptions: workflow.rows.filter(row => row.disposition === 'exception' && row.progress?.at(-1)?.step !== 'waiting').length }) : t('wtSmartMergeAwaitingCount', { count: workflow.exceptionCount })}
+            </span>
+          )}
+          {workflow.kind === 'active' && workflow.exceptionCount === 0 && (
+            <span className="smw-counter" data-smart-merge-state={summary.kind}>{summary.text}</span>
+          )}
         </div>
-        {(workflow.canToggleDetails || workflow.canDismiss) && (
-          <div className="smw-head-controls">
-            {workflow.canToggleDetails && (
-              <button
-                type="button"
-                className="smw-icon-btn"
-                data-smart-merge-toggle="details"
-                aria-expanded={workflow.detailsExpanded}
-                aria-controls={listId}
-                onClick={event => {
-                  event?.stopPropagation?.();
-                  controller.toggleExpanded();
-                }}
-              >
-                {workflow.detailsExpanded
-                  ? t('wtSmartMergeCollapseDetails')
-                  : t('wtSmartMergeExpandDetails', { count: workflow.totalCount })}
-                <ChevronIcon />
-              </button>
-            )}
-            {workflow.canDismiss && (
-              <button
-                type="button"
-                className="smw-icon-btn"
-                data-smart-merge-dismiss=""
-                aria-label={t('wtSmartMergeDismiss')}
-                title={t('wtSmartMergeDismiss')}
-                onClick={event => {
-                  event?.stopPropagation?.();
-                  controller.dismiss();
-                }}
-              >
-                <DismissIcon />
-              </button>
-            )}
-          </div>
-        )}
+        <div className="smw-head-controls">
+          {controller.history.length > 0 && (
+            <button
+              type="button"
+              className="smw-icon-btn smw-link-btn"
+              data-smart-merge-open-history=""
+              onClick={event => {
+                event?.stopPropagation?.();
+                controller.toggleHistory();
+              }}
+            >
+              {t('wtSmartMergeViewHistory')}
+            </button>
+          )}
+          {workflow.canToggleDetails && (
+            <button
+              type="button"
+              className="smw-icon-btn"
+              data-smart-merge-toggle="details"
+              aria-expanded={workflow.detailsExpanded}
+              aria-controls={listId}
+              onClick={event => {
+                event?.stopPropagation?.();
+                controller.toggleExpanded();
+              }}
+            >
+              {workflow.detailsExpanded
+                ? t('wtSmartMergeCollapseDetails')
+                : t('wtSmartMergeExpandDetails', { count: workflow.rows.length })}
+              <ChevronIcon />
+            </button>
+          )}
+          {workflow.canDismiss && (
+            <button
+              type="button"
+              className="smw-icon-btn"
+              data-smart-merge-dismiss=""
+              aria-label={t('wtSmartMergeDismiss')}
+              title={t('wtSmartMergeDismiss')}
+              onClick={event => {
+                event?.stopPropagation?.();
+                controller.dismiss();
+              }}
+            >
+              <DismissIcon />
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="smw-summary-bar">
+      {workflow.kind === 'active' && workflow.totalCount > 0 && (
         <div
-          className="dtr-la-smart-status"
-          data-smart-merge-state={summary.kind}
-          data-tone={summary.tone}
-          role={summary.tone === 'error' ? 'alert' : 'status'}
-          aria-live={summary.tone === 'error' ? 'assertive' : 'polite'}
-          aria-atomic="true"
+          className="smw-progress-track"
+          role="progressbar"
+          aria-valuenow={workflow.disposedCount}
+          aria-valuemin={0}
+          aria-valuemax={workflow.totalCount}
+          aria-label={t('wtSmartMergeProgressCount', { total: workflow.totalCount, disposed: workflow.disposedCount })}
         >
-          <span>{summary.text}</span>
-          {!workflow.hasActiveItems && workflow.targetBranch && workflow.newlyMergedCount > 0 && <> · <code>{workflow.targetBranch}</code>
-            {verifiedCommits.length === 1 && <> · <code>{verifiedCommits[0]?.commit?.slice(0, 8)}</code></>}
-          </>}
+          <div className="smw-progress-fill" style={{ width: `${progressPct}%` }} />
         </div>
-        {showSplitMergedChips && (
-          <>
-            <span className="smw-chip" data-tone="success">
-              {t('wtSmartMergeSummaryNewlyMerged', { count: workflow.newlyMergedCount })}
-            </span>
-            <span className="smw-chip" data-tone="success">
-              {t('wtSmartMergeSummaryAlreadyIntegrated', { count: workflow.alreadyIntegratedCount })}
-            </span>
-          </>
-        )}
-        {!showSplitMergedChips && showActiveBreakdown && workflow.newlyMergedCount > 0 && (
-          <span className="smw-chip" data-tone="success">
-            {t('wtSmartMergeSummaryNewlyMerged', { count: workflow.newlyMergedCount })}
-          </span>
-        )}
-        {!showSplitMergedChips && showActiveBreakdown && workflow.alreadyIntegratedCount > 0 && (
-          <span className="smw-chip" data-tone="success">
-            {t('wtSmartMergeSummaryAlreadyIntegrated', { count: workflow.alreadyIntegratedCount })}
-          </span>
-        )}
-        {workflow.awaitingDecisionCount > 0 && (
-          <span className="smw-chip" data-tone="warning">
-            {t('wtSmartMergeAwaitingCount', { count: workflow.awaitingDecisionCount })}
-          </span>
-        )}
-        {showActiveBreakdown && workflow.acknowledgedCount > 0 && (
-          <span className="smw-chip" data-tone="warning">
-            {t('wtSmartMergeSummaryAck', { count: workflow.acknowledgedCount })}
-          </span>
-        )}
-        {showActiveBreakdown && workflow.skippedCount > 0 && (
-          <span className="smw-chip">
-            {t('wtSmartMergeSummarySkipped', { count: workflow.skippedCount })}
-          </span>
-        )}
-        {!workflow.hasStructuredItems && summary.detail && workflow.phase !== 'error' && (
-          <details className="smw-legacy-details">
-            <summary>{t('wtSmartMergeDetails')}</summary>
-            {summary.detail}
-          </details>
-        )}
-      </div>
+      )}
 
       {workflow.detailsExpanded && workflow.rows.length > 0 && (
         <ul id={listId} className="smw-list">
@@ -1043,32 +1339,42 @@ export function SessionSmartMergeWorkflow({
             const rowBusy = row.submittingAction !== undefined || controller.isRowManualBusy(row.runId);
             const pathsId = `smw-paths-${variant}-${domIdPart(row.runId)}-${row.turn}`;
             const showRowTargetBranch = Boolean(row.targetBranch && row.targetBranch !== workflow.targetBranch);
-            const statusMeta = row.outcome === 'acknowledged'
-              ? t('wtSmartMergeAckMeta')
-              : row.outcome === 'skipped' && !row.reasonText
-                ? t('wtSmartMergeSkippedMeta')
-                : row.verified && row.cleaned === true
-                  ? t('wtSmartMergeCleanedMeta')
-                  : row.verified && row.keptWorktree
-                    ? t('wtSmartMergeKeptMeta')
-                    : undefined;
-            const hasMeta = showRowTargetBranch || Boolean(row.commit) || Boolean(statusMeta) || row.extraChanges;
             const hasDecision = row.decisionKind !== undefined && row.allowedActions.length > 0;
-            const showFallbackInspect = !hasDecision
-              && !row.active
-              && row.canInspect
-              && (row.outcome === 'conflict' || row.outcome === 'diverged' || row.outcome === 'blocked');
+            const showActions = !row.active && (hasDecision || row.canInspect);
+            const orderedActions = row.decisionKind === 'diverged'
+              ? { inspectFirst: true, actions: row.allowedActions }
+              : { inspectFirst: false, actions: row.allowedActions };
+
+            const renderInspectBtn = () => (
+              <button
+                key="inspect"
+                type="button"
+                className="smw-action-btn"
+                data-smart-merge-decision-action="inspect"
+                data-run-id={row.runId}
+                disabled={!row.canInspect}
+                onClick={event => {
+                  event?.stopPropagation?.();
+                  if (!row.canInspect) return;
+                  controller.inspectRun(row.runId);
+                }}
+              >
+                {t('wtSmartMergeInspectDiff')}
+              </button>
+            );
 
             return (
               <li
                 key={row.runId}
+                tabIndex={-1}
                 className="smw-row"
                 data-run-id={row.runId}
+                data-disposition={row.disposition}
                 data-tone={row.tone}
                 data-stage={row.stage ?? (row.queued ? 'queued' : row.active ? 'processing' : 'complete')}
                 data-outcome={row.outcome}
-                data-verified={row.verified ? 'true' : 'false'}
                 data-target-branch={row.targetBranch}
+                onFocusCapture={() => { focusedRunIdRef.current = row.runId; }}
               >
                 <div className="smw-row-head">
                   <span
@@ -1078,14 +1384,14 @@ export function SessionSmartMergeWorkflow({
                     aria-hidden
                   />
                   <span className="smw-title" title={row.title}>{row.title}</span>
-                  {(row.stageLabel || row.outcomeLabel) && (
+                  {(row.outcomeLabel || row.stageLabel) && (
                     <span className="smw-badges">
                       {row.outcomeLabel && (
                         <span className="smw-badge" data-outcome={row.outcome} data-tone={row.tone}>
                           {row.outcomeLabel}
                         </span>
                       )}
-                      {row.stageLabel && (
+                      {row.stageLabel && (row.active || !row.outcomeLabel) && (
                         <span className="smw-badge" data-stage-badge="" data-tone={row.active ? 'info' : 'warning'}>
                           {row.stageLabel}
                         </span>
@@ -1094,20 +1400,18 @@ export function SessionSmartMergeWorkflow({
                   )}
                 </div>
 
-                {hasMeta && (
+                {(showRowTargetBranch || row.extraChanges) && (
                   <div className="smw-meta">
                     {showRowTargetBranch && row.targetBranch && (
                       <code className="smw-code" title={row.targetBranch}>→ {row.targetBranch}</code>
                     )}
-                    {row.commit && (
-                      <code className="smw-code" title={row.commit}>{row.commit.slice(0, 12)}</code>
-                    )}
-                    {statusMeta && <span>{statusMeta}</span>}
                     {row.extraChanges && <span>{t('wtAgentMergeExtraChangesKept')}</span>}
                   </div>
                 )}
 
-                {row.reasonText && <div className="smw-reason">{row.reasonText}</div>}
+                <MergeTimeline steps={row.progress} rounds={row.repairRounds} t={t}/>
+              {row.reasonText && <div className="smw-reason">{row.reasonText}</div>}
+                {row.nextStepText && <div className="smw-next-step">{row.nextStepText}</div>}
 
                 {row.paths.length > 0 && (
                   <div className="smw-paths">
@@ -1138,162 +1442,36 @@ export function SessionSmartMergeWorkflow({
                   </div>
                 )}
 
-                {hasDecision && row.decisionKind === 'conflict' && (
+                {showActions && (
                   <div
-                    className="smw-decision"
-                    data-smart-merge-decision="conflict"
-                    role="group"
-                    aria-label={`${row.title} — ${row.outcomeLabel ?? t('wtSmartMergeOutcomeConflict')}`}
+                    className="smw-row-actions"
+                    {...(hasDecision ? {
+                      'data-smart-merge-decision': row.decisionKind,
+                      role: 'group',
+                      'aria-label': `${row.title} — ${row.outcomeLabel ?? t('wtSmartMergeHeading')}`,
+                    } : {})}
                   >
-                    <p className="smw-decision-note">
-                      {row.targetBranch
-                        ? t('wtSmartMergeConflictConsentBranch', { branch: row.targetBranch })
-                        : t('wtSmartMergeConflictConsent')}
-                    </p>
-                    <div className="smw-decision-actions">
-                      {row.allowedActions.includes('resolve') && (
-                        <button
-                          type="button"
-                          className="smw-action-btn"
-                          data-emphasis="primary"
-                          data-smart-merge-decision-action="resolve"
-                          data-run-id={row.runId}
-                          aria-busy={row.submittingAction === 'resolve'}
-                          disabled={rowBusy}
-                          onClick={event => {
-                            event?.stopPropagation?.();
-                            if (rowBusy) return;
-                            void controller.submitDecision(row, 'resolve');
-                          }}
-                        >
-                          {row.submittingAction === 'resolve'
-                            ? t('wtSmartMergeSendingAction')
-                            : t('wtSmartMergeResolveAction')}
-                        </button>
-                      )}
-                      {row.allowedActions.includes('skip') && (
-                        <button
-                          type="button"
-                          className="smw-action-btn"
-                          data-emphasis="quiet"
-                          data-smart-merge-decision-action="skip"
-                          data-run-id={row.runId}
-                          aria-busy={row.submittingAction === 'skip'}
-                          disabled={rowBusy}
-                          onClick={event => {
-                            event?.stopPropagation?.();
-                            if (rowBusy) return;
-                            void controller.submitDecision(row, 'skip');
-                          }}
-                        >
-                          {row.submittingAction === 'skip'
-                            ? t('wtSmartMergeSendingAction')
-                            : t('wtSmartMergeSkipAction')}
-                        </button>
-                      )}
+                    {orderedActions.inspectFirst && renderInspectBtn()}
+                    {orderedActions.actions.map(action => (
                       <button
+                        key={action}
                         type="button"
                         className="smw-action-btn"
-                        data-smart-merge-decision-action="inspect"
+                        data-emphasis={actionEmphasis(action)}
+                        data-smart-merge-decision-action={action}
                         data-run-id={row.runId}
-                        disabled={!row.canInspect}
+                        aria-busy={row.submittingAction === action}
+                        disabled={rowBusy}
                         onClick={event => {
                           event?.stopPropagation?.();
-                          if (!row.canInspect) return;
-                          controller.inspectRun(row.runId);
+                          if (rowBusy) return;
+                          void controller.submitDecision(row, action);
                         }}
                       >
-                        {t('wtSmartMergeInspectDiff')}
+                        {actionLabel(action, row.submittingAction === action, t)}
                       </button>
-                    </div>
-                  </div>
-                )}
-
-                {hasDecision && row.decisionKind === 'diverged' && (
-                  <div
-                    className="smw-decision"
-                    data-smart-merge-decision="diverged"
-                    role="group"
-                    aria-label={`${row.title} — ${row.outcomeLabel ?? t('wtSmartMergeOutcomeDiverged')}`}
-                  >
-                    <p className="smw-decision-note">
-                      {row.targetBranch
-                        ? t('wtSmartMergeDivergedNoticeBranch', { branch: row.targetBranch })
-                        : t('wtSmartMergeDivergedNotice')}
-                    </p>
-                    <div className="smw-decision-actions">
-                      <button
-                        type="button"
-                        className="smw-action-btn"
-                        data-smart-merge-decision-action="inspect"
-                        data-run-id={row.runId}
-                        disabled={!row.canInspect}
-                        onClick={event => {
-                          event?.stopPropagation?.();
-                          if (!row.canInspect) return;
-                          controller.inspectRun(row.runId);
-                        }}
-                      >
-                        {t('wtSmartMergeInspectDiff')}
-                      </button>
-                      {row.allowedActions.includes('acknowledge') && (
-                        <button
-                          type="button"
-                          className="smw-action-btn"
-                          data-emphasis="caution"
-                          data-smart-merge-decision-action="acknowledge"
-                          data-run-id={row.runId}
-                          aria-busy={row.submittingAction === 'acknowledge'}
-                          disabled={rowBusy}
-                          onClick={event => {
-                            event?.stopPropagation?.();
-                            if (rowBusy) return;
-                            void controller.submitDecision(row, 'acknowledge');
-                          }}
-                        >
-                          {row.submittingAction === 'acknowledge'
-                            ? t('wtSmartMergeSendingAction')
-                            : t('wtSmartMergeAckAction')}
-                        </button>
-                      )}
-                      {row.allowedActions.includes('skip') && (
-                        <button
-                          type="button"
-                          className="smw-action-btn"
-                          data-emphasis="quiet"
-                          data-smart-merge-decision-action="skip"
-                          data-run-id={row.runId}
-                          aria-busy={row.submittingAction === 'skip'}
-                          disabled={rowBusy}
-                          onClick={event => {
-                            event?.stopPropagation?.();
-                            if (rowBusy) return;
-                            void controller.submitDecision(row, 'skip');
-                          }}
-                        >
-                          {row.submittingAction === 'skip'
-                            ? t('wtSmartMergeSendingAction')
-                            : t('wtSmartMergeKeepPendingAction')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {showFallbackInspect && (
-                  <div className="smw-row-links">
-                    <button
-                      type="button"
-                      className="smw-action-btn"
-                      data-smart-merge-decision-action="inspect"
-                      data-run-id={row.runId}
-                      onClick={event => {
-                        event?.stopPropagation?.();
-                        controller.inspectRun(row.runId);
-                      }}
-                    >
-                      {t('wtSmartMergeInspectDiff')}
-                    </button>
+                    ))}
+                    {!orderedActions.inspectFirst && renderInspectBtn()}
                   </div>
                 )}
 
@@ -1302,8 +1480,7 @@ export function SessionSmartMergeWorkflow({
                     className="smw-row-notice"
                     data-notice-kind={row.notice.kind}
                     data-tone={row.notice.tone}
-                    role={row.notice.tone === 'error' ? 'alert' : 'status'}
-                    aria-live={row.notice.tone === 'error' ? 'assertive' : 'polite'}
+                    {...liveRegionProps(isPrimary, row.notice.tone === 'error')}
                   >
                     {row.notice.text}
                   </div>
@@ -1317,30 +1494,140 @@ export function SessionSmartMergeWorkflow({
   );
 }
 
-export function SessionSmartMergeFeedback({
-  summary,
+export function SessionSmartMergeHistory({
+  controller,
   t,
+  variant = 'dock',
 }: {
-  summary?: SessionSmartMergeSummary | undefined;
+  controller: SessionSmartMergeController;
   t: Translate;
+  variant?: SmartMergeSurfaceVariant;
 }) {
-  if (!summary) return null;
+  const [revertMessage, setRevertMessage] = React.useState('');
+  async function historyAction(entry: SmartMergeHistoryEntry, action: 'revert' | 'restore_backups') {
+    if (!controller.scopedSessionId || !entry.batchId || !entry.revertToken) return;
+    const result = await requestSmartMergeDecision({ sessionId: controller.scopedSessionId, runId: entry.runId,
+      batchId: entry.batchId, turn: entry.turn, decisionToken: entry.revertToken, action });
+    setRevertMessage(result.ok ? '' : agentMergeReason(result.error, t));
+    await observeLocalAgentRunsList(controller.scopedSessionId).refresh();
+  }
+  const closeBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  React.useEffect(() => {
+    if (controller.historyOpen) {
+      closeBtnRef.current?.focus();
+    }
+  }, [controller.historyOpen]);
+
+  if (!controller.historyOpen) return null;
+  const headingId = `${controller.historyId}-title`;
+
   return (
-    <>
-      <div
-        className="dtr-la-smart-status"
-        data-smart-merge-state={summary.kind}
-        data-tone={summary.tone}
-        role={summary.tone === 'error' ? 'alert' : 'status'}
-      >
-        {summary.text}
+    <section
+      id={controller.historyId}
+      className="smw-card"
+      data-smart-merge-history=""
+      data-variant={variant}
+      role="region"
+      aria-labelledby={headingId}
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          controller.closeHistory(true);
+        }
+      }}
+    >
+      <div className="smw-head">
+        <div className="smw-head-main">
+          <span id={headingId} className="smw-heading">{t('wtSmartMergeHistoryTitle')}</span>
+          <span className="smw-counter">{controller.history.length}</span>
+        </div>
+        <div className="smw-head-controls">
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="smw-icon-btn"
+            data-smart-merge-history-close=""
+            aria-label={t('wtSmartMergeHistoryClose')}
+            title={t('wtSmartMergeHistoryClose')}
+            onClick={event => {
+              event?.stopPropagation?.();
+              controller.closeHistory(true);
+            }}
+          >
+            <DismissIcon />
+          </button>
+        </div>
       </div>
-      {summary.detail && (
-        <details>
-          <summary>{t('wtSmartMergeDetails')}</summary>
-          {summary.detail}
-        </details>
+
+      {revertMessage && <p role="status">{revertMessage}</p>}
+      {controller.history.length === 0 ? (
+        <p className="smw-empty">{t('wtSmartMergeHistoryEmpty')}</p>
+      ) : (
+        <ul className="smw-list">
+          {controller.history.map(entry => (
+            <li
+              key={entry.runId}
+              className="smw-row"
+              data-run-id={entry.runId}
+              data-history-category={entry.category}
+              data-outcome={entry.outcome}
+              data-verified={entry.verified ? 'true' : 'false'}
+              data-actor-kind={entry.actorKind}
+              data-tone={entry.tone}
+            >
+              <div className="smw-row-head">
+                <span className="smw-row-dot" data-tone={entry.tone} aria-hidden />
+                <span className="smw-title" title={entry.title}>{entry.title}</span>
+                <span className="smw-badge" data-history-category={entry.category} data-tone={entry.tone}>
+                  {entry.outcomeLabel}
+                </span>
+              </div>
+              <div className="smw-meta">
+                <span data-history-actor="">{entry.actorLabel}</span>
+                {entry.targetBranch && (
+                  <code className="smw-code" title={entry.targetBranch}>→ {entry.targetBranch}</code>
+                )}
+                {entry.commit && (
+                  <code className="smw-code" data-history-commit="" title={entry.commit}>
+                    {entry.commit.slice(0, 12)}
+                  </code>
+                )}
+                {entry.inspectedCommit && <span>{t('wtSmartMergeInspectedCommit')} <code title={entry.inspectedCommit}>{entry.inspectedCommit.slice(0, 12)}</code></span>}
+                {entry.outcome !== 'discarded' && (
+                  <span>
+                    {entry.cleanupState === 'removed' ? t('wtSmartMergeCleanedMeta') : t('wtSmartMergeKeptMeta')}
+                  </span>
+                )}
+              </div>
+              {entry.batchSummary && <strong>{t('mergeBatch', entry.batchSummary)}{entry.batchSummary.spotChecks && <> · {t('mergeBatchSpotChecks', { count: entry.batchSummary.spotChecks })}</>}</strong>}
+              <div className="smw-reason" data-history-reason="">{entry.reasonText}</div>
+              <MergeTimeline steps={entry.progress} rounds={entry.repairRounds} t={t}/>
+              {entry.revertToken && entry.canRestoreBackups && <button type="button" onClick={() => void historyAction(entry, 'restore_backups')}>{t('restoreBackups')}</button>}
+              {entry.revertToken && <button type="button" onClick={() => void historyAction(entry, 'revert')}>{t('mergeRevert')}</button>}
+              {entry.evidenceText && <div className="smw-next-step">{entry.evidenceText}</div>}
+              {entry.citations?.length ? <details><summary>{t('wtSmartMergeEvidenceLines', { count: entry.citations.length })}</summary>
+                <ul>{entry.citations.map((e, i) => <li key={i}><code>{e.path}:{e.line}</code></li>)}</ul>
+              </details> : null}
+              {entry.canInspect && (
+                <div className="smw-row-actions">
+                  <button
+                    type="button"
+                    className="smw-action-btn"
+                    data-emphasis="quiet"
+                    data-smart-merge-history-inspect={entry.runId}
+                    onClick={event => {
+                      event?.stopPropagation?.();
+                      openLocalAgentRunInSidebar(entry.runId);
+                    }}
+                  >
+                    {t('wtOpenRun')}
+                  </button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
       )}
-    </>
+    </section>
   );
 }

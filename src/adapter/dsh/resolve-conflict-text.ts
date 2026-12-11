@@ -78,6 +78,12 @@ function checkPath(path: string) {
   }
 }
 
+/** Apply the same path and disclosure limits when sending pinned Git blobs for review. */
+export function assertReviewableFile(path: string, text: string) {
+  checkPath(path);
+  checkText(text);
+}
+
 const fdPath = (fd: number) => '/proc/self/fd/' + fd;
 const pathFlags = 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW;
 

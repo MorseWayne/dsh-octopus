@@ -152,6 +152,23 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
               }))}
             />
           </div>
+          <label className="dtr-toggle-row">{t('mergeRounds')}
+            <input type="number" min={0} max={3} step={1} disabled={disabled} value={localCfg.worktreeMergeRepairRounds ?? 2}
+              onChange={event => {
+                const rounds = event.currentTarget.valueAsNumber;
+                if (Number.isInteger(rounds) && rounds >= 0 && rounds <= 3) onChange({ ...localCfg, worktreeMergeRepairRounds: rounds });
+              }}/>
+
+          </label>
+          {(['worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds'] as const).map(key =>
+            <label key={key} className="dtr-toggle-row">{t(key === 'worktreeCheckTimeoutSeconds' ? 'checkTimeoutSetting' : 'checkBudgetSetting')}
+              <input type="number" min={1} max={7200} step={1} disabled={disabled}
+                value={localCfg[key] ?? (key === 'worktreeCheckTimeoutSeconds' ? 600 : 3600)}
+                onChange={event => {
+                  const seconds = event.currentTarget.valueAsNumber;
+                  if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 7200) onChange({ ...localCfg, [key]: seconds });
+                }}/>
+            </label>)}
           <div className="dtr-toggle-row">
             <div className="dtr-toggle-copy">
               <strong id={`${instance}-wt-cleanup-after-merge-label`}>{t('wtCleanupAfterMerge')}</strong>
@@ -170,6 +187,11 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
               }))}
             />
           </div>
+          <label className="dtr-toggle-row">
+            {t('worktreeSyncUncommitted')}
+            <input type="checkbox" role="switch" checked={localCfg.worktreeSyncUncommitted === true} disabled={disabled}
+              onChange={event => onChange({ ...localCfg, worktreeSyncUncommitted: event.currentTarget.checked })}/>
+          </label>
         </div>
       </section>
     </fieldset>}

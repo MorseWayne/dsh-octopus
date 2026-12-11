@@ -237,11 +237,72 @@ export interface LocalAgentWorktreeSetupSummary {
   warnings?: string[];
 }
 
+export type FinalCheck = {
+  script: string;
+  durationMs: number;
+  status: 'passed' | 'regression' | 'unverified';
+  reason: 'success' | 'baseline_passed' | 'new_failures' | 'existing_failure' | 'inconclusive' |
+    'missing_baseline_script' | 'sandbox_unavailable' | 'timeout' | 'budget_exhausted' | 'baseline_unavailable';
+  output: string;
+  baselineOutput?: string;
+  baselineDurationMs?: number;
+  newFailures?: string[];
+};
+
+export type CheckoutEntry = { blob: string; mode: '100644' | '100755' } | null;
+export type CheckoutSyncFile = {
+  path: string;
+  before: CheckoutEntry;
+  index: CheckoutEntry;
+  after: CheckoutEntry;
+  target: CheckoutEntry;
+  result: 'updated' | 'contained' | 'merged';
+};
+export type CheckoutSync = {
+  head: string;
+  commit: string;
+  checkout: string | null;
+  identity: string;
+  files: CheckoutSyncFile[];
+};
+
+export type MergeProgress = {
+  files?: Pick<CheckoutSyncFile, 'path' | 'result'>[];
+  checks?: FinalCheck[];
+  modelText?: string;
+  at: number;
+  round?: number;
+  step: 'queued' | 'review' | 'repair' | 'passed' | 'sync' | 'committed' | 'covered' | 'exception' | 'waiting' | 'reverted';
+  reason: string;
+  detail?: string;
+};
+
 export type WorktreeAgentMerge = {
+  progress?: MergeProgress[];
+  policyVersion?: number;
+  firstWaitAt?: number;
+  targetAttempt?: number;
+  checkoutSync?: CheckoutSync;
+  revertSync?: CheckoutSync;
+  plannedCommit?: string;
+  plannedRevert?: string;
+  backupsRestored?: boolean;
+  revertedBy?: string;
+  repairRounds?: number;
+  retryWhenIdle?: boolean;
+  automatic?: boolean;
+  reviewGaps?: string[];
   status: 'processing' | 'merged' | 'needs_attention';
   turn: number;
-  stage?: 'checking' | 'reviewing' | 'merging' | 'awaiting_decision' | 'resolving' | 'complete';
-  outcome?: 'already_integrated' | 'newly_merged' | 'conflict' | 'diverged' | 'skipped' | 'acknowledged' | 'blocked';
+  stage?: 'checking' | 'reviewing' | 'merging' | 'syncing_checkout' | 'awaiting_decision' | 'resolving' | 'complete';
+  outcome?: 'already_integrated' | 'newly_merged' | 'conflict' | 'diverged' | 'skipped' | 'acknowledged' | 'ai_covered' | 'blocked';
+  actor?: 'host' | 'reviewer' | 'user';
+  /** AI coverage closes the task record without Git integration proof. */
+  verified?: boolean;
+  inspectedTargetCommit?: string;
+  attemptedSnapshot?: string;
+  suggestedAction?: string;
+  coverageEvidence?: Array<{ path: string; hunk: number; workerLine: string; targetLine: number; targetText: string }>;
   targetBranch?: string;
   paths?: string[];
   decisionToken?: string;
@@ -263,7 +324,7 @@ export interface SmartMergeDecision {
   turn: number;
   batchId: string;
   decisionToken: string;
-  action: 'resolve' | 'acknowledge' | 'skip';
+  action: 'resolve' | 'acknowledge' | 'skip' | 'revert' | 'restore_backups';
 }
 
 export interface LocalAgentWorktreeInfo {
@@ -278,6 +339,7 @@ export interface LocalAgentWorktreeInfo {
   baselineCommit?: string;
   preparedConflictPaths?: string[];
   syncedDirtyFiles?: number;
+  omittedDirtyFiles?: number;
   repoRoot: string;
   status: 'active' | 'merged' | 'discarded' | 'handed_off';
   mergedAt?: number;

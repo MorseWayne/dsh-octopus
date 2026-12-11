@@ -28,6 +28,7 @@ import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import {
   isSmartMergeDecisionAction,
+  observeSessionSmartMergeRuns,
   parseSessionSmartMergeItem,
   type SessionSmartMergeItem,
   type SmartMergeDecisionAction,
@@ -620,6 +621,7 @@ export async function requestSmartMergeDecision(req: SmartMergeDecisionRequest):
       || code === 'turn_changed'
       || code === 'batch_changed'
       || errorText === 'stale_decision'
+      || errorText === 'decision_stale'
     );
     const unsupported = res.status === 404
       || res.status === 405
@@ -865,6 +867,9 @@ class RunsListChannel {
   private emit(next: LocalAgentRunsState): void {
     this.state = next;
     sharedLocalAgentUnread.observeRuns(next.runs);
+    if (this.sessionId) {
+      observeSessionSmartMergeRuns(this.sessionId, next.runs);
+    }
     for (const listener of this.listeners) {
       try { listener(); } catch { /* ignore subscriber errors */ }
     }
