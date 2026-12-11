@@ -218,12 +218,7 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
     args.push('--ro-bind', resolved.realPath, resolved.realPath)
   }
 
-  const hostHome = canonicalIfExists(options.hostHome ?? os.homedir())
-  if (hostHome) {
-    for (const rel of HOST_MASKED_DIRS) maskEntry(path.join(hostHome, rel), 'dir')
-    for (const rel of HOST_MASKED_FILES) maskEntry(path.join(hostHome, rel), 'file')
-
-    const agyRoot = path.join(hostHome, '.dsh', 'agy-acp')
+  const maskAgyRoot = (agyRoot: string) => {
     try {
       for (const entry of readdirSync(agyRoot, { withFileTypes: true })) {
         const entryPath = path.join(agyRoot, entry.name)
@@ -238,6 +233,23 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
         if (!entry.isDirectory()) maskEntry(entryPath, 'file')
       }
     } catch { /* ignore missing host agy-acp directory */ }
+  }
+
+  const hostHome = canonicalIfExists(options.hostHome ?? os.homedir())
+  if (hostHome) {
+    for (const rel of HOST_MASKED_DIRS) maskEntry(path.join(hostHome, rel), 'dir')
+    for (const rel of HOST_MASKED_FILES) maskEntry(path.join(hostHome, rel), 'file')
+    maskAgyRoot(path.join(hostHome, '.dsh', 'agy-acp'))
+    maskAgyRoot(path.join(hostHome, '.dsh', 'storages', 'octopus', 'agy-acp'))
+  }
+  const customDshHome = canonicalIfExists(process.env.DSH_HOME?.trim())
+  if (customDshHome) {
+    maskAgyRoot(path.join(customDshHome, 'agy-acp'))
+    maskAgyRoot(path.join(customDshHome, 'storages', 'octopus', 'agy-acp'))
+  }
+  const realActiveAccount = canonicalIfExists(options.activeAccountHome)
+  if (realActiveAccount && path.basename(path.dirname(realActiveAccount)) === 'accounts') {
+    maskAgyRoot(path.dirname(path.dirname(realActiveAccount)))
   }
 
   const realWorkspace = canonicalIfExists(options.workspaceRoot)

@@ -157,7 +157,16 @@ test('read-only delegatedPermission allows modern workspace read/search tools wh
   assert.deepEqual(evaluate('read_file', 'read', { Path: outside }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('read_file', 'read', { Path: escapeLink }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('write_file', 'edit', { TargetFile: srcFile, CodeContent: 'x' }).outcome, { outcome: 'selected', optionId: 'deny' });
-  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'git push origin main', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(delegatedPermission({
+    sessionId: 's1',
+    options: [
+      { kind: 'allow_once', optionId: 'allow', name: 'Allow' },
+      { kind: 'reject_once', optionId: 'deny', name: 'Deny' },
+    ],
+    toolCall: { toolCallId: 't2', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls', Cwd: cwd }, sessionUpdate: 'tool_call' },
+  }, policy, { approvalPolicy: 'file-only' }).outcome, { outcome: 'selected', optionId: 'deny' });
 });
 
 test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {

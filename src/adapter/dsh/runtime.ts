@@ -1,5 +1,6 @@
 import { scenarioGroup, scenarioRule } from '../../core/scenario-routing.ts';
 import { installOctopusCommand } from './octopus-command.ts';
+import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
@@ -126,10 +127,19 @@ export class TeamRouter {
     this.ctx = ctx;
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
-    const stateDir = configuration.stateDir === undefined
-      ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'octopus')
-      : resolve(configuration.stateDir);
-    this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, configuration.stateDir);
+    const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
+    const usingDefaultStateDir = configuration.stateDir === undefined;
+    const stateDir = usingDefaultStateDir
+      ? join(dshHome, 'storages', 'octopus')
+      : resolve(configuration.stateDir!);
+    if (usingDefaultStateDir) {
+      migrateLegacyOctopusState(dshHome, stateDir, ctx.logger);
+    }
+    this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
+      ...(usingDefaultStateDir
+        ? { prepareDefaultStorageDir: target => { migrateLegacyAgyStorage(join(dshHome, 'agy-acp'), target, ctx.logger); } }
+        : {}),
+    });
     this.store = new ExecutionStore(stateDir);
     this.tasks = new TeamTasks(ctx, this.store);
     const effectiveCoverage = dependencies?.coverage ?? alpha4Coverage(ctx);

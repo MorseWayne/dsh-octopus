@@ -1106,9 +1106,16 @@ export function isProtectedExternalReadPath(realPath: string): boolean {
   const rest = realPath.slice(path.parse(realPath).root.length)
   const segments = rest.split(/[\\/]+/).filter(Boolean)
   if (segments.some(isSensitivePathSegment)) return true
-  // Always block `.dsh/agy-acp` (managed accounts & OAuth tokens) regardless of HOME/DSH_HOME.
+  // Always block `.dsh/agy-acp` and `.dsh/storages/octopus/agy-acp` (managed accounts & OAuth tokens).
   for (let i = 0; i + 1 < segments.length; i++) {
-    if (segments[i]!.toLowerCase() === '.dsh' && segments[i + 1]!.toLowerCase() === 'agy-acp') return true
+    if (segments[i]!.toLowerCase() !== '.dsh') continue
+    if (segments[i + 1]!.toLowerCase() === 'agy-acp') return true
+    if (
+      i + 3 < segments.length &&
+      segments[i + 1]!.toLowerCase() === 'storages' &&
+      segments[i + 2]!.toLowerCase() === 'octopus' &&
+      segments[i + 3]!.toLowerCase() === 'agy-acp'
+    ) return true
   }
 
   const customDshHome = process.env.DSH_HOME?.trim()
@@ -1116,6 +1123,7 @@ export function isProtectedExternalReadPath(realPath: string): boolean {
     const resolvedDshHome = canonicalOrLexical(customDshHome)
     if (normalized === normalizePathCase(resolvedDshHome)) return true
     if (isSubpathOf(realPath, canonicalOrLexical(path.join(customDshHome, 'agy-acp')))) return true
+    if (isSubpathOf(realPath, canonicalOrLexical(path.join(customDshHome, 'storages', 'octopus', 'agy-acp')))) return true
   }
 
   const homeRaw = os.homedir()
@@ -1128,6 +1136,7 @@ export function isProtectedExternalReadPath(realPath: string): boolean {
 
     const blockedHomeSubtrees = [
       path.join(homeRaw, '.dsh', 'agy-acp'),
+      path.join(homeRaw, '.dsh', 'storages', 'octopus', 'agy-acp'),
       path.join(homeRaw, '.gemini'),
       path.join(homeRaw, '.codex'),
       path.join(homeRaw, '.config', 'gh'),

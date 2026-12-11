@@ -33,6 +33,7 @@ const integration = new Set([
   'run-crash-recovery.test.ts',
   'settings.test.ts',
   'smart-dispatch.test.ts',
+  'storage-migration.test.ts',
   'team-task-routing.test.ts',
   'workbench-delete.test.ts',
   'worktree-diff-on-demand.test.ts',
