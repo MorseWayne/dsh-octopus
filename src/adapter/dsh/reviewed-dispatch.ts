@@ -14,11 +14,12 @@ import type { ToolCallParent, ToolDefinition, ToolExecution, ToolRunContext, Too
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { legacyScenarioTarget, resolveActiveRegistry } from '../../core/active-registry.ts';
-import { isCandidateEffort, parseSmartRequestedTarget, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
+import { isCandidateEffort, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, standaloneBrief, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
 import { applyVerdict, reviewerPayload, scenarioSchema, workloads, focuses, type Candidate, type Scenario } from '../../core/reviewed-routing.ts';
 import { assertAuthorizedRoute, type AuthorizedRoute } from './authorization.ts';
+import { delegationInput, smartTargetInput } from './delegation-input.ts';
 import { teamBriefParameters } from './team-task.ts';
 import { ToolReceipts } from './tool-receipts.ts';
 import { alpha4Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
@@ -27,7 +28,7 @@ declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'octopu
 export const REVIEWED_TOOL = 'reviewed_subagent';
 export const SMART_TOOL = 'smart_subagent';
 type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'octopus_delegate';
-export const SMART_HINT = 'For new delegations use smart_subagent with an active category. The scenario primary and fallback are checked in order. Effort follows task difficulty unless explicitly set.';
+export const SMART_HINT = 'Delegate by scenario, primary then fallback. Omit unused options instead of filling in empty strings or objects.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
   previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
@@ -813,9 +814,10 @@ export class ReviewedDispatcher {
       parameters:{category:{type:'string',required:true,description:'Active task category id.'},
         ...teamBriefParameters,
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
-        difficulty:{type:'string',enum:['light','standard','heavy']}, effort:{type:'string'},
-        agent:{type:'string',description:'Select a local executor declared in the matched scenario rule.'},model:{type:'string',description:'Explicit model for this task.'},
-         accountId:{type:'string',description:'Explicit local account.'},
+        difficulty:{type:'string',enum:['light','standard','heavy'],description:'Task difficulty for automatic effort.'},
+        effort:{type:'string',description:'One-time effort override only. Omit for automatic effort.'},
+        agent:{type:'string',description:'Pin a local executor from the matched rule.'},model:{type:'string',description:'One-time model override.'},
+        accountId:{type:'string',description:'Pin a specific local account.'},
          requireTaskReport:{type:'boolean',description:'Require a run- and turn-bound local report for a specified deliverable. A submitted report is not acceptance.'},
         constraints:{type:'object',additionalProperties:false,properties:{
           ...operationParameters, requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
@@ -903,10 +905,11 @@ export class ReviewedDispatcher {
     const preparationWindow = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
     signal.throwIfAborted();
     const initial = resolveActiveRegistry(this.access.config());
-    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,readPaths:rawReadPaths,imagePaths:rawImagePaths,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,requireTaskReport,constraints:rawConstraints,...fields} = raw;
+    const input = toolName === SMART_TOOL ? delegationInput(raw, 'smart') : raw;
+    const {workload = 'general',depth = 'routine',focus,image,minContextTokens,readPaths:rawReadPaths,imagePaths:rawImagePaths,requestedTarget,difficulty,effort,agent:agentId,model:modelId,accountId,requireTaskReport,constraints:rawConstraints,...fields} = input;
     if (requireTaskReport !== undefined && typeof requireTaskReport !== 'boolean') throw new PreparationRefused('Invalid requireTaskReport');
     if (difficulty !== undefined && !['light','standard','heavy'].includes(String(difficulty))) throw new PreparationRefused('Invalid difficulty');
-    if (effort !== undefined && !isCandidateEffort(effort)) throw new PreparationRefused('Invalid effort');
+    if (effort !== undefined && !isCandidateEffort(effort)) throw new PreparationRefused('Invalid effort: omit it or supply an exact effort ID.');
     const parseStringPathArray = (value: unknown, fieldName: string, max: number): string[] | undefined => {
       if (value === undefined) return undefined;
       if (!Array.isArray(value) || value.length > max || value.some(v => typeof v !== 'string' || !v.trim() || v.length > 4096 || v.includes('\0'))) {
@@ -916,11 +919,9 @@ export class ReviewedDispatcher {
     };
     const readPaths = parseStringPathArray(rawReadPaths, 'readPaths', 16);
     const imagePaths = parseStringPathArray(rawImagePaths, 'imagePaths', 5);
-    const requested = requestedTarget === undefined ? undefined : parseSmartRequestedTarget(requestedTarget);
-    for (const id of [agentId,modelId,accountId]) if (id !== undefined && (typeof id !== 'string' || !id.trim()))
-      throw new PreparationRefused('Invalid one-time route identifier.');
+    const requested = smartTargetInput(requestedTarget);
     if (requested && (agentId || accountId || (modelId && modelId !== requested.model) || (effort && effort !== requested.reasoningEffort)))
-      throw new PreparationRefused('Conflicting one-time route overrides.');
+      throw new PreparationRefused('Conflicting one-time route overrides. Use requestedTarget without agent, accountId or conflicting model/effort.');
     const oneTime = requested ?? (typeof modelId === 'string' || effort !== undefined
       ? {provider:undefined, model:typeof modelId === 'string' ? modelId : undefined, reasoningEffort:effort}
       : undefined);

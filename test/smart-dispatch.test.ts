@@ -11,6 +11,7 @@ import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as router from '../src/index.ts';
 import { SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
+import { delegationInput, smartTargetInput } from '../src/adapter/dsh/delegation-input.ts';
 import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
@@ -25,6 +26,8 @@ const smart = {mode:'best-effort', reviewer} as const;
 const config = {...safeRouting(), behavior:{...safeRouting().behavior,strict:true,delegationMode:'orchestrator' as const},
   defaultTarget:{mode:'explicit' as const,provider:'offline',model:'fast',reasoningEffort:'high'},candidatePool:[chosen],smart};
 const task = {category:'visual-engineering',workload:'visual',depth:'routine',focus:'interaction',name:'visual-child',description:'Visual polish',prompt:'PRIVATE_CHILD_TASK'};
+const blankTarget = {provider:'', model:'', reasoningEffort:''};
+const placeholders = {taskId:'', agent:'', model:'', accountId:'', requestedTarget:blankTarget};
 
 it('parses best-effort with explicit selection (allowing legacy omitted reviewer on load); fixed category grants remain Mode A scoped',()=>{
   const parsed = parseRoutingConfig(config);
@@ -96,6 +99,105 @@ it('smart routing rejects incomplete standalone briefs before any target call', 
     assert.match(result.error.message, /not_started.*requires a task prompt and description/);
   }
   assert.equal(h.created.length, 1);
+});
+
+it('recognizes only exact placeholders and leaves the journal and explicit options untouched', () => {
+  const raw = Object.freeze({taskId:'', agent:'', account_id:'', model:'', name:'', effort:'high',
+    minContextTokens:0, requireTaskReport:false, fast:false, worktree:false, approval_policy:'review', resume_run_id:'abc'});
+  const smart = delegationInput(raw, 'smart');
+  const local = delegationInput(raw, 'local');
+  assert.deepEqual({...smart, taskId:'', agent:'', model:'', name:''}, raw);
+  assert.deepEqual({...local, agent:'', model:'', account_id:''}, raw);
+  for (const key of ['agent','model','taskId','name']) assert.ok(!Object.hasOwn(smart,key));
+  for (const key of ['agent','model','account_id']) assert.ok(!Object.hasOwn(local,key));
+  assert.equal(smartTargetInput(blankTarget), undefined);
+  for (const value of [{}, null, [], {...blankTarget, extra:''}, {...blankTarget, [Symbol()]:''},
+    Object.create(blankTarget), Object.defineProperty({...blankTarget}, 'model', {get(){assert.fail('must not read accessors');}})]) {
+    assert.throws(() => smartTargetInput(value), /Invalid requestedTarget/);
+  }
+});
+
+it('routes the filled-out audit request like its sparse equivalent, preserving high and read-only search', async t => {
+  const model = 'gpt-6.2-sol';
+  const discovery = new LocalAgentDiscovery({ adapters:[fixtureAgyAdapter], probeFn:async id => ({
+    id, label:id, enabled:true, available:id==='codex', signedIn:true, command:'fixture', probedAt:1,
+    models:[{id:model,label:model,efforts:['high','xhigh']}],
+  })});
+  const calls:boolean[] = [];
+  const {h,root,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
+    localAgentRunner:async req => {calls.push(req.allowWrite); return {durationMs:1,response:'done'};}});
+  t.after(() => h.close());
+  h.updatePolicy({routing:{...config, localAgents:{...createDefaultLocalAgentsConfig(),priority:'local-first'}}});
+  const schema = h.ctx.tools.get(SMART_TOOL,root)!.parameters;
+  assert.deepEqual([...schema.required].sort(), ['category','depth','workload']);
+  const submitted:Record<string,unknown>[] = [];
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (exec.name === 'local_agent_delegate') submitted.push(exec.arguments);
+    return next();
+  });
+  const constraints = {requiresShell:false,requiresDirectoryListing:true,requiresWorkspaceSearch:true,requiresImage:false,
+    requiresResume:false,requiresWorktree:false,requiresStrictReadOnly:true,requiresMcpBridge:false};
+  const audit = {category:'code-review', prompt:'Inspect the workspace without edits.', description:'架构审查',
+    workload:'repository-code',depth:'complex',difficulty:'heavy',effort:'high',requireTaskReport:false,constraints,
+    focus:'cross-module',image:false,minContextTokens:0,readPaths:[],imagePaths:[],name:'architecture-audit'};
+  for (const input of [{...audit,...placeholders}, audit]) {
+    const result = await invoke(SMART_TOOL,input);
+    assert.equal(result.isError,false,JSON.stringify(result));
+    assert.equal(result.value.channel,'local');
+    const tracker = runtime.localAgents.tracker, id = result.value.runId;
+    if (!tracker.turnResult(id,1)) await new Promise<void>(resolve => {
+      const off = tracker.subscribe(() => {if (tracker.turnResult(id,1)) {off();resolve();}});
+    });
+    // Completion wakes the owner. Finish that native turn before the next standalone call.
+    await h.idle(root);
+  }
+  assert.deepEqual(calls,[false,false]);
+  assert.equal(submitted.length,2);
+  assert.deepEqual(submitted[0],submitted[1]);
+  assert.deepEqual(submitted[0]?.constraints,constraints);
+  assert.equal(submitted[0]?.effort,'high');
+});
+
+it('never reroutes partial or invalid pins and gives a safe correction before starting a child', async t => {
+  const {h,invoke,bridge} = await fixture(false); t.after(() => h.close());
+  const lookup = t.mock.method(bridge,'listModels');
+  const full = {...chosen,reasoningEffort:'low'};
+  for (const key of Object.keys(full)) {
+    for (const value of ['', ' ', 'PRIVATE*INVALID']) {
+      const result = await invoke(SMART_TOOL,{...task,requestedTarget:{...full,[key]:value}});
+      assert.equal(result.isError,true);
+      assert.ok(result.error.message.includes(`not_started: Invalid requestedTarget.${key}. Omit requestedTarget`));
+      assert.doesNotMatch(result.error.message,/PRIVATE|Routing setup failed/);
+    }
+  }
+  for (const invalid of [{requestedTarget:{}},{requestedTarget:{provider:'',model:''}},
+    {requestedTarget:{...blankTarget,other:''}},{requestedTarget:full,accountId:'pinned'},
+    {agent:' '},{model:' '},{accountId:' '},{effort:' '},{taskId:' '},{name:' '},
+    {taskId:'',prompt:''},{taskId:'',description:''}]) {
+    const result = await invoke(SMART_TOOL,{...task,...invalid});
+    assert.equal(result.isError,true,JSON.stringify(invalid));
+  }
+  assert.equal(lookup.mock.callCount(),0);
+  assert.equal(h.created.length,1);
+});
+
+it('keeps the original logged smart call but omits empty overrides from the Team submission', async t => {
+  const {h,root,bridge} = await fixture(true); t.after(() => h.close());
+  const args = {...task,...placeholders,effort:'',name:''};
+  const since = root.session.seq;
+  let nested:unknown;
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (exec.name === 'octopus_delegate') nested = exec.arguments;
+    return next();
+  });
+  bridge.callToolOnNextRequest(root.id,SMART_TOOL,args);
+  await h.drive(root,'Delegate a check.');
+  const events = root.session.snapshotEvents(since);
+  const call = events.find(e => e.type === 'tool/call' && e.data.name === SMART_TOOL);
+  assert.ok(call?.type === 'tool/call');
+  assert.deepEqual(JSON.parse(call.data.arguments),args);
+  assert.deepEqual(nested,{category:task.category,prompt:task.prompt,description:task.description});
+  assert.equal(h.created.length,2);
 });
 
 it('keeps explicit DSH routes closed and only crosses channels for open DSH-first dispatch', async t => {
@@ -890,19 +992,20 @@ it('confirms the resolved tuple for each one-time DSH spelling and submits nothi
   h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{async request(req:{reason:string}){
     reasons.push(req.reason); return approved ? 'allowed-once' : 'rejected';
   }} as never)));
-  for (const override of [{model:neon},{effort:'low'},{model:neon,effort:'low'},{requestedTarget:{...chosen,reasoningEffort:'low'}}]) {
+  for (const override of [{model:neon},{effort:'low'},{model:neon,effort:'low'},{requestedTarget:{...chosen,reasoningEffort:'low'}},
+    {...placeholders,effort:'low'}, {...placeholders,effort:'',requestedTarget:{...chosen,reasoningEffort:'low'}}]) {
     const res = await invoke(SMART_TOOL,{...task,...override});
     assert.equal(res.isError,true);
     assert.match(res.error.message,/not confirmed/);
   }
-  assert.equal(reasons.length,4);
+  assert.equal(reasons.length,6);
   assert.equal(new Set(reasons).size,1);
   assert.ok(reasons[0]!.includes(JSON.stringify([acp,neon,'low'])));
   assert.equal(h.created.length,1);
   approved = true;
   const accepted = await invoke(SMART_TOOL,{...task,model:neon});
   assert.equal(accepted.isError,false,JSON.stringify(accepted));
-  assert.equal(reasons.length,5);
+  assert.equal(reasons.length,7);
   assert.deepEqual(accepted.value.selectedTarget,{mode:'explicit',...chosen,reasoningEffort:'low'});
   assert.equal(h.created.length,2);
 });

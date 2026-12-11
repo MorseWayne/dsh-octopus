@@ -112,7 +112,7 @@ test('registered tools execute a commandless adapter and retain route and accoun
   assert.ok(!h.ctx.tools.get('local_agent_delegate', lead)!.parameters.properties.agent.enum.includes(multi.id));
   initial.register(registry.get(multi.id));
   const tool = h.ctx.tools.get('local_agent_delegate', lead)!;
-  assert.deepEqual(tool.parameters.properties.agent.enum, ['codex', 'agy', claude.id, multi.id]);
+  assert.deepEqual(tool.parameters.properties.agent.enum, ['codex', 'agy', claude.id, multi.id, '']);
   const { agents } = await h.tool<{ agents: Array<LocalAgentStatus & { quotaState: string }> }>(lead, 'local_agent_status');
   assert.deepEqual(agents.map(a => a.id), registry.ids());
   assert.deepEqual(agents[2]?.manifest, claude);
@@ -154,6 +154,41 @@ test('registered tools execute a commandless adapter and retain route and accoun
   assert.equal('accountId' in auto, false);
   assert.equal(calls[2]?.agent, claude.id);
   assert.match(auto.routeSummary, /quota unknown/);
+});
+
+test('local empty overrides preserve auto-selection, account aliases and the original resume binding', async t => {
+  const h = await NativeHarness.create({},false,{mountRouter:false});
+  t.after(() => h.close());
+  const { registry, calls } = fixture();
+  const cfg = createDefaultRoutingConfig();
+  cfg.localAgents = {...createDefaultLocalAgentsConfig(),priority:'local-first',
+    hostCapabilities:{...createDefaultHostCapabilitiesConfig(),enabled:false}};
+  const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:h.directory} as never,{adapterRegistry:registry});
+  await router.start();
+  t.after(() => router.stop());
+  const lead = await h.lead();
+  const blank = {agent:'',accountId:'',account_id:'',model:'',effort:''};
+  const delegate = (extra:object) => h.tool<{agent:string;runId:string;accountId?:string}>(lead,'local_agent_delegate',
+    {category:'code-review',description:'audit',prompt:'inspect',run_in_background:false,worktree:false,...extra});
+  const first = await delegate({...blank,account_id:'acct-b',model:'claude-other'});
+  assert.equal(first.accountId,'acct-b');
+  const resume = {...blank,resume_run_id:first.runId};
+  await assert.rejects(delegate({...resume,accountId:'acct-a'}),/Cannot switch account/);
+  await assert.rejects(delegate({...resume,agent:'codex'}),/original agent/);
+  await assert.rejects(delegate({...resume,accountId:'acct-a',account_id:'acct-b'}),/Conflicting account IDs/);
+  await assert.rejects(delegate({...resume,agent:'codex',approval_policy:'auto'}),/approval_policy requires/);
+  for (const key of ['model','effort','accountId','account_id']) {
+    await assert.rejects(delegate({...resume,[key]:' '}),new RegExp(`Invalid ${key}:`));
+  }
+  assert.equal(calls.length,1);
+  const second = await delegate(resume);
+  assert.equal(second.runId,first.runId);
+  assert.equal(calls[1]?.resumeThreadId,'mock-thread');
+  assert.equal(calls[1]?.accountId,'acct-b');
+  const pinned = await delegate({...blank,accountId:'acct-b',model:'claude-other'});
+  assert.equal(pinned.accountId,'acct-b');
+  assert.equal((await delegate(blank)).agent,(await delegate({})).agent);
+  assert.equal(calls.length,5);
 });
 
 test('account catalogs distinguish unknown, unsupported and verified model and effort choices', () => {

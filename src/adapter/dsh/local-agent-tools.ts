@@ -16,6 +16,7 @@ import { defineTool, type ToolCallView, type ToolResult, type ToolResultView } f
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
+import { delegationInput } from './delegation-input.ts';
 import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
 import { IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -2838,7 +2839,7 @@ export class LocalAgentTools {
 
     const delegateTool = () => defineTool({
       name: LOCAL_AGENT_DELEGATE_TOOL,
-      description: 'Delegate a self-contained task to a local CLI agent, or continue an existing local agent session via resume_run_id. Automatically selects the best model and effort from live CLI catalogs using scenario primary/fallback rules and task difficulty. Runs in the background by default (returning runId and turn immediately with automatic completion and stall notices), and supports worktree: true for isolated Git branch edits with UI diff/merge.',
+      description: 'Delegate to a local CLI agent or continue a run via resume_run_id. Scenario rules and difficulty select the model and effort. Omit unused options; do not fill in placeholders. Returns runId and turn immediately by default, with completion and stall notices.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active task category ID (e.g. code-review, debugging, scout, deep, frontend-engineering).' },
         prompt: { type: 'string', required: true, description: 'Self-contained goal, scope, constraints, and acceptance criteria (or follow-up prompt when resume_run_id is provided).' },
@@ -2856,10 +2857,11 @@ export class LocalAgentTools {
             requiresImage: { type: 'boolean' }, requiresMcpBridge: { type: 'boolean' },
           },
         },
-        approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY tool approval policy. Resume inherits the previous policy unless overridden.' },
-        account_id: { type: 'string', description: 'Pin an exact advertised account.' },
-        accountId: { type: 'string', description: 'Pin an exact advertised account for this turn.' },
-        agent: { type: 'string', enum: this.adapterRegistry.ids(), description: 'Optional explicit local agent. Omit to auto-select. Use OpenCode only when explicitly named by the user or a saved scenario.' },
+        approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY only. Omit to inherit the policy on resume.' },
+        account_id: { type: 'string', description: 'Alias of accountId. Use only one spelling.' },
+        accountId: { type: 'string', description: 'Pin an advertised account; omit to keep the current account on resume.' },
+        // The Host checks enums before execute. The empty sentinel never enters the adapter registry.
+        agent: { type: 'string', enum: [...this.adapterRegistry.ids(), ''], description: 'Omit to auto-select or keep the original agent on resume. Use explicit-only adapters only when named by the user or an effective scenario endpoint.' },
         model: { type: 'string', description: 'Optional one-time model override explicitly requested by the user.' },
         effort: { type: 'string', description: 'Optional one-time reasoning effort override explicitly requested by the user.' },
         fast: { type: 'boolean', description: 'Optional one-time Codex Fast Mode override (true enables priority 2x speed tier when supported by the model; false forces standard speed).' },
@@ -2875,7 +2877,7 @@ export class LocalAgentTools {
       isConcurrencySafe: () => true,
       presentCall: presentLocalAgentDelegateCall,
       presentResult: presentLocalAgentDelegateResult,
-      execute: async (args, exec) => {
+      execute: async (raw, exec) => {
         const caller = exec.agent;
         if (!caller || !this.access.root(caller)) {
           throw new PreparationRefused('Local agent delegation requires the live root assistant');
@@ -2883,6 +2885,7 @@ export class LocalAgentTools {
         exec.signal.throwIfAborted();
         this.lifetime.signal.throwIfAborted();
 
+        const args = delegationInput(raw, 'local');
         const routing = this.access.config();
         const registry = resolveActiveRegistry(routing);
         const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
@@ -2902,17 +2905,14 @@ export class LocalAgentTools {
           throw new PreparationRefused(`Unknown local agent "${String(args.agent)}". Expected: ${this.adapterRegistry.ids().join(', ')}.`);
         }
         if (args.accountId !== undefined && args.account_id !== undefined && args.accountId !== args.account_id)
-          throw new PreparationRefused('Conflicting account IDs.');
+          throw new PreparationRefused('Conflicting account IDs. Use either accountId or account_id.');
         const accountId = args.accountId ?? args.account_id;
         const requestedApproval = args.approval_policy;
         if (requestedApproval !== undefined && !isDelegatedApprovalPolicy(requestedApproval))
           throw new PreparationRefused('Invalid delegated approval policy.');
         const approvalPolicy: DelegatedApprovalPolicy = requestedApproval ?? (localCfg.agyPermissionReview ? 'review' : 'auto');
-        if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
-          throw new PreparationRefused('Expected a non-empty accountId.');
-        }
         if (requestedApproval && args.agent && args.agent !== 'agy')
-          throw new PreparationRefused('approval_policy requires the AGY executor.');
+          throw new PreparationRefused('approval_policy requires the AGY executor. Omit approval_policy for other agents.');
         const requestedAgent = (args.agent ?? (requestedApproval ? 'agy' : undefined)) as LocalAgentId | undefined;
         const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
         const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
