@@ -96,13 +96,13 @@
   <g transform="translate(508, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#F4F5FA" stroke="#7889B6" stroke-width="1.4"/>
     <text x="16" y="26" fill="#495A8A" font-size="12" font-weight="700">路径 3 · 团队分类委派（兜底 / 团队模式）</text>
-    <text x="16" y="49" fill="#0F172A" font-size="13.5" font-weight="600">Lead 调用 team_route_delegate</text>
+    <text x="16" y="49" fill="#0F172A" font-size="13.5" font-weight="600">Lead 调用 octopus_delegate</text>
     <text x="16" y="69" fill="#64748B" font-size="12">传入活跃类别 ID，并附带清晰交卷标准</text>
   </g>
   <g transform="translate(816, 306)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <rect x="0" y="0" width="268" height="80" rx="12" fill="#FFFFFF" stroke="#7889B6" stroke-width="1.4"/>
     <text x="16" y="28" fill="#0F172A" font-size="14" font-weight="700">团队调度 &amp; 独立历史留档</text>
-    <text x="16" y="51" fill="#334155" font-size="12">team_route_status 实时查询状态</text>
+    <text x="16" y="51" fill="#334155" font-size="12">octopus_status 实时查询状态</text>
     <text x="16" y="70" fill="#64748B" font-size="11.5">删改自定义类别后历史记录仍清晰可读</text>
   </g>
 

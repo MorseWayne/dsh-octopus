@@ -130,21 +130,19 @@ test(
       'runs/discard',
       'runs/start',
     ]) {
-      for (const prefix of ['/api/team-router/local-agents/', '/api/octopus/'])
-        assert.ok(routes.has(prefix + suffix));
+      assert.ok(routes.has('/api/octopus/' + suffix));
     }
-    for (const path of ['/api/octopus/routing/preview', '/api/team-router/local-agents/preview']) {
-      assert.equal(routes.get(path)?.auth, 'required');
-      const result = await (await invoke(path, {})).json();
-      assert.equal(result.selection.agent, 'fixture');
-      assert.equal(result.selection.accountId, 'full');
-      assert.match(result.selection.explanation.summary, /Fixture/);
-      assert.equal(result.selection.writeBoundary, 'worktree');
-      for (const constraint of [{ accountId: 'empty' }, { requiresImage: true }]) {
-        const refused = await invoke(path, constraint);
-        assert.equal(refused.status, 200);
-        assert.equal((await refused.json()).refused, true);
-      }
+    const path = '/api/octopus/routing/preview';
+    assert.equal(routes.get(path)?.auth, 'required');
+    const result = await (await invoke(path, {})).json();
+    assert.equal(result.selection.agent, 'fixture');
+    assert.equal(result.selection.accountId, 'full');
+    assert.match(result.selection.explanation.summary, /Fixture/);
+    assert.equal(result.selection.writeBoundary, 'worktree');
+    for (const constraint of [{ accountId: 'empty' }, { requiresImage: true }]) {
+      const refused = await invoke(path, constraint);
+      assert.equal(refused.status, 200);
+      assert.equal((await refused.json()).refused, true);
     }
     assert.equal(turns, 0);
     assert.deepEqual(router.localAgents.tracker.list(), []);
@@ -152,7 +150,7 @@ test(
     assert.equal((await invoke('/api/octopus/runs/start', { prompt: ' ' })).status, 400);
     assert.equal(h.ctx.agents.list().length, 0);
     for (const action of ['merge', 'squash', 'discard']) {
-      const path = action === 'squash' ? '/api/team-router/local-agents/runs/start' : '/api/octopus/runs/start';
+      const path = '/api/octopus/runs/start';
       const receipt = await (await invoke(path, { prompt: 'Make the requested edit', cwd: repo })).json();
       assert.equal(receipt.ok, true, receipt.error);
       const runId = receipt.runId;
@@ -318,16 +316,16 @@ test('AGY starts resolve the requested live root and create a parent only when n
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', { fetch: { register(route: Route) { routes.set(route.path, route); return () => {}; } } });
   h.fibers.push(await h.ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tools.tracker, tools.routeActions()); } }));
-  const start = async (body = {}, prefix = '/api/octopus') => {
-    const route = routes.get(prefix + '/runs/start')!;
+  const start = async (body = {}) => {
+    const route = routes.get('/api/octopus/runs/start')!;
     assert.equal(route.auth, 'required');
     const response = await route.fetch(new Request('http://localhost' + route.path, {
       method: 'POST', body: JSON.stringify({ prompt: 'inspect', ...body }),
     }));
     return { status: response.status, ...await response.json() };
   };
-  const run = async (body: object, directory: string, prefix?: string) => {
-    const result = await start(body, prefix);
+  const run = async (body: object, directory: string) => {
+    const result = await start(body);
     assert.ok(result.ok, JSON.stringify(result));
     if (!tools.tracker.turnResult(result.runId, 1)) await new Promise<void>(resolve => {
       const off = tools.tracker.subscribe(() => { if (tools.tracker.turnResult(result.runId, 1)) { off(); resolve(); } });
@@ -358,7 +356,7 @@ test('AGY starts resolve the requested live root and create a parent only when n
   await refused({ sessionId: 'stale-session' });
   assert.deepEqual(new Set((await refused({ sourceRunId: 'deleted-task' })).sessionIds), new Set([firstOwner, String(second.id)]));
   await refused({ sourceRunId: first, sessionId: String(second.id) });
-  const selected = await run({ sessionId: String(second.id) }, secondDir, '/api/team-router/local-agents');
+  const selected = await run({ sessionId: String(second.id) }, secondDir);
   assert.equal(parents.at(-1), String(second.id));
   await run({ sourceRunId: selected }, secondDir);
   assert.equal(parents.at(-1), String(second.id));
@@ -366,7 +364,7 @@ test('AGY starts resolve the requested live root and create a parent only when n
 });
 
 test(
-  'installed DSH exact routes authorize the owner on both namespaces',
+  'installed DSH exact routes authorize the owner',
   { skip: !process.env.DSH_INSTALL_DIR },
   async (t) => {
     const require = createRequire(join(process.env.DSH_INSTALL_DIR!, 'package.json'));
@@ -382,7 +380,7 @@ test(
     connectionModule.hash = 'independent-host-module';
     const separateModule = await import(connectionModule.href);
     assert.notEqual(separateModule.HostConnectionService.prototype, HostConnectionService.prototype);
-    const legacyStatus = '/api/team-router/local-agents/status';
+    const statusPath = '/api/octopus/status';
     for (const [variant, Connection] of [
       ['direct', HostConnectionService],
       ['wrapped', WrappedConnection],
@@ -414,7 +412,7 @@ test(
             apply(scope: Context) {
               const host = scope.get('connection');
               host.fetch.register({
-                path: legacyStatus, methods: ['GET'], requestBody: 'buffered',
+                path: statusPath, auth: 'required', methods: ['GET'], requestBody: 'buffered',
                 fetch: async () => Response.json({ existing: true }),
               });
             },
@@ -448,18 +446,14 @@ test(
         const routes: Array<[string, number, string?]> = [
           ['/api/octopus/benchmarks', 200],
           ['/api/octopus/benchmarks', 400, '{}'],
+          ['/api/octopus/status?snapshot=1', 200],
+          ['/api/octopus/host-tools', 200],
+          ['/api/octopus/runs', 200],
+          ['/api/octopus/worktrees', 200],
+          ['/api/octopus/runs/start', 409, '{"prompt":"fixture"}'],
+          ['/api/octopus/runs/handoff', 409, '{"runId":"x","targetAgent":"agy"}'],
+          ['/api/octopus/routing/preview', 200, '{}'],
         ];
-        for (const prefix of ['/api/octopus/', '/api/team-router/local-agents/']) {
-          routes.push(
-            [prefix + 'status?snapshot=1', 200],
-            [prefix + 'host-tools', 200],
-            [prefix + 'runs', 200],
-            [prefix + 'worktrees', 200],
-            [prefix + 'runs/start', 409, '{"prompt":"fixture"}'],
-            [prefix + 'runs/handoff', 409, '{"runId":"x","targetAgent":"agy"}'],
-            [prefix + (prefix.includes('octopus') ? 'routing/preview' : 'preview'), 200, '{}'],
-          );
-        }
         const statuses = await Promise.all(routes.map(async ([path, , body]) => [
           path,
           (await fetch(request(path, body), guest)).status,
@@ -467,22 +461,20 @@ test(
         ]));
         assert.deepEqual(statuses, routes.map(([path, status]) => [path, 403, status]));
         const owner = connection!.browserPeer;
-        assert.deepEqual(await (await fetch(request('/api/octopus/status?snapshot=1'), owner)).json(), { agents: [] });
         assert.deepEqual(await (await fetch(request('/api/octopus/benchmarks'), owner)).json(), {
           terminal: { rows: [] }, frontier: { rows: [] },
         });
         if (variant === 'existing exact route') {
-          assert.deepEqual(await (await fetch(request(legacyStatus), owner)).json(), { existing: true });
+          assert.deepEqual(await (await fetch(request(statusPath), owner)).json(), { existing: true });
           assert.ok(ctx.logger.buffer.some(log => log.type === 'warn' && log.args.length === 1 &&
-            log.args[0].includes(`could not register the Host Connection exact route ${legacyStatus}`)));
+            log.args[0].includes(`could not register the Host Connection exact route ${statusPath}`)));
         } else {
-          assert.deepEqual(await (await fetch(request(legacyStatus + '?snapshot=1'), owner)).json(), { agents: [] });
+          assert.deepEqual(await (await fetch(request(statusPath + '?snapshot=1'), owner)).json(), { agents: [] });
         }
         await plugin.dispose();
         for (const path of ['/api/octopus/status', '/api/octopus/benchmarks', '/api/octopus/worktrees', '/api/octopus/runs']) {
-          assert.equal((await fetch(request(path), owner)).status, 404, path);
+          assert.equal((await fetch(request(path), owner)).status, path === statusPath && variant === 'existing exact route' ? 200 : 404, path);
         }
-        if (variant === 'existing exact route') assert.equal((await fetch(request(legacyStatus), owner)).status, 200);
       });
     }
   },
@@ -691,9 +683,8 @@ test('shipped client registers native slots, navigates the global layout and ret
       if (!result.ok) assert.match(markup, /conflicting file/);
     }
     assert.ok(slots.has('plugins.bundle.config/dsh-octopus'));
-    assert.ok(slots.has('plugins.bundle.config/dsh-team-router'));
     assert.equal(slots.has('settings.section/agy-acp'), false);
-    const section = slots.get('settings.section/team-router')!;
+    const section = slots.get('settings.section/octopus')!;
     assert.equal(slots.has('main/octopus'), hasLayout);
     if (hasLayout) {
       assert.ok(slots.has('sidebar.panellist/octopus'));
@@ -747,7 +738,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       });
       buttons.get('Back to chat')!();
       assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
-    } else assert.equal(section, slots.get('plugins.bundle.config/dsh-team-router'));
+    } else assert.equal(section, slots.get('plugins.bundle.config/dsh-octopus'));
     for (const dispose of cleanup.reverse()) dispose?.();
   }
 });

@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DELETE_PATH,
-  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH, octopusRunPath,
+  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection,
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
@@ -1920,13 +1920,12 @@ export function installLocalAgentRunRoutes(
       ...(actions.reconcileWorktrees ? [localAgentWorktreesReconcileRoute(actions)] : []),
       ...(actions.cleanupWorktrees ? [localAgentWorktreesCleanupRoute(actions)] : []),
     ];
-    const disposers = routes.flatMap(route => [route, { ...route, path: octopusRunPath(route.path) }])
-      .map(route => registry.register(route));
+    const disposers = routes.map(route => registry.register(route));
     child.effect(() => () => {
       tracker.flushToDisk();
       for (const dispose of disposers) {
         if (typeof dispose === 'function') void dispose();
       }
-    }, 'teamRouter.localAgentRunRoutes');
+    }, 'octopus.localAgentRunRoutes');
   });
 }

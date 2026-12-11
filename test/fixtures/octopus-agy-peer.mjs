@@ -5,13 +5,8 @@ import { createReadStream, existsSync, readFileSync, unlinkSync, watch, writeFil
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-const legacy = basename(process.argv[1]) === 'cli-only.mjs';
-const account = legacy ? 'host-cli' : basename(process.env.HOME);
-assert.ok(legacy || ['acct-a', 'acct-b'].includes(account));
-if (legacy && process.argv.includes('models')) {
-  writeSync(1, 'gemini-pro\tGemini Pro\n');
-  process.exit(0);
-}
+const account = basename(process.env.HOME);
+assert.ok(['acct-a', 'acct-b'].includes(account));
 if (process.argv.includes('--version')) {
   writeSync(1, 'agy 1.5.26\n');
   process.exit(0);

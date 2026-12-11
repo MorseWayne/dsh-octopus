@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ExactRouteSpec } from '../src/adapter/engines/agy/transport/sse.ts';
 import type { LocalAgentStatusResponse } from '../src/core/local-agents.ts';
 import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
+import { modelCatalog } from '../src/adapter/engines/agy/runtime/model-catalog.ts';
 import type { AgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,20 +36,33 @@ routing.localAgents = createDefaultLocalAgentsConfig();
 routing.localAgents.priority = 'local-first';
 routing.localAgents.agents.codex.enabled = false;
 
-test('empty store delegates through the configured standalone CLI', async t => {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
-  t.after(() => h.close());
-  const command = join(h.directory, 'cli-only.mjs');
-  copyFileSync(peer, command);
-  chmodSync(command, 0o700);
-  const config = structuredClone(routing);
-  config.localAgents!.agents.agy.command = command;
-  h.routerFiber = await h.ctx.plugin(router, { routing: config, stateDir: join(h.directory, 'empty-state') });
-  const root = await h.lead();
-  const result = await h.tool<Receipt>(root, 'local_agent_delegate', { agent: 'agy', model: 'gemini-pro', category: 'code-review',
-    description: 'CLI smoke test', prompt: 'Report identity', run_in_background: false });
-  assert.equal(result.response, 'host-cli/gemini-pro/primary');
-  assert.equal(result.accountId, undefined);
+test('empty AGY store exposes the embedded manifest and cannot start a turn', async () => {
+  for (const command of [undefined, process.execPath]) {
+    const engine = { active: true, accounts: { getAccountStates: () => [] }, canConfine: () => false,
+      getConfig: () => ({ enabled: true }), resolveBin: () => command };
+    const adapter = createEmbeddedAgyAdapter(engine as unknown as AgyAcpEngine);
+    assert.equal(adapter.hasConfiguration?.(), false);
+    assert.equal(adapter.manifest.multiAccount, true);
+    assert.deepEqual(adapter.manifest.workspaceOperations, { readOnly: [], writable: [] });
+    const status = await adapter.probe({ enabled: true });
+    assert.deepEqual([status.available, status.signedIn, status.models, status.accounts], [false, false, [], []]);
+    assert.match(status.error!, /no AGY account is configured/i);
+    assert.equal(status.command, command);
+    assert.equal(status.unavailableReason, command ? undefined : 'missing-executable');
+    await assert.rejects(adapter.executeTurn({ signal: new AbortController().signal } as never), /no AGY account is configured/i);
+  }
+});
+
+test('AGY catalog accepts effort suffixes only for advertised config selectors', () => {
+  const catalog = modelCatalog({
+    configOptions: [{ id: 'model', name: 'Model', type: 'select', currentValue: 'base', options: [{ value: 'base', name: 'Base' }] }],
+    models: { currentModelId: 'other', availableModels: [
+      { modelId: 'base-high', name: 'High' }, { modelId: 'other', name: 'Other' }, { modelId: 'other-low', name: 'Low' },
+    ] },
+  });
+  assert.deepEqual([...catalog.routes.keys()], ['base', 'base-high']);
+  assert.deepEqual(catalog.routes.get('base-high'), { kind: 'config', value: 'base', effort: 'high' });
+  assert.deepEqual(catalog.models[0]?.efforts, ['high']);
 });
 
 // Each case owns its Cordis context and state directory. Keep the tests that

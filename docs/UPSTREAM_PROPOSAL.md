@@ -10,7 +10,7 @@
 但当前宿主没有给这类插件留正式接口，插件只能：
 
 1. **复制宿主内部语义**：自行折叠 `subagent/model-selection-policy` 会话事件，判断某个模型是否已对本 Session 授权，逻辑必须与 `dsh-tool-subagent` 的 `model-selection-state.ts` 保持一致。
-2. **依赖提示词指引 + 专用兜底工具**（`team_route_delegate`）：原生 `subagent` 只接受 `(provider, model, reasoning_effort)` 而非 `category`，无法在宿主层面把类别直接解析为已授权模型并校验语义一致性。
+2. **依赖提示词指引 + 专用兜底工具**（`octopus_delegate`）：原生 `subagent` 只接受 `(provider, model, reasoning_effort)` 而非 `category`，无法在宿主层面把类别直接解析为已授权模型并校验语义一致性。
 3. **挂 Cordis 内部钩子 `internal/config`**：用于在配置保存前对原子 `routing` 策略执行完整校验。
 4. **对启动失败做保守处理**：rc.3 的 `startActivation` 可能在已接纳之后才 reject，插件无法区分「未启动」和「已启动但发布失败」。
 
@@ -88,7 +88,7 @@ interface Events {
 | 上游落地 | 插件改动 |
 |---|---|
 | §1 | 删除 `src/adapter/dsh/authorization.ts`，改为调用授权查询 |
-| §2 | 删除 `team_route_delegate`/`team_route_cancel` 与 `tools/pre-execute` 校验，改为注册 `subagent/resolve-route` |
+| §2 | 删除 `octopus_delegate`/`octopus_cancel` 与 `tools/pre-execute` 校验，改为注册 `subagent/resolve-route` |
 | §3 | `config.ts` 改用公开钩子 |
 | §4 | 去掉 `unknown` 兜底分支中的保守猜测 |
 | §5 | 放宽 `engines.dsh` 与 peerDependencies |

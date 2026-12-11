@@ -2,6 +2,6 @@
 # With no routing field, all 13 built-ins use inherited targets, passive guidance,
 # and strict off. Existing V3 routing objects keep scout off unless enabled.
 - insert:
-    - id: team-router
+    - id: octopus
       name: dsh-octopus
       config: {}

@@ -158,7 +158,7 @@ function resolveOriginFromDirectory(startDir: string): HostToolOriginHint | null
         const manifest = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown; description?: unknown };
         const pkgName = typeof manifest?.name === 'string' ? manifest.name.trim() : '';
         if (pkgName) {
-          if (pkgName === 'dsh-octopus' || pkgName === 'dsh-team-router') {
+          if (pkgName === 'dsh-octopus') {
             resolved = null;
           } else if (isDshBuiltinPackage(pkgName)) {
             resolved = { kind: 'dsh-builtin' };
@@ -613,7 +613,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
   const callTool = options.callTool ?? ((name, args, signal) => executeHost(ctx!, agent, name, args, signal));
   const token = randomBytes(32).toString('hex');
   const bearer = Buffer.from('Bearer ' + token);
-  const serverName = options.serverName ?? 'dsh_team_router';
+  const serverName = options.serverName ?? 'dsh_octopus';
   let configuredName = serverName;
   const active = new Set<AbortController>();
   const limit = options.maxConcurrentCalls ?? 8;
@@ -688,7 +688,7 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing bridge TCP address');
   const url = `http://127.0.0.1:${address.port}/mcp`;
-  const environment = { DSH_TEAM_ROUTER_MCP_URL: url, DSH_TEAM_ROUTER_MCP_TOKEN: token };
+  const environment = { DSH_OCTOPUS_MCP_URL: url, DSH_OCTOPUS_MCP_TOKEN: token };
   let closing: Promise<void> | undefined;
 
   return {

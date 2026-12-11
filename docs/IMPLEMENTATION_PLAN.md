@@ -41,7 +41,7 @@
 | [recommendations.ts](<../src/core/recommendations.ts>) | 12 内置类精确目录候选、按“全量/分组”预览、跳过停用项、绝不猜测自定义类别 |
 | [delegation.ts](<../src/core/delegation.ts>) | 团队委派入参校验与带一行验收证据要求的子代理初始消息构造 |
 | [execution-store.ts](<../src/core/execution-store.ts>) | 独立格式 `executions/<team-hash>.json`（`format: 1`），解耦静态类别枚举，删类后历史仍可读 |
-| [config.ts](<../src/adapter/dsh/config.ts>) / [runtime.ts](<../src/adapter/dsh/runtime.ts>) | 单字段 `routing` 配置接线、动态 `team_route_delegate` 与 TOCTOU 复核、`team_route_status` 实时目录 |
+| [config.ts](<../src/adapter/dsh/config.ts>) / [runtime.ts](<../src/adapter/dsh/runtime.ts>) | 单字段 `routing` 配置接线、动态 `octopus_delegate` 与 TOCTOU 复核、`octopus_status` 实时目录 |
 | [client.tsx](<../src/ui/client.tsx>) / [routing-editor.ts](<../src/ui/routing-editor.ts>) / [CategoryGroup.tsx](<../src/ui/CategoryGroup.tsx>) / [CustomCategoryEditor.tsx](<../src/ui/CustomCategoryEditor.tsx>) | 4 组折叠视图、快捷启停切换、自定义类别 CRUD 与模板选择、按活跃并集同步模型授权 |
 
 ## 4. 验收门禁

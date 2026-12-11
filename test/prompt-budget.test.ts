@@ -108,7 +108,7 @@ test('keeps 13 built-ins + 8 custom categories within budget while retaining all
     assert.match(output, /New host `subagent`.*separately testable output/);
     assert.match(output, /Check unclear receipt\/final & effects via child\/files\/messages before retry\/sign-off/);
   }
-  assert.match(reminder, /^\[team-router: orchestrator\] Delegate substantive work by default: one owner, whole task\. Direct only:/);
+  assert.match(reminder, /^\[octopus: orchestrator\] Delegate substantive work by default: one owner, whole task\. Direct only:/);
   assert.match(reminder, /\nscout: Read-only: facts, path:line\/URL\/output excerpts, gaps\. Aim ~5 KiB; explain thin evidence\/overruns\. Keep access blocks\/counterevidence; no complex diagnosis\./);
   assert.ok(guide.length < 3_800 + 314, `guidance used ${guide.length} chars`);
   assert.ok(reminder.length < 2_400 + 181, `reminder used ${reminder.length} chars`);

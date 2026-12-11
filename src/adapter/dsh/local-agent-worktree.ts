@@ -65,7 +65,7 @@ const MAX_ABSORPTION_CHECK_FILES = 400;
 const MAX_ABSORPTION_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_DIR_SCAN_DEPTH = 64;
 const MAX_DIR_SCAN_ENTRIES = 200_000;
-const WORKTREE_BRANCH_PREFIX = 'team-router/';
+const WORKTREE_BRANCH_PREFIX = 'octopus/';
 
 /** Gitignored root dependency directory linked into isolated worktrees unless `sharedDirs` is configured explicitly (pass `[]` to disable). */
 export const DEFAULT_WORKTREE_SHARED_DIRS = ['node_modules'] as const;
@@ -301,9 +301,9 @@ async function runSetupCommand(
       cwd: worktreePath,
       env: {
         ...process.env,
-        TEAM_ROUTER_ROOT_PATH: repoRoot,
-        TEAM_ROUTER_WORKTREE_PATH: worktreePath,
-        TEAM_ROUTER_WORKTREE_BRANCH: branch,
+        OCTOPUS_ROOT_PATH: repoRoot,
+        OCTOPUS_WORKTREE_PATH: worktreePath,
+        OCTOPUS_WORKTREE_BRANCH: branch,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -526,7 +526,7 @@ async function syncWorkspace(repoRoot: string, path: string, base: string, runId
   }
   if (!(await runGit(path, ['status', '--porcelain', '-uall'])).stdout) return {};
   await runGit(path, ['add', '-A']);
-  await runGit(path, [...await ensureGitAuthorFlags(repoRoot), 'commit', '-m', `team-router: sync uncommitted workspace baseline (${runId})`]);
+  await runGit(path, [...await ensureGitAuthorFlags(repoRoot), 'commit', '-m', `octopus: sync uncommitted workspace baseline (${runId})`]);
   return { baselineCommit: (await runGit(path, ['rev-parse', 'HEAD'])).stdout.trim(), syncedDirtyFiles };
 }
 
@@ -556,10 +556,10 @@ export async function createLocalAgentWorktree(
   }
 
   const safeId = sanitizeWorktreeId(runId);
-  const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-team-router-worktrees'));
+  const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-octopus-worktrees'));
   mkdirSync(rootDir, { recursive: true });
   const worktreePath = join(rootDir, safeId);
-  const branch = `team-router/${safeId}`;
+  const branch = `${WORKTREE_BRANCH_PREFIX}${safeId}`;
 
   if (options.requireNewDirectory) {
     if (lstatSync(worktreePath, { throwIfNoEntry: false })) {
@@ -872,7 +872,7 @@ async function ensureGitAuthorFlags(repoDir: string): Promise<string[]> {
     const email = (await runGit(repoDir, ['config', 'user.email'])).stdout.trim();
     if (name && email) return [];
   } catch { /* missing author config */ }
-  return ['-c', 'user.name=DSH Team Router', '-c', 'user.email=team-router@local'];
+  return ['-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
 }
 
 function normalizeCommitMessage(raw: string | undefined, fallback: string): string {
@@ -888,7 +888,7 @@ interface SnapshotOptions {
 }
 
 async function withMergeWorkspace<T>(repo: string, isolatedObjects: boolean, task: (opts: SnapshotOptions) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), 'team-router-merge-'));
+  const dir = mkdtempSync(join(tmpdir(), 'octopus-merge-'));
   try {
     const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' };
     if (isolatedObjects) {
@@ -907,7 +907,7 @@ function workspaceGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
   return runGit(repo, ['-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], GIT_TIMEOUT_MS, env);
 }
 
-const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Team Router', '-c', 'user.email=team-router@local'];
+const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
 
 async function snapshotWorkingTree(repo: string, opts: SnapshotOptions) {
   const git = (args: string[]) => workspaceGit(repo, args, opts.env);
@@ -944,38 +944,13 @@ function conflictDescription(conflicts: WorktreeConflictSummary) {
 
 const patchDiff = ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color', '--output'];
 
-async function legacyMergeTree(repo: string, base: string, ours: string, theirs: string, opts: SnapshotOptions) {
-  const scratch = join(opts.dir, 'checkout');
-  mkdirSync(scratch);
-  const gitDir = (await runGit(repo, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
-  const env = { ...opts.env, GIT_DIR: gitDir, GIT_WORK_TREE: scratch, GIT_INDEX_FILE: join(opts.dir, 'legacy-index') };
-  const git = (args: string[]) => workspaceGit(scratch, args, env);
-  await git(['read-tree', '--reset', '-u', ours]);
-  const patch = join(opts.dir, 'delta.patch');
-  await git([...patchDiff, patch, base, theirs]);
-  let paths: string[] = [];
-  if (statSync(patch).size) {
-    try { await git(['apply', '--3way', '--binary', patch]); }
-    catch (err) {
-      const unmerged = (await git(['diff', '--name-only', '--diff-filter=U', '-z'])).stdout;
-      paths = unmerged.split('\0').filter(Boolean);
-      if (!paths.length) throw err;
-      await git(['add', '-A']);
-    }
-  }
-  return { tree: (await git(['write-tree'])).stdout.trim(), conflicted: !!paths.length,
-    conflicts: classifyConflicts(paths), conflictMessages: paths.map(path => `Merge conflict in ${path}`) };
-}
-
 async function mergeTrees(repo: string, base: string, ours: string, theirs: string, opts: SnapshotOptions) {
   let output: string;
   let conflicted = false;
   try {
     output = (await workspaceGit(repo, ['merge-tree', '--write-tree', '--name-only', '-z', `--merge-base=${base}`, ours, theirs], opts.env)).stdout;
   } catch (err) {
-    const { code, stdout, stderr } = err as { code?: number; stdout?: string; stderr?: string };
-    if (code === 129 && /unknown (?:option|switch).*?(?:write-tree|merge-base)|usage: git merge-tree <base-tree>/i.test(stderr ?? ''))
-      return legacyMergeTree(repo, base, ours, theirs, opts);
+    const { code, stdout } = err as { code?: number; stdout?: string };
     if (code !== 1 || !/^[0-9a-f]{40,64}\0/.test(stdout ?? '')) throw err;
     conflicted = true;
     output = stdout!;
@@ -1078,7 +1053,7 @@ export async function preflightLocalAgentWorktreeMerge(_runId: string, info: Loc
 export async function prepareLocalAgentWorktreeConflictResolution(runId: string, info: LocalAgentWorktreeInfo):
 Promise<WorktreeConflictPreparation & { updatedWorktree?: LocalAgentWorktreeInfo }> {
   if (info.status !== 'active') throw new Error(`Worktree is ${info.status}.`);
-  const agent = await commitAgentChanges(info, `team-router: preserve changes before conflict resolution (${runId})`);
+  const agent = await commitAgentChanges(info, `octopus: preserve changes before conflict resolution (${runId})`);
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const { main, merged } = await planMerge(info, opts, agent);
     const { conflicts, conflictMessages } = merged;
@@ -1156,7 +1131,7 @@ function backupPatchPaths(root: string, paths: string[], dir: string) {
 
 export async function mergeLocalAgentWorktree(runId: string, info: LocalAgentWorktreeInfo, options?: WorktreeMergeOptions): Promise<WorktreeMergeResult> {
   const strategy = options?.strategy ?? 'merge';
-  const message = normalizeCommitMessage(options?.commitMessage, `team-router: local agent changes (${runId})`);
+  const message = normalizeCommitMessage(options?.commitMessage, `octopus: local agent changes (${runId})`);
   let filesChanged = 0;
   try {
     if (info.status !== 'active') throw new Error(`Worktree is already ${info.status}.`);

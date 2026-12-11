@@ -26,8 +26,8 @@ test('tracker delete persists and sends list snapshot and detail not_found immed
   const events: string[] = []; tracker.subscribe(change => events.push(`${change.type}:${change.runId}:${change.sessionId}`));
   const listCtrl = new AbortController(), detailCtrl = new AbortController();
   const stream = localAgentStreamRoute(tracker);
-  const list = (await stream.fetch(new Request('http://localhost/api/team-router/local-agents/runs/stream', { signal: listCtrl.signal }))).body!.getReader();
-  const detail = (await stream.fetch(new Request(`http://localhost/api/team-router/local-agents/runs/stream?runId=${id}`, { signal: detailCtrl.signal }))).body!.getReader();
+  const list = (await stream.fetch(new Request('http://localhost/api/octopus/runs/stream', { signal: listCtrl.signal }))).body!.getReader();
+  const detail = (await stream.fetch(new Request(`http://localhost/api/octopus/runs/stream?runId=${id}`, { signal: detailCtrl.signal }))).body!.getReader();
   await list.read(); await detail.read();
   tracker.appendEvent(id, 'message', 'pending update');
   assert.equal(tracker.delete(id), true); assert.equal(tracker.delete(id), false);
@@ -38,7 +38,7 @@ test('tracker delete persists and sends list snapshot and detail not_found immed
   assert.deepEqual(JSON.parse(readFileSync(storagePath, 'utf8')).runs, []);
   assert.equal(existsSync(historyPath), false);
   assert.equal(new LocalAgentRunTracker({ storagePath }).get(id), undefined);
-  assert.equal((await stream.fetch(new Request(`http://localhost/api/team-router/local-agents/runs/stream?runId=${id}`))).status, 404);
+  assert.equal((await stream.fetch(new Request(`http://localhost/api/octopus/runs/stream?runId=${id}`))).status, 404);
   listCtrl.abort(); detailCtrl.abort(); await list.cancel(); await detail.cancel();
 });
 
@@ -66,7 +66,7 @@ test('deletion preserves worktrees by default, discards on request, and keeps re
   const keep = await createLocalAgentWorktree(repo, 'keep', join(dir, 'trees'));
   const keepId = tracker.start({ ...input, worktree: keep }); tracker.finish(keepId, { phase: 'completed' });
   assert.equal((await deleteRun(keepId, { onlySettled: true })).ok, false);
-  assert.equal((await deleteRun(keepId)).ok, true); assert.ok(existsSync(keep.path)); assert.match(await git('branch', '--list', keep.branch), /team-router\/keep/);
+  assert.equal((await deleteRun(keepId)).ok, true); assert.ok(existsSync(keep.path)); assert.match(await git('branch', '--list', keep.branch), /octopus\/keep/);
   const discard = await createLocalAgentWorktree(repo, 'discard', join(dir, 'trees'));
   const discardId = tracker.start({ ...input, worktree: discard }); tracker.finish(discardId, { phase: 'completed' });
   assert.equal((await deleteRun(discardId, { discardWorktree: true })).ok, true); assert.equal(existsSync(discard.path), false); assert.equal((await git('branch', '--list', discard.branch)).trim(), '');
@@ -87,13 +87,12 @@ test('deletion preserves worktrees by default, discards on request, and keeps re
   assert.equal((await deleteRun(liveId, { onlySettled: true })).ok, false); assert.equal(cancelled, false); assert.ok(tracker.get(liveId));
 });
 
-test('installer exposes both deletion paths', async () => {
+test('installer exposes the owner-only deletion route', async () => {
   const routes: Array<{ path: string; auth?: string; fetch(req: Request): Promise<Response> }> = [];
   const ctx = { inject(_deps: string[], fn: (child: unknown) => void) { fn(this); }, get() { return { fetch: { register(route: typeof routes[number]) { routes.push(route); return () => {}; } } }; }, effect() {} };
   const tracker = new LocalAgentRunTracker(); installLocalAgentRunRoutes(ctx as never, tracker, actions(tracker));
-  for (const path of ['/api/octopus/runs/delete', '/api/team-router/local-agents/runs/delete']) {
-    const route = routes.find(r => r.path === path); assert.ok(route); assert.equal(route.auth, 'required');
-    const id = tracker.start(input); tracker.finish(id, { phase: 'completed' });
-    assert.equal((await route.fetch(post(path, JSON.stringify({ runId: id })))).status, 200); assert.equal(tracker.get(id), undefined);
-  }
+  const path = '/api/octopus/runs/delete';
+  const route = routes.find(r => r.path === path); assert.ok(route); assert.equal(route.auth, 'required');
+  const id = tracker.start(input); tracker.finish(id, { phase: 'completed' });
+  assert.equal((await route.fetch(post(path, JSON.stringify({ runId: id })))).status, 200); assert.equal(tracker.get(id), undefined);
 });

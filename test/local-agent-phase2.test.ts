@@ -1,3 +1,4 @@
+import { fixtureAgyAdapter } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -156,7 +157,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     const rootAgent = { id: 'sess-1', status: 'idle', followup: () => {}, inject: () => {} };
     const tracker = new LocalAgentRunTracker();
     const statuses = [makeAgentStatus('codex'), makeAgentStatus('agy')];
-    const discovery = new LocalAgentDiscovery({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async (id) => statuses.find(s => s.id === id)!,
     });
 
@@ -230,7 +231,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     const rootAgent = { id: 'sess-2', status: 'idle', followup: () => {}, inject: () => {} };
     const tracker = new LocalAgentRunTracker();
     const statuses = [makeAgentStatus('codex'), makeAgentStatus('agy')];
-    const discovery = new LocalAgentDiscovery({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async (id) => statuses.find(s => s.id === id)!,
     });
 
@@ -322,18 +323,18 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
       category: 'debugging',
       description: 'Fix auth token refresh',
       sourceResponse: 'Root cause found in src/auth.ts line 42.',
-      worktreeBranch: 'team-router/lar-1',
+      worktreeBranch: 'octopus/lar-1',
       extraInstructions: 'Implement the fix and add tests.',
     });
     assert.match(prompt, /Antigravity \(AGY\)/);
     assert.match(prompt, /Root cause found in src\/auth\.ts/);
-    assert.match(prompt, /team-router\/lar-1/);
+    assert.match(prompt, /octopus\/lar-1/);
     assert.match(prompt, /Implement the fix and add tests/);
 
     const rootAgent = { id: 'sess-3', status: 'idle', followup: () => {}, inject: () => {} };
     const tracker = new LocalAgentRunTracker();
     const statuses = [makeAgentStatus('codex'), makeAgentStatus('agy')];
-    const discovery = new LocalAgentDiscovery({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async (id) => statuses.find(s => s.id === id)!,
     });
 
@@ -439,7 +440,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     const seen: LocalAgentExecutionRequest[] = [];
     const tools = new LocalAgentTools(makeFakeContext({ id: 'session', status: 'idle' }),
       { config: () => routing, root: () => true }, {
-        tracker: restored, discovery: new LocalAgentDiscovery({ probeFn: async id => makeAgentStatus(id) }),
+        tracker: restored, discovery: new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => makeAgentStatus(id) }),
         runner: async req => { seen.push(req); return { durationMs: 1, response: 'ok' }; },
       });
     for (const override of [undefined, 'auto', 'review'] as const) {
@@ -479,7 +480,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
         return { ok: true, runId, queued: 1 };
       },
     });
-    const qRes = await qRoute.fetch(new Request('http://local/api/team-router/local-agents/runs/queue', {
+    const qRes = await qRoute.fetch(new Request('http://local/api/octopus/runs/queue', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'r-1', action: 'enqueue', prompt: 'Next step', model: 'gpt-6.2-sol' }),
@@ -497,7 +498,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
         return { ok: true, runId: 'r-new', turn: 1 };
       },
     });
-    const hRes = await hRoute.fetch(new Request('http://local/api/team-router/local-agents/runs/handoff', {
+    const hRes = await hRoute.fetch(new Request('http://local/api/octopus/runs/handoff', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'r-1', targetAgent: 'codex', shareWorktree: true }),

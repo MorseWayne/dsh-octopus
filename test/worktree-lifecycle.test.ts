@@ -31,8 +31,6 @@ import {
   LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
   LOCAL_AGENT_WORKTREES_PATH,
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
-  OCTOPUS_WORKTREES_PATH,
-  octopusRunPath,
   canResumeLocalAgentRun,
   type LocalAgentWorktreeInfo,
   type WorktreeCleanupResult,
@@ -111,12 +109,11 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 }
 
 test('worktree path helper and worktreeAutoCleanDays config parsing', () => {
-  assert.equal(octopusRunPath(LOCAL_AGENT_WORKTREES_PATH), OCTOPUS_WORKTREES_PATH);
-  assert.equal(octopusRunPath(`/${LOCAL_AGENT_WORKTREES_PATH}`), `/${OCTOPUS_WORKTREES_PATH}`);
-  assert.equal(octopusRunPath(`/${LOCAL_AGENT_WORKTREES_CLEANUP_PATH}`), '/api/octopus/worktrees/cleanup');
-  assert.equal(octopusRunPath(`/${LOCAL_AGENT_WORKTREES_RECONCILE_PATH}`), '/api/octopus/worktrees/reconcile');
-  assert.equal(octopusRunPath(`/${LOCAL_AGENT_PREVIEW_PATH}`), '/api/octopus/routing/preview');
-  assert.equal(octopusRunPath(`/${LOCAL_AGENT_RUNS_PATH}`), '/api/octopus/runs');
+  assert.equal(LOCAL_AGENT_WORKTREES_PATH, 'api/octopus/worktrees');
+  assert.equal(`/${LOCAL_AGENT_WORKTREES_CLEANUP_PATH}`, '/api/octopus/worktrees/cleanup');
+  assert.equal(`/${LOCAL_AGENT_WORKTREES_RECONCILE_PATH}`, '/api/octopus/worktrees/reconcile');
+  assert.equal(`/${LOCAL_AGENT_PREVIEW_PATH}`, '/api/octopus/routing/preview');
+  assert.equal(`/${LOCAL_AGENT_RUNS_PATH}`, '/api/octopus/runs');
 
   const defaults = createDefaultLocalAgentsConfig();
   assert.equal(defaults.worktreeAutoCleanDays, DEFAULT_WORKTREE_AUTO_CLEAN_DAYS);
@@ -323,7 +320,7 @@ test('reconcile handles missing worktree directories cleanly across branch state
   // 4) Both worktree dir and repoRoot missing.
   const wtNoRepo: LocalAgentWorktreeInfo = {
     path: join(baseDir, 'missing-norepo'),
-    branch: 'team-router/missing-norepo',
+    branch: 'octopus/missing-norepo',
     baseBranch: 'main',
     baseCommit: git(repo, 'rev-parse', 'HEAD'),
     repoRoot: join(root, 'deleted-repo'),
@@ -628,7 +625,7 @@ test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, 
   assert.equal(existsSync(orphanOldDirty.path), true);
   assert.equal(existsSync(pendingWt.path), true);
 
-  // mode: 'safe' removes remaining clean orphans without removing foreign non-team-router branch or dirty/live dirs.
+  // mode: 'safe' removes remaining clean orphans without removing foreign non-octopus branch or dirty/live dirs.
   const safeRes = await cleanupWorktrees({
     baseDir,
     runs: () => tracker.list(),
@@ -667,7 +664,7 @@ test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, 
   tracker.finish(liveId, { phase: 'completed' });
 });
 
-test('REST routes expose owner-only worktree endpoints on both octopus and legacy namespaces', async t => {
+test('REST routes expose owner-only worktree endpoints in the octopus namespace', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const tracker = new LocalAgentRunTracker();
   const tools = makeTools(stateDir, { tracker });
@@ -689,12 +686,11 @@ test('REST routes expose owner-only worktree endpoints on both octopus and legac
   };
   installLocalAgentRunRoutes(ctx as never, tracker, tools.routeActions());
 
-  for (const prefix of ['/api/octopus/worktrees', '/api/team-router/local-agents/worktrees']) {
-    for (const suffix of ['', '/reconcile', '/cleanup']) {
-      const route = routes.get(`${prefix}${suffix}`);
-      assert.ok(route, `missing route ${prefix}${suffix}`);
-      assert.equal(route.auth, 'required');
-    }
+  const prefix = '/api/octopus/worktrees';
+  for (const suffix of ['', '/reconcile', '/cleanup']) {
+    const route = routes.get(`${prefix}${suffix}`);
+    assert.ok(route, `missing route ${prefix}${suffix}`);
+    assert.equal(route.auth, 'required');
   }
 
   const wtMerged = await createLocalAgentWorktree(repo, 'api-merged', baseDir);
@@ -718,8 +714,8 @@ test('REST routes expose owner-only worktree endpoints on both octopus and legac
   assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, 'external');
   assert.equal(existsSync(wtMerged.path), true);
 
-  // POST legacy reconcile route validates bad inputs and cleans lingering closed directory when autoClean: true.
-  const reconcileRoute = routes.get('/api/team-router/local-agents/worktrees/reconcile')!;
+  // POST reconcile route validates bad inputs and cleans lingering closed directory when autoClean: true.
+  const reconcileRoute = routes.get('/api/octopus/worktrees/reconcile')!;
   for (const badBody of ['{', '[]', '{"runId":""}', '{"autoClean":"yes"}']) {
     assert.equal((await reconcileRoute.fetch(new Request('http://localhost/x', { method: 'POST', body: badBody }))).status, 400);
   }
@@ -741,7 +737,7 @@ test('REST routes expose owner-only worktree endpoints on both octopus and legac
   assert.equal(safeRes.status, 200);
   assert.equal(((await safeRes.json()) as Extract<WorktreeCleanupResult, { ok: true }>).cleaned.length, 0);
 
-  const selectedRes = await routes.get('/api/team-router/local-agents/worktrees/cleanup')!.fetch(
+  const selectedRes = await routes.get('/api/octopus/worktrees/cleanup')!.fetch(
     new Request('http://localhost/x', { method: 'POST', body: JSON.stringify({ mode: 'selected', ids: ['api-pending'] }) }),
   );
   assert.equal(selectedRes.status, 200);

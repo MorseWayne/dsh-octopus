@@ -117,7 +117,7 @@ test('embedded AGY forwards the delegated session identity while the prompt is p
   const release = Promise.withResolvers<void>();
   const engine = {
     active: true, getConfig: () => ({ enabled: true }), canConfine: () => true,
-    accounts: { isAccountEligible: () => true },
+    accounts: { getAccountStates: () => [{ id: 'acct' }], isAccountEligible: () => true },
     pool: { getAccountHealthSnapshots: () => [{ id: 'acct', enabled: true, authStatus: 'logged_in', families: {} }] },
     delegation: {
       async runReadOnly(_request: unknown, options: DelegatedTurnOptions) {

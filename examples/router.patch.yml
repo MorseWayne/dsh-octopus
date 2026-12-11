@@ -1,8 +1,8 @@
-# dsh-team-router routing V3 example (1.0.0 base). Prefer the Team task routing settings.
+# dsh-octopus routing V3 example (1.0.0 base). Prefer the Team task routing settings.
 # Replace YOUR_* with exact IDs from the Host catalog. Direct config edits do not
 # grant model access. Save in Team task routing settings to sync profile grants,
 # then start a new Session (existing Sessions keep their authorization).
-- id: team-router
+- id: octopus
   config:
     routing:
       version: 3

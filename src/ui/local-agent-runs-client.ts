@@ -1,6 +1,6 @@
 import * as React from 'react';
 import {
-  octopusRunPath, LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
+  LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
   type LocalAgentStartRequest, type LocalAgentPreviewRequest, type LocalAgentPreviewSelection, type LocalAgentImageAttachment,
   LOCAL_AGENT_CANCEL_PATH,
   LOCAL_AGENT_DELETE_PATH,
@@ -27,11 +27,15 @@ import {
 import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 
-export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-team-router:local-agent-run';
-export function localAgentImageUrls(runId: string, imageId: string, baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/', origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'): string[] {
-  return [LOCAL_AGENT_IMAGE_PATH, octopusRunPath(LOCAL_AGENT_IMAGE_PATH)].flatMap(path => {
-    try { const url = new URL(path, baseHref); if (url.origin !== origin) return []; url.searchParams.set('runId', runId); url.searchParams.set('imageId', imageId); return [url.toString()]; } catch { return []; }
-  });
+export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-octopus:local-agent-run';
+export function localAgentImageUrl(runId: string, imageId: string, baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/', origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'): string | undefined {
+  try {
+    const url = new URL(LOCAL_AGENT_IMAGE_PATH, baseHref);
+    if (url.origin !== origin) return;
+    url.searchParams.set('runId', runId);
+    url.searchParams.set('imageId', imageId);
+    return url.href;
+  } catch { return undefined; }
 }
 export const LOCAL_AGENT_RUN_TAB_KIND = 'local-agent-run';
 export const LOCAL_AGENT_RUN_ADDRESS_PREFIX = 'dsh-resource://local-agent/run/';
@@ -82,33 +86,6 @@ export function openLocalAgentRunInSidebar(runId: string): boolean {
   }
 }
 
-function buildRouteUrls(
-  pathname: string,
-  query?: Record<string, string>,
-): { primary?: URL; fallback?: URL } {
-  if (typeof window === 'undefined') return {};
-  const origin = window.location.origin;
-  const baseHref = typeof document !== 'undefined' && document.baseURI ? document.baseURI : window.location.href;
-  const applyQuery = (url: URL) => {
-    for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
-    return url;
-  };
-  let primary: URL | undefined;
-  let fallback: URL | undefined;
-  try {
-    const u = applyQuery(new URL(pathname, baseHref));
-    if (u.origin === origin) primary = u;
-  } catch { /* ignore */ }
-  try {
-    const u = applyQuery(new URL(`/${pathname}`, origin));
-    if (u.origin === origin) fallback = u;
-  } catch { /* ignore */ }
-  return {
-    ...(primary ? { primary } : {}),
-    ...(fallback ? { fallback } : {}),
-  };
-}
-
 export function localAgentRunsUrl(
   baseHref: string,
   origin: string,
@@ -138,20 +115,16 @@ export function localAgentCancelUrl(baseHref: string, origin: string): URL | und
   }
 }
 
-async function fetchWithFallback(
+async function fetchRoute(
   pathname: string,
   init: RequestInit,
   query?: Record<string, string>,
 ): Promise<Response | undefined> {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return undefined;
-  const { primary, fallback } = buildRouteUrls(pathname, query);
-  const target = primary ?? fallback;
-  if (!target) return undefined;
-  let res = await fetch(target.toString(), init);
-  if (res.status === 404 && fallback && fallback.toString() !== target.toString()) {
-    res = await fetch(fallback.toString(), init);
-  }
-  return res;
+  const url = new URL(pathname, typeof document !== 'undefined' && document.baseURI ? document.baseURI : window.location.href);
+  if (url.origin !== window.location.origin) return undefined;
+  for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
+  return fetch(url.href, init);
 }
 
 export async function fetchLocalAgentRuns(
@@ -159,7 +132,7 @@ export async function fetchLocalAgentRuns(
   signal?: AbortSignal,
 ): Promise<{ runs: LocalAgentRunSnapshot[]; error?: string }> {
   try {
-    const res = await fetchWithFallback(
+    const res = await fetchRoute(
       LOCAL_AGENT_RUNS_PATH,
       {
         method: 'GET',
@@ -186,7 +159,7 @@ export async function fetchLocalAgentRunDetail(
   signal?: AbortSignal,
 ): Promise<{ run?: LocalAgentRunSnapshot; notFound?: boolean; error?: string }> {
   try {
-    const res = await fetchWithFallback(
+    const res = await fetchRoute(
       LOCAL_AGENT_RUNS_PATH,
       {
         method: 'GET',
@@ -213,7 +186,7 @@ export async function fetchLocalAgentRunDetail(
 
 export async function cancelLocalAgentRun(runId: string, turn: number): Promise<boolean> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_CANCEL_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_CANCEL_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -228,7 +201,7 @@ export async function cancelLocalAgentRun(runId: string, turn: number): Promise<
 
 export async function deleteLocalAgentRun(runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }): Promise<{ ok: true; runId: string } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_DELETE_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_DELETE_PATH, {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ runId, ...options }),
@@ -248,7 +221,7 @@ export async function resumeLocalAgentRun(
   options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] },
 ): Promise<{ ok: true; turn: number } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_RESUME_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_RESUME_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -284,7 +257,7 @@ export async function queueLocalAgentAction(
   },
 ): Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_QUEUE_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_QUEUE_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -325,7 +298,7 @@ export async function handoffLocalAgentRun(
   },
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_HANDOFF_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_HANDOFF_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -353,8 +326,8 @@ async function fetchDiff<T>(
   signal?: AbortSignal,
 ): Promise<{ ok: true; diff: T } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(
-      octopusRunPath(LOCAL_AGENT_DIFF_PATH),
+    const res = await fetchRoute(
+      LOCAL_AGENT_DIFF_PATH,
       {
         method: 'GET',
         credentials: 'same-origin',
@@ -398,7 +371,7 @@ interface MergeRequestError {
 export async function preflightLocalAgentWorktreeMerge(runId: string, strategy?: LocalAgentWorktreeMergeStrategy):
 Promise<{ ok: true; preflight: WorktreeMergePreflight } | MergeRequestError> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_PREFLIGHT_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' },
+    const res = await fetchRoute(LOCAL_AGENT_PREFLIGHT_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' },
       { runId, ...(strategy ? { strategy } : {}) });
     if (!res) return { ok: false, error: 'unavailable' };
     const body = await res.json();
@@ -410,7 +383,7 @@ Promise<{ ok: true; preflight: WorktreeMergePreflight } | MergeRequestError> {
 export async function prepareLocalAgentWorktreeConflict(runId: string):
 Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | MergeRequestError> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_PREPARE_CONFLICT_PATH, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+    const res = await fetchRoute(LOCAL_AGENT_PREPARE_CONFLICT_PATH, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId }) });
     if (!res) return { ok: false, error: 'unavailable' };
     const body = await res.json();
@@ -424,7 +397,7 @@ export async function mergeLocalAgentWorktree(
   options?: { strategy?: LocalAgentWorktreeMergeStrategy; commitMessage?: string },
 ): Promise<{ ok: true; message: string; run?: LocalAgentRunSnapshot } | MergeRequestError> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_MERGE_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_MERGE_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -472,7 +445,7 @@ export async function discardLocalAgentWorktree(
   runId: string,
 ): Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; error: string }> {
   try {
-    const res = await fetchWithFallback(LOCAL_AGENT_DISCARD_PATH, {
+    const res = await fetchRoute(LOCAL_AGENT_DISCARD_PATH, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -496,7 +469,7 @@ type ReconcileResult = { ok: true; reconciled: number; cleaned: string[]; snapsh
 
 async function worktreeRequest<T>(path: string, payload?: object): Promise<{ ok: true; data: T } | WorktreeError> {
   try {
-    const response = await fetchWithFallback(octopusRunPath(path), {
+    const response = await fetchRoute(path, {
       method: payload ? 'POST' : 'GET',
       headers: { accept: 'application/json', ...(payload ? { 'content-type': 'application/json' } : {}) },
       credentials: 'same-origin',
@@ -552,7 +525,7 @@ async function consumeLocalAgentSse(
   callbacks: SseCallbacks,
 ): Promise<'not_found' | 'ended' | 'error'> {
   try {
-    const res = await fetchWithFallback(
+    const res = await fetchRoute(
       LOCAL_AGENT_STREAM_PATH,
       {
         method: 'GET',
@@ -1028,7 +1001,7 @@ export class WorkbenchOwnerRequired extends Error {
 }
 
 async function postWorkbench<T>(path: string, payload: LocalAgentPreviewRequest | LocalAgentStartRequest): Promise<T> {
-  const response = await fetchWithFallback(octopusRunPath(path), { method: 'POST', credentials: 'same-origin', redirect: 'error',
+  const response = await fetchRoute(path, { method: 'POST', credentials: 'same-origin', redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(payload) });
   if (!response) throw new Error('Workbench unavailable');
   const body = await response.json();

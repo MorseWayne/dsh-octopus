@@ -5,8 +5,6 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { hasTerminalOverrides, terminalAction } from '../src/core/agy-terminal-action.ts';
-import { agyTerminalGate, type TerminalState } from '../src/adapter/dsh/agy-terminal-permission.ts';
-import { evaluateAgyPermissionRequest } from '../src/adapter/dsh/local-agent-acp.ts';
 import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from '../src/adapter/engines/agy/runtime/delegated-permission.ts';
 import { buildDelegatedBwrapMaskArgs } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { extractEditTargets, formatApprovalReason, isProtectedExternalReadPath, sanitizeAdditionalReadRoots, validateExplicitReadPaths, type SessionPolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
@@ -378,40 +376,6 @@ test('file-only, review, and read-only mode boundaries remain intact', t => {
   assert.equal(verdict(editReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'deny');
 });
 
-test('unconfined agyTerminalGate preserves strict metadata allowlist', { skip: process.platform === 'win32' }, async t => {
-  const { base, worktree } = setupWorkspace(t);
-  const state: TerminalState = { cwd: worktree, allowWrite: true, reviewEnabled: true, active: true };
-  const query = "find . -maxdepth 4 -not -path '*/.*' -not -path './node_modules*' -name '*turn-driver*' -o -name '*.ts' | sort";
-  const makeFrame = (extra: Record<string, unknown> = {}) => ({
-    toolCall: { kind: 'execute', name: 'run_command', toolCallId: 'gate-1', rawInput: { CommandLine: query, ...extra } },
-    options: ['allow_always', 'allow_once', 'reject_once'].map(kind => ({ kind, optionId: kind })),
-  });
-  const allowed = { outcome: { outcome: 'selected', optionId: 'allow_once' } };
-  const rejected = { outcome: { outcome: 'selected', optionId: 'reject_once' } };
-
-  for (const allowWrite of [false, true]) {
-    const decide = (frame: Record<string, unknown>) =>
-      agyTerminalGate(() => ({ ...state, allowWrite }), new AbortController().signal)(frame);
-    assert.deepEqual((await decide(makeFrame())).decision, allowed);
-    assert.deepEqual((await decide(makeFrame({ CommandLine: 'pwd' }))).decision, allowed);
-    for (const extra of [
-      { Cwd: base },
-      { cwd: 'escape-dir' },
-      { Cwd: null },
-      { Cwd: '' },
-      { env: {} },
-      { args: [] },
-      { Unsandboxed: true },
-      { arbitrary: true },
-      { NotificationTimeoutSeconds: 60 },
-      { IsDaemon: false },
-    ]) {
-      assert.deepEqual((await decide(makeFrame(extra))).decision, rejected, JSON.stringify(extra));
-    }
-    assert.deepEqual((await decide(makeFrame({ CommandLine: 'npm run typecheck && npm run build' }))).decision, rejected);
-  }
-});
-
 test('phase3 worktree probe sequences match expected verdicts in auto, file-only, and review modes', t => {
   const { base, worktree, outside } = setupWorkspace(t);
   const sessionFile = join(base, 'acct-a', '.gemini', 'antigravity-cli', 'conversations', 'sid-1');
@@ -501,24 +465,6 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
 
   // additionalReadRoots NEVER grants write/edit access outside workspace (run_command write isolation is enforced by bwrap)
   assert.equal(verdict(makeReq({ name: 'edit_file', kind: 'edit', rawInput: { Path: rubricFile, Target: 'Impeccable', Replacement: 'Changed' } }), writablePolicy, permissions), 'deny');
-
-  // Legacy CLI ACP permission evaluator mirrors the exact same read-only allowlist
-  const acpDecision = (name: string, kind: string, rawInput: Record<string, unknown>, allowWrite = false) =>
-    evaluateAgyPermissionRequest(
-      {
-        toolCall: { toolCallId: 'acp-1', name, kind, rawInput },
-        options: [
-          { optionId: 'allow', kind: 'allow_once' },
-          { optionId: 'deny', kind: 'reject_once' },
-        ],
-      },
-      { cwd: worktree, allowWrite, additionalReadRoots: [skillDir, singleFile] },
-    );
-  assert.deepEqual(acpDecision('read_file', 'read', { Path: rubricFile }), { outcome: { outcome: 'selected', optionId: 'allow' } });
-  assert.deepEqual(acpDecision('read_file', 'read', { Path: singleFile }), { outcome: { outcome: 'selected', optionId: 'allow' } });
-  assert.deepEqual(acpDecision('read_file', 'read', { Path: siblingFile }), { outcome: { outcome: 'selected', optionId: 'deny' } });
-  assert.deepEqual(acpDecision('read_file', 'read', { Path: skillEnv }), { outcome: { outcome: 'selected', optionId: 'deny' } });
-  assert.deepEqual(acpDecision('write_file', 'edit', { Path: rubricFile }, true), { outcome: { outcome: 'selected', optionId: 'deny' } });
 
   // Explicit validator rejects overly broad, missing, and protected credential roots
   assert.deepEqual(validateExplicitReadPaths([skillDir, singleFile], worktree).length, 2);

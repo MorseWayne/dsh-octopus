@@ -10,7 +10,7 @@ export function values(option?: AcpConfigOption) {
   return option?.options?.flatMap(entry => 'value' in entry ? [entry] : entry.options) ?? []
 }
 
-type Route = { kind: 'config'; value: string; effort?: string | undefined } | { kind: 'legacy'; value: string }
+type Route = { kind: 'config'; value: string; effort?: string | undefined }
 
 export interface ModelCatalog {
   models: AcpModelOption[]
@@ -35,7 +35,7 @@ export function modelCatalog(setup: Pick<SessionNewResult, 'configOptions' | 'mo
     if (!id.trim() || routes.has(id)) return
     const name = label.trim() || id
     catalog.set(id, { value: id, name: names.has(name) ? `${name} (${id})` : name, efforts: [...efforts],
-      ...(route.kind === 'config' && route.effort ? { variantOf: route.value } : {}),
+      ...(route.effort ? { variantOf: route.value } : {}),
     })
     names.add(name)
     routes.set(id, route)
@@ -52,8 +52,6 @@ export function modelCatalog(setup: Pick<SessionNewResult, 'configOptions' | 'mo
       const effort = match[2]!
       if (!base.efforts.includes(effort)) base.efforts.push(effort)
       add(modelId, name, { kind: 'config', value: base.value, effort }, [effort])
-    } else {
-      add(modelId, name, { kind: 'legacy', value: modelId })
     }
   }
   for (const m of catalog.values()) {
@@ -78,8 +76,8 @@ export function mergeModelCatalog(previous: ModelCatalog, next: CatalogSnapshot)
   const models = (next.complete ? next.models : previous.models).map(model => {
     if (next.complete) {
       const old = oldModels.get(model.value)
-      if (model.value !== next.currentModel && !model.variantOf && routes.get(model.value)?.kind === 'config' &&
-          previous.routes.get(model.value)?.kind === 'config' && old?.efforts.length && !old.variantOf) {
+      if (model.value !== next.currentModel && !model.variantOf && routes.has(model.value) &&
+          previous.routes.has(model.value) && old?.efforts.length && !old.variantOf) {
         const efforts = model.efforts.length ? model.efforts : old.efforts
         if (old.nativeEffort && efforts.includes(old.nativeEffort)) {
           return { ...model, efforts, nativeEffort: old.nativeEffort }
@@ -91,11 +89,11 @@ export function mergeModelCatalog(previous: ModelCatalog, next: CatalogSnapshot)
     const observed = nextModels.get(model.value)
     if (!observed) return model
     const route = routes.get(model.value)
-    if (model.value !== next.currentModel || !next.hasThoughtLevels || route?.kind !== 'config' || route.effort) {
+    if (model.value !== next.currentModel || !next.hasThoughtLevels || !route || route.effort) {
       return { ...model, name: observed.name }
     }
     // New thought levels describe the selected base only. Keep any independently advertised fixed levels.
-    const fixedEfforts = [...routes.values()].flatMap(r => r.kind === 'config' && r.value === model.value && r.effort ? [r.effort] : [])
+    const fixedEfforts = [...routes.values()].flatMap(r => r.value === model.value && r.effort ? [r.effort] : [])
     return { ...observed, efforts: sortedEfforts([...observed.efforts, ...fixedEfforts]) }
   })
   return { models: [...models, ...newModels], routes }

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { agyReadOnlyGuidance, requiredOperations } from '../src/core/local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, selectLocalAgentTarget } from '../src/core/local-agents.ts';
-import { createLegacyAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import { localAgentResumeRoute, workbenchRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
 
 test('read-only AGY guides known paths, actual bridge tools and the applicable native listing path', () => {
@@ -12,8 +11,8 @@ test('read-only AGY guides known paths, actual bridge tools and the applicable n
   assert.match(offline, /absolute path/);
   assert.match(offline, /parent for paths or excerpts/);
   assert.doesNotMatch(offline, /find \.|mnemon|web_fetch|dsh_call_tool/);
-  const attached = agyReadOnlyGuidance(cwd, 'literal', {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']}, { explicitPaths: ['/tmp/rubric.md'], hasSkillRoots: true });
-  assert.match(attached, /find \. -maxdepth 2 -type f/);
+  const attached = agyReadOnlyGuidance(cwd, false, {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']}, { explicitPaths: ['/tmp/rubric.md'], hasSkillRoots: true });
+  assert.match(attached, /General shell execution is unavailable/);
   const confined = agyReadOnlyGuidance(cwd, true);
   assert.match(confined, /read-only workspace inspection/);
   assert.doesNotMatch(confined, /General shell execution is unavailable/);
@@ -48,8 +47,6 @@ test('workspace requirements filter the configured chain by effective boundary a
   assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', approvalPolicy:'file-only',
     constraints:{writeMode:'workspace-write', requiresShell:true}}), /requiresShell/);
   assert.equal(selectLocalAgentTarget(config, statuses, {...route, constraints:{requiresShell:false}}).agent,'agy');
-  assert.deepEqual(createLegacyAgyAdapter().manifest.workspaceOperations?.readOnly,
-    process.platform === 'win32' ? [] : ['requiresDirectoryListing']);
 });
 
 test('preview, start and resume HTTP boundaries preserve declarations and reject invalid booleans', async () => {

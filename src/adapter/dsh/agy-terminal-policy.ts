@@ -1,5 +1,4 @@
 import { hasTerminalOverrides, terminalAction } from '../../core/agy-terminal-action.ts';
-export { terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 import { isSensitivePathSegment } from '../engines/agy/runtime/permission-manager.ts';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, sep } from 'node:path';
@@ -31,14 +30,6 @@ function segments(command: string): string[][] | undefined {
 
 type Dict = Record<string, unknown>;
 const object = (v: unknown): v is Dict => typeof v === 'object' && v !== null && !Array.isArray(v);
-// Action labels in receipts come from this closed vocabulary, never from a
-// peer-supplied title/id or an arbitrary first word.
-const families = ['find', 'pwd', 'ls', 'git', 'cat', 'stat', 'head', 'tail', 'grep', 'rg', 'wc', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir', 'npm'] as const;
-export function terminalFamily(call: Dict) {
-  const first = /^ *([a-z]+)(?= |\||$)/.exec(terminalAction(call)?.command ?? '')?.[1];
-  return families.find(f => f === first) ?? 'generic';
-}
-
 class OutsideWorkspace extends Error {}
 function local(root: string, cwd: string, name: string): string | undefined {
   if (!name || name.includes('\0')) return;
@@ -73,9 +64,7 @@ function find(args: string[], path: (s: string) => string | undefined) {
 
 export type TerminalPolicyReason = 'path outside permitted workspace boundary' | 'workspace path could not be verified' |
   'write operation in read-only turn' | 'unsupported command, pipeline or arguments';
-export type TerminalVerdict = { kind: 'allow' } | { kind: 'deny'; reason?: TerminalPolicyReason } | {
-  kind: 'review'; command: string; directory: string; binding: string;
-};
+export type TerminalVerdict = { kind: 'allow' } | { kind: 'deny'; reason?: TerminalPolicyReason } | { kind: 'review' };
 const deny = { kind: 'deny' } as const;
 export function classifyAgyTerminal(call: Dict, workspace: string, allowWrite: boolean): TerminalVerdict {
   // This grammar is not a description of cmd.exe or PowerShell.
@@ -154,8 +143,7 @@ export function classifyAgyTerminal(call: Dict, workspace: string, allowWrite: b
     if (/^npm (?:run )?(?:test|build|lint|typecheck|check)$/.test(input.command) && cwd === root) {
       const manifest = path('package.json');
       if (!manifest || !statSync(manifest).isFile()) return deny;
-      const id = (p: string) => { const s = lstatSync(p, { bigint: true }); return [s.dev, s.ino, s.ctimeNs].join(':'); };
-      return { kind: 'review', command: input.command, directory: '.', binding: JSON.stringify([root, id(root), manifest, id(manifest)]) };
+      return { kind: 'review' };
     }
   } catch (err) {
     return { kind: 'deny', reason: err instanceof OutsideWorkspace ? 'path outside permitted workspace boundary' : 'workspace path could not be verified' };

@@ -53,9 +53,9 @@ test('worktree clients use prefixed same-origin endpoints and preserve backend o
     assert.equal((await request()).ok, false);
   }
   fetch.mock.mockImplementationOnce(() => new Response('Not found', { status: 404 }));
-  response = Response.json(snapshot);
-  assert.deepEqual(await fetchWorktreeStorage(), { ok: true, snapshot });
-  assert.equal(requests.at(-1)?.[0], 'https://example.test/api/octopus/worktrees');
+  const calls = fetch.mock.callCount();
+  assert.deepEqual(await fetchWorktreeStorage(), { ok: false, error: 'HTTP 404' });
+  assert.equal(fetch.mock.callCount(), calls + 1);
   fetch.mock.mockImplementationOnce(() => { throw new Error('offline'); });
   assert.deepEqual(await fetchWorktreeStorage(), { ok: false, error: 'offline' });
 });

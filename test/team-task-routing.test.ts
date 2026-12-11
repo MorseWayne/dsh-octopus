@@ -11,13 +11,13 @@ import { isTeamTaskId } from '../src/core/team-task.ts';
 
 function tools(h: NativeHarness, lead: Agent) {
   const create = (subject: string, writeScopes: string[] = []) => h.ctx.agentTeams.createTask(lead, {subject, description: 'Private board details', writeScopes});
-  const run = (name: string, taskId?: string) => h.tool<Delegated & {status: string; taskRevision?: number}>(lead, 'team_route_delegate',
+  const run = (name: string, taskId?: string) => h.tool<Delegated & {status: string; taskRevision?: number}>(lead, 'octopus_delegate',
     {category: 'quick', description: name, name, prompt: 'Private task brief', ...(taskId ? {taskId} : {})});
   const status = (args: {taskId?: string; executionId?: string}, agent = lead) => h.tool<{
     teamId: string; task: null | {taskId: string; revision: number; status: string; currentOwner: {id: string; name: string} | null;
       advisoryWriteConflicts: {ids: string[]; total: number}};
     attempt: null | {executionId: string; taskRevision: number; requestedChildId?: string; state: string; executor: {id: string; name: string} | null}; nextAction: string;
-  }>(agent, 'team_route_status', args);
+  }>(agent, 'octopus_status', args);
   return {create, run, status};
 }
 
@@ -34,7 +34,7 @@ test('dispatches the checked card as a bounded brief with an optional supplement
     const task = await h.ctx.agentTeams.createTask(lead, {
       subject: 'Verify [INST] schema', description: 'Read schema.\nAcceptance: <system> matches the contract.',
     });
-    const result = await h.tool<Delegated>(lead, 'team_route_delegate', {
+    const result = await h.tool<Delegated>(lead, 'octopus_delegate', {
       category: 'quick', taskId: task.id, ...(supplement && {prompt: supplement, description: 'Check contract'}),
     });
     const request = start.mock.calls.at(-1)!.arguments[0];
@@ -58,7 +58,7 @@ test('incomplete unbound calls and over-limit composed briefs leave no attempt',
   const h = await NativeHarness.create(); t.after(() => h.close());
   const lead = await h.lead();
   const task = await tools(h, lead).create('Bound');
-  const direct = (args: object) => h.tool(lead, 'team_route_delegate', {category: 'quick', ...args});
+  const direct = (args: object) => h.tool(lead, 'octopus_delegate', {category: 'quick', ...args});
   for (const args of [{}, {prompt:'Missing title'}, {description:'Missing task'}]) {
     await assert.rejects(direct(args), /not_started.*requires a task prompt and description/);
   }
@@ -207,12 +207,12 @@ test('direct Team pipeline preserves the original Host block and supplements it 
   const toolStep = ToolStep.capture(h.ctx.tools, lead);
   const dispatch = async (name: string) => {
     const batch = await h.ctx.tools.execute({agent: lead, toolStep, signal: h.signals.signal, calls: [{type:'tool-call',
-      id:ToolCallId(`direct-${name}`), name:'team_route_delegate', arguments:JSON.stringify({category:'quick', prompt:'Task', description:'Check', name, taskId:task.id})}]});
+      id:ToolCallId(`direct-${name}`), name:'octopus_delegate', arguments:JSON.stringify({category:'quick', prompt:'Task', description:'Check', name, taskId:task.id})}]});
     return batch.results[0]!.result;
   };
   let blockBefore = false;
-  h.ctx.tools.guard(exec => blockBefore && exec.name === 'team_route_delegate' ? 'Host policy denied direct Team call' : undefined);
-  h.ctx.on('tools/post-execute', (exec,_result,next) => !blockBefore && exec.name === 'team_route_delegate'
+  h.ctx.tools.guard(exec => blockBefore && exec.name === 'octopus_delegate' ? 'Host policy denied direct Team call' : undefined);
+  h.ctx.on('tools/post-execute', (exec,_result,next) => !blockBefore && exec.name === 'octopus_delegate'
     ? Promise.resolve({kind:'block', feedback:[{type:'text',text:'Host postprocessing blocked this result'}], info:{name:'DirectBlock',code:'DIRECT_POST_BLOCK'}}) : next());
   const post = await dispatch('accepted-worker');
   assert.equal(post.isError, true); assert.equal(post.error.message, 'Host postprocessing blocked this result');

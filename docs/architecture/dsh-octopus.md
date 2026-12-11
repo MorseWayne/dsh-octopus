@@ -4,7 +4,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 ## v4 工作台接口
 
-`dsh-octopus@4.0.0` 的直接派发入口为 `POST api/octopus/runs/start`。预演入口 `POST api/octopus/routing/preview` 探测候选并返回选路解释，选路拒绝使用 HTTP 200 和 `refused: true`。预演不启动任务或创建工作树。UI 派发与工具复用同一后台运行器，运行详情通过 `api/octopus/runs/stream` 订阅。聊天命令为 `/octo status|runs|preview|doctor`。旧版 API、配置行 `team-router` 和 AGY 账号目录继续使用。
+`dsh-octopus@4.0.0` 的直接派发入口为 `POST api/octopus/runs/start`。预演入口 `POST api/octopus/routing/preview` 探测候选并返回选路解释，选路拒绝使用 HTTP 200 和 `refused: true`。预演不启动任务或创建工作树。UI 派发与工具复用同一后台运行器，运行详情通过 `api/octopus/runs/stream` 订阅。聊天命令为 `/octo status|runs|preview|doctor`。配置行 ID 为 `octopus`，AGY 账号目录继续使用。
 
 ## 产品入口与独立 UI 扩展架构
 
@@ -51,7 +51,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 | 命令 | 第四阶段提供 `/octo`；并入 AGY 后保留 `/agy-acp`、`/agy-acp status`、`/agy-acp doctor`。 |
 | 主 LLM 提供方 | 保留 `antigravity-acp`。委派执行器仍叫 `agy`，可以与主提供方独立选择，共用引擎和账号库。 |
 | OAuth 账号 | 第二阶段直接复用 `~/.dsh/agy-acp/`，已有有效凭据应实现零重新登录。 |
-| 工作台存储 | 兼容 `~/.dsh/storages/team-router/` 的运行、轮次及工作树引用。新增字段可缺省，旧记录继续读取。 |
+| 工作台存储 | 运行、轮次及工作树引用保存在 `~/.dsh/storages/octopus/`。旧目录中的记录不会自动迁移。 |
 | 共装保护 | 第二阶段注册 provider、命令或打开账号库写入前检测独立 AGY 插件；遇到重复所有者停止重复注册，报告冲突来源，保证单一写入者。 |
 | 配置与扩展 | 内置 ID 顺序保持 `codex`、`agy`。仅配置内置项时保持解析结构与指纹；新增执行器键按稳定顺序纳入指纹。 |
 

@@ -358,8 +358,7 @@ export class AcpSessionPool extends EventEmitter {
     for (const model of models) {
       const route = entry.catalog.routes.get(model)
       const observed = entry.observedEfforts?.get(model)
-      if (route?.kind === 'legacy') modelEfforts[model] = []
-      else if (route?.effort) modelEfforts[model] = [route.effort]
+      if (route?.effort) modelEfforts[model] = [route.effort]
       else if (observed) modelEfforts[model] = [...observed].sort()
     }
     return { models, complete: Boolean(entry.complete), unsupportedModels: [...(entry.unsupportedModels ?? [])], modelEfforts }
@@ -368,7 +367,6 @@ export class AcpSessionPool extends EventEmitter {
   private accountEffortSupport(accountId: string, model: string, effort: string): boolean | undefined {
     const account = this.accountCatalogs.get(accountId)
     const route = account?.catalog.routes.get(model)
-    if (route?.kind === 'legacy') return false
     if (route?.effort) return route.effort === effort
     const choices = account?.observedEfforts?.get(model)
     if (choices) return choices.has(effort)
@@ -692,7 +690,7 @@ export class AcpSessionPool extends EventEmitter {
       }
     }
     const observed = read()
-    if (observed?.model.efforts.length || (observed && this.accountCatalogs.get(accountId)?.catalog.routes.get(model)?.kind === 'legacy')) {
+    if (observed?.model.efforts.length) {
       return { capabilities: observed }
     }
     const enabled = this.accountStates().filter(a => a.enabled)
@@ -925,7 +923,7 @@ export class AcpSessionPool extends EventEmitter {
     if (!session?.hasMcpServers || session.routingModel !== model || this.opening.has(key)) return false
     const route = session.modelRoutes.get(model)
     return session.currentModel === (route?.value ?? model) &&
-      !(route?.kind === 'config' && route.effort && route.effort !== session.currentEffort)
+      !(route?.effort && route.effort !== session.currentEffort)
   }
 
   policyChanged(key: string): void {
@@ -1445,7 +1443,7 @@ export class AcpSessionPool extends EventEmitter {
         }
       }
       if (policyKey(this.policy(key)) !== fingerprint) throw new Error('DSH session policy changed during startup')
-      const selectedOptions = selected?.route?.kind === 'legacy' ? undefined : selected?.configOptions
+      const selectedOptions = selected?.configOptions
       const { routes: modelRoutes, models } = this.captureCatalogFromSession(sessionResult, {
         accountId: lease.accountId, initResult: launched.initResult, image: launched.initResult.agentCapabilities?.promptCapabilities?.image === true,
         deferPublish: Boolean(selectedOptions?.length),
@@ -1469,7 +1467,7 @@ export class AcpSessionPool extends EventEmitter {
         accountId: lease.accountId,
         cwd,
         routingModel: model,
-        currentModel: selected?.currentModel ?? findCurrentOption(configOptions, 'model') ?? sessionResult.models?.currentModelId ?? '',
+        currentModel: selected?.currentModel ?? findCurrentOption(configOptions, 'model') ?? '',
         currentEffort: findCurrentOption(configOptions, 'thought_level') ?? '',
         currentMode: findCurrentOption(configOptions, 'mode') ?? sessionResult.modes?.currentModeId ?? '',
         ...(resumedFromDisk && persisted?.title ? { title: persisted.title } : {}),
@@ -1533,31 +1531,26 @@ export class AcpSessionPool extends EventEmitter {
     configOptions = setup.configOptions ?? [], effort?: string, requireEcho = false) {
     const route = modelCatalog(setup).routes.get(model)
     const target = route?.value ?? model
-    let currentModel = findCurrentOption(configOptions, 'model') ?? setup.models?.currentModelId ?? ''
+    let currentModel = findCurrentOption(configOptions, 'model') ?? ''
     if (target && target !== currentModel) {
-      if (route?.kind === 'legacy') {
-        await client.request('session/set_model', { sessionId: setup.sessionId, modelId: target }, 15_000)
-        currentModel = target
-      } else {
-        const selector = selectOption(configOptions, 'model')
-        if (!route && !values(selector).some(o => o.value === target)) {
-          this.recordUnsupportedModel(accountId, model)
-          throw new UnsupportedModelError(accountId, model)
-        }
-        const result = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
-        if (requireEcho && findCurrentOption(result.configOptions ?? [], 'model') !== target) throw new Error('Unconfirmed delegated model')
-        currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? target
-        if (currentModel !== target) {
-          throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select model ${model}`)
-        }
-        // An unreturned thought selector belonged to the previous model. Never carry it over.
-        const oldThought = selectOption(configOptions, 'thought_level')
-        configOptions = withModelSelector(result.configOptions ?? configOptions.filter(option => option !== oldThought && option !== selector),
-          selector, currentModel)
+      const selector = selectOption(configOptions, 'model')
+      if (!route && !values(selector).some(o => o.value === target)) {
+        this.recordUnsupportedModel(accountId, model)
+        throw new UnsupportedModelError(accountId, model)
       }
+      const result = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
+      if (requireEcho && findCurrentOption(result.configOptions ?? [], 'model') !== target) throw new Error('Unconfirmed delegated model')
+      currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? target
+      if (currentModel !== target) {
+        throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select model ${model}`)
+      }
+      // An unreturned thought selector belonged to the previous model. Never carry it over.
+      const oldThought = selectOption(configOptions, 'thought_level')
+      configOptions = withModelSelector(result.configOptions ?? configOptions.filter(option => option !== oldThought && option !== selector),
+        selector, currentModel)
     }
-    const fixedEffort = route?.kind === 'config' ? route.effort : undefined
-    if (effort && (route?.kind === 'legacy' || (fixedEffort && effort !== fixedEffort))) {
+    const fixedEffort = route?.effort
+    if (effort && fixedEffort && effort !== fixedEffort) {
       throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not advertise reasoning effort ${effort} for ${model}`)
     }
     const targetEffort = fixedEffort ?? effort
@@ -1730,9 +1723,8 @@ export class AcpSessionPool extends EventEmitter {
       stage = 'account-specific model selection'
       const selected = await this.selectAdvertisedModel(client, setup, accountId, model, activeConfigOptions, options.effort, true)
       const actualModel = selected.currentModel
-      const actualEffort = selected.route?.kind === 'config' ? selected.route.effort ?? options.effort : options.effort
-      if (!selected.route || (readOnly && (selected.route.kind !== 'config' ||
-          !safeReadOnlyModes.has(findCurrentOption(selected.configOptions, 'mode') ?? '') ||
+      const actualEffort = selected.route?.effort ?? options.effort
+      if (!selected.route || (readOnly && (!safeReadOnlyModes.has(findCurrentOption(selected.configOptions, 'mode') ?? '') ||
           findCurrentOption(selected.configOptions, 'model') !== actualModel ||
           (actualEffort && findCurrentOption(selected.configOptions, 'thought_level') !== actualEffort)))) {
         throw new Error('ACP did not confirm the delegated selection')
@@ -1782,7 +1774,7 @@ export class AcpSessionPool extends EventEmitter {
         if (recoveryTimeoutMs >= 5_000) {
           const summary = recentDenials.join('; ')
           const recoveryPrompt =
-            `[System notice] The earlier tool denial (${summary || 'plugin policy'}) was enforced by automated Team Router policy, not by the user. ` +
+            `[System notice] The earlier tool denial (${summary || 'plugin policy'}) was enforced by automated Octopus policy, not by the user. ` +
             'Do not retry the denied tool call or attempt to circumvent the policy. ' +
             'Using only what you have already completed and inspected, provide your concise final response now (including the required task-report block if requested), stating completed changes, verification performed, and the blocked step as a gap.'
           denialOffset = text.length
@@ -1834,8 +1826,8 @@ export class AcpSessionPool extends EventEmitter {
       }
       if (policyDenials && !hasPostDenialAnswer(answer)) {
         const denialDetail = recentDenials.length
-          ? `Team Router denied ${policyDenials} AGY tool request(s); ${policyDenials > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent answer. Side effects unknown.`
-          : 'Team Router denied an AGY tool request. No subsequent answer. Side effects unknown.'
+          ? `Octopus denied ${policyDenials} AGY tool request(s); ${policyDenials > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent answer. Side effects unknown.`
+          : 'Octopus denied an AGY tool request. No subsequent answer. Side effects unknown.'
         throw new LocalTurnFailure('host_policy', denialDetail, policyDenials)
       }
       if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
@@ -1992,7 +1984,7 @@ export class AcpSessionPool extends EventEmitter {
         configOptions = selection.configOptions
         const { currentModel, route } = selection
         const thoughtOpt = selectOption(configOptions, 'thought_level')
-        if (!params.effort && params.preferLowestEffort && route?.kind !== 'legacy' && !route?.effort && thoughtOpt) {
+        if (!params.effort && params.preferLowestEffort && !route?.effort && thoughtOpt) {
           const targetEffort = sortedEfforts(values(thoughtOpt).map(o => o.value))[0]
           if (targetEffort && thoughtOpt.currentValue !== targetEffort) {
             const eRes = await client.sessionSetConfigOption({
@@ -2128,46 +2120,39 @@ export class AcpSessionPool extends EventEmitter {
       this.recordUnsupportedModel(session.accountId, desired.model!)
       throw new UnsupportedModelError(session.accountId, desired.model!)
     }
-    if (desired.verifySelection && desired.effort && (route?.kind === 'legacy' ||
-        (route?.kind === 'config' && route.effort && route.effort !== desired.effort))) {
+    if (desired.verifySelection && desired.effort && route?.effort && route.effort !== desired.effort) {
       throw new UnsupportedModelError(session.accountId, desired.model ?? session.currentModel,
         `ACP account ${session.accountId} did not advertise reasoning effort ${desired.effort} for ${desired.model}`)
     }
     if (model && model !== session.currentModel) {
       let catalogOptions: AcpConfigOption[] | undefined
-      if (route?.kind === 'legacy') {
-        await client.request('session/set_model', { sessionId: session.acpSessionId, modelId: model }, 15_000)
-        session.currentModel = model
-        session.currentEffort = ''
-      } else {
-        const modelOption = selectOption(session.configOptions, 'model')
-        const res = await client.sessionSetConfigOption({
-          sessionId: session.acpSessionId,
-          configId: modelOption?.id ?? 'model', value: model,
-        })
-        if (res.configOptions) session.configOptions = res.configOptions
-        session.currentModel = res.configOptions ? findCurrentOption(res.configOptions, 'model') ?? model : model
-        session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
-        if (session.currentModel !== model) {
-          const requested = desired.model ?? model
-          if (!route && !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
-            this.recordUnsupportedModel(session.accountId, requested)
-          }
-          throw new UnsupportedModelError(session.accountId, requested, `agy did not select model ${model}`)
+      const modelOption = selectOption(session.configOptions, 'model')
+      const res = await client.sessionSetConfigOption({
+        sessionId: session.acpSessionId,
+        configId: modelOption?.id ?? 'model', value: model,
+      })
+      if (res.configOptions) session.configOptions = res.configOptions
+      session.currentModel = res.configOptions ? findCurrentOption(res.configOptions, 'model') ?? model : model
+      session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
+      if (session.currentModel !== model) {
+        const requested = desired.model ?? model
+        if (!route && !values(selectOption(session.configOptions, 'model')).some(e => e.value === model)) {
+          this.recordUnsupportedModel(session.accountId, requested)
         }
-        if (res.configOptions) {
-          // Some peers advertise levels only after switching. Use the new thought selector, never the old model's.
-          catalogOptions = modelOption && !selectOption(res.configOptions, 'model')
-            ? [...res.configOptions, { ...modelOption, currentValue: model }]
-            : res.configOptions
-        }
+        throw new UnsupportedModelError(session.accountId, requested, `agy did not select model ${model}`)
+      }
+      if (res.configOptions) {
+        // Some peers advertise levels only after switching. Use the new thought selector, never the old model's.
+        catalogOptions = modelOption && !selectOption(res.configOptions, 'model')
+          ? [...res.configOptions, { ...modelOption, currentValue: model }]
+          : res.configOptions
       }
       session.contextUsed = null
       session.contextSize = 0
       if (catalogOptions && this.owns(session)) this.captureCatalogFromSession({ configOptions: catalogOptions }, { accountId: session.accountId, session })
     }
-    const fixedEffort = route?.kind === 'config' ? route.effort : undefined
-    const effort = route?.kind === 'legacy' ? undefined : fixedEffort ?? desired.effort
+    const fixedEffort = route?.effort
+    const effort = fixedEffort ?? desired.effort
       ?? defaultEffort(session.models.find(m => m.value === model), desired.configuredEffort ?? '')
     if (effort && effort !== session.currentEffort) {
       const option = selectOption(session.configOptions, 'thought_level')
@@ -2197,12 +2182,12 @@ export class AcpSessionPool extends EventEmitter {
       if (res.configOptions) {
         session.configOptions = res.configOptions
         session.currentMode = findCurrentOption(res.configOptions, 'mode') ?? desired.mode
-        const retained = route?.kind === 'legacy' ? undefined : findCurrentOption(res.configOptions, 'model')
+        const retained = findCurrentOption(res.configOptions, 'model')
         if (desired.verifySelection && model && retained && retained !== model) {
           session.currentModel = retained
           throw new UnsupportedModelError(session.accountId, desired.model ?? model, `agy did not retain model ${desired.model}`)
         }
-        if (route?.kind === 'config' || (desired.verifySelection && effort)) {
+        if (route || (desired.verifySelection && effort)) {
           session.currentEffort = findCurrentOption(res.configOptions, 'thought_level') ?? ''
           if (effort && session.currentEffort !== effort) {
             throw new UnsupportedModelError(session.accountId, desired.model ?? session.currentModel,

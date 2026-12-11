@@ -15,7 +15,7 @@ import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { en, zh } from '../src/ui/settings-copy.ts';
 import { customCategory, explicitTarget } from './helpers.ts';
 
-const namespace = 'team-router-routing-test';
+const namespace = 'octopus-routing-test';
 /** Real native Loader entry, with production Config and the same pre-save validation. */
 const probe = {
   name: namespace, Config,
@@ -27,7 +27,7 @@ const probe = {
 
 /** All persistence goes through native ConfigEditor into a disposable profile. */
 async function settingsFixture(t: TestContext, inheritFromBase = false) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-team-router-settings-'));
+  const root = await mkdtemp(join(tmpdir(), 'dsh-octopus-settings-'));
   const dir = join(root, 'profile');
   const home = join(root, 'home');
   const basePath = join(root, 'cordis.yml');
@@ -35,7 +35,7 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   const stateDir = join(root, 'router-state');
   const staticValue = { untouched: 'preserve unknown static configuration' };
   const profile: ProfileContext = {
-    name: 'team-router-settings-test', dir, home, patchPath,
+    name: 'octopus-settings-test', dir, home, patchPath,
     installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)),
     cwd: root, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: '1',
   };
@@ -43,13 +43,13 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   const stop = async () => { await current?.fiber.dispose(); current = undefined; };
   t.after(async () => {
     await stop();
-    assert.ok(root.startsWith(join(tmpdir(), 'dsh-team-router-settings-')));
+    assert.ok(root.startsWith(join(tmpdir(), 'dsh-octopus-settings-')));
     await rm(root, { recursive: true, force: true });
   });
   await mkdir(dir);
   await mkdir(home);
   await writeFile(join(dir, 'package.json'), JSON.stringify({
-    name: 'team-router-settings-test-profile', private: true, type: 'module',
+    name: 'octopus-settings-test-profile', private: true, type: 'module',
     dsh: { profile: { bundles: inheritFromBase ? ['settings-test-base'] : [] } },
   }));
   const inherited = createDefaultRoutingConfig();
@@ -72,7 +72,7 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
 
   const start = async () => {
     assert.equal(current, undefined);
-    current = await boot('team-router-settings-test', basePath, readProfilePatches('test', profile), async (ctx) => {
+    current = await boot('octopus-settings-test', basePath, readProfilePatches('test', profile), async (ctx) => {
       ctx.provide('profileContext', profile);
       ctx.loader.builtins['router-routing-test'] = probe;
       await ctx.plugin(ConfigEditor);
@@ -129,6 +129,21 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     await h.stop(); await h.start();
     assert.deepEqual(readRoutingConfig(h.live()), routing);
     assert.deepEqual(h.live().unknownStatic, h.staticValue);
+  });
+
+  it('reopens and edits a saved smart policy without a reviewer', async t => {
+    const h = await settingsFixture(t);
+    const routing = createDefaultRoutingConfig();
+    routing.candidatePool = [{ provider: 'api', model: 'child' }];
+    routing.smart = { mode: 'best-effort' };
+    await h.save(routing);
+    await h.stop();
+    await h.start();
+    assert.deepEqual(readRoutingConfig(h.live()).smart, routing.smart);
+    await h.save({ ...routing, historyLimit: 50 });
+    assert.equal(readRoutingConfig(h.live()).historyLimit, 50);
+    await h.save(createDefaultRoutingConfig());
+    assert.equal(readRoutingConfig(h.live()).smart, undefined);
   });
 
   it('rejects stale revisions and invalid V3 before changing disk or live routing', async t => {

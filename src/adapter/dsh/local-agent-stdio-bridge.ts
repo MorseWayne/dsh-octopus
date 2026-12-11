@@ -11,13 +11,13 @@ export function resolveStdioBridgeInvocation(moduleUrl = import.meta.url): { com
 }
 
 async function run() {
-  const url = new URL(process.env.DSH_TEAM_ROUTER_MCP_URL ?? '');
-  const token = process.env.DSH_TEAM_ROUTER_MCP_TOKEN;
+  const url = new URL(process.env.DSH_OCTOPUS_MCP_URL ?? '');
+  const token = process.env.DSH_OCTOPUS_MCP_TOKEN;
   if (!token || url.hostname !== '127.0.0.1' || !['http:', 'https:'].includes(url.protocol)) {
     throw new Error('Expected an authenticated loopback MCP endpoint');
   }
   const client = url.protocol === 'https:' ? https : http;
-  const timeout = Number(process.env.DSH_TEAM_ROUTER_MCP_TIMEOUT_MS ?? 125_000);
+  const timeout = Number(process.env.DSH_OCTOPUS_MCP_TIMEOUT_MS ?? 125_000);
   if (!Number.isSafeInteger(timeout) || timeout <= 0) throw new Error('Invalid MCP timeout');
 
   function post(line: string): Promise<string> {

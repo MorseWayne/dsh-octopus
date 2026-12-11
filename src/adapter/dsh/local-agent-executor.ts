@@ -10,7 +10,7 @@ import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentImageAttachment, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
-import type { AgyAcpMcpServerSpec } from './local-agent-acp.ts';
+import type { AgyAcpMcpServerSpec } from './agy-transcript.ts';
 import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 

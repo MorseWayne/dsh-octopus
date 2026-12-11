@@ -38,11 +38,11 @@ export function unavailableOperations(
   return `${agent} has no verified path for ${missing.join(', ')} in this ${readOnly ? 'read-only' : 'writable'} turn. Supply known workspace file paths or excerpts if sufficient, or select an executor supporting the required operation.`;
 }
 
-export const agyDispatchGuidance = 'For read-only AGY, confined runs support read-only terminal listing and search; supply known workspace file paths when running file-only or unconfined, pass external reference files/dirs in read_paths (readPaths), and screenshots in image_paths (imagePaths). Declare required shell, directory listing or workspace search in constraints.';
+export const agyDispatchGuidance = 'For read-only AGY, confined runs support read-only terminal listing and search; supply known workspace file paths when running file-only, pass external reference files/dirs in read_paths (readPaths), and screenshots in image_paths (imagePaths). Declare required shell, directory listing or workspace search in constraints.';
 
 export function agyReadOnlyGuidance(
   cwd: string,
-  shellAccess: boolean | 'literal',
+  shellAccess: boolean,
   bridge?: { toolNames: readonly string[]; lazyToolNames: readonly string[] },
   extraRead?: { explicitPaths?: readonly string[]; hasSkillRoots?: boolean },
 ): string {
@@ -63,11 +63,9 @@ export function agyReadOnlyGuidance(
     `Use the native file reader exposed in this session (read_file with Path or view_file with AbsolutePath). Supply a concrete absolute path inside ${JSON.stringify(cwd)}.`,
     ...(explicitPaths.length ? [`Additional permitted read-only paths for this turn: ${explicitPaths.map(p => JSON.stringify(p)).join(', ')}.`] : []),
     ...(extraRead?.hasSkillRoots ? ['Installed DSH skill directories are also readable for referenced skill files.'] : []),
-    shellAccess === true
+    shellAccess
       ? 'You may use the terminal for read-only workspace inspection (such as listing files, searching content, and git status/diff/log); filesystem writes are blocked by the OS read-only sandbox.'
-      : shellAccess === 'literal'
-        ? 'For workspace paths use a literal query such as find . -maxdepth 2 -type f. General shell execution is unavailable.'
-        : 'General shell execution is unavailable. Use native listing or search only if the session exposes it.',
+      : 'General shell execution is unavailable. Use native listing or search only if the session exposes it.',
     ...(!bridge ? ['No DSH tools are attached to this turn.'] : []),
     ...(available.length ? ['Attached alternatives: ' + available.join(', ') + '.'] : []),
     'If discovery is unavailable or a file read is denied by policy, do not stop silently—report the blocked path or missing operation, ask the parent for paths or excerpts if needed, and deliver your findings from the materials you could inspect.',

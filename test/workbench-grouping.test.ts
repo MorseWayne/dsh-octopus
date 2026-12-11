@@ -22,7 +22,7 @@ test('groups sessions and directs, uses live titles and fallback paths, orders b
   assert.equal(groups[0]!.latestActivityAt, 50); assert.equal(groups[2]!.cwd, '/home/project/');
   assert.equal(groupWorkbenchRuns([runs[1]!], undefined, { locale: 'zh' })[0]!.title, '工作台直派');
   assert.equal(groupWorkbenchRuns([runs[6]!], undefined, { locale: 'zh' })[0]!.title, '会话 fedcba');
-  assert.equal(groupWorkbenchRuns([run('prefixed', { sessionId: 'session-1b2ad232-32b9', cwd: '/home/dsh-team-router' })], undefined, { locale: 'zh' })[0]!.title, 'dsh-team-router · 1b2ad2');
+  assert.equal(groupWorkbenchRuns([run('prefixed', { sessionId: 'session-1b2ad232-32b9', cwd: '/home/dsh-octopus' })], undefined, { locale: 'zh' })[0]!.title, 'dsh-octopus · 1b2ad2');
 });
 
 test('search finds task fields and parent title without mutating runs', () => {

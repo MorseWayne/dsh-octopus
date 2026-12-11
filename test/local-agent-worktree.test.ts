@@ -251,7 +251,7 @@ for (const paths of [['src file'], ['dist/bundle.js'], ['src file', 'dist/bundle
   });
 }
 
-test('preflight reports unsupported-option fallback and fatal merge-tree errors distinctly', { skip: process.platform === 'win32' }, async t => {
+test('preflight reports unsupported options and fatal merge-tree errors distinctly', { skip: process.platform === 'win32' }, async t => {
   const { root, repo, mainGit, write, create } = mergeFixture(t);
   write(repo, 'file', 'base\n');
   mainGit('add', '.');
@@ -268,11 +268,10 @@ test('preflight reports unsupported-option fallback and fatal merge-tree errors 
     writeFileSync(join(bin, 'git'), '#!/bin/sh\ncase " $* " in *" merge-tree "*) ' + command + ' ;; esac\nexec "' + realGit + '" "$@"\n', { mode: 0o755 });
   }
   intercept('echo "error: unknown option write-tree" >&2; exit 129');
-  assert.equal((await preflightLocalAgentWorktreeMerge('preview', info)).status, 'clean');
+  const unsupported = await preflightLocalAgentWorktreeMerge('preview', info);
+  assert.equal(unsupported.status, 'error');
+  assert.match(unsupported.message, /unknown option write-tree/);
   write(repo, 'file', 'main\n');
-  const fallback = await preflightLocalAgentWorktreeMerge('preview', info);
-  assert.equal(fallback.status, 'conflict', fallback.message);
-  assert.deepEqual(fallback.conflicts?.source, ['file']);
   intercept('echo "not a tree"; echo "fatal merge failure" >&2; exit 1');
   const fatal = await preflightLocalAgentWorktreeMerge('preview', info);
   assert.equal(fatal.status, 'error');

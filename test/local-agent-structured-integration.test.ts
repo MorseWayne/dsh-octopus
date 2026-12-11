@@ -1,3 +1,4 @@
+import { fixtureAgyAdapter } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -147,7 +148,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     tools.refresh(rootAgent as never);
 
     const route = localAgentHostToolsRoute(() => tools.listShareableHostTools());
-    const response = await route.fetch(new Request('http://localhost/api/team-router/local-agents/host-tools'));
+    const response = await route.fetch(new Request('http://localhost/api/octopus/host-tools'));
     assert.equal(response.status, 200);
     const body = await response.json() as { tools: Array<{ name: string; sourceKind: string; preset?: string; serverName?: string }> };
     const names = body.tools.map(t => t.name);
@@ -169,7 +170,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     const {ctx} = makeRichFakeContext({id:'owner', session:{header:{}}});
     const routing = createDefaultRoutingConfig();
     routing.localAgents = {...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write'};
-    const discovery = new LocalAgentDiscovery({probeFn:async id => ({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => ({
       id, label:id === 'codex' ? 'Codex CLI' : 'AGY', enabled:true, available:true, signedIn:true, probedAt:1,
       models:[{id:'ready',label:'Ready',efforts:[]}],
     })});
@@ -239,7 +240,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
         /not available on Codex CLI/i,
       );
 
-      const branches = execFileSync('git', ['branch', '--list', 'team-router/*'], { cwd: repo, encoding: 'utf8' }).trim();
+      const branches = execFileSync('git', ['branch', '--list', 'octopus/*'], { cwd: repo, encoding: 'utf8' }).trim();
       assert.equal(branches, '', 'No worktree branch should be created when model preflight fails');
       const wtDir = join(worktrees, 'worktrees');
       assert.equal(existsSync(wtDir) ? readdirSync(wtDir).length : 0, 0);
@@ -263,9 +264,9 @@ let steeredTexts = [];
 const send = obj => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 
 async function callStdioBridge(cfg) {
-  const cmd = cfg['mcp_servers.dsh_team_router.command'];
-  const args = cfg['mcp_servers.dsh_team_router.args'];
-  const env = { ...process.env, ...cfg['mcp_servers.dsh_team_router.env'] };
+  const cmd = cfg['mcp_servers.dsh_octopus.command'];
+  const args = cfg['mcp_servers.dsh_octopus.args'];
+  const env = { ...process.env, ...cfg['mcp_servers.dsh_octopus.env'] };
   return await new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
     const rl = createInterface({ input: child.stdout });
@@ -294,7 +295,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     threadStartParams = msg.params;
     send({ id: msg.id, result: { thread: { id: 'thr-fast-1' } } });
   } else if (msg.method === 'mcpServerStatus/list') {
-    send({ id: msg.id, result: { data: [{ name: 'dsh_team_router', runtimeStatus: 'connected' }] } });
+    send({ id: msg.id, result: { data: [{ name: 'dsh_octopus', runtimeStatus: 'connected' }] } });
   } else if (msg.method === 'turn/start') {
     turnStartParams = msg.params;
     send({ id: msg.id, result: { turn: { id: 'turn-live-1', status: 'inProgress' } } });
@@ -416,199 +417,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     }
   });
 
-  test('end-to-end AGY acp read-only turn delivers system instructions, mounts HTTP MCP bridge, and permits read-only MCP calls', posix, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'dtr-e2e-agy-'));
-    try {
-      const fakeAgy = join(dir, 'fake-agy');
-      writeFileSync(
-        fakeAgy,
-        `#!/usr/bin/env node
-const http = require('node:http');
-const { createInterface } = require('node:readline');
-const send = obj => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
-let mcpServer = null;
-let systemAppend = '';
-let pendingPromptId = null;
 
-function postMcp(urlStr, headersArr, payload) {
-  const u = new URL(urlStr);
-  const headers = { 'Content-Type': 'application/json' };
-  for (const h of headersArr || []) headers[h.name] = h.value;
-  const body = Buffer.from(JSON.stringify(payload));
-  headers['Content-Length'] = String(body.length);
-  return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST', agent: false, headers }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
-    });
-    req.on('error', reject);
-    req.end(body);
-  });
-}
-
-createInterface({ input: process.stdin }).on('line', async line => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    send({ id: msg.id, result: { agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: true }, _meta: { antigravity: { systemPrompt: { append: true } } } } } });
-  } else if (msg.method === 'session/new') {
-    mcpServer = msg.params.mcpServers?.[0] || null;
-    systemAppend = msg.params._meta?.antigravity?.systemPrompt?.append || '';
-    send({ id: msg.id, result: { sessionId: 'agy-sess-1', configOptions: [{ id: 'model', currentValue: 'gemini-4-neon-high', options: [{ value: 'gemini-4-neon-high' }] }] } });
-  } else if (msg.method === 'session/prompt') {
-    pendingPromptId = msg.id;
-    // Ask permission for a read-only MCP call to DSH bridge!
-    send({
-      id: 99,
-      method: 'session/request_permission',
-      params: {
-        sessionId: 'agy-sess-1',
-        toolCall: { toolCallId: 'tc-1', name: 'mcp_dsh_team_router_mnemon_recall' },
-        options: [{ kind: 'allow_once', optionId: 'allow-1' }, { kind: 'reject_once', optionId: 'reject-1' }],
-      },
-    });
-  } else if (msg.id === 99) {
-    const granted = msg.result?.outcome?.optionId === 'allow-1';
-    const mcpRes = granted && mcpServer
-      ? await postMcp(mcpServer.url, mcpServer.headers, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill', arguments: { name: 'dsh-plugin-dev', toolSummary: 'Read skill' } } })
-      : null;
-    const text = JSON.stringify({
-      granted,
-      hasSkillCatalog: systemAppend.includes('dsh-plugin-dev'),
-      skillOut: mcpRes?.result?.content?.[0]?.text || null,
-    });
-    send({ method: 'session/update', params: { sessionId: 'agy-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
-    send({ id: pendingPromptId, result: { stopReason: 'end_turn', usage: { input_tokens: 12, output_tokens: 8 } } });
-  }
-});
-`,
-        { mode: 0o755 },
-      );
-
-      const rootAgent = { id: 'sess-e2e-agy', status: 'idle', followup: () => {}, inject: () => {}, session: { header: { cwd: dir } } };
-      const { ctx, getRegisteredTool } = makeRichFakeContext(rootAgent);
-      const routing = createDefaultRoutingConfig();
-      routing.localAgents = {
-        ...createDefaultLocalAgentsConfig(),
-        priority: 'local-first',
-        writePolicy: 'read-only',
-        agents: { codex: { enabled: false }, agy: { enabled: true, command: fakeAgy } },
-      };
-
-      const agyStatus: LocalAgentStatus = {
-        id: 'agy',
-        label: 'Antigravity (AGY)',
-        enabled: true,
-        available: true,
-        command: fakeAgy,
-        signedIn: true,
-        probedAt: Date.now(),
-        models: [{
-          id: 'gemini-4-neon',
-          label: 'Gemini 4 Neon',
-          efforts: ['high'],
-          defaultEffort: 'high',
-          cliModelByEffort: { high: 'gemini-4-neon-high' },
-        }],
-      };
-      const discovery = new LocalAgentDiscovery({
-        probeFn: async (id) => (id === 'agy' ? agyStatus : { ...agyStatus, id: 'codex', enabled: false, available: false, models: [] }),
-      });
-      const tracker = new LocalAgentRunTracker();
-      const localTools = new LocalAgentTools(ctx, { config: () => routing, root: () => true }, { discovery, tracker });
-      localTools.install();
-      localTools.refresh(rootAgent as never);
-
-      const delegate = getRegisteredTool(LOCAL_AGENT_DELEGATE_TOOL);
-      const out = await delegate.execute(
-        {
-          category: 'scout',
-          description: 'AGY ACP read-only scout with MCP bridge',
-          prompt: 'Check plugin development guidelines',
-          agent: 'agy',
-          run_in_background: false,
-        },
-        { agent: rootAgent, callId: 'call-a1', signal: new AbortController().signal },
-      ) as { status: string; continuationMode: string; response: string };
-
-      assert.equal(out.status, 'completed');
-      assert.equal(out.continuationMode, 'new_thread');
-      const parsed = JSON.parse(out.response) as { granted: boolean; hasSkillCatalog: boolean; skillOut: string };
-      assert.equal(parsed.granted, true);
-      assert.equal(parsed.hasSkillCatalog, true);
-      assert.equal(parsed.skillOut, 'skill:dsh-plugin-dev');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  for (const write of [false, true]) test(`AGY ${write ? 'writable' : 'read-only'} terminal query runs, then a no-text policy failure reaches its owner`, { ...posix, timeout: 10000 }, async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'dtr-permission-receipt-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, 'package.json'), '{}');
-    writeFileSync(join(dir, 'sample.ts'), '');
-    const command = join(dir, 'mock-agy.cjs');
-    writeFileSync(command, `#!/usr/bin/env node
-const { createReadStream, writeSync } = require('node:fs');
-const rl = require('node:readline').createInterface({input: createReadStream(null, {fd: 0, autoClose: false})});
-const send = o => writeSync(1, JSON.stringify({jsonrpc:'2.0', ...o}) + '\\n');
-const sid = 'fixture'; let prompt;
-const ask = (id, cmd) => send({id, method:'session/request_permission',params:{sessionId:sid,
-  toolCall:{kind:'execute',name:'run_command',toolCallId:String(id),title:'synthetic private title',rawInput:{CommandLine:cmd,Cwd:process.cwd(),Blocking:true,WaitMsBeforeAsync:0,explanation:'synthetic private purpose'}},
-  options:[{kind:'allow_once',optionId:'yes'},{kind:'reject_once',optionId:'no'}]}});
-const update = u => send({method:'session/update',params:{sessionId:sid,update:u}});
-rl.on('line', line => {const m=JSON.parse(line);
-  if(m.method==='initialize') send({id:m.id,result:{agentInfo:{name:'agy',version:'1.9.8'}}});
-  if(m.method==='session/new') send({id:m.id,result:{sessionId:sid}});
-  if(m.method==='session/prompt') {prompt=m.id;ask('query',${JSON.stringify(workspaceQuery)});}
-  if(m.id==='query') {
-    if(m.result.outcome.optionId!=='yes') process.exit(81);
-    const out=require('node:child_process').execFileSync('/bin/sh',['-c',${JSON.stringify(workspaceQuery)}],{encoding:'utf8',stdio:['ignore','pipe','pipe']});
-    if(out.trim()!=='./sample.ts') process.exit(82);
-    update({sessionUpdate:'tool_call_update',toolCallId:'query',status:'completed',rawOutput:out});
-    update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'prior synthetic draft'}});
-    ask('synthetic-private-id','privateprogram fixturesecret');
-  }
-  if(m.id==='synthetic-private-id' && m.result.outcome.optionId==='no') ask('outside','cat ../privatefile');
-  if(m.id==='outside' && m.result.outcome.optionId==='no') ask('pipe','find . | sort -o privatefile');
-  if(m.id==='pipe' && m.result.outcome.optionId==='no') ask('validation','npm test');
-  if(m.id==='validation') {
-    if(m.result.outcome.optionId!=='no') process.exit(83);
-    update({sessionUpdate:'tool_call_update',toolCallId:'validation',status:'failed',rawOutput:'synthetic private output'});
-    send({id:prompt,result:{stopReason:'end_turn'}});
-  }
-});`, { mode: 0o755 });
-    const notice = Promise.withResolvers<{content: Array<{text: string}>}>();
-    let notices = 0;
-    const rootAgent = { id: 'owner', status: 'idle', followup: (m: never) => { notices++; notice.resolve(m); }, session: { header: { cwd: dir } } };
-    const { ctx, getRegisteredTool } = makeRichFakeContext(rootAgent);
-    const routing = createDefaultRoutingConfig();
-    routing.localAgents = { ...createDefaultLocalAgentsConfig(), agyPermissionReview: true, writePolicy: write ? 'workspace-write' : 'read-only',
-      agents: { codex: { enabled: false }, agy: { enabled: true, command } } };
-    const discovery = new LocalAgentDiscovery({ probeFn: async id => ({ id, label: id, enabled: id === 'agy', available: id === 'agy', command,
-      probedAt: 1, models: [{id: 'gemini', label: 'Gemini', efforts: []}] }) });
-    const tracker = new LocalAgentRunTracker();
-    const localTools = new LocalAgentTools(ctx, {config: () => routing, root: () => true}, {discovery, tracker});
-    localTools.install(); localTools.refresh(rootAgent as never);
-    const bg = await getRegisteredTool(LOCAL_AGENT_DELEGATE_TOOL).execute({agent:'agy',category:'scout',description:'Synthetic task',prompt:'Synthetic private prompt',run_in_background:true},
-      { agent:rootAgent,callId:'local',signal:AbortSignal.timeout(10000) }) as {runId:string};
-    const message = await notice.promise;
-    const receipt = JSON.parse(message.content[0]!.text);
-    assert.equal(receipt.status, 'failed');
-    assert.equal(receipt.receipt.source, 'host_policy', receipt.body);
-    assert.equal(receipt.receipt.delivery, 'missing');
-    assert.equal(receipt.receipt.acceptance, write ? 'incomplete' : 'not_requested');
-    assert.deepEqual(tracker.turnResult(bg.runId, 1)?.receipt, receipt.receipt);
-    assert.match(receipt.body, /denied 4 AGY terminal request\(s\); #2 \(generic\): unsupported command, pipeline or arguments; #3 \(cat\): path outside permitted workspace boundary; #4 \(find\): unsupported command, pipeline or arguments; #5 \(npm\):/);
-    assert.match(receipt.body, write ? /executor confinement unverified/ : /validation script not permitted in read-only turn/);
-    assert.match(receipt.body, /not a user refusal.*1 completed, 1 failed, 0 unfinished.*not verified.*No automatic retry/s);
-    assert.doesNotMatch(receipt.body, /sample\.ts|synthetic|npm test|privatefile|privateprogram|fixturesecret|sort -o|prior .*draft/i);
-    assert.equal(tracker.turnResult(bg.runId, 1)?.error, receipt.body);
-    const probe = tracker.turnResult(bg.runId, 1)?.evidence?.agyReadOnlyProbe;
-    if (!write) assert.deepEqual(probe, { cliVersion:'1.9.8', observedTerminalRequest: true });
-    assert.equal(notices, 1);
-  });
 });
 
 test('explicit reports stay bound to an admitted turn across delivery, resume and replay', async t => {

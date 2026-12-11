@@ -33,4 +33,4 @@
 ## 兼容与安全默认
 - 目标宿主：DSH **`0.2.3-alpha.4`**、Node.js `>=24`。
 - 默认遵循最小权限原则：调研与代码审查保持只读，改代码通过隔离 Git Worktree 执行并在审查后合并。
-- 从旧版 `dsh-team-router` 升级时保留 `team-router` 配置行 ID 与 `config` 即可沿用历史配置与运行记录；AGY 账号直接复用 `~/.dsh/agy-acp/` 目录。
+- 配置行 ID 为 `octopus`。新的运行记录保存在 `~/.dsh/storages/octopus/`，AGY 账号沿用 `~/.dsh/agy-acp/`。
