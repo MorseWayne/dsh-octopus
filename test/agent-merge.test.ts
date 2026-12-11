@@ -258,6 +258,21 @@ for (const mode of ['reject', 'vague', 'stale-hash', 'ungrounded', 'changed', 'd
   });
 }
 
+test('manual click restarts an item stuck on a host error from an earlier attempt', async t => {
+  const f = fixture(t);
+  const { wt, id } = await f.start();
+  f.finish(id);
+  // Exactly the shape persisted before ACP reviewers were allowed.
+  f.tools.tracker.updateWorktree(id, { ...wt, agentMerge: { batchId: 'old', batchStartedAt: 1, policyVersion: MERGE_POLICY_VERSION,
+    automatic: false, targetBranch: 'main', turn: 1, status: 'needs_attention', stage: 'awaiting_decision', outcome: 'blocked',
+    decisionToken: 'old-token', actor: 'host', suggestedAction: 'Inspect the reported issue and update the task or checkout before retrying.',
+    reason: 'Reviewed routing: the reviewer adapter is not a verified native API transport.' } });
+  const result = await f.post(id);
+  assert.equal(result.result.status, 'merged', JSON.stringify(result));
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), result.result.commit);
+  assert.equal(f.calls(), 1);
+});
+
 test('verified external integration skips the reviewer; ignored leftovers block every safe cleanup path', async t => {
   const f = fixture(t);
   const { id, wt } = await f.start();

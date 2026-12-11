@@ -96,6 +96,17 @@ function retryableHostReason(reason?: string) {
     'task_context_changed', 'worker_git_operation_in_progress'].includes(reason ?? '');
 }
 
+// A manual click restarts items that stopped on a host-side error (for example a
+// reviewer route that was rejected before any review happened). Reviewer verdicts,
+// conflicts and deliberate stops keep their existing handling.
+const DELIBERATE_STOPS = ['run_ineligible', 'review_interrupted', 'coverage_uncertain', 'final_check_regression',
+  'diff_check_failed', 'unresolved_markers', 'recovered_commit'];
+function hostFailure(receipt: WorktreeAgentMerge) {
+  return receipt.stage === 'awaiting_decision' && receipt.status === 'needs_attention' && receipt.actor === 'host' &&
+    receipt.outcome === 'blocked' && !receipt.snapshot && !receipt.checkoutSync && !!receipt.reason &&
+    !DELIBERATE_STOPS.includes(receipt.reason) && !receipt.reason.startsWith('review_rejected');
+}
+
 function canRepair(receipt: WorktreeAgentMerge) {
   if (receipt.reason?.startsWith('checkout_conflict') || receipt.checkoutSync) return false;
   return receipt.reason === 'final_check_regression' || receipt.reason?.startsWith('review_rejected:') ||
@@ -288,7 +299,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       items.set(runId, { runId, turn, status: 'needs_attention', reason: 'owner_unavailable' });
       continue;
     }
-    const manualHostRetry = !host.background && retryableHostReason(prior?.reason);
+    const manualHostRetry = !host.background && (retryableHostReason(prior?.reason) || (!host.automatic && !!prior && hostFailure(prior)));
     const stalePolicy = prior && needsPolicyReview(prior);
     const interruptedMerge = prior?.turn === turn && prior.stage === 'merging' && !!prior.plannedCommit;
     const syncing = prior?.turn === turn && prior.checkoutSync && (prior.stage === 'syncing_checkout' ||
