@@ -1171,10 +1171,12 @@ async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
     // A copied patch can be revised or reverted without retaining worker ancestry.
     // Limit by commits touching the worker paths so unrelated history cannot hide a revert.
     if (base !== main.head) {
-      if (changedPaths.length > 256) throw new Error('target_history_requires_review');
+      // Too much history to scan mechanically: let the hunk-by-hunk coverage review
+      // compare the actual target content instead of stopping.
+      if (changedPaths.length > 256) throw decision('diverged', changedPaths);
       const history = (await git(info.repoRoot, ['--literal-pathspecs', 'rev-list', '--first-parent', '--max-count=17',
         base + '..' + main.head, '--', ...changedPaths])).trim().split('\n').filter(Boolean);
-      if (history.length > 16) throw new Error('target_history_requires_review');
+      if (history.length > 16) throw decision('diverged', changedPaths);
       for (const commit of history.slice(1)) {
         const diff = async (other: string) => new Set((await git(info.repoRoot, ['--literal-pathspecs', 'diff',
           '--no-renames', '--name-only', '-z', commit, other, '--', ...changedPaths])).split('\0'));
@@ -1251,39 +1253,104 @@ export function refreshSiblingDecision(info: LocalAgentWorktreeInfo, previous: M
   });
 }
 
-/** Read complete, bounded textual evidence inside the same object quarantine as the worker snapshot. */
+export type CoverageHunk = {
+  /** Stable id within one assessment, e.g. "h12". */
+  id: string; path: string; hunk: number; header: string; text: string;
+  /** First meaningful changed line of the worker hunk (for citations). */
+  workerLine: string;
+  /** Set when Git comparison already finds the hunk's new lines in the target. */
+  present?: { targetLine: number; targetText: string };
+  excerpt: { firstLine: number; text: string };
+};
+
+const COVERAGE_MAX_HUNKS = 600;
+const COVERAGE_MAX_HUNK_BYTES = 24_000;
+const COVERAGE_EXCERPT_CONTEXT = 40;
+
+function meaningful(line: string) { return /[\p{L}\p{N}]/u.test(line); }
+
+/** Locate the hunk in the target and decide whether its new lines are already there verbatim. */
+export function locateHunk(text: string, target: string[], newStart: number) {
+  const lines = text.split('\n');
+  const added = lines.filter(l => l.startsWith('+')).map(l => l.slice(1).trim()).filter(Boolean);
+  const removed = lines.filter(l => l.startsWith('-')).map(l => l.slice(1).trim()).filter(l => l.length >= 12);
+  const context = lines.filter(l => l.startsWith(' ')).map(l => l.slice(1).trim()).filter(l => l.length >= 6);
+  const trimmed = target.map(l => l.trim());
+  const near = (candidates: number[]) => candidates.sort((a, b) => Math.abs(a - newStart) - Math.abs(b - newStart))[0];
+  const positions = (line: string) => trimmed.flatMap((l, i) => l === line ? [i] : []);
+  let present: { start: number; end: number } | undefined;
+  // Verbatim presence needs at least one distinctive line and an ordered, compact match.
+  if (added.length && added.some(l => l.length >= 12)) {
+    const span = added.length * 3 + 20;
+    for (const start of positions(added[0]!).sort((a, b) => Math.abs(a - newStart) - Math.abs(b - newStart))) {
+      let at = start, ok = true;
+      for (const line of added.slice(1)) {
+        let next = at + 1;
+        while (next < trimmed.length && next - start <= span && trimmed[next] !== line) next++;
+        if (next >= trimmed.length || next - start > span) { ok = false; break; }
+        at = next;
+      }
+      if (ok && !trimmed.slice(start, at + 1).some(l => removed.includes(l))) { present = { start, end: at }; break; }
+    }
+  }
+  let anchor = present?.start;
+  for (const line of [...added.filter(l => l.length >= 8), ...context]) {
+    if (anchor !== undefined) break;
+    anchor = near(positions(line));
+  }
+  anchor ??= Math.min(Math.max(newStart, 0), Math.max(target.length - 1, 0));
+  const from = Math.max(0, anchor - COVERAGE_EXCERPT_CONTEXT);
+  const to = Math.min(target.length, Math.max(anchor, present?.end ?? 0) + lines.length + COVERAGE_EXCERPT_CONTEXT);
+  return { present, excerpt: { firstLine: from + 1, text: target.slice(from, to).join('\n') } };
+}
+
+/** Read pinned target evidence hunk by hunk: Git-matched hunks need no model, the rest
+ * travel with only the surrounding target region so large files and tasks stay reviewable. */
 export function prepareCoverage(info: LocalAgentWorktreeInfo, snapshot: string) {
   return withMergeWorkspace(info.repoRoot, true, async opts => {
     const decision = await inspectMergeDecision(info, opts);
     if (decision.snapshot !== snapshot || decision.outcome !== 'diverged') throw new Error('decision_stale');
     const git = (args: string[]) => workspaceGit(info.repoRoot, ['--literal-pathspecs', ...args], opts.env).then(r => r.stdout);
 
-    const files = [];
-    let bytes = 0;
-    let hunkCount = 0;
-    if (decision.changedPaths.length > 16) throw new Error('coverage_scope_unsupported');
+    const files: Array<{ path: string; target: string }> = [];
+    const hunks: CoverageHunk[] = [];
+    const base = info.baselineCommit || info.baseCommit;
     for (const path of decision.changedPaths) {
       if (path.length > 512) throw new Error('coverage_scope_unsupported');
-      const base = info.baselineCommit || info.baseCommit;
       const entry = await git(['ls-tree', '-z', decision.main, '--', path]);
       if (!/^100(?:644|755) blob /.test(entry)) throw new Error('coverage_target_missing_or_unsupported');
       const workerEntry = await git(['ls-tree', '-z', decision.source, '--', path]);
       if (workerEntry.slice(0, 6) !== entry.slice(0, 6)) throw new Error('coverage_mode_changed');
       const blob = entry.slice(0, entry.indexOf('\t')).split(' ')[2]!;
-      const size = Number((await git(['cat-file', '-s', blob])).trim());
-      if (bytes + size > 96_000) throw new Error('coverage_input_too_large');
+      // Identical content needs no reading at all.
+      if (workerEntry.slice(0, workerEntry.indexOf('\t')).split(' ')[2] === blob) continue;
       const target = await git(['cat-file', 'blob', blob]);
       const patch = await git(['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--binary',
         base, decision.source, '--', path]);
-      assertReviewablePatch(patch);
-      const hunks = patch.split(/^@@ .*? @@.*$/m).slice(1);
-      hunkCount += hunks.length;
-      bytes += size + Buffer.byteLength(patch);
-      if (bytes > 96_000 || hunkCount > 24 || !hunks.length || target.includes('\0') || target.includes('\uFFFD') ||
+      if (patch.includes('GIT binary patch') || /^(?:new|old|new file|deleted file) mode 160000$/m.test(patch) ||
+          target.includes('\0') || target.includes('\uFFFD') || patch.includes('\uFFFD') ||
           /^(old mode|new mode|deleted file mode|new file mode (?!100644|100755))/m.test(patch))
         throw new Error('coverage_scope_unsupported');
-      assertReviewableFile(path, target + '\n' + patch);
-      files.push({ path, patch, hunks, target });
+      const targetLines = target.split('\n');
+      const parts = patch.split(/^(@@ .*? @@.*)$/m);
+      if (parts.length < 3) throw new Error('coverage_scope_unsupported');
+      for (let i = 1; i < parts.length; i += 2) {
+        const header = parts[i]!;
+        const text = parts[i + 1]!.replace(/^\n/, '').replace(/\n$/, '');
+        if (Buffer.byteLength(text) > COVERAGE_MAX_HUNK_BYTES) throw new Error('coverage_input_too_large');
+        const newStart = Math.max(0, Number(/\+(\d+)/.exec(header)?.[1] ?? 1) - 1);
+        const { present, excerpt } = locateHunk(text, targetLines, newStart);
+        const workerLine = text.split('\n').find(l => /^[+-]/.test(l) && meaningful(l) && l.length <= 512) ?? '';
+        const hunk: CoverageHunk = { id: 'h' + (hunks.length + 1), path, hunk: (i + 1) / 2, header, text, workerLine, excerpt };
+        if (present && workerLine) {
+          const line = targetLines.slice(present.start, present.end + 1).findIndex(l => meaningful(l) && l.length <= 512);
+          if (line >= 0) hunk.present = { targetLine: present.start + line + 1, targetText: targetLines[present.start + line]! };
+        }
+        if (!hunk.present) assertReviewableFile(path, excerpt.text + '\n' + text);
+        hunks.push(hunk);
+        if (hunks.length > COVERAGE_MAX_HUNKS) throw new Error('coverage_input_too_large');
+      }
+      files.push({ path, target });
     }
     const testPaths = new Set<string>();
     for (const { path } of files) {
@@ -1298,18 +1365,20 @@ export function prepareCoverage(info: LocalAgentWorktreeInfo, snapshot: string) 
     for (const file of files) testPaths.delete(file.path);
     const entries = testPaths.size ? await git(['ls-tree', '-z', decision.main, '--', ...testPaths]) : '';
     const tests = [];
+    let bytes = 0;
+    // Target tests are optional static context: skip what does not fit instead of failing.
     for (const entry of entries.split('\0').filter(Boolean)) {
       const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/u.exec(entry);
-      if (!match) continue;
+      if (!match || tests.length >= 8) continue;
       const size = Number((await git(['cat-file', '-s', match[1]!])).trim());
-      if (tests.length >= 8 || bytes + size > 96_000) throw new Error('coverage_input_too_large');
+      if (bytes + size > 40_000) continue;
       const text = await git(['cat-file', 'blob', match[1]!]);
-      if (text.includes('\0') || text.includes('\uFFFD')) throw new Error('coverage_scope_unsupported');
-      assertReviewableFile(match[2]!, text);
+      if (text.includes('\0') || text.includes('\uFFFD')) continue;
+      try { assertReviewableFile(match[2]!, text); } catch { continue; }
       tests.push({ path: match[2]!, text });
       bytes += size;
     }
-    return { targetCommit: decision.main, files, tests };
+    return { targetCommit: decision.main, files, hunks, tests };
   });
 }
 

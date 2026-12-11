@@ -23,8 +23,8 @@ interface CoverageFixture {
   snapshot: string;
   targetCommit: string;
   task: string;
-  targetTests: Array<{ path: string; text: string }>;
-  files: Array<{ path: string; patch: string; target: string }>;
+  targetTests?: Array<{ path: string; text: string }>;
+  hunks: Array<{ id: string; path: string; header: string; hunk: string; targetExcerpt: { firstLine: number; text: string } }>;
 }
 
 function fixture(t: TestContext, resolver?: AgentAdapter['executeTurn'], repair?: LocalAgentRunner, checkScript?: CheckRunner) {
@@ -1031,7 +1031,7 @@ test('a second active owner prevents acting on the same checkout through a histo
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
 });
 
-for (const mode of ['covered', 'missing-path', 'invented-text', 'wrong-location', 'no-explanation', 'stale-target', 'uncertain'] as const) {
+for (const mode of ['covered', 'superseded', 'missing', 'git-match', 'invented-text', 'wrong-location', 'no-explanation', 'stale-target', 'uncertain'] as const) {
   test('diverged coverage assessment from pinned Git objects: ' + mode, async t => {
     const f = fixture(t);
     f.local.worktreeCleanupAfterMerge = true;
@@ -1043,25 +1043,28 @@ for (const mode of ['covered', 'missing-path', 'invented-text', 'wrong-location'
     mkdirSync(join(f.repo, 'tests'));
     writeFileSync(join(f.repo, 'tests/fixture.spec.txt'), 'target expects fixture text\n');
     f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'copy');
-    writeFileSync(join(f.repo, 'fixture.txt'), '# newer implementation\nfixture text\n');
+    const newer = mode === 'git-match' ? 'fixture text' : 'Fixture text, reworded.';
+    writeFileSync(join(f.repo, 'fixture.txt'), '# newer implementation\n' + newer + '\n');
     f.git(f.repo, 'commit', '-qam', 'retain behavior with newer implementation');
     const head = f.git(f.repo, 'rev-parse', 'HEAD');
     if (mode === 'covered') writeFileSync(join(f.repo, 'fixture.txt'), 'private work in progress');
     f.mock.coverage = input => {
       assert.equal(input.task, 'Add fixture.txt containing fixture text.');
       assert.equal(input.targetCommit, head);
-      assert.deepEqual(input.targetTests, [{ path: 'tests/fixture.spec.txt', text: 'target expects fixture text\n' }]);
+      assert.deepEqual(input.targetTests?.map(test => test.path).sort(), ['fixture.test.txt', 'tests/fixture.spec.txt']);
       assert.equal(Object.hasOwn(input, 'hostChecks'), false);
-      assert.deepEqual(input.files.map(file => file.path).sort(), ['fixture.test.txt', 'fixture.txt']);
-      const evidence = input.files.map(file => {
-        const line = file.path === 'fixture.txt' ? 'fixture text' : 'assert fixture text';
-        assert.ok(file.patch.includes('+' + line));
-        return [file.path, 1, '+' + line, file.target.split('\n').indexOf(line) + 1, line];
-      });
-      if (mode === 'missing-path') evidence.pop();
-      if (mode === 'invented-text') evidence[0]![4] = 'tests passed';
-      if (mode === 'wrong-location') evidence[0]![3] = 77;
-      return mode === 'uncertain' ? [] : [input.runId, input.turn, input.snapshot, head, 'covered', evidence,
+      // The identical test file needs no review; only the revised hunk travels, with its target region.
+      assert.deepEqual(input.hunks.map(hunk => hunk.path), ['fixture.txt']);
+      const hunk = input.hunks[0]!;
+      assert.ok(hunk.hunk.includes('+fixture text'));
+      const index = hunk.targetExcerpt.text.split('\n').indexOf(newer);
+      assert.ok(index >= 0);
+      const row: unknown[] = [hunk.id, mode === 'superseded' ? 'superseded' : mode === 'missing' ? 'missing' : 'covered',
+        hunk.targetExcerpt.firstLine + index, newer, 'The target keeps the fixture text in reworded form.'];
+      if (mode === 'missing') { row[2] = 0; row[3] = ''; }
+      if (mode === 'invented-text') row[3] = 'tests passed';
+      if (mode === 'wrong-location') row[2] = 77;
+      return mode === 'uncertain' ? [] : [input.runId, input.turn, input.snapshot, head, [row],
         mode === 'no-explanation' ? '' : 'The target retains the requested fixture text alongside its new comment.'];
     };
     if (mode === 'stale-target') f.mock.duringReview = async () => {
@@ -1071,16 +1074,18 @@ for (const mode of ['covered', 'missing-path', 'invented-text', 'wrong-location'
     const [first, duplicate] = await Promise.all([f.post(id), f.post(id)]);
     const item = first.result;
     assert.deepEqual(item, duplicate.result);
-    assert.equal(f.calls(), 1);
-    if (mode === 'covered') {
+    assert.equal(f.calls(), mode === 'git-match' ? 0 : 1);
+    if (mode === 'covered' || mode === 'superseded' || mode === 'git-match') {
       assert.equal(item.outcome, 'ai_covered', JSON.stringify(item));
       assert.equal(item.inspectedTargetCommit, head);
-      assert.equal(item.actor, 'reviewer');
+      assert.equal(item.actor, mode === 'git-match' ? 'host' : 'reviewer');
       assert.equal(item.commit, undefined);
       assert.equal(item.verified, false);
-      assert.equal(item.coverageEvidence.length, 2);
-      assert.match(item.evidence, /target retains the requested fixture text/);
+      assert.equal(item.coverageEvidence.length, 1);
+      assert.match(item.evidence, mode === 'git-match' ? /matched verbatim by Git/ : /target retains the requested fixture text/);
       assert.equal(item.cleanup, 'retained');
+    }
+    if (mode === 'covered') {
       const restored = f.build();
       const stored = restored.tracker.get(id)!.worktree!;
       assert.deepEqual({ ...stored.agentMerge, runId: id }, item);
@@ -1094,9 +1099,13 @@ for (const mode of ['covered', 'missing-path', 'invented-text', 'wrong-location'
       assert.equal(history.actorKind, 'ai');
       assert.equal(history.inspectedCommit, head);
       assert.equal(history.commit, undefined, 'AI assessment does not create a merge commit');
-      assert.equal(history.citations?.length, 2);
+      assert.equal(history.citations?.length, 1);
       assert.match(history.evidenceText!, /target retains the requested fixture text/);
-    } else {
+    } else if (mode === 'missing') {
+      assert.equal(item.outcome, 'diverged', JSON.stringify(item));
+      assert.match(item.reason, /^coverage_missing: fixture\.txt @@/);
+      assert.equal(f.tools.tracker.get(id)?.worktree?.status, 'active');
+    } else if (mode !== 'superseded' && mode !== 'git-match') {
       assert.equal(item.outcome, 'diverged', JSON.stringify(item));
       assert.ok(item.suggestedAction);
       assert.equal(f.tools.tracker.get(id)?.worktree?.status, 'active');
@@ -1152,6 +1161,41 @@ for (const revoke of [false, true]) test('automatic conflict resolution respects
     await restored.routeActions().smartMerge!('owner');
     assert.equal(f.calls(), 2);
   });
+
+test('a large task already on main closes as covered: Git matches most hunks, AI judges the rest, a stuck limit is retried', async t => {
+  const f = fixture(t);
+  const { id, wt } = await f.start();
+  for (let i = 0; i < 20; i++) writeFileSync(join(wt.path, `mod${i}.txt`), `module ${i} implements feature number ${i}\n`);
+  for (let i = 0; i < 20; i++) writeFileSync(join(f.repo, `mod${i}.txt`), readFileSync(join(wt.path, `mod${i}.txt`)));
+  writeFileSync(join(f.repo, 'fixture.txt'), 'fixture text\n');
+  f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'copy');
+  for (let i = 1; i < 20; i++) writeFileSync(join(f.repo, `mod${i}.txt`), `module ${i} implements feature number ${i}\nlater line\n`);
+  writeFileSync(join(f.repo, 'mod0.txt'), 'Module zero, rewritten.\n');
+  f.git(f.repo, 'commit', '-qam', 'newer versions');
+  const head = f.git(f.repo, 'rev-parse', 'HEAD');
+  f.mock.coverage = () => [];
+  f.finish(id);
+  const { result: stuck } = await f.post(id);
+  assert.equal(stuck.reason, 'coverage_uncertain', JSON.stringify(stuck));
+  assert.equal(f.calls(), 1);
+  // Simulate the stop an older version left behind.
+  const stored = f.tools.tracker.get(id)!.worktree!;
+  f.tools.tracker.updateWorktree(id, { ...stored, agentMerge: { ...stored.agentMerge!, reason: 'coverage_input_too_large' } });
+  f.mock.coverage = input => {
+    assert.deepEqual(input.hunks.map(hunk => hunk.path), ['mod0.txt']);
+    const hunk = input.hunks[0]!;
+    return [input.runId, input.turn, input.snapshot, head,
+      [[hunk.id, 'superseded', hunk.targetExcerpt.firstLine, 'Module zero, rewritten.', 'Main rewrote module zero.']],
+      'Main keeps module zero in a newer form.'];
+  };
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'ai_covered', JSON.stringify(result));
+  assert.equal(f.calls(), 2);
+  assert.equal(result.coverageEvidence.length, 20);
+  assert.match(result.evidence, /19 matched verbatim by Git, 1 confirmed by AI/);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), head);
+  assert.ok(existsSync(wt.path));
+});
 
 test('a deliberately reverted copy is never reintroduced by the batch', async t => {
   const f = fixture(t);

@@ -104,12 +104,19 @@ const DELIBERATE_STOPS = ['run_ineligible', 'review_interrupted', 'coverage_unce
 function hostFailure(receipt: WorktreeAgentMerge) {
   return receipt.stage === 'awaiting_decision' && receipt.status === 'needs_attention' && receipt.actor === 'host' &&
     receipt.outcome === 'blocked' && !receipt.snapshot && !receipt.checkoutSync && !!receipt.reason &&
-    !DELIBERATE_STOPS.includes(receipt.reason) && !receipt.reason.startsWith('review_rejected');
+    !DELIBERATE_STOPS.includes(receipt.reason) && !receipt.reason.startsWith('review_rejected') &&
+    !receipt.reason.startsWith('coverage_missing');
 }
+
+// Size and history limits of the coverage check (older versions stopped on these).
+// A manual click checks such items again instead of replaying the stop.
+const COVERAGE_LIMITS = ['coverage_scope_unsupported', 'coverage_input_too_large', 'target_history_requires_review',
+  'diff_requires_manual_review', 'invalid_coverage'];
 
 function canRepair(receipt: WorktreeAgentMerge) {
   if (receipt.reason?.startsWith('checkout_conflict') || receipt.checkoutSync) return false;
   return receipt.reason === 'final_check_regression' || receipt.reason?.startsWith('review_rejected:') ||
+    receipt.reason?.startsWith('coverage_missing:') ||
     ['diff_check_failed', 'coverage_uncertain', 'unresolved_markers'].includes(receipt.reason ?? '') ||
     (receipt.outcome === 'conflict' && !['review_interrupted', 'run_ineligible'].includes(receipt.reason ?? ''));
 }
@@ -523,6 +530,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
         c.decision = decision;
       }
       if (prior?.turn === c.turn && !needsPolicyReview(prior) && prior.attemptedSnapshot && prior.snapshot === decision.snapshot &&
+          !(!host.background && COVERAGE_LIMITS.includes(prior.reason ?? '')) &&
           (!retryableHostReason(prior.reason) || (host.background && !prior.retryWhenIdle))) {
         c.receipt = prior;
         save(c);
@@ -564,12 +572,13 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
             throw new Error('task_context_changed');
         };
         const source = await prepareCoverage(c.wt, decision.snapshot);
-        const { citations, rationale } = await assessCoverage(ctx, route!, task, source, host.signal, validateTask);
+        const { citations, rationale, usedModel } = await assessCoverage(ctx, route!, task, source, host.signal, validateTask);
         await checkMergeDecision(c.wt, decision.snapshot);
         validateTask();
         retainCoveredWorktree(c.wt, host.baseDir!);
         const { decisionToken: _token, ...receipt } = c.receipt;
-        finish(c, { ...receipt, status: 'merged', stage: 'complete', outcome: 'ai_covered', actor: 'reviewer',
+        if (!usedModel) delete receipt.reviewer;
+        finish(c, { ...receipt, status: 'merged', stage: 'complete', outcome: 'ai_covered', actor: usedModel ? 'reviewer' : 'host',
           reason: 'target_covers_task', verified: false, inspectedTargetCommit: source.targetCommit,
           evidence: rationale, coverageEvidence: citations, cleanup: 'retained' },
           { ...c.wt, status: 'merged', mergedAt: Date.now() });
@@ -632,7 +641,11 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     const regressions = item.progress?.findLast(event => event.checks)?.checks?.filter(check => check.status === 'regression') ?? [];
     const failure = [item.reason, item.suggestedAction, ...regressions.map(check => 'npm run ' + check.script + ' — ' +
       [check.newFailures?.join(', '), check.output].filter(Boolean).join('\n')), item.evidence, ...(item.paths ?? []), ...(run.taskReport?.gaps ?? [])].filter(Boolean).join('\n');
-    const prompt = 'Repair the final code in this original worktree against the latest local main. For conflicts integrate main into your worker branch and resolve there. ' +
+    const prompt = (item.reason?.startsWith('coverage_missing:')
+      ? 'Local main already contains most of this task, partly in newer form. Merge the latest local main into your worker branch first, keep main\'s newer code, ' +
+        'and only add the parts listed below that main still lacks. '
+      : '') +
+      'Repair the final code in this original worktree against the latest local main. For conflicts integrate main into your worker branch and resolve there. ' +
       'Preserve the original task and target edits. Do not modify main or push. Verification findings:\n' + failure;
     progress(receipt, 'repair', 'resuming_agent', { detail: failure });
     tracker.updateWorktree(id, { ...run.worktree!, agentMerge: receipt });

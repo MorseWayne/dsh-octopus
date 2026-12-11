@@ -2669,6 +2669,7 @@ export function agentMergeReason(reason: string, t: Translate): string {
   if (reason.startsWith('checkout_conflict: ')) return t('checkout_conflict') + ' · ' + reason.slice(19);
   if (reason === 'target_covers_task') return t('wtSmartMergeReasonAiCoveredDefault');
   if (reason === 'coverage_uncertain' || reason === 'invalid_coverage') return t('wtSmartMergeCoverageUncertain');
+  if (reason.startsWith('coverage_missing: ')) return t('wtSmartMergeCoverageMissing') + ' · ' + reason.slice(18);
   if (['coverage_scope_unsupported', 'coverage_target_missing_or_unsupported', 'coverage_mode_changed', 'coverage_input_too_large', 'target_history_requires_review'].includes(reason)) return t('wtSmartMergeCoverageUnsupported');
   if (reason.startsWith('CONFLICT_TEXT_')) return t('wtSmartMergeTextLimit');
   switch (reason) {
