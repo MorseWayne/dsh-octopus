@@ -1,5 +1,5 @@
 import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
-import type { DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
+import type { AgyTimingPhase, DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
@@ -39,6 +39,7 @@ export interface LocalAgentBridgeBinding {
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
 export interface LocalAgentExecutionRequest {
+  onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
   agent: LocalAgentId;
   parentAgent?: Agent;

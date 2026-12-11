@@ -21,6 +21,8 @@
 2. **为什么停？** `receipt.source` 区分宿主策略拒绝 (`host_policy`)、宿主取消 (`host_cancel`)、对端取消 (`peer_cancel`)、上游错误 (`upstream`) 和重启中断 (`host_restart`) 等。拒绝了一次工具请求后如果仍给出了有效答复，可以同时看到已交付与 `policyDenials`；这两件事不矛盾。
 3. **可以合并吗？** `pending_review` 是待验收，`incomplete` 是有缺口，`not_requested` 是普通问答没有要求验收。宿主在取得完整工作树清单时会核对报告所列路径；这不能证明检查结果属实、工作区里没有别的变更或没有外部副作用。先看实际差异和未完成项，再决定是否合并或续跑。
 
+**时间花在哪？** 用 `local_agent_result({ run_id, turn })` 读取具名账号 AGY 的 `evidence.agyAttemptTimings`。每次执行尝试一条，按尝试顺序排列；同一任务的下一轮单独记录。`startToReadyMs` 是执行器开始到 ACP 会话就绪，`readyToFirstActivityMs` 是就绪到第一条消息、思考或工具活动，`executionMs` 是首次提示的执行与结果处理，`recoveryMs` 是拒绝后补充总结，`teardownMs` 是进程、租约和子助手收尾。`totalMs` 不含前面的路由探测、工作树和工具桥准备，也不含事后的 diff 和回执写入。各字段有重叠，不要相加；未观测到的阶段不写，`0` 表示观测到了但不足以计成 1 毫秒。启动前被拦或旧回合没有这些数据是正常的。
+
 ## 比较 AGY 版本时看什么
 
 在有权读取本地运行历史的机器上，从项目或插件包目录运行：
@@ -32,3 +34,7 @@ node scripts/agy-readonly-metrics.mjs /path/to/local-agent-runs.json.turns
 这是离线只读统计，不会启动 Agent 或上传数据。每个版本都有分母 `turns`：仅包含仍在保留期内、具有新观测字段的已结算 AGY 只读回合。`observedTerminalRate` 是其中**观察到原生终端请求**的比例，不代表用户拒绝率，也不能证明没发过未观察到的请求；`deliveryRate` 是其中回执确认收到答复或有效报告的比例，受阻报告也计为“交了报告”，不代表成果被验收。比较时同时看样本数。
 
 版本缺失或版本标签无法安全识别时，单列 `unknown`；其他引擎、未观测和旧回合计入 `uninstrumentedOrOther`，损坏或无法读取的记录单列 `unreadable`，不混进分母。没有样本表示**暂无数据**，不是零故障。输出不带提示词、命令、路径、账号或答复原文。
+
+## 怎么确认旧任务没有拖慢保存？
+
+在源码仓库运行 `node scripts/bench-run-persistence.mjs`。它在临时目录生成两组相同长度的模拟任务，分别保留 1 条和 40 条，再只更新其中一条。比较两行的 `bytes`（该次保存写给文件系统的数据量）比比较单次 `flushMs` 更可靠：磁盘和系统负载会影响耗时，但其他 39 条没有变化的任务不应让写入量跟着增长。脚本不访问实际任务记录，也不调用模型。

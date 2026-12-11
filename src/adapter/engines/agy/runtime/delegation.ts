@@ -210,6 +210,7 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
         verify = authority
         receipt = await pool.runDelegatedPrompt(accountId, model, prompt, authority, () => policy(parent), scoped, options)
       } finally {
+        try { options?.onPhase?.('teardown') } catch { /* Always dispose the child. */ }
         verify = checkParent
         owners.delete(childId)
         await handle.dispose()

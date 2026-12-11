@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
+import { createLegacyAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
@@ -210,6 +211,7 @@ test('fresh delegation retries only an unpinned pre-prompt rejection and records
   assert.ok(invalidations.mock.callCount());
   const run = router.localAgents.tracker.get(result.runId)!;
   assert.equal(run.evidence?.accountId, 'next');
+  assert.equal(run.evidence?.agyAttemptTimings?.length, 2);
   assert.equal(result.accountId, 'next');
   assert.match(run.routeSummary!, /account next/);
   const handoff = await router.localAgents.handoffRunFromUi(result.runId, { targetAgent: 'agy', model: 'unmeasured-agy' });
@@ -245,7 +247,15 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   const lead = await h.lead();
   const args = {category:'code-review',agent:'agy',description:'read a known file',prompt:'Review shell and directory search in src/index.ts.'};
   const tracker = router.localAgents.tracker;
+  const discovery = t.mock.method(router.localAgents.discovery, 'probeAll');
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,approval_policy:'file-only',constraints:{requiresShell:true}}), /requiresShell/);
+  const refused = await router.localAgents.previewRoute({category:'deep', agent:'agy', writeMode:'worktree',
+    approvalPolicy:'file-only', requiresDirectoryListing:true, refresh:true});
+  assert.ok(!refused.ok && refused.error.includes('requiresDirectoryListing'));
+  const refusedStart = await router.localAgents.startRunFromUi({ ...args, worktree:true, approvalPolicy:'file-only',
+    requiresDirectoryListing:true, sessionId:String(lead.id) });
+  assert.ok(!refusedStart.ok && refusedStart.error.includes('requiresDirectoryListing'));
+  assert.equal(discovery.mock.callCount(),0);
   assert.equal(tracker.list().length,0);
   assert.equal(calls.length,0);
   const preview = await router.localAgents.previewRoute({category:'code-review',agent:'agy'});
@@ -257,6 +267,12 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   assert.match(calls[0]!.systemInstructions!, /No DSH tools are attached/);
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,resume_run_id:first.runId,
     constraints:{requiresWorkspaceSearch:true}}), /requiresWorkspaceSearch/);
+  const beforeResume = discovery.mock.callCount();
+  const blockedResume = await router.localAgents.resumeRunFromUi(first.runId, 'inspect', {
+    images:[{ mimeType:'image/png', dataBase64:'iVBORw0KGgo=' }], constraints:{requiresWorkspaceSearch:true},
+  });
+  assert.ok(!blockedResume.ok && blockedResume.error.includes('requiresWorkspaceSearch'));
+  assert.equal(discovery.mock.callCount(),beforeResume);
   assert.equal(calls.length,1);
   assert.equal(tracker.get(first.runId)?.turns,1);
   const readOnlyShell = await h.tool<{runId:string}>(lead,'local_agent_delegate',{...args,constraints:{requiresDirectoryListing:true,requiresWorkspaceSearch:true},run_in_background:false});
@@ -271,4 +287,18 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...edit,approval_policy:'file-only',
     constraints:{requiresShell:true}}), /requiresShell/);
   assert.equal(calls.length,3);
+  const agy = registry.get('agy');
+  // Simulate losing confinement after a successful probe while discovery still has its cached catalog.
+  Object.defineProperty(agy, 'manifest', { value: createLegacyAgyAdapter().manifest });
+  const before = discovery.mock.callCount();
+  await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,constraints:{requiresWorkspaceSearch:true}}), /requiresWorkspaceSearch/);
+  const worktree = await router.localAgents.previewRoute({category:'deep', agent:'agy', writeMode:'worktree', requiresDirectoryListing:true});
+  assert.ok(!worktree.ok && /worktree confinement|requiresDirectoryListing/.test(worktree.error));
+  const strict = await router.localAgents.previewRoute({category:'code-review', agent:'agy', requiresStrictReadOnly:true});
+  assert.ok(!strict.ok && strict.error.includes('strict read-only'));
+  assert.equal(discovery.mock.callCount(), before);
+  const auto = await router.localAgents.previewRoute({category:'code-review', requiresWorkspaceSearch:true});
+  assert.ok(auto.ok && auto.selection.agent === 'codex');
+  assert.ok(discovery.mock.callCount() > before);
+
 });

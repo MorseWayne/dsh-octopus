@@ -47,6 +47,7 @@ export class LocalAgentTurnHistory {
   // Used only without a backing store or if a write failed.
   private readonly volatile = new Map<number, LocalAgentTurnResult>();
   // Paging sequentially through one answer must not parse its JSON for every page.
+  private readonly expired = new Set<number>();
   private cached: LocalAgentTurnResult | undefined;
 
   constructor(runId: string, storagePath?: string, refs?: TurnReference[]) {
@@ -120,8 +121,30 @@ export class LocalAgentTurnHistory {
       this.refs.delete(oldest);
       this.volatile.delete(oldest);
       if (this.cached?.turn === oldest) this.cached = undefined;
-      if (this.dir) this.remove(join(this.dir, `${oldest}.json`));
+      if (this.dir) this.expired.add(oldest);
     }
+  }
+
+  hasPendingWrites(): boolean { return !!this.dir && this.volatile.size > 0; }
+
+  retryPendingWrites(): boolean {
+    if (!this.dir) return false;
+    let changed = false;
+    for (const [turn, saved] of this.volatile) {
+      const { persistenceWarning: _warning, ...result } = saved;
+      try { writePrivateJson(join(this.dir, `${turn}.json`), result); }
+      catch { continue; } // The original warning and full in-memory answer remain available.
+      this.volatile.delete(turn);
+      delete this.refs.get(turn)!.persistenceWarning;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // Until publication, the previous index may still reference these bodies.
+  discardExpired(): void {
+    if (this.dir) for (const turn of this.expired) this.remove(join(this.dir, `${turn}.json`));
+    this.expired.clear();
   }
 
   get(turn: number): LocalAgentTurnResult | undefined {
@@ -130,14 +153,17 @@ export class LocalAgentTurnHistory {
     const inMemory = this.volatile.get(turn) ?? (this.cached?.turn === turn ? this.cached : undefined);
     if (inMemory) return structuredClone(inMemory);
     const metadata = { runId: this.runId, ...structuredClone(ref) };
-    // A previous process could not persist this result; do not substitute UI text.
-    if (!this.dir || ref.persistenceWarning) return metadata;
+    if (!this.dir) return metadata;
     try {
       const data = this.readFile(turn);
       if (data.status !== ref.status) throw new Error('Turn status does not match index');
+      // A retried body can reach disk just before its warning is cleared in the index.
+      if (ref.persistenceWarning && (data.callId !== ref.callId || data.receipt?.source !== ref.receipt?.source))
+        return metadata;
       this.cached = data;
       return structuredClone(this.cached);
     } catch (err) {
+      if (ref.persistenceWarning) return metadata;
       return { ...metadata, persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };
     }
   }

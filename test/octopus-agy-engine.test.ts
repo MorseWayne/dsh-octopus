@@ -112,7 +112,7 @@ test('strict child read gate limits native tools to regular files inside its wor
   assert.ok(existsSync(resolveDefaultBridgeScriptPath()));
 });
 
-test('read-only delegatedPermission allows modern workspace read/search tools while blocking escapes, secrets, edits and commands', async t => {
+test('read-only delegatedPermission permits workspace inspection, rejects out-of-scope reads and honors file-only approval', async t => {
   const h = await NativeHarness.create();
   t.after(() => h.close());
   const cwd = join(h.directory, 'child');
@@ -126,7 +126,7 @@ test('read-only delegatedPermission allows modern workspace read/search tools wh
   writeFileSync(outside, 'private\n');
   symlinkSync(outside, escapeLink);
   const policy = { sessionId: 'child', mode: 'read-only' as const, workspaceRoot: cwd, approval: 'never' as const, preset: 'custom' as const };
-  const evaluate = (name: string, kind: 'read' | 'search' | 'edit' | 'execute', rawInput: Record<string, unknown>) =>
+  const evaluate = (name: string, kind: 'read' | 'search' | 'edit' | 'execute', rawInput: Record<string, unknown>, approvalPolicy: 'auto' | 'file-only' = 'auto') =>
     delegatedPermission({
       sessionId: 'child',
       options: [
@@ -134,7 +134,7 @@ test('read-only delegatedPermission allows modern workspace read/search tools wh
         { kind: 'reject_once', optionId: 'deny', name: 'Deny' },
       ],
       toolCall: { toolCallId: 't1', name, kind, rawInput, sessionUpdate: 'tool_call' },
-    }, policy, { approvalPolicy: 'auto' });
+    }, policy, { approvalPolicy });
 
   assert.deepEqual(evaluate('read_file', 'read', { Path: srcFile, StartLine: 1, EndLine: 20 }).outcome, { outcome: 'selected', optionId: 'allow' });
   assert.deepEqual(evaluate('grep_search', 'search', { SearchPath: join(cwd, 'src'), Query: 'ok' }).outcome, { outcome: 'selected', optionId: 'allow' });
@@ -143,7 +143,8 @@ test('read-only delegatedPermission allows modern workspace read/search tools wh
   assert.deepEqual(evaluate('read_file', 'read', { Path: outside }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('read_file', 'read', { Path: escapeLink }).outcome, { outcome: 'selected', optionId: 'deny' });
   assert.deepEqual(evaluate('write_file', 'edit', { TargetFile: srcFile, CodeContent: 'x' }).outcome, { outcome: 'selected', optionId: 'deny' });
-  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'deny' });
+  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }).outcome, { outcome: 'selected', optionId: 'allow' });
+  assert.deepEqual(evaluate('run_command', 'execute', { CommandLine: 'ls', Cwd: cwd }, 'file-only').outcome, { outcome: 'selected', optionId: 'deny' });
 });
 
 test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {

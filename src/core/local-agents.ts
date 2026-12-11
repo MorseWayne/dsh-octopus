@@ -1,6 +1,6 @@
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
-import { BUILTIN_AGENT_MANIFESTS, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { BUILTIN_AGENT_MANIFESTS, missingManifestCapability, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -981,10 +981,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const missing = unavailableOperations(agent, advertised?.workspaceOperations, (request.writeBoundary ?? constraints?.writeMode ?? 'read-only') === 'read-only',
       request.approvalPolicy === 'file-only', constraints);
     if (missing) { reject('missing-capability', missing); continue; }
-    if ((constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly)
-      || (constraints?.requiresResume && !manifest?.supportsNativeResume)
-      || (constraints?.requiresMcpBridge && !manifest?.supportsMcpBridge.length)
-      || ((constraints?.requiresWorktree || constraints?.writeMode === 'worktree') && !manifest?.supportsWorktreeConfinement)
+    if (missingManifestCapability(manifest, constraints)
       || ((constraints?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(manifest?.atlasProvider ?? agent,model.id)?.image))) {
       reject('missing-capability', agent + '/' + model.id + ' cannot satisfy task constraints.'); continue;
     }

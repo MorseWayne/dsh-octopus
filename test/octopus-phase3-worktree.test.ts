@@ -10,7 +10,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis';
 import * as router from '../src/index.ts';
 import { PreparationRefused } from '../src/core/dispatch-receipt.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { createAgyAttemptTimer, createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import type { LocalAgentRunSnapshot } from '../src/core/local-agent-runs.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts';
@@ -47,6 +47,47 @@ function config(dir: string, repo: string) {
   });
   return { routing, stateDir: join(dir, 'state'), agyAcp: { accounts, agyBin: peer, credentialSlotDir: join(dir, 'slots'),
     workspaceRoot: repo, geoFenceMode: 'off', mcpBridge: false, quotaAwareScheduling: true } };
+}
+
+test('AGY timing uses the first observed milestone and retains only elapsed milliseconds', () => {
+  let clock = 1000;
+  const timer = createAgyAttemptTimer(() => clock);
+  clock += 10;
+  timer.mark('ready');
+  clock += 5;
+  timer.mark('execution');
+  clock += 2;
+  timer.mark('activity');
+  clock += 18;
+  timer.mark('activity');
+  timer.mark('recovery');
+  clock += 8;
+  timer.mark('teardown');
+  clock += 3;
+  timer.mark('teardown');
+  assert.deepEqual(timer.finish(), {
+    totalMs: 46, startToReadyMs: 10, readyToFirstActivityMs: 7,
+    executionMs: 20, recoveryMs: 8, teardownMs: 3,
+  });
+});
+
+test('AGY timing omits unobserved phases and preserves a measured zero', () => {
+  const timer = createAgyAttemptTimer(() => 0);
+  assert.deepEqual(timer.finish(), { totalMs: 0 });
+  timer.mark('ready');
+  timer.mark('activity'); // A replay before prompt execution is not activity for this turn.
+  timer.mark('teardown');
+  assert.deepEqual(timer.finish(), { totalMs: 0, startToReadyMs: 0, teardownMs: 0 });
+});
+
+function assertPromptTiming(evidence: LocalAgentRunSnapshot['evidence'], recovery = false) {
+  const attempts = evidence?.agyAttemptTimings;
+  assert.equal(attempts?.length, 1);
+  const timing = attempts![0]!;
+  assert.deepEqual(Object.keys(timing).sort(), [
+    'totalMs', 'startToReadyMs', 'readyToFirstActivityMs', 'executionMs', 'teardownMs', ...(recovery ? ['recoveryMs'] : []),
+  ].sort());
+  assert.ok(Object.values(timing).every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= timing.totalMs));
 }
 
 test('named accounts resume in their managed worktree with per-turn approval and change evidence', async t => {
@@ -116,7 +157,8 @@ exec "$@"
     assert.equal(first.receipt?.delivery, 'missing', 'worktree changes and worker text cannot substitute for the required task report');
     assert.equal(first.receipt?.policyDenials, 5);
     assert.equal(first.receipt?.acceptance, 'incomplete');
-    const evidence = { accountId: id, threadId: first.threadId, writeBoundary: 'worktree', approvalPolicy: 'auto',
+    assertPromptTiming(first.evidence);
+    const evidence = { agyAttemptTimings: first.evidence!.agyAttemptTimings, accountId: id, threadId: first.threadId, writeBoundary: 'worktree', approvalPolicy: 'auto',
       continuationMode: 'new_thread', changedFiles: ['one'] };
     assert.deepEqual(first.evidence, evidence);
     assert.ok(first.threadId && first.worktree);
@@ -128,7 +170,8 @@ exec "$@"
       assert.equal(next.response, 'allowed,allowed,denied,denied,denied,denied,denied,denied,' + (approval === 'review' ? 'allowed' : 'denied') + ',denied,denied');
       assert.equal(next.threadId, first.threadId);
       assert.equal(next.worktree?.path, first.worktree.path);
-      assert.deepEqual(next.evidence, { ...evidence, continuationMode: 'resumed_thread', resumedVia: method,
+      assertPromptTiming(next.evidence);
+      assert.deepEqual(next.evidence, { ...evidence, agyAttemptTimings: next.evidence!.agyAttemptTimings, continuationMode: 'resumed_thread', resumedVia: method,
         approvalPolicy: approval ?? 'file-only', changedFiles: ['one', 'two'] });
       assert.deepEqual(runtime.localAgents.tracker.get(first.runId)?.evidence, next.evidence);
       const retained = await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: i + 2 });
@@ -139,15 +182,41 @@ exec "$@"
         await assert.rejects(invoke('next', { ...resume, prompt: 'receipt-case ' + mode }), (err: Error) => {
           const terminal = JSON.parse(err.message);
           assert.equal(terminal.status, source === 'peer_cancel' ? 'killed' : 'failed');
+          assertPromptTiming(terminal.evidence, mode === 'empty' || mode === 'intro');
+          assert.deepEqual(runtime.localAgents.tracker.turnResult(first.runId, terminal.turn)?.evidence, terminal.evidence);
           assert.deepEqual(terminal.receipt, { source, delivery: 'missing', acceptance: 'incomplete',
             sideEffects: 'unknown', policyDenials: 1 });
           assert.deepEqual(runtime.localAgents.tracker.turnResult(first.runId, terminal.turn)?.receipt, terminal.receipt);
           return true;
         });
       }
+      const tracker = runtime.localAgents.tracker;
+      const turn = tracker.get(first.runId)!.turns! + 1;
+      const stop = tracker.subscribe(({ runId }) => {
+        if (runId !== first.runId || !tracker.get(runId)?.transcript?.some(item =>
+          item.kind === 'thinking' && item.id.startsWith(`t${turn}-`))) return;
+        stop();
+        tracker.cancel(runId, 'Fixture cancellation', turn);
+      });
+      const deadline = setTimeout(() => tracker.cancel(first.runId, 'Fixture deadline', turn), 10_000);
+      try {
+        await assert.rejects(invoke('next', { ...resume, prompt: 'hold until cancelled' }), (err: Error) => {
+          const terminal = JSON.parse(err.message);
+          assert.equal(terminal.error, 'Fixture cancellation');
+          assert.equal(terminal.receipt.source, 'host_cancel');
+          assertPromptTiming(terminal.evidence);
+          return true;
+        });
+      } finally {
+        stop();
+        clearTimeout(deadline);
+      }
       const valid = await invoke('next', { ...resume, prompt: 'receipt-case valid' });
       const recovered = await invoke('next', { ...resume, prompt: 'receipt-case recover' });
       const report = await invoke('next', { ...resume, prompt: 'receipt-case report' });
+      assertPromptTiming(valid.evidence);
+      assertPromptTiming(recovered.evidence, true);
+      assertPromptTiming(report.evidence);
       assert.equal(recovered.response, 'Completed edits; git push was blocked by policy.');
       assert.equal(recovered.receipt?.policyDenials, 1);
       assert.equal(report.receipt?.delivery, 'report');
@@ -259,6 +328,9 @@ exec "$@"
   }
   parentMode = 'read-only';
   await assert.rejects(invoke('first', { worktree: true, model: 'gemini-pro' }), /parent write policy/);
+  const discovery = t.mock.method(runtime.localAgents.discovery, 'probeAll');
+  await assert.rejects(invoke('first', { worktree: true, constraints: { requiresShell: true } }), /parent write policy/);
+  assert.equal(discovery.mock.callCount(), 0);
   assert.equal(await git(repo, 'status', '--porcelain'), '');
   assert.equal(readFileSync(join(repo, 'tracked'), 'utf8'), 'original');
 });

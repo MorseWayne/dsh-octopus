@@ -1,3 +1,5 @@
+import { LocalAgentTurnHistory } from '../src/adapter/dsh/local-agent-turn-history.ts';
+import { runDetailPath } from './run-store-fixture.ts';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
@@ -14,9 +16,10 @@ const task = { category: 'scout', description: 'test', background: true, readOnl
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-turns-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const storagePath = join(dir, 'runs.json');
-  return { storagePath, tracker: new LocalAgentRunTracker({ storagePath }) };
+  const tracker = new LocalAgentRunTracker({ storagePath });
+  t.after(() => { tracker.flushToDisk(); rmSync(dir, { recursive: true, force: true }); });
+  return { storagePath, tracker };
 }
 
 test('only the first terminal outcome for the expected live turn has any side effects', () => {
@@ -58,7 +61,7 @@ test('full Unicode/CRLF answer survives restart without inflating UI/SSE or rewr
   assert.ok(ui.response!.length < 17_000);
   assert.equal(ui.transcript!.filter(x => x.kind === 'message').length, 1);
   assert.ok(!JSON.stringify(ui).includes(tail));
-  assert.ok(!readFileSync(storagePath, 'utf8').includes(tail));
+  assert.ok(!readFileSync(runDetailPath(storagePath, runId), 'utf8').includes(tail));
   const stream = await localAgentStreamRoute(tracker).fetch(new Request(`http://dsh.test/stream?runId=${runId}`));
   const reader = stream.body!.getReader();
   try {
@@ -98,9 +101,9 @@ test('interrupted resumes reconcile once without ever attributing an old answer 
 test('a committed turn survives a crash between the result and index renames', t => {
   const { tracker, storagePath } = fixture(t);
   const runId = tracker.start(task);
-  const inFlightIndex = readFileSync(storagePath);
+  const inFlightShard = readFileSync(runDetailPath(storagePath, runId));
   tracker.finish(runId, { phase: 'completed', response: 'already committed' }, 1);
-  writeFileSync(storagePath, inFlightIndex);
+  writeFileSync(runDetailPath(storagePath, runId), inFlightShard);
   for (let i = 0; i < 2; i++) {
     const restored = new LocalAgentRunTracker({ storagePath });
     assert.equal(restored.get(runId)?.phase, 'completed');
@@ -157,6 +160,11 @@ test('index write failures are reported independently of successful sidecar writ
   assert.equal(saved?.response, 'result');
   assert.match(saved!.persistenceWarning!, /persist.*run index/i);
   assert.deepEqual(tracker.turnResult(runId, 1), saved);
+  rmSync(storagePath, { recursive: true });
+  tracker.flushToDisk();
+  const restored = new LocalAgentRunTracker({ storagePath });
+  assert.equal(restored.turnResult(runId, 1)?.response, 'result');
+  assert.equal(restored.turnResult(runId, 1)?.persistenceWarning, undefined);
 });
 
 test('turn and run eviction remove the associated persisted bodies', t => {
@@ -275,5 +283,127 @@ test('a checkpointed cancellation wins over a late committed answer during resta
     assert.equal(result.receipt?.source, 'host_cancel');
     assert.equal(result.response, undefined);
     assert.equal(restored.get(runId)?.responsePreview, undefined);
+  }
+});
+
+test('stream flushes replace only the dirty detail file and recover the latest event and transcript', async t => {
+  const { tracker, storagePath } = fixture(t);
+  const idle = tracker.start(task);
+  tracker.finish(idle, { phase: 'completed', response: 'retained answer' });
+  const live = tracker.start(task);
+  const idlePath = runDetailPath(storagePath, idle);
+  const initial = runDetailPath(storagePath, live);
+  utimesSync(idlePath, 1000, 1000);
+  tracker.upsertTranscript(live, {
+    id: 'message', kind: 'message', startedAt: 1, updatedAt: 2, text: 'in progress', streaming: true,
+  });
+  tracker.appendEvent(live, 'message', 'latest event');
+  const serialize = t.mock.method(LocalAgentTurnHistory.prototype, 'index');
+  await t.waitFor(() => assert.notEqual(runDetailPath(storagePath, live), initial));
+  assert.equal(serialize.mock.callCount(), 1);
+  serialize.mock.restore();
+  assert.equal(runDetailPath(storagePath, idle), idlePath);
+  assert.equal(statSync(idlePath).mtimeMs, 1_000_000);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(storagePath).mode & 0o777, 0o600);
+    assert.equal(statSync(idlePath).mode & 0o777, 0o600);
+    assert.equal(statSync(storagePath + '.runs').mode & 0o777, 0o700);
+  }
+  assert.equal(readdirSync(storagePath + '.runs').length, 2);
+  const before = statSync(storagePath, { bigint: true });
+  tracker.flushToDisk();
+  assert.equal(statSync(storagePath, { bigint: true }).ino, before.ino);
+  const fresh = new LocalAgentRunTracker({ storagePath });
+  assert.equal(fresh.turnResult(idle, 1)?.response, 'retained answer');
+  assert.equal(fresh.turnResult(live, 1)?.status, 'killed');
+  assert.equal(fresh.get(live)?.events.at(-1)?.summary, 'latest event');
+  assert.ok(fresh.get(live)?.transcript?.some(item => item.kind === 'message' && item.text === 'in progress' && !item.streaming));
+  assert.equal(runDetailPath(storagePath, idle), idlePath);
+});
+
+test('failed v2 migration preserves the old index and canonical answers through deletion and retry', t => {
+  const { storagePath } = fixture(t);
+  const memory = new LocalAgentRunTracker();
+  const baseId = memory.start(task);
+  memory.finish(baseId, { phase: 'completed' });
+  const base = memory.get(baseId)!;
+  const ids = ['../../legacy-run', '__proto__'] as const;
+  const bodyPath = (id: string) => join(storagePath + '.turns', createHash('sha256').update(id).digest('hex'));
+  for (const runId of ids) {
+    mkdirSync(bodyPath(runId), { recursive: true });
+    writeFileSync(join(bodyPath(runId), '1.json'), JSON.stringify({ runId, turn: 1, status: 'completed', response: runId }));
+  }
+  const legacy = JSON.stringify({ version: 2, runs: ids.map(runId => ({ ...base, runId })),
+    turnIndex: Object.fromEntries(ids.map(id => [id, [{ turn: 1, status: 'completed' }]])) });
+  writeFileSync(storagePath, legacy);
+  writeFileSync(storagePath + '.runs', 'blocked');
+  const fresh = new LocalAgentRunTracker({ storagePath });
+  const [removed, retained] = ids;
+  assert.equal(fresh.turnResult(removed, 1)?.response, removed);
+  assert.equal(fresh.delete(removed), true);
+  assert.equal(readFileSync(storagePath, 'utf8'), legacy);
+  assert.equal(new LocalAgentRunTracker({ storagePath }).turnResult(removed, 1)?.response, removed);
+  rmSync(storagePath + '.runs');
+  fresh.flushToDisk();
+  const restored = new LocalAgentRunTracker({ storagePath });
+  assert.equal(restored.get(removed), undefined);
+  assert.equal(restored.turnResult(retained, 1)?.response, retained);
+  assert.equal(restored.turnResult(retained, 1)?.persistenceWarning, undefined);
+  assert.deepEqual(readdirSync(storagePath + '.turns'), [createHash('sha256').update(retained).digest('hex')]);
+  assert.equal(readdirSync(storagePath + '.runs').length, 1);
+});
+
+test('flush retries failed canonical turn writes with the original full response', t => {
+  const { storagePath, tracker } = fixture(t);
+  const id = tracker.start(task);
+  writeFileSync(storagePath + '.turns', 'blocked');
+  const response = 'long answer '.repeat(10_000);
+  assert.ok(tracker.finish(id, { phase: 'completed', response })?.persistenceWarning);
+  const beforeRetry = readFileSync(runDetailPath(storagePath, id));
+  rmSync(storagePath + '.turns');
+  tracker.flushToDisk();
+  // Restart between the canonical rename and publication of the cleared warning.
+  writeFileSync(runDetailPath(storagePath, id), beforeRetry);
+  const result = new LocalAgentRunTracker({ storagePath }).turnResult(id, 1);
+  assert.equal(result?.response, response);
+  assert.equal(result?.persistenceWarning, undefined);
+});
+
+test('handoff publishes both owners together and a failed shard leaves the prior owner readable', t => {
+  const { storagePath, tracker } = fixture(t);
+  const worktree = { path: '/tree', repoRoot: '/repo', branch: 'task', baseBranch: 'main', baseCommit: 'abc', status: 'active' as const };
+  const owner = tracker.start({ ...task, worktree });
+  tracker.finish(owner, { phase: 'completed', response: 'handoff ready' });
+  const oldManifest = readFileSync(storagePath, 'utf8');
+  const index = LocalAgentTurnHistory.prototype.index;
+  let writes = 0;
+  const fault = t.mock.method(LocalAgentTurnHistory.prototype, 'index', function (this: LocalAgentTurnHistory) {
+    if (++writes === 2) throw new Error('second shard unavailable');
+    return index.call(this);
+  });
+  assert.throws(() => tracker.start({ ...task, worktree, handoffFromRunId: owner }), /persist the run index/);
+  fault.mock.restore();
+  assert.equal(readFileSync(storagePath, 'utf8'), oldManifest);
+  assert.equal(readdirSync(storagePath + '.runs').length, 1);
+  const fresh = new LocalAgentRunTracker({ storagePath });
+  assert.equal(fresh.list().length, 1);
+  assert.equal(fresh.get(owner)?.worktree?.status, 'active');
+  assert.equal(fresh.turnResult(owner, 1)?.response, 'handoff ready');
+  const child = tracker.start({ ...task, worktree, handoffFromRunId: owner });
+  const restored = new LocalAgentRunTracker({ storagePath });
+  assert.equal(restored.get(owner)?.worktree?.handedOffToRunId, child);
+  assert.equal(restored.get(child)?.worktree?.status, 'active');
+});
+
+test('migration recovers an exact committed v2 turn with a stale running index', t => {
+  const { storagePath, tracker } = fixture(t);
+  const runId = tracker.start(task);
+  const live = tracker.get(runId);
+  tracker.finish(runId, { phase: 'completed', response: 'committed before migration' });
+  writeFileSync(storagePath, JSON.stringify({ version: 2, runs: [live], turnIndex: {} }));
+  for (let restart = 0; restart < 2; restart++) {
+    const fresh = new LocalAgentRunTracker({ storagePath });
+    assert.equal(fresh.get(runId)?.phase, 'completed');
+    assert.equal(fresh.turnResult(runId, 1)?.response, 'committed before migration');
   }
 });

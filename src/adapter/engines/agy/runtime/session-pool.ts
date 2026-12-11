@@ -1,4 +1,5 @@
 /// <reference lib="es2024.promise" />
+import type { AgyTimingPhase } from '../../../../core/agent-adapter.ts'
 import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
 import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
@@ -81,6 +82,7 @@ import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
 export interface DelegatedTurnOptions extends DelegatedPermissions {
+  onPhase?: (phase: AgyTimingPhase) => void
   images?: LocalAgentImageAttachment[]
   onSessionReady?: (sessionId: string, cliVersion?: string) => void
   observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
@@ -1642,7 +1644,10 @@ export class AcpSessionPool extends EventEmitter {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
-          if (stage === 'prompt execution') options.observeToolRequest?.(req.toolCall)
+          if (stage === 'prompt execution') {
+            options.onPhase?.('activity')
+            options.observeToolRequest?.(req.toolCall)
+          }
           return delegatedPermission(req, current, options)
         } catch {
           local.abort()
@@ -1699,6 +1704,7 @@ export class AcpSessionPool extends EventEmitter {
       } else setup = await client.sessionNew(params)
       if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
       sessionId = setup.sessionId
+      options.onPhase?.('ready')
       options.onSessionReady?.(sessionId, launched.initResult.agentInfo?.version)
       // Confirm a safe read-only mode ('default' or 'plan') before any prompt. If the peer started
       // in an auto-approving mode (e.g. 'auto' / 'accept-edits'), explicitly switch back to 'default'
@@ -1757,11 +1763,17 @@ export class AcpSessionPool extends EventEmitter {
           if (text.length + update.content.text.length > 1024 * 1024) local.abort()
           else text += update.content.text
         }
-        if (!signal.aborted) options.onUpdate?.(update)
+        if (!signal.aborted) {
+          if (stage === 'prompt execution' && (update.sessionUpdate === 'agent_message_chunk' ||
+              update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' ||
+              update.sessionUpdate === 'tool_call_update')) options.onPhase?.('activity')
+          options.onUpdate?.(update)
+        }
       })
       stage = 'prompt execution'
       const promptStartedAt = Date.now()
       const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
+      options.onPhase?.('execution')
       const result = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(prompt, options.images) }, timeoutMs)
       const cwd = actualCwd()
       const failure = watcher.check(result)
@@ -1789,6 +1801,7 @@ export class AcpSessionPool extends EventEmitter {
           const recoveryWatcher = createTurnOutcomeWatcher(sessionId, lease.env)
           try {
             validate()
+            options.onPhase?.('recovery')
             const recoveryResult = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(recoveryPrompt) }, recoveryTimeoutMs)
             actualCwd()
             const recoveryFailure = recoveryWatcher.check(recoveryResult)
@@ -1855,6 +1868,7 @@ export class AcpSessionPool extends EventEmitter {
       if (err instanceof AcpRpcError) throw new LocalTurnFailure('upstream', message, policyDenials)
       throw new Error(message)
     } finally {
+      try { options.onPhase?.('teardown') } catch { /* Always release the client and lease. */ }
       stop[Symbol.dispose]()
       client?.dispose()
       await closed

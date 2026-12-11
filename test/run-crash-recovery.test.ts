@@ -1,3 +1,4 @@
+import { runDetailPath } from './run-store-fixture.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -78,7 +79,7 @@ for (const entry of ['ui', 'host']) test(entry + ' recovers in place and checkpo
       assert.ok(req.prompt.includes(text), text);
     assert.equal(tracker.get(id)?.threadId, 'fresh');
     const storagePath = join(h.directory, 'local-agent-runs.json');
-    const persisted = JSON.parse(readFileSync(storagePath, 'utf8')).runs.find(r => r.runId === id);
+    const persisted = JSON.parse(readFileSync(runDetailPath(storagePath, id), 'utf8')).snapshot;
     assert.equal(persisted.threadId, 'fresh');
     assert.equal(persisted.worktree.path, wt.path);
     assert.equal(persisted.continuationMode, 'restarted_with_history');

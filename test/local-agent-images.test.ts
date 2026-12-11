@@ -1,3 +1,4 @@
+import { runDetailPath } from './run-store-fixture.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dataUrlForImage, validateLocalAgentImages, MAX_LOCAL_AGENT_IMAGE_BYTES } from '../src/core/local-agent-runs.ts';
@@ -122,7 +123,7 @@ test('image bytes persist outside index and are served and deleted with the run'
     assert.equal(full.dataBase64, 'YWJj');
     assert.ok(full.localPath && existsSync(full.localPath));
     tracker.flushToDisk();
-    assert.equal(readFileSync(storagePath, 'utf8').includes('YWJj'), false);
+    assert.equal(readFileSync(runDetailPath(storagePath, runId), 'utf8').includes('YWJj'), false);
     const queued = tracker.enqueuePrompt(runId, { prompt: 'next', images: [ref] });
     assert.ok(queued?.images?.[0]);
     assert.equal(queued.images[0].dataBase64, undefined);
@@ -138,9 +139,10 @@ test('image bytes persist outside index and are served and deleted with the run'
     assert.equal(await response.text(), 'abc');
     assert.equal((await fetch('../x')).status, 400);
     assert.equal((await fetch('a'.repeat(32))).status, 404);
-    const index = JSON.parse(readFileSync(storagePath, 'utf8'));
-    index.runs[0].transcript.find((item: { kind: string }) => item.kind === 'user').images.push({ id: '../secret', mimeType: 'image/png', dataBase64: 'YWJj' });
-    writeFileSync(storagePath, JSON.stringify(index));
+    const shard = runDetailPath(storagePath, runId);
+    const detail = JSON.parse(readFileSync(shard, 'utf8'));
+    detail.snapshot.transcript.find((item: { kind: string }) => item.kind === 'user').images.push({ id: '../secret', mimeType: 'image/png', dataBase64: 'YWJj' });
+    writeFileSync(shard, JSON.stringify(detail));
     const sanitized = new LocalAgentRunTracker({ storagePath }).get(runId, true)!.transcript!.find(item => item.kind === 'user');
     assert.ok(sanitized && sanitized.kind === 'user');
     assert.equal(sanitized.images!.length, 1);
@@ -366,4 +368,28 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
   );
   assert.equal(denials.length, 1);
   assert.equal(denials[0]!.tool, 'read_file');
+});
+
+test('failed legacy migration retains queued image bytes until the queue edit commits', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dtr-image-migration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storagePath = join(dir, 'runs.json');
+  const tracker = new LocalAgentRunTracker({ storagePath });
+  const id = tracker.start({ background: true, category: 'debugging', description: 'image', readOnly: true });
+  const queued = tracker.enqueuePrompt(id, { prompt: 'inspect', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
+  tracker.finish(id, { phase: 'completed' });
+  const imagePath = tracker.resolveImages(id, queued.images!)[0]!.localPath!;
+  const legacy = JSON.stringify({ version: 2, runs: [tracker.get(id)], turnIndex: { [id]: [{ turn: 1, status: 'completed' }] } });
+  writeFileSync(storagePath, legacy);
+  rmSync(storagePath + '.runs', { recursive: true });
+  writeFileSync(storagePath + '.runs', 'blocked');
+  const migrating = new LocalAgentRunTracker({ storagePath });
+  migrating.removeQueuedPrompt(id, queued.id);
+  migrating.flushToDisk();
+  assert.equal(readFileSync(storagePath, 'utf8'), legacy);
+  assert.equal(readFileSync(imagePath, 'utf8'), 'abc');
+  rmSync(storagePath + '.runs');
+  migrating.flushToDisk();
+  assert.equal(existsSync(imagePath), false);
+  assert.equal(new LocalAgentRunTracker({ storagePath }).get(id)?.queuedPrompts, undefined);
 });

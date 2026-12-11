@@ -184,6 +184,10 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
   const snapshot = runtime.localAgents.tracker.get(retried.runId)!;
   assert.equal(snapshot.accountId, 'acct-b');
   assert.equal(snapshot.evidence?.accountId, 'acct-b');
+  const attempts = snapshot.evidence?.agyAttemptTimings;
+  assert.equal(attempts?.length, 2);
+  assert.deepEqual(Object.keys(attempts![0]!).sort(), ['startToReadyMs', 'teardownMs', 'totalMs']);
+  assert.ok(attempts![1]!.executionMs !== undefined && attempts![1]!.readyToFirstActivityMs !== undefined);
   assert.match(snapshot.routeSummary!, /account acct-b/);
   assert.ok(snapshot.transcript?.some(item => item.title?.includes('Retrying on acct-b')));
 

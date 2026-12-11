@@ -45,7 +45,8 @@ import {
   type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
-import { LocalAgentTurnHistory, persistenceWarning, writePrivateJson, type LocalAgentTurnResult, type TurnReference } from './local-agent-turn-history.ts';
+import { LocalAgentTurnHistory, persistenceWarning, type LocalAgentTurnResult } from './local-agent-turn-history.ts';
+import { LocalAgentRunStore } from './local-agent-run-store.ts';
 import type { WorktreeMergeOptions, WorktreeMergeResult } from './local-agent-worktree.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 
@@ -75,13 +76,6 @@ interface MutableRunRecord {
   nextSeq: number;
   cancelling?: boolean;
   cancel?: ((reason?: string) => void) | undefined;
-}
-
-interface PersistedRunsEnvelope {
-  version: 1 | 2;
-  savedAt: number;
-  runs: LocalAgentRunSnapshot[];
-  turnIndex?: Record<string, TurnReference[]>;
 }
 
 export interface StartTrackedRunInput {
@@ -216,6 +210,11 @@ export class LocalAgentRunTracker {
   private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private readonly onRunEvicted: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly store?: LocalAgentRunStore;
+  private readonly dirty = new Set<string>();
+  private readonly pendingImagePrunes = new Set<string>();
+  private readonly retryTurns = new Set<string>();
+  private loadFailed = false;
   private indexWarning: string | undefined;
 
   constructor(options?: LocalAgentTrackerOptions) {
@@ -223,6 +222,7 @@ export class LocalAgentRunTracker {
     this.onRunEvicted = options?.onRunEvicted;
     if (options?.storagePath) {
       this.storagePath = options.storagePath;
+      this.store = new LocalAgentRunStore(options.storagePath);
       this.loadFromDisk();
     }
   }
@@ -303,7 +303,10 @@ export class LocalAgentRunTracker {
       released = true;
       for (const id of ids) { const count = pins.get(id) ?? 0; if (count <= 1) pins.delete(id); else pins.set(id, count - 1); }
       if (!pins.size) this.imagePins.delete(runId);
-      this.pruneImages(runId);
+      if (this.dirty.has(runId) || this.pendingImagePrunes.has(runId)) {
+        this.pendingImagePrunes.add(runId);
+        this.schedulePersist(runId, true);
+      } else this.pruneImages(runId);
     };
   }
 
@@ -350,8 +353,9 @@ export class LocalAgentRunTracker {
     }
   }
 
-  private schedulePersist(immediate = false): void {
-    if (!this.storagePath) return;
+  private schedulePersist(runId: string, immediate = false): void {
+    if (!this.store) return;
+    this.dirty.add(runId);
     if (immediate) {
       this.flushToDisk();
       return;
@@ -365,20 +369,35 @@ export class LocalAgentRunTracker {
   }
 
   flushToDisk(): void {
-    if (!this.storagePath) return;
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+    if (!this.store || this.loadFailed) return;
+    for (const id of this.retryTurns) {
+      const history = this.records.get(id)?.history;
+      if (history?.retryPendingWrites()) this.dirty.add(id);
+      if (!history?.hasPendingWrites()) this.retryTurns.delete(id);
+    }
+    if (!this.dirty.size) return;
     try {
-      const runs = [...this.records.values()].map(rec => cloneSnapshot(rec, true));
-      const payload: PersistedRunsEnvelope = {
-        version: 2,
-        savedAt: Date.now(),
-        runs,
-        turnIndex: Object.fromEntries([...this.records].map(([id, rec]) => [id, rec.history.index()])),
-      };
-      writePrivateJson(this.storagePath, payload);
+      this.store.commit(this.dirty, id => {
+        const rec = this.records.get(id);
+        if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
+        return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
+      });
+      for (const id of this.dirty) {
+        const rec = this.records.get(id);
+        const pruneImages = this.pendingImagePrunes.delete(id);
+        if (rec) {
+          rec.history.discardExpired();
+          if (pruneImages) this.pruneImages(id);
+        } else {
+          new LocalAgentTurnHistory(id, this.storagePath).discard();
+          try { this.deleteImages(id); } catch { /* Cleanup is best effort. */ }
+        }
+      }
+      this.dirty.clear();
       this.indexWarning = undefined;
     } catch (err) {
       const warning = persistenceWarning('Could not persist the run index', err);
@@ -388,14 +407,11 @@ export class LocalAgentRunTracker {
   }
 
   private loadFromDisk(): void {
-    if (!this.storagePath || !existsSync(this.storagePath)) return;
+    if (!this.store) return;
     try {
-      const raw = readFileSync(this.storagePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedRunsEnvelope>;
-      if (!parsed || !Array.isArray(parsed.runs)) return;
+      const parsed = this.store.load();
       const now = Date.now();
-      let reconciledAny = false;
-      for (const item of parsed.runs) {
+      for (const { snapshot: item, turnIndex } of parsed.runs) {
         if (!item || typeof item !== 'object' || typeof item.runId !== 'string' || !item.runId) continue;
         if (item.turns !== undefined && (!Number.isSafeInteger(item.turns) || item.turns < 1)) continue;
         const cleanRefs = (images: LocalAgentImageAttachment[] | undefined) => (Array.isArray(images) ? images.map(validateLocalAgentImageRef).filter((image): image is LocalAgentImageAttachment => !!image) : []);
@@ -406,10 +422,9 @@ export class LocalAgentRunTracker {
           ? item.events.map(e => ({ ...e }))
           : [];
         const wasLive = isLocalAgentRunLive(item.phase);
-        const history = new LocalAgentTurnHistory(item.runId, this.storagePath,
-          parsed.version === 2 ? parsed.turnIndex?.[item.runId] : undefined);
+        const history = new LocalAgentTurnHistory(item.runId, this.storagePath, turnIndex);
         const cancelled = wasLive && item.cancelRequested === true;
-        const archived = wasLive && parsed.version === 2 ? history.recoverCommitted(item.turns ?? 1) : undefined;
+        const archived = wasLive && parsed.version !== 1 ? history.recoverCommitted(item.turns ?? 1) : undefined;
         const committed = cancelled && !(archived?.status === 'killed' && archived.receipt?.source === 'host_cancel')
           ? undefined : archived;
         const phase = committed?.status ?? (wasLive ? 'killed' : item.phase);
@@ -420,7 +435,6 @@ export class LocalAgentRunTracker {
             acceptance: item.requireTaskReport ? 'incomplete' : 'not_requested', sideEffects: 'unknown' }
           : item.receipt;
         if (wasLive) {
-          reconciledAny = true;
           if (!committed) history.save({
             runId: item.runId, turn: item.turns ?? 1, status: 'killed', error: restartDetail,
             ...(item.turnCallId ? { callId: item.turnCallId } : {}), ...(receipt ? { receipt } : {}),
@@ -467,6 +481,7 @@ export class LocalAgentRunTracker {
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
+        if (wasLive || parsed.version !== 3) this.dirty.add(item.runId);
         this.records.set(item.runId, {
           snapshot,
           history,
@@ -479,10 +494,13 @@ export class LocalAgentRunTracker {
         });
       }
       this.prune();
-      if (reconciledAny) {
-        this.flushToDisk();
-      }
-    } catch (err) { console.warn(persistenceWarning('Could not load the run index', err)); }
+      this.flushToDisk();
+    } catch (err) {
+      // Never replace an unreadable index with a partial migration.
+      this.loadFailed = true;
+      this.indexWarning = persistenceWarning('Could not load the run index', err);
+      console.warn(this.indexWarning);
+    }
   }
 
   start(input: StartTrackedRunInput): string {
@@ -561,11 +579,14 @@ export class LocalAgentRunTracker {
       ...(clippedPrompt !== undefined ? { prompt: clippedPrompt } : {}),
       nextSeq: 2,
     });
+    if (this.store) this.dirty.add(runId);
     if (previousOwner && previousSnapshot) {
+      if (this.store) this.dirty.add(previousSnapshot.runId);
       this.flushToDisk();
       if (this.indexWarning) {
         this.records.delete(runId);
         previousOwner.snapshot = previousSnapshot;
+        try { this.deleteImages(runId); } catch { /* Preserve the commit error. */ }
         throw new Error(this.indexWarning);
       }
       this.emitChange({ type: 'upsert', runId: previousSnapshot.runId,
@@ -577,7 +598,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(snapshot.sessionId ? { sessionId: snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(true);
+    this.flushToDisk();
     return runId;
   }
 
@@ -590,7 +611,7 @@ export class LocalAgentRunTracker {
     const last = rec.transcript.findLast(item => item.kind === 'user' && item.turn === turn);
     if (last?.kind === 'user' && last.id === `user-turn-${turn}` && last.text.trim()) {
       rec.latestDeliveredCorrection = last.text;
-      this.schedulePersist();
+      this.schedulePersist(runId);
     }
   }
 
@@ -670,7 +691,7 @@ export class LocalAgentRunTracker {
     });
     if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
       rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
-      this.pruneImages(runId);
+      if (this.store) this.pendingImagePrunes.add(runId);
     }
     this.appendEvent(runId, 'phase', `Follow-up prompt (turn ${nextTurn})`);
     this.emitChange({
@@ -678,7 +699,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
     return { turn: nextTurn, snapshot: cloneSnapshot(rec, true) };
   }
 
@@ -693,6 +714,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
+    this.schedulePersist(runId);
   }
 
   updateMeta(
@@ -718,7 +740,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     });
-    this.schedulePersist(Boolean(patch.worktree || identityChanged || accountChanged));
+    this.schedulePersist(runId, Boolean(patch.worktree || identityChanged || accountChanged));
   }
 
   updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
@@ -732,7 +754,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
     return cloneSnapshot(rec, true);
   }
 
@@ -764,7 +786,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
   }
 
   upsertTranscript(runId: string, item: LocalAgentTranscriptItem): void {
@@ -810,7 +832,7 @@ export class LocalAgentRunTracker {
       rec.transcript.push(normalizedItem);
       if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
         rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
-        this.pruneImages(runId);
+        if (this.store) this.pendingImagePrunes.add(runId);
       }
     }
     rec.snapshot.updatedAt = Date.now();
@@ -819,7 +841,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     });
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
   }
 
   appendEvent(runId: string, kind: LocalAgentRunEventKind, summary: string, detail?: string): void {
@@ -854,6 +876,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     });
+    this.schedulePersist(runId);
   }
 
   finish(
@@ -959,7 +982,7 @@ export class LocalAgentRunTracker {
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     });
     this.prune(runId); // All other runs may still be live: do not expire the result we just returned.
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
     this.emitChange({
       type: 'upsert',
       runId,
@@ -1016,7 +1039,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
     return { ...entry };
   }
 
@@ -1032,13 +1055,13 @@ export class LocalAgentRunTracker {
       delete rec.snapshot.queuePaused;
     }
     rec.snapshot.updatedAt = Date.now();
-    this.pruneImages(runId);
+    if (this.store) this.pendingImagePrunes.add(runId);
     this.emitChange({
       type: 'upsert',
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
     return true;
   }
 
@@ -1047,14 +1070,14 @@ export class LocalAgentRunTracker {
     if (!rec) return;
     delete rec.snapshot.queuedPrompts;
     delete rec.snapshot.queuePaused;
-    this.pruneImages(runId);
+    if (this.store) this.pendingImagePrunes.add(runId);
     rec.snapshot.updatedAt = Date.now();
     this.emitChange({
       type: 'upsert',
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
   }
 
   shiftQueuedPrompt(runId: string): LocalAgentQueuedPrompt | undefined {
@@ -1073,7 +1096,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
     return head ? { ...head } : undefined;
   }
 
@@ -1091,7 +1114,7 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    this.schedulePersist(false);
+    this.schedulePersist(runId);
   }
 
   private withIndexWarning(result: LocalAgentTurnResult): LocalAgentTurnResult {
@@ -1109,7 +1132,7 @@ export class LocalAgentRunTracker {
     if (rec.cancelling) return 'requested';
     rec.cancelling = true;
     rec.snapshot.cancelRequested = true;
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
     const now = Date.now();
     this.appendEvent(runId, 'phase', `Stopping (${reason})`);
     this.upsertTranscript(runId, {
@@ -1143,10 +1166,8 @@ export class LocalAgentRunTracker {
     const timer = this.pendingNotifyTimers.get(runId);
     if (timer) clearTimeout(timer);
     this.pendingNotifyTimers.delete(runId);
-    rec.history.discard();
-    try { this.deleteImages(runId); } catch { /* Cleanup must not block deletion. */ }
     this.emitChange({ type: 'delete', runId, ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}) }, true);
-    this.schedulePersist(true);
+    this.schedulePersist(runId, true);
     return true;
   }
 
@@ -1176,8 +1197,7 @@ export class LocalAgentRunTracker {
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
       this.records.delete(oldest.snapshot.runId);
-      oldest.history.discard();
-      try { this.deleteImages(oldest.snapshot.runId); } catch { /* Cleanup must not block eviction callbacks. */ }
+      if (this.store) this.dirty.add(oldest.snapshot.runId);
       this.emitChange({
         type: 'delete',
         runId: oldest.snapshot.runId,

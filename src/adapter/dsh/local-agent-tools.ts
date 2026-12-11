@@ -40,7 +40,9 @@ import {
 import {
   DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   DELEGATED_APPROVAL_POLICIES,
+  createAgyAttemptTimer, type AgyAttemptTiming,
   isDelegatedApprovalPolicy,
+  missingManifestCapability,
   chooseAccount,
   type LocalAgentSelectionMode,
   routeSummary,
@@ -511,10 +513,11 @@ export class LocalAgentTools {
     status: LocalAgentStatus, chosen: Parameters<typeof routeSummary>[0], mode: LocalAgentSelectionMode,
     pinned: boolean, route: { accountId?: string; routeSummary: string }, request: LocalAgentExecutionRequest) {
     const triedAccounts = new Set<string>();
+    const attempts: AgyAttemptTiming[] = [];
     for (;;) {
       request.signal.throwIfAborted();
       try {
-        return await this.runTurn(runId, worktree, { ...request, ...route });
+        return await this.runTurn(runId, worktree, { ...request, ...route }, false, attempts);
       } catch (err) {
         if (!(err instanceof UnsupportedModelError) || err.stage !== 'account-specific model selection'
           || request.signal.aborted || request.resumeThreadId || pinned || err.accountId !== route.accountId) throw err;
@@ -535,7 +538,8 @@ export class LocalAgentTools {
     }
   }
 
-  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest, coldRecovery = false) {
+  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest, coldRecovery = false,
+    attempts: AgyAttemptTiming[] = []) {
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
@@ -552,8 +556,10 @@ export class LocalAgentTools {
     const turn = request.turnIndex ?? 1;
     let collecting = true;
     let promptConfirmed = false;
+    const timer = request.agent === 'agy' && request.accountId ? createAgyAttemptTimer() : undefined;
     try {
       const execution = await this.runner({ ...request, approvalPolicy, inWorktree: worktree?.status === 'active',
+        ...(timer ? { onAgyPhase: timer.mark } : {}),
         onEvent: event => {
           if (!collecting || request.signal.aborted || !this.tracker.isLiveTurn(runId, turn)) return;
           if (turn > 1 && !promptConfirmed && (event.promptAccepted || event.kind === 'message' ||
@@ -577,6 +583,10 @@ export class LocalAgentTools {
       return { ...execution, continuationMode: evidence.continuationMode, evidence };
     } finally {
       collecting = false;
+      if (timer) {
+        attempts.push(timer.finish());
+        evidence.agyAttemptTimings = [...attempts];
+      }
       if (worktree?.status === 'active') {
         try {
           if (request.agent === 'agy') await verifyManagedWorktree(worktree);
@@ -1000,6 +1010,11 @@ export class LocalAgentTools {
       try {
         this.driver.checkAdmission(owner, runId);
         foreground?.throwIfAborted();
+        const worktree = run.worktree && (run.worktree.status === 'active' || isEmptyCleanedWorktree(run.worktree));
+        const writable = !run.worktree && !run.readOnly && run.evidence?.writeBoundary !== 'worktree';
+        const boundary = worktree ? 'worktree' : writable ? 'workspace-write' : 'read-only';
+        const approval = options?.approvalPolicy ?? run.evidence?.approvalPolicy;
+        if (run.agent === 'agy') this.checkRequiredOperations(run.agent, boundary, approval, options?.constraints, owner);
         if (options?.images?.length) {
           const routing = this.access.config();
           const cfg = effectiveLocalAgentsConfig(routing.localAgents);
@@ -1010,18 +1025,16 @@ export class LocalAgentTools {
             ...(routing.effortProfile ? { effortProfile: routing.effortProfile } : {}),
             agent: run.agent, category: run.category, requestedModel: options.model ?? run.model,
             ...(run.accountId ? { accountId: run.accountId } : {}),
+            ...(run.agent === 'agy' && {
+              ...this.operationManifests(options.constraints),
+              writeBoundary: boundary,
+              ...(approval && { approvalPolicy: approval }),
+            }),
             constraints: { ...options.constraints, requiresImage: true, requiresResume: Boolean(run.threadId) },
             scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: true, minContextTokens: 0 },
           });
         }
-        if (run.agent && requiredOperations(options?.constraints).length) {
-          const writable = run.worktree
-            ? run.worktree.status === 'active' || isEmptyCleanedWorktree(run.worktree)
-            : !run.readOnly && run.evidence?.writeBoundary !== 'worktree';
-          const missing = unavailableOperations(run.agent, this.adapterRegistry.get(run.agent).manifest.workspaceOperations, !writable,
-            (options?.approvalPolicy ?? run.evidence?.approvalPolicy) === 'file-only', options?.constraints);
-          if (missing) throw new PreparationRefused(missing);
-        }
+        if (run.agent && run.agent !== 'agy') this.checkRequiredOperations(run.agent, boundary, approval, options?.constraints);
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
           const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
           if (run.agent && cfg.agents[run.agent]?.enabled === false)
@@ -1449,7 +1462,25 @@ export class LocalAgentTools {
     return { manifests: Object.fromEntries(this.adapterRegistry.ids().map(id => [id, this.adapterRegistry.get(id).manifest])) };
   }
 
-  private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, fromWorkbench: boolean) {
+  private checkRequiredOperations(agent: LocalAgentId, boundary: LocalAgentWritePolicy, approval: DelegatedApprovalPolicy | undefined,
+    constraints: TaskConstraints | undefined, owner?: Agent) {
+    const hasOperations = requiredOperations(constraints).length > 0;
+    const explicitCapability = constraints?.requiresStrictReadOnly || constraints?.requiresResume ||
+      constraints?.requiresMcpBridge || constraints?.requiresWorktree || constraints?.writeMode === 'worktree';
+    if (!hasOperations && !(agent === 'agy' && explicitCapability)) return;
+    const manifest = this.adapterRegistry.get(agent).manifest;
+    const missing = unavailableOperations(agent, manifest.workspaceOperations, boundary === 'read-only', approval === 'file-only', constraints);
+    if (missing) throw new PreparationRefused(missing);
+    if (agent !== 'agy') return;
+    checkWriteBoundary(constraints, boundary);
+    if (constraints?.requiresWorktree && boundary !== 'worktree') throw new PreparationRefused('Task requires an isolated worktree.');
+    const capability = missingManifestCapability(manifest, { ...constraints, writeMode: boundary });
+    if (capability) throw new PreparationRefused(`AGY cannot provide ${capability} for this turn.`);
+    if (boundary !== 'read-only' && owner && this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
+      throw new PreparationRefused('Delegated workspace is outside the parent write policy');
+  }
+
+  private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, owner?: Agent) {
     const routing = this.access.config();
     const registry = resolveActiveRegistry(routing);
     const cat = registry.byId.get(args.category ?? (registry.byId.has('deep') ? 'deep' : registry.entries[0]?.id ?? ''));
@@ -1477,12 +1508,14 @@ export class LocalAgentTools {
     const writeBoundary: LocalAgentWritePolicy = requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only';
     const constraints: TaskConstraints = { ...args.constraints, ...workspaceRequirements(args),
       ...(args.writeMode ? { writeMode: args.writeMode } : {}),
+      ...(args.requiresWorktree ? { requiresWorktree: true } : {}),
       ...(args.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
       ...(args.requiresResume ? { requiresResume: true } : {}),
       ...(args.requiresImage ? { requiresImage: true } : {}),
       ...(args.requiresMcpBridge ? { requiresMcpBridge: true } : {}),
     };
     checkWriteBoundary(constraints, writeBoundary);
+    if (requestedAgent === 'agy') this.checkRequiredOperations('agy', writeBoundary, approvalPolicy, constraints, owner);
     if (constraints.requiresMcpBridge && !effectiveHostCapabilitiesConfig(localCfg.hostCapabilities).enabled)
       throw new PreparationRefused('Required MCP bridge is disabled in settings.');
     const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none', image: Boolean(args.requiresImage || args.constraints?.requiresImage) });
@@ -1531,7 +1564,7 @@ export class LocalAgentTools {
 
   async previewRoute(args: LocalAgentPreviewRequest, signal = this.lifetime.signal) {
     try {
-      const route = this.prepareRoute(args, true);
+      const route = this.prepareRoute(args);
       const { selection } = await route.prepare(AbortSignal.any([signal, this.lifetime.signal]));
       const manifest = this.adapterRegistry.get(selection.agent).manifest;
       const result: LocalAgentPreviewSelection = { ...selection,
@@ -1574,7 +1607,7 @@ export class LocalAgentTools {
   private async startPreparedTurn(args: LocalAgentStartRequest & { constraints?: TaskConstraints; fast?: boolean },
     caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal) {
     const { cat, routing, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, requestedAgent, requestedModel,
-      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args.images?.length ? { ...args, requiresImage: true } : args, !callId);
+      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args.images?.length ? { ...args, requiresImage: true } : args, caller);
     const prompt = args.prompt;
     const images = validateLocalAgentImages(args.images ?? []);
     const description = args.description ?? (prompt.trim().slice(0, 200) || 'Image');
@@ -1727,11 +1760,7 @@ export class LocalAgentTools {
         }
       }
 
-      if (requiredOperations(constraints).length) {
-        const missing = unavailableOperations(finalAgent, this.adapterRegistry.get(finalAgent).manifest.workspaceOperations,
-          !effectiveAllowWrite, approvalPolicy === 'file-only', constraints);
-        if (missing) throw new PreparationRefused(missing);
-      }
+      this.checkRequiredOperations(finalAgent, useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only', approvalPolicy, constraints);
 
       const boundaryLine = useWorktree
         ? WORKTREE_BOUNDARY
