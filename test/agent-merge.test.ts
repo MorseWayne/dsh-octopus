@@ -240,7 +240,7 @@ for (const mode of ['reject', 'vague', 'stale-hash', 'ungrounded', 'changed', 'd
     const before = f.git(f.repo, 'rev-parse', 'HEAD');
     f.finish(id);
     const result = await f.post(id);
-    if (mode === 'dirty-target' || mode === 'failed-tool' || mode === 'wrong-branch') {
+    if (mode === 'dirty-target' || mode === 'failed-tool' || mode === 'wrong-branch' || mode === 'model') {
       assert.equal(result.result.status, 'merged', JSON.stringify(result));
       assert.equal(f.git(f.repo, 'rev-parse', 'main'), result.result.commit);
       if (mode === 'dirty-target') {

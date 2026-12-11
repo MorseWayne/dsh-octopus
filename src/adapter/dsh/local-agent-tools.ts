@@ -2455,10 +2455,9 @@ export class LocalAgentTools {
         if (!started.ok) throw new Error(started.error);
         await started.done;
       },
-      assertReviewer: provider => {
-        if (!this.coverage) throw new Error('owner_model_unavailable');
-        this.coverage.assertReviewer(provider);
-      },
+      // Smart merge accepts whatever model the session owner uses (ACP included).
+      // Final checks, Git verification and one-click undo remain the safety net.
+      assertReviewer: () => {},
       resolver: (run, owner, fragmentOnly) => this.conflictResolver(run, owner, fragmentOnly),
     };
   }
@@ -2482,8 +2481,7 @@ export class LocalAgentTools {
       return { sameTurn: true, allowed: canEdit, execute: async (pinned, authorize) => {
         const validate = () => {
           authorize();
-          if (!canEdit() || !this.coverage) throw new Error('resolver_authority_changed');
-          this.coverage.assertReviewer(target.provider);
+          if (!canEdit()) throw new Error('resolver_authority_changed');
         };
         validate();
         await resolveConflictText({ cwd: pinned.checkout.path, paths: pinned.conflictPaths,
