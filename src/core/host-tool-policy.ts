@@ -1,4 +1,4 @@
-export const LOCAL_AGENT_HOST_TOOLS_PATH = 'api/team-router/local-agents/host-tools';
+export const LOCAL_AGENT_HOST_TOOLS_PATH = 'api/octopus/host-tools';
 export const MNEMON_READ_ONLY_TOOLS = Object.freeze([
   'mnemon_recall', 'mnemon_related', 'mnemon_document_search', 'mnemon_memory_bodies', 'mnemon_status',
 ] as const);
@@ -68,7 +68,7 @@ export function effectiveHostCapabilitiesConfig(cfg?: LocalAgentHostCapabilities
 
 const blockedTools = new Set<string>([
   'subagent', 'smart_subagent', 'reviewed_subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message',
-  'list_subagent_models', 'team_route_delegate', 'team_route_status', 'team_route_cancel', 'local_agent_delegate',
+  'list_subagent_models', 'octopus_delegate', 'octopus_status', 'octopus_cancel', 'local_agent_delegate',
   'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'workflow', 'ask_user_question', 'agy_acp_tool',
   'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
   'exit_plan_mode', 'team_task_create', 'team_task_update',

@@ -215,7 +215,7 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
   return withRootWait(lines.join('\n'), session, Boolean(localFirst));
 }
 
-export const REMINDER_SOURCE = 'team-router:reminder';
+export const REMINDER_SOURCE = 'octopus:reminder';
 export const REMINDER_REFRESH_TURNS = 4;
 export const SMART_REMINDER_REFRESH_TURNS = 4;
 export interface VisibleReminderMessage { readonly role: string; readonly sourceKind: string; readonly text?: string }
@@ -265,7 +265,7 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
     if (!proactive.length) return '';
     const onDemand = plan.entries.filter(({ entry }) => !entry.proactive);
     const lines = [
-      `[team-router: local-first/${delegationMode}] ${proactiveInstruction(delegationMode, true)}`,
+      `[octopus: local-first/${delegationMode}] ${proactiveInstruction(delegationMode, true)}`,
       localFirstLine(localFirst, 'host `subagent`'),
       WAIT_REMINDER_LOCAL,
       `Proactive categories: ${proactive.map(({ entry }) => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(({ entry }) => entry.id).join(', ')})` : ''}.`,
@@ -283,7 +283,7 @@ export function buildNativeSubagentReminder(config: RoutingConfig, session: Sess
   }
   if (!groups.length) return '';
   return [
-    `[team-router: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
+    `[octopus: ${delegationMode}] ${proactiveInstruction(delegationMode)}`,
     OWNER, NEW_NATIVE, PHASE_RELAY, RECEIPT, HANDOFF, WAIT_REMINDER, ...scoutHint(groups),
     `provider,model,reasoning_effort; omit missing effort. ${CATEGORY_METADATA_BOUNDARY}`,
     ...groups.flatMap(({ route, entries }) => [
@@ -363,14 +363,14 @@ export function buildSmartSubagentReminder(config: RoutingConfig, local?: LocalA
   if (!proactive.length) return '';
   if (localFirst) {
     return [
-      `[team-router: local-first/${delegationMode}] ${smartProactiveInstruction(delegationMode, true)}`,
+      `[octopus: local-first/${delegationMode}] ${smartProactiveInstruction(delegationMode, true)}`,
       `${localFirstLine(localFirst, '`smart_subagent`')} Never fall back to raw \`subagent\`.`,
       WAIT_REMINDER_LOCAL,
       `Proactive categories: ${proactive.map(entry => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(entry => entry.id).join(', ')})` : ''}.`,
     ].join('\n');
   }
   return [
-    `[team-router: smart/${delegationMode}] ${smartProactiveInstruction(delegationMode, false)}`,
+    `[octopus: smart/${delegationMode}] ${smartProactiveInstruction(delegationMode, false)}`,
     'Reuse fit existing agents via `send_message` instead of spawning duplicates. Do not fall back to raw `subagent` if `smart_subagent` fails.',
     WAIT_REMINDER,
     `Proactive categories: ${proactive.map(entry => entry.id).join(', ')}${onDemand.length ? ` (on-demand only: ${onDemand.map(entry => entry.id).join(', ')})` : ''}.`,
@@ -383,7 +383,7 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
   if (!plan.explicitRoutes.length) {
     if (!plan.entries.some(e => e.mode === 'unauthorized')) return withRootWait('', session);
     const inherit = plan.entries.some(e => e.mode === 'inherit')
-      ? ' For new assignments, check `team_route_status` for an active inherit category and delegate it with `team_route_delegate`.' : '';
+      ? ' For new assignments, check `octopus_status` for an active inherit category and delegate it with `octopus_delegate`.' : '';
     const diagnostic = `${NO_AUTHORIZED_ROUTES}${inherit} ${LIVE_GRANT_HINT}`;
     return inherit ? withRootWait(diagnostic, session) : diagnostic;
   }
@@ -393,7 +393,7 @@ export function buildTeamFallbackGuidance(config: RoutingConfig, session?: Sessi
   return withRootWait([
     ...(mode !== 'passive' && groups.length ? [proactiveInstruction(mode)] : []),
     OWNER, NEW_NATIVE, PHASE_RELAY,
-    'For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection. See `team_route_status` for active categories.',
+    'For those new assignments, Team Leads use `octopus_delegate` if host `subagent` lacks model selection. See `octopus_status` for active categories.',
     BRIEF, HANDOFF, RECEIPT,
     `Active authorized explicit categories: ${categories.join(', ')}.`, ...scoutHint(groups),
   ].join('\n'), session);

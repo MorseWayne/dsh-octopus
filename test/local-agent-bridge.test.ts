@@ -60,7 +60,7 @@ test('loopback requires its bearer and validates MCP envelopes and size', async 
   assert.equal((await h.post('{}', { Authorization: 'Bearer ' + 'z'.repeat(64) })).status, 401);
   const initialized = (await h.rpc('initialize', { protocolVersion: '2025-03-26' })).result;
   assert.equal(initialized.protocolVersion, '2025-03-26');
-  assert.equal(initialized.serverInfo.name, 'dsh_team_router');
+  assert.equal(initialized.serverInfo.name, 'dsh_octopus');
   assert.deepEqual(initialized.capabilities.tools, {});
   const notification = await h.post(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
   assert.equal(notification.status, 202);
@@ -94,7 +94,7 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
 test('hard blocks apply to discovery and every dispatch path even when explicitly whitelisted', async t => {
   const denied = ('mnemon_runtime_memory mnemon_remember mnemon_document_create mnemon_document_manage mnemon_memory_body_create ' +
     'mnemon_memory_body_update mnemon_memory_body_merge mnemon_link mnemon_forget mnemon_view_action mnemon_subagent_result ' +
-    'subagent smart_subagent reviewed_subagent subagent_fork local_agent_delegate team_route_delegate ask_user_question ' +
+    'subagent smart_subagent reviewed_subagent subagent_fork local_agent_delegate octopus_delegate ask_user_question ' +
     'run_code job_future terminal_spawn user_terminal_input ops_replace read apply_patch').split(' ');
   const h = await fixture(t, {
     listTools: () => ['lookup', ...denied].map(name => tool(name)),
@@ -163,7 +163,7 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
   assert.equal(bridge.toCodexThreadConfig().serverName, bridge.serverName);
   const { serverName, config } = bridge.toCodexThreadConfig(new Set([bridge.serverName]));
   const token = http.headers[0]!.value.slice(7);
-  assert.equal(serverName, 'dsh_team_router_' + token.slice(0, 6));
+  assert.equal(serverName, 'dsh_octopus_' + token.slice(0, 6));
   const prefix = 'mcp_servers.' + serverName;
   const actualArgs = config[prefix + '.args'] as string[];
   assert.ok(
@@ -174,7 +174,7 @@ test('agent-scoped discovery, host execution without log, scoped skills and Code
     ),
   );
   assert.equal(config[prefix + '.command'], process.execPath);
-  assert.deepEqual(config[prefix + '.env'], { DSH_TEAM_ROUTER_MCP_URL: http.url, DSH_TEAM_ROUTER_MCP_TOKEN: token });
+  assert.deepEqual(config[prefix + '.env'], { DSH_OCTOPUS_MCP_URL: http.url, DSH_OCTOPUS_MCP_TOKEN: token });
   const prompt = bridge.buildCapabilityPromptSupplement();
   assert.ok(prompt.includes(serverName));
   assert.match(prompt, /- analyze — Inspect query plans/);

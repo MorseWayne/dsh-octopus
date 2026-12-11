@@ -82,7 +82,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   const host = (name: string) => req(`@deepseek-ai/${name}`);
   const ctx: InstalledContext = new (host('cordis').Context)();
   const transport = new ScriptedAutoTransport();
-  const directory = await mkdtemp(join(tmpdir(), 'dsh-team-router-native-auto-'));
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-octopus-native-auto-'));
   const fibers: Fiber[] = [];
   let lead: AgentHandle | undefined;
   t.after(async () => {
@@ -95,7 +95,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
       for (const fiber of fibers.reverse()) await fiber.dispose();
       await ctx.fiber.dispose();
     } finally {
-      assert.ok(directory.startsWith(join(tmpdir(), 'dsh-team-router-native-auto-')));
+      assert.ok(directory.startsWith(join(tmpdir(), 'dsh-octopus-native-auto-')));
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -169,7 +169,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   const root = lead.agent;
   assert.equal(ctx.agentTeams.isEnabled(root), team);
   assert.equal(alpha4Coverage(ctx).auditedRoot?.(root)?.kind, 'native');
-  const targetName = team ? 'team_route_delegate' : 'subagent';
+  const targetName = team ? 'octopus_delegate' : 'subagent';
   const run = async (name: string, taskId?: string) => {
     const args = { category: route.category, workload: 'general', depth: 'routine',
       name, ...(taskId === undefined ? {prompt: childBrief, description: 'Verify fixture'} : {taskId}) };
@@ -186,7 +186,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
     const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === callId);
     assert.ok(result?.type === 'tool/result', 'The AgentLoop must publish the wrapper result');
     const requests = transport.requests.slice(requestStart);
-    assert.deepEqual(requests.filter(request => request.purpose === 'team-router-review'), []);
+    assert.deepEqual(requests.filter(request => request.purpose === 'octopus-review'), []);
     return { args, callId, events, requests, message: result.data.message };
   };
 
@@ -251,7 +251,7 @@ function assertAutoReviews(run: Run, targetName: string, id: string, nestedArgs:
     const schema = request.messages.slice(1).map((_, i) => JSON.parse(textMessage(request, i + 1)))
       .find(entry => entry.kind === 'tool-schema' && entry.name === pending.name && entry.mode === pending.mode);
     assert.equal(typeof schema?.parameters?.properties?.prompt, 'object', `Auto Review must receive the real ${pending.name} schema`);
-    if (pending.name === SMART_TOOL || pending.name === 'team_route_delegate') {
+    if (pending.name === SMART_TOOL || pending.name === 'octopus_delegate') {
       assert.deepEqual([...schema.parameters.required].sort(), pending.name === SMART_TOOL ? ['category','depth','workload'] : ['category']);
     }
   }
@@ -311,7 +311,7 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
     assert.ok(result?.type === 'tool/result' && !result.data.message.isError, JSON.stringify(result?.data));
     return result.data.message.content;
   };
-  const [status] = await call('team_route_status', { taskId: task.id });
+  const [status] = await call('octopus_status', { taskId: task.id });
   assert.ok(status?.type === 'text');
   const report = JSON.parse(status.text);
   assert.deepEqual(report.task.currentOwner, { id: completed.id, name: 'verifier' });
@@ -326,7 +326,7 @@ it('installed Team: blocked → ready → claimed → follow-up reaches the orig
     await Promise.all([received.started, follow]);
   } finally { received.release(); }
   assert.equal(new Set(children.map(child => child.id)).size, 1);
-  assert.equal(transport.requests.filter(req => req.purpose === 'team-router-review').length, 0);
+  assert.equal(transport.requests.filter(req => req.purpose === 'octopus-review').length, 0);
 });
 
 it('refuses the installed environment registry even with the local machine selected', hostOnly, async t => {

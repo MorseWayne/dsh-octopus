@@ -6,7 +6,7 @@ import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { createStatusView, fetchLocalAgentStatuses } from '../src/ui/local-agent-status.ts';
-import { NativeHarness } from './helpers.ts';
+import { fixtureAgyAdapter, NativeHarness } from './helpers.ts';
 
 function config() {
   const c = createDefaultLocalAgentsConfig();
@@ -27,7 +27,7 @@ test('status page, forced refresh and dispatch share one probe; aborting one con
   const c = config();
   const gate = Promise.withResolvers<void>();
   let probes = 0;
-  const d = new LocalAgentDiscovery({probeFn:async id => { probes++; await gate.promise; return status(id,'ready'); }});
+  const d = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => { probes++; await gate.promise; return status(id,'ready'); }});
   const cancel = new AbortController();
   const page = d.probeAll(c, {signal:cancel.signal});
   const manual = d.probeAll(c, {forceRefresh:true});
@@ -45,7 +45,7 @@ test('status page, forced refresh and dispatch share one probe; aborting one con
 test('a late old-config completion cannot replace the newer snapshot', async () => {
   const a = config(), b = config(); b.agents.agy.command = 'different';
   const gate = Promise.withResolvers<void>();
-  const d = new LocalAgentDiscovery({probeFn:async (id,c) => {
+  const d = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async (id,c) => {
     if (c === a) await gate.promise;
     return status(id, c === a ? 'timeout' : 'ready');
   }});
@@ -59,7 +59,7 @@ test('a late old-config completion cannot replace the newer snapshot', async () 
 test('panel remount keeps the timestamp and cards; status route does not run a new probe until stale or forced', async () => {
   const c = config(); let probes = 0;
   const gate = Promise.withResolvers<void>();
-  const d = new LocalAgentDiscovery({probeFn:async id => {
+  const d = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => {
     if (++probes > 2) await gate.promise;
     return status(id,'ready');
   }});
@@ -81,7 +81,7 @@ test('panel remount keeps the timestamp and cards; status route does not run a n
 
 test('expired host snapshot is shown during panel refresh, even on a cold mount', async () => {
   const c = config(); const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>(); let probes = 0;
-  const d = new LocalAgentDiscovery({ ttlMs:0, probeFn: async id => {
+  const d = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], ttlMs:0, probeFn: async id => {
     if (++probes > 2) { started.resolve(); await gate.promise; }
     return status(id,'ready');
   }});
@@ -103,7 +103,7 @@ test('actual registered local-first delegate recovers without opening settings a
     cfg.smart = { mode:'best-effort', reviewer:{provider:'offline', model:'review', allowScenarioData:true} };
     cfg.candidatePool = [];
     let outcome: Outcome = 'timeout', runs = 0, probes = 0, fail = false;
-    const discovery = new LocalAgentDiscovery({probeFn:async id => {probes++;return status(id,outcome);}});
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => {probes++;return status(id,outcome);}});
     await discovery.probeAll(cfg.localAgents); // Prior negative observation, still within its five minutes.
     const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir:`${h.directory}/recovery`} as never, {
       localAgentDiscovery:discovery, localAgentRunner:async () => {
@@ -115,8 +115,8 @@ test('actual registered local-first delegate recovers without opening settings a
     try {
       const root = await h.lead('recovery');
       const {sections} = await h.ctx.systemPrompt.assemble({scope:root,agent:root});
-      assert.match(sections.find(s=>s.name==='team-router:local-agents')?.text ?? '', /local-first/);
-      assert.match(sections.find(s=>s.name==='team-router:policy')?.text ?? '', /by default via `smart_subagent`/);
+      assert.match(sections.find(s=>s.name==='octopus:local-agents')?.text ?? '', /local-first/);
+      assert.match(sections.find(s=>s.name==='octopus:policy')?.text ?? '', /by default via `smart_subagent`/);
       assert.equal(probes,2);
       const delegate = (extra = {}) => h.tool(root,'local_agent_delegate',{category:'scout',description:'local test',prompt:'inspect',run_in_background:false,...extra});
       await assert.rejects(delegate(),/readiness unconfirmed.*Do not switch/); assert.equal(runs,0);

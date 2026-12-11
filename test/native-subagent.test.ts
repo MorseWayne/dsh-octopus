@@ -56,7 +56,7 @@ function assertValueFirst(output: string, mode: RoutingBehavior['delegationMode'
 describe('near-field reminder on the committed message surface', () => {
   const human = { role: 'user', sourceKind: 'user' };
   const reply = { role: 'assistant', sourceKind: 'model' };
-  const notice = { role: 'user', sourceKind: 'team-router:reminder', text: 'Routes' };
+  const notice = { role: 'user', sourceKind: 'octopus:reminder', text: 'Routes' };
 
   it('emits on turns 1, 5, 9, 13 and skips every intervening turn', () => {
     assert.equal(REMINDER_REFRESH_TURNS, 4);
@@ -153,12 +153,12 @@ describe('core session routing plans', () => {
     }
     assert.match(buildNativeSubagentGuidance(config, denied), /Omit provider\/model\/reasoning_effort on host `subagent`/);
     const teamAdvice = buildTeamFallbackGuidance(config, denied);
-    assert.match(teamAdvice, /`team_route_status`.*inherit category.*`team_route_delegate`/);
+    assert.match(teamAdvice, /`octopus_status`.*inherit category.*`octopus_delegate`/);
     assert.doesNotMatch(teamAdvice, /subagent|provider\/model/);
     const allExplicit = { ...config, defaultTarget: explicitTarget('private') };
     const noFallback = buildTeamFallbackGuidance(allExplicit, denied);
     assert.match(noFallback, /No explicit specialist route is authorized.*current host settings/);
-    assert.doesNotMatch(noFallback, /private|team_route_delegate|team_route_status|subagent|offline|review|fast|high/);
+    assert.doesNotMatch(noFallback, /private|octopus_delegate|octopus_status|subagent|offline|review|fast|high/);
     for (const session of [denied, outage]) assert.equal(buildNativeSubagentReminder(config, session), '');
     for (const args of [{}, call('review', 'high'), call('other')]) {
       const result = validateNativeSubagentCall(config, args, outage);
@@ -201,7 +201,7 @@ describe('core session routing plans', () => {
         assert.match(output, /Brief handoff: result\/evidence\/gaps; then changes only.*failures\/blockers\/side effects and full requested output/);
         assert.doesNotMatch(output, /delegate .* via .*subagent.*(?:follow-ups|post-approval)/);
       }
-      assert.match(team, /For those new assignments, Team Leads use `team_route_delegate` if host `subagent` lacks model selection/);
+      assert.match(team, /For those new assignments, Team Leads use `octopus_delegate` if host `subagent` lacks model selection/);
     }
   });
 
@@ -246,7 +246,7 @@ describe('core session routing plans', () => {
     assert.match(buildNativeSubagentGuidance(config, distinct), /Specialist-first/);
     assert.match(buildNativeSubagentReminder(config, distinct), /\("offline", "review", "high"\)\nultrabrain: Conclusions/);
     assert.doesNotMatch(buildNativeSubagentReminder(config, distinct), /writing|"fast"|quick|unspecified/);
-    assert.match(buildTeamFallbackGuidance(config, distinct), /team_route_status.*\n[\s\S]*categories: ultrabrain\./);
+    assert.match(buildTeamFallbackGuidance(config, distinct), /octopus_status.*\n[\s\S]*categories: ultrabrain\./);
     assert.equal(buildNativeSubagentReminder(config, { ...distinct, isRoot: false }), '');
     assert.doesNotMatch(buildNativeSubagentGuidance(config, { ...distinct, isRoot: false }), /Specialist-first/);
     assert.match(buildNativeSubagentGuidance(config, { authorizedRoutes: [] }), /No explicit specialist route is authorized/);
@@ -273,9 +273,9 @@ function registerSubagentTool(h: NativeHarness, selectable: boolean, calls: unkn
 }
 async function section(h: NativeHarness, agent: Agent, modelSelection?: ModelSelection): Promise<string | undefined> {
   const assembly = await h.ctx.systemPrompt.assemble({ scope: agent, agent, ...(modelSelection === undefined ? {} : { modelSelection }) });
-  return assembly.sections.find(section => section.name === 'team-router:policy')?.text;
+  return assembly.sections.find(section => section.name === 'octopus:policy')?.text;
 }
-const reminders = (request: GenerateOptions) => request.messages.filter(m => m.source.kind === 'team-router:reminder');
+const reminders = (request: GenerateOptions) => request.messages.filter(m => m.source.kind === 'octopus:reminder');
 async function tool(h: NativeHarness, agent: Agent, args: Record<string, unknown>, id: string) {
   const batch = await h.ctx.tools.execute({ agent, signal: h.signals.signal, calls: [{
     type: 'tool-call', id: ToolCallId(id), name: 'subagent', arguments: JSON.stringify({ prompt: 'work', description: 'work', ...args }),
@@ -435,7 +435,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     t.after(registerSubagentTool(h, true, []));
     const root = await h.lead('solo');
     assert.equal(h.ctx.agentTeams.isEnabled(root), false);
-    assert.equal(h.ctx.tools.get('team_route_delegate', root), undefined);
+    assert.equal(h.ctx.tools.get('octopus_delegate', root), undefined);
     assert.match(await section(h, root) ?? '', /No explicit specialist route is authorized/);
     h.authorize(root);
     assert.match(await section(h, root) ?? '', /\("offline", "fast"\): writing/);
@@ -458,7 +458,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const agents = [root, await h.teammate(root, 'reader', 'Read.'), await h.teammate(root, 'fork-reader', 'Read.', 'fork')];
     const window = async (agent: Agent) => {
       const { sections } = await h.ctx.systemPrompt.assemble({ scope: agent, agent });
-      return sections.find(s => s.name === 'team-router:read-window')?.text;
+      return sections.find(s => s.name === 'octopus:read-window')?.text;
     };
     const enabled = await window(root);
     assert.match(enabled ?? '', /omit `limit` by default; `read` returns up to 2000 lines/);
@@ -480,7 +480,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const calls: unknown[] = [];
     t.after(registerSubagentTool(h, false, calls));
     const root = await h.lead('fallback'); h.authorize(root);
-    assert.match(await section(h, root) ?? '', /team_route_delegate[\s\S]*Active authorized explicit categories: ultrabrain, writing/);
+    assert.match(await section(h, root) ?? '', /octopus_delegate[\s\S]*Active authorized explicit categories: ultrabrain, writing/);
     assert.equal((await tool(h, root, {}, 'fallback')).isError, false);
     assert.equal(calls.length, 1);
     const child = await h.teammate(root, 'child-worker', 'work'); h.authorize(child);
@@ -543,7 +543,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.equal(reminders(after).length, 2);
     assert.equal(after.messages.at(-1), nextNotice);
     const revised = nextNotice.content[0]; assert.ok(revised?.type === 'text');
-    assert.match(revised.text, /^\[team-router: orchestrator\]/);
+    assert.match(revised.text, /^\[octopus: orchestrator\]/);
     assertValueFirst(revised.text, 'orchestrator');
     assertRelayPolicy(revised.text);
     for (const behavior of [{ delegationMode: 'passive' }, { guidance: false, delegationMode: 'orchestrator' }] as const) {
@@ -566,7 +566,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.doesNotMatch(await section(h, root) ?? '', /Orchestrator:/);
     assert.match(await section(h, root, captured) ?? '', /^\* Orchestrator: Delegate substantive work by default[\s\S]*writing \(Documentation and prose\)\*/);
     root.model.select(captured);
-    root.followup(createUserMessage({ content: text('Synthetic context.'), source: { kind: 'team-router:reminder', form: 'instructions' } }));
+    root.followup(createUserMessage({ content: text('Synthetic context.'), source: { kind: 'octopus:reminder', form: 'instructions' } }));
     await h.idle(root, 1);
     assert.equal(reminders(h.requests(root)[0]!).length, 1);
     await h.drive(root, 'First human input.', 2);
@@ -597,7 +597,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     const between = async (before: string, after: string) => {
       const { sections } = await h.ctx.systemPrompt.assemble({ scope: root, agent: root });
       const names = sections.map(s => s.name);
-      const index = names.indexOf('team-router:policy');
+      const index = names.indexOf('octopus:policy');
       assert.ok(names.indexOf(before) < index && index < names.indexOf(after), names.join(', '));
     };
     await between('before-fallback', 'suffix');
@@ -634,7 +634,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.match(inheritGuide, /^Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
     assert.match(inheritGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
     const inheritReminder = buildNativeSubagentReminder(inheritOnly, rootCtx);
-    assert.match(inheritReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(inheritReminder, /^\[octopus: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
     for (const output of [inheritGuide, inheritReminder]) {
       assert.match(output, /one owner, whole task/);
       assert.match(output, /Continue fit owners: local `resume_run_id`, DSH `send_message`/);
@@ -647,7 +647,7 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.match(explicitGuide, /^\* Orchestrator: Delegate substantive work by default via `local_agent_delegate`/);
     assert.match(explicitGuide, /Local-first \(codex, agy; auto-worktree for edits; code-review\/scout stay read-only\)/);
     const explicitReminder = buildNativeSubagentReminder(withExplicit, explicitCtx);
-    assert.match(explicitReminder, /^\[team-router: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
+    assert.match(explicitReminder, /^\[octopus: local-first\/orchestrator\] Delegate substantive work by default via `local_agent_delegate`/);
     assert.match(explicitReminder, /DSH specialist routes/);
   });
 });

@@ -1,5 +1,4 @@
 import { isValidAgentId } from '../../core/agent-adapter.ts';
-import { createLegacyAgyAdapter } from './agy-adapter.ts';
 import { createCodexAdapter } from './codex-adapter.ts';
 import type { AgentAdapter } from './types.ts';
 
@@ -7,7 +6,7 @@ export class AgentAdapterRegistry {
   private readonly listeners = new Set<() => void>();
   private readonly entries = new Map<string, AgentAdapter>();
 
-  constructor(adapters: readonly AgentAdapter[] = [createCodexAdapter(), createLegacyAgyAdapter()]) {
+  constructor(adapters: readonly AgentAdapter[] = [createCodexAdapter()]) {
     for (const adapter of adapters) this.register(adapter);
   }
 

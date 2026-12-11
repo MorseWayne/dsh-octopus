@@ -28,9 +28,7 @@ export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
 /** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
 export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
 
-export const OCTOPUS_STATUS_PATH = 'api/octopus/status';
-export const OCTOPUS_HOST_TOOLS_PATH = 'api/octopus/host-tools';
-export const LOCAL_AGENT_STATUS_PATH = 'api/team-router/local-agents/status';
+export const LOCAL_AGENT_STATUS_PATH = 'api/octopus/status';
 export const LOCAL_AGENT_STATUS_TTL_MS = 5 * 60_000;
 export const LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS = 600;
 export const LOCAL_AGENT_MIN_TIMEOUT_SECONDS = 30;
@@ -1140,7 +1138,7 @@ export function buildLocalAgentsGuidance(
       : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
   const backgroundContract = 'Local runs execute in the background by default (not DSH jobs). Completion and stall notices are reported to this session; use local_agent_result or local_agent_cancel with the runId and turn from the receipt.';
   if (options?.unified) return [
-    `[team-router: local-agents (${list}) · ${config.priority}]`,
+    `[octopus: local-agents (${list}) · ${config.priority}]`,
     'Use smart_subagent for scenario routing. Use local_agent_delegate for an explicitly local task or to resume a local run.',
     writeBoundary, ...agyGuidance, backgroundContract,
   ].join('\n');
@@ -1148,7 +1146,7 @@ export function buildLocalAgentsGuidance(
   if (config.priority === 'local-first') {
     if (options?.compact) {
       return [
-        `[team-router: local-agents (${list}) · local-first]`,
+        `[octopus: local-agents (${list}) · local-first]`,
         writeBoundary,
         ...agyGuidance, backgroundContract,
         preflight,
@@ -1156,7 +1154,7 @@ export function buildLocalAgentsGuidance(
       ].join('\n');
     }
     return [
-      `[team-router: local-agents (${list}) · local-first]`,
+      `[octopus: local-agents (${list}) · local-first]`,
       `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; runs in the background by default, supports \`worktree: true\` for isolated branch edits and \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
       ...agyGuidance, backgroundContract,
       preflight,
@@ -1164,7 +1162,7 @@ export function buildLocalAgentsGuidance(
     ].join('\n');
   }
   return [
-    `[team-router: local-agents (${list}) · dsh-first]`,
+    `[octopus: local-agents (${list}) · dsh-first]`,
     `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names a local agent (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
     'Select the model by scenario, then resolve effort from task difficulty.',
     ...agyGuidance, backgroundContract,

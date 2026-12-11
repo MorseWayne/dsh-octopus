@@ -1,11 +1,11 @@
-// Optional rc.5 CLI launch overlay. Never imported by the team-router plugin or client.
+// Optional rc.5 CLI launch overlay. Never imported by the octopus plugin or client.
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export const name = 'team-router-operator-reviewer-probe';
+export const name = 'octopus-operator-reviewer-probe';
 export const inject = ['loader', 'profileContext', 'llm'];
 const ttl = 10 * 60_000;
 const targets = new Map([

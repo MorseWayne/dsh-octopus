@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { readMetrics } from '../scripts/agy-readonly-metrics.mjs';
-import { agyTranscript } from '../src/adapter/dsh/local-agent-acp.ts';
+import { agyTranscript } from '../src/adapter/dsh/agy-transcript.ts';
 
 test('AGY metrics count native execute frames, not commentary that looks like shell', () => {
   let attempted = false;

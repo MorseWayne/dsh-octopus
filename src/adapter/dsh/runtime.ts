@@ -1,5 +1,6 @@
 import { scenarioGroup, scenarioRule } from '../../core/scenario-routing.ts';
 import { installOctopusCommand } from './octopus-command.ts';
+import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
@@ -46,7 +47,7 @@ import { TeamTasks, boundTaskBrief, teamBriefParameters } from './team-task.ts';
 import { ToolReceipts } from './tool-receipts.ts';
 export { Config } from './config.ts';
 
-export const name = 'team-router';
+export const name = 'octopus';
 export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm'];
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
@@ -81,8 +82,8 @@ function requireActiveCategory(registry: ActiveRegistry, id: unknown): ActiveCat
   if (category) return category;
   const activeIds = registry.entries.map(entry => entry.id);
   throw receiptError('not_started', activeIds.length === 0
-    ? 'No active routing categories. Enable at least one category in Team Router settings first.'
-    : `Requested category is inactive or unknown. Active category IDs: ${activeIds.join(', ')}. Check team_route_status for current routing.`);
+    ? 'No active routing categories. Enable at least one category in Octopus settings first.'
+    : `Requested category is inactive or unknown. Active category IDs: ${activeIds.join(', ')}. Check octopus_status for current routing.`);
 }
 
 const modelTuple = ({ provider, model, reasoningEffort }: AgentOptions) => [provider, model, reasoningEffort];
@@ -126,10 +127,19 @@ export class TeamRouter {
     this.ctx = ctx;
     this.configuration = configuration;
     this.teams = new NativeTeams(ctx);
-    const stateDir = configuration.stateDir === undefined
-      ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'storages', 'team-router')
-      : resolve(configuration.stateDir);
-    this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, configuration.stateDir);
+    const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
+    const usingDefaultStateDir = configuration.stateDir === undefined;
+    const stateDir = usingDefaultStateDir
+      ? join(dshHome, 'storages', 'octopus')
+      : resolve(configuration.stateDir!);
+    if (usingDefaultStateDir) {
+      migrateLegacyOctopusState(dshHome, stateDir, ctx.logger);
+    }
+    this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
+      ...(usingDefaultStateDir
+        ? { prepareDefaultStorageDir: target => { migrateLegacyAgyStorage(join(dshHome, 'agy-acp'), target, ctx.logger); } }
+        : {}),
+    });
     this.store = new ExecutionStore(stateDir);
     this.tasks = new TeamTasks(ctx, this.store);
     const effectiveCoverage = dependencies?.coverage ?? alpha4Coverage(ctx);
@@ -299,7 +309,7 @@ export class TeamRouter {
       this.caller(candidate, leadOnly); return candidate;
     };
     disposers.push(agent.ctx.tools.register(defineTool({
-      name: 'team_route_status', description: 'Inspect a Team task or execution by ID: current board owner is separate from the worker on that attempt. Omit IDs for routing settings, categories and execution history. Does not start tasks.',
+      name: 'octopus_status', description: 'Inspect a Team task or execution by ID: current board owner is separate from the worker on that attempt. Omit IDs for routing settings, categories and execution history. Does not start tasks.',
       parameters: {taskId: {type: 'string', description: 'Native Team board ID, e.g. task-1; reports its latest retained attempt.'},
         executionId: {type: 'string', description: 'Execution ID from a Team dispatch. If both IDs are given, they must match.'}}, output,
       execute: async (args, exec) => {
@@ -332,10 +342,10 @@ export class TeamRouter {
     if (membership.role !== 'lead') return;
     const receipts = new ToolReceipts();
     const delegateTool = defineTool({
-      name: 'team_route_delegate',
-      description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. Use smart_subagent for scenario routing. Use team_route_status for live settings and existing executions.',
+      name: 'octopus_delegate',
+      description: 'Delegate a self-contained task using one active category. Choose by the main deliverable. Use smart_subagent for scenario routing. Use octopus_status for live settings and existing executions.',
       parameters: {
-        category: { type: 'string', required: true, description: 'Active category ID. Read team_route_status for the current active category list.' },
+        category: { type: 'string', required: true, description: 'Active category ID. Read octopus_status for the current active category list.' },
         ...teamBriefParameters,
         name: { type: 'string', description: 'Optional native child name; lowercase words joined by hyphens, not lead.' },
       }, output,
@@ -347,7 +357,7 @@ export class TeamRouter {
         try {
           const agent = caller(exec.agent, true);
           if (!binding && scenarioRule(readRoutingConfig(this.configuration).scenarioRoutes, args.category)) {
-            const routed = await this.reviewed.run(args, exec, 'team_route_delegate');
+            const routed = await this.reviewed.run(args, exec, 'octopus_delegate');
             const executionId = routed.activation.executionId;
             receipts.set(exec, {name:routed.name, ...(typeof executionId === 'string' && {executionId})});
             return 'runId' in routed ? routed : routed.activation;
@@ -366,8 +376,8 @@ export class TeamRouter {
     disposers.push(agent.ctx.tools.register(delegateTool));
     this.ownedTeamTools.set(agent, delegateTool);
     disposers.push(agent.ctx.tools.register(defineTool({
-      name: 'team_route_cancel', description: 'Lead only: request cancellation of one active routed execution. Cancellation does not undo edits or commands. A returned cancelled status requires managed teardown to finish.',
-      parameters: { executionId: { type: 'string', required: true, description: 'Execution ID from team_route_delegate or team_route_status.' } }, output,
+      name: 'octopus_cancel', description: 'Lead only: request cancellation of one active routed execution. Cancellation does not undo edits or commands. A returned cancelled status requires managed teardown to finish.',
+      parameters: { executionId: { type: 'string', required: true, description: 'Execution ID from octopus_delegate or octopus_status.' } }, output,
       execute: async (args, exec) => {
         const lead = caller(exec.agent, true);
         const teamId = String(this.caller(lead).id);
@@ -421,7 +431,7 @@ export class TeamRouter {
     const localAgents = this.localPromptContext(current);
     const forTeamTask = (base: string, tool: string) => {
       if (!base || !current.behavior.guidance || !this.ownedTeamTools.has(agent) || !this.reviewed.liveAgentTool(agent, tool)) return base;
-      return `${base}\nExisting Team task: pass taskId to ${tool} to reuse its brief. Omit prompt unless adding requirements. team_route_status shows its owner. Separate write scopes; verify the deliverable.`;
+      return `${base}\nExisting Team task: pass taskId to ${tool} to reuse its brief. Omit prompt unless adding requirements. octopus_status shows its owner. Separate write scopes; verify the deliverable.`;
     };
     if ((current.smart || current.scenarioRoutes || this.configuration.routing.get() === undefined) && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
@@ -437,10 +447,10 @@ export class TeamRouter {
       ...(isRoot && localAgents ? { localAgents } : {}),
     };
     if (toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))) {
-      return forTeamTask(buildNativeSubagentGuidance(state.config, session), 'team_route_delegate');
+      return forTeamTask(buildNativeSubagentGuidance(state.config, session), 'octopus_delegate');
     }
     if (session.isRoot && this.teams.tryMembership(agent)?.role === 'lead') {
-      return forTeamTask(buildTeamFallbackGuidance(state.config, session), 'team_route_delegate');
+      return forTeamTask(buildTeamFallbackGuidance(state.config, session), 'octopus_delegate');
     }
     return '';
   }
@@ -457,13 +467,13 @@ export class TeamRouter {
         if (Number.isFinite(suffixOrder)) order = suffixOrder - 1;
       } catch { /* Older hosts may not expose getSectionOrder. */ }
       child.effect(() => child.systemPrompt.section({
-        name: 'team-router:policy',
+        name: 'octopus:policy',
         order,
         interpolate: false,
         text: ({ agent, modelSelection }) => this.renderPromptGuidance(agent, modelSelection),
-      }), 'teamRouter.systemPrompt');
+      }), 'octopus.systemPrompt');
       child.effect(() => child.systemPrompt.section({
-        name: 'team-router:local-agents',
+        name: 'octopus:local-agents',
         order,
         interpolate: false,
         text: ({ agent }) => {
@@ -481,12 +491,12 @@ export class TeamRouter {
                 && resolveActiveRegistry(config).entries.some(entry => entry.proactive)));
           return buildLocalAgentsGuidance(localCfg, ready, { compact: unifiedInPolicy, unified: !!config.smart || !!config.scenarioRoutes || this.configuration.routing.get() === undefined });
         },
-      }), 'teamRouter.localAgentsPrompt');
+      }), 'octopus.localAgentsPrompt');
       // Independent of role, grants and routing tools: this also applies to children without a route table.
       child.effect(() => child.systemPrompt.section({
-        name: 'team-router:read-window', order, interpolate: false,
+        name: 'octopus:read-window', order, interpolate: false,
         text: () => !this.stopped && readRoutingConfig(this.configuration).behavior.guidance ? READ_WINDOW_GUIDANCE : '',
-      }), 'teamRouter.readWindow');
+      }), 'octopus.readWindow');
     });
     this.ctx.on('agent/pre-step', async ({ agent, step, messages, signal, modelSelection }, next) => {
       // The host starts each turn at step 1. Only a new human input (not a
@@ -555,7 +565,7 @@ export class TeamRouter {
       }
       if (event.data.enabled) for (const agent of this.ctx.agents.list()) this.install(agent);
     });
-    this.ctx.effect(() => () => this.stop(), 'teamRouter.cleanup');
+    this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');
     for (const agent of this.ctx.agents.list()) this.install(agent);
   }
   stop(): void {
@@ -581,7 +591,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());
   ctx.inject(['settings'], child => {
-    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'teamRouter.settingsPresentation');
+    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'octopus.settingsPresentation');
   });
   await router.start();
 }

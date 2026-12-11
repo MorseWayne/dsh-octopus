@@ -6,109 +6,9 @@ import type { AccountHealthSnapshot } from '../../core/agy-types.ts';
 import type { AgentAccountStatus, AgentQuotaHealth } from '../../core/agent-adapter.ts';
 import type { LocalAgentQuotaWindow } from '../../core/local-agents.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
-import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { agyTranscript, isAgyTerminalCall, runAgyAcpTurn } from '../dsh/local-agent-acp.ts';
-import { parseAgyModelsOutput, parseAgyUsageOutput, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
+import type { AgentAdapter } from './types.ts';
+import { agyTranscript, isAgyTerminalCall } from '../dsh/agy-transcript.ts';
 import { staticTerminalReply } from '../dsh/agy-terminal-permission.ts';
-import { cliProbe, envForLocalAgent } from './cli.ts';
-
-const execFileAsync = promisify(execFile);
-const AGY_PROBE_TIMEOUT_MS = 25_000;
-const AGY_USAGE_TIMEOUT_MS = 10_000;
-
-async function probeAgyUsage(command: string, signal?: AbortSignal): Promise<LocalAgentQuotaInfo | undefined> {
-  try {
-    const { stdout } = await execFileAsync(command, ['-p', '/usage'], {
-      timeout: AGY_USAGE_TIMEOUT_MS,
-      maxBuffer: 512 * 1024,
-      env: envForLocalAgent('agy', command),
-      ...(signal ? { signal } : {}),
-    });
-    return parseAgyUsageOutput(stdout);
-  } catch {
-    return undefined;
-  }
-}
-
-async function probeAgyModels(command: string, signal?: AbortSignal): Promise<{ models: LocalAgentModelEntry[]; signedIn?: boolean; quota?: LocalAgentQuotaInfo; error?: string }> {
-  const usagePromise = probeAgyUsage(command, signal);
-  try {
-    const { stdout, stderr } = await execFileAsync(command, ['models'], {
-      timeout: AGY_PROBE_TIMEOUT_MS,
-      maxBuffer: 2 * 1024 * 1024,
-      env: envForLocalAgent('agy', command),
-      ...(signal ? { signal } : {}),
-    });
-    const combined = `${stdout}\n${stderr}`;
-    if (/not authenticated|authentication required|sign in|please login/i.test(combined) && !stdout.includes('\t')) {
-      return { models: [], signedIn: false, error: 'AGY CLI is not signed in' };
-    }
-    const models = parseAgyModelsOutput(stdout);
-    if (models.length === 0) {
-      return { models: [], error: stderr.trim() || 'AGY CLI returned no available models' };
-    }
-    const quota = await usagePromise;
-    return { models, signedIn: true, ...(quota ? { quota } : {}) };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const signedOut = /not authenticated|authentication required|sign in/i.test(detail);
-    return {
-      models: [],
-      ...(signedOut ? { signedIn: false } : {}),
-      error: signedOut ? 'AGY CLI is not signed in' : detail.slice(0, 240),
-    };
-  }
-}
-
-async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
-  if (request.inWorktree || request.approvalPolicy === 'file-only') throw new Error('This turn requires a confined AGY account');
-  const bridge = request.capabilityBridge;
-  const agyFallbackPrefix = request.fallbackHistoryContext ?? request.fallbackHistoryPrompt;
-  const outcome = await runAgyAcpTurn({
-    command: request.command,
-    cliModel: request.cliModel,
-    ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
-    prompt: request.prompt,
-    ...(request.images?.length ? { images: request.images } : {}),
-    ...(request.systemInstructions ? { systemInstructions: request.systemInstructions } : {}),
-    ...(agyFallbackPrefix ? { fallbackHistoryPrompt: agyFallbackPrefix } : {}),
-    cwd: request.cwd,
-    allowWrite: request.allowWrite,
-    ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
-    agyPermissionReview: request.approvalPolicy ? request.approvalPolicy === 'review' : request.agyPermissionReview === true,
-    ...(request.agyLiveTerminalPolicy ? { agyLiveTerminalPolicy: request.agyLiveTerminalPolicy } : {}),
-    timeoutMs: request.timeoutMs,
-    signal: request.signal,
-    ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
-    ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
-    ...(bridge
-      ? {
-        bridgeServerName: bridge.serverName,
-        resolveMcpServers: ({ mcpHttp }) => [bridge.toAcpMcpServer({ preferHttp: mcpHttp })],
-      }
-      : {}),
-    ...(request.onEvent ? { onEvent: request.onEvent } : {}),
-  });
-  return {
-    response: outcome.response,
-    ...(outcome.policyDenials ? { policyDenials: outcome.policyDenials } : {}),
-    durationMs: outcome.durationMs,
-    ...(outcome.threadId ? { threadId: outcome.threadId } : {}),
-    ...(outcome.usage ? { usage: outcome.usage } : {}),
-    continuationMode: outcome.continuationMode,
-    ...(outcome.systemDelivery ? { systemDelivery: outcome.systemDelivery } : {}),
-  };
-}
-
-export function createLegacyAgyAdapter(): AgentAdapter {
-  // The POSIX ACP gate admits literal find/ls queries. It cannot promise arbitrary commands or recursive content search.
-  const listing = process.platform === 'win32' ? [] : ['requiresDirectoryListing'] as const;
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.agy, workspaceOperations: { readOnly: listing, writable: listing },
-    supportsStrictReadOnly: false, supportsWorktreeConfinement: false, multiAccount: false };
-  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeAgyModels), executeTurn };
-}
 
 function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccountStatus {
   const samples = mapQuotaGroupsToFamilies(account.quota?.groups ?? []);
@@ -140,23 +40,24 @@ function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccoun
 
 export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.agy;
-  const cli = createLegacyAgyAdapter();
   return {
     requiresExecutable: true,
     get requiresParent() { return engine.active && engine.accounts.getAccountStates().length > 0; },
     get manifest() {
-      if (!engine.active || !engine.accounts.getAccountStates().length) return cli.manifest;
-      const confined = engine.canConfine();
+      const confined = engine.active && engine.canConfine();
       return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined,
         workspaceOperations: confined ? manifest.workspaceOperations : { readOnly: [], writable: [] } };
     },
-    hasConfiguration: () => !engine.active || engine.accounts.getAccountStates().length > 0,
+    hasConfiguration: () => engine.active && engine.accounts.getAccountStates().length > 0,
     async probe(entry, options) {
       const status = { id: manifest.id, label: manifest.label, enabled: entry.enabled, probedAt: Date.now() };
       if (!engine.active) return { ...status, available: false, models: [], coInstallConflict: engine.getCoInstallConflict(), error: 'AGY co-install conflict: ' + engine.getCoInstallConflict().reason };
-      if (!engine.getConfig().enabled) return { ...status, available: false, models: [], error: 'AGY ACP disabled' };
-      if (!engine.accounts.getAccountStates().length) return cli.probe(entry, options);
       const command = engine.resolveBin();
+      if (!engine.accounts.getAccountStates().length) {
+        return { ...status, available: false, signedIn: false, models: [], accounts: [], error: 'No AGY account is configured',
+          ...(command ? { command } : { unavailableReason: 'missing-executable' as const }) };
+      }
+      if (!engine.getConfig().enabled) return { ...status, available: false, models: [], error: 'AGY ACP disabled' };
       if (entry.enabled && command) {
         const candidates = engine.pool.getAccountHealthSnapshots().filter(a => a.enabled && a.authStatus !== 'not_logged_in');
         options?.signal?.throwIfAborted();
@@ -194,9 +95,10 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
     },
     async executeTurn(request) {
       request.signal.throwIfAborted();
-      if (!engine.active || !engine.getConfig().enabled) throw new Error('Embedded AGY ACP unavailable');
+      if (!engine.active) throw new Error('Embedded AGY ACP unavailable');
+      if (!engine.accounts.getAccountStates().length) throw new Error('No AGY account is configured');
+      if (!engine.getConfig().enabled) throw new Error('Embedded AGY ACP unavailable');
       const profiles = engine.pool.getAccountHealthSnapshots();
-      if (!profiles.length && !request.accountId && !request.requiresStrictReadOnly) return cli.executeTurn(request);
       const id = request.accountId ?? (profiles.length === 1 ? profiles[0]?.id : undefined);
       const check = () => {
         const profile = engine.pool.getAccountHealthSnapshots().find(a => a.id === id);

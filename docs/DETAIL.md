@@ -33,4 +33,4 @@
 ## Compatibility & Safe Defaults
 - Target host: DSH **`0.2.3-alpha.4`** on Node.js `>=24`.
 - Least-privilege by default: discovery and code reviews stay read-only, while code edits run in isolated Git worktrees for review before merging.
-- Upgrading from legacy `dsh-team-router` keeps existing `team-router` configuration and run history intact; AGY accounts reuse `~/.dsh/agy-acp/`.
+- The configuration row is `octopus`. New runs are stored under `~/.dsh/storages/octopus/`, and AGY accounts use `~/.dsh/agy-acp/`.

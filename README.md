@@ -117,6 +117,7 @@ Check status or simulate routes without leaving your conversation:
 ### 3. Seamless Main-Session Delegation Tools
 Your lead assistant calls these automatically based on your delegation mode:
 - **`local_agent_delegate`**: Selects the best local agent (Codex / AGY), model, effort, and account; keeps discovery/reviews read-only, isolates code edits in Git worktrees, and supports lossless continuation via `resume_run_id`.
+- Team leads use `octopus_delegate`, `octopus_status`, and `octopus_cancel` to start, inspect, and cancel routed team tasks.
 - **`smart_subagent`**: Evidence-backed model selection for DSH native subagents and Agent Teams, with optional independent review.
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**: Inspect live catalogs/quotas, read retained turn outputs, or stop background runs.
 
@@ -150,7 +151,7 @@ Open **Dispatch Center** in the left sidebar:
 <details>
 <summary><strong>Migrating from legacy <code>dsh-team-router</code> or standalone <code>@morsewayne/dsh-agy-acp</code></strong></summary>
 
-- **Upgrading from `dsh-team-router`**: Keep the existing configuration row ID `team-router` and its `config` object, and update only the package name to `dsh-octopus`. Existing run history under `~/.dsh/storages/team-router/` continues seamlessly. A one-click migration script with automatic backup and rollback is also included at `scripts/switch-to-octopus.mjs`.
+- **Upgrading from `dsh-team-router`**: Use the configuration row ID `octopus` and package name `dsh-octopus`. New runs use `~/.dsh/storages/octopus/`. History in the previous storage directory is not migrated.
 - **Coexisting with `@morsewayne/dsh-agy-acp`**:
   - `dsh-octopus` includes a full embedded AGY engine and multi-account console that reuses existing accounts in `~/.dsh/agy-acp/`;
   - To switch to the single-plugin setup, disable `@morsewayne/dsh-agy-acp` before enabling `dsh-octopus`;

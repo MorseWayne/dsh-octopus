@@ -11,7 +11,7 @@ test('delete client sends opt-in discard and preserves failure feedback', async 
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   root.fetch = async (url, init) => { requests.push({ url: String(url), ...(init ? { init } : {}) }); return Response.json({ ok: true, runId: 'run-1' }); };
   assert.deepEqual(await deleteLocalAgentRun('run-1'), { ok: true, runId: 'run-1' });
-  assert.equal(requests[0]!.url, 'http://fixture.test/dsh/api/team-router/local-agents/runs/delete');
+  assert.equal(requests[0]!.url, 'http://fixture.test/dsh/api/octopus/runs/delete');
   assert.deepEqual(JSON.parse(String(requests[0]!.init?.body)), { runId: 'run-1' });
   await deleteLocalAgentRun('run-1', { discardWorktree: true });
   assert.deepEqual(JSON.parse(String(requests[1]!.init?.body)), { runId: 'run-1', discardWorktree: true });

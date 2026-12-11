@@ -229,7 +229,7 @@ test('catalog uses the DSH base path, validates plugin metadata, and retries a 4
   };
   const environment = { pageOrigin: 'https://host', baseURI: 'https://host/dsh/', fetch };
   assert.deepEqual(await fetchHostTools({ environment }), { ok: true, tools: [item] });
-  assert.deepEqual(calls, ['https://host/dsh/api/team-router/local-agents/host-tools', 'https://host/api/team-router/local-agents/host-tools']);
+  assert.deepEqual(calls, ['https://host/dsh/api/octopus/host-tools', 'https://host/api/octopus/host-tools']);
   for (const baseURI of ['https://other/dsh/', 'https://user@host/dsh/']) {
     assert.equal((await fetchHostTools({ environment: { ...environment, baseURI } })).ok, false);
   }

@@ -170,7 +170,7 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
 ] as const
 
 export const SUBAGENT_REPLACEMENT_GUIDANCE =
-  'When host instructions (such as task-category model routing, smart routing, local-first routing, or Agent Teams) direct you to delegate or coordinate via `local_agent_delegate`, `local_agent_status`, `local_agent_result`, `local_agent_cancel`, `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `team_route_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_local_agent_delegate`, `mcp_dsh-tools_smart_subagent`, or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies, local CLI agents, and cross-provider models take effect.'
+  'When host instructions (such as task-category model routing, smart routing, local-first routing, or Agent Teams) direct you to delegate or coordinate via `local_agent_delegate`, `local_agent_status`, `local_agent_result`, `local_agent_cancel`, `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `octopus_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_local_agent_delegate`, `mcp_dsh-tools_smart_subagent`, or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies, local CLI agents, and cross-provider models take effect.'
 
 export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
   {
@@ -189,9 +189,9 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
       'wait_agent',
       'send_message',
       'list_subagent_models',
-      'team_route_delegate',
-      'team_route_status',
-      'team_route_cancel',
+      'octopus_delegate',
+      'octopus_status',
+      'octopus_cancel',
       'local_agent_delegate',
       'local_agent_status',
       'local_agent_result',

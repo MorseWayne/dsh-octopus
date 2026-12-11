@@ -179,7 +179,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
       child.stdin.write(`${JSON.stringify({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'dsh_team_router', title: 'DSH Team Router', version: '2.4.0' } },
+        params: { clientInfo: { name: 'dsh_octopus', title: 'DSH Octopus', version: '2.4.0' } },
       })}\n`);
     } catch (err) {
       fail(err instanceof Error ? err : new Error(String(err)));

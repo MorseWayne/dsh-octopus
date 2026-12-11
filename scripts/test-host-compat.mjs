@@ -30,7 +30,7 @@ const pkg = 'dsh-octopus';
 const isDsh = name => name.startsWith('@deepseek-ai/dsh-');
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 const tempParent = realpathSync(tmpdir());
-const dir = mkdtempSync(join(tempParent, 'team-router-compat-'));
+const dir = mkdtempSync(join(tempParent, 'octopus-compat-'));
 try {
   const packed = join(dir, 'bundle.tgz');
   copyFileSync(artifact, packed);
@@ -64,7 +64,7 @@ try {
   const pinned = Object.keys(deps).filter(isDsh);
   assert.ok(pinned.includes('@deepseek-ai/dsh-app-boot') && pinned.includes('@deepseek-ai/dsh-subagent'));
   for (const name of pinned) deps[name] = host;
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'team-router-compat-test', private: true, type: 'module',
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'octopus-compat-test', private: true, type: 'module',
     dependencies: { ...deps, '@deepseek-ai/dsh': host, [pkg]: 'file:./bundle.tgz' } }));
 
   const registry = 'https://registry.npmjs.org/';
@@ -114,11 +114,11 @@ try {
     effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
     inject: names => { optionalRemotes.push(...names); },
-    configForms: { get: ns => { requestedForms.push(ns); return {}; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['team-router']); return fn(); } },
+    configForms: { get: ns => { requestedForms.push(ns); return {}; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['octopus']); return fn(); } },
     slots: { inject: (_, fn) => fn(), register: (options, component) => { const key = options.name + '/' + (options.key ?? options.id);
       slots.set(key, { options, component }); return () => slots.delete(key); } },
   });
-  assert.deepEqual(requestedForms.sort(), ['subagent-model-selection-settings', 'team-router']);
+  assert.deepEqual(requestedForms.sort(), ['octopus', 'subagent-model-selection-settings']);
   assert.deepEqual(optionalRemotes.sort(), [
     'remote.pluginManager',
     'remote.settings',
@@ -128,8 +128,8 @@ try {
     'sidebarRight',
     'sidebarRightTabs',
   ]);
-  const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/team-router');
-  assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'team-router');
+  const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
+  assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'octopus');
   assert.equal(typeof detail.component, 'function'); assert.equal(detail.component, settings.component);
   for (const stop of stops.reverse()) stop();
   assert.equal(slots.size, 0);
@@ -147,7 +147,7 @@ try {
   // These contracts exercise native services and checks pinned specifically to
   // alpha.4. Keep them in the release gate. A future canary uses the portable suites.
   if (!canary || host === '0.2.3-alpha.4') {
-    tests.push('activation-preflight.test.ts', 'native-auto-review.test.ts', 'reviewed-readiness.test.ts', 'smart-dispatch.test.ts');
+    tests.push('native-auto-review.test.ts', 'smart-dispatch.test.ts');
   }
   mkdirSync(join(dir, 'test'));
   for (const file of ['helpers.ts', ...tests]) copyFileSync(join(repo, 'test', file), join(dir, 'test', file));
@@ -160,6 +160,6 @@ try {
   });
 } finally {
   assert.equal(dirname(realpathSync(dir)), tempParent);
-  assert.ok(basename(dir).startsWith('team-router-compat-'));
+  assert.ok(basename(dir).startsWith('octopus-compat-'));
   rmSync(dir, { recursive: true, force: true });
 }

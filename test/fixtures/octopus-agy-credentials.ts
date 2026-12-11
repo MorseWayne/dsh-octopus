@@ -115,7 +115,8 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
     [['acct-a', true, 'exhausted', 'ok'], ['acct-b', true, 'ok', 'exhausted']]);
   const engine = runtime.agyEngine;
   assert.ok(engine.active);
-  assert.equal(engine.accountStore.filePath, join(storage, 'accounts.json'));
+  const expectedStorage = stateDir ? storage : join(h.directory, '.dsh', 'storages', 'octopus', 'agy-acp');
+  assert.equal(engine.accountStore.filePath, join(expectedStorage, 'accounts.json'));
   assert.equal(engine.usageStore.getSnapshot().allTime.totals.outputTokens, 11);
 
   const primaryLease = t.mock.method(MultiAccountPool.prototype, 'acquire');
@@ -200,7 +201,7 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
   await assert.rejects(h.ctx.agyAcpDelegation.runReadOnly({ ...read, prompt: 'rate limit this account' }));
   assert.deepEqual(delegatedLease.mock.calls.slice(beforeLimit).map(call => call.arguments[0]), ['acct-b']);
   await h.unloadRouter();
-  const saved = new UsageStore({ filePath: join(storage, 'usage.json') });
+  const saved = new UsageStore({ filePath: join(expectedStorage, 'usage.json') });
   saved.load();
   assert.equal(saved.getSnapshot().allTime.totals.rateLimited, 1);
   assert.ok(saved.getSnapshot().allTime.totals.outputTokens >= 11 + 3 * 4);

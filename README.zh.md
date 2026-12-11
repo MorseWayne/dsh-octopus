@@ -117,6 +117,7 @@ DSH Octopus 提供**每轮按需鉴权的宿主能力桥**：你在 DSH 里配�
 ### 3. 主会话无缝协同工具
 主助手在对话中会按你设定的委派策略自动调用对应能力：
 - **`local_agent_delegate`**：自动挑选最合适的本地 Agent（Codex / AGY）、模型、推理档位与账号；调研/审查类任务默认只读运行，改代码自动隔离到 Git Worktree，支持按 `resume_run_id` 原生无损续聊。
+- 团队负责人使用 `octopus_delegate`、`octopus_status` 和 `octopus_cancel` 发起、查看和取消路由任务。
 - **`smart_subagent`**：面向 DSH 原生子助手与 Agent Teams 的证据驱动智能选模，支持可选独立裁判把关。
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**：查询实时目录与额度、读取结果或终止运行中的后台任务。
 
@@ -150,7 +151,7 @@ dsh plugin --profile web add dsh-octopus@1.3.1
 <details>
 <summary><strong>从旧版 <code>dsh-team-router</code> 或独立 <code>@morsewayne/dsh-agy-acp</code> 迁移说明</strong></summary>
 
-- **从 `dsh-team-router` 升级**：保留原配置行 ID `team-router` 与已有 `config`，只需把包名改为 `dsh-octopus` 即可无缝承接配置与 `~/.dsh/storages/team-router/` 历史运行记录。仓库也提供了带自动备份与回滚的一键迁移脚本 `scripts/switch-to-octopus.mjs`。
+- **从 `dsh-team-router` 升级**：配置行 ID 使用 `octopus`，包名使用 `dsh-octopus`。新的运行记录保存在 `~/.dsh/storages/octopus/`，旧目录中的历史记录不会自动迁移。
 - **与 `@morsewayne/dsh-agy-acp` 的关系**：
   - `dsh-octopus` 已原生内置完整的 AGY 引擎与多账号控制台，沿用 `~/.dsh/agy-acp/` 下的已有账号与配置；
   - 若你想完全切换为单插件一体化体验，先停用 `@morsewayne/dsh-agy-acp` 再启用 `dsh-octopus` 即可；

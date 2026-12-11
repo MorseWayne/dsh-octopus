@@ -631,11 +631,7 @@ export class LocalAgentTools {
   ): Promise<T> {
     const manifest = this.adapterRegistry.get(executor).manifest;
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, approvalPolicy === 'file-only');
-    const shellAccess: boolean | 'literal' = readOnlyOps.includes('requiresShell')
-      ? true
-      : readOnlyOps.includes('requiresDirectoryListing')
-        ? 'literal'
-        : false;
+    const shellAccess = readOnlyOps.includes('requiresShell');
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
       const explicit = sanitizeAdditionalReadRoots(explicitReadPaths, cwd, MAX_EXPLICIT_READ_PATHS);
       const skillRoots = bridge?.skillReadRoots ?? [];
@@ -2497,7 +2493,7 @@ export class LocalAgentTools {
       await this.driver.dispose();
       await Promise.all([...this.uiRootHandles].map(handle => handle.dispose()));
       this.uiRootHandles.clear();
-    }, 'teamRouter.localAgentsLifetime');
+    }, 'octopus.localAgentsLifetime');
     const jsonOutput = {
       schema: { type: 'json' } as const,
       render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -2858,7 +2854,7 @@ export class LocalAgentTools {
       removeDelegate();
       removeDelegate = this.registry.register(delegateTool());
       for (const agent of this.ctx.agents?.list?.() ?? []) this.refresh(agent);
-    }), 'teamRouter.adapterRegistrations');
+    }), 'octopus.adapterRegistrations');
 
     this.ctx.tools.include(this.registry);
   }

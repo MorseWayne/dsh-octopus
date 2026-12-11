@@ -45,7 +45,7 @@ export class TeamTasks {
     const records = this.store.listLinked(String(lead.id));
     const previous = records.findLast(r => r.task?.id === id && (unsettled(r) || r.task.revision === task.revision));
     if (previous) throw receiptError('not_started',
-      `${id} already has a ${previous.state} attempt. Inspect team_route_status by executionId and the native child before considering any further work.`, {executionId: previous.id});
+      `${id} already has a ${previous.state} attempt. Inspect octopus_status by executionId and the native child before considering any further work.`, {executionId: previous.id});
     const conflicts = [...boardConflicts(task), ...attemptConflicts(task, records).map(r => r.task!.id)];
     if (conflicts.length) throw receiptError('not_started',
       `Advisory write scopes overlap with ${[...new Set(conflicts)].slice(0, 5).join(', ')}. Coordinate narrower scopes or wait; no parallel writer was started.`);

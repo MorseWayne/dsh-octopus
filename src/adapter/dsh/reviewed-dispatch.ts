@@ -22,10 +22,10 @@ import { teamBriefParameters } from './team-task.ts';
 import { ToolReceipts } from './tool-receipts.ts';
 import { alpha4Coverage, hostPackageSources, lookupPtcBinding, type AuditedRoot, type ReviewedCoverage } from './reviewed-coverage.ts';
 
-declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'team-router-review': true } }
+declare module '@deepseek-ai/dsh-llm' { interface LlmRequestPurposeMap { 'octopus-review': true } }
 export const REVIEWED_TOOL = 'reviewed_subagent';
 export const SMART_TOOL = 'smart_subagent';
-type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'team_route_delegate';
+type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'octopus_delegate';
 export const SMART_HINT = 'For new delegations use smart_subagent with an active category. The scenario primary and fallback are checked in order. Effort follows task difficulty unless explicitly set.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
@@ -98,7 +98,7 @@ function reviewRequest(config:LlmCallConfig, payload:string, signal:AbortSignal)
     ...(config.maxTokens===undefined?{}:{maxTokens:config.maxTokens}),
     ...(config.reasoningEffort===undefined?{}:{reasoningEffort:config.reasoningEffort}),
     ...(config.temperature===undefined?{}:{temperature:config.temperature}), ...(config.stop===undefined?{}:{stop:config.stop}),
-    purpose:'team-router-review',system:reviewSystem,messages:[{role:'user',content:[{type:'text',text:payload}]}],tools:[],signal};
+    purpose:'octopus-review',system:reviewSystem,messages:[{role:'user',content:[{type:'text',text:payload}]}],tools:[],signal};
 }
 class DispatchLogError extends ToolBatchExecutionError {}
 class InvalidReviewResponse extends PreparationRefused {}
@@ -484,7 +484,7 @@ export class ReviewedDispatcher {
       } catch (error) {
         const partial = this.partialBatch(error);
         if (!partial) {
-          const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : acknowledged;
+          const accepted = name === 'octopus_delegate' ? ticket.teamAccepted : acknowledged;
           if (ticket.teamFailure) throw ticket.teamFailure;
           if (accepted) throw receiptError('accepted_with_error', 'Child accepted, but the delegation pipeline failed.', {...accepted, cause:error});
           if (!bodyAdmitted) throw receiptError('not_started', `Native delegation gate denied submission [${ticket.denied ?? (enteredPipeline ? 'pipeline_failed_before_body' : 'dispatch_setup_failed')}]; no child was started.`, {cause:error});
@@ -498,7 +498,7 @@ export class ReviewedDispatcher {
       const cause = batchFailure ?? (result?.isError ? result.error : undefined);
       const code = result?.isError ? result.error.info?.code : undefined;
       const value = activationOf(result);
-      const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : result && acknowledged;
+      const accepted = name === 'octopus_delegate' ? ticket.teamAccepted : result && acknowledged;
       if (witnessedLocal && !batchFailure && acknowledged && result && !result.isError && isDeepStrictEqual(witnessedLocal,result.value)) {
         for (const context of batch.additionalContexts) exec.deferContext(context);
         if (batch.concluded) exec.concludeTurn();
@@ -535,7 +535,7 @@ export class ReviewedDispatcher {
       throw receiptError('unconfirmed', `Native submission unconfirmed [${detail}].` + (batchFailure ? ' Tool batch failed.' : ''), {cause});
     } catch (error) {
       if (error instanceof DispatchReceiptError) throw error;
-      const accepted = name === 'team_route_delegate' ? ticket.teamAccepted : acknowledged;
+      const accepted = name === 'octopus_delegate' ? ticket.teamAccepted : acknowledged;
       if (accepted) throw receiptError('accepted_with_error', 'Child accepted, but processing its receipt failed.', {...accepted,cause:error});
       throw receiptError(bodyAdmitted ? 'unconfirmed' : 'not_started', 'Delegation receipt could not be processed.', {cause:error});
     } finally { this.tickets.delete(id); }
@@ -569,7 +569,7 @@ export class ReviewedDispatcher {
       if (session.header.origin === 'subagent') return;
       if (event.type === 'step/start') {
         this.nativeOuterCalls.set(session, new NativeOuterStep(event.data.turn, event.data.step, event.seq));
-      } else if (event.type === 'tool/call' && (event.data.name === SMART_TOOL || event.data.name === REVIEWED_TOOL || event.data.name === 'team_route_delegate')) {
+      } else if (event.type === 'tool/call' && (event.data.name === SMART_TOOL || event.data.name === REVIEWED_TOOL || event.data.name === 'octopus_delegate')) {
         this.nativeOuterCalls.get(session)?.record(event.data);
       } else if (event.type === 'tool/result') {
         this.nativeOuterCalls.get(session)?.close(event.data.message.toolCallId);
@@ -622,7 +622,7 @@ export class ReviewedDispatcher {
     const ticket=this.tickets.get(exec.callId);
     if (!ticket) return undefined;
     // Only an original Team call may enter scenario routing without a binding.
-    if (!ticket.target || ticket.consumed !== exec.token || ticket.definition !== exec.definition || ticket.agent!==exec.agent || ticket.name!=='team_route_delegate' || ticket.args!==JSON.stringify(exec.arguments)) {
+    if (!ticket.target || ticket.consumed !== exec.token || ticket.definition !== exec.definition || ticket.agent!==exec.agent || ticket.name!=='octopus_delegate' || ticket.args!==JSON.stringify(exec.arguments)) {
       if (ticket.consumed === exec.token) ticket.denied = 'team_binding_changed';
       throw receiptError('not_started', 'Reviewed Team delegation no longer matches its binding.');
     }
@@ -716,7 +716,7 @@ export class ReviewedDispatcher {
     const relevant = new Set<string>();
     const step = exec.toolStep;
     const initialRoot = this.coverage.auditedRoot?.(agent);
-    const entry = toolName === 'team_route_delegate' ? this.access.teamTool(agent) : this.registry.get(toolName, agent);
+    const entry = toolName === 'octopus_delegate' ? this.access.teamTool(agent) : this.registry.get(toolName, agent);
     if (!step || step.agent !== agent || !exec.definition || exec.definition !== entry) throw new PreparationRefused('Managed routing requires the original declared tool step');
     const isDeclared = (def: ToolDefinition) => initialRoot?.kind === 'ptc'
       ? initialRoot.root.declaredBy(step) && lookupPtcBinding(initialRoot.root, def.name, agent, step) === def
@@ -736,7 +736,7 @@ export class ReviewedDispatcher {
     }
     const native = liveTool('subagent');
     const backend = this.ctx.subagents.getProvider('spawn');
-    const targetName = team ? 'team_route_delegate' : 'subagent';
+    const targetName = team ? 'octopus_delegate' : 'subagent';
     const definition = liveTool(targetName);
     const rule = scenarioRule(initial.config.scenarioRoutes, cat.id);
     const saved = legacyScenarioTarget(cat, initial.config);
@@ -1012,7 +1012,7 @@ export class ReviewedDispatcher {
     prepareSignal.throwIfAborted();
     checkFixedFinal();
     const explanation = {category:cat.id, excluded, selected:effectiveTarget, reason: open ? channelPriority + ' · authorized scenario preset' : 'configured or requested route'};
-    const name = team ? 'team_route_delegate' : 'subagent';
+    const name = team ? 'octopus_delegate' : 'subagent';
     let body: string;
     if (team) {
       body = JSON.stringify(args);

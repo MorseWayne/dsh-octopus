@@ -52,7 +52,7 @@ interface ClientServices {
   locale: { register(ns: string, dictionaries: { en: typeof en; zh: typeof zh }): () => void; bind(ns: string): Translate };
   configForms: {
     get(entry: typeof MODEL_AUTHORIZATION_ENTRY): ModelAuthorizationForm;
-    get(entry: 'team-router'): RoutingForm;
+    get(entry: 'octopus'): RoutingForm;
     whileServed(namespaces: string[], register: () => () => void): () => void;
   };
   slots: {
@@ -139,8 +139,8 @@ export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.model
 export function apply(ctx: Context): void {
   registerAgyConsole(ctx as Parameters<typeof registerAgyConsole>[0]);
   const client = ctx as unknown as ClientServices;
-  ctx.effect(() => client.locale.register(NS, { en, zh }), 'team-router: editor dictionaries');
-  const form = client.configForms.get('team-router');
+  ctx.effect(() => client.locale.register(NS, { en, zh }), 'octopus: editor dictionaries');
+  const form = client.configForms.get('octopus');
   const grants = client.configForms.get(MODEL_AUTHORIZATION_ENTRY);
   let reader: InventoryReader | undefined;
   const inventory = () => reader;
@@ -170,13 +170,13 @@ export function apply(ctx: Context): void {
   });
   optional.inject(['remote.pluginManager'], child => {
     setReader((child as unknown as ClientServices).remote.pluginManager);
-    child.effect(() => () => setReader(undefined), 'team-router: release diagnostics reader');
+    child.effect(() => () => setReader(undefined), 'octopus: release diagnostics reader');
   });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
   optional.inject(['remote.settings'], child => {
     const settings = (child as unknown as ClientServices).remote.settings!;
     describe = () => settings.describe();
-    child.effect(() => () => { describe = undefined; }, 'team-router: release settings probe');
+    child.effect(() => () => { describe = undefined; }, 'octopus: release settings probe');
   });
   const recheck = async (): Promise<'available' | 'unchanged' | 'unknown'> => {
     const reply = await describe?.();
@@ -192,7 +192,7 @@ export function apply(ctx: Context): void {
 
   const directory = createCatalogReader(() => client.remote.models.catalog(), async () => {
     const reply = await describe?.();
-    const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'team-router') : undefined;
+    const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'octopus') : undefined;
     const shown = form.getSnapshot();
     if (!row || !shown.value || shown.status !== 'ready' || row.revision !== shown.revision) return;
     if (routingConfigFingerprint(routingFormConfig(row.value as RoutingFormValue)) !== routingConfigFingerprint(routingFormConfig(shown.value))) return;
@@ -317,26 +317,24 @@ export function apply(ctx: Context): void {
       name: 'sidebar.panellist.trailing', id: 'octopus', locale: NS,
     }, ActiveRunsBadge)), 'octopus: active runs');
   }
-  for (const key of ['dsh-octopus','dsh-team-router']) {
-    ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('plugins.bundle.config', () => client.slots.register({
-      name: 'plugins.bundle.config', key, locale: NS,
-    }, Editor))), 'team-router: bundle detail configuration');
-  }
-  ctx.effect(() => client.configForms.whileServed(['team-router'], () => client.slots.inject('settings.section', () => client.slots.register({
-    name: 'settings.section', id: 'team-router', order: 35, label: () => t('title'), locale: NS,
-  }, hasLayout ? () => <WorkbenchSurface launcher/> : Editor))), 'team-router: settings section');
+  ctx.effect(() => client.configForms.whileServed(['octopus'], () => client.slots.inject('plugins.bundle.config', () => client.slots.register({
+    name: 'plugins.bundle.config', key: 'dsh-octopus', locale: NS,
+  }, Editor))), 'octopus: bundle detail configuration');
+  ctx.effect(() => client.configForms.whileServed(['octopus'], () => client.slots.inject('settings.section', () => client.slots.register({
+    name: 'settings.section', id: 'octopus', order: 35, label: () => t('title'), locale: NS,
+  }, hasLayout ? () => <WorkbenchSurface launcher/> : Editor))), 'octopus: settings section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
     name: 'conversation.session.panel.section',
     id: 'local-agents',
     order: 220,
     label: () => t('localAgentsPanelSectionTitle'),
     locale: NS,
-  }, LocalAgentActivitySection)), 'team-router: local agents session panel section');
+  }, LocalAgentActivitySection)), 'octopus: local agents session panel section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section.actions', () => client.slots.register({
     name: 'conversation.session.panel.section.actions',
     key: 'local-agents',
     locale: NS,
-  }, LocalAgentActivityBadge)), 'team-router: local agents session panel actions');
+  }, LocalAgentActivityBadge)), 'octopus: local agents session panel actions');
   ctx.effect(() => client.slots.inject('conversation.session.panel.activity.icon', () => client.slots.register({
     name: 'conversation.session.panel.activity.icon',
     key: 'local-agents',
@@ -345,25 +343,25 @@ export function apply(ctx: Context): void {
       <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" strokeWidth="1.25" />
       <path d="M4.75 6.25L7 8.25L4.75 10.25M8.25 10.25H11.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
-  ))), 'team-router: local agents activity icon');
+  ))), 'octopus: local agents activity icon');
 
   ctx.effect(() => client.slots.inject('conversation.input.dock', () => client.slots.register({
     name: 'conversation.input.dock', id: 'local-agent-worktrees', order: 25, locale: NS,
-  }, LocalAgentWorktreeDock)), 'team-router: pending worktrees');
+  }, LocalAgentWorktreeDock)), 'octopus: pending worktrees');
 
   ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
     name: 'tool.call.toolview', key: 'local_agent_worktree', locale: NS,
-  }, LocalAgentWorktreeToolView)), 'team-router: local_agent_worktree toolview');
+  }, LocalAgentWorktreeToolView)), 'octopus: local_agent_worktree toolview');
   ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
     name: 'tool.call.toolview',
     key: 'local_agent_delegate',
     locale: NS,
-  }, LocalAgentDelegateToolView)), 'team-router: local_agent_delegate toolview');
+  }, LocalAgentDelegateToolView)), 'octopus: local_agent_delegate toolview');
   ctx.effect(() => client.slots.inject('tool.call.toolview', () => client.slots.register({
     name: 'tool.call.toolview',
     key: 'local_agent_status',
     locale: NS,
-  }, LocalAgentStatusToolView)), 'team-router: local_agent_status toolview');
+  }, LocalAgentStatusToolView)), 'octopus: local_agent_status toolview');
 
   // Optional Session activity island source (keeps top status island synced with live local agent runs).
   (ctx as unknown as {
@@ -407,7 +405,7 @@ export function apply(ctx: Context): void {
           subscribe: listObs.subscribe,
         };
       },
-    }), 'team-router: local agents activity source');
+    }), 'octopus: local agents activity source');
   });
 
   // Optional Right-Sidebar live session viewer tab (opens full real-time Codex / AGY transcript like Subagent SidebarChat).
@@ -440,7 +438,7 @@ export function apply(ctx: Context): void {
       protocol: 'local-agent',
       async *open(resourceAddress, { signal }) {
         const runId = parseLocalAgentRunAddress(resourceAddress);
-        if (!runId) throw new Error(`team-router: invalid local-agent resource address "${resourceAddress}"`);
+        if (!runId) throw new Error(`octopus: invalid local-agent resource address "${resourceAddress}"`);
         if (signal.aborted) return;
         yield { ok: true, value: { runId } };
         await new Promise<void>(resolve => {
@@ -448,7 +446,7 @@ export function apply(ctx: Context): void {
           signal.addEventListener('abort', () => resolve(), { once: true });
         });
       },
-    }), 'team-router: local-agent resource provider');
+    }), 'octopus: local-agent resource provider');
 
     scope.effect(() => svc.sidebarRightTabs.register({
       id: LOCAL_AGENT_RUN_TAB_ID,
@@ -463,25 +461,25 @@ export function apply(ctx: Context): void {
         const match = all.find(r => r.runId === runId);
         return match?.description || t('localAgentsPanelSectionTitle');
       },
-    }), 'team-router: local-agent sidebar tab definition');
+    }), 'octopus: local-agent sidebar tab definition');
 
     scope.effect(() => registerLocalAgentSidebarOpener((runId) => {
       svc.sidebarRight.openResource(localAgentRunAddress(runId), {
         kind: LOCAL_AGENT_RUN_TAB_KIND,
         preferNewPane: true,
       });
-    }), 'team-router: local-agent sidebar opener');
+    }), 'octopus: local-agent sidebar opener');
 
     scope.effect(() => client.slots.inject('sidebar.right.pane.tab', () => client.slots.register({
       name: 'sidebar.right.pane.tab',
       key: LOCAL_AGENT_RUN_TAB_ID,
       locale: NS,
-    }, LocalAgentSessionView)), 'team-router: local-agent sidebar tab body');
+    }, LocalAgentSessionView)), 'octopus: local-agent sidebar tab body');
 
     scope.effect(() => client.slots.inject('sidebar.right.pane.tab.title', () => client.slots.register({
       name: 'sidebar.right.pane.tab.title',
       key: LOCAL_AGENT_RUN_TAB_ID,
       locale: NS,
-    }, LocalAgentSessionTabTitle)), 'team-router: local-agent sidebar tab title');
+    }, LocalAgentSessionTabTitle)), 'octopus: local-agent sidebar tab title');
   });
 }

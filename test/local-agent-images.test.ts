@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dataUrlForImage, validateLocalAgentImages, MAX_LOCAL_AGENT_IMAGE_BYTES } from '../src/core/local-agent-runs.ts';
 import { codexUserInput } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
-import { agyPromptInput } from '../src/adapter/dsh/local-agent-acp.ts';
+import { agyPromptInput } from '../src/adapter/engines/agy/acp/protocol.ts';
 import { buildCodexExecArgs } from '../src/adapter/dsh/local-agent-executor.ts';
 import { localAgentResumeRoute, localAgentQueueRoute, workbenchRoute, localAgentImageRoute, LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { localAgentImageUrls } from '../src/ui/local-agent-runs-client.ts';
+import { localAgentImageUrl } from '../src/ui/local-agent-runs-client.ts';
 import { parseCodexModelList } from '../src/core/local-agents.ts';
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { LocalAgentTools, loadImagePathsAsAttachments } from '../src/adapter/dsh/local-agent-tools.ts';
@@ -30,13 +30,13 @@ test('large image validation accepts 10 MiB and rejects one byte more', () => {
   assert.throws(() => validateLocalAgentImages([make(MAX_LOCAL_AGENT_IMAGE_BYTES + 1)]));
 });
 
-test('image URLs preserve the host mount and provide the Octopus alias', () => {
+test('image URLs preserve the host mount and require the same origin', () => {
   for (const mount of ['/', '/dsh/']) {
-    const urls = localAgentImageUrls('lar-a', 'image', `https://host.test${mount}`, 'https://host.test');
-    assert.deepEqual(urls.map(url => new URL(url).pathname), [`${mount}api/team-router/local-agents/runs/image`, `${mount}api/octopus/runs/image`]);
-    assert.equal(new URL(urls[0]!).searchParams.get('runId'), 'lar-a');
+    const url = localAgentImageUrl('lar-a', 'image', `https://host.test${mount}`, 'https://host.test');
+    assert.equal(new URL(url!).pathname, `${mount}api/octopus/runs/image`);
+    assert.equal(new URL(url!).searchParams.get('runId'), 'lar-a');
   }
-  assert.deepEqual(localAgentImageUrls('r', 'i', 'https://evil.test/', 'https://host.test'), []);
+  assert.deepEqual(localAgentImageUrl('r', 'i', 'https://evil.test/', 'https://host.test'), undefined);
 });
 
 test('Codex catalog preserves explicit text-only input capability', () => {
@@ -350,7 +350,12 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
     };
   };
 
-  const policy = () => ({ workspaceRoot: process.cwd(), mode: 'read-only', approval: 'never', preset: 'read-only', sessionId: 'child-1' });
+  const workspaceRoot = join(dir, 'workspace');
+  mkdirSync(workspaceRoot);
+  const previousCwd = process.cwd();
+  process.chdir(workspaceRoot); // The fake ACP client reports this process's PID.
+  t.after(() => process.chdir(previousCwd));
+  const policy = () => ({ workspaceRoot, mode: 'read-only', approval: 'never', preset: 'read-only', sessionId: 'child-1' });
   const okRes = await pool.runDelegatedPrompt('a', 'model', 'review UI', policy as any, policy as any, new AbortController().signal, {
     additionalReadRoots: [externalRubric],
   });
@@ -364,7 +369,7 @@ test('confined read-only AGY session honors additionalReadRoots and reports clea
       additionalReadRoots: [externalRubric],
       onPolicyDenial: d => denials.push(d),
     }),
-    /Team Router denied 1 AGY tool request\(s\); #1 \(read_file\): path outside workspace and permitted read_paths/,
+    /Octopus denied 1 AGY tool request\(s\); #1 \(read_file\): path outside workspace and permitted read_paths/,
   );
   assert.equal(denials.length, 1);
   assert.equal(denials[0]!.tool, 'read_file');

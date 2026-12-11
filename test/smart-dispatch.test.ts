@@ -16,7 +16,7 @@ import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
-import { NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
+import { fixtureAgyAdapter, NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
 const chosen = {provider:acp,model:neon};
@@ -85,7 +85,7 @@ for(const team of [false,true]) it(`uses a DSH scenario fallback and never invok
   assert.equal(result.isError,false,JSON.stringify(result));
   assert.equal(result.value.selectedTarget.model,neon);
   assert.equal(result.value.explanation.excluded.length,1);
-  assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0);
+  assert.equal(h.adapter.requests.filter(r=>r.purpose==='octopus-review').length,0);
 });
 it('smart routing rejects incomplete standalone briefs before any target call', async t => {
   const {h,invoke} = await fixture(false); t.after(() => h.close());
@@ -101,7 +101,7 @@ it('smart routing rejects incomplete standalone briefs before any target call', 
 it('keeps explicit DSH routes closed and only crosses channels for open DSH-first dispatch', async t => {
   const local = {channel:'local' as const,agent:'codex',model:'gpt-6.2-sol'};
   const endpoint = {channel:'dsh' as const,...chosen};
-  const discovery = new LocalAgentDiscovery({probeFn:async id => ({
+  const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => ({
     id, label:id, enabled:true, available:id === local.agent, signedIn:true, command:'fixture', probedAt:1,
     models:id === local.agent ? [{id:local.model,label:local.model,efforts:['high']}] : [],
   })});
@@ -143,7 +143,7 @@ it('keeps explicit DSH routes closed and only crosses channels for open DSH-firs
 it('dispatches a mixed DSH/local rule through the declared local tool and returns its run receipt',async t=>{
   let calls = 0;
   const model = 'gpt-6.2-sol';
-  const discovery = new LocalAgentDiscovery({probeFn:async id=>({id,label:id,enabled:true,available:id==='codex',
+  const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id=>({id,label:id,enabled:true,available:id==='codex',
     signedIn:true,command:'fixture',probedAt:1,models:id==='codex'?[{id:model,label:model,efforts:['low','high']}]:[]})});
   await discovery.probeAll(createDefaultLocalAgentsConfig());
   const {h,invoke}=await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
@@ -484,7 +484,7 @@ it('dispatches smart_subagent in PTC (run_code) mode, supports parallel calls, a
   assert.equal(smartRes.value.selectedTarget.model,neon);assert.equal(fixedRes.value.selectedTarget.model,fixedPair.model);
   assert.doesNotMatch(JSON.stringify(smartRes.content),/reviewedCandidates|nominationReason/);
   assert.equal(h.created.length, 3);
-  assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 0);
+  assert.equal(h.adapter.requests.filter(r => r.purpose === 'octopus-review').length, 0);
 
   // Nested PTC inner calls carry outer rootCallId, parent token, and projected schema, and log matched PTC events.
   assert.equal(observedInnerPre.length, 2);
@@ -655,7 +655,7 @@ for (const team of [false, true]) {
         const lastMsg = options.messages.at(-1);
         const lastText = lastMsg?.content[0]?.type === 'text' ? lastMsg.content[0].text : '';
         autoReviewSeen.push(lastText);
-        const isTarget = lastText.includes(team ? '"name": "team_route_delegate"' : '"name": "subagent"');
+        const isTarget = lastText.includes(team ? '"name": "octopus_delegate"' : '"name": "subagent"');
         const text = autoDenySubagent && isTarget
           ? '{"risk":"high","decision":"deny","reason":"blocked by e2e auto policy"}'
           : '{"risk":"low","decision":"allow"}';
@@ -775,12 +775,12 @@ for (const team of [false, true]) {
       }
     };
 
-    // 1. Auto Review allows BOTH smart_subagent AND nested subagent/team_route_delegate, even with an unrelated duplicate tool collision.
+    // 1. Auto Review allows BOTH smart_subagent AND nested subagent/octopus_delegate, even with an unrelated duplicate tool collision.
     const allowed = await runPtcCall({ ...task, name: 'ptc-e2e-child' }, true);
     assert.equal(allowed.isError, false, JSON.stringify(allowed));
     assert.equal(h.created.length, 2);
     assert.ok(autoReviewSeen.some(text => text.includes(`"name": "${SMART_TOOL}"`)), 'Auto Review saw outer smart_subagent');
-    assert.ok(autoReviewSeen.some(text => text.includes(team ? '"name": "team_route_delegate"' : '"name": "subagent"')), 'Auto Review saw inner delegation tool with real arguments');
+    assert.ok(autoReviewSeen.some(text => text.includes(team ? '"name": "octopus_delegate"' : '"name": "subagent"')), 'Auto Review saw inner delegation tool with real arguments');
 
     // 2. When Auto Review denies the inner delegation tool, smart_subagent reports no child started and launches ZERO children.
     autoDenySubagent = true;
@@ -792,7 +792,7 @@ for (const team of [false, true]) {
     autoDenySubagent = false;
     const append = root.session.append.bind(root.session);
     let rejectedWrites = 0;
-    const targetTool = team ? 'team_route_delegate' : 'subagent';
+    const targetTool = team ? 'octopus_delegate' : 'subagent';
     t.mock.method(root.session, 'append', (type, data, ...options) => {
       if (type === 'tool/ptc-dispatch' && data.name === targetTool) {
         rejectedWrites++;
@@ -949,7 +949,7 @@ it('binds a sparse smart call to the approved Team arguments and never reroutes 
   const args = {category:task.category, workload:task.workload, depth:task.depth, taskId:card.id};
   let innerCalls = 0;
   const dispose = h.ctx.on('tools/execute', (exec,next) => {
-    if (exec.name === 'team_route_delegate') {
+    if (exec.name === 'octopus_delegate') {
       innerCalls++;
       Object.assign(exec, {arguments:{...exec.arguments, prompt:'Changed after approval'}});
     }
@@ -972,17 +972,17 @@ it('direct Team dispatch applies the matched scenario before an older fixed bind
   const {h,invoke,root,bridge}=await fixture(true,[chosen,{provider:'offline',model:'fast'}]);t.after(()=>h.close());
   h.updatePolicy({routing:{...config,builtins:{'visual-engineering':{binding:{mode:'explicit',provider:'offline',model:'fast'}}},
     scenarioRoutes:{'frontend-visual':{primary:{channel:'dsh',...chosen}}}}});
-  const res = await invoke('team_route_delegate',{category:task.category,prompt:task.prompt,description:task.description,name:task.name});
+  const res = await invoke('octopus_delegate',{category:task.category,prompt:task.prompt,description:task.description,name:task.name});
   assert.equal(res.isError,false,JSON.stringify(res));
   assert.equal(res.value.kind,'activation');
   assert.equal(res.value.target.model,neon);
   assert.equal(h.created.length,2);
   const since = root.session.seq;
   const card = await h.ctx.agentTeams.createTask(root, {subject:'Verify again', description:'Report the second result'});
-  bridge.callToolOnNextRequest(root.id,'team_route_delegate',{category:task.category,taskId:card.id,name:'logged'});
+  bridge.callToolOnNextRequest(root.id,'octopus_delegate',{category:task.category,taskId:card.id,name:'logged'});
   await h.drive(root,'Delegate the next check.');
   const events = root.session.snapshotEvents(since);
-  const call = events.find(e => e.type === 'tool/call' && e.data.name === 'team_route_delegate');
+  const call = events.find(e => e.type === 'tool/call' && e.data.name === 'octopus_delegate');
   assert.ok(call?.type === 'tool/call');
   const result = events.find(e => e.type === 'tool/result' && e.data.message.toolCallId === call.data.callId);
   assert.ok(result?.type === 'tool/result');
@@ -992,7 +992,7 @@ it('direct Team dispatch applies the matched scenario before an older fixed bind
 
 for (const pin of ['auto','rule','call'] as const) it(`checks DSH tool capabilities and preserves the ${pin} account policy on a local fallback`,async t=>{
   const model = 'gemini-4-neon';
-  const discovery = new LocalAgentDiscovery({probeFn:async id=>({
+  const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id=>({
     id,label:id,enabled:true,available:id==='agy',signedIn:true,command:'fixture',probedAt:1,
     models:[{id:model,label:model,efforts:['low','high']}],
     accounts:[{accountId:'preferred',preferred:true,signedIn:true,models:[model],quotaState:'warning'},
@@ -1043,7 +1043,10 @@ it('an incompatible effort profile cannot switch a selected DSH model to its bac
 
 it('preserves required operations across smart preview and the admitted local tool call', async t => {
   const modelFor = (id:string) => id === 'agy' ? 'gemini-4-neon' : 'gpt-6.2-sol';
-  const discovery = new LocalAgentDiscovery({probeFn:async id => ({id,label:id,enabled:true,available:true,signedIn:true,
+  const noShellAdapter = { ...fixtureAgyAdapter, manifest: {
+    ...fixtureAgyAdapter.manifest, workspaceOperations: { readOnly: [], writable: [] },
+  } };
+  const discovery = new LocalAgentDiscovery({ adapters: [noShellAdapter], probeFn:async id => ({id,label:id,enabled:true,available:true,signedIn:true,
     command:'fixture',probedAt:1,models:[{id:modelFor(id),label:id,efforts:['high']}]})});
   await discovery.probeAll(createDefaultLocalAgentsConfig());
   const {h,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery,
@@ -1083,7 +1086,7 @@ for (const requestedEffort of [undefined,'high'] as const) it(`local-first open 
   const {BenchmarkStore,frontierUrl}=await import('../src/adapter/dsh/benchmark-store.ts');
   const models=['GPT-6.2 Astra','Gemini 4 Neon'];
   const data=Object.fromEntries(models.map((m,i)=>[m,{high:{main:{new_score:i?0.62:0.4,correct:0.5,cost:1,tokens:123}}}]));
-  const discovery=new LocalAgentDiscovery({ttlMs:0,probeFn:async id=>({
+  const discovery=new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], ttlMs:0,probeFn:async id=>({
     id,label:id,enabled:true,available:true,command:'fixture',probedAt:1,
     models:[{id:id==='agy'?neon:'gpt-6.2-astra',label:id,efforts:['high']}],
   })});
@@ -1116,7 +1119,7 @@ for (const requestedEffort of [undefined,'high'] as const) it(`local-first open 
 
 it('local-first crosses to DSH only on confirmed pre-start unavailability',async t=>{
   let outcome:'ready'|'missing'|'unknown'='ready';
-  const discovery=new LocalAgentDiscovery({ttlMs:0,probeFn:async id=>({
+  const discovery=new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], ttlMs:0,probeFn:async id=>({
     id,label:id,enabled:true,available:outcome==='ready',command:'fixture',probedAt:1,
     ...(outcome==='missing' && {unavailableReason:'missing-executable' as const}),
     models:outcome==='ready'?[{id:neon,label:id,efforts:['high']}]:[],

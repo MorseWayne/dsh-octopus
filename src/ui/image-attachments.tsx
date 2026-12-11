@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { dataUrlForImage, MAX_LOCAL_AGENT_IMAGE_BYTES, validateLocalAgentImages, type LocalAgentImageAttachment } from '../core/local-agent-runs.ts';
 import { ImageLightbox } from './dsh-primitives.tsx';
-import { localAgentImageUrls } from './local-agent-runs-client.ts';
+import { localAgentImageUrl } from './local-agent-runs-client.ts';
 import type { Translate } from './settings-copy.ts';
 
 export function useImageAttachments(disabled: boolean) {
@@ -36,11 +36,10 @@ export function useImageAttachments(disabled: boolean) {
 
 export function ImageStrip({ images, t, onRemove, runId }: { images: LocalAgentImageAttachment[]; t: Translate; onRemove?: (index: number) => void; runId?: string }) {
   const [preview, setPreview] = React.useState<LocalAgentImageAttachment | null>(null);
-  const [fallback, setFallback] = React.useState<Set<string>>(() => new Set());
   const labels = React.useMemo(() => ({ dialog: t('localAgentsImagePreview'), close: t('localAgentsImageClose') }), [t]);
-  const src = (image: LocalAgentImageAttachment) => image.dataBase64 ? dataUrlForImage(image) : runId && image.id ? (localAgentImageUrls(runId, image.id)[fallback.has(image.id) ? 1 : 0] ?? '') : '';
+  const src = (image: LocalAgentImageAttachment) => image.dataBase64 ? dataUrlForImage(image) : runId && image.id ? (localAgentImageUrl(runId, image.id) ?? '') : '';
   return <><style>{`.dtr-sv-images{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0}.dtr-sv-image{position:relative;display:inline-flex}.dtr-sv-image-preview{padding:0;border:0;background:transparent;cursor:pointer}.dtr-sv-image-remove{position:absolute;right:-5px;top:-5px;border:0;border-radius:50%;cursor:pointer}`}</style><div className="dtr-sv-images">{images.map((image, index) => <div className="dtr-sv-image" key={image.id ?? index}>
-    <button type="button" className="dtr-sv-image-preview" onClick={() => setPreview(image)} aria-label={labels.dialog}><img src={src(image)} onError={() => { if (image.id) setFallback(current => new Set(current).add(image.id!)); }} alt={image.name ?? labels.dialog} style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 8 }} /></button>
+    <button type="button" className="dtr-sv-image-preview" onClick={() => setPreview(image)} aria-label={labels.dialog}><img src={src(image)} alt={image.name ?? labels.dialog} style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 8 }} /></button>
     {onRemove && <button type="button" className="dtr-sv-image-remove" aria-label={t('localAgentsImageRemove')} onClick={() => onRemove(index)}>×</button>}
-  </div>)}</div>{preview && <div onErrorCapture={event => { if (event.target instanceof HTMLImageElement && preview.id && !fallback.has(preview.id)) setFallback(current => new Set(current).add(preview.id!)); }}><ImageLightbox src={src(preview)} alt={preview.name ?? labels.dialog} labels={labels} onClose={() => setPreview(null)} /></div>}</>;
+  </div>)}</div>{preview && <ImageLightbox src={src(preview)} alt={preview.name ?? labels.dialog} labels={labels} onClose={() => setPreview(null)} />}</>;
 }

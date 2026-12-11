@@ -5,10 +5,8 @@ import { fileURLToPath } from 'node:url';
 // Suites that exercise a real host, Git repository, subprocess, or long-running
 // fixture. New suites join the fast tier unless listed here.
 const integration = new Set([
-  'activation-preflight.test.ts',
   'agy-terminal-permission.test.ts',
   'integration.test.ts',
-  'local-agent-acp.test.ts',
   'local-agent-bridge.test.ts',
   'local-agent-codex-rpc.test.ts',
   'local-agent-executor-result.test.ts',
@@ -29,13 +27,13 @@ const integration = new Set([
   'octopus-phase3-worktree.test.ts',
   'octopus-phase4-workbench.test.ts',
   'reviewed-dispatch.test.ts',
-  'reviewed-readiness.test.ts',
   'reviewer-probe-launch.test.ts',
   'reviewer-probe.test.ts',
   'routing-runtime.test.ts',
   'run-crash-recovery.test.ts',
   'settings.test.ts',
   'smart-dispatch.test.ts',
+  'storage-migration.test.ts',
   'team-task-routing.test.ts',
   'workbench-delete.test.ts',
   'worktree-diff-on-demand.test.ts',

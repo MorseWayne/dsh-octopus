@@ -64,7 +64,7 @@ import {
 import { localAgentStatusUrl } from '../src/ui/local-agent-status.ts';
 import { RoutingEditor, type RoutingForm, type RoutingFormSnapshot } from '../src/ui/routing-editor.ts';
 import type { ModelAuthorizationForm } from '../src/ui/model-grants.ts';
-import { NativeHarness } from './helpers.ts';
+import { fixtureAgyAdapter, NativeHarness } from './helpers.ts';
 
 const SAMPLE_AGY_MODELS = `Fetching available models...
 gemini-4-neon-high\tGemini 4 Neon (High)
@@ -419,7 +419,7 @@ test('CLI arg builders enforce read-only vs write modes and parsers extract stru
 
 test('discovery caches probes, supports forced refresh, and exposes no-store JSON status route', async () => {
   let probeCalls = 0;
-  const discovery = new LocalAgentDiscovery({
+  const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
     ttlMs: 60_000,
     probeFn: async id => {
       probeCalls++;
@@ -438,7 +438,7 @@ test('discovery caches probes, supports forced refresh, and exposes no-store JSO
   assert.equal(probeCalls, 4);
 
   const route = localAgentStatusRoute(() => cfg, discovery);
-  const res = await route.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/status?refresh=1'));
+  const res = await route.fetch(new Request('http://127.0.0.1/api/octopus/status?refresh=1'));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const body = await res.json() as { agents: LocalAgentStatus[] };
@@ -463,7 +463,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     };
 
     const executed: Array<{ agent: string; cliModel: string; cliEffort?: string; allowWrite: boolean; prompt: string }> = [];
-    const discovery = new LocalAgentDiscovery({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async id => sampleStatuses().find(s => s.id === id)!,
     });
     await discovery.probeAll(cfg.localAgents);
@@ -490,7 +490,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
 
     // Prompt section reflects local-first priority and read-only boundary
     const assembly = await h.ctx.systemPrompt.assemble({ scope: root, agent: root });
-    const localSection = assembly.sections.find(s => s.name === 'team-router:local-agents')?.text ?? '';
+    const localSection = assembly.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
     assert.match(localSection, /local-first/);
     assert.match(localSection, /read-only/i);
 
@@ -522,7 +522,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.equal(result.readOnly, true);
     assert.equal(result.selectionMode, 'auto-ranked');
     assert.equal(result.review, undefined);
-    assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length, 0);
+    assert.equal(h.adapter.requests.filter(r => r.purpose === 'octopus-review').length, 0);
     assert.match(executed[0]!.prompt, /READ-ONLY/);
     assert.equal(executed[0]!.allowWrite, false);
 
@@ -539,7 +539,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
 test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingEditor saves localAgents without DSH catalog', async () => {
   assert.equal(
     localAgentStatusUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', true)?.href,
-    'http://127.0.0.1:3080/api/team-router/local-agents/status?refresh=1',
+    'http://127.0.0.1:3080/api/octopus/status?refresh=1',
   );
   assert.equal(localAgentStatusUrl('http://evil.example/settings', 'http://127.0.0.1:3080'), undefined);
 
@@ -701,19 +701,19 @@ test('LocalAgentRunTracker tracks live steps, filters by sessionId, and exposes 
   tracker.finish(runB, { phase: 'completed', durationMs: 1200, response: 'Found 3 files' });
 
   const listRoute = localAgentRunsRoute(tracker);
-  const resAll = await listRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs'));
+  const resAll = await listRoute.fetch(new Request('http://127.0.0.1/api/octopus/runs'));
   const allBody = await resAll.json() as { runs: { runId: string; phase: string }[] };
   assert.equal(allBody.runs.length, 2);
   assert.equal(allBody.runs[0]?.runId, runA);
 
-  const resFiltered = await listRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs?sessionId=sess-b'));
+  const resFiltered = await listRoute.fetch(new Request('http://127.0.0.1/api/octopus/runs?sessionId=sess-b'));
   const filteredBody = await resFiltered.json() as { runs: { runId: string; responsePreview?: string }[] };
   assert.equal(filteredBody.runs.length, 1);
   assert.equal(filteredBody.runs[0]?.runId, runB);
   assert.equal(filteredBody.runs[0]?.responsePreview, 'Found 3 files');
 
   const cancelRoute = localAgentCancelRoute(tracker);
-  const cancelRes = await cancelRoute.fetch(new Request('http://127.0.0.1/api/team-router/local-agents/runs/cancel', {
+  const cancelRes = await cancelRoute.fetch(new Request('http://127.0.0.1/api/octopus/runs/cancel', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ runId: runA, reason: 'User pressed Stop' }),
@@ -723,7 +723,7 @@ test('LocalAgentRunTracker tracks live steps, filters by sessionId, and exposes 
   assert.equal(cancelBody.status, 'requested');
   assert.equal(cancelledWith, 'User pressed Stop');
 
-  const resDetail = await listRoute.fetch(new Request(`http://127.0.0.1/api/team-router/local-agents/runs?runId=${runA}`));
+  const resDetail = await listRoute.fetch(new Request(`http://127.0.0.1/api/octopus/runs?runId=${runA}`));
   assert.equal(resDetail.status, 200);
   const detailBody = await resDetail.json() as { run: { runId: string; prompt?: string; transcript?: { id: string; kind: string; command?: string; output?: string; startedAt?: number }[] } };
   assert.equal(detailBody.run.runId, runA);
@@ -735,17 +735,17 @@ test('LocalAgentRunTracker tracks live steps, filters by sessionId, and exposes 
 
   assert.equal(
     localAgentRunsUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', 'sess-a')?.href,
-    'http://127.0.0.1:3080/api/team-router/local-agents/runs?sessionId=sess-a',
+    'http://127.0.0.1:3080/api/octopus/runs?sessionId=sess-a',
   );
   assert.equal(
     localAgentRunsUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080', { runId: 'lar-abc' })?.href,
-    'http://127.0.0.1:3080/api/team-router/local-agents/runs?runId=lar-abc',
+    'http://127.0.0.1:3080/api/octopus/runs?runId=lar-abc',
   );
   assert.equal(parseLocalAgentRunAddress(localAgentRunAddress('lar-xyz')), 'lar-xyz');
   assert.equal(parseLocalAgentRunAddress('dsh-resource://file/foo'), undefined);
   assert.equal(
     localAgentCancelUrl('http://127.0.0.1:3080/settings', 'http://127.0.0.1:3080')?.href,
-    'http://127.0.0.1:3080/api/team-router/local-agents/runs/cancel',
+    'http://127.0.0.1:3080/api/octopus/runs/cancel',
   );
   assert.equal(localAgentRunsUrl('http://evil.example/chat', 'http://127.0.0.1:3080'), undefined);
 });
@@ -809,7 +809,7 @@ test('local CLI turns use one roster, route results to the owner and isolate fol
     await h.unloadRouter();
     const cfg = createDefaultRoutingConfig();
     cfg.localAgents = createDefaultLocalAgentsConfig();
-    const discovery = new LocalAgentDiscovery({ probeFn: async id => sampleStatuses().find(s => s.id === id)! });
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => sampleStatuses().find(s => s.id === id)! });
     await discovery.probeAll(cfg.localAgents);
     const jobs: string[] = [];
     const origGet = h.ctx.get.bind(h.ctx);
@@ -838,7 +838,7 @@ test('local CLI turns use one roster, route results to the owner and isolate fol
     const owner = await h.lead('local-owner');
     const other = await h.lead('other-owner');
     const notices = (agent: typeof owner) => agent.session.ownEvents().flatMap(e =>
-      e.type === 'user/message' && e.data.source.kind === 'team-router-local-result' ? [e.data] : []);
+      e.type === 'user/message' && e.data.source.kind === 'octopus-local-result' ? [e.data] : []);
     const args = { agent: 'codex', category: 'scout', description: 'inspect', prompt: 'initial' };
     type Receipt = { status: string; runId: string; turn: number; response?: string };
     const delegate = (extra: Record<string, unknown> = {}) => h.tool<Receipt>(owner, 'local_agent_delegate', { ...args, ...extra });
@@ -1054,7 +1054,7 @@ test('P0: CLI resume args, prepareResume turns, cancel dedup, and surrogate-safe
   const resumeRoute = localAgentResumeRoute({
     resume: async (id, prompt) => ({ ok: true, runId: id, turn: prompt.length > 0 ? 3 : 0 }),
   });
-  const okRes = await resumeRoute.fetch(new Request('http://dsh.local/api/team-router/local-agents/runs/resume', {
+  const okRes = await resumeRoute.fetch(new Request('http://dsh.local/api/octopus/runs/resume', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ runId, prompt: 'Turn 3 question' }),
@@ -1079,12 +1079,12 @@ test('P1: SSE stream route pushes initial snapshot, live updates, and returns 40
   const streamRoute = localAgentStreamRoute(tracker);
 
   // Unknown runId returns 404 immediately.
-  const notFoundRes = await streamRoute.fetch(new Request('http://dsh.local/api/team-router/local-agents/runs/stream?runId=lar-missing'));
+  const notFoundRes = await streamRoute.fetch(new Request('http://dsh.local/api/octopus/runs/stream?runId=lar-missing'));
   assert.equal(notFoundRes.status, 404);
 
   const ac = new AbortController();
   const res = await streamRoute.fetch(new Request(
-    `http://dsh.local/api/team-router/local-agents/runs/stream?runId=${runId}`,
+    `http://dsh.local/api/octopus/runs/stream?runId=${runId}`,
     { signal: ac.signal },
   ));
   assert.equal(res.status, 200);
@@ -1224,7 +1224,7 @@ test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree ma
   // Compact mode keeps write/background contract without repeating the delegation priority preamble.
   const localFirstWt = parseLocalAgentsConfig({ priority: 'local-first', writePolicy: 'worktree' });
   const compactGuide = buildLocalAgentsGuidance(localFirstWt, ['codex', 'agy'], { compact: true });
-  assert.match(compactGuide, /\[team-router: local-agents \(codex, agy\) · local-first\]/);
+  assert.match(compactGuide, /\[octopus: local-agents \(codex, agy\) · local-first\]/);
   assert.match(compactGuide, /automatically use isolated Git worktree/i);
   assert.match(compactGuide, /Local runs execute in the background by default \(not DSH jobs\)/);
   assert.doesNotMatch(compactGuide, /For unnamed new delegations, prefer/);
@@ -1254,7 +1254,7 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       writePolicy: 'worktree',
       allowWrite: false,
     };
-    const discovery = new LocalAgentDiscovery({
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async id => sampleStatuses().find(s => s.id === id)!,
     });
     await discovery.probeAll(cfg.localAgents);
@@ -1354,7 +1354,7 @@ test('local_agent_delegate auto-detaches slow foreground runs and emits non-dest
     await h.unloadRouter();
     const cfg = createDefaultRoutingConfig();
     cfg.localAgents = createDefaultLocalAgentsConfig();
-    const discovery = new LocalAgentDiscovery({ probeFn: async id => sampleStatuses().find(s => s.id === id)! });
+    const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => sampleStatuses().find(s => s.id === id)! });
     await discovery.probeAll(cfg.localAgents);
 
     const gate = Promise.withResolvers<void>();
@@ -1381,7 +1381,7 @@ test('local_agent_delegate auto-detaches slow foreground runs and emits non-dest
     await router.start();
     const owner = await h.lead('detach-owner');
     const notices = () => owner.session.ownEvents().flatMap(e =>
-      e.type === 'user/message' && e.data.source.kind === 'team-router-local-result'
+      e.type === 'user/message' && e.data.source.kind === 'octopus-local-result'
         ? [JSON.parse((e.data.content[0] as { text: string }).text) as Record<string, unknown>]
         : []);
 

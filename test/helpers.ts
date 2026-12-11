@@ -1,3 +1,5 @@
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
+import type { AgentAdapter } from '../src/adapter/agents/types.ts';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -123,7 +125,7 @@ export class OfflineAdapter extends LlmAdapter {
       return;
     }
     yield { type: 'block-start', index: 0, blockType: 'text' };
-    const message = options.purpose === 'team-router-review' ? this.reviewerReply : 'Offline completion.';
+    const message = options.purpose === 'octopus-review' ? this.reviewerReply : 'Offline completion.';
     yield { type: 'text-delta', index: 0, text: message };
     yield { type: 'block-end', index: 0, block: { type: 'text', text: message } };
     yield { type: 'finish', reason: { kind: 'stop' } };
@@ -175,7 +177,7 @@ export class NativeHarness {
   }
 
   static async create(policy: HarnessConfig = {}, defaultEnabled = true, { mountRouter = true } = {}) {
-    const harness = new NativeHarness(await mkdtemp(join(tmpdir(), 'dsh-team-router-native-')), policy, defaultEnabled);
+    const harness = new NativeHarness(await mkdtemp(join(tmpdir(), 'dsh-octopus-native-')), policy, defaultEnabled);
     try { await harness.mount(mountRouter); return harness; }
     catch (error) { await harness.close(); throw error; }
   }
@@ -297,7 +299,7 @@ export class NativeHarness {
     return await definition.execute(args, { agent: caller, signal: this.signals.signal } as ToolRunContext) as T;
   }
 
-  status(agent: Agent) { return this.tool<RouterStatus>(agent, 'team_route_status'); }
+  status(agent: Agent) { return this.tool<RouterStatus>(agent, 'octopus_status'); }
 
   setRoutes(routes: {provider:string;model:string}[] | undefined) {
     updateVolatile(this.selection.allowedModels, createVolatile(routes ?? []));
@@ -309,7 +311,7 @@ export class NativeHarness {
   }
 
   delegate(lead: Agent, category = 'unspecified', name = 'routed-worker', prompt = 'Produce evidence for this task.') {
-    return this.tool<Delegated>(lead, 'team_route_delegate', { category, name, prompt, description: 'Offline routed task' });
+    return this.tool<Delegated>(lead, 'octopus_delegate', { category, name, prompt, description: 'Offline routed task' });
   }
 
   async child(lead: Agent, executionId: string) {
@@ -321,7 +323,7 @@ export class NativeHarness {
   }
 
   cancel(lead: Agent, executionId: string) {
-    return this.tool<{ executionId: string; stopped: boolean; sideEffectsRolledBack: boolean }>(lead, 'team_route_cancel', { executionId });
+    return this.tool<{ executionId: string; stopped: boolean; sideEffectsRolledBack: boolean }>(lead, 'octopus_cancel', { executionId });
   }
 
   async close() {
@@ -340,8 +342,16 @@ export class NativeHarness {
       for (const fiber of [...this.fibers].reverse()) await fiber.dispose();
       await this.ctx.fiber.dispose();
     } finally {
-      assert.ok(this.directory.startsWith(join(tmpdir(), 'dsh-team-router-native-')));
+      assert.ok(this.directory.startsWith(join(tmpdir(), 'dsh-octopus-native-')));
       await rm(this.directory, { recursive: true, force: true });
     }
   }
 }
+
+// Discovery tests supply the probe and runner independently.
+export const fixtureAgyAdapter: AgentAdapter = {
+  manifest: BUILTIN_AGENT_MANIFESTS.agy,
+  requiresExecutable: true,
+  probe: async () => { throw new Error('Expected fixture probe'); },
+  executeTurn: async () => { throw new Error('Expected fixture runner'); },
+};

@@ -40,13 +40,13 @@ for (const team of [false,true]) it(`legacy reviewed profile dispatches via smar
   const receipt = await review('direct');
   assert.equal(receipt.isError,false,JSON.stringify(receipt));
   assert.equal(h.created.length,2);
-  assert.equal(h.adapter.requests.filter(r => r.purpose === 'team-router-review').length,0);
+  assert.equal(h.adapter.requests.filter(r => r.purpose === 'octopus-review').length,0);
 });
 
 it('two parallel approvals stay call-bound; no replay on a native post-admission error',async()=>{
  const {h,review}=await fixture(false);try {
   const [one,two]=await Promise.all([review('first'),review('second')]);assert.equal(one.isError,false);assert.equal(two.isError,false);
-  assert.equal(h.created.length,3);assert.equal(h.adapter.requests.filter(r=>r.purpose==='team-router-review').length,0);
+  assert.equal(h.created.length,3);assert.equal(h.adapter.requests.filter(r=>r.purpose==='octopus-review').length,0);
   const start=h.ctx.subagents.startActivation.bind(h.ctx.subagents);let accepted=0;
   h.ctx.subagents.startActivation=async(...args)=>{const result=await start(...args);accepted++;throw new Error('publication error');};
    const unknown=await review('uncertain');assert.equal(unknown.isError,true);assert.match(unknown.error.message,/^unconfirmed:.*Do not resubmit/);assert.equal(accepted,1);assert.equal(h.created.length,4);
@@ -136,7 +136,7 @@ for (const receipt of ['matching','wrong','missing'] as const) {
 
 for (const team of [false,true]) for (const outer of [false,true]) it(`retains acknowledged ${team?'Team':'ordinary'} child and host error on ${outer?'outer':'inner'} postprocessing failure`,async t=>{
   const {h,review}=await fixture(team); t.after(()=>h.close());
-  const scope=outer ? SMART_TOOL : team ? 'team_route_delegate' : 'subagent';
+  const scope=outer ? SMART_TOOL : team ? 'octopus_delegate' : 'subagent';
   h.ctx.on('tools/post-execute',(exec,_res,next)=>exec.name===scope
     ? Promise.resolve({kind:'block',feedback:[{type:'text',text:'fixture host block'}],info:{name:'PostError',code:'POST_BLOCK'}}) : next());
   const name=outer?'outer-failed':'inner-failed';
@@ -185,7 +185,7 @@ for (const change of ['executionId','taskId','taskRevision','native'] as const) 
   const team=change!=='native';
   const {h,root,exec}=await fixture(team); t.after(()=>h.close());
   const task=team ? await h.ctx.agentTeams.createTask(root,{subject:'Bound task',description:'Verify exactly this item'}) : undefined;
-  const inner=team?'team_route_delegate':'subagent';
+  const inner=team?'octopus_delegate':'subagent';
   h.ctx.on('tools/post-execute',(e,r,next)=>e.name===inner && !r.isError
     ? Promise.resolve({kind:'accept',value:{...r.value,...(team ? {[change]:change==='taskRevision'?424242:'forged-id'} : {executionId:'forged-id',taskId:'forged-task'})}}) : next());
   const result=await exec(SMART_TOOL,{category:'quick',depth:'routine',workload:'repository-code',prompt:'Bounded change',description:'Validate activation',name:'real-child',...(task?{taskId:task.id}:{})});

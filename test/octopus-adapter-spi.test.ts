@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
-import { createLegacyAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
@@ -289,7 +288,7 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   assert.equal(calls.length,3);
   const agy = registry.get('agy');
   // Simulate losing confinement after a successful probe while discovery still has its cached catalog.
-  Object.defineProperty(agy, 'manifest', { value: createLegacyAgyAdapter().manifest });
+  Object.defineProperty(agy, 'manifest', { value: { ...BUILTIN_AGENT_MANIFESTS.agy, supportsStrictReadOnly: false, supportsWorktreeConfinement: false, workspaceOperations: { readOnly: [], writable: [] } } });
   const before = discovery.mock.callCount();
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,constraints:{requiresWorkspaceSearch:true}}), /requiresWorkspaceSearch/);
   const worktree = await router.localAgents.previewRoute({category:'deep', agent:'agy', writeMode:'worktree', requiresDirectoryListing:true});

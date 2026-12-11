@@ -1,7 +1,7 @@
 import {poolEn,poolZh} from './pool-copy.ts';
 import {smartEn,smartZh} from './smart-copy.ts';
 import {localAgentsEn,localAgentsZh} from './local-agents-copy.ts';
-export const NS = 'teamRouter';
+export const NS = 'octopus';
 
 export const en = {
   scenarioEmpty: 'No ready models were found.',
@@ -160,7 +160,7 @@ export const en = {
   noModels: 'No matching models', moreModels: 'Show more models',
   provider: 'Provider', model: 'Model', effort: 'Reasoning effort', modelDefault: 'Model default', chooseModel: 'Choose a model',
   unavailableOption: '{name} (unavailable)',
-  loading: 'Loading Host configuration…', unavailable: 'The team-router configuration is not served by this Host.', readOnly: 'This Host configuration is read-only.',
+  loading: 'Loading Host configuration…', unavailable: 'The octopus configuration is not served by this Host.', readOnly: 'This Host configuration is read-only.',
   catalogLoading: 'Loading model catalog…', catalogError: 'Could not load the catalog: {message}', catalogPartial: 'Some providers failed: {message}', retry: 'Retry catalog',
   recommendations: 'Preview recommendations', recommendationScope: 'Recommendation scope', scopeAll: 'All enabled built-in',
   recommendationHint: 'Version {version}. Matches exact catalog IDs for enabled built-in categories only. Custom categories are never guessed.',
@@ -365,7 +365,7 @@ export const zh: Record<Key, string> = {
   noModels: '没有匹配的模型', moreModels: '显示更多模型',
   provider: '供应商', model: '模型', effort: '推理强度', modelDefault: '模型默认', chooseModel: '选择模型',
   unavailableOption: '{name}（不可用）',
-  loading: '正在读取 Host 配置…', unavailable: '当前 Host 未提供 team-router 配置项。', readOnly: '当前 Host 配置为只读。',
+  loading: '正在读取 Host 配置…', unavailable: '当前 Host 未提供 octopus 配置项。', readOnly: '当前 Host 配置为只读。',
   catalogLoading: '正在读取模型目录…', catalogError: '无法读取模型目录：{message}', catalogPartial: '部分供应商读取失败：{message}', retry: '重试读取目录',
   recommendations: '预览推荐配置', recommendationScope: '推荐范围', scopeAll: '全部已启用内置类',
   recommendationHint: '推荐版本 {version}。按精确目录 ID 匹配已启用的内置类别，绝不对自定义类别瞎猜模型。',

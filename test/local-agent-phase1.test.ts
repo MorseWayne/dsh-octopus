@@ -94,9 +94,9 @@ describe('phase 1: diff annotations & conflict prompt', () => {
       { id: '2', file: 'src/b.ts', line: 4, side: 'old', code: 'legacy()', note: 'Keep fallback behavior' },
       { id: '3', file: 'src/a.ts', line: 20, side: 'new', code: 'return x;', note: 'Handle zero case' },
       { id: '4', file: 'src/a.ts', line: 25, side: 'new', code: 'ignored', note: '   ' },
-    ], 'team-router/run-1');
+    ], 'octopus/run-1');
 
-    assert.match(prompt, /team-router\/run-1/);
+    assert.match(prompt, /octopus\/run-1/);
     assert.match(prompt, /### `src\/a\.ts`/);
     assert.match(prompt, /1\. \*\*line 12\*\* \(`const x = 1;`\): Rename x to count/);
     assert.match(prompt, /2\. \*\*line 20\*\* \(`return x;`\): Handle zero case/);
@@ -120,8 +120,8 @@ describe('phase 1: diff annotations & conflict prompt', () => {
     }
   });
   test('buildConflictResolutionPrompt names both branches and conflict detail', () => {
-    const prompt = buildConflictResolutionPrompt('team-router/run-9', 'main', 'CONFLICT (content): Merge conflict in app.txt');
-    assert.match(prompt, /team-router\/run-9/);
+    const prompt = buildConflictResolutionPrompt('octopus/run-9', 'main', 'CONFLICT (content): Merge conflict in app.txt');
+    assert.match(prompt, /octopus\/run-9/);
     assert.match(prompt, /`main`/);
     assert.match(prompt, /CONFLICT \(content\)/);
   });
@@ -174,7 +174,7 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
       const wt = await createLocalAgentWorktree(dir, 'run-env', {
         worktreeBaseDir: worktreeBase,
         sharedDirs: ['.cache'],
-        setupCommand: 'echo "$TEAM_ROUTER_ROOT_PATH|$TEAM_ROUTER_WORKTREE_BRANCH" > setup-marker.txt',
+        setupCommand: 'echo "$OCTOPUS_ROOT_PATH|$OCTOPUS_WORKTREE_BRANCH" > setup-marker.txt',
       });
 
       assert.equal(existsSync(join(wt.path, '.env')), true);
@@ -182,7 +182,7 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
       assert.equal(lstatSync(join(wt.path, '.env')).isSymbolicLink(), false);
       assert.equal(lstatSync(join(wt.path, '.cache')).isSymbolicLink(), true);
       assert.equal(readFileSync(join(wt.path, '.cache', 'warm.bin'), 'utf8'), 'cached-data');
-      assert.match(readFileSync(join(wt.path, 'setup-marker.txt'), 'utf8'), /team-router\/run-env/);
+      assert.match(readFileSync(join(wt.path, 'setup-marker.txt'), 'utf8'), /octopus\/run-env/);
 
       assert.deepEqual(wt.setup?.linked, ['.cache']);
       assert.deepEqual(wt.setup?.copied, ['.env']);
@@ -262,7 +262,7 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
         };
       },
     });
-    const response = await route.fetch(new Request('http://local/api/team-router/local-agents/runs/merge', {
+    const response = await route.fetch(new Request('http://local/api/octopus/runs/merge', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'r-42', strategy: 'squash', commitMessage: 'fix: tidy patch' }),

@@ -80,15 +80,24 @@ function existingOwner(ctx: Context): AgyOwnershipConflict | undefined {
   }
 }
 
-export function createAgyAcpEngine(ctx: Context, entryConfig: Record<string, unknown> = {}, stateDir?: string) {
+export function createAgyAcpEngine(
+  ctx: Context,
+  entryConfig: Record<string, unknown> = {},
+  stateDir?: string,
+  options?: { prepareDefaultStorageDir?: (targetStorageDir: string) => void },
+) {
   const conflict = existingOwner(ctx)
   if (conflict) {
     ctx.logger.warn(`[dsh-octopus/agy] detected active standalone AGY ACP owner (${conflict.reason}); embedded engine is passive`)
     return { active: false as const, getCoInstallConflict: () => conflict }
   }
-  const storageDir = typeof entryConfig.storageDir === 'string' && entryConfig.storageDir.trim()
-    ? resolve(entryConfig.storageDir) : stateDir === undefined ? undefined : resolve(stateDir, 'agy-acp')
+  const hasExplicitStorageDir = typeof entryConfig.storageDir === 'string' && entryConfig.storageDir.trim().length > 0
+  const storageDir = hasExplicitStorageDir
+    ? resolve(entryConfig.storageDir as string) : stateDir === undefined ? undefined : resolve(stateDir, 'agy-acp')
   if (storageDir && /[\u0000-\u001f\u007f-\u009f]/.test(storageDir)) throw new Error('Invalid AGY storage directory')
+  if (!hasExplicitStorageDir && storageDir) {
+    options?.prepareDefaultStorageDir?.(storageDir)
+  }
   return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir) }
 }
 

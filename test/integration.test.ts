@@ -17,7 +17,7 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
     routing.builtins.deep = { binding: explicitTarget('strong') };
     return NativeHarness.create({ routing }, false);
   }
-  const reminders = (agent: Agent) => agent.session.deriveMessages().filter(m => m.source.kind === 'team-router:reminder');
+  const reminders = (agent: Agent) => agent.session.deriveMessages().filter(m => m.source.kind === 'octopus:reminder');
 
   it('only appends on turns 1 and 5; pre-step sees committed history, not the pending input', async t => {
     const h = await setup(); t.after(() => h.close());
@@ -31,7 +31,7 @@ describe('near-field reminder on a native Session', { concurrency: false, timeou
     const [first] = reminders(root);
     assert.ok(first);
     assert.equal(typeof first.id, 'string');
-    assert.deepEqual(first.source, { kind: 'team-router:reminder', form: 'instructions' });
+    assert.deepEqual(first.source, { kind: 'octopus:reminder', form: 'instructions' });
     assert.equal(first.role, 'user');
     assert.equal(first.content.length, 1);
     assert.equal(first.content[0]?.type, 'text');
@@ -288,7 +288,7 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     const oldRun = await h.delegate(lead, 'quick', 'old-generation'); await oldGate.started;
     const oldChild = await h.child(lead, oldRun.executionId);
     await h.unloadRouter();
-    assert.equal(h.ctx.tools.get('team_route_delegate', lead), undefined);
+    assert.equal(h.ctx.tools.get('octopus_delegate', lead), undefined);
     assert.equal(h.ctx.agents.get(oldChild.id), oldChild, 'Native manager, not router Fiber, owns the admitted run');
     await h.reloadRouter();
     assert.equal((await h.status(lead)).executions[0]!.state, 'unknown', 'Reload must not invent an active local handle');
@@ -330,7 +330,7 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
   it('does not expose routing while Team mode is disabled', async (t) => {
     const h = await NativeHarness.create({ routing: safeRouting() }, false); t.after(() => h.close());
     const lead = await h.lead();
-    for (const name of ['team_route_delegate', 'team_route_status', 'team_route_cancel']) assert.equal(h.ctx.tools.get(name, lead), undefined);
+    for (const name of ['octopus_delegate', 'octopus_status', 'octopus_cancel']) assert.equal(h.ctx.tools.get(name, lead), undefined);
     const child = await h.teammate(lead, 'worker', 'Review files.'); await child.whenIdle();
     assert.equal(h.requests(child)[0]!.model, 'strong');
   });
@@ -339,9 +339,9 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     const h = await NativeHarness.create(); t.after(() => h.close());
     const lead = await h.lead();
     const worker = await h.teammate(lead, 'worker', 'Ordinary work.'); await h.idle(worker, 1);
-    assert.equal(h.ctx.tools.get('team_route_delegate', worker), undefined);
-    assert.equal(h.ctx.tools.get('team_route_cancel', worker), undefined);
-    await assert.rejects(h.tool(lead, 'team_route_delegate', { category: 'quick', prompt: 'Do work', description: 'Work' }, worker), /caller|Lead/i);
+    assert.equal(h.ctx.tools.get('octopus_delegate', worker), undefined);
+    assert.equal(h.ctx.tools.get('octopus_cancel', worker), undefined);
+    await assert.rejects(h.tool(lead, 'octopus_delegate', { category: 'quick', prompt: 'Do work', description: 'Work' }, worker), /caller|Lead/i);
     assert.deepEqual((await h.status(lead)).executions, []);
   });
 
@@ -350,7 +350,7 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     routing.custom.push(customCategory('custom-check', { binding: explicitTarget('review', 'high') }));
     const h = await NativeHarness.create({ routing }); t.after(() => h.close());
     const lead = await h.lead(); h.authorize(lead);
-    const tool = h.ctx.tools.get('team_route_delegate', lead)!;
+    const tool = h.ctx.tools.get('octopus_delegate', lead)!;
     assert.equal(tool.parameters.properties.category.enum, undefined);
     assert.doesNotMatch(tool.description, /custom-check|visual-engineering/);
     await assert.rejects(h.delegate(lead, 'writing'), /Active category IDs:.*custom-check/);

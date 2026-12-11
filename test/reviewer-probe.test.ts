@@ -15,7 +15,7 @@ it('probes exactly one prepared Host stream using only the fixed sample, without
     assert.equal(h.adapter.requests.length,1);const req=h.adapter.requests[0]!;
     assert.deepEqual(Object.keys(req).sort(),['maxTokens','messages','model','provider','purpose','signal','system','tools']);
     assert.equal(req.provider,target.provider);assert.equal(req.model,target.model);assert.equal(req.maxTokens,160);
-    assert.equal(req.purpose,'team-router-review');assert.deepEqual(req.tools,[]);assert.match(req.system!,/^Review one proposed new child model\./);
+    assert.equal(req.purpose,'octopus-review');assert.deepEqual(req.tools,[]);assert.match(req.system!,/^Review one proposed new child model\./);
     assert.equal(req.messages.length,1);const message=req.messages[0]!;assert.equal(message.role,'user');assert.deepEqual(Object.keys(message).sort(),['content','role']);
     assert.equal(message.content.length,1);const block=message.content[0]!;if(block.type!=='text')assert.fail('Expected one text block');
     const sample=JSON.parse(block.text);assert.equal(sample.category,'quick');assert.equal(sample.nomination,'c1');assert.equal(sample.candidates.length,1);assert.match(sample.candidates[0].summary,/Synthetic example/);

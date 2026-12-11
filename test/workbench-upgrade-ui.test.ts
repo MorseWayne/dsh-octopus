@@ -220,7 +220,7 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
   const parsedFiles = parseUnifiedDiff(diffText);
   const worktree = {
     path: '/repo/.worktrees/demo',
-    branch: 'team-router/demo',
+    branch: 'octopus/demo',
     baseBranch: 'main',
     baseCommit: 'abc1234',
     repoRoot: '/repo',
@@ -282,7 +282,7 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
   const splitHtml = renderToStaticMarkup(React.createElement(WorktreeDiffReviewer, baseProps));
   assert.match(splitHtml, /data-mode="split"/);
   assert.match(splitHtml, /返回对话/);
-  assert.match(splitHtml, /team-router\/demo/);
+  assert.match(splitHtml, /octopus\/demo/);
   assert.match(splitHtml, /src\/adapter\/dsh/);
   assert.match(splitHtml, /已隐藏 1 个生成文件/);
   assert.doesNotMatch(splitHtml, /diff --git/);

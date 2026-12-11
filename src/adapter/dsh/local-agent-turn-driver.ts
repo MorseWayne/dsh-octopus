@@ -7,8 +7,8 @@ import type { LocalAgentRunTracker, LocalAgentTurnResult } from './local-agent-t
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'team-router-local-result': {
-      kind: 'team-router-local-result'; form: 'notice'; summary: string; runId: string; turn: number;
+    'octopus-local-result': {
+      kind: 'octopus-local-result'; form: 'notice'; summary: string; runId: string; turn: number;
     };
   }
 }
@@ -352,7 +352,7 @@ export class LocalAgentTurnDriver {
           message: detail,
         }),
       }],
-      source: { kind: 'team-router-local-result', form: 'notice', summary, runId, turn },
+      source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
     });
     try {
       if (entry.owner.status === 'idle' && this.policy.wakeOnResult !== false) entry.owner.followup(message);
@@ -372,7 +372,7 @@ export class LocalAgentTurnDriver {
         ...(inline ? { body } : { preview: truncateRunText(body, 400), readWith: { tool: 'local_agent_result', run_id: runId, turn } }),
         ...(persistenceWarning ? { persistenceWarning } : {}),
       }) }],
-      source: { kind: 'team-router-local-result', form: 'notice', summary, runId, turn },
+      source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
     });
     try {
       if (entry.owner.status === 'idle' && this.policy.wakeOnResult !== false) entry.owner.followup(message);
@@ -393,7 +393,7 @@ export class LocalAgentTurnDriver {
     const pending = [...this.active.values()];
     for (const entry of pending) {
       this.clearStallTimer(entry);
-      entry.abort.abort(new Error('Team Router unloaded'));
+      entry.abort.abort(new Error('Octopus unloaded'));
     }
     await Promise.allSettled(pending.map(entry => entry.done));
   }

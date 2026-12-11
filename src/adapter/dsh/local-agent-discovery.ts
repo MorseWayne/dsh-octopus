@@ -1,6 +1,6 @@
 import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import type { Context } from '@deepseek-ai/cordis';
-import { OCTOPUS_STATUS_PATH, OCTOPUS_HOST_TOOLS_PATH, LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
+import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
   localDiscoveryKey, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -199,13 +199,11 @@ export function installLocalAgentStatusRoute(
       return;
     }
     const status = localAgentStatusRoute(getConfig, discovery);
-    const routes: LocalAgentFetchRoute[] = [
-      status, { ...status, path: '/' + OCTOPUS_STATUS_PATH },
-    ];
+    const routes: LocalAgentFetchRoute[] = [status];
     if (benchmarks) routes.push(benchmarkRoute(benchmarks));
     if (listHostTools) {
       const tools = localAgentHostToolsRoute(listHostTools);
-      routes.push(tools, { ...tools, path: '/' + OCTOPUS_HOST_TOOLS_PATH });
+      routes.push(tools);
     }
     for (const route of routes) {
       try { registry.register(route); }

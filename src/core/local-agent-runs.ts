@@ -6,39 +6,25 @@ import type { LocalAgentId, LocalAgentSelectionMode, LocalAgentWritePolicy } fro
 export type { LocalAgentRunEvidence } from './agent-adapter.ts';
 
 /** Owner-only read/stream/control routes for live and recent local agent runs. */
-export const LOCAL_AGENT_RUNS_PATH = 'api/team-router/local-agents/runs';
-export const LOCAL_AGENT_STREAM_PATH = 'api/team-router/local-agents/runs/stream';
-export const LOCAL_AGENT_IMAGE_PATH = 'api/team-router/local-agents/runs/image';
-export const LOCAL_AGENT_CANCEL_PATH = 'api/team-router/local-agents/runs/cancel';
-export const LOCAL_AGENT_DELETE_PATH = 'api/team-router/local-agents/runs/delete';
-export const LOCAL_AGENT_RESUME_PATH = 'api/team-router/local-agents/runs/resume';
-export const LOCAL_AGENT_DIFF_PATH = 'api/team-router/local-agents/runs/diff';
-export const LOCAL_AGENT_MERGE_PATH = 'api/team-router/local-agents/runs/merge';
+export const LOCAL_AGENT_RUNS_PATH = 'api/octopus/runs';
+export const LOCAL_AGENT_STREAM_PATH = 'api/octopus/runs/stream';
+export const LOCAL_AGENT_IMAGE_PATH = 'api/octopus/runs/image';
+export const LOCAL_AGENT_CANCEL_PATH = 'api/octopus/runs/cancel';
+export const LOCAL_AGENT_DELETE_PATH = 'api/octopus/runs/delete';
+export const LOCAL_AGENT_RESUME_PATH = 'api/octopus/runs/resume';
+export const LOCAL_AGENT_DIFF_PATH = 'api/octopus/runs/diff';
+export const LOCAL_AGENT_MERGE_PATH = 'api/octopus/runs/merge';
 export const LOCAL_AGENT_PREFLIGHT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/preflight';
 export const LOCAL_AGENT_PREPARE_CONFLICT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/prepare-conflict';
-export const LOCAL_AGENT_DISCARD_PATH = 'api/team-router/local-agents/runs/discard';
-export const LOCAL_AGENT_QUEUE_PATH = 'api/team-router/local-agents/runs/queue';
-export const LOCAL_AGENT_HANDOFF_PATH = 'api/team-router/local-agents/runs/handoff';
+export const LOCAL_AGENT_DISCARD_PATH = 'api/octopus/runs/discard';
+export const LOCAL_AGENT_QUEUE_PATH = 'api/octopus/runs/queue';
+export const LOCAL_AGENT_HANDOFF_PATH = 'api/octopus/runs/handoff';
 
 export const LOCAL_AGENT_START_PATH = LOCAL_AGENT_RUNS_PATH + '/start';
-export const LOCAL_AGENT_PREVIEW_PATH = 'api/team-router/local-agents/preview';
-export const LOCAL_AGENT_WORKTREES_PATH = 'api/team-router/local-agents/worktrees';
-export const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = 'api/team-router/local-agents/worktrees/cleanup';
-export const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = 'api/team-router/local-agents/worktrees/reconcile';
-export const OCTOPUS_RUNS_PATH = 'api/octopus/runs';
-export const OCTOPUS_PREVIEW_PATH = 'api/octopus/routing/preview';
-export const OCTOPUS_WORKTREES_PATH = 'api/octopus/worktrees';
-
-export function octopusRunPath(legacy: string): string {
-  if (legacy.endsWith(LOCAL_AGENT_PREVIEW_PATH)) {
-    return legacy.replace(LOCAL_AGENT_PREVIEW_PATH, OCTOPUS_PREVIEW_PATH);
-  }
-  if (legacy.includes(LOCAL_AGENT_WORKTREES_PATH)) {
-    return legacy.replace(LOCAL_AGENT_WORKTREES_PATH, OCTOPUS_WORKTREES_PATH);
-  }
-  return legacy.replace(LOCAL_AGENT_RUNS_PATH, OCTOPUS_RUNS_PATH);
-}
-
+export const LOCAL_AGENT_PREVIEW_PATH = 'api/octopus/routing/preview';
+export const LOCAL_AGENT_WORKTREES_PATH = 'api/octopus/worktrees';
+export const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = 'api/octopus/worktrees/cleanup';
+export const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = 'api/octopus/worktrees/reconcile';
 export interface WorktreeConflictSummary {
   source: string[];
   generated: string[];

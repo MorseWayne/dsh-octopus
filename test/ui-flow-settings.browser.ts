@@ -1,7 +1,6 @@
 // Real browser scenario, bundled and invoked by scripts/test-ui-settings.mjs.
 // Credentials, Host APIs, and dispatch are intentionally absent from this fixture.
 import { createDefaultRoutingConfig, type RoutingConfig } from '../src/core/routing-policy.ts';
-import { formatAtlasCopy, type AtlasCopyKey } from '../src/ui/capability-atlas-copy.ts';
 import type { ModelAuthorizationForm, Route } from '../src/ui/model-grants.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
@@ -57,21 +56,6 @@ function get<E extends Element = HTMLElement>(selector: string, parent: ParentNo
 }
 function visible(node: Element): boolean { return node.getClientRects().length > 0; }
 function renderedText(node: HTMLElement): string { return node.innerText.replace(/\s+/g, ' ').trim(); }
-function labeledArea(parent: ParentNode, label: string): HTMLElement {
-  const area = [...parent.querySelectorAll<HTMLElement>('[aria-label], [aria-labelledby]')].find(node => {
-    const name = node.getAttribute('aria-label') ?? node.getAttribute('aria-labelledby')?.split(/\s+/)
-      .map(id => document.getElementById(id)?.textContent?.trim()).join(' ');
-    return visible(node) && name === label;
-  });
-  check(area, `Missing visible area ${label}`);
-  return area;
-}
-function definition(parent: ParentNode, label: string): HTMLElement {
-  const term = [...parent.querySelectorAll<HTMLElement>('dt')].find(node => visible(node) && renderedText(node) === label);
-  const value = term?.nextElementSibling;
-  check(value instanceof HTMLElement && value.tagName === 'DD' && visible(value), `Missing visible definition for ${label}`);
-  return value;
-}
 function button(label: string | RegExp, parent: ParentNode = document): HTMLButtonElement {
   const match = [...parent.querySelectorAll<HTMLButtonElement>('button')].find(node => {
     const name = node.getAttribute('aria-label') ?? renderedText(node);
@@ -80,13 +64,6 @@ function button(label: string | RegExp, parent: ParentNode = document): HTMLButt
   check(match, `Missing visible button ${label}`);
   return match;
 }
-function press(node: HTMLElement, key: string) {
-  node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-}
-function value(node: HTMLInputElement, next: string) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, next);
-  node.dispatchEvent(new InputEvent('input', { data: next, bubbles: true, inputType: 'insertText' }));
-}
 async function until(predicate: () => unknown, description: string) {
   const start = Date.now();
   while (!predicate()) {
@@ -94,14 +71,6 @@ async function until(predicate: () => unknown, description: string) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
-function inViewport(node: Element, label: string) {
-  const { left, right, top, bottom, width, height } = node.getBoundingClientRect();
-  check(width > 0 && height > 0 && left >= -1 && right <= innerWidth + 1 && top >= -1 && bottom <= innerHeight + 1,
-    `${label} clipped: [${left}, ${top}, ${right}, ${bottom}] in ${innerWidth}×${innerHeight}`);
-  const hit = document.elementFromPoint(left + width / 2, top + Math.min(height / 2, 12));
-  check(hit && node.contains(hit), `${label} is covered by ${hit?.tagName ?? 'nothing'}`);
-}
-
 function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false) {
   const initial = createDefaultRoutingConfig();
   initial.builtins.quick = { binding: retained };
@@ -168,7 +137,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   };
   const remoteSettings={describe:async()=>{
     await reconnectRevision.promise;
-    return {ok:true,value:{writable:true,namespaces:[{ns:'team-router',revision:form.snapshot.revision,value:form.snapshot.value}]}};
+    return {ok:true,value:{writable:true,namespaces:[{ns:'octopus',revision:form.snapshot.revision,value:form.snapshot.value}]}};
   }};
   const context = {
     effect(start: () => Disposer) { stopEffects.push(start()); },
@@ -185,7 +154,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     },
     configForms: {
       get(id: string) {
-        if (id === 'team-router') return form;
+        if (id === 'octopus') return form;
         check(id === grantsId, `Unexpected configForms.get(${id})`);
         return {
           getSnapshot: () => grantSnapshot,
@@ -203,7 +172,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
           },
         };
       },
-      whileServed(ids: string[], register: () => Disposer) { equal(ids, ['team-router'], 'Expected routing namespace'); return register(); },
+      whileServed(ids: string[], register: () => Disposer) { equal(ids, ['octopus'], 'Expected routing namespace'); return register(); },
     },
     slots: {
       inject(_key: string, register: () => Disposer) { return register(); },
@@ -224,8 +193,8 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     return globals.dtrTestRuntime[id];
   }).apply(context);
   const section = slots.get('settings.section');
-  equal(section?.options.id, 'team-router', 'Client did not register the Team Router Settings section');
-  equal(slots.get('plugins.bundle.config')?.options.key, 'dsh-team-router', 'Bundle details slot key changed');
+  equal(section?.options.id, 'octopus', 'Client did not register the Octopus Settings section');
+  equal(slots.get('plugins.bundle.config')?.options.key, 'dsh-octopus', 'Bundle details slot key changed');
   const root = dom.createRoot(get('#fixture'));
   root.render(react.createElement(section!.component, { t }));
   let second: ReturnType<typeof dom.createRoot> | undefined;
@@ -264,7 +233,7 @@ export async function run(scenario: string) {
   Object.assign(window, {
     fetch: async (url: URL | string) => {
       if (String(url).includes('/plugins/agy-acp/')) return Response.json({}, {status:503});
-      if (String(url).includes('local-agents/status')) return Response.json({agents:[],fresh:true});
+      if (String(url).includes('octopus/status')) return Response.json({agents:[],fresh:true});
       if (String(url).includes('octopus/host-tools')) return Response.json({tools:[]});
       return deny('fetch')();
     },
