@@ -795,6 +795,55 @@ test('local_agent_worktree host tool supports merge, conflict feedback, mark_mer
   const tracker = router.localAgents.tracker;
   const sessionId = String(owner.id);
 
+  // Queue through the Host while the native root has a real conversational turn in flight.
+  const pending = await createLocalAgentWorktree(repo, 'root-queue', baseDir);
+  writeFileSync(join(pending.path, 'review'), 'candidate');
+  const pendingId = tracker.start({ ...baseRunInput, sessionId, worktree: pending });
+  tracker.finish(pendingId, { phase: 'completed', response: 'Untrusted worker claim' });
+  const busy = h.adapter.holdNextRequest(req => req.sessionId === sessionId);
+  const conversation = h.drive(owner, 'Continue our current discussion');
+  await busy.started;
+  try {
+    await router.localAgents.routeActions().smartMerge!(sessionId);
+    assert.equal(owner.status, 'running');
+    assert.ok(!owner.inbox.nextStep.some(m => m.source.kind === 'octopus-root-review'));
+    assert.ok(!owner.inbox.nextTurn.some(m => m.source.kind === 'octopus-root-review'));
+    const result = await h.tool<{ items: { runId: string }[] }>(owner, 'local_agent_worktree', { action: 'pending' });
+    assert.deepEqual(result.items.map(r => r.runId), [pendingId]);
+    await assert.rejects(h.tool(other, 'local_agent_worktree', { action: 'inspect', members: [{ runId: pendingId, turn: 1 }] }), /decision_stale/);
+    const review = h.adapter.holdNextRequest(req => req.sessionId === sessionId);
+    busy.release();
+    const request = await review.started;
+    try {
+      assert.equal(request.purpose, undefined);
+      assert.ok(request.messages.some(m => m.source.kind === 'octopus-root-review'));
+    } finally { review.release(); }
+    await conversation;
+    await h.idle(owner);
+    assert.equal(tracker.get(pendingId)?.worktree?.agentMerge?.reason, 'waiting_for_root');
+    // The root finished without disposing this item. Cancel its next notification,
+    // then click concurrently: only one further ordinary review turn may start.
+    const cancelled = h.adapter.holdNextRequest(req => req.sessionId === sessionId);
+    await router.localAgents.routeActions().smartMerge!(sessionId);
+    await cancelled.started;
+    owner.cancel({ kind: 'user' });
+    cancelled.release();
+    await owner.whenIdle();
+    const interrupted = h.adapter.holdNextRequest(req => req.sessionId === sessionId);
+    await router.localAgents.routeActions().smartMerge!(sessionId);
+    await interrupted.started;
+    interrupted.fail(new Error('Provider interrupted the review'));
+    await owner.whenIdle();
+    assert.equal(tracker.get(pendingId)?.worktree?.agentMerge?.reason, 'waiting_for_root');
+    const count = h.requests(owner).filter(req => req.messages.at(-1)?.source.kind === 'octopus-root-review').length;
+    h.adapter.callToolOnNextRequest(sessionId, 'local_agent_worktree', { action: 'retain', members: [{ runId: pendingId, turn: 1 }], reason: 'The requested interface needs clarification' });
+    await Promise.all([1, 2].map(() => router.localAgents.routeActions().smartMerge!(sessionId)));
+    await owner.whenIdle();
+    assert.equal(h.requests(owner).filter(req => req.messages.at(-1)?.source.kind === 'octopus-root-review').length, count + 1);
+    assert.equal(tracker.get(pendingId)?.worktree?.agentMerge?.outcome, 'skipped');
+    assert.deepEqual((await router.localAgents.routeActions().smartMerge!(sessionId)).items, []);
+  } finally { busy.release(); }
+
   // 1) merge (squash + custom commit message) + cross-session rejection.
   const wtMerge = await createLocalAgentWorktree(repo, 'tool-merge', baseDir);
   writeFileSync(join(wtMerge.path, 'merged-by-tool.ts'), 'export const ok = true;\n', 'utf8');

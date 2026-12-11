@@ -18,6 +18,7 @@ import {
 import { routingConfigToDraft, routingDraftIssue, routingDraftToConfig } from '../src/ui/routing-editor.ts';
 import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
 import {
+  buildSessionSmartMergeHistory,
   clearSessionSmartMergeState,
   formatSessionSmartMergeSummary,
   latestSmartMerge,
@@ -668,6 +669,16 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     procBtn.props.onClick();
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(posts.length, 3, 'Clicking while server reports processing must not POST');
+
+    await publish('sess-other', [makeRun({ sessionId: 'sess-other', turns: 1, worktree: makeWorktree({
+      agentMerge: { rootReview: true, status: 'processing', stage: 'checking', reason: 'waiting_for_root', turn: 1 },
+    }) })]);
+    buttons.length = 0;
+    renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    const wake = buttons.find(b => b.props['data-smart-merge-action'] === 'session');
+    assert.equal(wake?.props.disabled, false);
+    await wake!.props.onClick();
+    assert.equal(posts.length, 4);
 
     clearSessionSmartMergeState();
   } finally {
@@ -1440,5 +1451,40 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
   } finally {
     for (const unsub of unsubscribers) unsub();
     for (const ctrl of streams.values()) ctrl.close();
+  }
+});
+
+test('root review cards and history show the current action, actor and final disposition in both languages', async () => {
+  const { exports: { LocalAgentWorktreeToolView } } = await loadInteractiveUiModule('src/ui/LocalAgentToolViews.tsx');
+  for (const dict of [en, zh]) {
+    const t = makeT(dict);
+    const card = (action: string, result: object) => renderToStaticMarkup(React.createElement(LocalAgentWorktreeToolView, {
+      phase: 'result', t, block: { content: [{ type: 'text', text: JSON.stringify({ action, ...result }) }] },
+    }));
+    assert.ok(card('pending', { ok: true, items: [{}, {}] }).includes(t('rootPendingCount', { count: 2 })));
+    const repair = card('repair', { ok: true, round: 2, handedBack: true });
+    assert.ok(repair.includes(t('rootRepairSent', { round: 2 })));
+    assert.ok(!repair.includes(t('repair_completed')));
+    for (const [action, title, success] of [['covered', 'rootCoveredAction', 'wtSmartMergeOutcomeAiCovered'],
+      ['retain', 'rootRetainAction', 'wtSmartMergeOutcomeSkipped']] as const) {
+      const failed = card(action, { ok: false, error: 'decision_stale' });
+      assert.ok(failed.includes(t(title)) && failed.includes(t('localAgentsPhaseFailed')) && !failed.includes(t(success)));
+    }
+    const review = { turn: 1, rootReview: true, status: 'processing', stage: 'checking', reason: 'waiting_for_root' };
+    assert.equal(formatWorktreeAgentMergeSummary(makeWorktree({ agentMerge: review }), t)?.badge, t('waiting_for_root'));
+    const history = (wt: LocalAgentWorktreeInfo) => buildSessionSmartMergeHistory({ sessionId: 'fixture', runs: [
+      makeRun({ sessionId: 'fixture', turns: 1, worktree: wt })], canInspectRun: true, t })[0]!;
+    const retained = makeWorktree({ agentMerge: { ...review, status: 'needs_attention', stage: 'complete',
+      outcome: 'skipped', actor: 'root', reason: 'Missing acceptance criteria' } });
+    assert.equal(history(retained).actorKind, 'agent');
+    assert.equal(history(retained).actorLabel, t('rootRetained'));
+    assert.equal(history(retained).reasonText, 'Missing acceptance criteria');
+    assert.equal(formatWorktreeAgentMergeSummary(retained, t)?.detail, 'Missing acceptance criteria');
+    const acknowledged = makeWorktree({ status: 'merged', acknowledgedWithoutProof: true, agentMerge: {
+      turn: 1, status: 'needs_attention', outcome: 'blocked', stage: 'awaiting_decision', reason: 'coverage_uncertain' } });
+    assert.equal(history(acknowledged).category, 'user_acknowledged');
+    assert.equal(history(acknowledged).reasonText, t('wtAgentMergeAckHint'));
+    assert.equal(formatWorktreeAgentMergeSummary(acknowledged, t)?.detail, t('wtAgentMergeAckHint'));
+    assert.equal(history(acknowledged).progress?.at(-1)?.reason, 'coverage_uncertain');
   }
 });

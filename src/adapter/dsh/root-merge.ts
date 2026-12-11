@@ -1,0 +1,274 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { randomUUID } from 'node:crypto';
+import { isLocalAgentRunLive, type WorktreeAgentMerge, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
+import { advanceMain, checkMainAvailable, finishCheckoutSync } from './checkout-sync.ts';
+import { inspectRootMerge, retainCoveredWorktree, MergeDecisionRequired, verifyRootMerge, removeIntegratedWorktree, commonGitDirectory, localMainHead, isPublishedOnMain } from './local-agent-worktree.ts';
+import { assertCheckoutOwner, assertWritable, eligible, type MergeHost } from './smart-merge.ts';
+
+export type MergeMember = { runId: string; turn: number; snapshot?: string };
+export function rootPending(run: LocalAgentRunSnapshot) {
+  const wt = run.worktree;
+  return wt?.status === 'active' && !wt.acknowledgedWithoutProof && wt.agentMerge?.rootReview &&
+    wt.agentMerge.turn === (run.turns ?? 1) && wt.agentMerge.stage !== 'complete' && !isLocalAgentRunLive(run.phase);
+}
+
+function save(host: MergeHost, runId: string, tree: LocalAgentWorktreeInfo, receipt: WorktreeAgentMerge) {
+  // A button click may have taken over while verification was running.
+  const live = host.tracker.get(runId, false)?.worktree?.agentMerge;
+  if (receipt.automatic && live?.automatic === false && live.batchId === receipt.batchId && live.turn === receipt.turn)
+    receipt = { ...receipt, automatic: false };
+  host.tracker.updateWorktree(runId, { ...tree, agentMerge: receipt });
+  host.tracker.assertRunPersisted(runId);
+}
+
+export function queuedReview(run: LocalAgentRunSnapshot, automatic: boolean, batchId = randomUUID(), batchStartedAt = Date.now()): WorktreeAgentMerge | undefined {
+  const wt = run.worktree;
+  if (!wt || wt.status !== 'active' || wt.acknowledgedWithoutProof || isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) return;
+  const turn = run.turns ?? 1, prior = wt.agentMerge;
+  if (prior?.turn === turn) {
+    if (prior.stage === 'complete' || prior.status === 'merged' || prior.outcome === 'acknowledged' || prior.outcome === 'ai_covered') return;
+    if (prior.rootReview && prior.automatic && !automatic) return { ...prior, automatic: false };
+    if (prior.rootReview || prior.checkoutSync || prior.plannedCommit) return prior;
+  }
+  return { rootReview: true, automatic, batchId, batchStartedAt, turn, targetBranch: 'main',
+    status: 'processing', stage: 'checking', reason: 'waiting_for_root', repairRounds: prior?.repairRounds ?? 0,
+    progress: [{ at: batchStartedAt, step: 'queued', reason: 'waiting_for_root' }] };
+}
+
+export function queueRootReviews(host: MergeHost, sessionId: string) {
+  const batchId = randomUUID(), batchStartedAt = Date.now();
+  const items = [];
+  for (const selected of host.tracker.list(sessionId)) {
+    const run = host.tracker.get(selected.runId, false);
+    if (!run?.worktree || run.sessionId !== sessionId || run.turns !== selected.turns) continue;
+    const receipt = queuedReview(run, false, batchId, batchStartedAt);
+    if (!receipt) continue;
+    if (receipt !== run.worktree.agentMerge) save(host, run.runId, run.worktree, receipt);
+    else host.tracker.assertRunPersisted(run.runId);
+    items.push({ ...receipt, runId: run.runId });
+  }
+  return { ok: true as const, items };
+}
+
+function assertOwner(host: MergeHost, owner: Agent) {
+  host.signal.throwIfAborted();
+  if (!host.isRoot(owner) || host.ctx.agents.get(owner.id) !== owner || owner.session.id !== owner.id)
+    throw new Error('owner_unavailable');
+}
+
+async function cleanVerified(host: MergeHost, owner: Agent, runId: string, wt: LocalAgentWorktreeInfo,
+  receipt: WorktreeAgentMerge, common: string, expected?: { worker: string; tree: string; index: string }) {
+  if (!host.cleanupAfterMerge() || !host.baseDir) return;
+  const authorize = () => {
+    assertOwner(host, owner);
+    assertWritable(host.ctx, owner, [wt.repoRoot, common]);
+    assertCheckoutOwner(host, runId, wt);
+    const live = host.tracker.get(runId, false);
+    if (!host.cleanupAfterMerge() || live?.worktree?.status !== 'merged' || live.worktree.mergeCommit !== wt.mergeCommit ||
+        live.worktree.directoryIdentity !== wt.directoryIdentity || live.sessionId !== owner.id ||
+        (live.turns ?? 1) !== receipt.turn || !host.allowed(runId)) throw new Error('run_changed');
+    host.tracker.assertRunPersisted(runId);
+  };
+  try {
+    authorize();
+    await removeIntegratedWorktree(wt, host.baseDir, authorize, expected ? { plan: expected } : {});
+  } catch (error) {
+    save(host, runId, wt, { ...receipt, cleanupReason: String(error) });
+    return;
+  }
+  save(host, runId, wt, { ...receipt, cleanup: 'removed' });
+}
+
+export async function runRootReview(host: MergeHost, owner: Agent, action: string, members: MergeMember[], reason?: string) {
+  assertOwner(host, owner);
+  const sessionId = String(owner.id);
+  if (action === 'pending') return host.tracker.list(sessionId).filter(rootPending).map(r => ({
+    runId: r.runId, turn: r.turns ?? 1, description: r.description, repo: r.worktree!.repoRoot, reason: r.worktree!.agentMerge!.reason,
+  }));
+  if (!members.length || new Set(members.map(m => m.runId)).size !== members.length ||
+      (action !== 'integrate' && members.length !== 1)) throw new Error('invalid_selection');
+  function current(member: MergeMember) {
+    assertOwner(host, owner);
+    const run = host.tracker.get(member.runId, false);
+    if (!run || run.sessionId !== sessionId || (run.turns ?? 1) !== member.turn || !rootPending(run) ||
+        run.worktree!.agentMerge!.checkoutSync || !host.allowed(run.runId) || run.queuedPrompts?.length) throw new Error('decision_stale');
+    return run;
+  }
+  const entries = members.map(member => {
+    const run = current(member);
+    return { member, run, wt: run.worktree!, receipt: run.worktree!.agentMerge! };
+  });
+  const first = entries[0]!;
+  const { run, wt, receipt } = first;
+  const repo = wt.repoRoot;
+  if (action === 'retain' || action === 'repair' || action === 'covered') {
+    if (!reason?.trim()) throw new Error('specific_reason_required');
+    if (action === 'retain') {
+      save(host, run.runId, wt, { ...receipt, status: 'needs_attention', stage: 'complete', outcome: 'skipped', actor: 'root', reason, cleanup: 'retained' });
+      return { retained: true, reason };
+    }
+  }
+  for (const e of entries) assertCheckoutOwner(host, e.run.runId, e.wt);
+  const common = await commonGitDirectory(repo);
+  const roots = [...new Set(entries.map(e => e.wt.repoRoot))];
+  for (const root of roots) {
+    if (root !== repo && await commonGitDirectory(root) !== common) throw new Error('different_repositories');
+  }
+  function authorize(publishing = false) {
+    for (const e of entries) {
+      const live = host.tracker.get(e.run.runId, false);
+      assertOwner(host, owner);
+      if (!live || live.sessionId !== sessionId || (live.turns ?? 1) !== e.member.turn || isLocalAgentRunLive(live.phase) ||
+          live.worktree?.status !== 'active' || live.worktree.agentMerge?.batchId !== e.receipt.batchId ||
+          live.worktree.path !== e.wt.path || live.worktree.directoryIdentity !== e.wt.directoryIdentity ||
+          live.worktree.branch !== e.wt.branch || live.worktree.repoRoot !== e.wt.repoRoot ||
+          live.worktree.baseBranch !== e.wt.baseBranch || live.worktree.baseCommit !== e.wt.baseCommit ||
+          live.worktree.baselineCommit !== e.wt.baselineCommit || live.worktree.agentMerge?.stage === 'complete' ||
+          live.worktree.acknowledgedWithoutProof ||
+          live.queuedPrompts?.length || !host.allowed(e.run.runId)) throw new Error('decision_stale');
+      if (publishing && live.worktree.agentMerge?.automatic && !host.autoMergeEnabled()) throw new Error('auto_merge_disabled');
+      if (action === 'integrate' && !eligible(live)) throw new Error('run_ineligible');
+      assertCheckoutOwner(host, e.run.runId, e.wt);
+    }
+    if (action === 'integrate') assertWritable(host.ctx, owner, [...roots, common]);
+  }
+  authorize(action === 'integrate' || action === 'repair' || action === 'covered');
+  if (action === 'inspect') {
+    const pin = await inspectRootMerge(wt);
+    authorize();
+    const detail = host.tracker.get(run.runId)!;
+    if (receipt.stage !== 'reviewing' || receipt.snapshot !== pin.snapshot) {
+      const { outcome, paths, ...review } = receipt;
+      save(host, run.runId, wt, { ...review, status: 'processing', stage: 'reviewing',
+        reason: 'root_reviewing', inspectedTargetCommit: pin.targetCommit, snapshot: pin.snapshot });
+    }
+    return { runId: run.runId, turn: receipt.turn, ...pin, sourceCheckout: wt.path, repo,
+      diffGuide: 'In sourceCheckout compare tracked files to base with git --literal-pathspecs diff --no-ext-diff --no-textconv <base> -- <path>. List new files with git ls-files --others --exclude-standard -z and read those named in changedPaths from sourceCheckout. Compare against targetCommit in repo. Reinspect if files or main change.',
+      originalRequest: detail.prompt ?? detail.transcript?.find(i => i.id === 'user-turn-1') ?? run.description,
+      latestCorrection: detail.latestDeliveredCorrection, report: detail.taskReport, repairRounds: receipt.repairRounds ?? 0,
+      maxRepairs: host.maxRepairs() };
+  }
+  async function checkPins() {
+    for (const e of entries) {
+      if (!e.member.snapshot || (await inspectRootMerge(e.wt)).snapshot !== e.member.snapshot) throw new Error('snapshot_changed');
+    }
+    authorize(true);
+  }
+  await checkPins();
+  if (action === 'covered') {
+    retainCoveredWorktree(wt, host.baseDir!);
+    save(host, run.runId, { ...wt, mergedAt: Date.now(), mergedVia: 'agent', status: 'merged', acknowledgedWithoutProof: true },
+      { ...receipt, stage: 'complete', status: 'merged', outcome: 'ai_covered', verified: false, evidence: reason!, reason: 'target_covers_task', cleanup: 'retained' });
+    return { covered: true, verified: false, retained: true, reason };
+  }
+  if (action === 'repair') {
+    assertWritable(host.ctx, owner, [repo]);
+    if (run.readOnly || run.receipt?.policyDenials || !run.threadId || (receipt.repairRounds ?? 0) >= host.maxRepairs()) throw new Error('repair_unavailable');
+    // Carry a manual takeover that happened during snapshot inspection into the repair turn.
+    const admitted = host.tracker.get(run.runId, false)!.worktree!.agentMerge!;
+    const round = (admitted.repairRounds ?? 0) + 1;
+    const turn = await host.repair(run, owner, 'Address this specific review finding in your existing worktree. Leave changes in the worktree for Host integration.\n' + reason,
+      { ...admitted, status: 'processing', stage: 'resolving', reason: 'resuming_agent', reviewGaps: [reason!], repairRounds: round,
+        progress: [...(receipt.progress ?? []), { step: 'repair', round, at: Date.now(), reason: 'resuming_agent', detail: reason! }] });
+    return { runId: run.runId, turn, round, handedBack: true };
+  }
+  if (action !== 'integrate') throw new Error('run_ineligible');
+  let result: Awaited<ReturnType<typeof verifyRootMerge>>;
+  try {
+    // A previous process may have published main and stopped before installing its index and files.
+    for (const other of host.tracker.list()) {
+      const tree = other.worktree, journal = tree?.agentMerge;
+      if (!tree || !journal || journal.stage === 'complete' || !(journal.checkoutSync || journal.revertSync)) continue;
+      if (roots.includes(tree.repoRoot) || await commonGitDirectory(tree.repoRoot) === common) throw new Error('checkout_sync_pending');
+    }
+    await checkMainAvailable(repo);
+    result = await verifyRootMerge(entries.map(e => ({ worktree: e.wt, snapshot: e.member.snapshot! })), host.signal, host.finalChecks);
+    authorize();
+    const failed = result.checks.some(check => check.status !== 'passed');
+    for (const e of entries) {
+      e.receipt = { ...e.receipt, reason: failed ? 'final_checks_failed' : 'checking_candidate', status: failed ? 'needs_attention' : 'processing',
+        stage: failed ? 'awaiting_decision' : 'checking',
+        progress: [...(e.receipt.progress ?? []), { at: Date.now(), step: 'review', reason: 'checking_candidate', checks: result.checks }] };
+      save(host, e.run.runId, e.wt, e.receipt);
+    }
+    if (failed) return { ok: false, reason: 'final_checks_failed', checks: result.checks };
+    if (result.commit === result.main) await checkPins();
+    if (result.commit !== result.main) {
+      await advanceMain(repo, result.main, result.commit, authorize, {
+        beforePublish: checkPins, authorizeCheckout: path => assertWritable(host.ctx, owner, [path]),
+        record(plan) {
+          for (const [i, e] of entries.entries()) {
+            e.receipt = { ...e.receipt, stage: 'syncing_checkout', checkoutSync: plan, plannedCommit: result.commit,
+              ...(entries.length === 1 && !result.plans[i]!.external && { decisionToken: randomUUID() }),
+              outcome: result.plans[i]!.external ? 'already_integrated' : 'newly_merged' };
+            save(host, e.run.runId, e.wt, e.receipt);
+          }
+        },
+      });
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const head = await localMainHead(repo).catch(() => undefined);
+    for (const e of entries) {
+      const live = host.tracker.get(e.run.runId, false);
+      if (live?.worktree?.agentMerge?.batchId !== e.receipt.batchId || (live?.turns ?? 1) !== e.member.turn ||
+          live?.worktree?.status !== 'active') continue;
+      const { checkoutSync, plannedCommit, decisionToken, ...review } = e.receipt;
+      if (checkoutSync && head !== checkoutSync.head) {
+        save(host, e.run.runId, live.worktree, { ...e.receipt, reason });
+        continue;
+      }
+      save(host, e.run.runId, live.worktree, { ...review, status: 'needs_attention', stage: 'awaiting_decision',
+        reason, outcome: error instanceof MergeDecisionRequired ? error.outcome : 'blocked',
+        ...(error instanceof MergeDecisionRequired && { paths: error.paths }) });
+    }
+    throw error;
+  }
+  for (const [i, e] of entries.entries()) {
+    const plan = result.plans[i]!;
+    const tree = { ...e.wt, status: 'merged' as const, mergedAt: Date.now(), mergeCommit: result.commit,
+      mergedVia: 'agent' as const, mergedSourceCommit: plan.worker };
+    const final = { ...e.receipt, status: 'merged', stage: 'complete', verified: true, commit: result.commit,
+      outcome: plan.external ? 'already_integrated' : 'newly_merged', reason: plan.external ? 'verified_external' : 'integration_verified',
+      cleanup: 'retained' } satisfies WorktreeAgentMerge;
+    save(host, e.run.runId, tree, final);
+    await cleanVerified(host, owner, e.run.runId, tree, final, common, plan);
+  }
+  return { ok: true, commit: result.commit, checks: result.checks, members };
+}
+
+/** Only finish a publication already witnessed by Git. An unpublished plan needs fresh owner review. */
+export async function recoverPublication(host: MergeHost, run: LocalAgentRunSnapshot) {
+  const wt = run.worktree!, prior = wt.agentMerge!, commit = prior.plannedCommit ?? prior.checkoutSync?.commit;
+  if (!run.sessionId || !commit || (prior.checkoutSync && prior.checkoutSync.commit !== commit)) return;
+  const owner = host.ctx.agents.get(SessionId(run.sessionId));
+  if (!owner) return;
+  const common = await commonGitDirectory(wt.repoRoot);
+  function check() {
+    assertOwner(host, owner!);
+    assertCheckoutOwner(host, run.runId, wt);
+    assertWritable(host.ctx, owner!, [wt.repoRoot, common]);
+    const live = host.tracker.get(run.runId, false);
+    if (live?.worktree?.status !== 'active' || live.turns !== run.turns || live.worktree.agentMerge?.batchId !== prior.batchId ||
+        live.sessionId !== run.sessionId || !host.allowed(run.runId) || isLocalAgentRunLive(live.phase)) throw new Error('decision_stale');
+  }
+  check();
+  const head = await localMainHead(wt.repoRoot);
+  if (prior.checkoutSync && head !== commit && head !== prior.checkoutSync.head) throw new Error('target_changed');
+  if (head !== commit && !await isPublishedOnMain(wt.repoRoot, commit)) {
+    check();
+    const { plannedCommit, checkoutSync, decisionToken, outcome, ...rest } = prior;
+    save(host, run.runId, wt, { ...rest, rootReview: true, stage: 'checking', reason: 'waiting_for_root' });
+    return;
+  }
+  if (prior.checkoutSync) await finishCheckoutSync(wt.repoRoot, prior.checkoutSync, check, path => assertWritable(host.ctx, owner, [path]), 'published');
+  check();
+  const tree = { ...wt, status: 'merged' as const, mergedAt: Date.now(), mergeCommit: commit, mergedVia: 'agent' as const };
+  const final = { ...prior, stage: 'complete', status: 'merged', verified: true,
+    outcome: prior.outcome === 'already_integrated' ? prior.outcome : 'newly_merged',
+    ...(!prior.rootReview && !prior.decisionToken && { decisionToken: randomUUID() }),
+    reason: 'recovered_commit', commit, cleanup: 'retained' } satisfies WorktreeAgentMerge;
+  save(host, run.runId, tree, final);
+  await cleanVerified(host, owner, run.runId, tree, final, common);
+}

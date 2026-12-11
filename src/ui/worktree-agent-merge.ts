@@ -1,4 +1,5 @@
 import {
+  finalWorktreeReceipt,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
   type MergeProgress,
@@ -1291,6 +1292,7 @@ export function parseSessionSmartMergeItem(raw: unknown): SessionSmartMergeItem 
 
 export function readWorktreeAgentMerge(worktree?: LocalAgentWorktreeInfo): WorktreeAgentMergeInfo | undefined {
   if (!worktree || typeof worktree !== 'object') return undefined;
+  if (worktree.agentMerge?.stage === 'awaiting_decision') worktree = finalWorktreeReceipt(worktree);
   const raw = (worktree as { agentMerge?: unknown }).agentMerge;
   let parsed: WorktreeAgentMergeInfo | undefined;
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -1316,7 +1318,7 @@ export function readWorktreeAgentMerge(worktree?: LocalAgentWorktreeInfo): Workt
       status: 'merged',
       // Preserve explicit ai_covered distinction even if a host also sets acknowledgedWithoutProof as a delete guard.
       outcome: parsed.outcome === 'ai_covered' ? 'ai_covered' : 'acknowledged',
-      stage: parsed.stage ?? 'complete',
+      stage: 'complete',
       verified: false,
       keptWorktree: true,
     };
@@ -2325,7 +2327,7 @@ export function buildSessionSmartMergeWorkflow(params: {
       : undefined;
 
     const waiting = item.progress?.at(-1)?.step === 'waiting';
-    const stageLabel = waiting ? t('mergewaiting') : queued
+    const stageLabel = item.reason === 'waiting_for_root' ? t('waiting_for_root') : waiting ? t('mergewaiting') : queued
       ? t('wtSmartMergeStageQueued')
       : isActive
         ? smartMergeStageLabel(effectiveStage, t) ?? t('wtSmartMergeStageProcessing')
@@ -2474,7 +2476,8 @@ function actorForOutcome(
           : t('wtSmartMergeActorUserUnverified'),
       };
     case 'deferred':
-      return { kind: 'user', label: t('wtSmartMergeActorUser') };
+      return worktree?.agentMerge?.rootReview ? { kind: 'agent', label: t('rootRetained') }
+        : { kind: 'user', label: t('wtSmartMergeActorUser') };
     case 'discarded':
       return { kind: 'user', label: t('wtSmartMergeOutcomeDiscarded') };
   }
@@ -2503,7 +2506,7 @@ export function buildSessionSmartMergeHistory(params: {
     let category: SmartMergeHistoryCategory | undefined;
     let outcome: SmartMergeHistoryEntry['outcome'] | undefined;
 
-    if (info?.progress && info.stage === 'awaiting_decision') {
+    if (wt.status === 'active' && !wt.acknowledgedWithoutProof && info?.progress && info.stage === 'awaiting_decision') {
       category = 'exception';
       outcome = info.outcome ?? 'blocked';
     } else if (info?.outcome === 'ai_covered') {
@@ -2677,6 +2680,8 @@ export function agentMergeReason(reason: string, t: Translate): string {
     case 'git_lock_busy': case 'target_busy': case 'git_operation_in_progress': return t('mergewaiting');
     case 'repair_required': return t('repair_required');
     case 'review_approved': return t('mergeReviewApproved');
+    case 'repair_returned': case 'repair_cancelled': case 'repair_interrupted': case 'auto_merge_disabled':
+    case 'checkout_sync_pending': case 'final_checks_failed': case 'root_reviewing': case 'waiting_for_root': return t(reason);
     case 'queued_for_main': return t('queued_for_main');
     case 'checking_candidate': return t('checking_candidate');
     case 'independent_review': return t('independent_review');
@@ -2783,7 +2788,8 @@ export function formatWorktreeAgentMergeSummary(
       tone: 'neutral',
       badge: t('wtSmartMergeOutcomeSkipped'),
       actor: actorForOutcome('deferred', worktree, info, t).label,
-      detail: t('wtAgentMergeSkippedHint'),
+      detail: worktree?.agentMerge?.rootReview && info.reason
+        ? sanitizeSmartMergeErrorText(info.reason) : t('wtAgentMergeSkippedHint'),
       ...(targetBranch ? { targetBranch } : {}),
       retainedWorktree,
     };
@@ -2799,7 +2805,7 @@ export function formatWorktreeAgentMergeSummary(
     return {
       status: 'processing',
       tone: 'info',
-      badge: stageText ? `${t('wtAgentMergeProcessing')} · ${stageText}` : t('wtAgentMergeProcessing'),
+      badge: info.reason === 'waiting_for_root' || info.reason === 'resuming_agent' ? t(info.reason) : stageText ? `${t('wtAgentMergeProcessing')} · ${stageText}` : t('wtAgentMergeProcessing'),
       detail: detailParts.join(' · ') || t('wtAgentMergeProcessingHint'),
       ...(info.commit ? { commit: info.commit } : {}),
       ...(targetBranch ? { targetBranch } : {}),

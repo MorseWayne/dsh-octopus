@@ -1116,7 +1116,7 @@ async function assertNoRepositoryChecks(info: LocalAgentWorktreeInfo) {
 
 /** Build the review from Git objects. Rebuilding a dirty snapshot may give it a
  * different commit timestamp, so bind the decision to tree, index and parent IDs. */
-async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
+async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
   if (!info.directoryIdentity) throw new Error('uncertain_baseline');
   await assertResolverGitConfig(info.repoRoot);
   await assertResolverGitConfig(info.path);
@@ -1144,7 +1144,6 @@ async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
   const paths = async (a: string, b: string) =>
     (await git(info.path, ['diff', '--no-renames', '--name-only', '-z', a, b])).split('\0').filter(Boolean);
   const changedPaths = await paths(base, tree);
-  if (!changedPaths.length) throw new Error('no_changes');
   const different = new Set(await paths(main.head, tree));
   const present = changedPaths.filter(p => !different.has(p));
   if (changedPaths.some(p => p.includes('\uFFFD'))) throw new Error('unsupported_path_encoding');
@@ -1153,16 +1152,34 @@ async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
 
   const snapshot = createHash('sha256').update(JSON.stringify([common, directoryIdentity(common), info.repoRoot, directoryIdentity(info.repoRoot), info.path, info.branch,
     info.directoryIdentity, info.baseBranch, base, main.head, targetTree, agent.head, tree, index])).digest('hex');
+  return { common, git, main, base, agent, tree, index, paths, changedPaths, present, external, targetTree, snapshot };
+}
+
+export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
+  return withMergeWorkspace(info.repoRoot, true, async opts => {
+    const { snapshot, main, base, agent, changedPaths } = await integrationSource(info, opts);
+    return { snapshot, targetCommit: main.head, base, workerHead: agent.head, changedPaths };
+  });
+}
+
+async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions, rootReviewed = false) {
+  const { common, git, main, base, agent, tree, index, paths, changedPaths, present, external, targetTree, snapshot } =
+    await integrationSource(info, opts);
+  if (!changedPaths.length) throw new Error('no_changes');
   if (info.preparedConflictPaths?.length &&
       (await remainingConflictMarkers(info.path, agent.commit, info.preparedConflictPaths, opts.env)).length)
     throw new Error('unresolved_markers');
   let mergedTree = targetTree;
   if (!external) {
     const moved = new Set(await paths(base === info.baselineCommit ? info.baseCommit : base, main.head));
-    const overlap = changedPaths.filter(p => moved.has(p));
+    // Paths already byte-for-byte present in main contribute no delta. Historical
+    // adoption/revert checks apply to the paths the root is actually publishing.
+    const adopted = new Set(present);
+    const pending = rootReviewed ? changedPaths.filter(p => !adopted.has(p)) : changedPaths;
+    const overlap = pending.filter(p => moved.has(p));
     // Dirty baselines, partial copies and integrated ancestry provide evidence
     // of a revised patch. Never offer to resolve these as fresh conflicts.
-    const revised = base !== info.baseCommit || present.length > 0 ||
+    const revised = base !== info.baseCommit || (!rootReviewed && present.length > 0) ||
       (agent.head !== base && await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', agent.head, main.head]));
     const decision = (outcome: 'diverged' | 'conflict', paths: string[]) =>
       new MergeDecisionRequired(outcome, paths, snapshot, common, agent.commit, main.head, changedPaths,
@@ -1173,22 +1190,22 @@ async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
     if (base !== main.head) {
       // Too much history to scan mechanically: let the hunk-by-hunk coverage review
       // compare the actual target content instead of stopping.
-      if (changedPaths.length > 256) throw decision('diverged', changedPaths);
+      if (pending.length > 256) throw decision('diverged', pending);
       const history = (await git(info.repoRoot, ['--literal-pathspecs', 'rev-list', '--first-parent', '--max-count=17',
-        base + '..' + main.head, '--', ...changedPaths])).trim().split('\n').filter(Boolean);
-      if (history.length > 16) throw decision('diverged', changedPaths);
+        base + '..' + main.head, '--', ...pending])).trim().split('\n').filter(Boolean);
+      if (history.length > 16) throw decision('diverged', pending);
       for (const commit of history.slice(1)) {
         const diff = async (other: string) => new Set((await git(info.repoRoot, ['--literal-pathspecs', 'diff',
-          '--no-renames', '--name-only', '-z', commit, other, '--', ...changedPaths])).split('\0'));
+          '--no-renames', '--name-only', '-z', commit, other, '--', ...pending])).split('\0'));
         const differentFromWorker = await diff(tree);
         const differentFromBase = await diff(base);
-        const revisedPaths = changedPaths.filter(p => !differentFromWorker.has(p) || (!moved.has(p) && differentFromBase.has(p)));
+        const revisedPaths = pending.filter(p => !differentFromWorker.has(p) || (!moved.has(p) && differentFromBase.has(p)));
         if (revisedPaths.length) throw decision('diverged', revisedPaths);
       }
     }
     const { merged, preview } = await planMerge({ ...info, baselineCommit: base }, opts, agent.commit, undefined, main, true);
     if (merged.conflicted) throw decision('conflict', [...merged.conflicts.source, ...merged.conflicts.generated]);
-    if (overlap.length) throw decision('diverged', overlap);
+    if (!rootReviewed && overlap.length) throw decision('diverged', overlap);
     if (preview.status !== 'clean') throw new Error(preview.status);
     mergedTree = merged.tree;
   }
@@ -1198,15 +1215,19 @@ async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
     await assertNoRepositoryChecks(info);
     try { await git(info.repoRoot, [...args, '--check', main.head, mergedTree]); }
     catch { throw new Error('diff_check_failed'); }
-    const patchArgs = [...args, '--binary', '--full-index', '--no-color'];
-    patch = await git(info.repoRoot, [...patchArgs, main.head, mergedTree]);
-    // Dirty-baseline context and preimage blob IDs can differ after the three-way
-    // merge. Review the actual candidate, bounded to the worker's changed paths.
-    if (info.baselineCommit && base === info.baselineCommit) {
+    const dirtyBaseline = info.baselineCommit && base === info.baselineCommit;
+    // A clean three-way merge may have a different preimage on main. Verify that its
+    // changes are confined to the paths from the inspected worktree.
+    if (dirtyBaseline || rootReviewed) {
       const scope = new Set(changedPaths);
       if ((await paths(main.head, mergedTree)).some(path => !scope.has(path))) throw new Error('integration_diff_changed');
-    } else if (patch !== await git(info.path, [...patchArgs, base, tree])) throw new Error('integration_diff_changed');
-    assertReviewablePatch(patch);
+    }
+    if (!rootReviewed) {
+      const patchArgs = [...args, '--binary', '--full-index', '--no-color'];
+      patch = await git(info.repoRoot, [...patchArgs, main.head, mergedTree]);
+      if (!dirtyBaseline && patch !== await git(info.path, [...patchArgs, base, tree])) throw new Error('integration_diff_changed');
+      assertReviewablePatch(patch);
+    }
   }
   return { common, main: main.head, worker: agent.head, tree, index, changedPaths, mergedTree, patch, snapshot, external };
 }
@@ -1477,20 +1498,39 @@ export async function checkDirectoryAgainstCommit(path: string, repo: string, he
   }, options);
 }
 
-export async function verifyFinalCode(info: LocalAgentWorktreeInfo, plan: Awaited<ReturnType<typeof prepareSmartMerge>>,
-  title: string, signal: AbortSignal, options: FinalCheckOptions = {}) {
-  return withMergeWorkspace(info.repoRoot, false, async opts => {
-    const current = await reviewPlan(info, opts);
-    if (current.main !== plan.main) throw new Error('target_changed');
-    if (current.snapshot !== plan.snapshot) throw new Error('snapshot_changed');
-    return inDetachedCheckout(info.repoRoot, plan.main, async path => {
-      const git = (args: string[]) => workspaceGit(path, args, opts.env);
-      await git(['read-tree', '--reset', '-u', plan.mergedTree]);
-      const commit = (await git([...snapshotAuthor, 'commit-tree', plan.mergedTree, '-p', plan.main, '-m', title])).stdout.trim();
-      await git(['update-ref', '--no-deref', 'HEAD', commit, plan.main]);
-      const checks = await checkDirectoryAgainstCommit(path, info.repoRoot, plan.main, signal, options);
-      return { commit, checks };
-    });
+export function verifyFinalCode(repo: string, commit: string, main: string, signal: AbortSignal, options: FinalCheckOptions) {
+  return inDetachedCheckout(repo, commit, path => checkDirectoryAgainstCommit(path, repo, main, signal, options));
+}
+
+/** Build immutable objects from the selected snapshots. Never stage in a user's checkout. */
+export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInfo; snapshot: string }[],
+  signal: AbortSignal, options: FinalCheckOptions) {
+  const repo = members[0]!.worktree.repoRoot;
+  return withMergeWorkspace(repo, false, async opts => {
+    const plans = [];
+    let candidate = '', main = '';
+    const git = (args: string[]) => workspaceGit(repo, args, opts.env).then(r => r.stdout.trim());
+    for (const member of members) {
+      const plan = await reviewPlan(member.worktree, opts, true);
+      if (plans.length && plans[0]!.common !== plan.common) throw new Error('different_repositories');
+      if (member.snapshot !== plan.snapshot || (main && main !== plan.main)) throw new Error('snapshot_changed');
+      plans.push(plan);
+      main = plan.main;
+      candidate ||= main;
+      if (plan.external) continue;
+      let tree = plan.mergedTree;
+      if (candidate !== main) {
+        const patch = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m', 'Selected worktree']);
+        const merged = await mergeTrees(repo, main, candidate, patch, opts);
+        if (merged.conflicted) throw new Error(conflictDescription(merged.conflicts));
+        tree = merged.tree;
+      }
+      candidate = await git([...snapshotAuthor, 'commit-tree', tree, '-p', main, '-m',
+        'Integrate ' + members.map(m => m.worktree.branch).join(', ')]);
+    }
+    if (candidate !== main) await git(['diff', '--check', main, candidate]);
+    const checks = candidate === main ? [] : await verifyFinalCode(repo, candidate, main, signal, options);
+    return { plans, main, commit: candidate, checks };
   });
 }
 
@@ -1507,6 +1547,10 @@ export async function applySmartMerge(info: LocalAgentWorktreeInfo, first: Await
   if (!commit) throw new Error('candidate_missing');
   await advanceMain(info.repoRoot, expectedHead, commit, authorize, sync);
   return { commit, sourceCommit: current.worker, external: false };
+}
+
+export async function localMainHead(repo: string) {
+  return (await runGit(repo, ['rev-parse', '--verify', 'refs/heads/main'])).stdout.trim();
 }
 
 export async function isPublishedOnMain(repo: string, commit: string) {

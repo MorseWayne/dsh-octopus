@@ -13,6 +13,7 @@ const limit = 16 * 1024 * 1024;
 export interface SyncHooks {
   authorizeCheckout(path: string): void;
   record(plan: CheckoutSync): void;
+  beforePublish?(): Promise<void>;
 }
 
 async function git(repo: string, args: string[], input?: Buffer | string, index?: string) {
@@ -171,7 +172,7 @@ async function build(repo: string, head: string, commit: string, root: string, s
   return files;
 }
 
-export async function advanceMain(repo: string, head: string, commit: string, authorize: () => void, hooks?: SyncHooks) {
+export async function advanceMain(repo: string, head: string, commit: string, authorize: (publishing?: boolean) => void, hooks?: SyncHooks) {
   authorize();
   const checkout = await target(repo);
   const plan: CheckoutSync = { head, commit, checkout, identity: checkout ? identity(checkout) : '', files: [] };
@@ -192,15 +193,17 @@ export async function advanceMain(repo: string, head: string, commit: string, au
   }
   authorize();
   hooks?.record(plan);
-  await finishCheckoutSync(repo, plan, authorize, hooks?.authorizeCheckout, false);
+  await finishCheckoutSync(repo, plan, authorize, hooks?.authorizeCheckout, false, hooks?.beforePublish);
 }
 
-export async function finishCheckoutSync(repo: string, plan: CheckoutSync, authorize: () => void,
-  authorizeCheckout?: (path: string) => void, resume = true) {
+export async function finishCheckoutSync(repo: string, plan: CheckoutSync, authorize: (publishing?: boolean) => void,
+  authorizeCheckout?: (path: string) => void, resume: boolean | 'published' = true, beforePublish?: () => Promise<void>) {
   const { checkout, head, commit, files } = plan;
   const current = (await git(repo, ['rev-parse', ref])).toString().trim();
+  if (resume === 'published' && current !== commit) throw new Error('target_changed');
   const published = resume && current === commit;
   if (!published && current !== head) throw new Error(resume ? 'checkout_changed' : 'target_changed');
+  if (!published) await beforePublish?.();
   if (await target(repo) !== checkout || (checkout && identity(checkout) !== plan.identity)) throw new Error('checkout_changed');
   if (checkout) {
     authorizeCheckout?.(checkout);
@@ -212,7 +215,7 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
           (!equal(i, f.index) && !(published && equal(i, f.target)))) throw conflict([f.path]);
     }
   }
-  authorize();
+  authorize(!published);
   if (!published) {
     try { await git(repo, ['update-ref', ref, commit, head]); }
     catch (error) {

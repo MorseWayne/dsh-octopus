@@ -95,6 +95,7 @@ export class LocalAgentTurnHistory {
         (data.response !== undefined && typeof data.response !== 'string') ||
         (data.error !== undefined && typeof data.error !== 'string')) throw new Error('Invalid turn result');
     return { runId: this.runId, turn, status: data.status,
+      ...(data.agentMerge?.rootReview && data.agentMerge.turn === turn ? { agentMerge: data.agentMerge } : {}),
       ...(data.callId ? { callId: data.callId } : {}),
       ...(data.taskReport ? { taskReport: data.taskReport } : {}),
       ...(data.receipt ? { receipt: data.receipt } : {}),
@@ -106,7 +107,7 @@ export class LocalAgentTurnHistory {
 
   save(result: LocalAgentTurnResult): LocalAgentTurnResult {
     const { turn, status } = result;
-    const ref: TurnReference = { turn, status, ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
+    const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: result.agentMerge }), ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
       try {
         writePrivateJson(join(this.dir, `${turn}.json`), result);

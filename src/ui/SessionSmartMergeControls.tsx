@@ -723,7 +723,8 @@ export function useSessionSmartMergeController(
   const submitting = smartMerge?.phase === 'submitting';
   const serverProcessing = pendingRuns.some(r => readWorktreeAgentMerge(r.worktree)?.status === 'processing');
   const decisionInFlight = uiState ? Object.keys(uiState.activeDecisions).length > 0 : false;
-  const busy = submitting || serverProcessing || decisionInFlight || Boolean(workflow?.hasActiveItems);
+  const canWakeRoot = pendingRuns.some(r => r.worktree?.agentMerge?.rootReview && !r.worktree.agentMerge.checkoutSync);
+  const busy = submitting || decisionInFlight || (!canWakeRoot && (serverProcessing || Boolean(workflow?.hasActiveItems)));
   const showButton = Boolean(scopedSessionId && (pendingCount > 0 || submitting));
   const suppressedSecondaryToast = workflow?.kind === 'complete_notice' && !isPrimarySurface;
   const showWorkflow = Boolean(workflow && !workflow.dismissed && !suppressedSecondaryToast);

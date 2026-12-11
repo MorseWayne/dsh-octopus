@@ -625,6 +625,8 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
 }
 
 const worktreeActionLabels = {
+  pending: 'rootPendingAction', inspect: 'wtInspect', integrate: 'wtMerge', covered: 'rootCoveredAction',
+  retain: 'rootRetainAction', repair: 'rootRepairAction',
   merge: 'wtMerge', mark_merged: 'wtMarkMerged', discard: 'wtDiscard', reconcile: 'wtReconcile',
 } as const;
 
@@ -642,10 +644,13 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
   const error = data?.ok === false || block.isError || (phase === 'result' && data?.ok !== true);
   const summary = phase !== 'result' ? t('localAgentsPhaseRunning') : error
     ? t(data?.conflict ? 'wtConflict' : 'localAgentsPhaseFailed')
-    : data?.alreadyMerged ? t('wtAlreadyMerged') : action === 'mark_merged' ? t(data?.verified ? 'wtVerified' : 'wtUnverified')
+    : action === 'pending' ? t('rootPendingCount', { count: Array.isArray(data?.items) ? data.items.length : 0 })
+    : action === 'inspect' ? t('wtSmartMergeStageReviewing') : action === 'repair' ? t('rootRepairSent', { round: Number(data?.round) })
+    : action === 'integrate' ? t('wtMergedAgent') : action === 'covered' ? t('wtSmartMergeAiCoveredMeta')
+    : action === 'retain' ? t('wtSmartMergeKeptMeta') : data?.alreadyMerged ? t('wtAlreadyMerged') : action === 'mark_merged' ? t(data?.verified ? 'wtVerified' : 'wtUnverified')
     : action === 'discard' ? t('localAgentsWorktreeDiscarded') : action === 'merge' ? t('wtMergedAgent') : t('wtReconciled');
   const detail = error ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
-    : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
+    : typeof data?.reason === 'string' ? data.reason : typeof data?.commit === 'string' ? data.commit : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
   return <div className="dtr-tv">
     <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>
     <div className="dtr-tv-card">

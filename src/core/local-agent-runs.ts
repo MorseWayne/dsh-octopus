@@ -278,6 +278,7 @@ export type MergeProgress = {
 };
 
 export type WorktreeAgentMerge = {
+  rootReview?: true;
   progress?: MergeProgress[];
   policyVersion?: number;
   firstWaitAt?: number;
@@ -296,7 +297,7 @@ export type WorktreeAgentMerge = {
   turn: number;
   stage?: 'checking' | 'reviewing' | 'merging' | 'syncing_checkout' | 'awaiting_decision' | 'resolving' | 'complete';
   outcome?: 'already_integrated' | 'newly_merged' | 'conflict' | 'diverged' | 'skipped' | 'acknowledged' | 'ai_covered' | 'blocked';
-  actor?: 'host' | 'reviewer' | 'user';
+  actor?: 'host' | 'reviewer' | 'user' | 'root';
   /** AI coverage closes the task record without Git integration proof. */
   verified?: boolean;
   inspectedTargetCommit?: string;
@@ -354,6 +355,22 @@ export interface LocalAgentWorktreeInfo {
   reconcileState?: WorktreeReconcileState | undefined;
   reconcileDetail?: string | undefined;
   setup?: LocalAgentWorktreeSetupSummary;
+}
+
+/** Older owner acknowledgements closed the worktree but left a live exception on its turn. */
+export function finalWorktreeReceipt(tree: LocalAgentWorktreeInfo): LocalAgentWorktreeInfo {
+  const prior = tree.agentMerge;
+  if (!tree.acknowledgedWithoutProof || !prior || (prior.stage === 'complete' && prior.status === 'merged' &&
+      (prior.outcome === 'acknowledged' || prior.outcome === 'ai_covered') && prior.verified === false)) return tree;
+  const { decisionToken, ...history } = prior;
+  const attempts = Array.isArray(prior.progress) ? prior.progress : [];
+  if (prior.stage === 'awaiting_decision' && prior.reason &&
+      !attempts.some(event => event?.reason === prior.reason || event?.detail === prior.reason)) {
+    history.progress = [...attempts, { at: tree.mergedAt ?? prior.batchStartedAt ?? 0, step: 'exception', reason: prior.reason }];
+  }
+  return { ...tree, agentMerge: { ...history, stage: 'complete', status: 'merged', verified: false, cleanup: 'retained',
+    outcome: prior.outcome === 'ai_covered' ? 'ai_covered' : 'acknowledged',
+    reason: prior.outcome === 'ai_covered' ? 'target_covers_task' : 'acknowledged_without_proof' } };
 }
 
 export interface LocalAgentQueuedPrompt {

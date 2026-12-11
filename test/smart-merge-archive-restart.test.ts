@@ -29,11 +29,18 @@ test('seven historical acknowledgements remain readable without being admitted t
     before.finish(id, { phase: 'completed', response: `original-${i}` });
     before.updateWorktree(id, { ...wt, status: i === 0 ? 'active' : 'merged', acknowledgedWithoutProof: true, agentMerge: {
       status: 'merged', turn: 1, outcome: 'acknowledged', stage: 'complete', cleanup: 'retained',
+      ...(i === 1 && { status: 'needs_attention', stage: 'awaiting_decision', outcome: 'blocked',
+        progress: [{ at: 1, step: 'exception', reason: 'conflict' }], decisionToken: 'stale' } as const),
       batchId: 'historical', batchStartedAt: 1, targetBranch: 'main', reason: 'user_acknowledged',
     } });
     ids.push(id);
   }
   before.flushToDisk();
+  const shard = JSON.parse(readFileSync(storagePath, 'utf8')).runs.find((r: { runId: string }) => r.runId === ids[1]);
+  const file = join(storagePath + '.runs', shard.file);
+  const stored = JSON.parse(readFileSync(file, 'utf8'));
+  Object.assign(stored.snapshot.worktree.agentMerge, { stage: 'awaiting_decision', status: 'needs_attention', outcome: 'blocked', decisionToken: 'stale' });
+  writeFileSync(file, JSON.stringify(stored));
   const tracker = new LocalAgentRunTracker({ storagePath });
   const cfg = { ...createDefaultRoutingConfig(), localAgents: { ...createDefaultLocalAgentsConfig(),
     worktreeAutoAgentMerge: true, worktreeCleanupAfterMerge: true } };

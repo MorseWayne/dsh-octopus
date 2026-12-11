@@ -22,6 +22,7 @@ import {
   LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
   LOCAL_AGENT_WORKTREES_PATH,
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
+  finalWorktreeReceipt,
   canResumeLocalAgentRun,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
@@ -165,7 +166,7 @@ export interface LocalAgentRouteActions {
 
 export interface LocalAgentTrackerOptions {
   storagePath?: string;
-  onRunSettled?: (snapshot: LocalAgentRunSnapshot) => void;
+  onRunSettled?: (snapshot: LocalAgentRunSnapshot) => LocalAgentWorktreeInfo['agentMerge'] | void;
   onRunEvicted?: (snapshot: LocalAgentRunSnapshot) => void;
 }
 
@@ -209,7 +210,7 @@ export class LocalAgentRunTracker {
   private readonly listeners = new Set<(change: LocalAgentTrackerChange) => void>();
   private readonly pendingNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly storagePath: string | undefined;
-  private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
+  private readonly onRunSettled: ((snapshot: LocalAgentRunSnapshot) => LocalAgentWorktreeInfo['agentMerge'] | void) | undefined;
   private readonly onRunEvicted: ((snapshot: LocalAgentRunSnapshot) => void) | undefined;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly store?: LocalAgentRunStore;
@@ -483,18 +484,27 @@ export class LocalAgentRunTracker {
         delete snapshot.latestDeliveredCorrection;
         delete snapshot.response;
         if (wasLive) delete snapshot.responsePreview;
+        if (snapshot.worktree && committed?.agentMerge?.rootReview && committed.agentMerge.turn === (snapshot.turns ?? 1))
+          snapshot.worktree.agentMerge = committed.agentMerge;
         if (committed?.taskReport) snapshot.taskReport = committed.taskReport;
         if (committed?.evidence) snapshot.evidence = committed.evidence;
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
-        if (snapshot.worktree?.agentMerge?.status === 'processing' && snapshot.worktree.agentMerge.stage !== 'syncing_checkout' &&
+        const interrupted = snapshot.worktree?.agentMerge;
+        if (wasLive && !committed && snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'resolving') {
+          snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
+            outcome: 'blocked', reason: 'repair_interrupted', progress: [...(interrupted.progress ?? []),
+              { at: now, step: 'exception', reason: 'repair_interrupted', detail: restartDetail }] };
+        }
+        if (snapshot.worktree?.agentMerge?.status === 'processing' && !snapshot.worktree.agentMerge.rootReview && snapshot.worktree.agentMerge.stage !== 'syncing_checkout' &&
             !(snapshot.worktree.agentMerge.stage === 'merging' && snapshot.worktree.agentMerge.plannedCommit)) {
           snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', actor: 'host', reason: 'review_interrupted',
             suggestedAction: 'Inspect the target and retained checkout before starting a new review.',
             ...(snapshot.worktree.agentMerge.stage && { stage: 'awaiting_decision', outcome: 'blocked', decisionToken: randomUUID() }) };
           this.dirty.add(item.runId);
         }
+        if (snapshot.worktree) snapshot.worktree = finalWorktreeReceipt(snapshot.worktree);
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
         if (wasLive || parsed.version !== 3) this.dirty.add(item.runId);
         this.records.set(item.runId, {
@@ -767,6 +777,7 @@ export class LocalAgentRunTracker {
   updateWorktree(runId: string, worktree: LocalAgentWorktreeInfo): LocalAgentRunSnapshot | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
+    worktree = finalWorktreeReceipt(worktree);
     rec.snapshot.worktree = { ...worktree };
     if (worktree.agentMerge) rec.history.recordMerge(worktree.agentMerge);
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
@@ -994,8 +1005,18 @@ export class LocalAgentRunTracker {
       this.appendEvent(runId, 'phase', outcome.phaseDetail ?? 'Stopped');
     }
 
+    // The turn body can reach disk before the run manifest. Record admission in both
+    // so a recovered completion keeps the policy decision made at settlement.
+    if (this.onRunSettled && rec.snapshot.worktree?.status === 'active') {
+      try {
+        const review = this.onRunSettled(cloneSnapshot(rec, false));
+        if (review) rec.snapshot.worktree.agentMerge = review;
+      } catch { /* listener errors must not break finish */ }
+    }
     const saved = rec.history.save({
-      runId, turn, status: outcome.phase, receipt, ...(taskReport ? { taskReport } : {}),
+      runId, turn, status: outcome.phase, receipt,
+      ...(rec.snapshot.worktree?.agentMerge?.rootReview && { agentMerge: rec.snapshot.worktree.agentMerge }),
+      ...(taskReport ? { taskReport } : {}),
       ...(rec.snapshot.turnCallId ? { callId: rec.snapshot.turnCallId } : {}),
       ...(rec.snapshot.evidence ? { evidence: deepCloneJson(rec.snapshot.evidence) } : {}),
       ...(rec.snapshot.routeSummary ? { routeSummary: rec.snapshot.routeSummary } : {}),
@@ -1010,11 +1031,6 @@ export class LocalAgentRunTracker {
       runId,
       ...(rec.snapshot.sessionId ? { sessionId: rec.snapshot.sessionId } : {}),
     }, true);
-    if (this.onRunSettled && rec.snapshot.worktree?.status === 'active') {
-      try {
-        this.onRunSettled(cloneSnapshot(rec, false));
-      } catch { /* listener errors must not break finish */ }
-    }
     return this.withIndexWarning(saved);
   }
 
@@ -1214,7 +1230,8 @@ export class LocalAgentRunTracker {
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' && !this.imagePins.has(rec.snapshot.runId))
+      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
+        !(rec.snapshot.worktree?.agentMerge?.rootReview && rec.snapshot.worktree.status === 'active' && rec.snapshot.worktree.agentMerge.stage !== 'complete') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
