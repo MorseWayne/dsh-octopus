@@ -314,6 +314,7 @@ export type WorktreeAgentMerge = {
   evidence?: string;
   reviewer?: string;
   cleanup?: 'removed' | 'retained';
+  cleanupReason?: string;
 };
 
 export type SmartMergeItem = WorktreeAgentMerge & { runId: string };

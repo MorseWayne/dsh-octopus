@@ -168,6 +168,7 @@ test('manual review pins full diff, merges once, retains checkout and persists t
   f.finish(id);
   const [first, duplicate] = await Promise.all([f.post(id), f.post(id)]);
   assert.equal(first.result.status, 'merged', JSON.stringify(first.result));
+  assert.equal(first.result.cleanup, 'retained');
   assert.equal(first.result.reviewer, 'fixture/reviewer');
   assert.deepEqual(first.result, duplicate.result);
   assert.equal(f.calls(), 1);
@@ -201,10 +202,10 @@ test('automatic review only admits new completions; manual duplicate shares the 
   release.resolve();
   const done = await duplicate;
   assert.equal(done.result.status, 'merged', JSON.stringify(done.result));
-  assert.equal(done.result.cleanup, 'retained');
+  assert.equal(done.result.cleanup, 'removed', done.result.cleanupReason);
   assert.deepEqual(f.reviews, [[fresh.id], [old.id]]);
-  assert.ok(existsSync(fresh.wt.path) && existsSync(old.wt.path));
-  assert.ok(f.git(f.repo, 'branch', '--list', fresh.wt.branch));
+  assert.ok(!existsSync(fresh.wt.path) && !existsSync(old.wt.path));
+  assert.equal(f.git(f.repo, 'branch', '--list', fresh.wt.branch), '');
 });
 
 for (const mode of ['reject', 'vague', 'stale-hash', 'ungrounded', 'changed', 'dirty-target', 'validation', 'denied', 'model', 'replaced', 'failed-tool', 'late-failed-tool', 'partial', 'conflict', 'wrong-branch'] as const) {
@@ -338,7 +339,7 @@ test('cleanup preserves the target of a host-created ignored shared symlink', as
   f.finish(id);
   const answer = await f.post(id);
   assert.equal(answer.result.status, 'merged', JSON.stringify(answer.result));
-  assert.equal(answer.result.cleanup, 'retained');
+  assert.equal(answer.result.cleanup, 'removed', answer.result.cleanupReason);
   assert.equal(readFileSync(join(f.repo, 'node_modules', 'keep'), 'utf8'), 'shared');
 });
 
@@ -356,6 +357,7 @@ test('cleanup rechecks local files after recording the merge', async t => {
   const answer = await f.post(id);
   assert.equal(answer.result.status, 'merged');
   assert.equal(answer.result.cleanup, 'retained');
+  assert.ok(answer.result.cleanupReason);
   assert.equal(readFileSync(join(wt.path, 'late-file'), 'utf8'), 'keep the new edit');
 });
 
@@ -386,7 +388,7 @@ test('age policy cannot remove a retained merge after its run record expires', a
   assert.ok(existsSync(wt.path));
 });
 
-test('unavailable owner cannot submit a review or merge', async t => {
+test('manual click retries the same owner_unavailable receipt once the root is live', async t => {
   const f = fixture(t);
   const { wt, id } = await f.start();
   f.mock.authorized = false;
@@ -396,6 +398,103 @@ test('unavailable owner cannot submit a review or merge', async t => {
   assert.equal(answer.result.reason, 'owner_unavailable');
   assert.equal(f.calls(), 0);
   assert.ok(existsSync(wt.path));
+  f.mock.authorized = true;
+  assert.equal((await f.post(id)).result.outcome, 'newly_merged');
+  assert.equal(f.calls(), 1);
+});
+
+test('manual click revalidates current-policy transient host receipts', async t => {
+  const f = fixture(t);
+  for (const reason of ['owner_model_unavailable', 'review_route_changed', 'run_changed', 'task_context_changed']) {
+    const { id, wt } = await f.start(reason, reason + '.txt');
+    f.finish(id);
+    f.tools.stopMaintenanceTimers();
+    f.tools.tracker.updateWorktree(id, { ...wt, agentMerge: { turn: 1, policyVersion: MERGE_POLICY_VERSION,
+      stage: 'awaiting_decision', status: 'needs_attention', outcome: 'blocked', reason } });
+  }
+  const result = await f.batch();
+  assert.equal(result.items.length, 4);
+  assert.ok(result.items.every((item: SmartMergeItem) => item.outcome === 'newly_merged'));
+});
+
+test('maintenance waits for a live root without replacing the receipt', async t => {
+  const f = fixture(t);
+  const { wt, id } = await f.start();
+  f.finish(id);
+  f.tools.stopMaintenanceTimers();
+  const prior = { turn: 1, status: 'needs_attention' as const, reason: 'old_policy' };
+  f.tools.tracker.updateWorktree(id, { ...wt, agentMerge: prior });
+  for (const loaded of [false, true]) {
+    f.mock.ownerOpen = loaded;
+    f.mock.authorized = !loaded;
+    await f.tools.runScheduledWorktreeMaintenance();
+    assert.deepEqual(f.tools.tracker.get(id)?.worktree?.agentMerge, prior);
+  }
+  f.mock.authorized = true;
+  await f.tools.runScheduledWorktreeMaintenance();
+  assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.outcome, 'newly_merged');
+});
+
+test('automatic completion without an owner writes no receipt and remains retryable', async t => {
+  const f = fixture(t);
+  const { id } = await f.start();
+  f.local.worktreeAutoAgentMerge = true;
+  f.mock.ownerOpen = false;
+  f.finish(id);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge, undefined);
+  f.mock.ownerOpen = true;
+  const merged = Promise.withResolvers<void>();
+  const off = f.tools.tracker.subscribe(() => {
+    if (f.tools.tracker.get(id)?.worktree?.agentMerge?.status === 'merged') merged.resolve();
+  });
+  t.after(off);
+  await f.tools.runScheduledWorktreeMaintenance();
+  await merged.promise;
+});
+
+test('automatic review resumes when its owner returns mid-batch', async t => {
+  const f = fixture(t);
+  const { id } = await f.start();
+  f.local.worktreeAutoAgentMerge = true;
+  const waiting = Promise.withResolvers<void>();
+  const off = f.tools.tracker.subscribe(() => {
+    if (f.tools.tracker.get(id)?.worktree?.agentMerge?.retryWhenIdle) waiting.resolve();
+  });
+  t.after(off);
+  f.mock.duringReview = async () => { f.mock.ownerOpen = false; };
+  f.finish(id);
+  await waiting.promise;
+  const prior = f.tools.tracker.get(id)?.worktree?.agentMerge;
+  assert.equal(prior?.stage, 'checking');
+  assert.equal(prior?.reason, 'owner_unavailable');
+  await f.tools.runScheduledWorktreeMaintenance();
+  assert.deepEqual(f.tools.tracker.get(id)?.worktree?.agentMerge, prior);
+  f.mock.ownerOpen = true;
+  f.mock.duringReview = async () => {};
+  await f.tools.runScheduledWorktreeMaintenance();
+  assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.outcome, 'newly_merged');
+});
+
+for (const lock of ['none', 'worktree', 'ref']) test('verified external smart merge honors safe cleanup with lock ' + lock, async t => {
+  const f = fixture(t);
+  const { id, wt } = await f.start();
+  f.git(wt.path, 'add', '.');
+  f.git(wt.path, 'commit', '-qm', 'worker');
+  f.git(f.repo, 'merge', '--ff-only', wt.branch);
+  const locked = lock !== 'none';
+  if (lock === 'worktree') f.git(f.repo, 'worktree', 'lock', wt.path);
+  if (lock === 'ref') writeFileSync(join(f.repo, '.git', 'refs', 'heads', wt.branch + '.lock'), 'reserved');
+  f.local.worktreeCleanupAfterMerge = true;
+  f.finish(id);
+  f.tools.stopMaintenanceTimers();
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'already_integrated');
+  assert.equal(result.status, 'merged');
+  assert.equal(result.cleanup, locked ? 'retained' : 'removed');
+  if (locked) assert.match(result.cleanupReason, /lock/i);
+  assert.equal(existsSync(wt.path), locked);
+  assert.equal(Boolean(f.git(f.repo, 'branch', '--list', wt.branch)), locked);
 });
 
 test('repository validation hooks require human verification before reviewed integration', async t => {
@@ -492,7 +591,7 @@ test('a disjoint outside commit after the first verified sibling rebuilds the ne
   assert.equal(f.calls(), 2);
 });
 
-test('session closes during review, then restart replays attention without reviewing again', async t => {
+test('session closes during review; manual click after restart reviews and merges', async t => {
   const f = fixture(t);
   const run = await f.start();
   f.finish(run.id);
@@ -500,9 +599,11 @@ test('session closes during review, then restart replays attention without revie
   const res = await f.batch();
   assert.equal(res.items[0].reason, 'owner_unavailable');
   f.mock.ownerOpen = true;
-  assert.deepEqual(await f.build().routeActions().smartMerge!('owner'), { ok: true, items: res.items });
-  assert.equal(f.calls(), 1);
-  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
+  f.mock.duringReview = async () => {};
+  const [retried] = (await f.build().routeActions().smartMerge!('owner')).items;
+  assert.equal(retried?.outcome, 'newly_merged');
+  assert.equal(f.calls(), 2);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), retried?.commit);
   assert.ok(existsSync(run.wt.path));
 });
 
@@ -1214,9 +1315,13 @@ test('restart recovers an already published candidate with its original commit a
   assert.equal(result.plannedCommit, result.commit);
   f.tools.tracker.updateWorktree(id, { ...wt, agentMerge: { ...result, status: 'processing', stage: 'syncing_checkout' } });
   const restored = f.build();
+  f.local.worktreeCleanupAfterMerge = true;
   const [recovered] = (await restored.routeActions().smartMerge!('owner')).items;
   assert.equal(recovered?.commit, result.commit);
   assert.equal(recovered?.outcome, 'newly_merged');
+  assert.equal(recovered?.cleanup, 'removed', recovered?.cleanupReason);
+  assert.ok(!existsSync(wt.path));
+  assert.equal(f.git(f.repo, 'branch', '--list', wt.branch), '');
   assert.equal(f.calls(), 1);
   assert.ok((await f.decide(recovered!, 'revert', {}, restored)).ok);
   assert.equal(f.git(f.repo, 'diff', f.base, 'main'), '');

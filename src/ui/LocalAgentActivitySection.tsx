@@ -12,12 +12,8 @@ import {
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
-import { WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import { SessionSmartMergePanel, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import {
-  SessionSmartMergeButton,
-  SessionSmartMergeHistory,
-  SessionSmartMergeHistoryButton,
-  SessionSmartMergeWorkflow,
   useSessionSmartMergeController,
 } from './SessionSmartMergeControls.tsx';
 import {
@@ -328,19 +324,24 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
     getSessionSmartMergeVersion,
     getSessionSmartMergeVersion,
   );
+  const controller = useSidebarMerge(sessionId, runs, t, dismissOverlay);
   const hasSmartMergeState = hasVisibleSessionSmartMergeState(sessionId);
   if (runs.length === 0) {
     if (!sessionId || !hasSmartMergeState) return null;
     return (
       <div className="dtr-la-list" data-local-agents-section="">
         <style>{PANEL_STYLES}{worktreeActionStyles}</style>
-        <LocalAgentSessionPanelActions t={t} sessionId={sessionId} {...(dismissOverlay ? { dismissOverlay } : {})} />
+        <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>
       </div>
     );
   }
 
-  const foldable = runs.length > FOLD_LIMIT + 1;
-  const shown = foldable && !unfolded ? runs.slice(0, FOLD_LIMIT) : runs;
+  const panelIds = new Set(controller.pendingRuns.map(run => run.runId));
+  if (controller.showWorkflow) for (const row of controller.workflow?.rows ?? []) panelIds.add(row.runId);
+  if (controller.historyOpen) for (const entry of controller.history) panelIds.add(entry.runId);
+  const activity = runs.filter(run => !panelIds.has(run.runId));
+  const foldable = activity.length > FOLD_LIMIT + 1;
+  const shown = foldable && !unfolded ? activity.slice(0, FOLD_LIMIT) : activity;
 
   const openRun = (run: LocalAgentRunSnapshot) => {
     markRead(run.runId, run.finishedAt ?? run.updatedAt);
@@ -367,7 +368,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
     <div className="dtr-la-list" data-local-agents-section="">
       <style>{PANEL_STYLES}{worktreeActionStyles}</style>
       {/* The Host replaces the title's trailing slot with a drag handle on hover. */}
-      {sessionId && <LocalAgentSessionPanelActions t={t} sessionId={sessionId} {...(dismissOverlay ? { dismissOverlay } : {})} />}
+      {sessionId && <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>}
       {shown.map(run => {
         const live = isLocalAgentRunLive(run.phase);
         const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
@@ -429,7 +430,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         >
           {unfolded
             ? t('localAgentsFoldLess')
-            : t('localAgentsFoldMore', { count: runs.length - FOLD_LIMIT })}
+            : t('localAgentsFoldMore', { count: activity.length - FOLD_LIMIT })}
         </button>
       )}
     </div>
@@ -496,8 +497,13 @@ export interface LocalAgentSessionPanelActionsProps {
 }
 
 export function LocalAgentSessionPanelActions({ t, sessionId, dismissOverlay }: LocalAgentSessionPanelActionsProps) {
+  const { runs } = useLocalAgentRuns(sessionId);
+  const controller = useSidebarMerge(sessionId, runs, t, dismissOverlay);
+  return <SessionSmartMergePanel controller={controller} t={t} variant="sidebar"/>;
+}
+
+function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalAgentRunSnapshot[], t: Translate, dismissOverlay?: () => void) {
   const scopedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
-  const { runs: rawRuns } = useLocalAgentRuns(scopedSessionId);
   const { markRead } = useLocalAgentUnread();
   const onInspectRun = React.useCallback((runId: string) => {
     const match = rawRuns.find(r => r.runId === runId && (!scopedSessionId || r.sessionId === scopedSessionId));
@@ -507,23 +513,13 @@ export function LocalAgentSessionPanelActions({ t, sessionId, dismissOverlay }: 
     }
   }, [dismissOverlay, markRead, rawRuns, scopedSessionId]);
   const canInspect = canOpenLocalAgentRunInSidebar();
-  const controller = useSessionSmartMergeController(
+  return useSessionSmartMergeController(
     scopedSessionId,
     rawRuns,
     t,
     { variant: 'sidebar', ...(canInspect ? { onInspectRun } : {}) },
   );
 
-  if (!controller.showButton && !controller.showWorkflow && controller.history.length === 0 && !controller.historyOpen) return null;
-
-  return (
-    <div className="dtr-la-header-actions" data-session-smart-merge="">
-      <SessionSmartMergeButton controller={controller} t={t} />
-      <SessionSmartMergeHistoryButton controller={controller} t={t} />
-      <SessionSmartMergeWorkflow controller={controller} t={t} variant="sidebar" />
-      <SessionSmartMergeHistory controller={controller} t={t} variant="sidebar" />
-    </div>
-  );
 }
 
 export function LocalAgentRunsCard({ t }: { t: Translate }) {

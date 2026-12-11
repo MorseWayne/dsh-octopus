@@ -2292,9 +2292,25 @@ export class LocalAgentTools {
 
   async runScheduledWorktreeMaintenance(now = Date.now()): Promise<{ reconciled: number; cleaned: string[] }> {
     if (this.lifetime.signal.aborted) return { reconciled: 0, cleaned: [] };
+    // Retry only completions already admitted for automatic merge.
+    for (const [sessionId, batch] of this.autoMerges) {
+      if (batch.timer) continue;
+      for (const [id, run] of batch.runs) {
+        const current = this.tracker.get(id, false);
+        if (current?.worktree?.status !== 'active' || current.turns !== run.turns) batch.runs.delete(id);
+      }
+      if (batch.runs.size && this.access.config().localAgents?.worktreeAutoAgentMerge) {
+        if (!this.liveMergeOwner(sessionId)) continue;
+        this.autoMerges.delete(sessionId);
+        await this.smartMerge(sessionId, [...batch.runs.values()]);
+      } else {
+        this.autoMerges.delete(sessionId);
+      }
+    }
     for (const run of this.tracker.list()) {
       const receipt = run.worktree?.agentMerge;
       if (!receipt || !run.sessionId || isLocalAgentRunLive(run.phase)) continue;
+      if (!this.liveMergeOwner(run.sessionId)) continue;
       if (run.worktree?.status === 'merged' && receipt.stage === 'syncing_checkout' &&
           receipt.decisionToken && receipt.batchId) {
         const request = { runId: run.runId, sessionId: run.sessionId, turn: receipt.turn, batchId: receipt.batchId,
@@ -2372,7 +2388,12 @@ export class LocalAgentTools {
     return !this.lifetime.signal.aborted && this.access.config().localAgents?.worktreeCleanupAfterMerge === true;
   }
 
-  private readonly autoMerges = new Map<string, { runs: Map<string, LocalAgentRunSnapshot>; timer: ReturnType<typeof setTimeout> }>();
+  private liveMergeOwner(sessionId: string) {
+    const owner = this.ctx.agents?.get?.(SessionId(sessionId));
+    return !!owner && owner.session.id === sessionId && this.access.root(owner);
+  }
+
+  private readonly autoMerges = new Map<string, { runs: Map<string, LocalAgentRunSnapshot>; timer?: ReturnType<typeof setTimeout> }>();
 
   private collectSmartMerge(sessionId: string, run?: LocalAgentRunSnapshot) {
     if (this.lifetime.signal.aborted) return;
@@ -2382,6 +2403,10 @@ export class LocalAgentTools {
     const runs = previous?.runs ?? new Map<string, LocalAgentRunSnapshot>();
     if (run) runs.set(run.runId, run);
     const timer = setTimeout(() => {
+      if (!this.liveMergeOwner(sessionId) && this.access.config().localAgents?.worktreeAutoAgentMerge) {
+        this.autoMerges.set(sessionId, { runs });
+        return;
+      }
       this.autoMerges.delete(sessionId);
       if (this.lifetime.signal.aborted) return;
       if (!this.access.config().localAgents?.worktreeAutoAgentMerge) {
@@ -2406,14 +2431,15 @@ export class LocalAgentTools {
     });
     const keys = new Set(runs.map(run => run.worktree!.repoRoot));
     keys.add('session:' + sessionId);
-    return this.withWorktreeWrites(keys, () => smartMergeBatch(this.mergeHost(automatic), sessionId, runs));
+    return this.withWorktreeWrites(keys, () => smartMergeBatch(this.mergeHost(automatic, !!completions), sessionId, runs));
   }
 
   private readonly checkBaselines: BaselineCache = new Map();
   private readonly checkScript: CheckRunner | undefined;
 
-  private mergeHost(automatic = false): MergeHost {
+  private mergeHost(automatic = false, background = automatic): MergeHost {
     return {
+      background, cleanupAfterMerge: () => this.cleanupAfterMerge(),
       automatic, ctx: this.ctx, tracker: this.tracker, baseDir: this.worktreeBaseDir, signal: this.lifetime.signal,
       isRoot: owner => this.access.root(owner),
       allowed: id => !this.pendingSteers.has(id) && (!automatic || !!this.access.config().localAgents?.worktreeAutoAgentMerge),

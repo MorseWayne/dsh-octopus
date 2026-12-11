@@ -9,7 +9,7 @@ import { isLocalAgentRunLive, type LocalAgentRunSnapshot, type LocalAgentWorktre
   type CheckoutSync, type MergeProgress, type SmartMergeDecision, type SmartMergeItem, type WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { commonGitDirectory, syncedBaselinePaths, applySmartMerge, prepareSmartMerge, verifyFinalCode, revertSmartMerge, isPublishedOnMain, MergeDecisionRequired, checkMergeDecision, refreshSiblingDecision,
-  prepareCoverage, retainCoveredWorktree, preparePinnedResolution, verifyPreparedResolution, verifyResolutionPlan, type PinnedResolution } from './local-agent-worktree.ts';
+  removeIntegratedWorktree, prepareCoverage, retainCoveredWorktree, preparePinnedResolution, verifyPreparedResolution, verifyResolutionPlan, type PinnedResolution } from './local-agent-worktree.ts';
 import { assessCoverage, coverageTask, mergeReviewInput, reviewMergeBatch, type MergeReviewInput, type MergeVerdict } from './reviewed-dispatch.ts';
 
 import { checkMainAvailable, finishCheckoutSync, restoreCheckoutBackups } from './checkout-sync.ts';
@@ -29,6 +29,8 @@ export interface MergeHost {
   isRoot(owner: Agent): boolean;
   allowed(runId: string): boolean;
   automatic: boolean;
+  background: boolean;
+  cleanupAfterMerge(): boolean;
   maxRepairs(): number;
   repair(run: LocalAgentRunSnapshot, owner: Agent, prompt: string, receipt: WorktreeAgentMerge): Promise<void>;
   finalChecks: FinalCheckOptions;
@@ -89,6 +91,11 @@ function assertWritable(ctx: Context, owner: Agent, paths: string[]) {
       (path === root || path.startsWith(root.endsWith(sep) ? root : root + sep))))) throw new Error('target_write_denied');
 }
 
+function retryableHostReason(reason?: string) {
+  return ['owner_unavailable', 'owner_model_unavailable', 'review_route_changed', 'run_changed',
+    'task_context_changed', 'worker_git_operation_in_progress'].includes(reason ?? '');
+}
+
 function canRepair(receipt: WorktreeAgentMerge) {
   if (receipt.reason?.startsWith('checkout_conflict') || receipt.checkoutSync) return false;
   return receipt.reason === 'final_check_regression' || receipt.reason?.startsWith('review_rejected:') ||
@@ -109,7 +116,9 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     conflict: Pick<MergeDecisionRequired, 'outcome' | 'snapshot' | 'paths'> }, continuation?: WorktreeAgentMerge, attempt = 1) {
   const { ctx, tracker } = host;
   const owner = ctx.agents?.get?.(SessionId(sessionId));
-  const model = owner?.model.current();
+  const ownerAvailable = () => !!owner && owner.session.id === sessionId &&
+    ctx.agents?.get?.(SessionId(sessionId)) === owner && host.isRoot(owner);
+  const model = ownerAvailable() ? owner!.model.current() : undefined;
   const route = model && { provider: model.provider, model: model.model };
   const items = new Map<string, SmartMergeItem>();
   const ready: Candidate[] = [];
@@ -135,7 +144,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       !!live.worktree?.directoryIdentity && !live.queuedPrompts?.length;
     if ((!eligible(live) && !inspectOnly) || !host.allowed(live.runId)) throw new Error('run_ineligible');
     assertCheckoutOwner(host, c.run.runId, c.wt);
-    if (!owner || owner.session.id !== sessionId || ctx.agents.get(SessionId(sessionId)) !== owner || !host.isRoot(owner)) throw new Error('owner_unavailable');
+    if (!owner || !ownerAvailable()) throw new Error('owner_unavailable');
     assertWritable(ctx, owner, [c.wt.repoRoot, ...(c.plan ? [c.plan.common] : [])]);
     if (c.input) {
       const liveRoute = owner.model.current();
@@ -184,7 +193,42 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     items.set(runId, { ...receipt, runId });
   }
 
+  async function finishVerified(c: Candidate, receipt: WorktreeAgentMerge, wt: LocalAgentWorktreeInfo) {
+    finish(c, receipt, wt);
+    if (!host.cleanupAfterMerge() || !host.baseDir) return;
+    const tree = { ...wt, agentMerge: receipt };
+    let common: string;
+    const check = () => {
+      host.signal.throwIfAborted();
+      const live = current(c, 'merged');
+      if (live.worktree?.agentMerge?.batchId !== receipt.batchId || live.queuedPrompts?.length ||
+          !host.allowed(c.run.runId)) throw new Error('run_changed');
+      if (!owner || !ownerAvailable()) throw new Error('owner_unavailable');
+      assertWritable(ctx, owner, [tree.repoRoot, common]);
+      assertCheckoutOwner(host, c.run.runId, tree);
+      if (!host.cleanupAfterMerge()) throw new Error('cleanup_disabled');
+      tracker.assertRunPersisted(c.run.runId);
+    };
+    // The outer repository write lock is already held. The remover takes only the path lock.
+    const updated = { ...receipt };
+    try {
+      common = await commonGitDirectory(tree.repoRoot);
+      check();
+      await removeIntegratedWorktree(tree, host.baseDir, check, resolution ? { pinnedResolution: true } : { ...(c.plan && { plan: c.plan }) });
+      updated.cleanup = 'removed';
+    } catch (error) {
+      updated.cleanupReason = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    }
+    const live = tracker.get(c.run.runId, false);
+    if (!live?.worktree || live.worktree.status !== 'merged' || (live.turns ?? 1) !== c.turn ||
+        !isDeepStrictEqual(live.worktree.agentMerge, receipt)) return;
+    c.receipt = updated;
+    save(c, live.worktree);
+    items.set(c.run.runId, { ...updated, runId: c.run.runId });
+  }
+
   function attention(c: Candidate, error: unknown, fallback?: MergeDecisionRequired) {
+    if (host.background && !ownerAvailable()) error = new Error('owner_unavailable');
     if (error instanceof MergeDecisionRequired && !eligible(c.run)) error = new Error('run_ineligible');
     const checkoutError = error instanceof Error && (error.message.startsWith('checkout_conflict:') ||
       ['git_lock_busy', 'git_operation_in_progress', 'target_changed'].includes(error.message));
@@ -200,13 +244,14 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     if (receipt.reason === 'final_check_regression' && c.receipt.suggestedAction)
       receipt.suggestedAction = c.receipt.suggestedAction;
     delete receipt.retryWhenIdle;
-    const waiting = ['git_operation_in_progress', 'git_lock_busy'].includes(receipt.reason!);
+    const ownerWait = host.background && receipt.reason === 'owner_unavailable';
+    const waiting = ownerWait || ['git_operation_in_progress', 'git_lock_busy'].includes(receipt.reason!);
     if (waiting) receipt.firstWaitAt ??= Date.now();
-    if (waiting && Date.now() - receipt.firstWaitAt! >= MAX_WAIT_MS) receipt.reason = 'waiting_timeout';
+    if (waiting && !ownerWait && Date.now() - receipt.firstWaitAt! >= MAX_WAIT_MS) receipt.reason = 'waiting_timeout';
     if (waiting && receipt.reason !== 'waiting_timeout') {
       receipt.retryWhenIdle = true;
       receipt.stage = receipt.checkoutSync ? 'syncing_checkout' : 'checking';
-      receipt.suggestedAction = 'Retry after the main checkout is available.';
+      receipt.suggestedAction = ownerWait ? 'Retry when the session owner is available.' : 'Retry after the main checkout is available.';
       progress(receipt, 'waiting', receipt.reason!);
     } else if (canRepair(receipt) && c.run.threadId && eligible(c.run) && (receipt.repairRounds ?? 0) < host.maxRepairs() && !resolution) {
       receipt.status = 'processing';
@@ -238,6 +283,12 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       continue;
     }
     const prior = run.worktree.agentMerge;
+    if (host.background && !ownerAvailable() && !continuation && !resolution) {
+      // This admission never started. Do not feed a prior conflict back into the repair loop.
+      items.set(runId, { runId, turn, status: 'needs_attention', reason: 'owner_unavailable' });
+      continue;
+    }
+    const manualHostRetry = !host.background && retryableHostReason(prior?.reason);
     const stalePolicy = prior && needsPolicyReview(prior);
     const interruptedMerge = prior?.turn === turn && prior.stage === 'merging' && !!prior.plannedCommit;
     const syncing = prior?.turn === turn && prior.checkoutSync && (prior.stage === 'syncing_checkout' ||
@@ -259,7 +310,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       // Old attention receipts had no decision identity. Upgrade the selected
       // row on demand so it can be skipped without replaying a rejected review.
       const legacy = prior.status === 'needs_attention' && !prior.stage;
-      if (!stalePolicy && legacy && !['uncertain_baseline', 'target_dirty', 'conflict', 'diverged', 'run_ineligible', 'external_merge_unverified', 'overlapping_changes'].includes(prior.reason ?? '')) {
+      if (!stalePolicy && legacy && !manualHostRetry && !['uncertain_baseline', 'target_dirty', 'conflict', 'diverged', 'run_ineligible', 'external_merge_unverified', 'overlapping_changes'].includes(prior.reason ?? '')) {
         finish(c, { ...batch, ...prior, targetBranch: c.wt.baseBranch, stage: 'awaiting_decision',
           outcome: 'blocked', decisionToken: randomBytes(16).toString('base64url') });
         continue;
@@ -269,7 +320,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
         (prior.attemptedSnapshot && prior.reason !== 'review_interrupted'));
       const explicitRetry = !host.automatic && !prior.checkoutSync && (prior.reason?.startsWith('checkout_conflict') ||
         prior.reason === 'waiting_timeout' || prior.reason === 'target_changed');
-      if (!stalePolicy && !legacy && !refreshable && !explicitRetry) {
+      if (!stalePolicy && !legacy && !refreshable && !explicitRetry && !manualHostRetry) {
         items.set(runId, { ...prior, runId });
         continue;
       }
@@ -285,7 +336,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
           authorize(c);
           assertWritable(ctx, owner!, [common]);
         }, path => assertWritable(ctx, owner!, [path]));
-        finish(c, { ...c.receipt, status: 'merged', stage: 'complete', outcome: 'newly_merged', commit: sync.commit,
+        await finishVerified(c, { ...c.receipt, status: 'merged', stage: 'complete', outcome: 'newly_merged', commit: sync.commit,
           reason: 'recovered_commit', cleanup: 'retained', decisionToken: randomBytes(16).toString('base64url') },
           { ...c.wt, status: 'merged', mergeCommit: sync.commit, mergedAt: Date.now(), mergedVia: 'agent' });
         continue;
@@ -294,7 +345,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       if (prior?.turn === turn && !prior.checkoutSync && prior.plannedCommit && (interruptedMerge || prior.retryWhenIdle) && await isPublishedOnMain(c.wt.repoRoot, prior.plannedCommit)) {
         authorize(c);
         const commit = prior.plannedCommit;
-        finish(c, { ...c.receipt, status: 'merged', stage: 'complete', outcome: 'newly_merged', commit,
+        await finishVerified(c, { ...c.receipt, status: 'merged', stage: 'complete', outcome: 'newly_merged', commit,
           actor: 'host', reason: 'recovered_commit', cleanup: 'retained', decisionToken: randomBytes(16).toString('base64url') },
           { ...c.wt, status: 'merged', mergeCommit: commit, mergedAt: Date.now(), mergedVia: 'agent' });
         continue;
@@ -314,6 +365,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
       if (head !== undefined && head !== c.plan.main) throw new Error('target_changed');
       heads.set(c.wt.repoRoot, c.plan.main);
       if (!c.plan.external) {
+        if (!route) throw new Error('owner_model_unavailable');
         authorize(c);
         await checkMainAvailable(c.wt.repoRoot);
         await verifyCandidate(c, resolution?.pinned.checkout ?? c.wt, c.plan);
@@ -444,7 +496,7 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
         ...(merged.external ? { reason: 'verified_external' } : {}), cleanup: 'retained' };
       current(c, 'active');
       if (!merged.external) receipt.decisionToken = randomBytes(16).toString('base64url');
-      finish(c, receipt, wt);
+      await finishVerified(c, receipt, wt);
     } catch (err) { attention(c, err); }
   }
   for (const c of decisions) {
@@ -459,7 +511,8 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
         decision = await refreshSiblingDecision(c.wt, decision, heads.get(c.wt.repoRoot)!);
         c.decision = decision;
       }
-      if (prior?.turn === c.turn && !needsPolicyReview(prior) && prior.attemptedSnapshot && prior.snapshot === decision.snapshot) {
+      if (prior?.turn === c.turn && !needsPolicyReview(prior) && prior.attemptedSnapshot && prior.snapshot === decision.snapshot &&
+          (!retryableHostReason(prior.reason) || (host.background && !prior.retryWhenIdle))) {
         c.receipt = prior;
         save(c);
         items.set(runId, { ...prior, runId });
@@ -546,10 +599,14 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     const id = selectedRun.runId;
     const item = items.get(id);
     const run = tracker.get(id);
-    if (deferred.has(id) || !item || !run?.worktree || !canRepair(item) || item.stage === 'complete' ||
+    if (deferred.has(id) || !item || !run?.worktree || item.retryWhenIdle || !canRepair(item) || item.stage === 'complete' ||
         run.worktree.agentMerge?.decisionToken !== item.decisionToken || isLocalAgentRunLive(run.phase)) continue;
     const round = (item.repairRounds ?? 0) + 1;
     const { runId: _, ...previous } = item;
+    if (host.background && !ownerAvailable()) {
+      attention({ run, wt: run.worktree, turn: item.turn, receipt: previous }, new Error('owner_unavailable'));
+      continue;
+    }
     if (!eligible(run) || !owner || !host.allowed(id) || !run.threadId || round > host.maxRepairs()) {
       if (item.status === 'processing') {
         const stopped: WorktreeAgentMerge = { ...previous, status: 'needs_attention', stage: 'awaiting_decision' };
@@ -585,7 +642,11 @@ export async function smartMergeBatch(host: MergeHost, sessionId: string, select
     } catch (error) {
       const live = tracker.get(id);
       if (!live?.worktree || isLocalAgentRunLive(live.phase) || live.worktree.agentMerge?.batchId !== receipt.batchId) continue;
-      const failed: WorktreeAgentMerge = { ...previous, stage: 'awaiting_decision', status: 'needs_attention', turn: live.turns ?? 1, reason: String(error), progress: receipt.progress!, repairRounds: round };
+      if (host.background && !ownerAvailable()) {
+        attention({ run: live, wt: live.worktree, turn: live.turns ?? 1, receipt }, new Error('owner_unavailable'));
+        continue;
+      }
+      const failed: WorktreeAgentMerge = { ...previous, stage: 'awaiting_decision', status: 'needs_attention', turn: live.turns ?? 1, reason: error instanceof Error ? error.message : String(error), progress: receipt.progress!, repairRounds: round };
       progress(failed, 'exception', 'repair_failed', { detail: String(error) });
       tracker.updateWorktree(id, { ...live.worktree, agentMerge: failed });
       tracker.assertRunPersisted(id);
@@ -777,6 +838,8 @@ export async function decideSmartMerge(host: MergeHost, request: SmartMergeDecis
         live.worktree.directoryIdentity !== wt.directoryIdentity || live.worktree.branch !== wt.branch ||
         live.worktree.repoRoot !== wt.repoRoot || live.worktree.baseBranch !== wt.baseBranch ||
         (live.turns !== turn && (live.turns !== turn + 1 || live.worktree.agentMerge.stage !== 'resolving'))) return stale;
+    if (batchResolution && host.background && (host.ctx.agents?.get?.(SessionId(sessionId)) !== owner || !host.isRoot(owner)))
+      throw new Error('owner_unavailable');
     return save({ ...prior, turn: live.turns ?? turn, status: 'needs_attention', stage: 'awaiting_decision', outcome: 'conflict', actor: 'host',
       suggestedAction: 'Inspect the conflict and correct the reported issue before explicitly retrying resolution.',
       reason: String(error instanceof Error ? error.message : error).slice(0, 500), decisionToken: randomBytes(16).toString('base64url') }, live.worktree);

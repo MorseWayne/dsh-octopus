@@ -65,17 +65,17 @@ export function resolveFocusIndexAfterRemoval(
 }
 
 export const sessionSmartMergeStyles = `
-.dtr-la-header-actions {
+.smw-head.dtr-la-header-actions {
+  justify-content: flex-start;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
   flex-wrap: wrap;
-  margin-block: 2px 6px;
+
 }
 .dtr-la-smart-merge-btn,
-.wt-dock button.dtr-la-smart-merge-btn,
 .wt-actions button.dtr-la-smart-merge-btn {
   flex: none;
   white-space: nowrap;
@@ -91,7 +91,6 @@ export const sessionSmartMergeStyles = `
   cursor: pointer;
 }
 .dtr-la-smart-merge-btn:hover:not(:disabled),
-.wt-dock button.dtr-la-smart-merge-btn:enabled:hover,
 .wt-actions button.dtr-la-smart-merge-btn:enabled:hover {
   background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4b8fe2) 18%, transparent);
 }
@@ -115,17 +114,15 @@ export const sessionSmartMergeStyles = `
   color: var(--dsw-alias-label-primary, CanvasText);
 }
 .dtr-la-smart-merge-btn:focus-visible,
-.wt-dock button.dtr-la-smart-merge-btn:focus-visible,
 .wt-actions button.dtr-la-smart-merge-btn:focus-visible,
 .smw-history-trigger:focus-visible,
-.smw-card:focus-visible,
+.smw-section:focus-visible,
 .smw-card button:focus-visible,
 .smw-row:focus-visible {
   outline: 1.5px solid var(--dsw-alias-brand-primary, #58a6ff);
   outline-offset: 1px;
 }
 .dtr-la-smart-merge-btn:disabled,
-.wt-dock button.dtr-la-smart-merge-btn:disabled,
 .wt-actions button.dtr-la-smart-merge-btn:disabled,
 .smw-card button:disabled {
   opacity: 0.55;
@@ -639,7 +636,6 @@ export interface SessionSmartMergeController {
   submitDecision: (row: SmartMergeWorkflowRow, action: SmartMergeDecisionAction) => Promise<void>;
   toggleExpanded: () => void;
   dismiss: () => void;
-  openHistory: () => void;
   closeHistory: (restoreFocus?: boolean) => void;
   toggleHistory: () => void;
   togglePaths: (row: SmartMergeWorkflowRow) => void;
@@ -754,6 +750,7 @@ export function useSessionSmartMergeController(
     })) {
       return;
     }
+    setSmartMergeHistoryOpen(scopedSessionId, variant, false);
     const targetSessionId = scopedSessionId;
     try {
       const res = await requestSessionSmartMerge(targetSessionId);
@@ -793,7 +790,7 @@ export function useSessionSmartMergeController(
     } finally {
       void observeLocalAgentRunsList().refresh();
     }
-  }, [busy, pendingCount, pendingRuns, runs, scopedSessionId, smartMerge?.batchId, uiState]);
+  }, [busy, pendingCount, pendingRuns, runs, scopedSessionId, smartMerge?.batchId, uiState, variant]);
 
   const submitDecision = React.useCallback(async (row: SmartMergeWorkflowRow, action: SmartMergeDecisionAction) => {
     const targetSessionId = scopedSessionId;
@@ -896,10 +893,6 @@ export function useSessionSmartMergeController(
     dismissSmartMergeBatch(scopedSessionId, workflow.batchKey);
   }, [scopedSessionId, workflow]);
 
-  const openHistory = React.useCallback(() => {
-    setSmartMergeHistoryOpen(scopedSessionId, variant, true);
-  }, [scopedSessionId, variant]);
-
   const closeHistory = React.useCallback((restoreFocus = false) => {
     setSmartMergeHistoryOpen(scopedSessionId, variant, false);
     if (restoreFocus && typeof queueMicrotask === 'function') {
@@ -949,7 +942,6 @@ export function useSessionSmartMergeController(
     submitDecision,
     toggleExpanded,
     dismiss,
-    openHistory,
     closeHistory,
     toggleHistory,
     togglePaths,
@@ -1112,7 +1104,7 @@ export function SessionSmartMergeWorkflow({
       <section
         ref={cardRef}
         tabIndex={-1}
-        className="smw-card"
+        className="smw-section"
         data-smart-merge-workflow=""
         data-smart-merge-toast=""
         data-variant={variant}
@@ -1146,19 +1138,6 @@ export function SessionSmartMergeWorkflow({
             )}
           </div>
           <div className="smw-head-controls">
-            {controller.history.length > 0 && (
-              <button
-                type="button"
-                className="smw-icon-btn smw-link-btn"
-                data-smart-merge-open-history=""
-                onClick={event => {
-                  event?.stopPropagation?.();
-                  controller.openHistory();
-                }}
-              >
-                {t('wtSmartMergeViewHistory')}
-              </button>
-            )}
             <button
               type="button"
               className="smw-icon-btn"
@@ -1183,7 +1162,7 @@ export function SessionSmartMergeWorkflow({
       <section
         ref={cardRef}
         tabIndex={-1}
-        className="smw-card"
+        className="smw-section"
         data-smart-merge-workflow=""
         data-variant={variant}
         data-phase="error"
@@ -1226,7 +1205,7 @@ export function SessionSmartMergeWorkflow({
     <section
       ref={cardRef}
       tabIndex={-1}
-      className="smw-card"
+      className="smw-section"
       data-smart-merge-workflow=""
       data-variant={variant}
       data-phase={workflow.phase}
@@ -1271,19 +1250,6 @@ export function SessionSmartMergeWorkflow({
           )}
         </div>
         <div className="smw-head-controls">
-          {controller.history.length > 0 && (
-            <button
-              type="button"
-              className="smw-icon-btn smw-link-btn"
-              data-smart-merge-open-history=""
-              onClick={event => {
-                event?.stopPropagation?.();
-                controller.toggleHistory();
-              }}
-            >
-              {t('wtSmartMergeViewHistory')}
-            </button>
-          )}
           {workflow.canToggleDetails && (
             <button
               type="button"
@@ -1524,7 +1490,7 @@ export function SessionSmartMergeHistory({
   return (
     <section
       id={controller.historyId}
-      className="smw-card"
+      className="smw-section"
       data-smart-merge-history=""
       data-variant={variant}
       role="region"
@@ -1596,6 +1562,7 @@ export function SessionSmartMergeHistory({
                 {entry.outcome !== 'discarded' && (
                   <span>
                     {entry.cleanupState === 'removed' ? t('wtSmartMergeCleanedMeta') : t('wtSmartMergeKeptMeta')}
+                    {entry.cleanupReason && <> · {entry.cleanupReason}</>}
                   </span>
                 )}
               </div>

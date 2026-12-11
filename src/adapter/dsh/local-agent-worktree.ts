@@ -15,6 +15,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   realpathSync,
   rmSync,
   rmdirSync,
@@ -24,6 +25,7 @@ import {
 import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
+import { createInterface } from 'node:readline';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   isLocalAgentRunLive,
@@ -2495,6 +2497,13 @@ function isStrictPhysicalChild(baseDir: string, targetPath: string): boolean {
   }
 }
 
+function isSetupLink(info: LocalAgentWorktreeInfo, path: string) {
+  if (!info.setup?.linked?.includes(path) || normalizeWorktreeRelativePath(path) !== path) return false;
+  const link = join(info.path, path);
+  return lstatSync(link).isSymbolicLink() && realpathSync(dirname(link)) === dirname(link) &&
+    readlinkSync(link) === realpathSync(join(info.repoRoot, path));
+}
+
 async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string) {
   assertCleanupAllowed(baseDir, info.path);
   if (info.agentMerge?.outcome === 'ai_covered' || info.acknowledgedWithoutProof) throw new Error('external_merge_unverified');
@@ -2512,27 +2521,94 @@ async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: 
       (info.mergeCommit && !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', info.mergeCommit, destination])))
     throw new Error('unmerged_commits');
   const extra = (await runGit(info.path, ['ls-files', '--others', '-z'])).stdout.split('\0').filter(Boolean);
-  const shared = new Set(info.setup?.linked ?? []);
-  const isSetupLink = (path: string) => {
-    if (!shared.has(path) || normalizeWorktreeRelativePath(path) !== path) return false;
-    const link = join(info.path, path);
-    return lstatSync(link).isSymbolicLink() && realpathSync(dirname(link)) === dirname(link) &&
-      readlinkSync(link) === realpathSync(join(info.repoRoot, path));
-  };
-  if (extra.some(path => !isSetupLink(path)) ||
+  if (info.mergedSourceCommit && info.mergedSourceCommit !== head) throw new Error('source_changed');
+  if (extra.some(path => !isSetupLink(info, path)) ||
       (await runGit(info.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-uall'])).stdout)
     throw new Error('checkout_has_local_files');
   await verifyManagedWorktree({ ...info, status: 'active' });
-  if (info.mergedSourceCommit && info.mergedSourceCommit !== head) throw new Error('source_changed');
   return { head, ref };
+}
+
+/** A reviewed snapshot can include unstaged files. Prepare a fast-forward using a
+ * private index under Git's real index lock. Git checks working bytes again and
+ * refuses overwrites. A refused fast-forward leaves the original index intact. */
+async function fastForwardIntegratedSnapshot(info: LocalAgentWorktreeInfo, check: () => void,
+  expected?: Pick<Awaited<ReturnType<typeof prepareSmartMerge>>, 'worker' | 'tree' | 'index'>) {
+  const admin = (await runGit(info.path, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  if (existsSync(join(admin, 'locked'))) throw new Error('worktree_locked');
+  const index = join(admin, 'index');
+  const lock = index + '.lock';
+  closeSync(openSync(lock, 'wx', 0o600));
+  let ownsLock = true;
+  try {
+    await withMergeWorkspace(info.repoRoot, false, async opts => {
+      const plan = await reviewPlan(info, opts);
+      if (!plan.external || plan.main !== info.mergeCommit ||
+          (expected && (plan.worker !== expected.worker || plan.tree !== expected.tree || plan.index !== expected.index)))
+        throw new Error('checkout_has_local_files');
+      copyFileSync(index, lock);
+      const env = { ...opts.env, GIT_INDEX_FILE: lock };
+      await workspaceGit(info.path, ['read-tree', '-m', plan.index, plan.tree], env);
+      // Includes ignored files and paths deliberately excluded from the merge snapshot.
+      const extra = await workspaceGit(info.path, ['ls-files', '--others', '-z'], env);
+      if (extra.stdout.split('\0').some(path => path && !isSetupLink(info, path))) throw new Error('checkout_has_local_files');
+      await workspaceGit(info.path, ['update-index', '--refresh'], env);
+      check();
+      await workspaceGit(info.path, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', plan.main], env);
+      renameSync(lock, index);
+      ownsLock = false;
+    });
+  } finally {
+    if (ownsLock) rmSync(lock, { force: true });
+  }
+}
+
+// Reserve the exact ref before removing its checkout. A busy/moved ref or a
+// refused worktree removal aborts the Git transaction with both still present.
+async function removeCheckoutAndBranch(info: LocalAgentWorktreeInfo, ref: string, head: string, check: () => void) {
+  const transaction = execFileAsync('git', ['-c', 'core.hooksPath=' + devNull, 'update-ref', '--stdin'], {
+    cwd: info.repoRoot, timeout: GIT_TIMEOUT_MS * 2, windowsHide: true,
+  });
+  const ended = transaction.then(() => undefined, (error: Error) => error);
+  const input = transaction.child.stdin!;
+  const replies = createInterface({ input: transaction.child.stdout! });
+  // Git reports a refused transaction on process exit, possibly before our final write.
+  input.on('error', () => {});
+  try {
+    input.write('start\ndelete ' + ref + ' ' + head + '\nprepare\n');
+    for await (const reply of replies) {
+      if (reply !== 'prepare: ok') continue;
+      check();
+      await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
+      input.end('commit\n');
+      await transaction;
+      return;
+    }
+    throw await ended ?? new Error('branch_cleanup_unprepared');
+  } finally {
+    if (!input.writableEnded) input.end('abort\n');
+    replies.close();
+    await ended;
+  }
 }
 
 /** Safe cleanup never forces Git or prunes other registrations. Branch removal
  * compares the inspected commit, so moving the branch preserves the new ref. */
-export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string, check = () => {}) {
+export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string, check = () => {},
+  reviewed?: { pinnedResolution: true } | { plan?: Pick<Awaited<ReturnType<typeof prepareSmartMerge>>, 'worker' | 'tree' | 'index'> }) {
   return withWorktreePathLock(info.path, async () => {
-    const { head, ref } = await inspectIntegratedWorktree(info, baseDir);
+    let inspected;
+    try {
+      inspected = await inspectIntegratedWorktree(info, baseDir);
+    } catch (error) {
+      if (!reviewed || 'pinnedResolution' in reviewed || !(error instanceof Error) || error.message !== 'checkout_has_local_files') throw error;
+      check();
+      await fastForwardIntegratedSnapshot(info, check, reviewed.plan);
+      inspected = await inspectIntegratedWorktree({ ...info, mergedSourceCommit: info.mergeCommit! }, baseDir);
+    }
+    const { head, ref } = inspected;
     check();
+    if (reviewed) return removeCheckoutAndBranch(info, ref, head, check);
     await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
     await runGit(info.repoRoot, ['update-ref', '-d', ref, head]);
   });

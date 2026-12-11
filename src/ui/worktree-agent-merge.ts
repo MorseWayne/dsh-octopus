@@ -52,6 +52,7 @@ export interface WorktreeAgentMergeInfo {
   paths?: string[];
   decisionToken?: string;
   cleanup?: 'removed' | 'retained';
+  cleanupReason?: string;
   cleaned?: boolean;
   verified?: boolean;
   keptWorktree?: boolean;
@@ -276,6 +277,7 @@ export interface SmartMergeHistoryEntry {
   commit?: string;
   targetBranch?: string;
   cleanupState: 'removed' | 'retained';
+  cleanupReason?: string;
   canInspect: boolean;
 }
 
@@ -1228,6 +1230,7 @@ function parseAgentMergeFields(
   const paths = cleanOptionalPaths(record.paths);
   const decisionToken = isOpaqueToken(record.decisionToken) ? record.decisionToken : undefined;
   const cleanup = record.cleanup === 'removed' || record.cleanup === 'retained' ? record.cleanup : undefined;
+  const cleanupReason = cleanOptionalText(record.cleanupReason);
   const cleaned = options.deriveCleanedFromCleanup && cleanup !== undefined
     ? cleanup === 'removed'
     : typeof record.cleaned === 'boolean'
@@ -1259,6 +1262,7 @@ function parseAgentMergeFields(
     ...(paths !== undefined ? { paths } : {}),
     ...(decisionToken !== undefined ? { decisionToken } : {}),
     ...(cleanup !== undefined ? { cleanup } : {}),
+    ...(cleanupReason ? { cleanupReason } : {}),
     ...(cleaned !== undefined ? { cleaned } : {}),
     ...(verified !== undefined ? { verified } : {}),
     ...(keptWorktree ? { keptWorktree: true } : {}),
@@ -2598,6 +2602,7 @@ export function buildSessionSmartMergeHistory(params: {
       ...(commit ? { commit } : {}),
       ...(targetBranch ? { targetBranch } : {}),
       cleanupState,
+      ...(info?.cleanupReason && { cleanupReason: sanitizeSmartMergeErrorText(agentMergeReason(info.cleanupReason, t), info.decisionToken) }),
       canInspect: canInspectRun,
     });
   }
@@ -2697,6 +2702,7 @@ export function agentMergeReason(reason: string, t: Translate): string {
     case 'decision_stale': case 'stale_decision': case 'invalid_decision_token': case 'batch_changed': return t('wtSmartMergeDecisionStale');
     case 'unsupported_action': return t('wtSmartMergeDecisionUnsupported');
     case 'already_processing': return t('wtSmartMergeAlreadyProcessing');
+    case 'unmerged_commits': case 'checkout_has_local_files': return t('wtAgentMergeExtraChangesKept');
     case 'external_merge_unverified': return t('wtAgentMergeUnverifiedKept');
     case 'verified_external': return t('wtMergedExternal');
     case 'review_interrupted': return t('wtAgentMergeInterrupted');

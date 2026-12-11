@@ -593,7 +593,7 @@ test('extended smart-merge DTO parsers preserve fields, drop unknown optional en
   assert.deepEqual(mismatch, { ok: false, status: 200, error: 'invalid_smart_merge_result' });
 });
 
-test('live workflow card renders below dock and in sidebar, streams pending-POST host stages, gates and deduplicates conflict/divergence decisions across surfaces, keeps manual ack unverified, and preserves privacy', async () => {
+test('live workflow card renders once in dock and sidebar, streams pending-POST host stages, gates and deduplicates conflict/divergence decisions across surfaces, keeps manual ack unverified, and preserves privacy', async () => {
   const h = await createWorkflowHarness();
   const openedInSidebar: string[] = [];
   let dismissedOverlayCount = 0;
@@ -670,14 +670,13 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     startBtn.props.onClick({ stopPropagation() {} });
     assert.equal(h.batchPosts.length, 1);
 
-    // Immediately shows honest queued rows below .wt-dock (no fake stage or <progress> element).
     const queuedDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
-    const dockEndIdx = queuedDock.html.indexOf('class="wt-dock"');
     const cardIdx = queuedDock.html.indexOf('data-smart-merge-workflow=""');
-    assert.ok(dockEndIdx > -1 && cardIdx > dockEndIdx, 'Workflow card must appear below pending dock');
-    assert.match(queuedDock.html, /Refactor token verifier/);
-    assert.match(queuedDock.html, /Backport migration index/);
-    assert.match(queuedDock.html, /Drop unused flag/);
+    assert.equal((queuedDock.html.match(/class="smw-card"/g) ?? []).length, 1);
+    assert.doesNotMatch(queuedDock.html, /class="wt-dock"/);
+    for (const title of ['Refactor token verifier', 'Backport migration index', 'Drop unused flag']) {
+      assert.equal(queuedDock.html.split('>' + title + '<').length - 1, 1);
+    }
     assert.match(queuedDock.html, /等待开始/);
     assert.match(queuedDock.html, /共3项 · 已处理0项/);
     assert.doesNotMatch(queuedDock.html.slice(cardIdx), /<progress|检查中|审查中|合入中|解决冲突中/);
@@ -1008,7 +1007,7 @@ test('live workflow card renders below dock and in sidebar, streams pending-POST
     assert.doesNotMatch(toastDock.html, /人工确认 1/);
     const stripStyles = (html: string) => html.replace(/<style>[\s\S]*?<\/style>/g, '');
     assert.doesNotMatch(stripStyles(toastDock.html), /data-tone="warning"|data-tone="error"/);
-    const openHistoryBtn = toastDock.buttons.find(b => b.props['data-smart-merge-open-history'] === '');
+    const openHistoryBtn = toastDock.buttons.find(b => b.props['data-smart-merge-history-toggle'] === '');
     assert.ok(openHistoryBtn);
     openHistoryBtn.props.onClick({ stopPropagation() {} });
     const historyDock = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-live', t: tZh });
@@ -1374,8 +1373,8 @@ test('mixed 7-item progressing batch counts all disposed items, hides partial co
     ];
     await h.publish('sess-mix7', midBatch);
 
-    const midZh = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh, defaultExpanded: false });
-    const midEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tEn, defaultExpanded: false });
+    const midZh = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tZh });
+    const midEn = h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix7', t: tEn });
     assert.match(midZh.html, /共7项 · 已处理5项/);
     assert.match(midEn.html, /5 of 7 handled/);
     assert.match(midZh.html, /role="progressbar"[^>]*aria-valuenow="5"[^>]*aria-valuemin="0"[^>]*aria-valuemax="7"/);
@@ -1520,11 +1519,21 @@ test('cross-surface pending counts agree for mixed auto/manual runs, blocked awa
     const sidebar = h.render(h.exports.LocalAgentActivitySection, { sessionId: 'sess-counts', t: tZh });
     const grouped = h.exports.groupWorkbenchRuns(mixedRuns);
     assert.equal(grouped[0].pendingMergeCount, 2);
-    assert.match(dock.html, /2 个待合入/);
+    assert.doesNotMatch(dock.html, /class="wt-toggle"/);
     assert.match(dock.html, />智能合入（2）</);
     assert.match(badge.html, /2 个待合入/);
     assert.match(sidebar.html, />智能合入（2）</);
-    assert.equal((sidebar.html.match(/class="dtr-la-wt-subrow"/g) ?? []).length, 2);
+    assert.equal((sidebar.html.match(/class="dtr-la-wt-subrow"/g) ?? []).length, 0);
+    assert.equal((sidebar.html.match(/class="smw-card"/g) ?? []).length, 1);
+
+    for (const surface of [dock, sidebar]) {
+      for (const title of ['Plain pending', 'Blocked overlap']) {
+        assert.equal(surface.html.split('>' + title + '<').length - 1, 1);
+      }
+      assert.equal(surface.buttons.filter(button => button.props.className === 'wt-view').length, 1);
+      assert.equal(surface.buttons.filter(button => button.props.className === 'wt-merge').length, 1);
+      assert.equal(surface.buttons.filter(button => button.text === tZh('wtDiscard')).length, 1);
+    }
 
     // Blocked awaiting_decision offers only skip (no resolve / acknowledge) and explains overlapping_changes + next step.
     const blkActions = dock.buttons.filter(b => b.props['data-run-id'] === 'p-blocked').map(b => b.props['data-smart-merge-decision-action']);

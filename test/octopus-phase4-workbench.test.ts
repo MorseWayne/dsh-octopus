@@ -637,10 +637,10 @@ test('shipped client registers native slots, navigates the global layout and ret
     try {
       await publish(run, foreignRun, { ...run, runId: 'live', phase: 'running' });
       const single = renderDock();
-      for (const pattern of [/Fix toolbar · toolbar/, />View Diff</, />Merge</, />Discard</, />Reconcile</]) assert.match(single, pattern);
+      for (const pattern of [/>Fix toolbar</, />View Diff</, />Merge</, />Discard</, />Reconcile</]) assert.match(single, pattern);
       assert.doesNotMatch(single, /Foreign leak/);
-      assert.match(single, /<section class="wt-dock-shell"/);
-      assert.match(single, /<div class="wt-dock"><div class="wt-dock-row">/);
+      assert.match(single, /<div class="wt-dock-shell"/);
+      assert.match(single, /<li class="smw-row" data-run-id="first">/);
       externallyMerged = { ...run, worktree: { ...run.worktree, status: 'merged' } };
       updated = Promise.withResolvers<void>();
       const merge = buttons.get(t('wtMerge'));
@@ -653,14 +653,14 @@ test('shipped client registers native slots, navigates the global layout and ret
       const activity = slots.get('conversation.session.panel.section/local-agents')!;
       const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
       assert.doesNotMatch(sidebar, /Foreign leak/);
-      assert.match(sidebar, /<\/button><\/div><div class="dtr-la-wt-subrow"><div class="wt-actions"/);
+      assert.equal(sidebar.split('>Fix toolbar<').length - 1, 1);
+      assert.match(sidebar, />Discard</);
       await publish(run, ...Array.from({ length: 11 }, (_, i) => ({
         ...run, runId: 'menu-' + i, finishedAt: i + 2, description: 'Fix menu ' + i,
       })));
-      assert.match(renderDock(), /class="wt-dock-summary"[^>]*>Fix menu 10</);
-      assert.doesNotMatch(renderDock(), /Fix toolbar|Fix menu 9/);
-      assert.match(renderDock(), /aria-expanded="false"/);
-      assert.doesNotMatch(renderDock(), />Discard</);
+      assert.equal((renderDock().match(/<li class="smw-row"/g) ?? []).length, 12);
+      assert.match(renderDock(), />Fix menu 10</);
+      assert.match(renderDock(), />Discard</);
       const delegate = slots.get('tool.call.toolview/local_agent_delegate')!;
       const renderDelegate = () => renderToStaticMarkup(React.createElement(delegate, {
         t, sessionId, phase: 'result', useDisclosure: () => ({ expanded: false, toggle() {} }),

@@ -512,8 +512,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     assert.doesNotMatch(bodyZh, /交给 Agent 合入|Hand to Agent/);
     assert.ok(bodyZh.indexOf('data-smart-merge-action') < bodyZh.indexOf('Folded task 1'));
     assert.doesNotMatch(bodyZh, /Foreign leak/);
-    // Ensure folded row 6 is indeed hidden in the body while counted in the header!
-    assert.doesNotMatch(bodyZh, /Folded task 6/);
+    assert.equal(bodyZh.split('>Folded task 6<').length - 1, 1);
     assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
     assert.equal(posts.length, 0, 'Mount, render, and snapshot refresh must never POST smart-merge');
 
@@ -524,7 +523,6 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
       makeRun({ runId: 'z-2', sessionId: 'sess-zero', phase: 'running' }),
     ]);
     const zeroHeader = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-zero', t: tZh }));
-    assert.doesNotMatch(zeroHeader, /智能合入/);
     assert.doesNotMatch(zeroHeader, /data-smart-merge-action/);
     assert.equal(renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { t: tZh })), '');
 
@@ -767,12 +765,12 @@ test('No per-task agent-merge actions anywhere across WorktreeActions, WorktreeD
   });
 
   dockMod.clearButtons();
-  const actionsZh = renderToStaticMarkup(React.createElement(WorktreeActions, { run, t: makeT(zh), discard: true, reconcile: true }));
-  const actionsEn = renderToStaticMarkup(React.createElement(WorktreeActions, { run, t: makeT(en), discard: true, reconcile: true }));
+  const actionsZh = renderToStaticMarkup(React.createElement(WorktreeActions, { run, t: makeT(zh), discard: true }));
+  const actionsEn = renderToStaticMarkup(React.createElement(WorktreeActions, { run, t: makeT(en), discard: true }));
   assert.match(actionsZh, />查看变更</);
   assert.match(actionsZh, />合入主分支</);
   assert.match(actionsZh, />丢弃</);
-  assert.match(actionsZh, />刷新对账</);
+  assert.doesNotMatch(actionsZh, />刷新对账</);
   assert.match(actionsZh, /Needs review/);
   assert.doesNotMatch(actionsZh, /交给 Agent 合入|智能合入|class="wt-agent-merge"/);
   assert.doesNotMatch(actionsEn, /Hand to Agent|Smart merge|class="wt-agent-merge"/);
@@ -1018,10 +1016,8 @@ test('LocalAgentWorktreeDock standalone styles and zero-HTTP mount/render behavi
   });
 
   const { LocalAgentWorktreeDock, worktreeActionStyles } = dockOnly.exports;
-  assert.match(worktreeActionStyles, /\.wt-dock button\.dtr-la-smart-merge-btn/);
+  assert.match(worktreeActionStyles, /\.smw-row \.wt-actions/);
   assert.match(worktreeActionStyles, /\.smw-chip\[data-tone="warning"\]/);
-  assert.match(worktreeActionStyles, /\.wt-dock-head-actions/);
-  assert.match(worktreeActionStyles, /@container \(max-width: 440px\)/);
 
   // Empty/blank sessionId renders nothing and triggers no POSTs.
   assert.equal(renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: '', t: makeT(zh) })), '');
@@ -1031,7 +1027,7 @@ test('LocalAgentWorktreeDock standalone styles and zero-HTTP mount/render behavi
   streamCtrl?.close();
 });
 
-test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge state, single POST dedupe, collapsed/expanded/single/zero layouts, and ordinary controls', async () => {
+test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge state, single POST dedupe, single-card layouts, and ordinary controls', async () => {
   const smartPosts: Array<{ url: string; body: unknown }> = [];
   let refreshGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const refreshing = Promise.withResolvers<void>();
@@ -1199,35 +1195,18 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
       makeRun({ runId: 'iso-1', sessionId: 'sess-isolated', turns: 1, description: 'Isolated task' }),
     ]);
 
-    // Collapsed dock (zh + en): ONE 智能合入（4） immediately LEFT of 刷新对账 at right.
-    buttons.length = 0;
-    const collapsedZh = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t: tZh }));
-    assert.match(collapsedZh, /4 个待合入/);
-    assert.match(collapsedZh, /aria-expanded="false"/);
-    assert.match(collapsedZh, /<div class="wt-dock-head-actions"><button[^>]*data-smart-merge-action="session"[^>]*>智能合入（4）<\/button><button[^>]*>刷新对账<\/button><\/div>/);
-    assert.doesNotMatch(collapsedZh, /Foreign task/);
-    assert.doesNotMatch(collapsedZh, /class="wt-dock-list"/);
-    assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
+    for (const [t, button, reconcile] of [[tZh, '智能合入（4）', '刷新对账'], [tEn, 'Smart merge (4)', 'Reconcile']] as const) {
+      buttons.length = 0;
+      const dock = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t }));
+      assert.equal((dock.match(/class="smw-card"/g) ?? []).length, 1);
+      assert.doesNotMatch(dock, /class="wt-toggle"|Foreign task/);
+      for (const run of fourRuns) assert.equal(dock.split('>' + run.description + '<').length - 1, 1);
+      assert.equal(buttons.filter(b => b.text === button).length, 1);
+      assert.equal(buttons.filter(b => b.text === reconcile).length, 1);
+      for (const label of ['wtViewDiff', 'wtMerge', 'wtDiscard'] as const)
+        assert.equal(buttons.filter(b => b.text === t(label)).length, 4);
+    }
 
-    buttons.length = 0;
-    const collapsedEn = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t: tEn }));
-    assert.match(collapsedEn, /<div class="wt-dock-head-actions"><button[^>]*data-smart-merge-action="session"[^>]*>Smart merge \(4\)<\/button><button[^>]*>Reconcile<\/button><\/div>/);
-    assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
-
-    // Expanded dock: header keeps ONE 智能合入（4） immediately left of 刷新对账; all 4 rows have 查看变更/合入主分支/丢弃 and NO smart-merge.
-    buttons.length = 0;
-    const expandedZh = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t: tZh, defaultExpanded: true }));
-    assert.match(expandedZh, /aria-expanded="true"/);
-    assert.match(expandedZh, /<div class="wt-dock-head-actions"><button[^>]*data-smart-merge-action="session"[^>]*>智能合入（4）<\/button><button[^>]*>刷新对账<\/button><\/div>/);
-    assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
-    const listPart = expandedZh.slice(expandedZh.indexOf('class="wt-dock-list"'));
-    assert.match(listPart, />查看变更</);
-    assert.match(listPart, />合入主分支</);
-    assert.match(listPart, />丢弃</);
-    assert.doesNotMatch(listPart, /智能合入|data-smart-merge-action|刷新对账/);
-    assert.equal((listPart.match(/class="wt-dock-row"/g) ?? []).length, 4);
-
-    // 2. Single pending worktree (1): ONE 智能合入（1） immediately LEFT of 刷新对账 while preserving single-row dock structure.
     await publish('sess-single', [
       makeRun({ runId: 's-1', sessionId: 'sess-single', turns: 1, description: 'Single task', worktree: makeWorktree({ branch: 'octopus/s-1' }) }),
       makeRun({ runId: 's-live', sessionId: 'sess-single', phase: 'running', description: 'Live task' }),
@@ -1235,7 +1214,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     ]);
     buttons.length = 0;
     const singleZh = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-single', t: tZh }));
-    assert.match(singleZh, /<div class="wt-dock"><div class="wt-dock-row">/);
+    assert.match(singleZh, /<li class="smw-row" data-run-id="s-1">/);
     assert.match(singleZh, />查看变更</);
     assert.match(singleZh, />合入主分支</);
     assert.match(singleZh, />丢弃</);
@@ -1283,14 +1262,14 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
 
     // Both Dock (collapsed + expanded) and Sidebar immediately reflect busy/disabled state; isolated session unaffected.
     buttons.length = 0;
-    const dockBusyHtml = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t: tZh, defaultExpanded: true }));
+    const dockBusyHtml = renderToStaticMarkup(React.createElement(LocalAgentWorktreeDock, { sessionId: 'sess-shared', t: tZh }));
     const dockBusySmartBtn = buttons.find(b => b.props['data-smart-merge-action'] === 'session');
     const dockBusyReconcileBtn = buttons.find(b => b.text === '刷新对账');
     const dockBusyMergeBtns = buttons.filter(b => b.props.className === 'wt-merge');
     assert.match(dockBusyHtml, />智能合入中…</);
     assert.ok(dockBusySmartBtn && dockBusySmartBtn.props.disabled === true && dockBusySmartBtn.props['aria-busy'] === true);
     assert.ok(dockBusyReconcileBtn && dockBusyReconcileBtn.props.disabled === true);
-    assert.ok(dockBusyMergeBtns.length === 4 && dockBusyMergeBtns.every(b => b.props.disabled === true));
+    assert.ok(dockBusyMergeBtns.length === 0);
 
     buttons.length = 0;
     const sidebarBusyHtml = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-shared', t: tZh }));
@@ -1387,7 +1366,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
       assert.match(html, /data-tone="success"/);
       assert.match(html, /role="status"/);
       assert.match(html, />2 项已处理，目标 main</);
-      assert.match(html, /data-smart-merge-open-history=""/);
+      assert.match(html, /data-smart-merge-history-toggle=""/);
     }
 
     // 6. Empty result (items: []) with zero remaining pending keeps summary usable without bulk button.

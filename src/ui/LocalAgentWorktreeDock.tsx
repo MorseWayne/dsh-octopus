@@ -6,8 +6,8 @@ import {
   observeLocalAgentRunsList, openLocalAgentRunInSidebar, reconcileWorktrees,
 } from './local-agent-runs-client.ts';
 import {
-  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeHistory, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
-  useSessionSmartMergeController, type PendingWorktreeRun,
+  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeHistory, SessionSmartMergeHistoryButton, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
+  useSessionSmartMergeController, type PendingWorktreeRun, type SessionSmartMergeController,
 } from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
 import {
@@ -27,21 +27,7 @@ export const worktreeActionStyles = `
   line-height: 20px;
   color: var(--dsw-alias-label-primary, CanvasText);
 }
-.wt-dock {
-  position: relative;
-  isolation: isolate;
-  container-type: inline-size;
-  box-sizing: border-box;
-  max-width: calc(var(--dsh-composer-card-max-width, 760px) - 4 * var(--dsh-composer-dock-inset, 6px));
-  margin: 0 auto;
-  border: .5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22));
-  border-radius: var(--dsw-radius-md, 10px);
-  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, Canvas));
-  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(12px));
-  box-shadow: var(--dsw-elevation-panel, 0 2px 8px rgba(0,0,0,.18));
-  overflow: hidden;
-}
-.wt-actions, .wt-card-status, .wt-dock-row, .wt-dock-head {
+.wt-actions, .wt-card-status {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -53,7 +39,7 @@ export const worktreeActionStyles = `
   max-width: 100%;
   font-size: 12px;
 }
-.wt-actions button, .wt-feedback button, .wt-dock button {
+.wt-actions button, .wt-feedback button {
   flex-shrink: 0;
   white-space: nowrap;
   font: inherit;
@@ -70,7 +56,7 @@ export const worktreeActionStyles = `
   color: var(--dsw-alias-brand-primary, LinkText);
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
-.wt-actions button:focus-visible, .wt-dock button:focus-visible {
+.wt-actions button:focus-visible {
   outline: 1.5px solid var(--dsw-alias-brand-primary, #4b8fe2);
   outline-offset: 1px;
 }
@@ -78,10 +64,10 @@ export const worktreeActionStyles = `
   flex: 1 0 100%;
 }
 .wt-pill { border-radius: 6px; padding: 1px 7px; font-size: 12px; }
-.wt-actions button:enabled:hover, .wt-dock button:enabled:hover {
+.wt-actions button:enabled:hover {
   background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 12%, transparent));
 }
-.wt-actions button:disabled, .wt-dock button:disabled { opacity: .55; cursor: default; }
+.wt-actions button:disabled { opacity: .55; cursor: default; }
 .wt-actions .wt-destructive, .wt-feedback[role=alert] { color: var(--dsw-alias-state-error-primary, #bb514a); }
 .wt-feedback {
   box-sizing: border-box;
@@ -95,54 +81,12 @@ export const worktreeActionStyles = `
   font-size: 12px;
   line-height: 18px;
 }
-.wt-dock-head {
-  box-sizing: border-box;
-  min-height: 36px;
-  padding: 4px 8px 4px 12px;
-  gap: 8px;
-  flex-wrap: nowrap;
-}
-.wt-dock .wt-toggle { display: inline-flex; align-items: center; gap: 5px; color: inherit; padding-inline: 0 4px; font-weight: 500; }
-.wt-chevron { transition: transform 150ms ease-out; }
-.wt-toggle[aria-expanded=true] .wt-chevron { transform: rotate(180deg); }
-@media (prefers-reduced-motion: reduce) { .wt-chevron { transition: none; } }
-.wt-dock-summary, .wt-dock-title, .wt-branch, .wt-confirm-prompt {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.wt-dock-summary, .wt-row-info { flex: 1 1 auto; min-width: 0; }
-.wt-dock-summary, .wt-branch { color: var(--dsw-alias-label-secondary, GrayText); font-size: 12px; }
-.wt-dock-row, .wt-card-status { flex-wrap: wrap; padding: 7px 12px; }
-.wt-row-info { display: flex; flex-direction: column; flex-basis: 7em; }
-.wt-dock-title { font-weight: 500; }
-.wt-dock-list { max-height: min(34vh, 260px); overflow-y: auto; }
-.wt-dock-list .wt-dock-row { border-top: .5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18)); }
-.wt-dock-list .wt-dock-row:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.06)); }
-.wt-dock-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  margin-left: auto;
-  max-width: 100%;
-  flex-wrap: nowrap;
-}
-.wt-dock > .wt-feedback { margin: 4px 8px 6px; }
+.wt-card-status { flex-wrap: wrap; padding: 7px 12px; }
+.wt-confirm-prompt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wt-actions:has(.wt-confirm-prompt) { flex: 1 1 16em; }
-@container (max-width: 440px) {
-  .wt-dock-head { flex-wrap: wrap; }
-  .wt-dock-head-actions { flex-wrap: wrap; }
-  .wt-dock-row .wt-actions { flex-wrap: wrap; }
-}
+.smw-row .wt-actions { flex-wrap: wrap; }
 ${worktreeAgentMergeStyles}
 ${sessionSmartMergeStyles}
-.wt-dock button.dtr-la-smart-merge-btn,
-.wt-actions button.dtr-la-smart-merge-btn {
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-}
 `;
 
 type Action = SharedWorktreeAction;
@@ -166,8 +110,8 @@ async function performAction(runId: string, action: Action, t: Translate): Promi
   }
 }
 
-export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, reconcile = false, beforeReconcile, disabled = false, onView, onAlreadyMerged }: {
-  run: PendingRun; t: Translate; mergeLabel?: 'wtMerge' | 'wtQuickMerge' | 'wtMergeShort'; discard?: boolean; reconcile?: boolean; beforeReconcile?: React.ReactNode; disabled?: boolean;
+export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, disabled = false, onView, onAlreadyMerged }: {
+  run: PendingRun; t: Translate; mergeLabel?: 'wtMerge' | 'wtQuickMerge' | 'wtMergeShort'; discard?: boolean; disabled?: boolean;
   onView?: () => void;
   onAlreadyMerged?: () => void;
 }) {
@@ -221,7 +165,6 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
         <button type="button" className="wt-view" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtViewDiff')}</button>
         <button type="button" className="wt-merge" disabled={locked} onClick={() => void act('merge')}>{t(busy === 'merge' ? 'wtMerging' : mergeLabel)}</button>
         {discard && <button type="button" disabled={locked} onClick={() => setConfirm(true)}>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</button>}
-        {reconcile && <span className="wt-dock-head-actions">{beforeReconcile}<button type="button" disabled={locked} onClick={() => void act('reconcile')}>{t(busy === 'reconcile' ? 'localAgentsRefreshing' : 'wtReconcile')}</button></span>}
       </>}
     </div>
     <WorktreeAgentMergeNotice worktree={run.worktree} t={t} className="wt-feedback-agent"/>
@@ -229,42 +172,32 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
   </>;
 }
 
-export function LocalAgentWorktreeDock({ sessionId, t, defaultExpanded = false }: { sessionId: string; t: Translate; defaultExpanded?: boolean }) {
+export function LocalAgentWorktreeDock({ sessionId, t }: { sessionId: string; t: Translate }) {
   const scopedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
-  return scopedSessionId ? <SessionDock key={scopedSessionId} sessionId={scopedSessionId} t={t} defaultExpanded={defaultExpanded}/> : null;
+  return scopedSessionId ? <SessionDock key={scopedSessionId} sessionId={scopedSessionId} t={t}/> : null;
 }
 
-function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: Translate; defaultExpanded: boolean }) {
+function SessionDock({ sessionId, t }: { sessionId: string; t: Translate }) {
   const store = React.useMemo(() => observeLocalAgentRunsList(sessionId), [sessionId]);
-  const { runs: rawRuns } = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  const runs = React.useMemo(
-    () => rawRuns.filter(run => run.sessionId === sessionId),
-    [rawRuns, sessionId],
-  );
-  const smartMerge = useSessionSmartMergeController(sessionId, runs, t, { variant: 'dock' });
+  const { runs } = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const controller = useSessionSmartMergeController(sessionId, runs, t, { variant: 'dock' });
+  if (!controller.showButton && !controller.showWorkflow && !controller.historyOpen) return null;
+  return <div className="wt-dock-shell">
+    <style>{worktreeActionStyles}</style>
+    <SessionSmartMergePanel controller={controller} t={t} variant="dock"/>
+  </div>;
+}
+
+export function SessionSmartMergePanel({ controller: smartMerge, t, variant }: {
+  controller: SessionSmartMergeController; t: Translate; variant: 'dock' | 'sidebar';
+}) {
   const pending = smartMerge.pendingRuns;
-  const [expanded, setExpanded] = React.useState(defaultExpanded);
+  const sessionId = smartMerge.scopedSessionId;
   const [busy, setBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error: boolean }>();
-  if (!pending.length) {
-    if (smartMerge.showButton || smartMerge.showWorkflow || smartMerge.historyOpen) {
-      return <section className="wt-dock-shell" aria-label={t('wtWorktrees')}>
-        <style>{worktreeActionStyles}</style>
-        {(smartMerge.showButton || feedback) && <div className="wt-dock">
-          {smartMerge.showButton && <div className="wt-dock-head">
-            <div className="wt-dock-head-actions">
-              <SessionSmartMergeButton controller={smartMerge} t={t} disabled={busy}/>
-            </div>
-          </div>}
-          {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
-        </div>}
-        <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
-        <SessionSmartMergeHistory controller={smartMerge} t={t} variant="dock"/>
-      </section>;
-    }
-    return feedback ? <div role="status">{feedback.text}</div> : null;
-  }
-  const multiple = pending.length > 1;
+  if (!smartMerge.showButton && !smartMerge.showWorkflow && !smartMerge.history.length && !smartMerge.historyOpen) return null;
+  const workflowIds = new Set(smartMerge.showWorkflow ? smartMerge.workflow?.rows.map(row => row.runId) : []);
+  const unhandled = pending.filter(run => !workflowIds.has(run.runId));
   const reconcileSession = async () => {
     if (busy || smartMerge.busy || isSessionSmartMergeBusy(sessionId)) return;
     setBusy(true);
@@ -282,51 +215,22 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
     setFeedback({ text: [errors.join(' · ') || (skipped < pending.length ? t('wtReconciled') : ''), skipped ? t('wtSkipped', { count: skipped }) : ''].filter(Boolean).join(' · '), error: errors.length > 0 });
     setBusy(false);
   };
-  const latest = pending.reduce((newest, run) =>
-    (run.finishedAt ?? run.updatedAt) > (newest.finishedAt ?? newest.updatedAt) ? run : newest
-  );
-  const summary = latest.description.trim() || latest.worktree.branch;
-  const smartMergeButton = smartMerge.showButton
-    ? <SessionSmartMergeButton controller={smartMerge} t={t} disabled={busy}/>
-    : null;
-  const rows = (!multiple || expanded) && pending.map(run => <div key={run.runId} className="wt-dock-row">
-    <div className="wt-row-info" title={[run.description, run.worktree.branch].filter(Boolean).join(' · ')}>
-      <span className="wt-dock-title">{run.description.trim() || run.runId}</span>
-      <span className="wt-branch">{run.worktree.branch}</span>
+  return <section className="smw-card" data-variant={variant} aria-label={t('wtSmartMergeCardLabel')}>
+    <div className="smw-head dtr-la-header-actions">
+      <SessionSmartMergeButton controller={smartMerge} t={t} disabled={busy}/>
+      {pending.length > 0 && <button type="button" className="smw-history-trigger" disabled={busy || smartMerge.busy}
+        onClick={() => void reconcileSession()}>{t(busy ? 'localAgentsRefreshing' : 'wtReconcile')}</button>}
+      <SessionSmartMergeHistoryButton controller={smartMerge} t={t}/>
     </div>
-    <WorktreeActions
-      run={run}
-      t={t}
-      onAlreadyMerged={() => setFeedback({ text: t('wtAlreadyMerged'), error: false })}
-      discard
-      reconcile={!multiple}
-      beforeReconcile={!multiple ? smartMergeButton : undefined}
-      disabled={busy}
-    />
-  </div>);
-  return <section className="wt-dock-shell" aria-label={t('wtWorktrees')}>
-    <style>{worktreeActionStyles}</style>
-    <div className="wt-dock">
-      {multiple ? <><div className="wt-dock-head">
-        <button type="button" className="wt-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
-            <circle cx="4" cy="3" r="1.6"/><circle cx="4" cy="13" r="1.6"/><circle cx="12" cy="5" r="1.6"/>
-            <path d="M4 4.6v6.8M12 6.6c0 3-3 3.4-8 3.4"/>
-          </svg>
-          {t('wtPendingCount', { count: pending.length })}
-          <svg className="wt-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden>
-            <path d="m3 4.5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4"/>
-          </svg>
-        </button>
-        <span className="wt-dock-summary" title={summary}>{summary}</span>
-        <div className="wt-dock-head-actions">
-          {smartMergeButton}
-          <button type="button" disabled={busy || smartMerge.busy} onClick={() => void reconcileSession()}>{t(busy ? 'localAgentsRefreshing' : 'wtReconcile')}</button>
-        </div>
-      </div>{expanded && <div className="wt-dock-list">{rows}</div>}</> : rows}
-      {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
-    </div>
-    <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
-    <SessionSmartMergeHistory controller={smartMerge} t={t} variant="dock"/>
+    {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
+    {!smartMerge.historyOpen && <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant={variant}/>}
+    {!smartMerge.historyOpen && unhandled.length > 0 && <ul className="smw-list">
+      {unhandled.map(run => <li key={run.runId} className="smw-row" data-run-id={run.runId}>
+        <span className="smw-title" title={run.worktree.branch}>{run.description.trim() || run.runId}</span>
+        <WorktreeActions run={run} t={t} mergeLabel={variant === 'sidebar' ? 'wtMergeShort' : 'wtMerge'} discard disabled={busy} onView={() => smartMerge.inspectRun(run.runId)}
+          onAlreadyMerged={() => setFeedback({ text: t('wtAlreadyMerged'), error: false })}/>
+      </li>)}
+    </ul>}
+    <SessionSmartMergeHistory controller={smartMerge} t={t} variant={variant}/>
   </section>;
 }
