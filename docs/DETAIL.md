@@ -17,6 +17,12 @@
 - Code-editing runs automatically start in an isolated Git worktree after snapshotting uncommitted main-checkout state (staged, unstaged, untracked, deletions, file modes, symlinks, and binaries) as an internal baseline—without touching the main `.git/index`.
 - Diff review shows only the agent's net delta relative to that baseline. Before merging, a binary-capable delta is validated with `git apply --check --binary`: dirty checkouts receive only the agent delta, committed/stashed checkouts apply cleanly to `HEAD`, and concurrent conflicts abort safely while keeping the worktree intact.
 
+**One action for the current session:** Click **Smart merge (N)** beside **Reconcile** in the pending worktrees bar above the message box, even when the list is collapsed. The control at the top of Local Agents in the sidebar shares the same operation; use either one. It processes all pending worktrees in that session. Each task still offers diff inspection and ordinary merge. The result summarizes merges and items needing attention. Conflicts or unverified changes are kept for inspection; other sessions and remotes are untouched.
+
+Review can use model quota: the session’s supported model reviews the tasks, recorded evidence and patches as a batch, without launching another local agent for each item. The host checks the checkout, patch and conflict status; it does not execute project build/test scripts. Items with insufficient evidence are left for you. **Automatic smart merge** collects newly completed eligible work only; enabling it does not process the backlog.
+
+**Keeping the checkout:** Cleanup after a successful merge is a separate setting. Both options are off by default. Even with cleanup enabled, extra edits or an unverified manual merge mark keep the checkout intact. Task history and receipts are kept. Age-based cleanup is a separate policy.
+
 ### 2. Per-Turn Authenticated DSH Host Capability Bridge
 - No need to duplicate rules, memory, Skills, or MCP servers across Codex and AGY. Each delegated turn spins up a temporary localhost MCP gateway secured with a 256-bit Bearer token and tears it down when the turn ends.
 - Recursive delegation, duplicate local file/shell tools, and memory-write tools are automatically filtered out; large toolsets expose on-demand discovery via `dsh_discover_tools` / `dsh_call_tool`.

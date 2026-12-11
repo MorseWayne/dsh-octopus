@@ -38,7 +38,7 @@ export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessio
     setNotice('');
     setSkipped([]);
     if (mode === 'reconcile') {
-      const result = await reconcileWorktrees({ autoClean: true });
+      const result = await reconcileWorktrees({ autoClean: false });
       if (result.ok) {
         setSnapshot(result.snapshot);
         setSelected([]);

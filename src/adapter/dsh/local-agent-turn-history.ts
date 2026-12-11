@@ -1,3 +1,4 @@
+import type { WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -5,6 +6,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { dirname, join } from 'node:path';
 
 export interface LocalAgentTurnResult {
+  agentMerge?: WorktreeAgentMerge;
   receipt?: LocalTurnReceipt;
   taskReport?: LocalTaskReport;
   callId?: string;
@@ -20,7 +22,7 @@ export interface LocalAgentTurnResult {
 }
 
 // The run index contains only these small references, never raw CLI output.
-export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'receipt' | 'callId' | 'persistenceWarning'>;
+export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'agentMerge' | 'receipt' | 'callId' | 'persistenceWarning'>;
 const MAX_RETAINED_TURNS = 32;
 
 export function writePrivateJson(path: string, data: unknown): void {
@@ -59,11 +61,16 @@ export class LocalAgentTurnHistory {
         if (!ref || !Number.isSafeInteger(ref.turn) || ref.turn < 1 ||
             (ref.status !== 'completed' && ref.status !== 'failed' && ref.status !== 'killed')) continue;
         this.refs.set(ref.turn, {
-          turn: ref.turn, status: ref.status, ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
+          turn: ref.turn, status: ref.status, ...(ref.agentMerge ? { agentMerge: ref.agentMerge } : {}), ...(ref.receipt ? { receipt: ref.receipt } : {}), ...(ref.callId ? { callId: ref.callId } : {}),
           ...(typeof ref.persistenceWarning === 'string' ? { persistenceWarning: ref.persistenceWarning } : {}),
         });
       }
     }
+  }
+
+  recordMerge(receipt: WorktreeAgentMerge) {
+    const ref = this.refs.get(receipt.turn);
+    if (ref) ref.agentMerge = { ...receipt };
   }
 
   index(): TurnReference[] { return [...this.refs.values()]; }
@@ -151,7 +158,8 @@ export class LocalAgentTurnHistory {
     const ref = this.refs.get(turn);
     if (!ref) return undefined;
     const inMemory = this.volatile.get(turn) ?? (this.cached?.turn === turn ? this.cached : undefined);
-    if (inMemory) return structuredClone(inMemory);
+    const merge = ref.agentMerge ? { agentMerge: { ...ref.agentMerge } } : {};
+    if (inMemory) return { ...structuredClone(inMemory), ...merge };
     const metadata = { runId: this.runId, ...structuredClone(ref) };
     if (!this.dir) return metadata;
     try {
@@ -161,7 +169,7 @@ export class LocalAgentTurnHistory {
       if (ref.persistenceWarning && (data.callId !== ref.callId || data.receipt?.source !== ref.receipt?.source))
         return metadata;
       this.cached = data;
-      return structuredClone(this.cached);
+      return { ...structuredClone(this.cached), ...merge };
     } catch (err) {
       if (ref.persistenceWarning) return metadata;
       return { ...metadata, persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };

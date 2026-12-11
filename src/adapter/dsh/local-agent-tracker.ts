@@ -13,7 +13,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  LOCAL_AGENT_SMART_MERGE_PATH, type SmartMergeItem, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
   type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
@@ -151,6 +151,7 @@ export interface LocalAgentRouteActions {
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   preflight?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; preflight: WorktreeMergePreflight } | { ok: false; status: number; error: string }>;
   prepareConflict?: (runId: string) => Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | { ok: false; status: number; error: string }>;
+  smartMerge?: (sessionId: string) => Promise<{ ok: true; items: SmartMergeItem[] }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean; code?: string; run?: LocalAgentRunSnapshot }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
@@ -406,6 +407,11 @@ export class LocalAgentRunTracker {
     }
   }
 
+  assertRunPersisted(runId: string): void {
+    if (this.dirty.has(runId)) this.flushToDisk();
+    if (this.loadFailed || this.dirty.has(runId)) throw new Error('receipt_persistence_failed');
+  }
+
   private loadFromDisk(): void {
     if (!this.store) return;
     try {
@@ -481,6 +487,11 @@ export class LocalAgentRunTracker {
         if (committed?.error) snapshot.error = truncateRunText(committed.error, MAX_EVENT_DETAIL_CHARS);
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
+        if (snapshot.worktree?.agentMerge?.status === 'processing') {
+          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', reason: 'review_interrupted' };
+          this.dirty.add(item.runId);
+        }
+        if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
         if (wasLive || parsed.version !== 3) this.dirty.add(item.runId);
         this.records.set(item.runId, {
           snapshot,
@@ -660,6 +671,7 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.receipt;
     delete rec.snapshot.taskReport;
+    if (rec.snapshot.worktree) delete rec.snapshot.worktree.agentMerge;
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;
     else delete rec.snapshot.requireTaskReport;
     if (callId) rec.snapshot.turnCallId = callId;
@@ -747,6 +759,7 @@ export class LocalAgentRunTracker {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     rec.snapshot.worktree = { ...worktree };
+    if (worktree.agentMerge) rec.history.recordMerge(worktree.agentMerge);
     rec.snapshot.canResume = canResumeLocalAgentRun(rec.snapshot);
     rec.snapshot.updatedAt = Date.now();
     this.emitChange({
@@ -1192,7 +1205,7 @@ export class LocalAgentRunTracker {
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && !this.imagePins.has(rec.snapshot.runId))
+      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
@@ -1660,6 +1673,26 @@ export function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflic
   };
 }
 
+export function localAgentSmartMergeRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: '/' + LOCAL_AGENT_SMART_MERGE_PATH,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request) {
+      const body = await request.json().catch(() => null);
+      if (request.method !== 'POST' || request.signal.aborted || typeof body?.sessionId !== 'string' ||
+          !body.sessionId.trim() || body.sessionId !== body.sessionId.trim() || Object.keys(body).length !== 1 || !actions.smartMerge)
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      try {
+        return Response.json(await actions.smartMerge(body.sessionId), { headers: noStore });
+      } catch (error) {
+        return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, { status: 503, headers: noStore });
+      }
+    },
+  };
+}
+
 export function localAgentMergeRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_MERGE_PATH}`,
@@ -1933,6 +1966,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
       ...(actions.preflight ? [localAgentMergeReviewRoute('preflight', actions)] : []),
       ...(actions.prepareConflict ? [localAgentMergeReviewRoute('prepareConflict', actions)] : []),
+      ...(actions.smartMerge ? [localAgentSmartMergeRoute(actions)] : []),
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),

@@ -13,6 +13,11 @@ import {
 } from './local-agent-runs-client.ts';
 import { useLocalAgentUnread } from './local-agent-unread.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import {
+  SessionSmartMergeButton,
+  SessionSmartMergeFeedback,
+  useSessionSmartMergeController,
+} from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 
@@ -339,6 +344,8 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
   return (
     <div className="dtr-la-list" data-local-agents-section="">
       <style>{PANEL_STYLES}{worktreeActionStyles}</style>
+      {/* The Host replaces the title's trailing slot with a drag handle on hover. */}
+      {sessionId && <LocalAgentSessionPanelActions t={t} sessionId={sessionId} />}
       {shown.map(run => {
         const live = isLocalAgentRunLive(run.phase);
         const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
@@ -406,11 +413,13 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
   );
 }
 
-export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
-  const { runs: rawRuns } = useLocalAgentRuns(sessionId);
-  const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
-  const { unreadIds } = useLocalAgentUnread();
-  if (runs.length === 0) return null;
+function formatProgressText(
+  runs: readonly LocalAgentRunSnapshot[],
+  unreadIds: ReadonlySet<string>,
+  t: Translate,
+  includePending: boolean,
+): string {
+  if (runs.length === 0) return '';
   let active = 0;
   let completed = 0;
   let failed = 0;
@@ -429,20 +438,50 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
     else failed++;
   }
   const parts: string[] = [];
-  const pending = runs.filter(hasPendingWorktree).length;
-  if (pending) parts.push(t('wtPendingCount', { count: pending }));
+  if (includePending) {
+    const pending = runs.filter(hasPendingWorktree).length;
+    if (pending) parts.push(t('wtPendingCount', { count: pending }));
+  }
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
   for (const [label, count] of deliveryCounts) parts.push(`${label}: ${count}`);
   if (active > 0) parts.push(t('localAgentsProgressActive', { count: active }));
   if (failed > 0) parts.push(t('localAgentsProgressFailed', { count: failed }));
   if (stopped > 0) parts.push(t('localAgentsProgressStopped', { count: stopped }));
-  if (parts.length === 0) return null;
+  return parts.join('\u2002·\u2002');
+}
+
+export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessionId?: string }) {
+  const { runs: rawRuns } = useLocalAgentRuns(sessionId);
+  const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
+  const { unreadIds } = useLocalAgentUnread();
+  const text = formatProgressText(runs, unreadIds, t, true);
+  if (!text) return null;
   return (
     <>
       <style>{PANEL_STYLES}</style>
-      <span className="dtr-la-progress">{parts.join('\u2002·\u2002')}</span>
+      <span className="dtr-la-progress">{text}</span>
     </>
+  );
+}
+
+export interface LocalAgentSessionPanelActionsProps {
+  t: Translate;
+  sessionId?: string;
+}
+
+export function LocalAgentSessionPanelActions({ t, sessionId }: LocalAgentSessionPanelActionsProps) {
+  const scopedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
+  const { runs: rawRuns } = useLocalAgentRuns(scopedSessionId);
+  const controller = useSessionSmartMergeController(scopedSessionId, rawRuns, t);
+
+  if (!controller.showButton && !controller.summary) return null;
+
+  return (
+    <div className="dtr-la-header-actions" data-session-smart-merge="">
+      <SessionSmartMergeButton controller={controller} t={t} />
+      <SessionSmartMergeFeedback summary={controller.summary} t={t} />
+    </div>
   );
 }
 

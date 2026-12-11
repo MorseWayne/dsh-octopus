@@ -13,6 +13,7 @@ export const LOCAL_AGENT_CANCEL_PATH = 'api/octopus/runs/cancel';
 export const LOCAL_AGENT_DELETE_PATH = 'api/octopus/runs/delete';
 export const LOCAL_AGENT_RESUME_PATH = 'api/octopus/runs/resume';
 export const LOCAL_AGENT_DIFF_PATH = 'api/octopus/runs/diff';
+export const LOCAL_AGENT_SMART_MERGE_PATH = 'api/octopus/runs/smart-merge';
 export const LOCAL_AGENT_MERGE_PATH = 'api/octopus/runs/merge';
 export const LOCAL_AGENT_PREFLIGHT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/preflight';
 export const LOCAL_AGENT_PREPARE_CONFLICT_PATH = LOCAL_AGENT_RUNS_PATH + '/worktree/prepare-conflict';
@@ -181,6 +182,7 @@ export type WorktreeStorageClassification =
   | 'missing';
 
 export interface WorktreeStorageItem {
+  directoryIdentity?: string;
   id: string;
   dirName: string;
   path: string;
@@ -235,7 +237,28 @@ export interface LocalAgentWorktreeSetupSummary {
   warnings?: string[];
 }
 
+export type WorktreeAgentMerge = {
+  status: 'processing' | 'merged' | 'needs_attention';
+  turn: number;
+  batchId?: string;
+  batchStartedAt?: number;
+  reason?: string;
+  commit?: string;
+  snapshot?: string;
+  evidence?: string;
+  reviewer?: string;
+  cleanup?: 'removed' | 'retained';
+};
+
+export type SmartMergeItem = Omit<WorktreeAgentMerge, 'status'> & {
+  runId: string;
+  status: 'merged' | 'needs_attention';
+};
+
 export interface LocalAgentWorktreeInfo {
+  agentMerge?: WorktreeAgentMerge;
+  /** Explicit owner acknowledgement, never proof that a checkout is safe to delete. */
+  acknowledgedWithoutProof?: boolean;
   directoryIdentity?: string;
   path: string;
   branch: string;
@@ -251,6 +274,7 @@ export interface LocalAgentWorktreeInfo {
   discardedAt?: number;
   handedOffToRunId?: string;
   mergeCommit?: string;
+  mergedSourceCommit?: string;
   mergeStrategy?: LocalAgentWorktreeMergeStrategy;
   reconciledAt?: number | undefined;
   reconcileState?: WorktreeReconcileState | undefined;

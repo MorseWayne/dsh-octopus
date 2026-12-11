@@ -314,6 +314,13 @@ export function routingDraftIssue(
     if (days !== undefined && (!Number.isSafeInteger(days) || days < MIN_WORKTREE_AUTO_CLEAN_DAYS || days > MAX_WORKTREE_AUTO_CLEAN_DAYS)) {
       return { section: 'default', field: 'localAgents', reason: 'worktreeDays' };
     }
+    const mergePrefs = draft.localAgents as { worktreeAutoAgentMerge?: unknown; worktreeCleanupAfterMerge?: unknown };
+    if (mergePrefs.worktreeAutoAgentMerge !== undefined && typeof mergePrefs.worktreeAutoAgentMerge !== 'boolean') {
+      return { section: 'default', field: 'localAgents', reason: 'structure', detail: 'worktreeAutoAgentMerge must be a boolean' };
+    }
+    if (mergePrefs.worktreeCleanupAfterMerge !== undefined && typeof mergePrefs.worktreeCleanupAfterMerge !== 'boolean') {
+      return { section: 'default', field: 'localAgents', reason: 'structure', detail: 'worktreeCleanupAfterMerge must be a boolean' };
+    }
     const t = draft.localAgents.timeoutSeconds;
     if (!Number.isSafeInteger(t) || t < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || t > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {
       return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Timeout must be ${LOCAL_AGENT_MIN_TIMEOUT_SECONDS}–${LOCAL_AGENT_MAX_TIMEOUT_SECONDS}s` };

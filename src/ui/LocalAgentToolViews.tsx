@@ -14,6 +14,8 @@ import {
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import { WorktreeAgentMergeNotice } from './WorktreeMergeNotice.tsx';
+import { readWorktreeAgentMerge } from './worktree-agent-merge.ts';
 import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -437,11 +439,18 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
       {!supersededTurn && liveRun && hasPendingWorktree(liveRun) && <div className="dtr-tv-card wt-card-status">
         <span className="wt-pill">{t('wtPending')}</span>
-        {(resultRunId || (blockCallId && liveRun.callId === blockCallId)) && <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>}
+        {(resultRunId || (blockCallId && liveRun.callId === blockCallId))
+          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>
+          : <WorktreeAgentMergeNotice worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
       {worktree?.status === 'merged' && <div className="dtr-tv-meta">{t(
-        worktree.mergedVia === 'external' ? 'wtMergedExternal' : worktree.mergedVia === 'agent' ? 'wtMergedAgent' : 'localAgentsWorktreeMerged'
+        worktree.acknowledgedWithoutProof ? 'wtAgentMergeMarkedOnly' : worktree.mergedVia === 'external' ? 'wtMergedExternal' : worktree.mergedVia === 'agent' ? 'wtMergedAgent' : 'localAgentsWorktreeMerged'
       )}</div>}
+      {!(!supersededTurn && liveRun && hasPendingWorktree(liveRun)) && readWorktreeAgentMerge(worktree) && (
+        <div className="dtr-tv-card wt-card-status">
+          <WorktreeAgentMergeNotice worktree={worktree} t={t} className="wt-feedback-agent"/>
+        </div>
+      )}
 
       {expanded && (
         <div className="dtr-tv-card">

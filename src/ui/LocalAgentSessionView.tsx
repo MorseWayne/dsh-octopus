@@ -1,5 +1,14 @@
-import { ConflictFiles, WorktreeMergeNotice } from './WorktreeMergeNotice.tsx';
+import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
+import {
+  getActiveWorktreeAction,
+  isSessionSmartMergeBusy,
+  readWorktreeAgentMerge,
+  releaseWorktreeAction,
+  subscribeSessionSmartMerge,
+  subscribeWorktreeAction,
+  tryAcquireWorktreeAction,
+} from './worktree-agent-merge.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
 import { executionLabel, phaseLabel, runDotState } from './octopus-labels.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
@@ -394,6 +403,7 @@ const SESSION_VIEW_STYLES = `
   color: var(--dsw-alias-label-secondary, inherit);
 }
 .dtr-sv-wt-msg[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #e5534b); }
+.dtr-sv-wt-msg[data-tone="warning"] { color: var(--dsw-alias-state-warn-label, #c48f36); }
 .dtr-sv-wt-msg[data-tone="success"] { color: var(--dsw-alias-state-success-primary, #3fb950); }
 .dtr-sv-diff-panel {
   max-height: 420px;
@@ -717,6 +727,7 @@ const SESSION_VIEW_STYLES = `
   border-color: var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 32%, transparent));
   outline: none;
 }
+${worktreeAgentMergeStyles}
 `;
 
 function SendArrow() {
@@ -845,7 +856,8 @@ interface SharedWorktreeReview {
   commitMessage: string;
   setCommitMessage: (msg: string) => void;
   busyAction: 'merge' | 'discard' | 'resolve' | 'notes' | null;
-  feedback: { tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
+  sessionSmartMerging: boolean;
+  feedback: { tone: 'info' | 'success' | 'warning' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
   annotations: DiffAnnotation[];
   saveAnnotation: (line: ParsedDiffLine, note: string, existingId: string | null) => void;
   deleteAnnotation: (id: string) => void;
@@ -868,6 +880,7 @@ interface SharedWorktreeReview {
 
 function useWorktreeReview({
   runId,
+  sessionId,
   worktree,
   live,
   canResume,
@@ -877,6 +890,7 @@ function useWorktreeReview({
   onCloseViews,
 }: {
   runId: string;
+  sessionId?: string;
   worktree: LocalAgentWorktreeInfo | undefined;
   live: boolean;
   canResume: boolean;
@@ -901,7 +915,19 @@ function useWorktreeReview({
     return () => { current = false; };
   }, [confirmAction, live, mergeStrategy, runId, worktree?.baselineCommit, worktree?.status]);
   const [commitMessage, setCommitMessage] = React.useState('');
-  const [busyAction, setBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
+  const [localBusyAction, setLocalBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
+  const sharedBusy = React.useSyncExternalStore(
+    subscribeWorktreeAction,
+    () => getActiveWorktreeAction(runId),
+    () => getActiveWorktreeAction(runId),
+  );
+  const sessionSmartMerging = React.useSyncExternalStore(
+    subscribeSessionSmartMerge,
+    () => isSessionSmartMergeBusy(sessionId),
+    () => isSessionSmartMergeBusy(sessionId),
+  );
+  const busyAction: SharedWorktreeReview['busyAction'] = localBusyAction
+    ?? (sharedBusy === 'merge' || sharedBusy === 'discard' ? sharedBusy : null);
   const [feedback, setFeedback] = React.useState<SharedWorktreeReview['feedback']>(null);
   const [annotations, setAnnotations] = React.useState<DiffAnnotation[]>([]);
   const [viewedFiles, setViewedFiles] = React.useState<Set<string>>(() => new Set());
@@ -1030,58 +1056,74 @@ function useWorktreeReview({
   }, []);
 
   const handleMerge = React.useCallback(async () => {
-    if (!worktree) return;
-    setBusyAction('merge');
-    setFeedback(null);
-    const res = await mergeLocalAgentWorktree(runId, {
-      strategy: mergeStrategy,
-      ...(commitMessage.trim() ? { commitMessage: commitMessage.trim() } : {}),
-    });
-    setBusyAction(null);
-    setConfirmAction(null);
-    if (res.ok || res.alreadyMerged) {
-      setFeedback({ tone: 'success', text: res.ok ? res.message : t('wtAlreadyMerged') });
-      setDiffData(null);
-      setAnnotations([]);
-      setViewedFiles(new Set());
-      onCloseViews();
-      onMutated(res.run);
-    } else {
-      setFeedback({ tone: 'error', text: res.error, ...(res.conflicts ? { conflicts: res.conflicts } : {}), ...(res.conflict ? { conflict: true } : {}) });
+    if (!worktree || live || worktree.status !== 'active' || readWorktreeAgentMerge(worktree)?.status === 'processing' || isSessionSmartMergeBusy(sessionId)) return;
+    if (!tryAcquireWorktreeAction(runId, 'merge')) {
+      setFeedback({ tone: 'info', text: t('wtBusy') });
+      return;
     }
-  }, [commitMessage, mergeStrategy, onCloseViews, onMutated, runId, t, worktree]);
+    setLocalBusyAction('merge');
+    setFeedback(null);
+    try {
+      const res = await mergeLocalAgentWorktree(runId, {
+        strategy: mergeStrategy,
+        ...(commitMessage.trim() ? { commitMessage: commitMessage.trim() } : {}),
+      });
+      setConfirmAction(null);
+      if (res.ok || res.alreadyMerged) {
+        setFeedback({ tone: 'success', text: res.ok ? res.message : t('wtAlreadyMerged') });
+        setDiffData(null);
+        setAnnotations([]);
+        setViewedFiles(new Set());
+        onCloseViews();
+        onMutated(res.run);
+      } else {
+        setFeedback({ tone: 'error', text: res.error, ...(res.conflicts ? { conflicts: res.conflicts } : {}), ...(res.conflict ? { conflict: true } : {}) });
+      }
+    } finally {
+      setLocalBusyAction(null);
+      releaseWorktreeAction(runId);
+    }
+  }, [commitMessage, live, mergeStrategy, onCloseViews, onMutated, runId, sessionId, t, worktree]);
 
   const handleDiscard = React.useCallback(async () => {
-    if (!worktree) return;
-    setBusyAction('discard');
-    setFeedback(null);
-    const res = await discardLocalAgentWorktree(runId);
-    setBusyAction(null);
-    setConfirmAction(null);
-    if (res.ok) {
-      setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
-      setDiffData(null);
-      setAnnotations([]);
-      setViewedFiles(new Set());
-      onCloseViews();
-      onMutated();
-    } else {
-      setFeedback({ tone: 'error', text: res.error });
+    if (!worktree || live || worktree.status !== 'active' || readWorktreeAgentMerge(worktree)?.status === 'processing' || isSessionSmartMergeBusy(sessionId)) return;
+    if (!tryAcquireWorktreeAction(runId, 'discard')) {
+      setFeedback({ tone: 'info', text: t('wtBusy') });
+      return;
     }
-  }, [onCloseViews, onMutated, runId, t, worktree]);
+    setLocalBusyAction('discard');
+    setFeedback(null);
+    try {
+      const res = await discardLocalAgentWorktree(runId);
+      setConfirmAction(null);
+      if (res.ok) {
+        setFeedback({ tone: 'info', text: `${t('localAgentsWorktreeDiscarded')}: ${worktree.branch}` });
+        setDiffData(null);
+        setAnnotations([]);
+        setViewedFiles(new Set());
+        onCloseViews();
+        onMutated();
+      } else {
+        setFeedback({ tone: 'error', text: res.error });
+      }
+    } finally {
+      setLocalBusyAction(null);
+      releaseWorktreeAction(runId);
+    }
+  }, [live, onCloseViews, onMutated, runId, sessionId, t, worktree]);
 
   const handleResolveConflict = React.useCallback(async () => {
     if (!worktree || !canResume || busyAction) return;
-    setBusyAction('resolve');
+    setLocalBusyAction('resolve');
     const prepared = await prepareLocalAgentWorktreeConflict(runId);
     if (!prepared.ok) {
-      setBusyAction(null);
+      setLocalBusyAction(null);
       setFeedback({ tone: 'error', text: prepared.error, conflict: true });
       return;
     }
     onMutated(prepared.run);
     if (prepared.alreadyClean) {
-      setBusyAction(null);
+      setLocalBusyAction(null);
       setFeedback({ tone: 'success', text: t('wtReadyAgain') });
       return;
     }
@@ -1089,7 +1131,7 @@ function useWorktreeReview({
       hostPrepared: true, conflicts: prepared.conflicts, conflictMessages: prepared.conflictMessages,
     });
     const res = await onSendFollowUp(prompt);
-    setBusyAction(null);
+    setLocalBusyAction(null);
     if (res.ok) {
       setFeedback({ tone: 'info', text: t('localAgentsWorktreeResolvingConflict') });
       onCloseViews();
@@ -1102,9 +1144,9 @@ function useWorktreeReview({
     if (!worktree || !canResume || annotations.length === 0 || busyAction) return;
     const prompt = formatDiffAnnotationsPrompt(annotations, worktree.branch);
     if (!prompt) return;
-    setBusyAction('notes');
+    setLocalBusyAction('notes');
     const res = await onSendFollowUp(prompt);
-    setBusyAction(null);
+    setLocalBusyAction(null);
     if (res.ok) {
       setAnnotations([]);
       onCloseViews();
@@ -1128,6 +1170,7 @@ function useWorktreeReview({
     commitMessage,
     setCommitMessage,
     busyAction,
+    sessionSmartMerging,
     feedback,
     annotations,
     saveAnnotation,
@@ -1205,6 +1248,8 @@ function WorktreeInspectorOverview({
   }, [partitioned.visible, fileQuery]);
   const treeNodes = React.useMemo(() => buildDiffFileTree(filtered), [filtered]);
   const setupChips = worktreeSetupChips(worktree, t);
+  const agentMerge = readWorktreeAgentMerge(worktree);
+  const processingAgentMerge = agentMerge?.status === 'processing';
   const viewedCount = partitioned.visible.filter(f => review.viewedFiles.has(f.path)).length;
   const isZh = t('language') === 'zh';
 
@@ -1278,6 +1323,7 @@ function WorktreeInspectorOverview({
             {setupChips.join(' · ')}
           </span>
         )}
+        <WorktreeAgentMergeNotice worktree={worktree} t={t} />
         {worktree.status === 'active' && (
           <div className="oct-ins-stat-row">
             <span>
@@ -1326,7 +1372,7 @@ function WorktreeInspectorOverview({
             <button
               type="button"
               className="dtr-sv-btn"
-              disabled={review.busyAction !== null || (review.diffData !== null && !review.diffData.hasChanges)}
+              disabled={review.busyAction !== null || processingAgentMerge || review.sessionSmartMerging || (review.diffData !== null && !review.diffData.hasChanges)}
               onClick={() => review.setConfirmAction('merge')}
             >
               {t('localAgentsWorktreeMerge')}
@@ -1334,7 +1380,7 @@ function WorktreeInspectorOverview({
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-danger"
-              disabled={review.busyAction !== null}
+              disabled={review.busyAction !== null || processingAgentMerge || review.sessionSmartMerging}
               onClick={() => review.setConfirmAction('discard')}
             >
               {t('localAgentsWorktreeDiscard')}
@@ -1455,7 +1501,7 @@ function WorktreeInspectorOverview({
 
       {review.feedback && (
         <div className="dtr-sv-merge-panel">
-          <div className="dtr-sv-wt-msg" data-tone={review.feedback.tone}>{review.feedback.conflicts ? <ConflictFiles conflicts={review.feedback.conflicts} t={t}/> : review.feedback.text}</div>
+          <div className="dtr-sv-wt-msg" role={review.feedback.tone === 'error' ? 'alert' : 'status'} data-tone={review.feedback.tone}>{review.feedback.conflicts ? <ConflictFiles conflicts={review.feedback.conflicts} t={t}/> : review.feedback.text}</div>
           {review.feedback.conflict && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
@@ -1574,6 +1620,8 @@ function WorktreePanel({
   const totalAdd = diffData ? diffData.files.reduce((sum, f) => sum + f.additions, 0) : 0;
   const totalDel = diffData ? diffData.files.reduce((sum, f) => sum + f.deletions, 0) : 0;
   const setupChips = worktreeSetupChips(worktree, t);
+  const agentMerge = readWorktreeAgentMerge(worktree);
+  const processingAgentMerge = agentMerge?.status === 'processing';
 
   const openEditorForLine = (line: ParsedDiffLine, existing?: DiffAnnotation) => {
     if (!line.annotatable) return;
@@ -1658,7 +1706,7 @@ function WorktreePanel({
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-primary"
-                  disabled={review.busyAction !== null || (diffData !== null && !diffData.hasChanges)}
+                  disabled={review.busyAction !== null || processingAgentMerge || review.sessionSmartMerging || (diffData !== null && !diffData.hasChanges)}
                   onClick={() => review.setConfirmAction('merge')}
                 >
                   {t('localAgentsWorktreeMerge')}
@@ -1666,7 +1714,7 @@ function WorktreePanel({
                 <button
                   type="button"
                   className="dtr-sv-btn dtr-sv-btn-danger"
-                  disabled={review.busyAction !== null}
+                  disabled={review.busyAction !== null || processingAgentMerge || review.sessionSmartMerging}
                   onClick={() => review.setConfirmAction('discard')}
                 >
                   {t('localAgentsWorktreeDiscard')}
@@ -1676,6 +1724,8 @@ function WorktreePanel({
           </div>
         )}
       </div>
+
+      <WorktreeAgentMergeNotice worktree={worktree} t={t} />
 
       {!live && worktree.status === 'active' && review.confirmAction === 'merge' && (
         <div className="dtr-sv-merge-panel">
@@ -1731,7 +1781,7 @@ function WorktreePanel({
 
       {review.feedback && (
         <div className="dtr-sv-wt-row">
-          <div className="dtr-sv-wt-msg" data-tone={review.feedback.tone} style={{ flex: '1 1 auto' }}>
+          <div className="dtr-sv-wt-msg" role={review.feedback.tone === 'error' ? 'alert' : 'status'} data-tone={review.feedback.tone} style={{ flex: '1 1 auto' }}>
             {review.feedback.conflicts ? <ConflictFiles conflicts={review.feedback.conflicts} t={t}/> : review.feedback.text}
           </div>
           {review.feedback.conflict && canResume && !live && worktree.status === 'active' && (
@@ -2011,6 +2061,7 @@ export function LocalAgentSessionInner({
 
   const review = useWorktreeReview({
     runId,
+    ...(run?.sessionId ? { sessionId: run.sessionId } : {}),
     worktree: run?.worktree,
     live,
     canResume: Boolean(run?.canResume),
@@ -2285,6 +2336,9 @@ export function LocalAgentSessionInner({
             {workbench && onRequestDelete && <button type="button" className="dtr-sv-btn oct-header-delete" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={() => onRequestDelete(run)}><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></svg></button>}
           </div>
         </div>
+        {workbench && !inspectorOpen && run.worktree && (
+          <WorktreeAgentMergeNotice worktree={run.worktree} t={t} />
+        )}
         {workbench && !inspectorOpen && review.feedback?.tone === 'success' && (
           <div role="status" className="dtr-sv-wt-msg">{review.feedback.text}</div>
         )}

@@ -1150,7 +1150,7 @@ test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict s
     assert.equal(merged.filesChanged, 2);
     assert.equal(readFileSync(join(repoDir, 'hello.txt'), 'utf8'), 'line 1\nline 2 edited\n');
     assert.equal(readFileSync(join(repoDir, 'added.ts'), 'utf8'), 'export const ok = true;\n');
-    assert.equal(existsSync(wt1.path), false);
+    assert.equal(existsSync(wt1.path), true);
 
     // 2) Conflict safety: incompatible edits on main and worktree abort cleanly and keep worktree intact.
     const wt2 = await createLocalAgentWorktree(repoDir, 'lar-wt-2', worktreeBase);

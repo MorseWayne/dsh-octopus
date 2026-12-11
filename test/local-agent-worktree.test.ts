@@ -94,8 +94,8 @@ for (const scenario of ['dirty', 'committed', 'conflict', 'stashed'] as const) {
       assert.equal(result.commit, git('rev-parse', 'HEAD'));
       assert.equal(git('status', '--porcelain'), '');
     }
-    assert.equal(existsSync(info.path), false);
-    assert.equal(git('branch', '--list', info.branch), '');
+    assert.equal(existsSync(info.path), true);
+    assert.ok(git('branch', '--list', info.branch));
   });
 }
 
@@ -319,7 +319,7 @@ test('identical dirty edits are already merged and an empty worktree has no chan
   assert.ok((await mergeLocalAgentWorktree('preview', info)).ok);
   assert.equal(mainGit('rev-parse', 'HEAD'), head);
   assert.equal(readFileSync(join(repo, 'same'), 'utf8'), 'already present');
-  assert.equal(existsSync(info.path), false);
+  assert.equal(existsSync(info.path), true);
 });
 
 test('gitignored node_modules is shared by default, opt-out via [], and yields to .worktreeinclude', async t => {

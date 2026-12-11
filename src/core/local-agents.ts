@@ -86,6 +86,8 @@ export interface LocalAgentsConfig {
   worktreeSetupCommand?: string;
   /** Days before clean orphan worktree directories are automatically removed (0 disables TTL auto-cleanup; default 7). */
   worktreeAutoCleanDays?: number;
+  worktreeAutoAgentMerge?: boolean;
+  worktreeCleanupAfterMerge?: boolean;
 }
 
 export interface LocalAgentModelEntry {
@@ -212,13 +214,16 @@ export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
     writePolicy: 'read-only',
     timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
     worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
+    worktreeAutoAgentMerge: false,
+    worktreeCleanupAfterMerge: false,
   };
 }
 
 export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig {
   if (!localAgents) return createDefaultLocalAgentsConfig();
-  if (localAgents.worktreeAutoCleanDays !== undefined) return localAgents;
-  return { ...localAgents, worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS };
+  return { ...localAgents, worktreeAutoCleanDays: localAgents.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
+    worktreeAutoAgentMerge: localAgents.worktreeAutoAgentMerge === true,
+    worktreeCleanupAfterMerge: localAgents.worktreeCleanupAfterMerge === true };
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -315,6 +320,8 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'worktreeSharedDirs',
     'worktreeSetupCommand',
     'worktreeAutoCleanDays',
+    'worktreeAutoAgentMerge',
+    'worktreeCleanupAfterMerge',
   ]);
   const defaults = createDefaultLocalAgentsConfig();
   if (Object.hasOwn(src, 'agyPermissionReview') && typeof src.agyPermissionReview !== 'boolean') {
@@ -443,6 +450,9 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     if (trimmed.length > 0) worktreeSetupCommand = trimmed;
   }
 
+  for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge'] as const) {
+    if (Object.hasOwn(src, key) && typeof src[key] !== 'boolean') fail(`${basePath}.${key}`, 'must be a boolean');
+  }
   let worktreeAutoCleanDays = defaults.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
   if (Object.hasOwn(src, 'worktreeAutoCleanDays') && src.worktreeAutoCleanDays !== undefined) {
     const v = src.worktreeAutoCleanDays;
@@ -462,6 +472,8 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     writePolicy,
     timeoutSeconds,
     worktreeAutoCleanDays,
+    worktreeAutoAgentMerge: src.worktreeAutoAgentMerge === true,
+    worktreeCleanupAfterMerge: src.worktreeCleanupAfterMerge === true,
     ...(worktreeSharedDirs !== undefined ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),
   };

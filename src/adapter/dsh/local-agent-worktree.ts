@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import {
   chmodSync,
@@ -19,7 +20,7 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -74,6 +75,8 @@ export interface WorktreeReconcileOutcome {
   state: WorktreeReconcileState;
   hasChanges: boolean;
   branchMerged?: boolean;
+  sourceCommit?: string;
+  targetCommit?: string;
   branchExists?: boolean;
   hasUnmergedCommits?: boolean;
   changedFilesCount?: number;
@@ -640,8 +643,16 @@ function activeLinkedSymlinks(info: LocalAgentWorktreeInfo): Set<string> {
 }
 
 function gitPathspecWithExcludes(excludes: Iterable<string>): string[] {
-  const specs = [...excludes].map(p => `:(exclude)${p}`);
+  const specs = [...excludes].map(p => `:(exclude,literal)${p}`);
   return specs.length > 0 ? ['--', '.', ...specs] : [];
+}
+
+async function snapshotPathspec(info: LocalAgentWorktreeInfo) {
+  const links = [...activeLinkedSymlinks(info)];
+  // Git add treats an explicitly named ignored pathspec as an error, even
+  // when it is an exclusion. Git already omits ignored untracked setup links.
+  const ignored = await runGitCheckIgnore(info.path, links);
+  return gitPathspecWithExcludes(links.filter(path => !ignored.has(path)));
 }
 
 export class InvalidDiffPath extends Error {}
@@ -860,6 +871,7 @@ export interface WorktreeMergeResult {
   ok: boolean;
   conflict?: boolean;
   conflicts?: WorktreeConflictSummary;
+  sourceCommit?: string;
   filesChanged: number;
   commit?: string;
   strategy?: LocalAgentWorktreeMergeStrategy;
@@ -904,7 +916,7 @@ async function withMergeWorkspace<T>(repo: string, isolatedObjects: boolean, tas
 }
 
 function workspaceGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
-  return runGit(repo, ['-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], GIT_TIMEOUT_MS, env);
+  return runGit(repo, ['-c', 'core.hooksPath=' + devNull, '-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], GIT_TIMEOUT_MS, env);
 }
 
 const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
@@ -973,15 +985,16 @@ async function mergeTrees(repo: string, base: string, ours: string, theirs: stri
   return { tree, conflicts, conflictMessages, conflicted };
 }
 
-async function commitAgentChanges(info: LocalAgentWorktreeInfo, message: string) {
-  const specs = gitPathspecWithExcludes(activeLinkedSymlinks(info));
+async function commitAgentChanges(info: LocalAgentWorktreeInfo, message: string, reviewed = false) {
+  const specs = await snapshotPathspec(info);
+  const hooks = reviewed ? ['-c', 'core.hooksPath=' + devNull] : [];
   await verifyManagedWorktree(info);
   if (realpathSync(info.path) === realpathSync(info.repoRoot)) throw new Error('Expected an isolated worktree.');
   if ((await runGit(info.path, ['ls-files', '-u'])).stdout) throw new Error('Worktree index has unresolved conflicts.');
   if ((await runGit(info.path, ['status', '--porcelain', '-uall', ...specs])).stdout) {
-    await runGit(info.path, ['add', '-A', ...specs]);
+    await runGit(info.path, [...hooks, 'add', '-A', ...specs]);
     if ((await runGit(info.path, ['diff', '--cached', '--name-only', ...specs])).stdout)
-      await runGit(info.path, [...await ensureGitAuthorFlags(info.path), 'commit', '-m', message, ...specs]);
+      await runGit(info.path, [...await ensureGitAuthorFlags(info.path), ...hooks, 'commit', '-m', message, ...specs]);
   }
   return (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim();
 }
@@ -1033,6 +1046,127 @@ async function planMerge(
   return { main, native, merged, preview };
 }
 
+async function verifyIntegrationCheckout(info: LocalAgentWorktreeInfo) {
+  await verifyManagedWorktree({ ...info, status: 'active' });
+  const git = (cwd: string, ...args: string[]) => runGit(cwd, args).then(result => result.stdout.trimEnd());
+  const admin = await git(info.path, 'rev-parse', '--absolute-git-dir');
+  const common = await git(info.repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  if (realpathSync(info.repoRoot) !== info.repoRoot ||
+      await git(info.repoRoot, 'rev-parse', '--show-toplevel') !== info.repoRoot ||
+      await git(info.path, 'rev-parse', '--show-toplevel') !== info.path ||
+      await git(info.repoRoot, 'symbolic-ref', 'HEAD') !== 'refs/heads/' + info.baseBranch ||
+      await git(info.path, 'symbolic-ref', 'HEAD') !== 'refs/heads/' + info.branch ||
+      dirname(admin) !== join(common, 'worktrees') || realpathSync(admin) !== admin ||
+      readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd() !== join(info.path, '.git') ||
+      await git(info.path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== common)
+    throw new Error('checkout_changed');
+  return common;
+}
+
+/** Build the review from Git objects. Rebuilding a dirty snapshot may give it a
+ * different commit timestamp, so bind the decision to tree, index and parent IDs. */
+async function reviewPlan(info: LocalAgentWorktreeInfo, opts: SnapshotOptions) {
+  if (!info.directoryIdentity || info.baselineCommit && info.baselineCommit !== info.baseCommit)
+    throw new Error('uncertain_baseline');
+  const common = await verifyIntegrationCheckout(info);
+  const git = (cwd: string, args: string[]) => workspaceGit(cwd, args, opts.env).then(r => r.stdout);
+  for (const cwd of [info.repoRoot, info.path]) {
+    await assertOrdinaryIndex(cwd);
+    const dir = (await git(cwd, ['rev-parse', '--absolute-git-dir'])).trim();
+    if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some(p => existsSync(join(dir, p))))
+      throw new Error('git_operation_in_progress');
+    if (!await runGitOk(cwd, ['merge-base', '--is-ancestor', info.baseCommit, 'HEAD'])) throw new Error('base_changed');
+  }
+  const main = await snapshotWorkingTree(info.repoRoot, opts);
+  if (main.dirty) throw new Error('target_dirty');
+  const agent = await snapshotWorkingTree(info.path, { ...opts, excludes: await snapshotPathspec(info) });
+  const indexFile = join(opts.dir, 'review-index');
+  copyFileSync(resolve(info.path, (await git(info.path, ['rev-parse', '--git-path', 'index'])).trim()), indexFile);
+  const index = (await workspaceGit(info.path, ['write-tree'], { ...opts.env, GIT_INDEX_FILE: indexFile })).stdout.trim();
+  const tree = (await git(info.path, ['rev-parse', agent.commit + '^{tree}'])).trim();
+  const headTree = (await git(info.path, ['rev-parse', agent.head + '^{tree}'])).trim();
+  if (index !== tree && index !== headTree) throw new Error('partial_staging');
+  const { merged, preview } = await planMerge(info, opts, agent.commit, undefined, main);
+  if (preview.status !== 'clean' && preview.status !== 'already_merged') throw new Error(preview.status);
+  // Even an otherwise clean three-way merge can silently complete a partially
+  // applied patch. Overlap needs a person unless the entire result is present.
+  const paths = (a: string, b: string) => git(info.path, ['diff', '--no-renames', '--name-only', '-z', a, b]);
+  const changedPaths = (await paths(info.baseCommit, tree)).split('\0').filter(Boolean);
+  if (preview.status === 'already_merged') {
+    const different = new Set((await paths(main.head, tree)).split('\0').filter(Boolean));
+    if (changedPaths.some(path => different.has(path))) throw new Error('external_merge_unverified');
+  } else {
+    const moved = new Set((await paths(info.baseCommit, main.head)).split('\0').filter(Boolean));
+    if (changedPaths.some(p => moved.has(p))) throw new Error('overlapping_changes');
+  }
+  const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+  if (preview.status === 'clean') {
+    // An unattended tool-free review cannot run repository hook programs or
+    // substitute its static verdict for a project's configured commit checks.
+    for (const cwd of [info.repoRoot, info.path]) {
+      const hooks = (await runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks'])).stdout.trim();
+      if (['pre-commit', 'prepare-commit-msg', 'commit-msg', 'pre-merge-commit'].some(name => {
+        const file = statSync(join(hooks, name), { throwIfNoEntry: false });
+        return file?.isFile() && (process.platform === 'win32' || (file.mode & 0o111) !== 0);
+      })) throw new Error('repository_checks_required');
+    }
+    try { await git(info.repoRoot, [...args, '--check', main.head, merged.tree]); }
+    catch { throw new Error('diff_check_failed'); }
+  }
+  const patchArgs = [...args, '--binary', '--full-index', '--no-color'];
+  const patch = await git(info.path, [...patchArgs, info.baseCommit, tree]);
+  if (preview.status === 'clean' && patch !== await git(info.repoRoot, [...patchArgs, main.head, merged.tree]))
+    throw new Error('integration_diff_changed');
+  if (preview.status === 'clean' && (Buffer.byteLength(patch) > 96_000 || patch.includes('GIT binary patch') || patch.includes('\uFFFD') || /^(?:new|old|new file|deleted file) mode 160000$/m.test(patch)))
+    throw new Error('diff_requires_manual_review');
+  const snapshot = createHash('sha256').update(JSON.stringify([info.directoryIdentity, info.baseBranch, main.head, agent.head, tree, index, merged.tree])).digest('hex');
+  return { common, main: main.head, worker: agent.head, tree, index, changedPaths, mergedTree: merged.tree, patch, snapshot, external: preview.status === 'already_merged' };
+}
+
+async function assertOrdinaryIndex(cwd: string) {
+  const files = await runGit(cwd, ['ls-files', '-v', '--stage', '-z']);
+  if (files.stdout.split('\0').some(line => line && (!line.startsWith('H ') || line.startsWith('H 160000'))))
+    throw new Error('unsupported_index');
+}
+
+export function prepareSmartMerge(info: LocalAgentWorktreeInfo) {
+  return withMergeWorkspace(info.repoRoot, true, opts => reviewPlan(info, opts));
+}
+
+export async function applySmartMerge(info: LocalAgentWorktreeInfo, first: Awaited<ReturnType<typeof prepareSmartMerge>>,
+  expectedHead: string, authorize: () => void) {
+  authorize();
+  return withMergeWorkspace(info.repoRoot, first.external, async opts => {
+    const current = await reviewPlan(info, opts);
+    // reviewPlan also proves that the complete net target diff equals the source patch.
+    // Only the target tree may differ after a verified sibling commit.
+    if (current.main !== expectedHead || current.common !== first.common ||
+        current.worker !== first.worker || current.tree !== first.tree || current.index !== first.index ||
+        current.patch !== first.patch || current.external !== first.external ||
+        (current.main === first.main && current.snapshot !== first.snapshot)) throw new Error('snapshot_changed');
+    authorize();
+    if (first.external) return { commit: current.main, sourceCommit: current.worker, external: true };
+    // Create a commit from the exact reviewed result. Never merge a moving
+    // branch ref or invoke a conflict resolver on the target checkout.
+    const worker = await commitAgentChanges(info, 'octopus: reviewed worktree changes', true);
+    if ((worker !== current.worker && (await runGit(info.path, ['rev-parse', worker + '^'])).stdout.trim() !== current.worker) ||
+        (await runGit(info.path, ['rev-parse', worker + '^{tree}'])).stdout.trim() !== current.tree)
+      throw new Error('snapshot_changed');
+    const commit = (await workspaceGit(info.repoRoot, [...snapshotAuthor, 'commit-tree', current.mergedTree,
+      '-p', current.main, ...(worker === current.main ? [] : ['-p', worker]), '-m', 'octopus: merge reviewed ' + info.branch], opts.env)).stdout.trim();
+    if (await verifyIntegrationCheckout(info) !== current.common ||
+        (await runGit(info.repoRoot, ['symbolic-ref', 'HEAD'])).stdout.trim() !== 'refs/heads/' + info.baseBranch ||
+        (await runGit(info.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim() !== current.main ||
+        (await runGit(info.repoRoot, ['status', '--porcelain', '-uall'])).stdout ||
+        (await runGit(info.path, ['status', '--porcelain', '-uall', ...gitPathspecWithExcludes(activeLinkedSymlinks(info))])).stdout ||
+        (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim() !== worker) throw new Error('snapshot_changed');
+    authorize();
+    await runGit(info.repoRoot, ['-c', 'core.hooksPath=' + devNull, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', commit]);
+    if ((await runGit(info.repoRoot, ['rev-parse', 'HEAD'])).stdout.trim() !== commit) throw new Error('target_changed');
+    return { commit, sourceCommit: worker, external: false };
+  });
+}
+
 export async function preflightLocalAgentWorktreeMerge(_runId: string, info: LocalAgentWorktreeInfo, options?: WorktreeMergeOptions): Promise<WorktreeMergePreflight> {
   if (info.status === 'merged') return { status: 'already_merged', filesChanged: 0, mainDirty: false, message: 'Changes are already merged to main.' };
   let mainDirty = false;
@@ -1042,7 +1176,7 @@ export async function preflightLocalAgentWorktreeMerge(_runId: string, info: Loc
       await verifyManagedWorktree(info);
       const main = await snapshotWorkingTree(info.repoRoot, opts);
       mainDirty = main.dirty;
-      const agent = await snapshotWorkingTree(info.path, { ...opts, excludes: gitPathspecWithExcludes(activeLinkedSymlinks(info)) });
+      const agent = await snapshotWorkingTree(info.path, { ...opts, excludes: await snapshotPathspec(info) });
       return (await planMerge(info, opts, agent.commit, options, main)).preview;
     });
   } catch (err) {
@@ -1184,10 +1318,8 @@ export async function mergeLocalAgentWorktree(runId: string, info: LocalAgentWor
         }
         if (!main.dirty) commit = (await runGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
       }
-      let resultMessage = preview.status === 'clean' ? `Merged ${filesChanged} changed file(s) from ${info.branch}.` : preview.message;
-      try { await discardLocalAgentWorktree(info); }
-      catch (err) { resultMessage += ` Worktree cleanup is incomplete: ${err instanceof Error ? err.message : String(err)}`; }
-      return { ok: true, filesChanged, strategy, ...(commit ? { commit } : {}), message: resultMessage };
+      const resultMessage = preview.status === 'clean' ? `Merged ${filesChanged} changed file(s) from ${info.branch}.` : preview.message;
+      return { ok: true, filesChanged, strategy, sourceCommit: agent, ...(commit ? { commit } : {}), message: resultMessage };
     });
   } catch (err) {
     return { ok: false, filesChanged, strategy, message: err instanceof Error ? err.message : String(err) };
@@ -1415,6 +1547,16 @@ async function collectChangedFilesAgainst(
 }
 
 export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo): Promise<WorktreeReconcileOutcome> {
+  const outcome = await inspectWorktreeChanges(info);
+  if (outcome.state !== 'merged_external') return outcome;
+  try {
+    const plan = await withMergeWorkspace(info.repoRoot, true, opts => reviewPlan(info, opts));
+    if (plan.external) return { ...outcome, branchMerged: true, sourceCommit: plan.worker, targetCommit: plan.main };
+  } catch { /* File-copy and patch-equivalence observations alone cannot close a run. */ }
+  return { ...outcome, state: 'pending_changes', hasChanges: true, branchMerged: false, detail: 'Committed integration could not be verified' };
+}
+
+async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<WorktreeReconcileOutcome> {
   const baseRef = info.baselineCommit ?? info.baseCommit;
   const repoExists = Boolean(info.repoRoot && existsSync(info.repoRoot));
 
@@ -1468,16 +1610,6 @@ export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo):
           branchExists: true,
           hasUnmergedCommits: false,
           detail: 'Worktree directory is missing; branch is already merged into base branch',
-        };
-      }
-      if (await areCommitsPatchEquivalent(info.repoRoot, baseBranchRef, branchRef, baseRef)) {
-        return {
-          state: 'missing',
-          hasChanges: false,
-          branchMerged: true,
-          branchExists: true,
-          hasUnmergedCommits: false,
-          detail: 'Worktree directory is missing; branch commits are patch-equivalent in base branch',
         };
       }
     }
@@ -1859,15 +1991,10 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   const baseDir = options.baseDir ? resolve(options.baseDir) : '';
   const scannedAt = Date.now();
   const byPath = new Map<string, LocalAgentRunSnapshot>();
-  const byDirName = new Map<string, LocalAgentRunSnapshot>();
   for (const run of options.runs) {
     if (!run.worktree?.path) continue;
     const resolvedPath = resolve(run.worktree.path);
-    const dirName = basename(resolvedPath);
     byPath.set(resolvedPath, preferRun(byPath.get(resolvedPath), run));
-    if (dirName) {
-      byDirName.set(dirName, preferRun(byDirName.get(dirName), run));
-    }
   }
 
   const items: WorktreeStorageItem[] = [];
@@ -1893,7 +2020,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
         dirMtime = Math.round(lstatSync(dirPath).mtimeMs);
       } catch { /* ignore */ }
 
-      const run = byPath.get(resolvedPath) ?? byDirName.get(dirName);
+      const run = byPath.get(resolvedPath);
       if (run?.worktree) {
         const wt = run.worktree;
         const baseItem = {
@@ -1943,6 +2070,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
           id: dirName,
           dirName,
           path: dirPath,
+          directoryIdentity: directoryIdentity(dirPath),
           ...(orphan.branch ? { branch: orphan.branch } : {}),
           ...(orphan.baseBranch ? { baseBranch: orphan.baseBranch } : {}),
           ...(orphan.repoRoot ? { repoRoot: orphan.repoRoot, repoName: basename(orphan.repoRoot) } : {}),
@@ -1984,7 +2112,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       ...(run.sessionId ? { sessionId: run.sessionId } : {}),
       worktreeStatus: wt.status,
       classification: 'missing',
-      safeToAutoClean: rec.branchMerged === true || rec.branchExists !== true || rec.hasUnmergedCommits !== true,
+      safeToAutoClean: false,
       hasChanges: rec.hasChanges,
       sizeBytes: 0,
       updatedAt: run.finishedAt ?? run.updatedAt,
@@ -1992,6 +2120,22 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
     });
   }
 
+  // The storage preview and the mutation use identical safety criteria. Repeat
+  // the inspection at removal because the filesystem can change after a scan.
+  for (const item of items) {
+    if (!item.safeToAutoClean) continue;
+    try {
+      const info = storageCleanupWorktree(item, byPath.get(resolve(item.path)));
+      if (info) await inspectIntegratedWorktree(info, baseDir);
+    } catch (error) {
+      item.safeToAutoClean = false;
+      item.detail = error instanceof Error ? error.message : 'unverified_directory';
+      if (item.classification === 'empty' || item.classification === 'orphan_clean') {
+        item.classification = item.runId ? 'pending_changes' : 'orphan_dirty';
+        item.hasChanges = true;
+      }
+    }
+  }
   items.sort((a, b) => {
     const orderDiff = CLASSIFICATION_ORDER[a.classification] - CLASSIFICATION_ORDER[b.classification];
     if (orderDiff !== 0) return orderDiff;
@@ -2051,10 +2195,86 @@ function isStrictPhysicalChild(baseDir: string, targetPath: string): boolean {
   }
 }
 
+async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string) {
+  if (info.acknowledgedWithoutProof) throw new Error('external_merge_unverified');
+  if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) || !isStrictPhysicalChild(baseDir, info.path) ||
+      info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('unverified_directory');
+  await verifyIntegrationCheckout(info);
+  await assertOrdinaryIndex(info.path);
+  const head = (await runGit(info.path, ['rev-parse', 'HEAD'])).stdout.trim();
+  const ref = 'refs/heads/' + info.branch;
+  const destination = 'refs/heads/' + info.baseBranch;
+  if (head !== (await runGit(info.repoRoot, ['rev-parse', ref])).stdout.trim() ||
+      !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', head, info.mergeCommit || destination]) ||
+      (info.mergeCommit && !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', info.mergeCommit, destination])))
+    throw new Error('unmerged_commits');
+  const extra = (await runGit(info.path, ['ls-files', '--others', '-z'])).stdout.split('\0').filter(Boolean);
+  const shared = new Set(info.setup?.linked ?? []);
+  const isSetupLink = (path: string) => {
+    if (!shared.has(path) || normalizeWorktreeRelativePath(path) !== path) return false;
+    const link = join(info.path, path);
+    return lstatSync(link).isSymbolicLink() && realpathSync(dirname(link)) === dirname(link) &&
+      readlinkSync(link) === realpathSync(join(info.repoRoot, path));
+  };
+  if (extra.some(path => !isSetupLink(path)) ||
+      (await runGit(info.path, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-uall'])).stdout)
+    throw new Error('checkout_has_local_files');
+  await verifyManagedWorktree({ ...info, status: 'active' });
+  if (info.mergedSourceCommit && info.mergedSourceCommit !== head) throw new Error('source_changed');
+  return { head, ref };
+}
+
+/** Safe cleanup never forces Git or prunes other registrations. Branch removal
+ * compares the inspected commit, so moving the branch preserves the new ref. */
+export async function removeIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: string, check = () => {}) {
+  return withWorktreePathLock(info.path, async () => {
+    const { head, ref } = await inspectIntegratedWorktree(info, baseDir);
+    check();
+    await runGit(info.repoRoot, ['worktree', 'remove', info.path]);
+    await runGit(info.repoRoot, ['update-ref', '-d', ref, head]);
+  });
+}
+
+function storageCleanupWorktree(item: WorktreeStorageItem, run?: LocalAgentRunSnapshot): LocalAgentWorktreeInfo | undefined {
+  if (run?.worktree) {
+    if (item.path !== run.worktree.path || isLocalAgentRunLive(run.phase) ||
+        (run.worktree.agentMerge && run.worktree.agentMerge.status !== 'merged'))
+      throw new Error('run_changed');
+    return run.worktree;
+  }
+  if (!item.repoRoot && item.classification === 'orphan_clean') return undefined;
+  if (!item.repoRoot || !item.branch || !item.baseBranch || !item.directoryIdentity || item.classification !== 'orphan_clean')
+    throw new Error('unverified_orphan');
+  return { repoRoot: item.repoRoot, branch: item.branch, baseBranch: item.baseBranch, baseCommit: '',
+    status: 'active', path: item.path, directoryIdentity: item.directoryIdentity };
+}
+
+export async function removeSafeStorageItem(item: WorktreeStorageItem, baseDir: string, run?: LocalAgentRunSnapshot,
+  checkExpiry?: () => void) {
+  const info = storageCleanupWorktree(item, run);
+  if (info) {
+    if (checkExpiry) {
+      // A merged checkout can outlive its run record. The independent age
+      // policy may reclaim an unused orphan, never backfill a merge cleanup.
+      const ref = 'refs/heads/' + info.branch;
+      const log = await runGit(info.repoRoot, ['reflog', 'show', '-2', '--format=%H%x00%gs', ref]);
+      const [head, creation] = log.stdout.trimEnd().split('\0');
+      if (!head || creation !== 'branch: Created from ' + head) throw new Error('orphan_has_branch_history');
+      info.mergedSourceCommit = head;
+    }
+    return removeIntegratedWorktree(info, baseDir, checkExpiry);
+  }
+  checkExpiry?.();
+  if (!isStrictPhysicalChild(baseDir, item.path) || directoryIdentity(item.path) !== item.directoryIdentity)
+    throw new Error('unverified_directory');
+  rmdirSync(item.path); // Atomic empty-directory removal.
+}
+
 export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, baseDir: string): Promise<void> {
   return withWorktreePathLock(entry.path, async () => {
     const resolvedTarget = resolve(entry.path);
     const insideBase = isStrictPhysicalChild(baseDir, resolvedTarget);
+    if (!insideBase) throw new Error('Refusing cleanup outside managed storage');
     const repoExists = Boolean(entry.repoRoot && existsSync(entry.repoRoot));
 
     if (existsSync(resolvedTarget)) {
@@ -2127,15 +2347,7 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
         continue;
       }
       try {
-        await cleanupWorktreeEntry(
-          {
-            path: item.path,
-            branch: item.branch,
-            repoRoot: item.repoRoot,
-            linkedPaths: item.runId ? linkedByRunId.get(item.runId) : undefined,
-          },
-          options.baseDir,
-        );
+        await removeSafeStorageItem(item, options.baseDir, readRuns().find(run => run.runId === item.runId));
         cleaned.push(item.id);
         freedBytes += item.sizeBytes;
         options.onItemCleaned?.(item);
@@ -2159,6 +2371,11 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
         continue;
       }
       try {
+        if (item.runId) {
+          const run = readRuns().find(run => run.runId === item.runId);
+          if (!run?.worktree || isLocalAgentRunLive(run.phase) || run.worktree.path !== item.path) throw new Error('run_changed');
+          if (existsSync(item.path)) await verifyManagedWorktree({ ...run.worktree, status: 'active' });
+        }
         await cleanupWorktreeEntry(
           {
             path: item.path,

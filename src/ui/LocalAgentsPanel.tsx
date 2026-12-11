@@ -20,6 +20,7 @@ import { executionLabel } from './octopus-labels.ts';
 import { localStatusView } from './local-agent-status.ts';
 import type { RoutingDraft } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
+import { readWorktreeMergeSettings, updateWorktreeMergeSettings } from './worktree-agent-merge.ts';
 
 interface LocalAgentsPanelProps {
   t: Translate;
@@ -67,6 +68,7 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
   };
 
   const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
+  const mergeSettings = readWorktreeMergeSettings(localCfg);
 
   const setWritePolicy = (next: LocalAgentWritePolicy) => {
     if (next !== writePolicy || localCfg.writePolicy !== next) {
@@ -123,6 +125,51 @@ export function LocalAgentsPanel({ t, locale, draft, savedAgents, disabled, inst
               <span className="dtr-mode-copy">{opt.note}</span>
             </button>;
           })}
+        </div>
+      </section>
+
+      <section className="dtr-section" aria-labelledby={`${instance}-wt-automation`}>
+        <div className="dtr-section-head">
+          <h3 id={`${instance}-wt-automation`}>{t('wtAutomationTitle')}</h3>
+          <p className="dtr-muted">{t('wtAutomationHint')}</p>
+        </div>
+        <div className="dtr-card dtr-wt-automation-card">
+          <div className="dtr-toggle-row">
+            <div className="dtr-toggle-copy">
+              <strong id={`${instance}-wt-auto-merge-label`}>{t('wtAutoAgentMerge')}</strong>
+              <span id={`${instance}-wt-auto-merge-desc`} className="dtr-muted">{t('wtAutoAgentMergeHint')}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mergeSettings.worktreeAutoAgentMerge}
+              aria-labelledby={`${instance}-wt-auto-merge-label`}
+              aria-describedby={`${instance}-wt-auto-merge-desc`}
+              className="dtr-switch dtr-switch-sm"
+              disabled={disabled}
+              onClick={() => onChange(updateWorktreeMergeSettings(localCfg, {
+                worktreeAutoAgentMerge: !mergeSettings.worktreeAutoAgentMerge,
+              }))}
+            />
+          </div>
+          <div className="dtr-toggle-row">
+            <div className="dtr-toggle-copy">
+              <strong id={`${instance}-wt-cleanup-after-merge-label`}>{t('wtCleanupAfterMerge')}</strong>
+              <span id={`${instance}-wt-cleanup-after-merge-desc`} className="dtr-muted">{t('wtCleanupAfterMergeHint')}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mergeSettings.worktreeCleanupAfterMerge}
+              aria-labelledby={`${instance}-wt-cleanup-after-merge-label`}
+              aria-describedby={`${instance}-wt-cleanup-after-merge-desc`}
+              className="dtr-switch dtr-switch-sm"
+              disabled={disabled}
+              onClick={() => onChange(updateWorktreeMergeSettings(localCfg, {
+                worktreeCleanupAfterMerge: !mergeSettings.worktreeCleanupAfterMerge,
+              }))}
+            />
+          </div>
         </div>
       </section>
     </fieldset>}

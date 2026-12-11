@@ -25,7 +25,7 @@ import {
 import { NS, en, zh, type Translate } from './settings-copy.ts';
 import { type ProfileCatalog } from './activation-request.ts';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
-import { LocalAgentActivityBadge, LocalAgentActivitySection } from './LocalAgentActivitySection.tsx';
+import { LocalAgentActivitySection, LocalAgentActivityBadge } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
 import { LocalAgentWorktreeDock } from './LocalAgentWorktreeDock.tsx';
 import { LocalAgentDelegateToolView, LocalAgentStatusToolView, LocalAgentWorktreeToolView } from './LocalAgentToolViews.tsx';

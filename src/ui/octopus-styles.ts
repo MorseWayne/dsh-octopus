@@ -611,6 +611,12 @@ export const workbenchStyles = `
   display: flex;
   color: var(--oct-warn);
 }
+.oct-branch-icon[data-agent-merge="processing"] {
+  color: var(--oct-info);
+}
+.oct-branch-icon[data-agent-merge="merged"] {
+  color: var(--oct-success);
+}
 .oct-branch-icon svg {
   width: 12px;
   height: 12px;

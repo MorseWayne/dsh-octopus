@@ -221,7 +221,7 @@ describe('phase 1: worktree env prep, squash merge & conflict rollback', () => {
       assert.equal(afterCount, beforeCount + 1);
       assert.equal(git(dir, ['log', '-1', '--pretty=%s']), 'feat: apply squashed worktree change');
       assert.equal(readFileSync(join(dir, 'extra.txt'), 'utf8'), 'brand new file\n');
-      assert.equal(existsSync(wt.path), false);
+      assert.equal(existsSync(wt.path), true);
     } finally {
       cleanup();
     }

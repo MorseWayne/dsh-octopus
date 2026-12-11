@@ -1,5 +1,6 @@
-import { ConflictFiles, WorktreeMergeNotice } from './WorktreeMergeNotice.tsx';
+import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
+import { readWorktreeAgentMerge } from './worktree-agent-merge.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -121,7 +122,7 @@ export interface WorktreeDiffReviewerProps {
   commitMessage: string;
   onCommitMessageChange: (message: string) => void;
   busyAction: 'merge' | 'discard' | 'resolve' | 'notes' | null;
-  feedback: { tone: 'info' | 'success' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
+  feedback: { tone: 'info' | 'success' | 'warning' | 'error'; text: string; conflict?: boolean; conflicts?: WorktreeConflictSummary } | null;
   onMerge: () => Promise<void>;
   onDiscard: () => Promise<void>;
   onResolveConflict: () => Promise<void>;
@@ -416,6 +417,10 @@ export const diffReviewerStyles = `
 .oct-dv-subbar[data-tone="success"] {
   background: color-mix(in srgb, var(--dv-add-fg) 9%, var(--dv-chrome));
   color: var(--dv-add-fg);
+}
+.oct-dv-subbar[data-tone="warning"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #c48f36) 10%, var(--dv-chrome));
+  color: var(--dsw-alias-state-warn-label, #c48f36);
 }
 .oct-dv-subbar input[type="text"] {
   flex: 1 1 260px;
@@ -1099,6 +1104,7 @@ export const diffReviewerStyles = `
     display: none;
   }
 }
+${worktreeAgentMergeStyles}
 `;
 
 function ensureDiffReviewerStyles(): void {
@@ -1220,6 +1226,8 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     onDiscard,
     onResolveConflict,
   } = props;
+  const agentMerge = readWorktreeAgentMerge(worktree);
+  const processingAgentMerge = agentMerge?.status === 'processing';
 
   const isZh = t('language') === 'zh';
   const copy = React.useMemo(() => ({
@@ -1833,7 +1841,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
               <button
                 type="button"
                 className="oct-dv-btn oct-dv-btn-primary"
-                disabled={busyAction !== null || (diffData !== null && !diffData.hasChanges)}
+                disabled={busyAction !== null || processingAgentMerge || (diffData !== null && !diffData.hasChanges)}
                 onClick={() => onConfirmActionChange(confirmAction === 'merge' ? null : 'merge')}
               >
                 {t('localAgentsWorktreeMerge')}
@@ -1841,7 +1849,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
               <button
                 type="button"
                 className="oct-dv-btn oct-dv-btn-danger"
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || processingAgentMerge}
                 onClick={() => onConfirmActionChange(confirmAction === 'discard' ? null : 'discard')}
               >
                 {t('localAgentsWorktreeDiscard')}
@@ -1850,6 +1858,8 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
           )}
         </div>
       </header>
+
+      <WorktreeAgentMergeNotice worktree={worktree} t={t} className="oct-dv-subbar" />
 
       {!live && worktree.status === 'active' && confirmAction === 'merge' && (
         <div className="oct-dv-subbar">
@@ -1913,7 +1923,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       )}
 
       {feedback && (
-        <div className="oct-dv-subbar" data-tone={feedback.tone}>
+        <div className="oct-dv-subbar" role={feedback.tone === 'error' ? 'alert' : 'status'} data-tone={feedback.tone}>
           <div style={{ flex: '1 1 auto' }}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text}</div>
           {feedback.conflict && canResume && !live && worktree.status === 'active' && (
             <button

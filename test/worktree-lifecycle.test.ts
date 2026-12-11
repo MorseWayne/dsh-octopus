@@ -74,10 +74,11 @@ function makeFixture(t: TestContext, prefix = 'wt-lifecycle-') {
   return { root, repo, stateDir, baseDir };
 }
 
-function makeTools(stateDir: string, options?: { tracker?: LocalAgentRunTracker; autoCleanDays?: number }) {
+function makeTools(stateDir: string, options?: { tracker?: LocalAgentRunTracker; autoCleanDays?: number; cleanupAfterMerge?: boolean }) {
   const routing = createDefaultRoutingConfig();
   routing.localAgents = {
     ...createDefaultLocalAgentsConfig(),
+    worktreeCleanupAfterMerge: options?.cleanupAfterMerge ?? false,
     ...(options?.autoCleanDays !== undefined ? { worktreeAutoCleanDays: options.autoCleanDays } : {}),
   };
   return new LocalAgentTools(
@@ -135,7 +136,7 @@ test('worktree path helper and worktreeAutoCleanDays config parsing', () => {
 test('reconcile detects external git merge and cleans up worktree and branch', async t => {
   const { repo, stateDir, baseDir } = makeFixture(t);
   const tracker = new LocalAgentRunTracker();
-  const tools = makeTools(stateDir, { tracker });
+  const tools = makeTools(stateDir, { tracker, cleanupAfterMerge: true });
   const wt = await createLocalAgentWorktree(repo, 'ext-merge', baseDir);
   writeFileSync(join(wt.path, 'app.ts'), 'export const value = 2;\n', 'utf8');
   git(wt.path, 'add', 'app.ts');
@@ -189,8 +190,8 @@ test('reconcile detects external git cherry-pick (patch-equivalent commit)', asy
   assert.equal(res.ok, true);
   assert.equal(tracker.get(runId)?.worktree?.status, 'merged');
   assert.equal(tracker.get(runId)?.worktree?.mergedVia, 'external');
-  assert.equal(existsSync(wt.path), false);
-  assert.equal(branchExists(repo, wt.branch), false);
+  assert.equal(existsSync(wt.path), true);
+  assert.equal(branchExists(repo, wt.branch), true);
 });
 
 test('reconcile detects external git apply / file-copy absorption for committed, uncommitted, binary, delete, and rename', async t => {
@@ -211,12 +212,14 @@ test('reconcile detects external git apply / file-copy absorption for committed,
   writeFileSync(join(repo, 'asset.bin'), bin);
   rmSync(join(repo, 'remove-me.txt'));
   const absorbedUncommitted = await reconcileLocalAgentWorktree(wtUncommitted);
-  assert.equal(absorbedUncommitted.state, 'merged_external');
-  assert.equal(absorbedUncommitted.hasChanges, false);
+  assert.equal(absorbedUncommitted.state, 'pending_changes');
+  assert.equal(absorbedUncommitted.hasChanges, true);
 
   // Commit main changes before checking committed absorption and renames.
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'apply uncommitted changes');
+
+  assert.equal((await reconcileLocalAgentWorktree(wtUncommitted)).state, 'merged_external');
 
   // 2) Committed squash-copied edits and rename verification (oldPath must also be gone).
   const wtCommitted = await createLocalAgentWorktree(repo, 'apply-committed', baseDir);
@@ -335,7 +338,7 @@ test('reconcile handles missing worktree directories cleanly across branch state
   assert.equal(tracker.get(goneId)?.worktree?.reconcileState, 'missing');
   assert.equal(tracker.get(mergedId)?.worktree?.status, 'merged');
   assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, 'external');
-  assert.equal(branchExists(repo, wtMerged.branch), false);
+  assert.equal(branchExists(repo, wtMerged.branch), true);
   assert.equal(tracker.get(unmergedId)?.worktree?.status, 'active');
   assert.equal(tracker.get(unmergedId)?.worktree?.reconcileState, 'missing');
   assert.equal(branchExists(repo, wtUnmerged.branch), true);
@@ -448,6 +451,7 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
   for (const [offset, entry] of ['delegate', 'ui', 'enqueue', 'resume-queue'].entries()) {
     const turn = offset + 3;
     const before = tracker.get(id)!.worktree!;
+    for (const file of ['shared', '.setup-ready']) rmSync(join(before.path, file), { force: true });
     if (entry === 'ui') await tools.runScheduledWorktreeMaintenance();
     else await tools.reconcileSingleRun(id, { autoClean: true });
     const cleaned = tracker.get(id)!;
@@ -486,6 +490,8 @@ test('empty checkout survives settlement and resumes through the UI, delegate an
     assert.equal(restored.worktree?.status, 'active');
   }
 
+  rmSync(join(expectedPath, '.setup-ready'));
+  rmSync(join(expectedPath, 'shared'));
   // A follow-up arriving during a storage sweep must run in the replacement checkout.
   const [cleanup, followUp] = await Promise.all([
     tools.cleanupWorktreesAction({ mode: 'safe' }),
@@ -586,23 +592,25 @@ test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, 
   assert.equal(byId.get('live-run')?.safeToAutoClean, false);
   assert.equal(byId.get('pending-run')?.classification, 'pending_changes');
   assert.equal(byId.get('pending-run')?.safeToAutoClean, false);
-  assert.equal(byId.get('merged-run')?.classification, 'merged_external');
-  assert.equal(byId.get('merged-run')?.safeToAutoClean, true);
-  assert.equal(byId.get('orphan-old-clean')?.classification, 'orphan_clean');
+  assert.equal(byId.get('merged-run')?.classification, 'pending_changes');
+  assert.equal(byId.get('merged-run')?.safeToAutoClean, false);
+  assert.equal(byId.get('orphan-old-clean')?.classification, 'orphan_dirty');
   assert.equal(byId.get('orphan-old-clean')?.branch, orphanOldClean.branch);
-  assert.equal(byId.get('orphan-old-clean')?.safeToAutoClean, true);
+  assert.equal(byId.get('orphan-old-clean')?.safeToAutoClean, false);
   assert.ok((byId.get('orphan-old-clean')?.sizeBytes ?? 0) < 64 * 1024);
   assert.equal(byId.get('orphan-old-dirty')?.classification, 'orphan_dirty');
   assert.equal(byId.get('orphan-old-dirty')?.safeToAutoClean, false);
-  assert.equal(byId.get('orphan-foreign-branch')?.classification, 'orphan_clean');
+  assert.equal(byId.get('orphan-foreign-branch')?.classification, 'orphan_dirty');
   assert.equal(byId.get('orphan-foreign-branch')?.branch, undefined);
   assert.equal(snapshot.liveCount, 1);
-  assert.equal(snapshot.pendingCount, 1);
+  assert.equal(snapshot.pendingCount, 2);
   assert.equal(snapshot.orphanCount, 4);
 
   // Set mtime 10 days ago on old clean and old dirty orphans.
   const now = Date.now();
   const tenDaysAgo = new Date(now - 10 * 24 * 60 * 60 * 1000);
+  // Removing the ignored link makes this orphan genuinely empty.
+  rmSync(join(orphanOldClean.path, 'node_modules'));
   utimesSync(orphanOldClean.path, tenDaysAgo, tenDaysAgo);
   utimesSync(orphanOldDirty.path, tenDaysAgo, tenDaysAgo);
 
@@ -610,9 +618,9 @@ test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, 
   const disabledTools = makeTools(stateDir, { tracker, autoCleanDays: 0 });
   await disabledTools.runScheduledWorktreeMaintenance(now);
   assert.equal(existsSync(orphanOldClean.path), true);
-  assert.equal(existsSync(mergedWt.path), false);
-  assert.equal(tracker.get(mergedId)?.worktree?.status, 'merged');
-  assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, 'external');
+  assert.equal(existsSync(mergedWt.path), true);
+  assert.equal(tracker.get(mergedId)?.worktree?.status, 'active');
+  assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, undefined);
 
   // autoCleanDays = 7 deletes expired orphan_clean only, keeping symlink target, fresh orphan, orphan_dirty, and pending.
   const ttlTools = makeTools(stateDir, { tracker, autoCleanDays: 7 });
@@ -635,7 +643,7 @@ test('scanner classifies orphans and symlinks safely, TTL preserves dirty dirs, 
   assert.equal(safeRes.ok, true);
   if (safeRes.ok) {
     assert.ok(safeRes.cleaned.includes('orphan-fresh-clean'));
-    assert.ok(safeRes.cleaned.includes('orphan-foreign-branch'));
+    assert.ok(!safeRes.cleaned.includes('orphan-foreign-branch'));
     assert.ok(!safeRes.cleaned.includes('orphan-old-dirty'));
     assert.ok(!safeRes.cleaned.includes('pending-run'));
     assert.ok(!safeRes.cleaned.includes('live-run'));
@@ -686,6 +694,10 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
   };
   installLocalAgentRunRoutes(ctx as never, tracker, tools.routeActions());
 
+  const smartMerge = routes.get('/api/octopus/runs/smart-merge');
+  assert.equal(smartMerge?.auth, 'required');
+  assert.deepEqual(smartMerge?.methods, ['POST']);
+  assert.equal(routes.has('/api/octopus/runs/agent-merge'), false);
   const prefix = '/api/octopus/worktrees';
   for (const suffix of ['', '/reconcile', '/cleanup']) {
     const route = routes.get(`${prefix}${suffix}`);
@@ -710,11 +722,11 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
   assert.equal(getRes.headers.get('cache-control'), 'no-store');
   const snap = await getRes.json() as WorktreeStorageSnapshot;
   assert.equal(snap.totalCount, 2);
-  assert.equal(tracker.get(mergedId)?.worktree?.status, 'merged');
-  assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, 'external');
+  assert.equal(tracker.get(mergedId)?.worktree?.status, 'active');
+  assert.equal(tracker.get(mergedId)?.worktree?.mergedVia, undefined);
   assert.equal(existsSync(wtMerged.path), true);
 
-  // POST reconcile route validates bad inputs and cleans lingering closed directory when autoClean: true.
+  // POST reconcile route validates bad inputs and preserves unverified changes when autoClean: true.
   const reconcileRoute = routes.get('/api/octopus/worktrees/reconcile')!;
   for (const badBody of ['{', '[]', '{"runId":""}', '{"autoClean":"yes"}']) {
     assert.equal((await reconcileRoute.fetch(new Request('http://localhost/x', { method: 'POST', body: badBody }))).status, 400);
@@ -724,8 +736,8 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
   assert.equal(recRes.status, 200);
   const recJson = await recRes.json() as { ok: true; reconciled: number; cleaned: string[]; snapshot: WorktreeStorageSnapshot };
   assert.equal(recJson.ok, true);
-  assert.ok(recJson.cleaned.includes('api-merged'));
-  assert.equal(existsSync(wtMerged.path), false);
+  assert.ok(!recJson.cleaned.includes('api-merged'));
+  assert.equal(existsSync(wtMerged.path), true);
   assert.equal(existsSync(wtPending.path), true);
 
   // POST octopus cleanup route validates bad payloads and honors safe vs selected mode.
@@ -801,8 +813,8 @@ test('local_agent_worktree host tool supports merge, conflict feedback, mark_mer
   assert.equal(mergeOut.worktree?.status, 'merged');
   assert.equal(mergeOut.worktree?.mergedVia, 'agent');
   assert.equal(git(repo, 'log', '-1', '--format=%s'), 'feat: merge via host tool');
-  assert.equal(existsSync(wtMerge.path), false);
-  assert.equal(branchExists(repo, wtMerge.branch), false);
+  assert.equal(existsSync(wtMerge.path), true);
+  assert.equal(branchExists(repo, wtMerge.branch), true);
 
   // 2) merge conflict returns structured conflict result and preserves worktree.
   const wtConflict = await createLocalAgentWorktree(repo, 'tool-conflict', baseDir);
@@ -820,19 +832,19 @@ test('local_agent_worktree host tool supports merge, conflict feedback, mark_mer
   assert.equal(conflictOut.conflict, true);
   assert.equal(existsSync(wtConflict.path), true);
 
-  // 3) mark_merged cleans up worktree after manually adapted integration and records mergedVia: 'agent'.
+  // 3) The owner may explicitly acknowledge a revised patch without authorizing deletion.
   const markOut = await h.tool<{ ok: boolean; verified: boolean; worktree?: LocalAgentWorktreeInfo }>(owner, 'local_agent_worktree', {
     run_id: conflictRunId,
     action: 'mark_merged',
   });
   assert.equal(markOut.ok, true);
   assert.equal(markOut.verified, false);
-  assert.equal(markOut.worktree?.status, 'merged');
-  assert.equal(markOut.worktree?.mergedVia, 'agent');
-  assert.equal(existsSync(wtConflict.path), false);
-  assert.equal(branchExists(repo, wtConflict.branch), false);
+  assert.equal(tracker.get(conflictRunId)?.worktree?.status, 'merged');
+  assert.equal(tracker.get(conflictRunId)?.worktree?.acknowledgedWithoutProof, true);
+  assert.equal(existsSync(wtConflict.path), true);
+  assert.equal(branchExists(repo, wtConflict.branch), true);
 
-  // 4) reconcile detects external copy and cleans up worktree.
+  // 4) Reconcile preserves a dirty, uncommitted external copy.
   const wtReconcile = await createLocalAgentWorktree(repo, 'tool-reconcile', baseDir);
   writeFileSync(join(wtReconcile.path, 'copied.ts'), 'export const copied = 1;\n', 'utf8');
   const recRunId = tracker.start({ ...baseRunInput, sessionId, worktree: wtReconcile });
@@ -845,11 +857,11 @@ test('local_agent_worktree host tool supports merge, conflict feedback, mark_mer
     { run_id: recRunId, action: 'reconcile' },
   );
   assert.equal(recOut.ok, true);
-  assert.equal(recOut.cleaned, true);
-  assert.equal(recOut.reconcile?.state, 'merged_external');
-  assert.equal(recOut.worktree?.status, 'merged');
-  assert.equal(recOut.worktree?.mergedVia, 'external');
-  assert.equal(existsSync(wtReconcile.path), false);
+  assert.equal(recOut.cleaned, false);
+  assert.equal(recOut.reconcile?.state, 'pending_changes');
+  assert.equal(recOut.worktree?.status, 'active');
+  assert.equal(recOut.worktree?.mergedVia, undefined);
+  assert.equal(existsSync(wtReconcile.path), true);
 
   // 5) discard removes unmerged worktree and marks discarded.
   const wtDiscard = await createLocalAgentWorktree(repo, 'tool-discard', baseDir);

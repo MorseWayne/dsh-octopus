@@ -331,6 +331,9 @@ const CSS = `
 .dtr-scope svg { margin-block-start: 2px; }
 .dtr-toggle-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 14px; }
 .dtr-toggle-row strong { display: block; margin-block-end: 2px; font-weight: 620; font-size: 13.5px; }
+.dtr-toggle-copy { display: grid; gap: 3px; min-inline-size: 0; }
+.dtr-wt-automation-card { display: grid; }
+.dtr-wt-automation-card .dtr-toggle-row + .dtr-toggle-row { border-block-start: 1px solid var(--dtr-border-soft); }
 
 /* Switches */
 .dtr-editor .dtr-switch { position: relative; flex: none; inline-size: 42px; block-size: 24px; min-block-size: 0; padding: 0; border-radius: 999px; border-color: var(--dtr-outline); background-color: var(--dtr-subtle); }

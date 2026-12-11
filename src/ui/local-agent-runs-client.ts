@@ -7,7 +7,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  LOCAL_AGENT_SMART_MERGE_PATH, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
   type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
@@ -26,6 +26,9 @@ import {
 } from '../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../core/local-agents.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
+import type { SessionSmartMergeItem } from './worktree-agent-merge.ts';
+
+export { LOCAL_AGENT_SMART_MERGE_PATH };
 
 export const LOCAL_AGENT_RUN_TAB_ID = 'dsh-octopus:local-agent-run';
 export function localAgentImageUrl(runId: string, imageId: string, baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/', origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'): string | undefined {
@@ -441,6 +444,110 @@ export async function mergeLocalAgentWorktree(
   }
 }
 
+export interface SessionSmartMergeSuccess {
+  ok: true;
+  items: SessionSmartMergeItem[];
+  message?: string;
+}
+
+export interface SessionSmartMergeError {
+  ok: false;
+  error: string;
+  status?: number;
+  code?: string;
+  alreadyProcessing?: boolean;
+  duplicate?: boolean;
+  reason?: string;
+}
+
+export type SessionSmartMergeResult = SessionSmartMergeSuccess | SessionSmartMergeError;
+
+const inFlightSmartMerges = new Set<string>();
+
+function parseSessionSmartMergeItem(raw: unknown): SessionSmartMergeItem | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const runId = typeof record.runId === 'string' ? record.runId.trim() : '';
+  const turn = typeof record.turn === 'number' && Number.isSafeInteger(record.turn) && record.turn >= 1 ? record.turn : undefined;
+  const status = record.status === 'merged' || record.status === 'needs_attention' ? record.status : undefined;
+  if (!runId || turn === undefined || !status) return undefined;
+  const reason = typeof record.reason === 'string' && record.reason.trim() ? record.reason.trim() : undefined;
+  return {
+    runId,
+    turn,
+    status,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export async function requestSessionSmartMerge(sessionId: string): Promise<SessionSmartMergeResult> {
+  const trimmedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!trimmedSessionId) return { ok: false, error: 'missing_session_id' };
+  if (inFlightSmartMerges.has(trimmedSessionId)) {
+    return {
+      ok: false,
+      code: 'already_processing',
+      alreadyProcessing: true,
+      duplicate: true,
+      error: 'already_processing',
+    };
+  }
+  inFlightSmartMerges.add(trimmedSessionId);
+  try {
+    const res = await fetchRoute(LOCAL_AGENT_SMART_MERGE_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ sessionId: trimmedSessionId }),
+      cache: 'no-store',
+    });
+    if (!res) return { ok: false, error: 'unavailable' };
+    const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
+    const errorText = typeof body.error === 'string' && body.error.trim() ? body.error.trim() : undefined;
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+    const message = typeof body.message === 'string' && body.message.trim() ? body.message.trim() : undefined;
+    const alreadyProcessing = body.alreadyProcessing === true
+      || code === 'already_processing'
+      || code === 'in_progress'
+      || (res.status === 409 && body.status === 'processing');
+
+    if (!res.ok || body.ok !== true || !Array.isArray(body.items)) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(code ? { code } : {}),
+        ...(alreadyProcessing ? { alreadyProcessing: true } : {}),
+        ...(reason ? { reason } : {}),
+        error: errorText ?? reason ?? (res.ok ? 'invalid_smart_merge_result' : `HTTP ${res.status}`),
+      };
+    }
+
+    const items: SessionSmartMergeItem[] = [];
+    for (const rawItem of body.items) {
+      const parsed = parseSessionSmartMergeItem(rawItem);
+      if (!parsed) {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'invalid_smart_merge_result',
+        };
+      }
+      items.push(parsed);
+    }
+
+    return {
+      ok: true,
+      items,
+      ...(message ? { message } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'smart_merge_failed' };
+  } finally {
+    inFlightSmartMerges.delete(trimmedSessionId);
+  }
+}
+
 export async function discardLocalAgentWorktree(
   runId: string,
 ): Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; error: string }> {
@@ -636,9 +743,12 @@ class RunsListChannel {
     };
   };
 
-  refresh = (): void => {
+  refresh = async (): Promise<void> => {
     if (!this.active) return;
-    void this.fetchOnce();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
+    try { await this.fetchOnce(controller.signal); }
+    finally { clearTimeout(timeout); }
   };
 
   private emit(next: LocalAgentRunsState): void {
@@ -679,10 +789,10 @@ class RunsListChannel {
     }
   }
 
-  private async fetchOnce(): Promise<void> {
+  private async fetchOnce(signal?: AbortSignal): Promise<void> {
     if (!this.active) return;
-    const res = await fetchLocalAgentRuns(this.sessionId);
-    if (!this.active) return;
+    const res = await fetchLocalAgentRuns(this.sessionId, signal);
+    if (!this.active || signal?.aborted) return;
     if (res.error) {
       this.emit({
         runs: this.state.runs,
@@ -751,7 +861,7 @@ function getListChannel(sessionId?: string): RunsListChannel {
 
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
-  refresh: () => void;
+  refresh: () => Promise<void>;
   subscribe: (listener: () => void) => () => void;
 } {
   const channel = getListChannel(sessionId);
