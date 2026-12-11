@@ -420,6 +420,8 @@ test(
         }
         const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([]) });
         const tracker = new LocalAgentRunTracker();
+        let smartMergeCalls = 0;
+        let mergeDecisions = 0;
         const benchmarks = new BenchmarkStore(dir, async () => assert.fail('GET must read only the benchmark cache'));
         const plugin = await ctx.plugin({
           apply(scope: Context) {
@@ -427,6 +429,8 @@ test(
             installLocalAgentRunRoutes(scope, tracker, {
               start: async () => ({ ok: false, status: 409, error: 'fixture' }),
               preview: async () => ({ ok: false, refused: true, error: 'fixture' }),
+              smartMerge: async () => { smartMergeCalls++; return { ok: true, items: [] }; },
+              smartMergeDecision: async () => { mergeDecisions++; return { ok: false, error: 'decision_stale' }; },
               handoff: async () => ({ ok: false, status: 409, error: 'fixture' }),
               worktrees: async () => ({ ok: true, snapshot: {
                 baseDir: dir, totalCount: 0, totalBytes: 0, safeCleanCount: 0, safeCleanBytes: 0,
@@ -451,6 +455,9 @@ test(
           ['/api/octopus/runs', 200],
           ['/api/octopus/worktrees', 200],
           ['/api/octopus/runs/start', 409, '{"prompt":"fixture"}'],
+          ['/api/octopus/runs/smart-merge', 200, '{"sessionId":"fixture-session"}'],
+          ['/api/octopus/runs/smart-merge/decision', 409, JSON.stringify({ sessionId: 'fixture-session', runId: 'run',
+            turn: 1, batchId: 'batch', decisionToken: 'stale', action: 'resolve' })],
           ['/api/octopus/runs/handoff', 409, '{"runId":"x","targetAgent":"agy"}'],
           ['/api/octopus/routing/preview', 200, '{}'],
         ];
@@ -460,6 +467,8 @@ test(
           (await fetch(request(path, body), connection!.browserPeer)).status,
         ]));
         assert.deepEqual(statuses, routes.map(([path, status]) => [path, 403, status]));
+        assert.equal(smartMergeCalls, 1, 'only the owner may launch a smart-merge workflow');
+        assert.equal(mergeDecisions, 1, 'the guest must not reach the conflict-resolution action');
         const owner = connection!.browserPeer;
         assert.deepEqual(await (await fetch(request('/api/octopus/benchmarks'), owner)).json(), {
           terminal: { rows: [] }, frontier: { rows: [] },

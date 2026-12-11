@@ -38,6 +38,13 @@ test('a fresh page recovers the current session’s latest automatic batch, not 
     row('foreign', 'other', 'foreign', 3, 'merged'), row('new-b', 'current', 'new', 2, 'needs_attention'),
   ], 'current');
   assert.equal(formatSessionSmartMergeSummary(state, makeT(zh))?.text, '已合入 1 项，1 项需确认');
+  const outstanding = makeRun({ runId: 'waiting', sessionId: 'current', turns: 1, worktree: makeWorktree({
+    agentMerge: { status: 'needs_attention', stage: 'awaiting_decision', outcome: 'diverged', decisionToken: 'original-token', turn: 1, batchId: 'old', batchStartedAt: 1 },
+  }) });
+  const recovered = latestSmartMerge([row('done', 'current', 'new', 2, 'merged'), outstanding], 'current');
+  assert.equal(recovered?.batchId, 'new');
+  assert.equal(recovered?.items?.find(i => i.runId === 'waiting')?.batchId, 'old');
+  assert.equal(recovered?.items?.find(i => i.runId === 'waiting')?.decisionToken, 'original-token');
 });
 
 const makeT = (dict: typeof en | typeof zh): Translate => ((key, params) => {

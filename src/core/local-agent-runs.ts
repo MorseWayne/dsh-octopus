@@ -240,6 +240,11 @@ export interface LocalAgentWorktreeSetupSummary {
 export type WorktreeAgentMerge = {
   status: 'processing' | 'merged' | 'needs_attention';
   turn: number;
+  stage?: 'checking' | 'reviewing' | 'merging' | 'awaiting_decision' | 'resolving' | 'complete';
+  outcome?: 'already_integrated' | 'newly_merged' | 'conflict' | 'diverged' | 'skipped' | 'acknowledged' | 'blocked';
+  targetBranch?: string;
+  paths?: string[];
+  decisionToken?: string;
   batchId?: string;
   batchStartedAt?: number;
   reason?: string;
@@ -250,10 +255,16 @@ export type WorktreeAgentMerge = {
   cleanup?: 'removed' | 'retained';
 };
 
-export type SmartMergeItem = Omit<WorktreeAgentMerge, 'status'> & {
+export type SmartMergeItem = WorktreeAgentMerge & { runId: string };
+
+export interface SmartMergeDecision {
+  sessionId: string;
   runId: string;
-  status: 'merged' | 'needs_attention';
-};
+  turn: number;
+  batchId: string;
+  decisionToken: string;
+  action: 'resolve' | 'acknowledge' | 'skip';
+}
 
 export interface LocalAgentWorktreeInfo {
   agentMerge?: WorktreeAgentMerge;

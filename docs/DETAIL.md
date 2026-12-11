@@ -19,6 +19,13 @@
 
 **One action for the current session:** Click **Smart merge (N)** beside **Reconcile** in the pending worktrees bar above the message box, even when the list is collapsed. The control at the top of Local Agents in the sidebar shares the same operation; use either one. It processes all pending worktrees in that session. Each task still offers diff inspection and ordinary merge. The result summarizes merges and items needing attention. Conflicts or unverified changes are kept for inspection; other sessions and remotes are untouched.
 
+Follow the workflow card instead of repeatedly refreshing. It distinguishes changes **already on the target branch** from **newly merged** changes, with the actual branch and a verified commit when available. Expand a task to see its evidence or affected files. Unrelated tasks can finish while one needs your decision:
+
+- **Divergence:** Inspect the diff. If the target already implements the intended change differently, you can acknowledge integration. This is a human decision, not a new Git commit or permission to delete a checkout.
+- **Conflict:** Skip the item or explicitly authorize the agent to resolve its conflicts in an isolated worktree. The result still needs a fresh review and verification before the target branch changes.
+
+Automatic resolution is limited to safely reproducible text conflicts. Named AGY tasks can use a confined file-only turn; on Linux, other tasks can use the owning session’s model to propose replacement text for pinned conflict fragments, without command execution. A separate review checks the resulting diff. Binary conflicts, unavailable permissions, snapshot changes and unsuccessful reviews leave the target untouched. The original worktree is kept, and the private resolution checkout may also remain available for inspection.
+
 Review can use model quota: the session’s supported model reviews the tasks, recorded evidence and patches as a batch, without launching another local agent for each item. The host checks the checkout, patch and conflict status; it does not execute project build/test scripts. Items with insufficient evidence are left for you. **Automatic smart merge** collects newly completed eligible work only; enabling it does not process the backlog.
 
 **Keeping the checkout:** Cleanup after a successful merge is a separate setting. Both options are off by default. Even with cleanup enabled, extra edits or an unverified manual merge mark keep the checkout intact. Task history and receipts are kept. Age-based cleanup is a separate policy.

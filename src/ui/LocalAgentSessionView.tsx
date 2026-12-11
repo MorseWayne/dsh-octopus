@@ -1977,11 +1977,13 @@ export function LocalAgentSessionView({ t, useTabInfo }: LocalAgentSidebarTabPro
     );
   }
   // Key by runId so tab reuse never leaks scroll pin, stopping, composer, or diff state across runs.
-  return <LocalAgentSessionInner key={runId} runId={runId} t={t} />;
+  const initialDiffOpen = new URL(tab.contentId).searchParams.get('view') === 'diff';
+  return <LocalAgentSessionInner key={tab.contentId} runId={runId} initialDiffOpen={initialDiffOpen} t={t} />;
 }
 
 export interface LocalAgentSessionInnerProps {
   runId: string;
+  initialDiffOpen?: boolean;
   t: Translate;
   workbench?: boolean;
   onRequestDelete?: (run: LocalAgentRunSnapshot) => void;
@@ -1995,6 +1997,7 @@ export interface LocalAgentSessionInnerProps {
 
 export function LocalAgentSessionInner({
   runId,
+  initialDiffOpen = false,
   t,
   workbench = false,
   onRequestDelete,
@@ -2033,7 +2036,7 @@ export function LocalAgentSessionInner({
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
-  const [diffOpen, setDiffOpen] = React.useState(false);
+  const [diffOpen, setDiffOpen] = React.useState(initialDiffOpen);
   const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
   const [inspectorChoice, setInspectorChoice] = React.useState<boolean | null>(null);
   const inspectorOpen = inspectorChoice ?? (run?.worktree?.status === 'active');

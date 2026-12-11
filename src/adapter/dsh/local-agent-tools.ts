@@ -99,7 +99,9 @@ import {
   type WorktreeMergeOptions,
   type WorktreeReconcileOutcome,
 } from './local-agent-worktree.ts';
-import { smartMergeBatch } from './smart-merge.ts';
+import { decideSmartMerge, smartMergeBatch, type MergeHost } from './smart-merge.ts';
+import { resolveConflictText } from './resolve-conflict-text.ts';
+import { proposeConflictText } from './reviewed-dispatch.ts';
 import type { ReviewedCoverage } from './reviewed-coverage.ts';
 
 function retainWorktree(run: LocalAgentRunSnapshot): boolean {
@@ -468,7 +470,7 @@ export class LocalAgentTools {
     this.tracker = dependencies?.tracker ?? new LocalAgentRunTracker({
       ...(storagePath ? { storagePath } : {}),
       onRunSettled: snapshot => {
-        if (snapshot.worktree?.status === 'active') {
+        if (snapshot.worktree?.status === 'active' && snapshot.worktree.agentMerge?.stage !== 'resolving') {
           if (snapshot.sessionId && this.access.config().localAgents?.worktreeAutoAgentMerge === true) {
             const changed = snapshot.evidence?.changedFiles?.length !== 0;
             this.collectSmartMerge(snapshot.sessionId, changed ? snapshot : undefined);
@@ -1947,6 +1949,8 @@ export class LocalAgentTools {
       },
       prepareConflict: runId => this.withWorktreeWrite(runId, () => this.prepareConflictForRun(runId)),
       preflight: (runId, options) => this.preflightWorktreeForRun(runId, options),
+      smartMergeDecision: request => this.withWorktreeWrite(request.runId,
+        () => decideSmartMerge(this.mergeHost(), request)),
       smartMerge: sessionId => this.smartMerge(sessionId),
       merge: (runId, options) => this.withWorktreeWrite(runId, () => this.mergeWorktreeForRun(runId, options, 'ui')),
       discard: runId => this.withWorktreeWrite(runId, () => this.discardWorktreeForRun(runId)),
@@ -2369,16 +2373,94 @@ export class LocalAgentTools {
       run.sessionId === sessionId && !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active');
     const keys = new Set(runs.map(run => run.worktree!.repoRoot));
     keys.add('session:' + sessionId);
-    return this.withWorktreeWrites(keys, () => smartMergeBatch({
+    return this.withWorktreeWrites(keys, () => smartMergeBatch(this.mergeHost(!!completions), sessionId, runs));
+  }
+
+  private mergeHost(automatic = false): MergeHost {
+    return {
       ctx: this.ctx, tracker: this.tracker, baseDir: this.worktreeBaseDir, signal: this.lifetime.signal,
       isRoot: owner => this.access.root(owner),
-      allowed: id => !this.pendingSteers.has(id) && (!completions || !!this.access.config().localAgents?.worktreeAutoAgentMerge),
+      allowed: id => !this.pendingSteers.has(id) && (!automatic || !!this.access.config().localAgents?.worktreeAutoAgentMerge),
       cleanup: () => this.cleanupAfterMerge(),
       assertReviewer: provider => {
         if (!this.coverage) throw new Error('owner_model_unavailable');
         this.coverage.assertReviewer(provider);
       },
-    }, sessionId, runs));
+      resolver: (run, owner) => this.conflictResolver(run, owner),
+    };
+  }
+
+  private conflictResolver(run: LocalAgentRunSnapshot, owner: Agent): ReturnType<MergeHost['resolver']> {
+    const { runId, accountId, cliModel, sessionId } = run;
+    if (run.agent !== 'agy' || !accountId || !cliModel) {
+      // No new CLI/shell is launched for this path. The owner model may propose
+      // only replacements for pre-authorized conflict fragments in a private copy.
+      const target = owner.model.current();
+      const canEdit = () => {
+        const active = this.tracker.get(runId, false);
+        const current = owner.model.current();
+        return process.platform === 'linux' && !!target && !!sessionId && !!active && active.agent === run.agent &&
+          active.sessionId === sessionId && !isLocalAgentRunLive(active.phase) && owner.session.id === sessionId &&
+          this.access.root(owner) && this.ctx.agents.get(SessionId(sessionId)) === owner && !this.lifetime.signal.aborted &&
+          current?.model === target.model && current?.provider === target.provider &&
+          effectiveLocalAgentWritePolicy(effectiveLocalAgentsConfig(this.access.config().localAgents)) !== 'read-only';
+      };
+      if (!target || !canEdit()) throw new Error('confined_file_only_resolver_unavailable');
+      return { sameTurn: true, allowed: canEdit, execute: async (pinned, authorize) => {
+        const validate = () => {
+          authorize();
+          if (!canEdit() || !this.coverage) throw new Error('resolver_authority_changed');
+          this.coverage.assertReviewer(target.provider);
+        };
+        validate();
+        await resolveConflictText({ cwd: pinned.checkout.path, paths: pinned.conflictPaths,
+          task: [run.prompt ?? run.description, run.latestDeliveredCorrection].filter(Boolean).join('\n'),
+          signal: this.lifetime.signal, authorize: validate,
+          propose: (payload, signal) => proposeConflictText(this.ctx, target, payload, signal, validate) });
+      } };
+    }
+    const allowed = () => {
+      const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
+      const live = this.tracker.get(runId, false);
+      return live?.agent === 'agy' && live.accountId === accountId && live.cliModel === cliModel && !!sessionId && owner.session.id === sessionId &&
+        this.ctx.agents.get(SessionId(sessionId)) === owner && this.access.root(owner) &&
+        !this.lifetime.signal.aborted && cfg.agents.agy.enabled && effectiveLocalAgentWritePolicy(cfg) !== 'read-only' &&
+        this.adapterRegistry.get('agy').manifest.supportsWorktreeConfinement;
+    };
+    if (!allowed() || !accountId || !cliModel) throw new Error('confined_file_only_resolver_unavailable');
+    this.driver.checkAdmission(owner, runId);
+    const execute: ReturnType<MergeHost['resolver']>['execute'] = async (pinned, authorize) => {
+      authorize();
+      this.driver.checkAdmission(owner, runId);
+      if (!allowed()) throw new Error('resolver_authority_changed');
+      const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
+      const prompt = 'Resolve only the marked conflicts in ' + pinned.checkout.path + '. Preserve the original task changes and destination edits. ' +
+        'Use file editing only. Leave the result for Host review. Conflict paths: ' + JSON.stringify(pinned.conflictPaths) +
+        '\nOriginal task: ' + (run.prompt ?? run.description) + (run.latestDeliveredCorrection ? '\nLatest request: ' + run.latestDeliveredCorrection : '');
+      const live = this.tracker.get(runId, false)!;
+      const receipt = live.worktree!.agentMerge!;
+      const started = this.tracker.prepareResume(runId, prompt, { requireTaskReport: true, resolution: receipt });
+      if (!started) throw new Error('decision_stale');
+      await this.launchManagedTurn(owner, runId, started.turn, false, async signal => {
+        this.tracker.assertRunPersisted(runId);
+        if (!allowed()) throw new Error('resolver_authority_changed');
+        const result = await this.runTurn(runId, pinned.checkout, { agent: 'agy', parentAgent: owner, accountId, cliModel,
+          ...(run.cliEffort && { cliEffort: run.cliEffort }), command: cfg.agents.agy.command ?? '', approvalPolicy: 'file-only',
+          agyLiveTerminalPolicy: () => ({ active: allowed(), allowWrite: allowed(), reviewEnabled: false }),
+          requireTaskReport: true, prompt, allowWrite: true, cwd: pinned.checkout.path, turnIndex: started.turn,
+          timeoutMs: cfg.timeoutSeconds * 1000, signal,
+          onEvent: event => {
+            if (event.transcript) this.tracker.upsertTranscript(runId, event.transcript);
+          },
+        });
+        if (!allowed()) throw new Error('resolver_authority_changed');
+        // The pinned checkout has its own child session. Ordinary follow-ups
+        // still resume the original thread in the original checkout.
+        const { threadId: _resolverThread, ...payload } = result;
+        return { ...payload, runId, status: 'completed', turn: started.turn };
+      }, this.lifetime.signal);
+    };
+    return { allowed, execute };
   }
 
   private async preflightWorktreeForRun(runId: string, options?: WorktreeMergeOptions) {

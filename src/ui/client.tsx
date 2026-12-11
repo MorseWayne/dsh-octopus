@@ -463,8 +463,8 @@ export function apply(ctx: Context): void {
       },
     }), 'octopus: local-agent sidebar tab definition');
 
-    scope.effect(() => registerLocalAgentSidebarOpener((runId) => {
-      svc.sidebarRight.openResource(localAgentRunAddress(runId), {
+    scope.effect(() => registerLocalAgentSidebarOpener((runId, view) => {
+      svc.sidebarRight.openResource(localAgentRunAddress(runId, view), {
         kind: LOCAL_AGENT_RUN_TAB_KIND,
         preferNewPane: true,
       });

@@ -6,12 +6,12 @@ import {
   observeLocalAgentRunsList, openLocalAgentRunInSidebar, reconcileWorktrees,
 } from './local-agent-runs-client.ts';
 import {
-  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeFeedback, sessionSmartMergeStyles,
+  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
   useSessionSmartMergeController, type PendingWorktreeRun,
 } from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
 import {
-  getActiveWorktreeAction, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
+  getActiveSmartMergeDecision, getActiveWorktreeAction, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
   subscribeSessionSmartMerge, subscribeWorktreeAction, tryAcquireWorktreeAction, type SharedWorktreeAction,
 } from './worktree-agent-merge.ts';
 
@@ -128,30 +128,6 @@ export const worktreeActionStyles = `
   max-width: 100%;
   flex-wrap: nowrap;
 }
-.wt-dock-smart-feedback {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 4px 12px 6px;
-  font-size: 12px;
-  line-height: 18px;
-  border-top: .5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.16));
-}
-.wt-dock-smart-feedback:first-child {
-  border-top: 0;
-  padding-top: 6px;
-}
-.wt-dock-smart-feedback details {
-  min-width: 0;
-  max-width: 100%;
-  font-size: 11.5px;
-  color: var(--dsw-alias-label-secondary, GrayText);
-  overflow-wrap: anywhere;
-}
-.wt-dock-smart-feedback summary {
-  cursor: pointer;
-}
 .wt-dock > .wt-feedback { margin: 4px 8px 6px; }
 .wt-actions:has(.wt-confirm-prompt) { flex: 1 1 16em; }
 @container (max-width: 440px) {
@@ -202,8 +178,8 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
   );
   const sessionSmartMerging = React.useSyncExternalStore(
     subscribeSessionSmartMerge,
-    () => isSessionSmartMergeBusy(run.sessionId),
-    () => isSessionSmartMergeBusy(run.sessionId),
+    () => isSessionSmartMergeBusy(run.sessionId) || getActiveSmartMergeDecision(run.runId) !== undefined,
+    () => isSessionSmartMergeBusy(run.sessionId) || getActiveSmartMergeDecision(run.runId) !== undefined,
   );
   const [confirm, setConfirm] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean; conflict?: boolean; conflicts?: WorktreeConflictSummary }>();
@@ -274,20 +250,18 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
   const [busy, setBusy] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error: boolean }>();
   if (!pending.length) {
-    if (smartMerge.submitting || smartMerge.summary) {
+    if (smartMerge.showButton || smartMerge.showWorkflow) {
       return <section className="wt-dock-shell" aria-label={t('wtWorktrees')}>
         <style>{worktreeActionStyles}</style>
-        <div className="wt-dock">
+        {(smartMerge.showButton || feedback) && <div className="wt-dock">
           {smartMerge.showButton && <div className="wt-dock-head">
             <div className="wt-dock-head-actions">
               <SessionSmartMergeButton controller={smartMerge} t={t} disabled={busy}/>
             </div>
           </div>}
-          {smartMerge.summary && <div className="wt-dock-smart-feedback">
-            <SessionSmartMergeFeedback summary={smartMerge.summary} t={t}/>
-          </div>}
           {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
-        </div>
+        </div>}
+        <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
       </section>;
     }
     return feedback ? <div role="status">{feedback.text}</div> : null;
@@ -352,10 +326,8 @@ function SessionDock({ sessionId, t, defaultExpanded }: { sessionId: string; t: 
           <button type="button" disabled={busy || smartMerge.busy} onClick={() => void reconcileSession()}>{t(busy ? 'localAgentsRefreshing' : 'wtReconcile')}</button>
         </div>
       </div>{expanded && <div className="wt-dock-list">{rows}</div>}</> : rows}
-      {smartMerge.summary && <div className="wt-dock-smart-feedback">
-        <SessionSmartMergeFeedback summary={smartMerge.summary} t={t}/>
-      </div>}
       {feedback && <div className="wt-feedback" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
     </div>
+    <SessionSmartMergeWorkflow controller={smartMerge} t={t} variant="dock"/>
   </section>;
 }

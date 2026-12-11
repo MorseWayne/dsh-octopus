@@ -13,7 +13,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_SMART_MERGE_PATH, type SmartMergeItem, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  LOCAL_AGENT_SMART_MERGE_PATH, type SmartMergeItem, type SmartMergeDecision, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
   type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
@@ -151,6 +151,7 @@ export interface LocalAgentRouteActions {
   diff?: (runId: string, options?: { mode?: 'summary' | 'full' }) => Promise<{ ok: true; diff: LocalAgentDiffResponse } | { ok: false; status: number; error: string }>;
   preflight?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; preflight: WorktreeMergePreflight } | { ok: false; status: number; error: string }>;
   prepareConflict?: (runId: string) => Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | { ok: false; status: number; error: string }>;
+  smartMergeDecision?: (request: SmartMergeDecision) => Promise<{ ok: true; item: SmartMergeItem } | { ok: false; error: string }>;
   smartMerge?: (sessionId: string) => Promise<{ ok: true; items: SmartMergeItem[] }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean; code?: string; run?: LocalAgentRunSnapshot }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
@@ -488,7 +489,8 @@ export class LocalAgentRunTracker {
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
         if (snapshot.worktree?.agentMerge?.status === 'processing') {
-          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', reason: 'review_interrupted' };
+          snapshot.worktree.agentMerge = { ...snapshot.worktree.agentMerge, status: 'needs_attention', reason: 'review_interrupted',
+            ...(snapshot.worktree.agentMerge.stage && { stage: 'awaiting_decision', outcome: 'blocked', decisionToken: randomUUID() }) };
           this.dirty.add(item.runId);
         }
         if (snapshot.worktree?.agentMerge) history.recordMerge(snapshot.worktree.agentMerge);
@@ -639,8 +641,8 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId, images, callId, requireTaskReport,
-  }: { callId?: string | undefined; requireTaskReport?: boolean | undefined; recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined; images?: LocalAgentImageAttachment[] | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+    recreated, queuedItemId, images, callId, requireTaskReport, resolution,
+  }: { resolution?: NonNullable<LocalAgentWorktreeInfo['agentMerge']>; callId?: string | undefined; requireTaskReport?: boolean | undefined; recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined; images?: LocalAgentImageAttachment[] | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
@@ -671,7 +673,12 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.receipt;
     delete rec.snapshot.taskReport;
-    if (rec.snapshot.worktree) delete rec.snapshot.worktree.agentMerge;
+    if (rec.snapshot.worktree) {
+      if (resolution) {
+        rec.history.recordMerge({ ...resolution, status: 'needs_attention', stage: 'complete' });
+        rec.snapshot.worktree.agentMerge = { ...resolution, turn: nextTurn };
+      } else delete rec.snapshot.worktree.agentMerge;
+    }
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;
     else delete rec.snapshot.requireTaskReport;
     if (callId) rec.snapshot.turnCallId = callId;
@@ -1673,6 +1680,28 @@ export function localAgentMergeReviewRoute(action: 'preflight' | 'prepareConflic
   };
 }
 
+export function localAgentSmartMergeDecisionRoute(actions: LocalAgentRouteActions) {
+  const id = z.string().min(1).max(256).refine(s => s === s.trim());
+  const schema = z.strictObject({ sessionId: id, runId: id, batchId: id, decisionToken: id,
+    turn: z.number().int().positive(), action: z.enum(['resolve', 'acknowledge', 'skip']) });
+  return {
+    path: '/' + LOCAL_AGENT_SMART_MERGE_PATH + '/decision',
+    methods: ['POST'] as const, requestBody: 'buffered' as const, auth: 'required' as const,
+    async fetch(request: Request) {
+      const body = schema.safeParse(await request.json().catch(() => null));
+      if (request.method !== 'POST' || request.signal.aborted || !body.success || !actions.smartMergeDecision)
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      try {
+        const result = await actions.smartMergeDecision(body.data);
+        return Response.json(result, { status: result.ok ? 200 : 409, headers: noStore });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return Response.json({ ok: false, error }, { status: error === 'decision_stale' ? 409 : 503, headers: noStore });
+      }
+    },
+  };
+}
+
 export function localAgentSmartMergeRoute(actions: LocalAgentRouteActions) {
   return {
     path: '/' + LOCAL_AGENT_SMART_MERGE_PATH,
@@ -1966,6 +1995,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.diff || actions.fileDiff ? [localAgentDiffRoute(actions)] : []),
       ...(actions.preflight ? [localAgentMergeReviewRoute('preflight', actions)] : []),
       ...(actions.prepareConflict ? [localAgentMergeReviewRoute('prepareConflict', actions)] : []),
+      ...(actions.smartMergeDecision ? [localAgentSmartMergeDecisionRoute(actions)] : []),
       ...(actions.smartMerge ? [localAgentSmartMergeRoute(actions)] : []),
       ...(actions.merge ? [localAgentMergeRoute(actions)] : []),
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),

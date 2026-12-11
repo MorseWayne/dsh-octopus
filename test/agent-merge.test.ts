@@ -5,12 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
-import { localAgentSmartMergeRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentSmartMergeRoute, localAgentSmartMergeDecisionRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, parseLocalAgentsConfig } from '../src/core/local-agents.ts';
 
-function fixture(t: TestContext) {
+import type { AgentAdapter } from '../src/adapter/agents/types.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
+import type { SmartMergeDecision, SmartMergeItem } from '../src/core/local-agent-runs.ts';
+
+function fixture(t: TestContext, resolver?: AgentAdapter['executeTurn']) {
   const root = mkdtempSync(join(tmpdir(), 'octopus-review-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo'), stateDir = join(root, 'state');
@@ -35,13 +39,21 @@ function fixture(t: TestContext) {
     ownerOpen: true, authorized: true, writable: true, modelVerified: true,
     verdict: (snapshot: string) => JSON.stringify({ decision: 'approve', snapshot, evidence: '+fixture text', reason: 'The patch adds the requested fixture text.' }),
     serialize: (items: Record<string, unknown>[]) => JSON.stringify({ items }),
+    propose: (hunks: Array<{ id: string }>) => JSON.stringify(hunks.map(h => [h.id, 'target\nfixture text\n'])),
     duringReview: async () => {},
   };
   const ctx = { agents: { get: (id: string) => id === owner.id && mock.ownerOpen ? owner : undefined },
     get: () => ({ resolve: () => ({ mode: mock.writable ? 'workspace-write' : 'read-only', workspaceRoot: repo }) }),
-    llm: { prepareCall: async (config: object) => ({ config, async *stream(req: { messages: { content: { text: string }[] }[]; tools: unknown[] }) {
+    llm: { prepareCall: async (config: object) => ({ config, async *stream(req: { purpose: string; messages: { content: { text: string }[] }[]; tools: unknown[] }) {
       calls++;
       assert.deepEqual(req.tools, []);
+      if (req.purpose === 'octopus-conflict-resolution') {
+        const { hunks } = JSON.parse(req.messages[0]!.content[0]!.text);
+        yield { type: 'block-start', blockType: 'text', index: 0 };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: mock.propose(hunks) } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       const { items } = JSON.parse(req.messages[0]!.content[0]!.text) as {
         items: { runId: string; turn: number; snapshot: string; patch: string; hostChecks: string[] }[] };
       reviews.push(items.map(item => item.runId));
@@ -58,13 +70,16 @@ function fixture(t: TestContext) {
     logger: { warn() {} },
   };
   const build = () => new LocalAgentTools(ctx as never, { config: () => cfg, root: () => mock.authorized }, {
+    ...(resolver && { adapters: [{ manifest: BUILTIN_AGENT_MANIFESTS.agy, executeTurn: resolver,
+      probe: async () => { throw new Error('unexpected discovery'); } }] }),
     stateDir, coverage: { assertReviewer: () => { if (!mock.modelVerified) throw new Error('unsupported_reviewer'); } } as never,
   });
   const tools = build();
   async function start(name = 'test', file = 'fixture.txt', sessionId = owner.id) {
     const wt = await createLocalAgentWorktree(repo, name, join(stateDir, 'worktrees'));
     writeFileSync(join(wt.path, file), 'fixture text\n');
-    const id = tools.tracker.start({ sessionId, readOnly: false, agent: 'codex', category: 'deep',
+    const id = tools.tracker.start({ sessionId, readOnly: false, ...(resolver
+      ? { agent: 'agy', cliModel: 'pinned-model', accountId: 'pinned-account' } : { agent: 'codex' }), category: 'deep',
       prompt: 'Add fixture.txt containing fixture text.', description: 'Add fixture', background: true, worktree: wt });
     return { id, wt };
   }
@@ -81,7 +96,16 @@ function fixture(t: TestContext) {
     const reply = await batch();
     return { ...reply, result: reply.items.find((item: { runId: string }) => item.runId === id) };
   }
-  return { repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls, start, finish, post, batch, request, reviews };
+  async function decide(item: SmartMergeItem, action: SmartMergeDecision['action'], extra = {}, host = tools) {
+    const decision = localAgentSmartMergeDecisionRoute(host.routeActions());
+    assert.equal(decision.path, '/api/octopus/runs/smart-merge/decision');
+    assert.equal(decision.auth, 'required');
+    const body = { sessionId: owner.id, runId: item.runId, decisionToken: item.decisionToken,
+      batchId: item.batchId, turn: item.turn, action, ...extra };
+    const res = await decision.fetch(new Request('http://localhost' + decision.path, { method: 'POST', body: JSON.stringify(body) }));
+    return { status: res.status, ...await res.json() };
+  }
+  return { decide, repo, stateDir, git, base, local, mock, tools, route, build, calls: () => calls, start, finish, post, batch, request, reviews };
 }
 
 test('defaults, config validation and authenticated smart-merge route contract', async t => {
@@ -207,7 +231,13 @@ test('restart interrupts a durable processing receipt without replaying review o
   f.local.worktreeAutoAgentMerge = f.local.worktreeCleanupAfterMerge = true;
   const restored = f.build();
   const answer = await restored.routeActions().smartMerge!('owner');
-  assert.deepEqual(answer.items[0], { runId: id, status: 'needs_attention', turn: 1, reason: 'review_interrupted' });
+  const [item] = answer.items;
+  assert.equal(item?.runId, id);
+  assert.equal(item?.turn, 1);
+  assert.equal(item?.status, 'needs_attention');
+  assert.equal(item?.reason, 'review_interrupted');
+  assert.equal(item?.outcome, 'blocked');
+  assert.ok(item?.decisionToken && item.batchId);
   assert.equal(f.calls(), 0);
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
   assert.ok(existsSync(wt.path));
@@ -529,4 +559,303 @@ test('shutdown drops unstarted auto collection and startup maintenance never res
   assert.equal(f.calls(), 0);
   assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
   assert.ok(existsSync(wt.path));
+});
+
+test('dirty baseline and target allow exact committed absorption; a revised copy requires acknowledgement', async t => {
+  for (const revised of [false, true]) {
+    const f = fixture(t);
+    writeFileSync(join(f.repo, 'baseline'), 'pre-existing uncommitted work');
+    const { id, wt } = await f.start();
+    assert.notEqual(wt.baseCommit, wt.baselineCommit);
+    writeFileSync(join(f.repo, 'fixture.txt'), revised ? 'outside revision\n' : 'fixture text\n');
+    f.git(f.repo, 'add', 'fixture.txt');
+    f.git(f.repo, 'commit', '-qm', 'external patch');
+    const head = f.git(f.repo, 'rev-parse', 'HEAD');
+    f.local.worktreeCleanupAfterMerge = true;
+    f.finish(id);
+    const { result } = await f.post(id);
+    assert.equal(result.targetBranch, 'main');
+    assert.equal(f.calls(), 0);
+    if (revised) {
+      assert.equal(result.outcome, 'diverged');
+      assert.deepEqual(result.paths, ['fixture.txt']);
+      assert.equal(result.stage, 'awaiting_decision');
+      assert.equal((await f.decide(result, 'resolve')).status, 409);
+      for (const extra of [{ turn: 2 }, { sessionId: 'foreign' }, { decisionToken: 'other' }, { batchId: 'wrong' }])
+        assert.equal((await f.decide(result, 'acknowledge', extra)).status, 409);
+      assert.equal((await f.decide(result, 'acknowledge', { decisionToken: undefined })).status, 400);
+      const ack = await f.decide(result, 'acknowledge');
+      assert.equal(ack.item.outcome, 'acknowledged');
+      assert.equal(ack.item.commit, undefined);
+      assert.equal(ack.item.status, 'merged');
+      assert.equal(f.tools.tracker.get(id)?.worktree?.acknowledgedWithoutProof, true);
+      const restored = f.build();
+      assert.deepEqual(await f.decide(result, 'acknowledge', {}, restored), ack);
+      await restored.cleanupWorktreesAction({ mode: 'safe' });
+    } else {
+      assert.equal(result.outcome, 'already_integrated');
+      assert.equal(result.commit, head);
+      assert.equal(result.stage, 'complete');
+    }
+    assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(readFileSync(join(wt.path, 'fixture.txt'), 'utf8'), 'fixture text\n');
+  }
+});
+
+test('skip survives concurrent clicks, a sibling commit, refresh and restart', async t => {
+  const f = fixture(t);
+  const a = await f.start();
+  const b = await f.start('other', 'other.txt');
+  writeFileSync(join(f.repo, 'fixture.txt'), 'target\n');
+  f.git(f.repo, 'add', '.');
+  f.git(f.repo, 'commit', '-qm', 'target');
+  f.finish(a.id); f.finish(b.id);
+  const { result } = await f.post(a.id);
+  assert.equal(result.outcome, 'conflict');
+  assert.equal(f.tools.tracker.get(b.id)?.worktree?.agentMerge?.outcome, 'newly_merged');
+  assert.equal((await f.decide(result, 'acknowledge')).status, 409);
+  const [one, two] = await Promise.all([f.decide(result, 'skip'), f.decide(result, 'skip')]);
+  assert.equal(one.item.outcome, 'skipped');
+  assert.equal(one.item.cleanup, 'retained');
+  assert.deepEqual(one, two);
+  const restored = f.build();
+  assert.deepEqual((await restored.routeActions().smartMerge!('owner')).items, [one.item]);
+  assert.deepEqual(await f.decide(result, 'skip', {}, restored), one);
+  assert.ok(existsSync(a.wt.path));
+  assert.equal(f.calls(), 1);
+});
+
+for (const mode of ['success', 'worker-failure', 'unchanged', 'wrong-file', 'dropped', 'new-source', 'new-target', 'review-source-changed', 'policy-revoked', 'rejected'] as const) {
+  test('user-only pinned conflict resolution and independent review: ' + mode, async t => {
+    let id = '', original = '', calls = 0;
+    const f = fixture(t, async req => {
+      calls++;
+      assert.equal(req.agent, 'agy');
+      assert.equal(req.accountId, 'pinned-account');
+      assert.equal(req.cliModel, 'pinned-model');
+      assert.equal(req.parentAgent?.session.id, 'owner');
+      assert.equal(req.approvalPolicy, 'file-only');
+      assert.equal(req.inWorktree, true);
+      assert.equal(req.capabilityBridge, undefined);
+      assert.notEqual(req.cwd, original);
+      assert.match(readFileSync(join(req.cwd, 'fixture.txt'), 'utf8'), /<<<<<<< /);
+      if (mode === 'worker-failure') throw new Error('simulated failure');
+      if (mode === 'new-source') writeFileSync(join(original, 'new-work'), 'keep');
+      if (mode === 'new-target') writeFileSync(join(f.repo, 'new-work'), 'keep');
+      if (mode === 'wrong-file') writeFileSync(join(req.cwd, 'other'), 'unrequested');
+      if (mode !== 'unchanged') writeFileSync(join(req.cwd, 'fixture.txt'), mode === 'dropped' ? 'target\n' : 'target\nfixture text\n');
+      const report = { runId: id, turn: 2, outcome: 'completed', summary: 'Worker claims resolution', changedFiles: [],
+        evidence: ['Read conflict'], gaps: [] };
+      return { durationMs: 1, response: '```task-report\n' + JSON.stringify(report) + '\n```' };
+    });
+    f.local.writePolicy = 'worktree';
+    const run = await f.start();
+    id = run.id;
+    original = run.wt.path;
+    writeFileSync(join(original, 'also-required'), 'original side change');
+    writeFileSync(join(f.repo, 'fixture.txt'), 'target\n');
+    f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'outside');
+    const head = f.git(f.repo, 'rev-parse', 'HEAD');
+    f.finish(id);
+    const { result } = await f.post(id);
+    assert.equal(result.outcome, 'conflict');
+    assert.equal(calls, 0);
+    const stages = new Set<string>();
+    const off = f.tools.tracker.subscribe(() => { stages.add(f.tools.tracker.get(id, false)?.worktree?.agentMerge?.stage ?? ''); });
+    f.mock.duringReview = async () => {
+      const manifest = join(f.stateDir, 'local-agent-runs.json');
+      const stored = JSON.parse(readFileSync(manifest, 'utf8')).runs.find((r: { runId: string }) => r.runId === id);
+      const shard = JSON.parse(readFileSync(join(manifest + '.runs', stored.file), 'utf8'));
+      assert.equal(shard.snapshot.worktree.agentMerge.stage, 'reviewing');
+      if (mode === 'review-source-changed') writeFileSync(join(original, 'new-work'), 'keep');
+      if (mode === 'policy-revoked') f.local.writePolicy = 'read-only';
+    };
+    if (mode === 'rejected') f.mock.verdict = snapshot => JSON.stringify({ snapshot, decision: 'needs_attention', evidence: '', reason: 'Insufficient evidence' });
+    const answer = await f.decide(result, 'resolve');
+    off();
+    assert.ok(answer.ok, JSON.stringify(answer));
+    assert.equal(calls, 1);
+    assert.equal(answer.item.turn, 2);
+    assert.equal(answer.item.batchId, result.batchId);
+    assert.ok(stages.has('resolving'));
+    assert.equal(f.calls(), ['success', 'rejected', 'review-source-changed', 'policy-revoked'].includes(mode) ? 1 : 0);
+    if (mode === 'success') {
+      assert.equal(answer.item.outcome, 'newly_merged', JSON.stringify(answer));
+      for (const stage of ['reviewing', 'merging', 'complete']) assert.ok(stages.has(stage));
+      assert.equal(readFileSync(join(f.repo, 'also-required'), 'utf8'), 'original side change');
+      assert.equal(readFileSync(join(f.repo, 'fixture.txt'), 'utf8'), 'target\nfixture text\n');
+    } else {
+      assert.equal(answer.item.status, 'needs_attention');
+      assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), head);
+    }
+    assert.equal(readFileSync(join(original, 'fixture.txt'), 'utf8'), 'fixture text\n');
+    assert.equal(f.git(original, 'rev-parse', 'HEAD'), run.wt.baseCommit);
+    assert.deepEqual(await f.decide(result, 'resolve', {}, f.build()), answer);
+    assert.equal(calls, 1);
+  });
+}
+
+test('changed decision snapshot rejects the old action, refresh can verify later external integration', async t => {
+  const f = fixture(t);
+  const { id, wt } = await f.start();
+  writeFileSync(join(f.repo, 'fixture.txt'), 'outside\n');
+  f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'target version');
+  f.finish(id);
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'conflict');
+  writeFileSync(join(wt.path, 'fixture.txt'), 'revised worker\n');
+  assert.equal((await f.decide(result, 'resolve')).status, 409);
+  const updated = (await f.post(id)).result;
+  assert.notEqual(updated.decisionToken, result.decisionToken);
+  assert.equal((await f.decide(result, 'skip')).status, 409);
+  writeFileSync(join(f.repo, 'fixture.txt'), 'revised worker\n');
+  f.git(f.repo, 'commit', '-qam', 'externally integrated');
+  assert.equal((await f.post(id)).result.outcome, 'already_integrated');
+  assert.equal(f.calls(), 0);
+});
+
+test('workflow reads an old ambiguous integration beside a newer merge after reload, and only closes it on explicit owner confirmation', async t => {
+  const { latestSmartMerge } = await import('../src/ui/worktree-agent-merge.ts');
+  const { requestSmartMergeDecision } = await import('../src/ui/local-agent-runs-client.ts');
+  const f = fixture(t);
+  writeFileSync(join(f.repo, 'baseline.txt'), 'already in progress');
+  const previous = await f.start('previous-draft', 'feature.txt');
+  writeFileSync(join(f.repo, 'feature.txt'), 'updated implementation\n');
+  f.git(f.repo, 'add', 'feature.txt'); f.git(f.repo, 'commit', '-qm', 'revised on main');
+  f.finish(previous.id);
+  const originalDecision = (await f.post(previous.id)).result;
+  assert.equal(originalDecision.outcome, 'diverged');
+  // Commit unrelated work before starting the newer task. The earlier decision
+  // token must not be reused after HEAD changes; refreshing rebinds it.
+  f.git(f.repo, 'add', 'baseline.txt'); f.git(f.repo, 'commit', '-qm', 'save baseline');
+  const later = await f.start('second', 'separate.txt'); f.finish(later.id);
+  const result = await f.batch();
+  const now = latestSmartMerge(f.build().tracker.list('owner'), 'owner')!;
+  const pending = now.items!.find(i => i.runId === previous.id)!;
+  assert.equal(pending.outcome, 'diverged');
+  assert.equal(now.items!.find(i => i.runId === later.id)?.outcome, 'newly_merged');
+  assert.notEqual(pending.decisionToken, originalDecision.decisionToken);
+  assert.equal(result.items.length, 2);
+  const hostDecision = localAgentSmartMergeDecisionRoute(f.tools.routeActions());
+  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: new URL('https://fixture.invalid/') } });
+  t.after(() => { if (windowDescriptor) Object.defineProperty(globalThis, 'window', windowDescriptor); else Reflect.deleteProperty(globalThis, 'window'); });
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, hostDecision.path);
+    return hostDecision.fetch(new Request(url, init));
+  });
+  const main = f.git(f.repo, 'rev-parse', 'HEAD');
+  const confirmation = await requestSmartMergeDecision({ sessionId: 'owner', runId: previous.id, turn: pending.turn,
+    batchId: pending.batchId!, decisionToken: pending.decisionToken!, action: 'acknowledge' });
+  assert.ok(confirmation.ok);
+  assert.equal(confirmation.item.outcome, 'acknowledged');
+  assert.equal(confirmation.item.commit, undefined);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), main);
+  assert.equal(readFileSync(join(previous.wt.path, 'feature.txt'), 'utf8'), 'fixture text\n');
+});
+
+test('read-only execution setting refuses resolution and keeps the source', async t => {
+  const f = fixture(t);
+  f.local.writePolicy = 'read-only';
+  const { id, wt } = await f.start();
+  writeFileSync(join(f.repo, 'fixture.txt'), 'conflicting outside change');
+  f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'outside');
+  f.finish(id);
+  const { result } = await f.post(id);
+  const before = f.git(f.repo, 'worktree', 'list', '--porcelain');
+  const reply = await f.decide(result, 'resolve');
+  assert.equal(reply.item.outcome, 'blocked');
+  assert.equal(reply.item.reason, 'confined_file_only_resolver_unavailable');
+  assert.equal(f.calls(), 0);
+  assert.equal(f.git(f.repo, 'worktree', 'list', '--porcelain'), before);
+  assert.equal(readFileSync(join(wt.path, 'fixture.txt'), 'utf8'), 'fixture text\n');
+});
+
+for (const accepted of [false, true]) test('managed text conflict in a Codex task uses one proposal and independent review: ' + accepted, {skip: process.platform !== 'linux'}, async t => {
+  const f = fixture(t);
+  f.local.writePolicy = 'worktree';
+  const { id, wt } = await f.start();
+  writeFileSync(join(f.repo, 'fixture.txt'), 'target\n');
+  f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'target changed');
+  const before = f.git(f.repo, 'rev-parse', 'HEAD');
+  f.finish(id);
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'conflict');
+  assert.equal(f.calls(), 0);
+  const rows = new Set<string>();
+  const off = f.tools.tracker.subscribe(() => rows.add(f.tools.tracker.get(id, false)?.worktree?.agentMerge?.stage ?? ''));
+  t.after(off);
+  if (!accepted) f.mock.verdict = snapshot => JSON.stringify({ decision: 'needs_attention', snapshot, evidence: '', reason: 'Missing evidence' });
+  const answer = await f.decide(result, 'resolve');
+  assert.equal(answer.item.turn, 1);
+  assert.equal(answer.item.outcome, accepted ? 'newly_merged' : 'blocked', JSON.stringify(answer));
+  assert.equal(f.calls(), 2, 'the fragment proposal cannot approve its own result');
+  assert.ok(rows.has('resolving') && rows.has('reviewing'));
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD') === before, !accepted);
+  assert.equal(readFileSync(join(f.repo, 'fixture.txt'), 'utf8'), accepted ? 'target\nfixture text\n' : 'target\n');
+  assert.equal(readFileSync(join(wt.path, 'fixture.txt'), 'utf8'), 'fixture text\n');
+});
+
+test('interrupted resolution invalidates the prior token and survives repeated restart without dispatch', async t => {
+  const f = fixture(t);
+  const { id, wt } = await f.start();
+  f.finish(id);
+  f.tools.stopMaintenanceTimers();
+  const receipt = { turn: 1, status: 'processing', stage: 'resolving', batchId: 'batch', decisionToken: 'old',
+    targetBranch: 'main', outcome: 'conflict' } as const;
+  f.tools.tracker.updateWorktree(id, { ...wt, agentMerge: receipt });
+  const recovered = await f.build().routeActions().smartMerge!('owner');
+  const item = recovered.items[0]!;
+  assert.equal(item.stage, 'awaiting_decision');
+  assert.equal(item.outcome, 'blocked');
+  assert.notEqual(item.decisionToken, receipt.decisionToken);
+  assert.equal((await f.decide({ runId: id, ...receipt }, 'resolve', {}, f.build())).status, 409);
+  assert.deepEqual(await f.build().routeActions().smartMerge!('owner'), recovered);
+  assert.equal(f.calls(), 0);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
+});
+
+test('a committed external copy followed by a revision is divergence even with a clean baseline and target', async t => {
+  const f = fixture(t);
+  const { id } = await f.start();
+  writeFileSync(join(f.repo, 'fixture.txt'), 'fixture text\n');
+  f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'apply external patch');
+  writeFileSync(join(f.repo, 'fixture.txt'), 'revised text\n');
+  f.git(f.repo, 'commit', '-qam', 'revise the external patch');
+  f.finish(id);
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'diverged');
+  assert.deepEqual(result.paths, ['fixture.txt']);
+  assert.equal((await f.decide(result, 'resolve')).status, 409);
+  assert.equal(f.calls(), 0);
+});
+
+test('an unresolved target index blocks integration without preparing a resolver checkout', async t => {
+  const f = fixture(t);
+  const { id } = await f.start();
+  f.git(f.repo, 'switch', '-qc', 'incoming');
+  writeFileSync(join(f.repo, 'file'), 'incoming\n'); f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'incoming');
+  f.git(f.repo, 'switch', 'main');
+  writeFileSync(join(f.repo, 'file'), 'main\n'); f.git(f.repo, 'add', '.'); f.git(f.repo, 'commit', '-qm', 'main');
+  assert.throws(() => f.git(f.repo, 'merge', 'incoming'));
+  const index = f.git(f.repo, 'ls-files', '-u');
+  f.finish(id);
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'blocked');
+  assert.equal((await f.decide(result, 'resolve')).status, 409);
+  assert.equal(f.git(f.repo, 'ls-files', '-u'), index);
+  assert.equal(f.calls(), 0);
+});
+
+test('a second active owner prevents acting on the same checkout through a historical run', async t => {
+  const f = fixture(t);
+  const { id, wt } = await f.start();
+  f.finish(id);
+  const live = f.tools.tracker.start({ sessionId: 'other', agent: 'codex', readOnly: false, worktree: wt,
+    background: true, category: 'deep', description: 'Current owner', prompt: 'Current task' });
+  const { result } = await f.post(id);
+  assert.equal(result.outcome, 'blocked');
+  assert.equal(result.reason, 'checkout_has_another_owner');
+  assert.equal(f.tools.tracker.get(live)?.worktree?.agentMerge, undefined);
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.base);
 });
