@@ -12,8 +12,11 @@ test('read-only AGY guides known paths, actual bridge tools and the applicable n
   assert.match(offline, /absolute path/);
   assert.match(offline, /parent for paths or excerpts/);
   assert.doesNotMatch(offline, /find \.|mnemon|web_fetch|dsh_call_tool/);
-  const attached = agyReadOnlyGuidance(cwd, true, {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']}, { explicitPaths: ['/tmp/rubric.md'], hasSkillRoots: true });
+  const attached = agyReadOnlyGuidance(cwd, 'literal', {toolNames:['read_image','dsh_discover_tools','dsh_call_tool'], lazyToolNames:['mnemon_document_search']}, { explicitPaths: ['/tmp/rubric.md'], hasSkillRoots: true });
   assert.match(attached, /find \. -maxdepth 2 -type f/);
+  const confined = agyReadOnlyGuidance(cwd, true);
+  assert.match(confined, /read-only workspace inspection/);
+  assert.doesNotMatch(confined, /General shell execution is unavailable/);
   assert.match(attached, /read_image to inspect a known image/);
   assert.match(attached, /mnemon_document_search via dsh_discover_tools\/dsh_call_tool to search project documents/);
   assert.match(attached, /Additional permitted read-only paths for this turn: "\/tmp\/rubric\.md"/);
@@ -33,11 +36,14 @@ test('workspace requirements filter the configured chain by effective boundary a
   const requirements = {requiresShell:true, requiresDirectoryListing:true, requiresWorkspaceSearch:true};
   for (const key of requiredOperations(requirements)) {
     const constraints = {writeMode:'read-only' as const, [key]:true};
-    const choice = selectLocalAgentTarget(config, statuses, {...route, constraints});
-    assert.equal(choice.agent, 'codex');
-    assert.ok(choice.explanation.excluded.some(e => e.agent === 'agy' && e.detail.includes(key)));
-    assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', constraints}), /Supply known workspace file paths/);
+    assert.equal(selectLocalAgentTarget(config, statuses, {...route, constraints}).agent, 'agy');
+    const fileOnly = selectLocalAgentTarget(config, statuses, {...route, approvalPolicy:'file-only', constraints});
+    assert.equal(fileOnly.agent, 'codex');
+    assert.ok(fileOnly.explanation.excluded.some(e => e.agent === 'agy' && e.detail.includes(key)));
+    assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', approvalPolicy:'file-only', constraints}), /Supply known workspace file paths/);
   }
+  const unconfinedStatuses = statuses.map(s => s.id === 'agy' ? {...s, manifest:{...s.manifest, workspaceOperations:{readOnly:[], writable:[]}}} : s);
+  assert.equal(selectLocalAgentTarget(config, unconfinedStatuses, {...route, constraints:{writeMode:'read-only', requiresWorkspaceSearch:true}}).agent, 'codex');
   assert.equal(selectLocalAgentTarget(config, statuses, {...route, constraints:{writeMode:'worktree',...requirements}}).agent,'agy');
   assert.throws(() => selectLocalAgentTarget(config, statuses, {...route, agent:'agy', approvalPolicy:'file-only',
     constraints:{writeMode:'workspace-write', requiresShell:true}}), /requiresShell/);

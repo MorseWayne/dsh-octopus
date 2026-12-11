@@ -245,25 +245,30 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   const lead = await h.lead();
   const args = {category:'code-review',agent:'agy',description:'read a known file',prompt:'Review shell and directory search in src/index.ts.'};
   const tracker = router.localAgents.tracker;
-  await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,constraints:{requiresShell:true}}), /requiresShell/);
+  await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,approval_policy:'file-only',constraints:{requiresShell:true}}), /requiresShell/);
   assert.equal(tracker.list().length,0);
   assert.equal(calls.length,0);
   const preview = await router.localAgents.previewRoute({category:'code-review',agent:'agy'});
   assert.ok(preview.ok);
-  assert.deepEqual(preview.selection.workspaceOperations,[]);
-  const first = await h.tool<{runId:string}>(lead,'local_agent_delegate',{...args,run_in_background:false});
+  assert.deepEqual(preview.selection.workspaceOperations,['requiresShell','requiresDirectoryListing','requiresWorkspaceSearch']);
+  const first = await h.tool<{runId:string}>(lead,'local_agent_delegate',{...args,approval_policy:'file-only',run_in_background:false});
   assert.match(calls[0]!.systemInstructions!, /absolute path/);
+  assert.match(calls[0]!.systemInstructions!, /General shell execution is unavailable/);
   assert.match(calls[0]!.systemInstructions!, /No DSH tools are attached/);
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...args,resume_run_id:first.runId,
     constraints:{requiresWorkspaceSearch:true}}), /requiresWorkspaceSearch/);
   assert.equal(calls.length,1);
   assert.equal(tracker.get(first.runId)?.turns,1);
+  const readOnlyShell = await h.tool<{runId:string}>(lead,'local_agent_delegate',{...args,constraints:{requiresDirectoryListing:true,requiresWorkspaceSearch:true},run_in_background:false});
+  assert.ok(readOnlyShell.runId);
+  assert.equal(calls[1]?.allowWrite,false);
+  assert.match(calls[1]!.systemInstructions!, /read-only workspace inspection/);
 
   const edit = {...args,category:'deep',prompt:'Update the workspace file.',run_in_background:false};
   await h.tool(lead,'local_agent_delegate',edit);
-  assert.equal(calls[1]?.allowWrite,true);
-  assert.doesNotMatch(calls[1]?.systemInstructions ?? '',/General shell execution is unavailable/);
+  assert.equal(calls[2]?.allowWrite,true);
+  assert.doesNotMatch(calls[2]?.systemInstructions ?? '',/General shell execution is unavailable/);
   await assert.rejects(h.tool(lead,'local_agent_delegate',{...edit,approval_policy:'file-only',
     constraints:{requiresShell:true}}), /requiresShell/);
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,3);
 });

@@ -371,8 +371,10 @@ test('file-only, review, and read-only mode boundaries remain intact', t => {
   assert.equal(verdict(cmdReq, writePolicy, reviewOpts), 'allow');
   assert.deepEqual(seen, ['npm run typecheck && npm run build']);
 
-  // read-only denies both edits and execute commands
-  assert.equal(verdict(cmdReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'deny');
+  // read-only denies edits, enforces command redlines and file-only, and allows sandboxed execute commands
+  assert.equal(verdict(cmdReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'allow');
+  assert.equal(verdict(redlineReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'deny');
+  assert.equal(verdict(cmdReq, readOnlyPolicy, { approvalPolicy: 'file-only' }), 'deny');
   assert.equal(verdict(editReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'deny');
 });
 
@@ -561,9 +563,13 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
   const execDenial = describeDelegatedDenial(
     makeReq({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'pwd', Cwd: worktree } }),
     readOnlyPolicy,
-    {},
+    { approvalPolicy: 'file-only' },
   );
-  assert.equal(execDenial.reason, 'terminal execution not permitted in read-only turn');
+  assert.equal(execDenial.reason, 'terminal execution not permitted under file-only approval policy');
+  assert.equal(
+    describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'git push origin main', Cwd: worktree } }), readOnlyPolicy, {}).reason,
+    'high-risk command blocked (git)',
+  );
 
   // Worktree run_command denials report specific, safe reasons without invoking commandReviewer
   let reviewerCalls = 0;

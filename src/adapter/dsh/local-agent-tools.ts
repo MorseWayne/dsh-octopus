@@ -617,16 +617,22 @@ export class LocalAgentTools {
     readOnlyRun: boolean,
     explicitReadPaths: readonly string[] | undefined,
     fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
+    approvalPolicy?: DelegatedApprovalPolicy,
   ): Promise<T> {
     const manifest = this.adapterRegistry.get(executor).manifest;
-    const literalListing = manifest.workspaceOperations?.readOnly.includes('requiresDirectoryListing') === true;
+    const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, approvalPolicy === 'file-only');
+    const shellAccess: boolean | 'literal' = readOnlyOps.includes('requiresShell')
+      ? true
+      : readOnlyOps.includes('requiresDirectoryListing')
+        ? 'literal'
+        : false;
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
       const explicit = sanitizeAdditionalReadRoots(explicitReadPaths, cwd, MAX_EXPLICIT_READ_PATHS);
       const skillRoots = bridge?.skillReadRoots ?? [];
       const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots], cwd, 80);
       const supplement = [
         executor === 'agy' && readOnlyRun
-          ? agyReadOnlyGuidance(resolve(cwd), literalListing, bridge, { explicitPaths: explicit, hasSkillRoots: skillRoots.length > 0 })
+          ? agyReadOnlyGuidance(resolve(cwd), shellAccess, bridge, { explicitPaths: explicit, hasSkillRoots: skillRoots.length > 0 })
           : undefined,
         bridge?.buildCapabilityPromptSupplement(),
       ].filter(Boolean).join('\n');
@@ -884,13 +890,13 @@ export class LocalAgentTools {
       this.tracker.updateMeta(runId, { readPaths: mergedReadPaths });
     }
     runSignal.throwIfAborted();
+    const resumeApprovalPolicy = options?.approvalPolicy ?? existing.evidence?.approvalPolicy;
     const execution = await this.withTurnCapabilityBridge(existing.agent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, mergedReadPaths, async (bridge, supplement, additionalReadRoots) => {
       if (options?.constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
       const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
       const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
-      const approvalPolicy = options?.approvalPolicy ?? existing.evidence?.approvalPolicy;
       return await this.runTurn(runId, existing.worktree?.status === 'active' ? existing.worktree : undefined, {
-        ...(approvalPolicy ? { approvalPolicy } : {}),
+        ...(resumeApprovalPolicy ? { approvalPolicy: resumeApprovalPolicy } : {}),
         ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
         agent: existing.agent!,
         ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
@@ -935,7 +941,7 @@ export class LocalAgentTools {
           this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
         },
       }, cold);
-    });
+    }, resumeApprovalPolicy);
 
     if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
       this.tracker.updateMeta(runId, {
@@ -1403,7 +1409,7 @@ export class LocalAgentTools {
             this.tracker.appendEvent(newRunId, event.kind, event.summary, event.detail);
           },
         });
-      });
+      }, approvalPolicy);
       if (execution.continuationMode || execution.fastApplied !== undefined) {
         this.tracker.updateMeta(newRunId, {
           ...(execution.continuationMode ? { continuationMode: execution.continuationMode } : {}),
@@ -1784,7 +1790,7 @@ export class LocalAgentTools {
             this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
           },
         });
-      });
+      }, approvalPolicy);
 
       if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
         this.tracker.updateMeta(runId, {

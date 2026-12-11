@@ -4,7 +4,7 @@ import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../acp/protocol.ts'
-import { decidePermission, cancelled, canFinishConfinedTurn, isInteractionQuestion, isSafeAutoWorkspaceRead, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { cancelled, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -63,7 +63,6 @@ import {
 } from '../../../../core/agy-types.ts'
 
 import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from './delegated-permission.ts'
-import { isDelegatedFileRead } from './delegation-read.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { UsageStore } from './usage-store.ts'
 import {
@@ -1083,10 +1082,35 @@ export class AcpSessionPool extends EventEmitter {
     if (process.platform === 'linux' && delegation) {
       const isBwrap = basename(argv[0] ?? '') === 'bwrap'
       const separator = isBwrap ? argv.indexOf('--') : -1
-      const privateTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
+      const hasTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
+      const canonical = (target: string | undefined) => {
+        if (!target) return undefined
+        try { return realpathSync.native(target) } catch { return undefined }
+      }
+      const realTmp = canonical('/tmp') ?? '/tmp'
+      const isUnderTmp = (target: string) => target.startsWith(realTmp === '/' ? '/' : `${realTmp}/`)
+      const needsReadOnlyTmp = isBwrap && separator >= 0 && policy.mode === 'read-only' && !hasTmp && canonical(policy.workspaceRoot) !== realTmp
+      const privateTmp = hasTmp || needsReadOnlyTmp
       if (policy.mode === 'workspace-write' && (separator < 0 || !privateTmp))
         throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
       if (separator >= 0) {
+        const tmpArgs: string[] = []
+        if (needsReadOnlyTmp) {
+          tmpArgs.push('--tmpfs', '/tmp')
+          const seenTmp = new Set<string>()
+          for (const raw of [policy.workspaceRoot, home ?? env?.HOME, bin, ...(delegation.additionalReadRoots ?? [])]) {
+            if (!raw) continue
+            const resolved = resolve(raw)
+            const real = canonical(resolved)
+            if (!real) continue
+            for (const mountPoint of [resolved, real]) {
+              if (isUnderTmp(mountPoint) && !seenTmp.has(mountPoint)) {
+                seenTmp.add(mountPoint)
+                tmpArgs.push('--ro-bind', real, mountPoint)
+              }
+            }
+          }
+        }
         const masks = buildDelegatedBwrapMaskArgs({
           workspaceRoot: policy.workspaceRoot,
           mode: policy.mode,
@@ -1096,9 +1120,9 @@ export class AcpSessionPool extends EventEmitter {
           additionalReadRoots: delegation.additionalReadRoots,
           ...(privateTmp ? { privateTmpRoot: '/tmp' } : {}),
         })
-        // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace for writes.
-        const chdirArgs = policy.mode === 'workspace-write' ? ['--chdir', policy.workspaceRoot] : []
-        argv = [...argv.slice(0, separator), ...masks, ...chdirArgs, ...argv.slice(separator)]
+        // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace when mounting a private /tmp.
+        const chdirArgs = policy.mode === 'workspace-write' || needsReadOnlyTmp ? ['--chdir', policy.workspaceRoot] : []
+        argv = [...argv.slice(0, separator), ...tmpArgs, ...masks, ...chdirArgs, ...argv.slice(separator)]
       }
     }
     delegation?.validate()
@@ -1565,7 +1589,7 @@ export class AcpSessionPool extends EventEmitter {
 
   /** One named lease for the entire turn, including native resume or load. */
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
-    parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
+    _parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
     if (!this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Delegated account unavailable')
     const timeoutMs = options.timeoutMs ?? this.deps.getConfig().requestTimeoutMs
     const local = new AbortController()
@@ -1614,17 +1638,12 @@ export class AcpSessionPool extends EventEmitter {
 
       stage = 'restricted process startup'
       const safeReadOnlyModes = new Set(['default', 'plan'])
-      const isSafeDelegatedRead = (req: RequestPermissionParams, p: SessionPolicy) =>
-        !isInteractionQuestion(req) && (isDelegatedFileRead(req, p.workspaceRoot, options.additionalReadRoots) || isSafeAutoWorkspaceRead(req, p, options.additionalReadRoots))
       const permission = async (req: RequestPermissionParams) => {
         try {
           const current = validate()
           if (!sessionId || req.sessionId !== sessionId) return cancelled()
           if (stage === 'prompt execution') options.observeToolRequest?.(req.toolCall)
-          if (!readOnly || options.bridgeServerName || options.approvalPolicy || options.additionalReadRoots?.length) return delegatedPermission(req, current, options)
-          if (!isSafeDelegatedRead(req, current)) return cancelled()
-          const decision = await decidePermission(req, parentPolicy, async () => 'rejected', signal, policy)
-          return isSafeDelegatedRead(req, validate()) ? decision : cancelled()
+          return delegatedPermission(req, current, options)
         } catch {
           local.abort()
           return cancelled()

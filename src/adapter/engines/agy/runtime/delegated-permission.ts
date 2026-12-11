@@ -570,7 +570,7 @@ export interface DelegatedPermissions {
 }
 
 /**
- * Enforces deterministic ACP-layer command redlines for confined delegated workspace-write runs.
+ * Enforces deterministic ACP-layer command redlines for confined delegated read-only and workspace-write runs.
  * Filesystem write boundaries, private `/tmp`, read-only `.git`, and sensitive-file masking are
  * enforced by the OS process sandbox (Linux `bwrap` with mount masks) rather than heuristic path parsing:
  * 1. CWD and toolCall locations strictly stay inside `root` without sensitive targets.
@@ -643,7 +643,11 @@ export function delegatedPermission(req: RequestPermissionParams, policy: Sessio
   if (call.name === 'call_mcp_tool' || call.name?.startsWith('mcp_') || call.title?.startsWith('MCP Tool ')) {
     allowed = !terminal && attachedBridgeCall(req, permissions);
   } else if (policy.mode === 'read-only') {
-    allowed = isDelegatedFileRead(req, cwd, permissions.additionalReadRoots) || isSafeAutoWorkspaceRead(req, policy, permissions.additionalReadRoots);
+    if (call.kind === 'execute' || terminal) {
+      allowed = allowCommand(req, cwd, permissions);
+    } else {
+      allowed = isDelegatedFileRead(req, cwd, permissions.additionalReadRoots) || isSafeAutoWorkspaceRead(req, policy, permissions.additionalReadRoots);
+    }
   } else if (policy.mode === 'workspace-write') {
     if (call.kind === 'execute' || terminal) {
       allowed = allowCommand(req, cwd, permissions);
@@ -692,7 +696,6 @@ export function describeDelegatedDenial(
   }
 
   if (call.kind === 'execute' || terminal) {
-    if (policy.mode === 'read-only') return { tool: 'run_command', reason: 'terminal execution not permitted in read-only turn' };
     const checked = checkCommandRedlines(req, policy.workspaceRoot, permissions);
     if (!checked.ok) return { tool: 'run_command', reason: checked.reason };
     if (checked.approval === 'review') return { tool: 'run_command', reason: 'command rejected by command reviewer' };

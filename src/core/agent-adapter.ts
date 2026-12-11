@@ -54,7 +54,7 @@ export const BUILTIN_AGENT_MANIFESTS = {
   },
   agy: {
     id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: true,
-    workspaceOperations: { readOnly: [], writable: shellWorkspaceOperations },
+    workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
     quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
