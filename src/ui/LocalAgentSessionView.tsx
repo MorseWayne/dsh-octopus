@@ -1,3 +1,4 @@
+import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import {
@@ -2495,7 +2496,9 @@ export function LocalAgentSessionInner({
               return (
                 <div key={item.id} className="dtr-sv-status" data-tone={item.tone ?? 'neutral'}>
                   <span>▸ {item.title}</span>
-                  {item.detail && <span className="dtr-sv-status-detail">{item.detail}</span>}
+                  {item.detail && <span className="dtr-sv-status-detail">
+                    {isOpenCodeCode(item.code) ? openCodeMessage(item.code, t('language') === 'zh') : item.detail}
+                  </span>}
                 </div>
               );
             }

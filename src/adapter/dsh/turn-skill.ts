@@ -30,9 +30,9 @@ declare module '@deepseek-ai/cordis' {
   interface Events { 'skills/change'(): void }
 }
 
-const withdrawn = () => new PreparationRefused('DSH skill unavailable or changed. Check the exact name and permissions in the owning session. No skill sent.');
+const withdrawn = () => new PreparationRefused('[opencode_skill] DSH skill unavailable or changed. Check the exact name and permissions in the owning session. No skill sent.');
 const unsupported = () => new PreparationRefused('Choose a self-contained DSH text skill up to 16 KiB without scripts, code fences, links, resource paths or attachments. No skill sent.');
-const unconfirmed = () => new PreparationRefused('DSH skill export requires one-time host approval. This request was not approved. No skill sent.');
+const unconfirmed = () => new PreparationRefused('[opencode_skill] DSH skill export requires one-time host approval. This request was not approved. No skill sent.');
 
 export function isTurnSkillName(name: unknown): name is string {
   return typeof name === 'string' && name.length <= 128 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
@@ -84,7 +84,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
   const wd = ctx.get('workingDirectory');
   const approval = ctx.get('approval');
   if (!approval?.request || (approval.overrideOf?.(agent.session) ?? approval.config?.policy) === 'never')
-    throw new PreparationRefused('DSH skill export requires one-time host approval. Approval prompts are disabled or unavailable in this session. No skill sent.');
+    throw new PreparationRefused('[opencode_skill] DSH skill export requires one-time host approval. Approval prompts are disabled or unavailable in this session. No skill sent.');
   if (!registry || !definition || !wd || root?.kind !== 'native') throw withdrawn();
   const { session } = agent;
   const cwd = wd.get(session);

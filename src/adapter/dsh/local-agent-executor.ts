@@ -1,5 +1,5 @@
 import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
-import type { AgyTimingPhase, DelegatedApprovalPolicy, LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
+import type { AgyTimingPhase, DelegatedApprovalPolicy, LocalAgentContinuationMode, LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
@@ -15,6 +15,7 @@ import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 
 export interface LocalAgentStreamEvent {
+  openCodeGrant?: LocalAgentRunEvidence['openCodeGrant'];
   promptAccepted?: true;
   kind: LocalAgentRunEventKind;
   /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
@@ -47,6 +48,8 @@ export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: s
 export interface LocalAgentExecutionRequest {
   runId?: string;
   ownerSessionId?: string;
+  /** Last synchronous ownership check before writing an OpenCode prompt. */
+  checkOpenCodeTurn?: () => void;
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
   agent: LocalAgentId;

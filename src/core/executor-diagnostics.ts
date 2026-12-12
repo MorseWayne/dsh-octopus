@@ -1,3 +1,4 @@
+import { openCodeReady, type OpenCodeCode } from './opencode.ts';
 import {
   BUILTIN_AGENT_MANIFESTS,
   builtinManifest,
@@ -122,6 +123,7 @@ export interface ExecutorAffectedBindings {
 }
 
 export interface ExecutorDiagnosticSummary {
+  code?: OpenCodeCode;
   id: LocalAgentId;
   label: string;
   manifest: AgentCapabilityManifest | undefined;
@@ -380,6 +382,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     id,
     label,
     manifest,
+    ...(isOpenCode && savedEnabled && status?.code && { code: status.code }),
     savedEnabled,
     draftEnabled,
     hasDraftEnableChange,
@@ -513,7 +516,10 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
 
   // 7. OpenCode diagnostics (passwordless built-in, strict read-only sandbox)
   if (isOpenCode && status) {
-    if (!status.available) {
+    if (!openCodeReady(status)) {
+      if (status.code === 'opencode_model') return make('empty-catalog', 'empty-catalog', 'refresh-detection');
+      if (status.code === 'opencode_sandbox') return make('confinement-unavailable', 'opencode-confinement-error', 'opencode-confinement');
+      if (status.code || status.available) return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
       const err = status.error ?? '';
       if (OPENCODE_PLATFORM_RE.test(err)) {
         return make('confinement-unavailable', 'opencode-platform-unsupported', 'opencode-confinement');
@@ -525,9 +531,6 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
         return make('empty-catalog', 'empty-catalog', 'refresh-detection');
       }
       return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
-    }
-    if (modelCount === 0) {
-      return make('empty-catalog', 'empty-catalog', 'refresh-detection');
     }
     return make('ready', 'ready-passwordless', 'none');
   }

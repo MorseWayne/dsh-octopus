@@ -39,7 +39,9 @@ function fixture(t: TestContext) {
       const id = manifest.id;
       return { id, label: id, command: 'fixture', enabled: true, available: state.available, signedIn: state.signedIn,
         probedAt: Date.now(), models: [{ id: state.model, label: 'Fixture', efforts: [], imageInput: true }],
-        ...(id === 'opencode' && { verifiedMcpBridge: 'http' }),
+        ...(id === 'opencode' && { verifiedMcpBridge: 'http', version: '2.5.1',
+          declared: { loadSession: true, resume: false, httpMcp: true, image: false, fork: false },
+          models: [{ id: 'opencode/big-pickle', label: 'Fixture', efforts: [], imageInput: true }] }),
         ...(id === 'agy' && { accounts: [{ accountId: state.account, signedIn: state.signedIn }] }) };
     },
     async executeTurn(req) {
@@ -149,7 +151,7 @@ test('approval cannot pick an executor, relax review or switch the original acco
 
 test('a scenario-selected OpenCode bridge needs a Team whitelist and the original ToolStep', async t => {
   const { tools, routing, local, tracker, delegate, calls } = fixture(t);
-  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'opencode', model: 'model' } } };
+  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' } } };
   const bridge = local.hostCapabilities!;
   bridge.enabled = true;
   bridge.allowWhitelistInReadOnly = true;
@@ -266,8 +268,8 @@ test('handoff drops direct writes and external read paths, and looser policy can
 
 test('direct dispatch and preview check the actual payload before choosing a configured executor', async t => {
   const { tools, routing, delegate, calls, tracker, reference, wait } = fixture(t);
-  const primary = { channel: 'local', agent: 'opencode', model: 'model' } as const;
-  const fallback = { ...primary, agent: 'agy' };
+  const primary = { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' } as const;
+  const fallback = { ...primary, agent: 'agy', model: 'model' };
   routing.scenarioRoutes = { scout: { primary, fallback } };
   const request = { category: 'scout' };
   const preview = await tools.previewRoute({ ...request, requiresAdditionalReadRoots: true });
@@ -284,7 +286,7 @@ test('direct dispatch and preview check the actual payload before choosing a con
   assert.equal(calls[0]?.allowWrite, false);
 
   // The fixture advertises a vision model even on the text-only endpoint.
-  routing.scenarioRoutes.scout = { primary, fallback: { ...primary, agent: 'codex' } };
+  routing.scenarioRoutes.scout = { primary, fallback: { ...primary, agent: 'codex', model: 'model' } };
   await delegate({ constraints: { requiresImage: true }, image_paths: [], read_paths: [] });
   assert.equal(calls[1]?.agent, 'opencode');
   const images = [{ mimeType: 'image/png', dataBase64: 'YWJj' }];

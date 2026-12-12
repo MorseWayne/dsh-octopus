@@ -1,3 +1,4 @@
+import { openCodeMessage, openCodeReady, type OpenCodeCode, type OpenCodeDeclarations } from './opencode.ts';
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
@@ -146,6 +147,8 @@ export interface LocalAgentQuotaInfo {
 }
 
 export interface LocalAgentStatus {
+  declared?: OpenCodeDeclarations;
+  code?: OpenCodeCode;
   coInstallConflict?: { detected: true; owner: string; reason: string };
   manifest?: AgentCapabilityManifest;
   /** Probe evidence only. Dispatch must still obtain a turn-scoped grant. */
@@ -186,7 +189,7 @@ export interface LocalAgentParticipationRequest {
 }
 
 export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined, request: LocalAgentParticipationRequest): boolean {
-  const policy = (manifest?.id === id ? manifest.routingParticipation : undefined) ?? builtinManifest(id)?.routingParticipation;
+  const policy = builtinManifest(id)?.routingParticipation ?? (manifest?.id === id ? manifest.routingParticipation : undefined);
   if (policy !== 'explicit' || request.agent === id) return true;
   if (request.agent) return false;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
@@ -962,8 +965,10 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   const matches = status.accounts?.filter(a => a.accountId.trim() && (pin !== undefined
     ? a.accountId === pin
     : !a.explicitOnly && (!implicitOnly || a.implicit))) ?? [];
-  if (!matches.length) excluded.push({ agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
-    reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
+  if (!matches.length) excluded.push(status.id === 'opencode'
+    ? { agent: status.id, reason: 'account-mismatch', detail: openCodeMessage('opencode_account') }
+    : { agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
+      reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
   const available = [];
   for (const account of matches) {
     if (requiresImageAttachment && account.supportsImageAttachments === false) {
@@ -1090,6 +1095,9 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     seen.add(key);
     const status = byId.get(agent);
     const reject = (reason: Exclusion['reason'], detail: string) => excluded.push({agent, reason, detail});
+    if (agent === 'opencode' && status?.enabled && !openCodeReady(status)) {
+      reject('unavailable', openCodeMessage(status.code ?? 'opencode_handshake')); continue;
+    }
     if (!status || !status.available || (status.signedIn === false && !status.accounts?.some(a => a.signedIn))) {
       reject('unavailable', agent + ' is unavailable or signed out.'); continue;
     }
@@ -1153,11 +1161,12 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   }
   const reasons = [...new Set(excluded.map(e => e.detail))].join(' ');
   if (requestedModel && !matches.length) {
+    if (request.agent === 'opencode') throw new PreparationRefused(openCodeMessage(byId.get('opencode')?.code ?? 'opencode_model'));
     const executor = request.agent ? ' on ' + formatLocalAgentLabel(request.agent, byId.get(request.agent)?.label) : '';
     throw new PreparationRefused([`Requested model "${requestedModel}" is not available${executor}.`, reasons].filter(Boolean).join(' '));
   }
   const inconclusive = statuses.some(s => s.enabled && localAgentEnabled(config, s.id, manifestFor(s)) && (!request.agent || request.agent === s.id)
-    && (!s.available || !s.models.length) && !s.unavailableReason);
+    && (!s.available || !s.models.length || (s.id === 'opencode' && !openCodeReady(s))) && !s.unavailableReason);
   if (inconclusive) throw new PreparationRefused('Local readiness unconfirmed. '+reasons);
   throw new LocalCandidatesUnavailable(reasons || 'No enabled local agent is ready.');
 }

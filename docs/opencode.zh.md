@@ -33,6 +33,26 @@ OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加�
 - 续聊调用 `local_agent_delegate({"category":"code-review","description":"复核结论","prompt":"如果是格式错误，提示应该怎么写？","resume_run_id":"<runId>"})`。保留原 DSH 会话和目录，使用新回执中的轮号取结果。
 - 场景路由也可手动把某个分类的主选或备选设为探测到的 OpenCode 模型。例如在 `routing.scenarioRoutes` 保存 `"code-review":{"primary":{"channel":"local","agent":"opencode","model":"opencode/big-pickle"}}`，该分类即可通过 `smart_subagent` 派单。通用模型例外表不为自动派单引入 OpenCode。
 
+### 如何判断这一轮是否成功
+
+`background` 仅表示宿主已接单。请按回执中的 **同一个 runId 和 turn** 取结果。续聊会产生新轮号，旧轮仍可单独读取。若要求交付报告，还需检查 `receipt.delivery` 和 `receipt.acceptance`，完成推理不代表已经验收。
+
+- `local_agent_status` 的 `declared` 记录 CLI 握手声明。只有通过 2.5.1 / ACP 1 检查且列出允许模型的程序才会显示可用。即使 CLI 声明支持图片或分叉，也不会开放这些功能。
+- `manifest.routingParticipation` 为 `explicit`。须点名 OpenCode 或命中指定它的场景。看到 `verifiedMcpBridge: "http"` 仅说明检查时成功握手、列出工具。
+- 派单发送提示后，可在本轮 `evidence.openCodeGrant` 查看获准的 Team 查询名和是否发送技能正文（`skillSent`）。它不包含令牌或技能正文，也不能证明模型调用了工具。下一轮重新核验。
+- `failed` 表示本轮没有交付完整答案。`killed` 表示已停止。已接单的失败可读 `receipt.code`、`receipt.source` 和 `error`。检测失败看该执行器的 `code`。派单前的拒绝可能只返回带方括号代码的提示，没有新轮号。
+
+| 代码 | 建议操作 |
+| --- | --- |
+| `opencode_missing`、`opencode_sandbox`、`opencode_handshake` | 核对命令路径、下文的隔离条件和 2.5.1 版本，再运行 `/octo doctor`。 |
+| `opencode_model`、`opencode_account` | 刷新检测，检查所选模型、原账号和程序绑定。 |
+| `opencode_auth`、`opencode_forbidden`、`opencode_rate_limit` | 分别检查 Zen 身份认证、模型使用权限和限流或额度。遇到 429 请等限制解除，勿把密钥发到聊天中。 |
+| `opencode_mcp_handshake`、`opencode_denied`、`opencode_tool`、`opencode_skill` | 分别核对桥的工具枚举、只读权限、原主会话可用的 Team 查询和本轮技能审批。 |
+| `opencode_cancelled`、`opencode_peer_cancelled` | 分别由宿主或 OpenCode 停止。取消请求回执 `requested` 之后，仍可按轮号查看终态。 |
+| `opencode_timeout`、`opencode_disconnected`、`opencode_upstream`、`opencode_protocol`、`opencode_incomplete` | 先取本轮记录，核对超时设置、进程、服务状态或 CLI 版本。已发出的请求可能到达上游，勿自动重发。 |
+| `opencode_workspace`、`opencode_busy` | 恢复原目录，或等该任务正在运行的一轮结束。仅在原路径重建同名文件夹无法恢复绑定。 |
+| `opencode_resume`、`opencode_session_missing`、`opencode_session_mismatch` | 检查当前程序是否支持原生续聊，核对原主会话、任务、身份及会话数据。无法恢复时请明确新建任务或交接。 |
+
 ## 让 OpenCode 使用 DSH 工具
 
 打开**调度中心 → 代理与账号 → 共享工具**。Codex、AGY 和 OpenCode 派单共用 `routing.localAgents.hostCapabilities`：原来勾选的项不用重选，关闭的项也不会被自动打开。AGY **主对话模型**有自己的工具设置，不影响派单。
@@ -75,7 +95,7 @@ OpenCode 的 MCP 桥只提供 DSH 原生 Team 看板的 `team_task_list`（列�
 - 进程使用独立的 HOME、临时目录和只读规则，不继承本机 OpenCode 登录、插件或 MCP。Zen 密钥通过本轮私有配置传给核验过的程序。两种模式的模型请求都只能发往 `opencode.ai:443`，不增加供应商或网络出口。DSH 工具使用独立通道，工具桥令牌留在宿主。
 - 每个 DSH 会话与 run 的组合在 `<stateDir>/opencode/` 下有自己的私有目录。原生会话数据库及宿主侧绑定记录保留以供续跑，按规范路径、设备和 inode 校验工作目录，使用 SQLite 写锁互斥执行。清理这些目录会使对应 run 无法原生续跑。正常结束、取消和超时会终止私有进程组并移除本轮快照和规则。
 - 本版不接受工作区写入、worktree、图片附件、外部读取路径、自带 MCP 服务、实时插话、自选推理强度或 Fast Mode。工具共享不会开放通用 shell、目录枚举或全库搜索。
-- CLI 上报的 token 用量仅供参考，不能推算费用或剩余额度。遇到 HTTP 429 不会自动换号或改用收费模型。
+- CLI 上报的 token 用量仅供参考，不能推算费用或剩余额度。遇到 HTTP 429，Octopus 不会重新派单、换号或改用收费模型。OpenCode 自身可能在同一轮内重试。若超时前未收到明确的限流错误，宿主只报告超时，不推断额度是否用尽。
 
 **沙箱启动失败时**请检查 Debian/Ubuntu 的 glibc 布局、支持非特权 user、PID 和网络命名空间的系统 bwrap（含 `--disable-userns`）、`/usr/bin/dash`、`/usr/bin/socat`、OpenSSL 3 运行库和系统 CA。bwrap 和辅助程序须归 root 所有，不能设 setuid、setgid 或允许组和其他用户写入。
 
@@ -86,6 +106,8 @@ OpenCode 的 MCP 桥只提供 DSH 原生 Team 看板的 `team_task_list`（列�
 在源码仓库根目录可做进一步验收（不会更新正在运行的 DSH 配置）：
 
 ```bash
+# Node 24，合成 ACP 对端与独立 DSH 测试宿主，不需要模型、真实账号或本机 OpenCode
+node --experimental-strip-types --test test/opencode.test.ts test/opencode-identities.test.ts test/opencode-mcp.test.ts test/opencode-skill.test.ts
 # 真实本机 CLI + DSH 测试宿主，核对工具注册与可选模型，不发模型提示
 node --experimental-strip-types scripts/smoke-opencode-routing.mjs --probe
 # 宿主禁用共享时，要求工具的派单必须被拒，工具调用次数必须为零（无需模型）

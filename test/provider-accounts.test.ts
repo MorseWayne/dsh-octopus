@@ -43,7 +43,7 @@ const fixtures = {
   },
   async sandboxSession(input: SandboxSession) {
     const models = [{ id: model, label: model, efforts: [], imageInput: false }];
-    if (!input.prompt) return { models };
+    if (!input.prompt) return { models, version: '2.5.1', declared: { loadSession: true, httpMcp: false } };
     if (input.identity) {
       assert.equal(input.identity.digest, trusted);
       const file = await snapshotOpenCodeCli(input.command, digest, input.identity.binding, input.dataDir!, input.signal);

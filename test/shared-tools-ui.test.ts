@@ -322,7 +322,9 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   const verified = {
     id: 'opencode',
     enabled: true,
-    status: makeStatus({ id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, verifiedMcpBridge: 'http' }),
+    status: makeStatus({ id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, verifiedMcpBridge: 'http', version: '2.5.1',
+      declared: { loadSession: true, resume: false, httpMcp: true, image: false, fork: false },
+      models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }] }),
     statusesLoaded: true,
   } as const;
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };

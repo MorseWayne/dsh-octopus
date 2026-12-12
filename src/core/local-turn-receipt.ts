@@ -1,4 +1,5 @@
 import { z } from 'zod';
+export { LocalTurnFailure } from './local-turn-failure.ts';
 
 const line = z.string().trim().min(1).max(2000);
 const entries = z.array(line).max(32);
@@ -14,6 +15,7 @@ export type LocalTaskReport = z.infer<typeof reportSchema>;
 
 /** The host projects delivery and acceptance. Source identifies the observed terminal event. */
 export type LocalTurnReceipt = {
+  code?: import('./opencode.ts').OpenCodeCode;
   source: 'worker' | 'host_policy' | 'host_cancel' | 'peer_cancel' | 'upstream' | 'host' | 'host_restart';
   delivery: 'answer' | 'report' | 'missing' | 'invalid_report';
   acceptance: 'not_requested' | 'incomplete' | 'pending_review';
@@ -23,16 +25,6 @@ export type LocalTurnReceipt = {
   /** Worker claim in a host-validated envelope. */
   workerOutcome?: LocalTaskReport['outcome'];
 };
-
-export class LocalTurnFailure extends Error {
-  readonly source: LocalTurnReceipt['source'];
-  readonly policyDenials: number;
-  constructor(source: LocalTurnReceipt['source'], message: string, policyDenials = 0) {
-    super(message);
-    this.source = source;
-    this.policyDenials = policyDenials;
-  }
-}
 
 export function taskReportPrompt(runId: string, turn: number): string {
   return [

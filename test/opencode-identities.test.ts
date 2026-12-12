@@ -62,7 +62,8 @@ async function fixture(t: TestContext) {
   const anonymous = t.mock.fn(async (input: SandboxSession) => {
     assert.equal(input.identity, undefined);
     await input.onSession?.('ses_old');
-    return { thread: 'ses_old', answer: 'anonymous', models: probe.models, httpMcp: false, mcpReady: false, resumedVia: undefined };
+    return { thread: 'ses_old', answer: 'anonymous', models: probe.models, version: '2.5.1',
+      declared: { loadSession: true, resume: false, image: false, httpMcp: false, fork: false }, mcpReady: false, resumedVia: undefined };
   });
   const adapter = createOpenCodeAdapter(dir, anonymous, manager.turns);
   return { dir, command, reads, records, store, host, probe, manager, manage, create, request, anonymous, adapter };
@@ -214,10 +215,10 @@ test('verified CLI snapshot survives in-place writes, fresh launches reject a ne
   } finally { await snapshot.close(); }
   await assert.rejects(manage({ ...add, label: 'changed' }));
   assert.deepEqual(await manager.routingAccounts(), []);
-  await assert.rejects(adapter.executeTurn({ ...request, accountId }));
+  await assert.rejects(adapter.executeTurn({ ...request, runId: 'modified', accountId }));
   await unlink(command);
   await writeFile(command, executable, { mode: 0o700 });
-  await assert.rejects(adapter.executeTurn({ ...request, accountId }));
+  await assert.rejects(adapter.executeTurn({ ...request, runId: 'replacement', accountId }));
   probe.command = join(dir, 'alias');
   await symlink(command, probe.command);
   await assert.rejects(adapter.executeTurn({ ...request, command: probe.command, accountId }));
@@ -246,9 +247,14 @@ test('secret-bearing errors, stderr, invalid frames and split echoes cannot ente
   const { adapter, request, manage } = await fixture(t);
   const { accountId } = (await manage(add))[0]!;
   const events: unknown[] = [];
-  for (const prompt of ['error', 'stderr', 'malformed', 'leak'])
+  for (const [prompt, code] of Object.entries({ error: 'opencode_upstream', stderr: 'opencode_disconnected',
+    malformed: 'opencode_protocol', leak: 'opencode_protocol', limited: 'opencode_rate_limit' }))
     await assert.rejects(adapter.executeTurn({ ...request, accountId, runId: prompt, prompt, onEvent: e => events.push(e) }),
-      /^Error: OpenCode account unavailable or executable changed$/);
+      error => {
+        assert.equal((error as { code: string }).code, code);
+        assert.ok(!String(error).includes(marker));
+        return true;
+      });
   assert.ok(!JSON.stringify(events).includes(marker));
 });
 

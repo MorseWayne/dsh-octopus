@@ -68,6 +68,11 @@ export function installOctopusCommand(
           [
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
+            ...(s.id === 'opencode' && s.available ? [
+              'read-only text, explicit routes only',
+              s.manifest?.supportsNativeResume ? 'native resume advertised' : 'native resume unavailable',
+              s.verifiedMcpBridge ? 'HTTP tools/list verified, authorize each turn' : 'HTTP tools/list unverified',
+            ] : []),
             ...(s.accounts?.map(
               (a) => a.accountId + ' (' + (a.signedIn === undefined ? 'login unverified' : a.signedIn ? (a.quotaState ?? 'unknown quota') : 'signed out') + ')',
             ) ?? []),

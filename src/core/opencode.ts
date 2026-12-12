@@ -1,0 +1,101 @@
+import type { LocalAgentStatus } from './local-agents.ts';
+import { LocalTurnFailure } from './local-turn-failure.ts';
+
+export const OPEN_CODE_VERSION = '2.5.1';
+
+export function allowedOpenCodeModel(model: unknown): model is string {
+  return model === 'opencode/big-pickle' || model === 'opencode/deepseek-v4.1-flash-free';
+}
+
+/** Observations from initialize. None grants access to a tool or an account. */
+export interface OpenCodeDeclarations {
+  loadSession: boolean;
+  resume: boolean;
+  httpMcp: boolean;
+  image: boolean;
+  fork: boolean;
+}
+
+export function openCodeReady(status?: LocalAgentStatus) {
+  return status?.id === 'opencode' && status.enabled === true && status.available === true && status.version === OPEN_CODE_VERSION &&
+    !status.code && !status.coInstallConflict?.detected && status.models.some(m => allowedOpenCodeModel(m.id));
+}
+
+export function openCodeResumeMethod(caps?: OpenCodeDeclarations): 'load' | 'resume' | undefined {
+  return caps?.loadSession === true ? 'load' : caps?.resume === true ? 'resume' : undefined;
+}
+
+// Only these host-authored messages may cross the ACP / credential boundary.
+// Keep the code in text too for DSH surfaces that expose only an error message.
+const failures = {
+  opencode_missing: ['host', 'OpenCode executable unavailable. Check the saved command path and refresh detection.',
+    '找不到 OpenCode。请检查已保存的命令路径，再刷新检测。'],
+  opencode_sandbox: ['host', 'OpenCode sandbox unavailable. Check Linux x86-64, bwrap, socat, user namespaces and file permissions.',
+    'OpenCode 沙箱不可用。请检查 Linux x86-64、bwrap、socat、用户命名空间和文件权限。'],
+  opencode_handshake: ['host', 'OpenCode ACP requires version 2.5.1 and protocol 1. Check the executable and refresh detection.',
+    'OpenCode 握手失败。请核对 2.5.1 程序和 ACP 协议 1，再刷新检测。'],
+  opencode_model: ['host', 'OpenCode model unavailable or CLI did not confirm selection. Refresh detection and check the requested model.',
+    '模型不可用或 OpenCode 未确认选模。请刷新检测并核对所选模型。'],
+  opencode_account: ['host', 'OpenCode account unavailable or executable changed. Check the original account and saved CLI binding.',
+    'OpenCode 账号不可用或程序已更换。请检查原账号状态和程序绑定。'],
+  opencode_auth: ['upstream', 'OpenCode authentication failed. Check Zen access for the selected identity without sharing a key in chat.',
+    'OpenCode 认证失败。请检查当前身份的 Zen 访问资格，勿在聊天中粘贴密钥。'],
+  opencode_forbidden: ['upstream', 'OpenCode provider denied access. Check model permissions for this identity.',
+    '服务商拒绝访问。请检查当前身份能否使用此模型。'],
+  opencode_rate_limit: ['upstream', 'OpenCode rate limited (HTTP 429). Check quota and wait for the limit to reset before deciding whether to retry.',
+    'OpenCode 限流（HTTP 429）。请检查额度，等限制解除后再决定是否重试。'],
+  opencode_mcp_handshake: ['host', 'OpenCode HTTP MCP handshake failed or tools/list was not confirmed. Refresh detection and check Team sharing.',
+    'OpenCode HTTP MCP 握手或工具枚举未通过。请刷新检测并检查 Team 共享。'],
+  opencode_denied: ['host_policy', 'OpenCode permission denied. Check the read-only boundary and this turn’s authorization in the owning session.',
+    'OpenCode 权限被拒。请在原主会话核对只读边界和本轮授权。'],
+  opencode_tool: ['host_policy', 'OpenCode Team tool denied or failed. Check the selected queries and this turn’s grant in the owning session.',
+    'Team 查询被拒或失败。请在原主会话检查勾选项和本轮授权。'],
+  opencode_skill: ['host_policy', 'OpenCode skill authorization changed. Check visibility and request one-time host approval again.',
+    '技能授权已变化。请在原主会话核对技能可见性并重新申请单次确认。'],
+  opencode_cancelled: ['host_cancel', 'OpenCode turn cancelled by the host. Check this turn before starting any follow-up.',
+    '宿主已取消本轮。继续前请先检查本轮记录。'],
+  opencode_peer_cancelled: ['peer_cancel', 'OpenCode cancelled the prompt. Check this turn before continuing.',
+    'OpenCode 已取消提示请求。继续前请先检查本轮记录。'],
+  opencode_timeout: ['host', 'OpenCode timeout. Check the turn and timeout setting. Do not resubmit automatically.',
+    'OpenCode 超时。请检查本轮记录和超时设置，勿自动重发。'],
+  opencode_disconnected: ['upstream', 'OpenCode connection lost. Check this turn and the CLI process. Do not resubmit automatically.',
+    'OpenCode 连接中断。请检查本轮记录和 CLI 进程，勿自动重发。'],
+  opencode_workspace: ['host', 'OpenCode workspace missing, protected or mismatched. Restore the original project directory before continuing.',
+    '工作目录缺失、受保护或不匹配。请恢复原项目目录后再续聊。'],
+  opencode_resume: ['host', 'OpenCode did not advertise load or resume. Check the 2.5.1 executable and refresh detection.',
+    'OpenCode 未声明原生续聊能力。请核对 2.5.1 程序并刷新检测。'],
+  opencode_session_missing: ['host', 'Original OpenCode session unavailable. Restore the original run state or start a separate task explicitly.',
+    '原生会话不可用。请恢复原任务的会话数据，或明确新建任务。'],
+  opencode_session_mismatch: ['host', 'OpenCode session, owner or account mismatch. Check the original run, session and account.',
+    '原生会话、归属或账号不匹配。请核对原任务、主会话和账号。'],
+  opencode_busy: ['host', 'OpenCode session locked. Check the active turn and wait for it to finish.',
+    '会话已锁定。请检查正在运行的轮次，等待结束。'],
+  opencode_protocol: ['upstream', 'OpenCode ACP response rejected. Check the CLI version and this turn before continuing.',
+    'OpenCode ACP 响应无效。请核对程序版本并检查本轮记录。'],
+  opencode_incomplete: ['upstream', 'OpenCode returned no final answer. Inspect the turn before continuing.',
+    'OpenCode 未返回完整答复。请检查本轮记录再决定是否继续。'],
+  opencode_upstream: ['upstream', 'OpenCode request failed. Check provider status and this turn before continuing.',
+    'OpenCode 请求失败。请检查服务商状态和本轮记录。'],
+} as const;
+
+export type OpenCodeCode = keyof typeof failures;
+export function isOpenCodeCode(code: unknown): code is OpenCodeCode {
+  return typeof code === 'string' && Object.hasOwn(failures, code);
+}
+
+export function openCodeMessage(code: OpenCodeCode, zh = false) {
+  return `[${code}] ${failures[code][zh ? 2 : 1]}`;
+}
+
+export class OpenCodeFailure extends LocalTurnFailure {
+  readonly code: OpenCodeCode;
+  constructor(code: OpenCodeCode) {
+    const source = failures[code][0];
+    super(source, openCodeMessage(code), code === 'opencode_denied' ? 1 : 0);
+    this.code = code;
+  }
+}
+
+export function openCodeAbort(signal: AbortSignal) {
+  return new OpenCodeFailure(signal.reason?.name === 'TimeoutError' ? 'opencode_timeout' : 'opencode_cancelled');
+}

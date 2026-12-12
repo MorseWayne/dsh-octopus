@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Writable } from 'node:stream';
-import { allowedOpenCodeModel } from './acp.ts';
+import { allowedOpenCodeModel } from '../../../core/opencode.ts';
 import type { OpenCodeMcpGrant } from './mcp.ts';
 
 export interface ZenIdentity {

@@ -1173,9 +1173,10 @@ function localInputsFixture() {
     manifest: BUILTIN_AGENT_MANIFESTS[route.agent as 'codex' | 'opencode'],
     async probe(entry) {
       return {id:route.agent,label:route.agent,enabled:entry.enabled,available:true,command:'fixture',probedAt:1,
+        ...(route.agent === 'opencode' && {version:'2.5.1'}),
         models:[{id:route.model,label:route.model,efforts:[],imageInput:true}]};
     },
-    async executeTurn(req) { calls.push(req); return {response:'done',durationMs:1}; },
+    async executeTurn(req) { calls.push(req); return {response:'done',durationMs:1,threadId:'fixture-thread'}; },
   });
   const embedded = createEmbeddedAgyAdapter(engine as never);
   const registry = new AgentAdapterRegistry([adapter(codex), embedded, adapter(opencode)]);
@@ -1377,6 +1378,7 @@ it('smart dispatch previews only input flags and submits real paths once to the 
     const {runId, excluded} = localInputReceipt(result.value,expected);
     assert.doesNotMatch(JSON.stringify(result),/PRIVATE_PATH/);
     await t.waitFor(() => assert.ok(runtime.localAgents.tracker.turnResult(runId,1)));
+    assert.equal(runtime.localAgents.tracker.turnResult(runId,1)?.status,'completed');
     await h.idle(root);
     return excluded;
   };

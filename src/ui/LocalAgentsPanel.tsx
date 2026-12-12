@@ -1,3 +1,4 @@
+import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import * as React from 'react';
 import type { StatusSnapshot } from '../core/agy-types.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
@@ -702,7 +703,8 @@ export function LocalAgentsPanel({
           (summary.state === 'signed-out' || summary.state === 'identity-unknown');
         const accountsOpen = managing === id;
         const accountsId = instance + '-' + id + '-accounts';
-        const detailText = formatDetailMessage(summary, t);
+        const detailText = isOpenCodeCode(summary.code) ? openCodeMessage(summary.code, zh)
+          : formatDetailMessage(summary, t);
         const bindingText = formatAffectedBindingsText(summary, draft, locale, t);
         const sharedView = sharedToolsById.get(id) ?? deriveAgentSharedToolsStatus({
           id,
@@ -716,7 +718,7 @@ export function LocalAgentsPanel({
           ...(checkedAt !== undefined ? { checkedAt } : {}),
           statusesLoaded: statuses !== undefined,
         });
-        const capText = summary.manifest
+        const capText = id === 'opencode' && summary.state !== 'ready' ? '' : summary.manifest
           ? [
               summary.manifest.supportsStrictReadOnly && t('octopusStrictCapability'),
               summary.manifest.supportsWorktreeConfinement && executionLabel('worktree', t),
@@ -879,6 +881,9 @@ export function LocalAgentsPanel({
                     </button>
                   </>
                 )}
+                {id === 'opencode' && summary.state === 'ready' && <span>{zh
+                  ? '只读文本，须在派单或场景中点名。工具每轮单独授权。'
+                  : 'Read-only text. Name OpenCode in the task or scenario. Tools require a grant each turn.'}</span>}
                 {summary.modelCount === 0 && capText && <span>{capText}</span>}
               </div>
             )}

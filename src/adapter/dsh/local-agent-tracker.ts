@@ -1,3 +1,4 @@
+import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
@@ -356,7 +357,7 @@ export class LocalAgentRunTracker {
         const restartDetail = committed ? `Recovered ${committed.status} turn after restart`
           : cancelled ? 'Cancellation requested before DSH restart' : 'Interrupted by DSH restart';
         const receipt: LocalTurnReceipt | undefined = wasLive
-          ? committed ? committed.receipt : { source: cancelled ? 'host_cancel' : 'host_restart', delivery: 'missing',
+          ? committed ? committed.receipt : { ...(cancelled && item.agent === 'opencode' && { code: 'opencode_cancelled' }), source: cancelled ? 'host_cancel' : 'host_restart', delivery: 'missing',
             acceptance: item.requireTaskReport ? 'incomplete' : 'not_requested', sideEffects: 'unknown' }
           : item.receipt;
         if (wasLive) {
@@ -661,6 +662,10 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.durationMs;
     delete rec.snapshot.error;
+    if (rec.snapshot.agent === 'opencode') {
+      delete rec.snapshot.usage;
+      delete rec.snapshot.continuationMode;
+    }
     delete rec.snapshot.responsePreview;
     delete rec.response;
     rec.cancelling = false;
@@ -871,6 +876,7 @@ export class LocalAgentRunTracker {
     outcome: {
       phase: 'completed' | 'failed' | 'killed';
       source?: LocalTurnReceipt['source'];
+      code?: LocalTurnReceipt['code'];
       policyDenials?: number;
       phaseDetail?: string;
       durationMs?: number;
@@ -889,6 +895,10 @@ export class LocalAgentRunTracker {
     if (rec.cancelling && outcome.source !== 'host_cancel') {
       outcome = { phase: 'killed', source: 'host_cancel', error: 'Cancelled by owner' };
     }
+    if (rec.snapshot.agent === 'opencode' && outcome.source === 'host_cancel') {
+      const error = openCodeMessage('opencode_cancelled');
+      outcome = { phase: 'killed', source: 'host_cancel', code: 'opencode_cancelled', error, phaseDetail: error };
+    }
     delete rec.snapshot.cancelRequested;
     if (outcome.phase === 'completed') this.confirmTurnPrompt(runId, turn);
     const required = rec.snapshot.requireTaskReport === true;
@@ -898,6 +908,7 @@ export class LocalAgentRunTracker {
       : { receipt: { source: outcome.source ?? (outcome.phase === 'killed' ? 'host_cancel' : 'host'), delivery: 'missing',
         acceptance: required ? 'incomplete' : 'not_requested', sideEffects: 'unknown' } };
     if (taskReport) rec.snapshot.taskReport = taskReport;
+    if (outcome.code) receipt.code = outcome.code;
     if (outcome.policyDenials) receipt.policyDenials = outcome.policyDenials;
     rec.snapshot.receipt = receipt;
     rec.snapshot.phase = outcome.phase;
@@ -953,6 +964,7 @@ export class LocalAgentRunTracker {
         kind: 'status',
         at: now,
         title: outcome.phase === 'killed' ? 'Stopped' : 'Failed',
+        ...(receipt.code && { code: receipt.code }),
         detail: rec.snapshot.error,
         tone: outcome.phase === 'killed' ? 'warning' : 'error',
       });
@@ -1125,6 +1137,7 @@ export class LocalAgentRunTracker {
     const cancelThisTurn = rec.cancel;
     if (!cancelThisTurn) return 'already-finished';
     if (rec.cancelling) return 'requested';
+    if (rec.snapshot.agent === 'opencode') reason = 'Cancelled by owner';
     rec.cancelling = true;
     rec.snapshot.cancelRequested = true;
     this.schedulePersist(runId, true);

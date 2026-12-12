@@ -29,6 +29,7 @@ require('node:readline').createInterface({input:fs.createReadStream('',{fd:0})})
   switch(params.prompt[0].text) {
     case 'leak': chunk(key.slice(0, 3)); chunk(key.slice(3)); break;
     case 'stderr': fs.writeSync(2,key); process.exit(13);
+    case 'limited': return send({id,error:{message:key,data:{status:429,body:key}}});
     case 'error': return send({id,error:{message:key}});
     case 'malformed': return fs.writeSync(1,key+'\\n');
     case 'hang': chunk('ready'); return;

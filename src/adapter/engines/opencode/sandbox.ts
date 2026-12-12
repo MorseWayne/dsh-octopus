@@ -2,7 +2,8 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile, type FileHandle } from 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
-import { allowedOpenCodeModel, exchange, type OpenCodeTurn } from './acp.ts';
+import { exchange, type OpenCodeTurn } from './acp.ts';
+import { allowedOpenCodeModel, OpenCodeFailure } from '../../../core/opencode.ts';
 import { projectWorkspace } from './workspace.ts';
 import { pinOpenCodeCli, snapshotOpenCodeCli } from './pinned-cli.ts';
 import { deliverZenConfig, zenConfig, zenMount, zenTools, type ZenIdentity } from './zen.ts';
@@ -58,6 +59,10 @@ export async function sandboxSession(input: SandboxSession) {
     const config = join(temp, 'rules');
     await mkdir(workspace);
     await mkdir(config);
+    if (input.thread && input.dataDir) {
+      const saved = await lstat(join(input.dataDir, 'opencode.db')).catch(() => undefined);
+      if (!saved?.isFile() || !saved.size) throw new OpenCodeFailure('opencode_session_missing');
+    }
     if (identity) {
       database = await stageZenDatabase(input.dataDir!, input.thread !== undefined);
       await writeFile(join(config, 'opencode.json'), '', { mode: 0o400, flag: 'wx' });
@@ -70,7 +75,9 @@ export async function sandboxSession(input: SandboxSession) {
     ].join('\n\n') + '\n');
     await writeFile(join(temp, 'hosts'), '127.0.0.1 localhost\n');
     await writeFile(join(temp, 'passwd'), 'root:x:0:0:Octopus:/home/agent:/bin/sh\n');
-    if (input.workspace) await projectWorkspace(input.workspace, workspace, input.signal);
+    if (input.workspace) await projectWorkspace(input.workspace, workspace, input.signal).catch(() => {
+      throw new OpenCodeFailure('opencode_workspace');
+    });
 
     const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
       '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
@@ -101,7 +108,9 @@ export async function sandboxSession(input: SandboxSession) {
         '--setenv', 'NO_PROXY', 'localhost,127.0.0.1,::1', '--setenv', 'no_proxy', 'localhost,127.0.0.1,::1');
     }
     if (input.mcp) {
-      closeMcp = await input.mcp.openSocket(temp, input.signal);
+      closeMcp = await input.mcp.openSocket(temp, input.signal).catch(() => {
+        throw new OpenCodeFailure('opencode_mcp_handshake');
+      });
       args.push('--ro-bind', join(temp, 'mcp.sock'), '/mcp.sock');
       if (!identity) args.push('--setenv', 'OPENCODE_CONFIG_CONTENT',
         JSON.stringify({ permissions: [

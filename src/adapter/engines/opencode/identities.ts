@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { LocalAgentStatus } from '../../../core/local-agents.ts';
 import { OPENCODE_ACCOUNT_LIMIT as maxAccounts, OPENCODE_LABEL_LIMIT } from '../../../core/local-agent-accounts.ts';
-import { allowedOpenCodeModel } from './acp.ts';
+import { allowedOpenCodeModel, openCodeReady, OpenCodeFailure, openCodeAbort } from '../../../core/opencode.ts';
 import { bindOpenCodeCli, openCodeCliFingerprint } from './pinned-cli.ts';
 import { sandboxSession, type SandboxSession } from './sandbox.ts';
 import { validZenKey } from './zen.ts';
@@ -100,7 +100,7 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
   }));
   function command(model?: string) {
     const probe = host.currentProbe();
-    if (!probe?.enabled || !probe.available || probe.id !== 'opencode' || probe.version !== '2.5.1' || !probe.command ||
+    if (!openCodeReady(probe) || !probe?.command ||
         !probe.models.some(m => allowedOpenCodeModel(m.id) && (model === undefined || m.id === model))) throw unavailable();
     return probe.command;
   }
@@ -185,7 +185,7 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
           return row;
         };
         const account = await current();
-        return await sandboxSession({ ...input, signal, identity: {
+        const result = await sandboxSession({ ...input, signal, identity: {
           digest, binding: account.binding,
           async readKey() {
             // Called only after verification of the private executable snapshot.
@@ -197,10 +197,12 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
             return key;
           },
         } });
-      } catch {
-        // Neither credentials service exceptions nor CLI diagnostics are public data.
-        if (signal.aborted) throw new Error('OpenCode account turn cancelled');
-        throw unavailable();
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (signal.aborted) throw openCodeAbort(signal);
+        // Preserve only closed, host-authored codes across the credential boundary.
+        throw new OpenCodeFailure(error instanceof OpenCodeFailure ? error.code : 'opencode_account');
       } finally {
         running.delete(controller);
         if (!running.size) active.delete(accountId);

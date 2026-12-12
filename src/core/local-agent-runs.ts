@@ -424,6 +424,7 @@ export type LocalAgentTranscriptItem =
   | {
     id: string;
     kind: 'status';
+    code?: LocalTurnReceipt['code'];
     at: number;
     title: string;
     detail?: string;
@@ -541,7 +542,7 @@ export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boo
 
 export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
   if (isLocalAgentRunLive(snapshot.phase)) return false;
-  if (!snapshot.agent) return false;
+  if (!snapshot.agent || (snapshot.agent === 'opencode' && !snapshot.threadId)) return false;
   if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;
 }

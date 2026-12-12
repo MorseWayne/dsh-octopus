@@ -1,3 +1,4 @@
+import { openCodeMessage, openCodeReady, openCodeResumeMethod } from './opencode.ts';
 import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
   type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
@@ -67,6 +68,8 @@ export type LocalAgentRunEvidence = {
   agyAttemptTimings?: AgyAttemptTiming[];
   writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
   approvalPolicy: DelegatedApprovalPolicy;
+  /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
+  openCodeGrant?: { teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean };
   /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
   agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
   accountId?: string;
@@ -188,6 +191,7 @@ export function requiresMcpHandshake(manifest: AgentCapabilityManifest | undefin
 }
 
 export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undefined, status?: LocalAgentStatus): AgentCapabilityManifest['supportsMcpBridge'] {
+  if (manifest?.id === 'opencode' && (!openCodeReady(status) || !status?.declared?.httpMcp)) return [];
   if (requiresMcpHandshake(manifest)) {
     return status?.available && status.verifiedMcpBridge === 'http' ? ['http'] : [];
   }
@@ -225,6 +229,18 @@ export function executorInputRefusal(id: string, manifest: AgentCapabilityManife
 
 /** Expose verified transports on status.manifest for callers that read the legacy probe result. */
 export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
+  if (manifest.id === 'opencode') {
+    const available = openCodeReady(status);
+    const transports = effectiveMcpTransports(manifest, status);
+    const { verifiedMcpBridge, ...base } = status;
+    return { ...base, available,
+      ...(status.available && !available && status.enabled && !status.code && {
+        code: 'opencode_handshake', error: openCodeMessage('opencode_handshake'),
+      }),
+      ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
+      manifest: { ...manifest, supportsMcpBridge: transports,
+        supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
+  }
   return { ...status, manifest: requiresMcpHandshake(manifest)
     ? { ...manifest, supportsMcpBridge: effectiveMcpTransports(manifest, status) } : manifest };
 }
@@ -232,7 +248,8 @@ export function projectProbeStatus(manifest: AgentCapabilityManifest, status: Lo
 /** Requirements decidable without a live model or account catalog. */
 export function missingManifestCapability(manifest: AgentCapabilityManifest | undefined, constraints?: TaskConstraints, status?: LocalAgentStatus) {
   if (constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly) return 'strict read-only';
-  if (constraints?.requiresResume && !manifest?.supportsNativeResume) return 'native resume';
+  if (constraints?.requiresResume && (!manifest?.supportsNativeResume ||
+      (manifest.id === 'opencode' && (!openCodeReady(status) || !openCodeResumeMethod(status?.declared))))) return 'native resume';
   if (constraints?.requiresMcpBridge) {
     if (!effectiveMcpTransports(manifest, status).length) return 'an MCP bridge';
     const kind = hostMcpBridgeKind(status?.id ?? manifest?.id, manifest);
@@ -245,6 +262,8 @@ export function missingManifestCapability(manifest: AgentCapabilityManifest | un
 export function manifestRefusal(manifest: AgentCapabilityManifest | undefined, constraints: TaskConstraints | undefined, status: LocalAgentStatus) {
   const missing = missingManifestCapability(manifest, constraints, status);
   if (!missing) return;
+  if (manifest?.id === 'opencode' && missing === 'native resume') return openCodeMessage('opencode_resume');
+  if (manifest?.id === 'opencode' && missing === 'an MCP bridge') return openCodeMessage('opencode_mcp_handshake');
   if (missing === 'a compatible host tool bridge') return `${status.label} has no compatible host tool bridge.`;
   if (missing === 'an MCP bridge' && requiresMcpHandshake(manifest))
     return `Required ${status.label} HTTP MCP handshake failed or tools/list was not confirmed.`;

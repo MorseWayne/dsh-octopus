@@ -192,6 +192,8 @@ test('native DSH skill and approval → registered delegate → new/load ACP pro
   await dispatch({ ...resume, skillName: undefined });
   await dispatch(resume);
   assert.deepEqual(sessions, ['session/new', 'session/load', 'session/load']);
+  assert.deepEqual([1, 2, 3].map(turn =>
+    f.router.localAgents.tracker.turnResult(first.runId, turn)?.evidence?.openCodeGrant?.skillSent), [true, false, true]);
   assert.deepEqual(loads, [{ name }, { name }]);
   assert.equal(requests.length, 2);
   for (const request of requests) for (const token of [model, 'OpenCode Zen', name, 'history', '无法撤回', `${Buffer.byteLength(body)} 字节`]) assert.ok(request.includes(token));
@@ -254,7 +256,7 @@ test('skill export and required Team MCP are independent, including combined app
     return next();
   });
   f.hooks.reply = 'tool-echo';
-  await assert.rejects(f.dispatch({ ...mcp, resume_run_id: runId }), /response rejected/);
+  await assert.rejects(f.dispatch({ ...mcp, resume_run_id: runId }), /opencode_tool/);
   assert.equal(f.prompts.length, 3);
   assert.equal(calls, 0);
   assert.equal(f.net!.servers.size, 0);
@@ -414,7 +416,7 @@ test('ACP diagnostics and verbatim skill echoes cannot become tool results or re
   if (!f) return;
   for (const reply of ['error', 'echo']) {
     f.hooks.reply = reply;
-    await assert.rejects(f.dispatch(), /response rejected/);
+    await assert.rejects(f.dispatch(), reply === 'error' ? /opencode_upstream/ : /opencode_protocol/);
   }
   assert.equal(f.prompts.length, 2);
   await f.checkStorage();
@@ -424,7 +426,7 @@ test('a mismatched ACP confirmation consumes no text and never retries or skips 
   const f = await fixture(t);
   if (!f) return;
   f.hooks.confirmModel = false;
-  await assert.rejects(f.dispatch(), /response rejected/);
+  await assert.rejects(f.dispatch(), /opencode_model/);
   assert.equal(f.requests.length, 1);
   assert.equal(f.sessions.length, 1);
   assert.equal(f.prompts.length, 0);

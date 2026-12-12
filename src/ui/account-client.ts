@@ -1,3 +1,4 @@
+import { openCodeReady } from '../core/opencode.ts';
 import {
   CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, type AccountAction, type AccountList,
   type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
@@ -30,9 +31,7 @@ interface KeyAccess {
 
 export function canUseOpenCodeKeys({ list, savedEnabled, live, expiresAt, status }: KeyAccess, origin: string) {
   return savedEnabled && live && (expiresAt === undefined || expiresAt > Date.now()) &&
-    status?.enabled === true && status.id === 'opencode' && status.available === true &&
-    status.version === '2.5.1' && !!status.command && !status.coInstallConflict?.detected &&
-    status.models.some(m => m.id === 'opencode/big-pickle' || m.id === 'opencode/deepseek-v4.1-flash-free') &&
+    openCodeReady(status) && !!status?.command &&
     list?.canSubmitApiKey === true && trustedKeyOrigin(origin);
 }
 

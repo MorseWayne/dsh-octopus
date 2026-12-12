@@ -187,7 +187,7 @@ test('deriveExecutorDiagnostics distinguishes all health states, freshness, path
       label: 'OpenCode',
       enabled: true,
       available: true,
-      models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }],
+      version: '2.5.1', models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }],
       manifest: BUILTIN_AGENT_MANIFESTS.opencode,
       probedAt: 1000,
     },
@@ -416,7 +416,7 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   const zhReadyStatuses: LocalAgentStatus[] = [
     { ...statuses[0]!, available: true },
     { ...statuses[1]!, available: true, signedIn: true, models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }] },
-    { ...statuses[2]!, available: true, models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }] },
+    { ...statuses[2]!, available: true, version: '2.5.1', models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }] },
   ];
   const zhReadyAgy = makeAgySnapshot({
     accounts: [
@@ -710,6 +710,10 @@ test('LocalAgentStatusToolView shows failure reason for unavailable enabled exec
         error: 'AGY has no active account',
         models: [],
       },
+      {
+        id: 'opencode', label: 'OpenCode', enabled: true, available: false, models: [],
+        code: 'opencode_handshake', error: 'sk-synthetic-diagnostic',
+      },
     ],
   };
   const html = mod.render(React.createElement(LocalAgentStatusToolView, {
@@ -725,4 +729,23 @@ test('LocalAgentStatusToolView shows failure reason for unavailable enabled exec
   assert.match(html, /Not signed in/);
   assert.match(html, /Codex account status timed out before identity could be confirmed/);
   assert.match(html, /AGY has no active account/);
+  assert.match(html, /opencode_handshake.*2\.5\.1/);
+  assert.doesNotMatch(html, /sk-synthetic/);
+});
+
+test('the delegate card recognizes the DSH error envelope and renders the host diagnostic without raw error text', async () => {
+  const mod = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
+  const view = mod.exports.LocalAgentDelegateToolView as React.ComponentType<Record<string, unknown>>;
+  const failure = { runId: 'lar-123456789abc', turn: 2, status: 'failed', error: 'sk-synthetic-diagnostic',
+    receipt: { code: 'opencode_rate_limit', source: 'upstream', delivery: 'missing' } };
+  for (const locale of ['en', 'zh'] as const) {
+    const html = mod.render(React.createElement(view, {
+      phase: 'result', t: makeT(locale), useDisclosure: () => ({ expanded: true, toggle() {} }),
+      block: { isError: true, call: { argsRaw: '{"agent":"opencode"}' },
+        content: [{ type: 'text', text: 'Error: ' + JSON.stringify(failure) }] },
+    }));
+    assert.match(html, /opencode_rate_limit/);
+    assert.match(html, locale === 'zh' ? /检查额度/ : /Check quota/);
+    assert.doesNotMatch(html, /sk-synthetic/);
+  }
 });

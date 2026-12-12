@@ -702,6 +702,7 @@ function accountService() {
         manifest: BUILTIN_AGENT_MANIFESTS.agy },
       projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
         id: 'opencode', label: 'OpenCode', command: '/fixture/opencode', version: '2.5.1', enabled: true, available: true, verifiedMcpBridge: 'http',
+        declared: { loadSession: true, resume: true, httpMcp: true, image: true, fork: true },
         accounts: rows.opencode.filter(r => r.enabled).map(r => ({ ...r, explicitOnly: true })),
         models: [{ id: ocModel, label: 'Big Pickle', efforts: [] }], probedAt: now }),
     ] });
@@ -792,6 +793,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     return;
   }
   await selectTab('opencode');
+  check(/须在派单或场景中点名|Name OpenCode in the task or scenario/.test(renderedText(openCode())), 'Ready does not mean automatically selected');
   const oc = await manage(openCode());
   check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
   const narrow = scenario.includes('narrow') || scenario.includes('mobile');

@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, mkdir, readFile, writeFile, rm, open, readdir, link, symlink, chmod, stat } from 'node:fs/promises';
+import { mkdirSync, renameSync } from 'node:fs';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { localAgentRunsRoute, localAgentResumeRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -32,9 +36,9 @@ async function directory(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
-function controlled(mode = 'normal', pidFile = '') {
+function controlled(mode = 'normal', pidFile = '', trace = '') {
   return async (input: SandboxSession) => {
-    const { child, stop } = spawnOwnedProcess(process.execPath, [peer, mode, pidFile], '/', {}, { useDelegation: false });
+    const { child, stop } = spawnOwnedProcess(process.execPath, [peer, mode, pidFile, trace], '/', {}, { useDelegation: false });
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
     try { return await exchange(child, input.signal, input); }
     finally { stop(); await closed; }
@@ -158,7 +162,7 @@ test('timeout and cancellation terminate the ACP leader and its helper in their 
     const controller = new AbortController();
     const result = adapter.executeTurn({ ...request(dir), runId: String(timeout), signal: controller.signal,
       timeoutMs: timeout ? 900 : 8000, onEvent: e => { if (!timeout && e.kind === 'thinking') controller.abort(); } });
-    await assert.rejects(result, /abort|timeout/i);
+    await assert.rejects(result, { code: timeout ? 'opencode_timeout' : 'opencode_cancelled' });
     for (const pid of JSON.parse(await readFile(pidFile, 'utf8')) as number[]) {
       // Waiting for the direct child does not wait for its helper to finish exiting
       // after the same process-group signal. Still fail if either stays alive.
@@ -181,7 +185,7 @@ test('a responsive OpenCode peer receives protocol cancel before sandbox teardow
   const abort = new AbortController();
   const adapter = createOpenCodeAdapter(dir, controlled('ack-cancel', marker));
   await assert.rejects(adapter.executeTurn({ ...request(dir), signal: abort.signal,
-    onEvent: e => { if (e.kind === 'thinking') abort.abort(); } }), /abort/i);
+    onEvent: e => { if (e.kind === 'thinking') abort.abort(); } }), { code: 'opencode_cancelled' });
   assert.equal(await readFile(marker, 'utf8'), 'cancel-received');
 });
 
@@ -206,15 +210,18 @@ test('workspace projection excludes links, special files, project config and non
   assert.equal(await readFile(join(dest, 'src/file.ts'), 'utf8'), 'code');
 });
 
-test('registered DSH tools deliver an OpenCode background receipt, final result and owned resume', linuxOnly, async t => {
+async function registered(t: TestContext) {
   const h = await NativeHarness.create();
   t.after(() => h.close());
   await h.unloadRouter();
   const pids = join(h.directory, 'pending-pids');
-  const adapter = createOpenCodeAdapter(h.directory, input =>
-    controlled(input.prompt?.includes('wait-for-cancel') ? 'hang' : 'normal', pids)(input));
+  const trace = join(h.directory, 'requests');
+  const behavior = { probe: 'normal', turn: 'normal' };
+  const adapter = createOpenCodeAdapter(h.directory, input => input.prompt === undefined
+    ? controlled(behavior.probe)(input) : controlled(behavior.turn, pids, trace)(input));
   const cfg = createDefaultRoutingConfig();
   cfg.localAgents = createDefaultLocalAgentsConfig();
+  cfg.localAgents.timeoutSeconds = 30;
   cfg.localAgents.agents.opencode = { enabled: true, command: process.execPath };
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never);
   const registry = router.localAgents.discovery.adapterRegistry;
@@ -228,6 +235,11 @@ test('registered DSH tools deliver an OpenCode background receipt, final result 
   await router.start();
   t.after(() => router.stop());
   const root = await h.lead();
+  return { h, router, root, pids, behavior, trace, tracker: router.localAgents.tracker };
+}
+
+test('registered DSH tools deliver an OpenCode background receipt, final result and owned resume', linuxOnly, async t => {
+  const { h, router, root, pids, behavior } = await registered(t);
   const args = { agent: 'opencode', description: 'Inspect', category: 'code-review', prompt: 'Inspect', cwd: h.directory };
   const start = await h.tool<{ runId: string; turn: number; status: string }>(root, 'local_agent_delegate', args);
   assert.equal(start.status, 'background');
@@ -240,12 +252,15 @@ test('registered DSH tools deliver an OpenCode background receipt, final result 
   assert.equal(next.evidence.resumedVia, 'load');
   const denied = await router.localAgents.previewRoute({ agent: 'opencode', requiresMcpBridge: true });
   assert.equal(denied.ok, false);
+  behavior.turn = 'hang';
   const pending = await h.tool<{ runId: string; turn: number }>(root, 'local_agent_delegate', { ...args, prompt: 'wait-for-cancel' });
   for (let i = 0; i < 100 && !(await stat(pids).catch(() => null)); i++) await delay(40);
   assert.ok(await stat(pids));
   await h.tool(root, 'local_agent_cancel', { run_id: pending.runId, turn: pending.turn });
   for (let i = 0; i < 100 && !router.localAgents.tracker.turnResult(pending.runId, 1); i++) await delay(40);
   assert.equal(router.localAgents.tracker.turnResult(pending.runId, 1)?.status, 'killed');
+  assert.equal(router.localAgents.tracker.turnResult(pending.runId, 1)?.receipt?.code, 'opencode_cancelled');
+  assert.match(router.localAgents.tracker.get(pending.runId)?.phaseDetail ?? '', /opencode_cancelled/);
 });
 
 test('installed sandbox runs an offline isolation witness or fails closed before executing it', async t => {
@@ -307,4 +322,188 @@ while IFS= read -r line; do :; done
     assert.equal(answer.answer, 'isolated');
     assert.equal(await readFile(join(dir, 'README.md'), 'utf8'), 'projected\n');
   } finally { await workspace.close(); }
+});
+
+test('2.5.1 declarations, actual route admission and status tool agree, including a changed binary', linuxOnly, async t => {
+  const { h, router, root, behavior, tracker } = await registered(t);
+  const status = async () => (await h.tool<any>(root, 'local_agent_status', { refresh: true })).agents.find((s: any) => s.id === 'opencode');
+  const args = { category: 'scout', agent: 'opencode' };
+  const preview = (requiresResume = false) => router.localAgents.previewRoute({ ...args, requiresResume });
+  const initial = await status();
+  assert.equal(initial.version, '2.5.1');
+  assert.equal(initial.declared.image, true);
+  assert.equal(initial.declared.fork, true);
+  assert.equal(initial.manifest.supportsImageAttachments, false);
+  assert.equal(initial.manifest.routingParticipation, 'explicit');
+  assert.equal((await preview(true)).ok, true);
+  behavior.probe = 'no-resume';
+  assert.equal((await status()).manifest.supportsNativeResume, false);
+  assert.equal((await preview()).ok, true);
+  const refused = await preview(true);
+  assert.ok(!refused.ok && refused.error.includes('opencode_resume'));
+  behavior.probe = 'wrong-version';
+  const bad = await status();
+  assert.equal(bad.available, false);
+  assert.equal(bad.code, 'opencode_handshake');
+  assert.equal(bad.manifest.supportsNativeResume, false);
+  await assert.rejects(h.tool(root, 'local_agent_delegate', { ...args, prompt: 'inspect', description: 'offline' }), /opencode_handshake.*2\.5\.1/);
+  assert.equal(tracker.list().length, 0);
+});
+
+test('native DSH pipeline keeps one safe failure across foreground, background, repeated call, UI and persisted history', linuxOnly, async t => {
+  const { h, root, behavior, tracker, trace } = await registered(t);
+  const args = { agent: 'opencode', category: 'scout', prompt: 'inspect', description: 'offline' };
+  const execute = async (callId: string, background: boolean) => {
+    const batch = await h.ctx.tools.execute({ agent: root, signal: h.signals.signal, calls: [
+      { type: 'tool-call', name: 'local_agent_delegate', id: ToolCallId(callId), arguments: JSON.stringify({ ...args, run_in_background: background }) },
+    ] });
+    const result = batch.results[0]!.result;
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE-REPLAY/);
+    return result;
+  };
+  const cases = [
+    ['http-429', 'opencode_rate_limit', 'upstream'], ['http-401', 'opencode_auth', 'upstream'],
+    ['auth-required', 'opencode_auth', 'upstream'], ['auth-forbidden', 'opencode_forbidden', 'upstream'],
+    ['http-403', 'opencode_forbidden', 'upstream'], ['permission', 'opencode_denied', 'host_policy'],
+    ['disconnect', 'opencode_disconnected', 'upstream'], ['malformed', 'opencode_protocol', 'upstream'],
+    ['bad-stop', 'opencode_incomplete', 'upstream'], ['peer-cancel', 'opencode_peer_cancelled', 'peer_cancel'],
+    ['wrong-final', 'opencode_session_mismatch', 'host'],
+  ] as const;
+  for (const [mode, code, source] of cases) {
+    behavior.turn = mode;
+    const background = mode === 'http-429' || mode === 'peer-cancel';
+    const result = await execute(mode, background);
+    const { runId, turn } = tracker.admittedCall(String(root.id), mode)!;
+    if (background) {
+      assert.equal(result.isError, false);
+      await t.waitFor(() => assert.ok(tracker.turnResult(runId, turn)));
+    } else {
+      assert.ok(result.isError);
+      assert.equal(JSON.parse(result.error.message).receipt.code, code);
+    }
+    const stored = await h.tool<any>(root, 'local_agent_result', { run_id: runId, turn });
+    assert.equal(stored.status, source === 'peer_cancel' ? 'killed' : 'failed');
+    assert.equal(stored.receipt.code, code);
+    assert.equal(stored.receipt.source, source);
+    assert.equal(stored.receipt.delivery, 'missing');
+    assert.equal(stored.response, undefined);
+    assert.ok(stored.error.includes(code));
+    const snapshot = await (await localAgentRunsRoute(tracker).fetch(new Request('http://offline/runs?runId=' + runId))).json();
+    assert.equal(snapshot.run.receipt.code, code);
+    assert.equal(snapshot.run.transcript.at(-1).code, code);
+    assert.doesNotMatch(JSON.stringify([stored, snapshot]), /PRIVATE-REPLAY/);
+    if (background) {
+      const replay = await execute(mode, true);
+      assert.ok(!replay.isError);
+      assert.equal((replay.value as any).replayed, true);
+      assert.equal((replay.value as any).receipt.code, code);
+    }
+  }
+  tracker.flushToDisk();
+  const restored = new LocalAgentRunTracker({ storagePath: join(h.directory, 'local-agent-runs.json') });
+  const { runId, turn } = tracker.admittedCall(String(root.id), 'http-429')!;
+  assert.equal(restored.turnResult(runId, turn)?.receipt?.code, 'opencode_rate_limit');
+  assert.equal((await readFile(trace, 'utf8')).split('session/prompt').length - 1, cases.length);
+  const notices = JSON.stringify(root.session.snapshotEvents());
+  assert.match(notices, /opencode_rate_limit/);
+  assert.doesNotMatch(notices, /PRIVATE-REPLAY/);
+  for (const file of await readdir(h.directory, { recursive: true })) {
+    if (/\.jsonl?$/.test(file)) assert.doesNotMatch(await readFile(join(h.directory, file), 'utf8'), /PRIVATE-REPLAY/);
+  }
+});
+
+test('load replay stays out of follow-ups, native failure never opens a replacement or resends', linuxOnly, async t => {
+  const { h, root, behavior, tracker, trace, router } = await registered(t);
+  const delegate = (extra = {}) => h.tool<any>(root, 'local_agent_delegate', { agent: 'opencode', category: 'scout',
+    prompt: 'inspect', description: 'offline', run_in_background: false, ...extra });
+  await assert.rejects(delegate({ resume_run_id: ' ' }), /opencode_session_missing/);
+  const { runId } = await delegate();
+  const resume = { resume_run_id: runId };
+  behavior.turn = 'replay';
+  assert.equal((await delegate(resume)).response, 'current answer');
+  for (const [mode, code] of [['only-replay', 'opencode_incomplete'], ['missing', 'opencode_session_missing'],
+    ['other-session', 'opencode_session_mismatch'], ['other-directory', 'opencode_workspace']] as const) {
+    behavior.turn = mode;
+    await assert.rejects(delegate(resume), error => {
+      const terminal = JSON.parse((error as Error).message);
+      assert.equal(terminal.receipt.code, code);
+      assert.equal(terminal.response, undefined);
+      return true;
+    });
+    const current = tracker.get(runId, true)!;
+    assert.equal(current.threadId, 'ses_test');
+    assert.equal(current.responsePreview, undefined);
+    assert.equal(current.usage, undefined);
+    assert.doesNotMatch(JSON.stringify(current), /PRIVATE-REPLAY/);
+  }
+  assert.equal(tracker.turnResult(runId, 1)?.response, 'final');
+  assert.equal(tracker.turnResult(runId, 2)?.response, 'current answer');
+  const methods = (await readFile(trace, 'utf8')).trim().split('\n');
+  assert.equal(methods.filter(m => m === 'session/new').length, 1);
+  assert.equal(methods.filter(m => m === 'session/load').length, 5);
+  assert.equal(methods.filter(m => m === 'session/prompt').length, 3);
+  // No thread was bound before model confirmation. Neither UI nor tool may invoke cold recovery.
+  behavior.turn = 'mismatch';
+  const lost = await delegate({ run_in_background: true });
+  await t.waitFor(() => assert.ok(tracker.turnResult(lost.runId, 1)));
+  assert.equal(tracker.get(lost.runId)?.canResume, false);
+  const before = await readFile(trace, 'utf8');
+  const route = localAgentResumeRoute(router.localAgents.routeActions());
+  const response = await route.fetch(new Request('http://offline/resume', {
+    method: 'POST', body: JSON.stringify({ runId: lost.runId, prompt: 'continue' }),
+  }));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /opencode_session_missing/);
+  await assert.rejects(delegate({ resume_run_id: lost.runId }), /opencode_session_missing/);
+  assert.equal(await readFile(trace, 'utf8'), before);
+});
+
+test('replacement between binding and prompt stops submission, cancellation wins over late success and late RPC errors', linuxOnly, async t => {
+  const state = await directory(t);
+  const cwd = join(state, 'project');
+  await mkdir(cwd);
+  const trace = join(state, 'methods');
+  const adapter = (mode: string) => createOpenCodeAdapter(state, controlled(mode, '', trace));
+  const req = request(cwd);
+  const { threadId } = await adapter('normal').executeTurn(req);
+  const resume = { ...req, resumeThreadId: threadId };
+  for (const mode of ['late-success', 'late-error']) {
+    const controller = new AbortController();
+    await assert.rejects(adapter(mode).executeTurn({ ...resume, signal: controller.signal,
+      onEvent: e => { if (e.kind === 'thinking') controller.abort(new Error('PRIVATE-REPLAY')); } }),
+      { code: 'opencode_cancelled', source: 'host_cancel' });
+  }
+  await assert.rejects(adapter('normal').executeTurn({ ...resume, onEvent: e => {
+    if (e.threadId) { renameSync(cwd, cwd + '-old'); mkdirSync(cwd); }
+  } }), { code: 'opencode_workspace' });
+  const methods = (await readFile(trace, 'utf8')).trim().split('\n');
+  assert.equal(methods.filter(m => m === 'session/cancel').length, 2);
+  assert.equal(methods.filter(m => m === 'session/prompt').length, 3);
+});
+
+test('abort during the final skill check releases the lease and a late provider cannot write a prompt', { ...linuxOnly, timeout: 5000 }, async t => {
+  const dir = await directory(t);
+  const trace = join(dir, 'setup');
+  const adapter = createOpenCodeAdapter(dir, controlled('normal', '', trace));
+  const req = request(dir);
+  const first = await adapter.executeTurn(req);
+  const resume = { ...req, resumeThreadId: first.threadId! };
+  const controller = new AbortController();
+  const gate = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<void>();
+  const pending = adapter.executeTurn({ ...resume, signal: controller.signal, turnSkill: async (_model, _signal, submit) => {
+    waiting.resolve();
+    await gate.promise;
+    try { return await submit('PRIVATE-REPLAY'); }
+    finally { late.resolve(); }
+  } });
+  await Promise.race([waiting.promise, pending]);
+  controller.abort();
+  try {
+    await assert.rejects(pending, { code: 'opencode_cancelled' });
+    assert.equal((await adapter.executeTurn(resume)).response, 'final');
+  } finally { gate.resolve(); }
+  await late.promise;
+  assert.equal((await readFile(trace, 'utf8')).split('session/prompt').length - 1, 2);
 });

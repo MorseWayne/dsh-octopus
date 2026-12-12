@@ -259,10 +259,13 @@ test('no-prompt probe advertises HTTP only after successful separate sandbox enu
   peer.setBehavior('no-list');
   const partial = await adapter.probe(entry);
   assert.equal(partial.available, true);
+  assert.equal(partial.declared?.httpMcp, true);
+  assert.equal(partial.verifiedMcpBridge, undefined);
   assert.deepEqual(partial.manifest?.supportsMcpBridge, []);
   peer.setBehavior('no-http');
   const plain = await adapter.probe(entry);
   assert.equal(plain.available, true);
+  assert.equal(plain.declared?.httpMcp, false);
   assert.deepEqual(plain.manifest?.supportsMcpBridge, []);
   assert.equal(net.servers.size, 0);
   assert.equal(peer.sessions.length, 5);
@@ -307,7 +310,7 @@ test('registered delegate and native DSH guards on fresh and loaded OpenCode tur
       calls: [{ type: 'tool-call', name: 'local_agent_delegate', id, arguments: JSON.stringify({ ...args, ...extra }) }] });
     const result = batch.results.find(entry => entry.callId === id)!.result;
     if (result.isError) throw new Error(result.error.message);
-    return result.value as { runId: string; response: string; evidence: { resumedVia?: string } };
+    return result.value as { runId: string; response: string; evidence: { resumedVia?: string; openCodeGrant?: unknown } };
   }
   const delegateOnly = ToolStep.capture({ getAll: () => [host.ctx.tools.get('local_agent_delegate', owner)!] }, owner);
   await assert.rejects(dispatch({}, null), /original tool step/);
@@ -349,6 +352,10 @@ test('registered delegate and native DSH guards on fresh and loaded OpenCode tur
   assert.notEqual(executed[0].token, executed[1].token);
   const plain = await dispatch({ ...resume, constraints: {} });
   assert.equal(plain.response, 'text');
+  assert.deepEqual([first, next, plain].map(r => r.evidence.openCodeGrant), [
+    { teamQueries: ['team_task_list'], skillSent: false }, { teamQueries: ['team_task_get'], skillSent: false },
+    { teamQueries: [], skillSent: false },
+  ]);
   assert.deepEqual(peer.sessions.at(-1)?.tools, []);
   assert.equal(net.servers.size, 0);
 
@@ -372,6 +379,7 @@ test('registered delegate and native DSH guards on fresh and loaded OpenCode tur
   for (let i = 0; i < 100 && !router.localAgents.tracker.turnResult(receipt.value.runId, 1); i++) await delay(20);
   const terminal = router.localAgents.tracker.turnResult(receipt.value.runId, 1);
   assert.equal(terminal?.status, 'completed', JSON.stringify(terminal));
+  assert.deepEqual(terminal.evidence?.openCodeGrant, { teamQueries: ['team_task_get'], skillSent: false });
   assert.match(terminal.response, /fixture challenge/);
   assert.equal(peer.sessions.at(-1)?.method, 'session/new');
 

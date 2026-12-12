@@ -1,3 +1,4 @@
+import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
@@ -322,8 +323,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   const args = readBlockArgs(props);
   const rawResult = readResultText(props);
-  const data = parseJsonObject(rawResult);
   const isError = phase === 'result' && block.isError === true;
+  // DSH alpha.4 prefixes thrown tool messages in the text block.
+  const data = parseJsonObject(isError ? rawResult?.replace(/^Error: /, '') : rawResult);
 
   const description = typeof data?.description === 'string' && data.description.trim()
     ? data.description.trim()
@@ -386,7 +388,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
   const responseText = typeof data?.response === 'string' ? data.response : undefined;
   const promptText = typeof args.prompt === 'string' ? args.prompt : undefined;
 
-  const receipt = data?.receipt ?? liveRun?.receipt;
+  const receipt = data?.receipt ?? (isError ? undefined : liveRun?.receipt);
+  const code = (receipt as { code?: unknown } | undefined)?.code;
+  const diagnostic = isOpenCodeCode(code) ? openCodeMessage(code, t('language') === 'zh') : undefined;
   const settledPhase = status === 'failed' || status === 'killed' || status === 'completed' ? status : liveRun?.phase;
   const dotState = settledPhase === 'killed'
     ? 'warning'
@@ -394,9 +398,9 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
       ? 'error'
       : runDotState(settledPhase ?? (effectiveLive ? 'running' : 'completed'), receipt);
 
-  const summary = isError
+  const summary = diagnostic ?? (isError
     ? (typeof data?.error === 'string' ? data.error : rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
-    : description || (category ?? t('localAgentsPanelSectionTitle'));
+    : description || (category ?? t('localAgentsPanelSectionTitle')));
   const trailingMeta = [
     settledPhase === 'killed' ? phaseLabel(settledPhase, t) : receiptLabel(receipt, t),
     model ? `${model}${effort ? ` · ${effort}` : ''}` : '',
@@ -492,8 +496,8 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {turn !== undefined && <span><span className="dtr-tv-fact-k">{t('localAgentsFactTurn')}</span>#{turn}</span>}
           </div>
 
-          {isError ? (
-            <div className="dtr-tv-error">{rawResult ?? t('localAgentsPhaseFailed')}</div>
+          {isError || diagnostic ? (
+            <div className="dtr-tv-error">{diagnostic ?? rawResult ?? t('localAgentsPhaseFailed')}</div>
           ) : responseText ? (
             <div className="dtr-tv-body">
               <SimpleMarkdown text={responseText} onOpenFile={openFile} />
@@ -595,7 +599,8 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                   const available = agent.available === true;
                   const models = Array.isArray(agent.models) ? agent.models as Record<string, unknown>[] : [];
                   // Unknown CLI diagnostics may contain credentials. Render only known messages.
-                  const errText = agent.error === 'Codex account status timed out before identity could be confirmed'
+                  const errText = id === 'opencode' && isOpenCodeCode(agent.code) ? openCodeMessage(agent.code, t('language') === 'zh')
+                    : agent.error === 'Codex account status timed out before identity could be confirmed'
                     || agent.error === 'AGY has no active account' ? agent.error
                     : agent.error ? t('localAgentsDetailProbeError') : '';
                   const state = !enabled
