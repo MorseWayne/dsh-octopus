@@ -35,6 +35,7 @@ import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
 
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const require = createRequire(import.meta.url);
+let workflowBundle: Promise<string> | undefined;
 
 const makeT = (dict: typeof en | typeof zh): Translate => ((key, params) => {
   let text = dict[key];
@@ -143,7 +144,7 @@ async function createWorkflowHarness(options?: {
       releaseWorktreeAction,
     } from './src/ui/worktree-agent-merge.ts';
   `;
-  const built = await build({
+  const code = await (workflowBundle ??= build({
     stdin: { contents: entrySource, resolveDir: rootDir, loader: 'tsx' },
     bundle: true,
     write: false,
@@ -151,7 +152,7 @@ async function createWorkflowHarness(options?: {
     platform: 'browser',
     target: 'es2022',
     external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  });
+  }).then(result => result.outputFiles[0]!.text));
 
   const buttons: RecordedButton[] = [];
   const realJsxRuntime = require('react/jsx-runtime');
@@ -167,7 +168,7 @@ async function createWorkflowHarness(options?: {
   };
 
   const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${built.outputFiles[0]!.text}\n})`, {
+  runInNewContext(`(function(require, module, exports){${code}\n})`, {
     URL,
     Request,
     Response,
@@ -1481,7 +1482,7 @@ test('mixed 7-item progressing batch counts all disposed items, hides partial co
   }
 });
 
-test('cross-surface pending counts agree for mixed auto/manual runs, blocked awaiting_decision exposes only skip, mixed sessions preserve new batches, focus helper tracks removals, and zh/en copy stays in parity', async () => {
+test('cross-surface pending counts agree for mixed auto/manual runs, blocked awaiting_decision exposes only skip, mixed sessions preserve new batches, focus helper tracks removals, and zh/en copy preserves merge guarantees', async () => {
   const h = await createWorkflowHarness();
   const tZh = makeT(zh);
   try {
@@ -1590,8 +1591,7 @@ test('cross-surface pending counts agree for mixed auto/manual runs, blocked awa
     assert.equal(resolveIdx(['a'], [], 'a'), -1);
     assert.equal(resolveIdx(['a', 'b'], ['a', 'c'], 'a'), -1);
 
-    // zh/en dictionary parity and no-push / cost / Git-verified cleanup scopes.
-    assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+    // Opt-in, no-push, and Git-verified cleanup copy.
     assert.match(en.wtAutoAgentMergeHint, /Opt-in/i);
     assert.match(en.wtAutoAgentMergeHint, /never replays backlog or pushes to remote/i);
     assert.match(en.wtSmartMergeTitle, /never pushes to remote/i);

@@ -34,6 +34,7 @@ import {
 const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
 const rootDir = resolve(uiDir, '..', '..');
 const require = createRequire(import.meta.url);
+const uiBundles = new Map<string, Promise<string>>();
 
 function walkSourceFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -47,16 +48,21 @@ function walkSourceFiles(dir: string): string[] {
 }
 
 async function loadUiModule(relPath: string): Promise<Record<string, any>> {
-  const result = await build({
-    entryPoints: [join(rootDir, relPath)],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'browser',
-    target: 'es2022',
-    external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  });
-  const code = result.outputFiles[0]!.text;
+  const entry = join(rootDir, relPath);
+  let bundle = uiBundles.get(entry);
+  if (!bundle) {
+    bundle = build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'browser',
+      target: 'es2022',
+      external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
+    }).then(result => result.outputFiles[0]!.text);
+    uiBundles.set(entry, bundle);
+  }
+  const code = await bundle;
   const mod = { exports: {} as Record<string, any> };
   runInNewContext(`(function(require, module, exports){${code}\n})`, { URL, console, setTimeout, clearTimeout })(
     require,

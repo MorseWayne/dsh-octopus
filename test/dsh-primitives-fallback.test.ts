@@ -8,12 +8,31 @@ import { build } from 'esbuild';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-test('primitives render their fallbacks when the host module is unavailable', async () => {
+const primitivesBundles = new Map<string, Promise<string>>();
+
+function loadPrimitivesBundle(): Promise<string> {
   const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
-  const bundle = await build({ entryPoints: [join(uiDir, 'dsh-primitives.tsx')], bundle: true, write: false, format: 'cjs', platform: 'browser', external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives/client'] });
+  const entry = join(uiDir, 'dsh-primitives.tsx');
+  let bundle = primitivesBundles.get(entry);
+  if (!bundle) {
+    bundle = build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'browser',
+      external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives/client'],
+    }).then(result => result.outputFiles[0]!.text);
+    primitivesBundles.set(entry, bundle);
+  }
+  return bundle;
+}
+
+test('primitives render their fallbacks when the host module is unavailable', async () => {
+  const code = await loadPrimitivesBundle();
   const mod = { exports: {} as Record<string, any> };
   const require = createRequire(import.meta.url);
-  runInNewContext(`(function(require,module,exports){${bundle.outputFiles[0]!.text}\n})`, { console, setTimeout, clearTimeout })(require, mod, mod.exports);
+  runInNewContext(`(function(require,module,exports){${code}\n})`, { console, setTimeout, clearTimeout })(require, mod, mod.exports);
   const markup = renderToStaticMarkup(React.createElement(mod.exports.DisclosureRow, { icon: null, title: 'Details', open: true, expandable: true, onToggle() {}, children: 'body' }));
   assert.match(markup, /Details/);
   assert.match(markup, /body/);
@@ -22,8 +41,7 @@ test('primitives render their fallbacks when the host module is unavailable', as
 });
 
 test('fallback lightbox focuses, traps Tab, dismisses Escape, and restores focus', async () => {
-  const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
-  const bundle = await build({ entryPoints: [join(uiDir, 'dsh-primitives.tsx')], bundle: true, write: false, format: 'cjs', platform: 'browser', external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives/client'] });
+  const code = await loadPrimitivesBundle();
   let focus = '';
   class Element { focus() { focus = 'previous'; } }
   const previous = new Element();
@@ -35,7 +53,7 @@ test('fallback lightbox focuses, traps Tab, dismisses Escape, and restores focus
   const jsx = { jsx: (type: unknown, props: unknown) => ({ type, props }), jsxs: (type: unknown, props: unknown) => ({ type, props }) };
   const mod = { exports: {} as Record<string, any> };
   const loader = (name: string) => { if (name === 'react') return react; if (name === 'react/jsx-runtime') return jsx; throw new Error('missing'); };
-  runInNewContext(`(function(require,module,exports){${bundle.outputFiles[0]!.text}\n})`, { document: doc, HTMLElement: Element, console })(loader, mod, mod.exports);
+  runInNewContext(`(function(require,module,exports){${code}\n})`, { document: doc, HTMLElement: Element, console })(loader, mod, mod.exports);
   let closed = 0;
   mod.exports.ImageLightbox({ src: 'x', alt: 'x', labels: { dialog: 'Preview', close: 'Close' }, onClose: () => { closed++; } });
   const cleanup = effect!();

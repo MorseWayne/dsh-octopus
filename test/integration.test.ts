@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { NativeHarness, customCategory, explicitTarget, route, safeRouting, text } from './helpers.ts';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import { buildForkSeed, SessionId } from '@deepseek-ai/dsh-session';
@@ -225,15 +225,24 @@ describe('V3 category routing through native DSH', { concurrency: false, timeout
     assert.deepEqual((await h.status(other)).executions, []);
   });
 
-  for (const category of ['deep-low', 'deep-high', 'unspecified-low', 'unspecified-high', 'unknown', '__proto__', '']) {
-    it(`rejects invalid/retired category ${JSON.stringify(category)} before admission`, async (t) => {
-      const h = await NativeHarness.create(); t.after(() => h.close());
-      const lead = await h.lead();
-      await assert.rejects(h.delegate(lead, category));
-      assert.equal(h.created.length, 1); assert.equal(h.adapter.requests.length, 0);
-      assert.deepEqual((await h.status(lead)).executions, []);
+  describe('invalid category admission', { concurrency: false }, () => {
+    let h: NativeHarness;
+    let lead: Agent;
+
+    before(async () => {
+      h = await NativeHarness.create();
+      lead = await h.lead();
     });
-  }
+    after(() => h?.close());
+
+    for (const category of ['deep-low', 'deep-high', 'unspecified-low', 'unspecified-high', 'unknown', '__proto__', '']) {
+      it(`rejects invalid/retired category ${JSON.stringify(category)} before admission`, async () => {
+        await assert.rejects(h.delegate(lead, category));
+        assert.equal(h.created.length, 1); assert.equal(h.adapter.requests.length, 0);
+        assert.deepEqual((await h.status(lead)).executions, []);
+      });
+    }
+  });
 
   for (const provider of ['spawn', 'fork'] as const) {
     it(`does not rewrite ordinary ${provider}, Lead, names or keyword-looking prompts`, async (t) => {

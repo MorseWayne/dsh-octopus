@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import * as React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import type { AccountHealthSnapshot, StatusSnapshot } from '../src/core/agy-types.ts';
+import type { AccountHealthSnapshot } from '../src/core/agy-types.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
 import {
   collectAffectedBindings,
@@ -15,28 +11,10 @@ import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/co
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import type { AgyEntryTarget, AgyUnsavedGuard } from '../src/ui/agy/index.ts';
 import { routingConfigToDraft, type RoutingDraft } from '../src/ui/routing-editor.ts';
-import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
 import { customCategory, explicitTarget } from './helpers.ts';
+import { createNativeUiLoader, makeAgySnapshot, makeT } from './native-ui-helpers.ts';
 
-const req = createRequire(import.meta.url);
-const jsx = req('react/jsx-runtime') as {
-  jsx: (type: unknown, props: Record<string, unknown>, key?: unknown) => React.ReactElement;
-  jsxs: (type: unknown, props: Record<string, unknown>, key?: unknown) => React.ReactElement;
-};
-const repoRoot = new URL('..', import.meta.url);
-
-function makeT(locale: 'en' | 'zh'): Translate {
-  const dict = locale === 'zh' ? zh : en;
-  return (key, params) => {
-    let text: string = dict[key];
-    if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        text = text.replaceAll(`{${k}}`, String(v));
-      }
-    }
-    return text;
-  };
-}
+const loadNativeUiModule = createNativeUiLoader();
 
 function makeDraft(overrides: Partial<RoutingDraft> = {}): RoutingDraft {
   const base = routingConfigToDraft(createDefaultRoutingConfig());
@@ -72,118 +50,6 @@ function makeAgyAccount(overrides: Partial<AccountHealthSnapshot> = {}): Account
     authMethod: 'oauth-personal',
     authStatus: 'logged_in',
     ...overrides,
-  };
-}
-
-function makeAgySnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
-  return {
-    providerId: 'antigravity-acp',
-    enabled: true,
-    connected: false,
-    agentName: null,
-    agentVersion: null,
-    tierName: null,
-    activeSessions: 0,
-    sessions: [],
-    mcpBridgeActive: false,
-    usageTotals: {
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedReadTokens: 0,
-      cachedWriteTokens: 0,
-      reasoningTokens: 0,
-    },
-    accounts: [],
-    models: [],
-    reviewProviders: [],
-    config: {
-      agyBin: '',
-      workspaceRoot: '',
-      defaultModel: '',
-      defaultEffort: '',
-      mcpBridge: true,
-      sessionIdleTtlMs: 1_800_000,
-      requestTimeoutMs: 600_000,
-      geoFenceMode: 'block',
-    },
-    environment: {
-      platform: 'linux',
-      agyFound: true,
-      agyBinPath: '/usr/local/bin/agy',
-      agyVersion: '0.4.2',
-      manualInstallCommand: 'npm i -g agy',
-      installTask: {
-        state: 'idle',
-        action: 'install',
-        message: '',
-        logs: [],
-        startedAt: 0,
-        manualCommand: 'npm i -g agy',
-      },
-    },
-    lastError: null,
-    updatedAt: 1000,
-    ...overrides,
-  };
-}
-
-interface CapturedControl {
-  tag: unknown;
-  props: Record<string, unknown>;
-}
-
-async function loadNativeUiModule(relPath: string): Promise<{
-  exports: Record<string, unknown>;
-  controls: CapturedControl[];
-  render: (element: React.ReactElement) => string;
-}> {
-  const entry = fileURLToPath(new URL(relPath, repoRoot));
-  const bundled = await build({
-    entryPoints: [entry],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'node',
-    external: ['react', 'react-dom', 'react-dom/server', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
-    define: { 'import.meta.url': JSON.stringify(entry) },
-  });
-  const code = bundled.outputFiles[0]!.text;
-  const controls: CapturedControl[] = [];
-
-  const wrappedReact = {
-    ...React,
-    createElement(tag: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
-      const nextProps: Record<string, unknown> = props ? { ...props } : {};
-      if (nextProps.children === undefined && children.length > 0) {
-        nextProps.children = children.length === 1 ? children[0] : children;
-      }
-      controls.push({ tag, props: nextProps });
-      return (React.createElement as (...args: unknown[]) => React.ReactElement)(tag, props, ...children);
-    },
-  };
-
-  const wrapJsx = (orig: typeof jsx.jsx) => (type: unknown, props: Record<string, unknown>, key?: unknown) => {
-    controls.push({ tag: type, props });
-    return orig(type, props, key);
-  };
-
-  const customReq = (id: string) => {
-    if (id === 'react') return wrappedReact;
-    if (id === 'react/jsx-runtime') return { ...jsx, jsx: wrapJsx(jsx.jsx), jsxs: wrapJsx(jsx.jsxs) };
-    return req(id);
-  };
-
-  const mod = { exports: {} as Record<string, unknown> };
-  const fn = new Function('require', 'module', 'exports', code);
-  fn(customReq, mod, mod.exports);
-
-  return {
-    exports: mod.exports,
-    controls,
-    render(element: React.ReactElement): string {
-      controls.length = 0;
-      return renderToStaticMarkup(element);
-    },
   };
 }
 
