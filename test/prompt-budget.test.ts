@@ -65,36 +65,44 @@ function fullFixture(multi = false, chinese = false) {
 }
 
 // Preserve the routing budgets; the approved root wait lines cost 316 / 183 UTF-8 bytes including the newline.
-for (const [label, multi, chinese, routeBytes, reminderRouteBytes] of [
-  ['single', false, false, 3800, 2250], ['eight tuples', true, false, 4100, 2570],
-  ['eight tuples + Chinese', true, true, 7300, 3200],
-] as const) {
-  test(`measures UTF-8 prompt budgets: ${label}`, t => {
-    const maxSystemBytes = routeBytes + 316, maxReminderBytes = reminderRouteBytes + 183;
-    const config = fullFixture(multi, chinese);
-    const guide = buildNativeSubagentGuidance(config, context);
-    const reminder = buildNativeSubagentReminder(config, context);
-    const systemBytes = Buffer.byteLength(guide, 'utf8'), reminderBytes = Buffer.byteLength(reminder, 'utf8');
-    t.diagnostic(`${label}: system ${guide.length} chars / ${systemBytes} bytes; step-1 ${reminder.length} chars / ${reminderBytes} bytes`);
-    assert.ok(systemBytes <= maxSystemBytes, `${systemBytes} > ${maxSystemBytes} bytes`);
-    assert.ok(reminderBytes <= maxReminderBytes, `${reminderBytes} > ${maxReminderBytes} bytes`);
-    assert.equal(reminder.split('\n').filter(row => row.startsWith('(')).length, multi ? 8 : 1);
-    // Don't rely on identical descriptions to fit. Change one same-width character in each field.
-    for (const [i, entry] of config.custom.entries()) {
-      const mark = String.fromCodePoint((chinese ? 0x4e00 : 0x41) + i);
-      entry.purpose = mark + entry.purpose.slice(1);
-      entry.avoid = mark + entry.avoid!.slice(1);
+test('measures UTF-8 prompt budgets', t => {
+  const failures: Error[] = [];
+  for (const [label, multi, chinese, routeBytes, reminderRouteBytes] of [
+    ['single', false, false, 3800, 2250], ['eight tuples', true, false, 4100, 2570],
+    ['eight tuples + Chinese', true, true, 7300, 3200],
+  ] as const) {
+    try {
+      const maxSystemBytes = routeBytes + 316, maxReminderBytes = reminderRouteBytes + 183;
+      const config = fullFixture(multi, chinese);
+      const guide = buildNativeSubagentGuidance(config, context);
+      const reminder = buildNativeSubagentReminder(config, context);
+      const systemBytes = Buffer.byteLength(guide, 'utf8'), reminderBytes = Buffer.byteLength(reminder, 'utf8');
+      t.diagnostic(`${label}: system ${guide.length} chars / ${systemBytes} bytes; step-1 ${reminder.length} chars / ${reminderBytes} bytes`);
+      assert.ok(systemBytes <= maxSystemBytes, `${systemBytes} > ${maxSystemBytes} bytes`);
+      assert.ok(reminderBytes <= maxReminderBytes, `${reminderBytes} > ${maxReminderBytes} bytes`);
+      assert.equal(reminder.split('\n').filter(row => row.startsWith('(')).length, multi ? 8 : 1);
+      // Don't rely on identical descriptions to fit. Change one same-width character in each field.
+      for (const [i, entry] of config.custom.entries()) {
+        const mark = String.fromCodePoint((chinese ? 0x4e00 : 0x41) + i);
+        entry.purpose = mark + entry.purpose.slice(1);
+        entry.avoid = mark + entry.avoid!.slice(1);
+      }
+      const distinctGuide = buildNativeSubagentGuidance(config, context), distinctReminder = buildNativeSubagentReminder(config, context);
+      assert.ok(Buffer.byteLength(distinctGuide) <= maxSystemBytes);
+      assert.ok(Buffer.byteLength(distinctReminder) <= maxReminderBytes);
+      config.behavior.delegationMode = 'specialist-first';
+      assert.ok(Buffer.byteLength(buildNativeSubagentGuidance(config, context)) <= maxSystemBytes);
+      assert.ok(Buffer.byteLength(buildNativeSubagentReminder(config, context)) <= maxReminderBytes);
+      assert.deepEqual(metadataRows(distinctGuide), config.custom.map(({ id, purpose, avoid }) => [id, purpose, avoid]));
+      for (const entry of config.custom) assert.ok(distinctReminder.includes(`${entry.id}: ${JSON.stringify(entry.purpose.slice(0, 39) + '…')}`));
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      failures.push(new Error(`${JSON.stringify(label)}: ${detail}`, { cause }));
     }
-    const distinctGuide = buildNativeSubagentGuidance(config, context), distinctReminder = buildNativeSubagentReminder(config, context);
-    assert.ok(Buffer.byteLength(distinctGuide) <= maxSystemBytes);
-    assert.ok(Buffer.byteLength(distinctReminder) <= maxReminderBytes);
-    config.behavior.delegationMode = 'specialist-first';
-    assert.ok(Buffer.byteLength(buildNativeSubagentGuidance(config, context)) <= maxSystemBytes);
-    assert.ok(Buffer.byteLength(buildNativeSubagentReminder(config, context)) <= maxReminderBytes);
-    assert.deepEqual(metadataRows(distinctGuide), config.custom.map(({ id, purpose, avoid }) => [id, purpose, avoid]));
-    for (const entry of config.custom) assert.ok(distinctReminder.includes(`${entry.id}: ${JSON.stringify(entry.purpose.slice(0, 39) + '…')}`));
-  });
-}
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} budget scenarios failed`);
+});
 
 test('keeps 13 built-ins + 8 custom categories within budget while retaining all IDs and metadata', t => {
   const config = fullFixture();

@@ -41,8 +41,22 @@ test('soft expiry serves a copy immediately, shares one refresh, and blocks afte
   assert.equal(calls.length, 2);
 });
 
-for (const scenario of ['strict', 'explicit check', 'force', 'hard expiry', 'proxy change'] as const) {
-  test(scenario + ' waits for a new probe', async () => {
+async function runCases<T extends string>(cases: readonly T[], fn: (item: T) => Promise<void>) {
+  const failures: Error[] = [];
+  for (const item of cases) {
+    try {
+      await fn(item);
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      failures.push(new Error(`${JSON.stringify(item)}: ${detail}`, { cause }));
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} cases failed`);
+}
+
+test('waits for a new probe for strict, explicit check, force, hard expiry, and proxy change', async () => {
+  await runCases(['strict', 'explicit check', 'force', 'hard expiry', 'proxy change'] as const, async (scenario) => {
     const { guard, calls, advanceTo, refresh } = fixture();
     await guard.assertAllowed(request);
     advanceTo(scenario === 'hard expiry' ? 1_800_000 : 300_000);
@@ -59,10 +73,10 @@ for (const scenario of ['strict', 'explicit check', 'force', 'hard expiry', 'pro
     if (scenario === 'explicit check' || scenario === 'force') assert.equal((await check)?.status, 'unsupported');
     else await assert.rejects(check, EgressBlockedError);
   });
-}
+});
 
-for (const status of ['unsupported', 'unknown', 'error'] as const) {
-  test(status + ' cannot use stale allowance', async () => {
+test('unsupported, unknown, and error cannot use stale allowance', async () => {
+  await runCases(['unsupported', 'unknown', 'error'] as const, async (status) => {
     const { guard, calls, advanceTo, refresh } = fixture({ ...supported, status });
     await guard.check('a', {});
     advanceTo(60_000);
@@ -71,7 +85,7 @@ for (const status of ['unsupported', 'unknown', 'error'] as const) {
     assert.equal((await check)?.status, 'supported');
     assert.equal(calls.length, 2);
   });
-}
+});
 
 test('a configured shorter hard TTL keeps the entry fresh through its soft TTL', async () => {
   const { guard, calls, advanceTo, refresh } = fixture(supported, { supportedTtlMs: 10, supportedStaleTtlMs: 5 });
