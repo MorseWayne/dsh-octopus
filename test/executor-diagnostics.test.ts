@@ -476,17 +476,47 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   }));
 
   assert.equal(changes.length, 0, 'Rendering LocalAgentsPanel must never auto-mutate config');
+  assert.match(enHtml, /role="tablist"/);
+  const tabHtml = (html: string, id: string) => {
+    const match = html.match(new RegExp(`<button[^>]*data-agent-tab="${id}"[^>]*>`));
+    assert.ok(match, `Tab button "${id}" must render`);
+    return match[0];
+  };
+  assert.match(tabHtml(enHtml, 'codex'), /aria-selected="true"/);
+  assert.match(tabHtml(enHtml, 'agy'), /aria-selected="false"/);
+  assert.match(tabHtml(enHtml, 'opencode'), /aria-selected="false"/);
+  assert.match(tabHtml(enHtml, 'shared'), /aria-selected="false"/);
+  assert.match(enHtml, /Codex — Identity unknown/);
+  assert.match(enHtml, /AGY — No account/);
+  assert.match(enHtml, /OpenCode — Isolation blocked/);
+  assert.match(enHtml, /Shared tools — 2 core groups/);
   assert.match(enHtml, /class="dtr-local-list"/);
   assert.match(enHtml, /data-agent-id="codex"[^>]*data-agent-state="identity-unknown"/);
+  assert.doesNotMatch(enHtml, /data-agent-id="opencode"|data-agent-id="agy"/);
   assert.match(enHtml, /Identity unknown/);
   assert.match(enHtml, /Account: identity unconfirmed/);
   assert.doesNotMatch(enHtml, /Signed in/);
   assert.match(enHtml, /Impacts .*Exception: Audit Spec/);
-  assert.match(enHtml, /Accountless \(strict read-only sandbox\)/);
-  assert.match(enHtml, /isolation cannot be relaxed/);
-  assert.match(enHtml, /Unused legacy override `\/stale\/legacy\/agy`/);
   assert.match(enHtml, /class="dtr-local-path-readonly"/);
   assert.doesNotMatch(enHtml, /aria-label="AGY command path"|Antigravity command path/);
+
+  const enAgyHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('en'),
+    locale: 'en',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't1-agy',
+    view: 'agents',
+    initialToolTab: 'agy',
+    agyStatus: agySnapshot,
+    statusSnapshot: { agents: statuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
+    onChange: (next: unknown) => changes.push(next),
+  }));
+  assert.match(enAgyHtml, /data-agent-id="agy"/);
+  assert.doesNotMatch(enAgyHtml, /data-agent-id="codex"|data-agent-id="opencode"/);
+  assert.match(enAgyHtml, /Unused legacy override `\/stale\/legacy\/agy`/);
 
   const addAgyBtn = mod.controls.find(c => c.tag === 'button' && c.props.children === 'Add AGY account');
   assert.ok(addAgyBtn, 'AGY add-account button must exist');
@@ -500,7 +530,40 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   const cleaned = changes[0] as { agents: Record<string, { command?: string }> };
   assert.equal(cleaned.agents.agy?.command, undefined, 'Clicking removal must clear legacy override');
 
-  const zhHtml = mod.render(React.createElement(LocalAgentsPanel, {
+  const enOpenCodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('en'),
+    locale: 'en',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't1-oc',
+    view: 'agents',
+    initialToolTab: 'opencode',
+    agyStatus: agySnapshot,
+    statusSnapshot: { agents: statuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onChange: () => {},
+  }));
+  assert.match(enOpenCodeHtml, /data-agent-id="opencode"/);
+  assert.match(enOpenCodeHtml, /Accountless \(strict read-only sandbox\)/);
+  assert.match(enOpenCodeHtml, /isolation cannot be relaxed/);
+
+  const zhReadyStatuses: LocalAgentStatus[] = [
+    { ...statuses[0]!, available: true },
+    { ...statuses[1]!, available: true, signedIn: true, models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }] },
+    { ...statuses[2]!, available: true, models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }] },
+  ];
+  const zhReadyAgy = makeAgySnapshot({
+    accounts: [
+      makeAgyAccount({
+        id: 'p1',
+        label: 'Main',
+        isPreferred: true,
+        isEffectiveActive: true,
+      }),
+    ],
+    models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
+  });
+  const zhCodexHtml = mod.render(React.createElement(LocalAgentsPanel, {
     t: makeT('zh'),
     locale: 'zh',
     draft,
@@ -508,34 +571,46 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     disabled: false,
     instance: 't2',
     view: 'agents',
-    agyStatus: makeAgySnapshot({
-      accounts: [
-        makeAgyAccount({
-          id: 'p1',
-          label: 'Main',
-          isPreferred: true,
-          isEffectiveActive: true,
-        }),
-      ],
-      models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
-    }),
-    statusSnapshot: {
-      agents: [
-        { ...statuses[0]!, available: true },
-        { ...statuses[1]!, available: true, signedIn: true, models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }] },
-        { ...statuses[2]!, available: true, models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }] },
-      ],
-      checkedAt: Date.now(),
-      expiresAt: Date.now() + 60_000,
-      fresh: true,
-      busy: false,
-    },
+    initialToolTab: 'codex',
+    agyStatus: zhReadyAgy,
+    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
     onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
     onChange: () => {},
   }));
-  assert.match(zhHtml, /账号：自定义提供方/);
-  assert.match(zhHtml, /账号：1\/1 个可用/);
-  assert.match(zhHtml, /内置免登录（仅严格只读沙箱）/);
+  assert.match(zhCodexHtml, /账号：自定义提供方/);
+  assert.match(zhCodexHtml, /AGY — 1\/1 可用/);
+  assert.match(zhCodexHtml, /OpenCode — 已就绪/);
+
+  const zhAgyHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('zh'),
+    locale: 'zh',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't2-agy',
+    view: 'agents',
+    initialToolTab: 'agy',
+    agyStatus: zhReadyAgy,
+    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
+    onChange: () => {},
+  }));
+  assert.match(zhAgyHtml, /账号：1\/1 个可用/);
+
+  const zhOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('zh'),
+    locale: 'zh',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't2-oc',
+    view: 'agents',
+    initialToolTab: 'opencode',
+    agyStatus: zhReadyAgy,
+    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onChange: () => {},
+  }));
+  assert.match(zhOpencodeHtml, /内置免登录（仅严格只读沙箱）/);
 });
 
 test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy wire entry targets and guard contract natively', async () => {
@@ -554,7 +629,30 @@ test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy
     config: { ...makeAgySnapshot().config, agyBin: '/custom/bin/agy' },
   });
 
-  // 1. SettingsView native SSR across sessions / accounts / config panels
+  // 1. SettingsView renders account-first without inner horizontal tabs and keeps secondary panels in disclosures
+  const accountsHtml = agyMod.render(React.createElement(SettingsView, {
+    status: snapshot,
+    stream: 'live',
+    failed: false,
+    applyStatus: () => {},
+    initialPanel: 'accounts',
+    embedded: true,
+    locale: 'zh',
+  }));
+  assert.doesNotMatch(accountsHtml, /agy-acp-tabs/);
+  assert.doesNotMatch(accountsHtml, /前往添加账号/);
+  assert.match(accountsHtml, /class="agy-acp-status-strip"/);
+  assert.match(accountsHtml, /\+ 添加个人号/);
+  assert.ok(
+    accountsHtml.indexOf('+ 添加个人号') < accountsHtml.indexOf('class="agy-acp-sections"'),
+    'Accounts controls must render above secondary disclosures',
+  );
+  assert.doesNotMatch(accountsHtml, /多账号用量看板/);
+  assert.match(accountsHtml, /data-agy-section="sessions"[^>]*><button[^>]*aria-expanded="false"/);
+  assert.match(accountsHtml, /data-agy-section="routing"[^>]*><button[^>]*aria-expanded="false"/);
+  assert.match(accountsHtml, /data-agy-section="env"[^>]*><button[^>]*aria-expanded="false"/);
+  assert.match(accountsHtml, /data-agy-section="config"[^>]*><button[^>]*aria-expanded="false"/);
+
   const sessionsHtml = agyMod.render(React.createElement(SettingsView, {
     status: snapshot,
     stream: 'live',
@@ -563,19 +661,8 @@ test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy
     initialPanel: 'sessions',
     locale: 'zh',
   }));
-  assert.match(sessionsHtml, /尚未添加账号/);
-  assert.match(sessionsHtml, /前往添加账号/);
-
-  const accountsHtml = agyMod.render(React.createElement(SettingsView, {
-    status: snapshot,
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
-    initialPanel: 'accounts',
-    locale: 'zh',
-  }));
-  assert.match(accountsHtml, /aria-pressed="true"[^>]*>账号与配额/);
-  assert.match(accountsHtml, /\+ 添加个人号/);
+  assert.match(sessionsHtml, /data-agy-section="sessions"[^>]*><button[^>]*aria-expanded="true"/);
+  assert.match(sessionsHtml, /多账号用量看板/);
 
   const configHtml = agyMod.render(React.createElement(SettingsView, {
     status: snapshot,
@@ -585,8 +672,25 @@ test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy
     initialPanel: 'config',
     locale: 'zh',
   }));
-  assert.match(configHtml, /aria-pressed="true"[^>]*>桥接配置/);
+  assert.match(configHtml, /data-agy-section="config"[^>]*><button[^>]*aria-expanded="true"/);
   assert.match(configHtml, /agy 可执行文件路径/);
+
+  const alertEnvSettingsHtml = agyMod.render(React.createElement(SettingsView, {
+    status: makeAgySnapshot({
+      accounts: [],
+      environment: { ...snapshot.environment!, agyFound: false, agyBinPath: null },
+    }),
+    stream: 'live',
+    failed: false,
+    applyStatus: () => {},
+    embedded: true,
+    locale: 'zh',
+  }));
+  assert.ok(
+    alertEnvSettingsHtml.indexOf('一键安装 agy') < alertEnvSettingsHtml.indexOf('+ 添加个人号'),
+    'Abnormal AGY environment must alert above accounts',
+  );
+  assert.doesNotMatch(alertEnvSettingsHtml, /data-agy-section="env"/);
 
   // 2. EnvSetupBanner expands on missing agy and routes manually configured binary to ConfigPanel
   let openedConfig = 0;
@@ -609,6 +713,17 @@ test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy
   }));
   assert.match(readyEnvHtml, /本地环境已就绪/);
   assert.match(readyEnvHtml, /环境与升级/);
+
+  const embeddedEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
+    environment: snapshot.environment,
+    agentVersion: '0.4.2',
+    applyStatus: () => {},
+    embeddedInDisclosure: true,
+  }));
+  assert.match(embeddedEnvHtml, /agy-acp-env-card--embedded/);
+  assert.match(embeddedEnvHtml, /一键环境检查/);
+  assert.match(embeddedEnvHtml, /一键升级 agy/);
+  assert.doesNotMatch(embeddedEnvHtml, />收起<\/button>/);
 
   // 3. AccountsPanel disables adding personal account when agy executable is missing
   const disabledAccHtml = accMod.render(React.createElement(AccountsPanel, {

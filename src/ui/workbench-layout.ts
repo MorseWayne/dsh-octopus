@@ -16,6 +16,7 @@ export const STORAGE_DIFF_MODE = 'dsh-octopus:diff-mode';
 export const STORAGE_DIFF_WRAP = 'dsh-octopus:diff-wrap';
 export const STORAGE_DIFF_HIDE_GENERATED = 'dsh-octopus:diff-hide-generated';
 export const STORAGE_DIFF_TREE_WIDTH = 'dsh-octopus:diff-tree-width';
+export const STORAGE_AGENTS_TOOL_TAB = 'dsh-octopus:agents-tool-tab';
 
 export function clampWidth(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -163,6 +164,27 @@ export function writeStoredDiffMode(mode: 'split' | 'unified'): void {
   if (!storage) return;
   try {
     storage.setItem(STORAGE_DIFF_MODE, mode);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function readStoredAgentsToolTab(validIds: readonly string[], fallback: string): string {
+  const storage = getStorage();
+  if (!storage) return fallback;
+  try {
+    const raw = storage.getItem(STORAGE_AGENTS_TOOL_TAB);
+    return raw && validIds.includes(raw) ? raw : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeStoredAgentsToolTab(tabId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_AGENTS_TOOL_TAB, tabId);
   } catch {
     // Ignore storage errors.
   }

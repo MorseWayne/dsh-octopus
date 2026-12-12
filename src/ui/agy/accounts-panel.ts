@@ -73,6 +73,7 @@ export interface AccountsPanelProps {
   activeLogin?: LoginSessionSnapshot | null | undefined
   applyStatus: (next: StatusSnapshot) => void
   focusRequest?: AccountsFocusRequest | undefined
+  omitSecondaryPanels?: boolean | undefined
 }
 
 export interface ManualEnterpriseLoginPanelProps {
@@ -228,6 +229,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   serverPlatform,
   applyStatus,
   focusRequest,
+  omitSecondaryPanels = false,
 }: AccountsPanelProps): React.ReactNode {
   // A stale enterprise SSE snapshot from an older host must not resurrect the web wizard.
   const activeLogin = reportedLogin?.authMethod === 'oauth-business' ? null : reportedLogin
@@ -1359,7 +1361,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
         h(
           'p',
           { className: 'agy-acp-caption', style: { margin: '3px 0 0' } },
-          '支持添加个人 Google 账号与企业号（Google Cloud 项目 / Gemini Enterprise 订阅），均使用独立隔离目录；个人号打开面板自动刷新配额，企业号由对应 GCP 项目管理配额。',
+          '个人号与企业号均独立隔离；个人号打开面板自动刷新配额，企业号由对应 GCP 项目管理配额。',
         ),
       ),
       h(
@@ -1540,11 +1542,16 @@ export const AccountsPanel = React.memo(function AccountsPanel({
           '尚未添加账号。请从上方添加个人号或企业号，或在宿主配置中指定账号。插件不会自动使用终端的登录账号。',
         ),
   )
+  if (omitSecondaryPanels) {
+    return accountListCard
+  }
+
   const usageCard = h(AccountUsagePanel, { key: 'usage', accounts, accountUsage, applyStatus })
   return h(
     React.Fragment,
     null,
-    ...(accounts.length ? [usageCard, accountListCard] : [accountListCard, usageCard]),
+    accountListCard,
+    usageCard,
     h(ModelRoutingPanel, {
       accounts,
       models,

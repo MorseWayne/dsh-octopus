@@ -14,9 +14,11 @@ import {
 import { sessionAccountLabel } from './account-display.ts'
 import { canNavigateToSharedTools, openSharedToolsSettings } from '../octopus-navigation.ts'
 import { AccountsPanel } from './accounts-panel.ts'
+import { AccountUsagePanel } from './account-usage-panel.ts'
 import { ConfigFieldset, ConfigPanel, type ConfigPanelActions, type Operation } from './config-panel.ts'
 import { EnvSetupBanner } from './env-setup-banner.ts'
 import { AgyAcpToolRow, type AgyToolViewSlotProps, type PrimitivesModule } from './mirror-tool-view.ts'
+import { ModelRoutingPanel } from './model-routing-panel.ts'
 import { postJson, resetSessions, type SessionResetTarget } from './panel-actions.ts'
 import { accountAttention } from './runtime-display.ts'
 import { SessionsPanel } from './sessions-panel.ts'
@@ -180,12 +182,18 @@ export function leaveAgy(guard: AgyUnsavedGuard | null | undefined, proceed: () 
   else proceed()
 }
 
-/** Embedded accounts and runtime settings console. */
-export function AgyAcpSettingsSection(props?: {
-  locale?: 'en' | 'zh'
+export interface AgyAcpSettingsSectionProps {
+  locale?: 'en' | 'zh' | undefined
+  embedded?: boolean | undefined
   onOpenDelegationSharedTools?: (() => void) | undefined
   guardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined
-}): React.ReactNode {
+  pendingTarget?: { seq: number; target: AgyEntryTarget } | undefined
+  onTargetHandled?: ((seq: number) => void) | undefined
+  onDirtyChange?: ((dirty: boolean) => void) | undefined
+}
+
+/** Embedded accounts and runtime settings console. */
+export function AgyAcpSettingsSection(props?: AgyAcpSettingsSectionProps): React.ReactNode {
   const customJump = props?.onOpenDelegationSharedTools
   const handleOpenDelegationSharedTools = React.useCallback(() => {
     if (customJump) customJump()
@@ -194,13 +202,64 @@ export function AgyAcpSettingsSection(props?: {
   return h(SettingsView, {
     ...useAgyAcpStatus(),
     initialPanel: 'accounts',
+    embedded: Boolean(props?.embedded),
     locale: resolveAgyLocale(props?.locale),
     onOpenDelegationSharedTools: handleOpenDelegationSharedTools,
     ...(props?.guardRef ? { guardRef: props.guardRef } : {}),
+    ...(props?.pendingTarget ? { pendingTarget: props.pendingTarget } : {}),
+    ...(props?.onTargetHandled ? { onTargetHandled: props.onTargetHandled } : {}),
+    ...(props?.onDirtyChange ? { onDirtyChange: props.onDirtyChange } : {}),
   })
 }
 
 type Panel = 'sessions' | 'accounts' | 'config'
+
+function renderDisclosure(opts: {
+  id: string
+  title: string
+  meta?: string | undefined
+  open: boolean
+  onToggle: () => void
+  dirty?: boolean | undefined
+  alert?: boolean | undefined
+  children?: React.ReactNode
+}): React.ReactNode {
+  return h(
+    'section',
+    {
+      className: 'agy-acp-collapsible',
+      'data-agy-section': opts.id,
+      'aria-label': opts.title,
+    },
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'agy-acp-collapse-trigger',
+        'aria-expanded': opts.open,
+        onClick: opts.onToggle,
+      },
+      h(
+        'span',
+        { className: 'agy-acp-collapse-head-copy' },
+        h('span', { className: 'agy-acp-collapse-title' }, opts.title),
+        opts.meta
+          ? h(
+              'span',
+              {
+                className: 'agy-acp-collapse-meta',
+                ...(opts.alert ? { 'data-alert': 'true' } : {}),
+                ...(opts.dirty ? { 'data-dirty': 'true' } : {}),
+              },
+              opts.meta,
+            )
+          : null,
+      ),
+      h('span', { className: 'agy-acp-chevron', 'aria-hidden': true }, opts.open ? '▾' : '▸'),
+    ),
+    opts.children,
+  )
+}
 
 function renderConnectionPill(
   status: StatusSnapshot,
@@ -237,17 +296,25 @@ export function SettingsView({
   stream,
   failed,
   applyStatus,
-  initialPanel = 'sessions',
+  initialPanel = 'accounts',
   inModal = false,
+  embedded = false,
   locale,
   onOpenDelegationSharedTools,
   guardRef,
+  pendingTarget,
+  onTargetHandled,
+  onDirtyChange: onParentDirtyChange,
 }: StatusView & {
   initialPanel?: Panel
   inModal?: boolean
+  embedded?: boolean
   locale?: 'en' | 'zh' | undefined
   onOpenDelegationSharedTools?: (() => void) | undefined
   guardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined
+  pendingTarget?: { seq: number; target: AgyEntryTarget } | undefined
+  onTargetHandled?: ((seq: number) => void) | undefined
+  onDirtyChange?: ((dirty: boolean) => void) | undefined
 }): React.ReactNode {
   const activeLocale = resolveAgyLocale(locale)
   const isEn = activeLocale === 'en'
@@ -255,7 +322,12 @@ export function SettingsView({
     ensureAgyAcpStyles()
   }, [])
 
-  const [panel, setPanel] = React.useState(initialPanel)
+  const [sessionsOpen, setSessionsOpen] = React.useState(initialPanel === 'sessions')
+  const [accountsOpen, setAccountsOpen] = React.useState(initialPanel === 'accounts')
+  const [routingOpen, setRoutingOpen] = React.useState(false)
+  const [routingVisited, setRoutingVisited] = React.useState(false)
+  const [envOpen, setEnvOpen] = React.useState(false)
+  const [bridgeOpen, setBridgeOpen] = React.useState(initialPanel === 'config')
   const [operation, setOperation] = React.useState(null as Operation)
   const [sessionMsg, setSessionMsg] = React.useState('')
   const [modelMsg, setModelMsg] = React.useState('')
@@ -265,7 +337,13 @@ export function SettingsView({
   const onDirtyChange = React.useCallback((dirty: boolean, validationError: string) => {
     setConfigState(prev => prev.dirty === dirty && prev.validationError === validationError ? prev : { dirty, validationError })
   }, [])
-  const currentDirty = panel === 'config' && configState.dirty
+  const currentDirty = bridgeOpen && configState.dirty
+  React.useEffect(() => {
+    onParentDirtyChange?.(currentDirty)
+  }, [onParentDirtyChange, currentDirty])
+  React.useEffect(() => () => {
+    onParentDirtyChange?.(false)
+  }, [onParentDirtyChange])
   const [pendingLeave, setPendingLeave] = React.useState<{
     proceed: () => void; origin: HTMLElement | null; error?: string
   } | null>(null)
@@ -277,6 +355,7 @@ export function SettingsView({
   const [focusAgyBinSeq, setFocusAgyBinSeq] = React.useState(0)
   const focusSeqRef = React.useRef(0)
   const pendingTargetRef = React.useRef<AgyEntryTarget | null>(null)
+  const lastHandledTargetSeqRef = React.useRef(0)
 
   React.useLayoutEffect(() => {
     if (!busy) setBusyBlocked(false)
@@ -284,7 +363,9 @@ export function SettingsView({
   }, [busy, currentDirty])
 
   React.useLayoutEffect(() => {
-    if (pendingLeave) guardBannerRef.current?.focus()
+    if (!pendingLeave) return
+    guardBannerRef.current?.scrollIntoView?.({ block: 'nearest' })
+    guardBannerRef.current?.focus()
   }, [pendingLeave])
 
   const requestLeave = React.useCallback((proceed: () => void) => {
@@ -323,18 +404,25 @@ export function SettingsView({
       return
     }
     if (target.section === 'env') {
+      setEnvOpen(true)
       triggerTargetFocus(target)
       return
     }
-    if (panel === target.section) {
+    if (target.section === 'accounts') {
+      setAccountsOpen(true)
       triggerTargetFocus(target)
       return
     }
-    requestLeave(() => {
-      setPanel(target.section)
-      triggerTargetFocus(target)
-    })
-  }, [busy, status, panel, requestLeave, triggerTargetFocus])
+    setBridgeOpen(true)
+    triggerTargetFocus(target)
+  }, [busy, status, triggerTargetFocus])
+
+  React.useEffect(() => {
+    if (!pendingTarget || pendingTarget.seq === lastHandledTargetSeqRef.current) return
+    lastHandledTargetSeqRef.current = pendingTarget.seq
+    openTarget(pendingTarget.target)
+    onTargetHandled?.(pendingTarget.seq)
+  }, [pendingTarget, openTarget, onTargetHandled])
 
   React.useEffect(() => {
     if (!status || !pendingTargetRef.current) return
@@ -403,24 +491,53 @@ export function SettingsView({
     [applyStatus],
   )
 
-  const compatibilityNote = h('p', { className: 'agy-acp-muted' },
-    '原生 Windows 支持尚不完整，建议在 Linux 上运行 DSH。使用 Windows 电脑通过浏览器或 SSH 连接 Linux 服务器不受影响。')
   if (!status) {
-    return h(React.Fragment, null, compatibilityNote,
-      h('p', { role: 'status', className: 'agy-acp-muted' },
-        stream === 'offline' || failed ? '暂时无法读取 ACP 状态，等待连接恢复。' : '正在读取 ACP 状态…'))
+    return h('p', { role: 'status', className: 'agy-acp-muted' },
+      stream === 'offline' || failed ? '暂时无法读取 ACP 状态，等待连接恢复。' : '正在读取 ACP 状态…')
   }
 
   const notice = snapshotNotice({ status, stream })
   const sessions = status.sessions
   const accounts = status.accounts
   const canRefreshModels = accounts.some(account => account.enabled)
-  const attentionCount = accounts.filter(a => accountAttention(a, status.updatedAt, status.config?.geoFenceMode)).length
+  const env = status.environment
+  const isWinServer = status.serverPlatform === 'win32' || env?.platform === 'win32'
+  const compatibilityNote = isWinServer
+    ? h('div', { className: 'agy-acp-notice agy-acp-notice--warn' },
+        isEn
+          ? 'Native Windows support is incomplete; running DSH on Linux is recommended (accessing Linux over browser or SSH from Windows is unaffected).'
+          : '原生 Windows 支持尚不完整，建议在 Linux 上运行 DSH。使用 Windows 电脑通过浏览器或 SSH 连接 Linux 服务器不受影响。')
+    : null
+  const envAbnormal = Boolean(
+    env && (!env.agyFound || env.installTask?.state === 'running' || env.installTask?.state === 'failed' || (env.lastCheck && !env.lastCheck.ok)),
+  )
+  const preferredAccount = status.preferredAccountId
+    ? accounts.find(a => a.id === status.preferredAccountId)
+    : undefined
+  const totalSessionTokens = status.usageTotals
+    ? status.usageTotals.inputTokens
+      + status.usageTotals.cachedReadTokens
+      + status.usageTotals.cachedWriteTokens
+      + status.usageTotals.outputTokens
+    : 0
+  const sessionsMeta = isEn
+    ? `${sessions.length} active${totalSessionTokens ? ` · ${formatTokens(totalSessionTokens)} tok` : ''}${status.mcpBridge?.lastError ? ' · bridge alert' : ''}`
+    : `${sessions.length} 活跃${totalSessionTokens ? ` · ${formatTokens(totalSessionTokens)} tok` : ''}${status.mcpBridge?.lastError ? ' · 桥接告警' : ''}`
+  const routingMeta = isEn
+    ? `${stableModels.length} models${preferredAccount ? ` · preferred ${preferredAccount.label}` : ''}`
+    : `${stableModels.length} 个模型${preferredAccount ? ` · 首选 ${preferredAccount.label}` : ''}`
+  const envMeta = env?.agyVersion || status.agentVersion || (isEn ? 'CLI ready' : 'CLI 已就绪')
+  const bridgeMeta = stableConfig
+    ? `${currentDirty ? (isEn ? 'Unsaved · ' : '未保存 · ') : ''}${stableConfig.defaultModel || (isEn ? 'Default model' : '默认模型')}${stableConfig.agyBin ? (isEn ? ' · Custom CLI' : ' · 自定义 CLI') : ''}`
+    : undefined
 
   return h(
     'div',
-    { className: 'agy-acp-root', style: { padding: inModal ? '0' : '6px 4px', color: theme.textPrimary } },
-    !inModal
+    {
+      className: embedded ? 'agy-acp-root agy-acp-root--embedded' : 'agy-acp-root',
+      style: embedded ? { color: theme.textPrimary } : { padding: inModal ? '0' : '6px 4px', color: theme.textPrimary },
+    },
+    !inModal && !embedded
       ? h(
           'div',
           { className: 'agy-acp-header' },
@@ -432,26 +549,29 @@ export function SettingsView({
           ),
           renderConnectionPill(status, stream, notice),
         )
-      : null,
+      : !inModal && embedded
+        ? h(
+            'div',
+            { className: 'agy-acp-status-strip' },
+            renderConnectionPill(status, stream, notice),
+            h('span', { className: 'agy-acp-caption' }, `${isEn ? 'Snapshot' : '快照'} ${formatTime(status.updatedAt)}`),
+          )
+        : null,
     compatibilityNote,
 
     notice
       ? h('div', { role: 'status', className: 'agy-acp-notice agy-acp-notice--warn' }, notice)
       : null,
 
-    h(EnvSetupBanner, {
-      environment: status.environment,
-      agentVersion: status.agentVersion,
-      applyStatus,
-      onOpenConfig: () => openTarget({ section: 'config', focus: 'agy-bin' }),
-      onOpenAccounts: () => openTarget({ section: 'accounts', focus: 'accounts' }),
-      focusRequest: envFocusRequest,
-    }),
-
-    !notice && status.enabled && !accounts.length && panel !== 'accounts'
-      ? h('div', { className: 'agy-acp-notice', role: 'status' },
-          h('span', null, '尚未添加账号。添加账号后才能使用 Antigravity 模型。'),
-          h('button', { type: 'button', className: 'agy-acp-btn agy-acp-btn--sm', onClick: () => requestLeave(() => setPanel('accounts')) }, '前往添加账号'))
+    envAbnormal
+      ? h(EnvSetupBanner, {
+          environment: env,
+          agentVersion: status.agentVersion,
+          applyStatus,
+          onOpenConfig: () => openTarget({ section: 'config', focus: 'agy-bin' }),
+          onOpenAccounts: () => openTarget({ section: 'accounts', focus: 'accounts' }),
+          focusRequest: envFocusRequest,
+        })
       : null,
 
     // Diagnostic error banner (from Phase 2 sanitized lastError)
@@ -524,86 +644,158 @@ export function SettingsView({
         ))
       : null,
 
-    // Segmented console navigation tabs
+    // The chat-header console opens on sessions, without triggering account refreshes.
+    inModal ? renderDisclosure({
+      id: 'accounts',
+      title: isEn ? 'Accounts & quota' : '账号与配额',
+      meta: String(accounts.length),
+      alert: accounts.some(account => accountAttention(account, status.updatedAt, status.config?.geoFenceMode)),
+      open: accountsOpen,
+      onToggle: () => setAccountsOpen(prev => !prev),
+    }) : null,
+    (!inModal || accountsOpen) && h(AccountsPanel, {
+      accounts,
+      accountUsage: status.accountUsage,
+      models: stableModels,
+      modelAccountRouting: stableConfig?.modelAccountRouting,
+      refreshingModels,
+      onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
+      preferredAccountId: status.preferredAccountId,
+      geoFenceMode: status.config?.geoFenceMode,
+      agyFound: status.environment?.agyFound ?? true,
+      activeLogin: status.activeLogin,
+      serverPlatform: status.serverPlatform,
+      applyStatus,
+      focusRequest: accountsFocusRequest,
+      omitSecondaryPanels: true,
+    }),
+
+    // Secondary operational panels live in compact on-demand disclosures
     h(
       'div',
-      { role: 'group', 'aria-label': '控制台分区', className: 'agy-acp-tabs' },
-      ...([
-        ['sessions', `会话与用量 · ${sessions.length}${status.mcpBridge?.lastError ? '（桥接告警）' : ''}`],
-        ['accounts', `账号与配额 · ${accounts.length}${attentionCount ? `（${attentionCount} 个快照告警）` : ''}`],
-        ['config', `桥接配置${currentDirty ? ' · 未保存' : ''}`],
-      ] as const).map(([key, label]) =>
-        h(
-          'button',
-          {
-            key,
-            type: 'button',
-            'aria-pressed': panel === key,
-            onClick: () => {
-              if (key === panel) return
-              requestLeave(() => setPanel(key))
-            },
-            className: 'agy-acp-tab',
-          },
-          label,
-        ),
-      ),
-    ),
-
-    // Conditional mounting: only the active tab is mounted in the DOM.
-    panel === 'sessions'
-      ? h(SessionsPanel, {
-          notice,
-          sessions,
-          persistedSessions: status.persistedSessions,
-          accounts,
-          capabilities: status.capabilities,
-          mcpBridge: status.mcpBridge,
-          usageTotals: status.usageTotals,
-          busy,
-          resettingSessions: operation === 'resetSessions',
-          sessionMsg,
-          onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
-          locale: activeLocale,
-          onOpenDelegationSharedTools: guardedDelegationJump,
-        })
-      : panel === 'accounts'
-        ? h(AccountsPanel, {
-            accounts,
-            accountUsage: status.accountUsage,
-            models: stableModels,
-            modelAccountRouting: stableConfig?.modelAccountRouting,
-            refreshingModels,
-            onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
-            preferredAccountId: status.preferredAccountId,
-            geoFenceMode: status.config?.geoFenceMode,
-            agyFound: status.environment?.agyFound ?? true,
-            activeLogin: status.activeLogin,
-            serverPlatform: status.serverPlatform,
-            applyStatus,
-            focusRequest: accountsFocusRequest,
-          })
-        : stableConfig
-          ? h(ConfigPanel, {
-              config: stableConfig,
-              hasPersistedConfig: Boolean(status.hasPersistedConfig),
-              models: stableModels,
-              reviewProviders: stableReviewProviders,
-              mcpToolCatalog: stableCatalog,
-              activeSessionCount: sessions.length,
-              operation,
-              refreshingModels,
-              setOperation,
-              onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
-              onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
-              applyStatus,
-              onDirtyChange,
-              locale: activeLocale,
-              onOpenDelegationSharedTools: guardedDelegationJump,
-              actionsRef: configActionsRef,
-              focusAgyBinSeq,
-            })
+      { className: 'agy-acp-sections' },
+      renderDisclosure({
+        id: 'sessions',
+        title: isEn ? 'Sessions & usage' : '会话与用量',
+        meta: sessionsMeta,
+        alert: Boolean(status.mcpBridge?.lastError),
+        open: sessionsOpen,
+        onToggle: () => setSessionsOpen(prev => !prev),
+        children: sessionsOpen
+          ? h(
+              'div',
+              { className: 'agy-acp-collapsible-body agy-acp-sections-stack' },
+              h(SessionsPanel, {
+                notice,
+                sessions,
+                persistedSessions: status.persistedSessions,
+                accounts,
+                capabilities: status.capabilities,
+                mcpBridge: status.mcpBridge,
+                usageTotals: status.usageTotals,
+                busy,
+                resettingSessions: operation === 'resetSessions',
+                sessionMsg,
+                onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
+                locale: activeLocale,
+                onOpenDelegationSharedTools: guardedDelegationJump,
+              }),
+              h(AccountUsagePanel, {
+                accounts,
+                accountUsage: status.accountUsage,
+                applyStatus,
+              }),
+            )
           : null,
+      }),
+      renderDisclosure({
+        id: 'routing',
+        title: isEn ? 'Model & account routing' : '模型与账号分配',
+        meta: routingMeta,
+        open: routingOpen,
+        onToggle: () => {
+          setRoutingVisited(true)
+          setRoutingOpen(prev => !prev)
+        },
+        children: routingVisited
+          ? h(
+              'div',
+              { className: 'agy-acp-collapsible-body', hidden: !routingOpen },
+              h(ModelRoutingPanel, {
+                accounts,
+                models: stableModels,
+                routing: stableConfig?.modelAccountRouting,
+                preferredAccountId: status.preferredAccountId,
+                refreshingModels,
+                onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
+                applyStatus,
+              }),
+            )
+          : null,
+      }),
+      !envAbnormal && env
+        ? renderDisclosure({
+            id: 'env',
+            title: isEn ? 'Environment & upgrade' : '环境检查与升级',
+            meta: envMeta,
+            open: envOpen,
+            onToggle: () => setEnvOpen(prev => !prev),
+            children: envOpen
+              ? h(
+                  'div',
+                  { className: 'agy-acp-collapsible-body' },
+                  h(EnvSetupBanner, {
+                    embeddedInDisclosure: true,
+                    environment: env,
+                    agentVersion: status.agentVersion,
+                    applyStatus,
+                    onOpenConfig: () => openTarget({ section: 'config', focus: 'agy-bin' }),
+                    onOpenAccounts: () => openTarget({ section: 'accounts', focus: 'accounts' }),
+                    focusRequest: envFocusRequest,
+                  }),
+                )
+              : null,
+          })
+        : null,
+      stableConfig
+        ? renderDisclosure({
+            id: 'config',
+            title: isEn ? 'Bridge configuration' : '桥接配置',
+            meta: bridgeMeta,
+            dirty: currentDirty,
+            open: bridgeOpen,
+            onToggle: () => {
+              if (bridgeOpen) requestLeave(() => setBridgeOpen(false))
+              else setBridgeOpen(true)
+            },
+            children: bridgeOpen
+              ? h(
+                  'div',
+                  { className: 'agy-acp-collapsible-body' },
+                  h(ConfigPanel, {
+                    config: stableConfig,
+                    hasPersistedConfig: Boolean(status.hasPersistedConfig),
+                    models: stableModels,
+                    reviewProviders: stableReviewProviders,
+                    mcpToolCatalog: stableCatalog,
+                    activeSessionCount: sessions.length,
+                    operation,
+                    refreshingModels,
+                    setOperation,
+                    onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
+                    onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
+                    applyStatus,
+                    onDirtyChange,
+                    locale: activeLocale,
+                    onOpenDelegationSharedTools: guardedDelegationJump,
+                    actionsRef: configActionsRef,
+                    focusAgyBinSeq,
+                  }),
+                )
+              : null,
+          })
+        : null,
+    ),
   )
 }
 
@@ -761,6 +953,7 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
               h(SettingsView, {
                 ...state,
                 inModal: true,
+                initialPanel: 'sessions',
                 guardRef: modalGuardRef,
                 ...(canNavigateToSharedTools()
                   ? {

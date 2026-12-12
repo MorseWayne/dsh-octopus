@@ -85,7 +85,7 @@ export function HostCapabilitiesSection({
   const titleId = React.useId();
   const sectionRef = React.useRef<HTMLElement>(null);
   const headingRef = React.useRef<HTMLHeadingElement>(null);
-  const lastFocusTokenRef = React.useRef(focusToken ?? 0);
+  const lastFocusTokenRef = React.useRef(0);
   const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [highlighted, setHighlighted] = React.useState(false);
   const navState = React.useSyncExternalStore(

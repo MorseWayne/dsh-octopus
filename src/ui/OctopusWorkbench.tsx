@@ -15,7 +15,7 @@ import { localStatusView } from './local-agent-status.ts';
 import { previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
-import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
+import { leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
@@ -595,9 +595,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
   const [fullDiffOpen, setFullDiffOpen] = React.useState(false);
   const [fullDiffFocusFile, setFullDiffFocusFile] = React.useState<string | null>(null);
   const [now, setNow] = React.useState(() => Date.now());
-  const [agentsVisited, setAgentsVisited] = React.useState(activeTab === 'agents');
   React.useEffect(() => {
-    if (activeTab === 'agents') setAgentsVisited(true);
     if (activeTab !== 'tasks') {
       setFullDiffOpen(false);
       setFullDiffFocusFile(null);
@@ -824,9 +822,6 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       <div className="oct-page-inner">
         {renderEditor(activeTab, <TaskForm simulator dirtySectionLabels={draftDirtySections}
           config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} />)}
-        {agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}>
-          <AgyAcpSettingsSection locale={t('language') === 'en' ? 'en' : 'zh'} guardRef={agyGuardRef} />
-        </div>}
       </div>
     </div>
     {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm source={startSource!} sourceRun={list.runs.find(run => run.runId === startSource?.sourceRunId)} sessionsById={sessionsById} config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} onStarted={closeNew}/></WorkbenchModal>}

@@ -537,6 +537,14 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     quotaAwareScheduling, setOperation, syncFormTo, validationError, workspaceRoot,
   ])
 
+  // Ensure collapsing or unmounting the config form clears parent dirty state cleanly.
+  React.useEffect(() => {
+    return () => {
+      if (actionsRef) actionsRef.current = null
+      onDirtyChange?.(false, '')
+    }
+  }, [actionsRef, onDirtyChange])
+
   // The parent may only navigate using actions from a committed form.
   const registerForm = React.useCallback((node: HTMLFieldSetElement | null) => {
     if (actionsRef) actionsRef.current = node ? { save: handleSaveConfig, discard: handleDiscardChanges } : null

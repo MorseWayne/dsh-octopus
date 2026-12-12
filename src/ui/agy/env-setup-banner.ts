@@ -19,6 +19,7 @@ export interface EnvSetupBannerProps {
   onOpenConfig?: () => void
   onOpenAccounts?: () => void
   focusRequest?: EnvFocusRequest | undefined
+  embeddedInDisclosure?: boolean | undefined
 }
 
 function levelColor(level: 'pass' | 'warn' | 'fail'): string {
@@ -40,6 +41,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
   onOpenConfig,
   onOpenAccounts,
   focusRequest,
+  embeddedInDisclosure = false,
 }: EnvSetupBannerProps): React.ReactNode {
   const agyFound = environment?.agyFound ?? true
   const task = environment?.installTask
@@ -131,7 +133,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
   }
 
   // Compact green status bar when agy is ready and user hasn't opened details
-  if (!expanded && agyFound && !isInstalling && !hasFailedCheck) {
+  if (!embeddedInDisclosure && !expanded && agyFound && !isInstalling && !hasFailedCheck) {
     return h(
       'div',
       { className: 'agy-acp-env-bar' },
@@ -174,9 +176,11 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
     )
   }
 
-  const cardClass = !agyFound || hasFailedCheck || task?.state === 'failed'
-    ? 'agy-acp-card agy-acp-env-card agy-acp-env-card--alert'
-    : 'agy-acp-card agy-acp-env-card'
+  const cardClass = embeddedInDisclosure
+    ? 'agy-acp-env-card agy-acp-env-card--embedded'
+    : !agyFound || hasFailedCheck || task?.state === 'failed'
+      ? 'agy-acp-card agy-acp-env-card agy-acp-env-card--alert'
+      : 'agy-acp-card agy-acp-env-card'
 
   return h(
     'section',
@@ -220,7 +224,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
           },
           checking ? '正在检查…' : '一键环境检查',
         ),
-        agyFound && !isInstalling
+        !embeddedInDisclosure && agyFound && !isInstalling
           ? h(
               'button',
               {

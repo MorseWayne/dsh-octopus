@@ -83,7 +83,7 @@ export function openSharedToolsSettings(): boolean {
   layout?.service.selectPanel('octopus');
   for (const listener of listeners) listener();
   if (layout) return true;
-  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"]'));
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"], [data-octopus-agents-panel]'));
 }
 
 export function isPendingFocusRequest(request: OctopusFocusRequest | undefined, target: OctopusFocusTarget): request is OctopusFocusRequest {
@@ -96,7 +96,7 @@ export function acknowledgeFocusRequest(seq: number): void {
 
 export function canNavigateToSharedTools(): boolean {
   if (layout) return true;
-  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"]'));
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"], [data-octopus-agents-panel]'));
 }
 
 export function selectWorkbenchRun(runId?: string) {

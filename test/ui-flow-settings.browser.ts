@@ -341,7 +341,9 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   press(radio, 'End');
   await until(() => main.querySelector('.dtr-mode-grid [aria-checked=true]') !== radio, 'keyboard changes delegation');
   button(t('octopusAgents'), main).click();
-  await until(() => main.querySelector('.dtr-host-header [role=switch]'), 'shared tools tab');
+  await until(() => main.querySelector('[data-agent-tab=shared]'), 'shared tools tab');
+  get('[data-agent-tab=shared]', main).click();
+  await until(() => main.querySelector('.dtr-host-header [role=switch]'), 'shared tools tab panel');
   get('.dtr-host-header [role=switch]', main).click();
   const sections = [t('octopusBasics'), t('octopusAgents'), t('octopusRouting')].join(', ');
   await until(() => renderedText(get('.dtr-status', details)) === t('dirtySectionsPrefix', { sections }), 'all dirty sections');
@@ -372,11 +374,14 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   const guardSelector = '[data-agy-unsaved-guard]';
   const bridge = (page: HTMLElement) => get<HTMLInputElement>('[data-agy-section=main-chat-mcp-bridge] input[role=switch]', page);
   async function dirty(page: HTMLElement) {
-    await until(() => page.querySelector('.agy-acp-tabs'), 'AGY available');
-    button(/^桥接配置/, page).click();
+    const agyTab = page.querySelector<HTMLElement>('[data-agent-tab=agy]');
+    if (agyTab && agyTab.getAttribute('aria-selected') !== 'true') agyTab.click();
+    await until(() => page.querySelector('[data-agy-section=config] > button'), 'AGY config disclosure');
+    const trigger = get('[data-agy-section=config] > button', page);
+    if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
     await until(() => page.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'bridge settings');
     bridge(page).click();
-    await until(() => page.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.includes('未保存'), 'dirty AGY');
+    await until(() => page.querySelector('[data-agy-section=config] .agy-acp-collapse-meta')?.textContent?.includes('未保存'), 'dirty AGY');
   }
   async function prompt(page: HTMLElement) {
     await until(() => page.querySelector(guardSelector) === document.activeElement, 'AGY guard focus');
@@ -416,7 +421,7 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   agy.save.resolve(Response.json({ error: 'fixture rejected save' }, { status: 409 }));
   await until(() => main.querySelector('.agy-acp-sticky-bar [role=alert]')?.textContent === 'fixture rejected save', 'ordinary error visible with draft');
   check(!bridge(main).checked, 'Failed save dropped the draft');
-  button(/^账号与配额/, main).click();
+  get('[data-agy-section=config] > button', main).click();
   const failed = await prompt(main);
   agy.save = deferred<Response>();
   button('先保存再离开', failed).click();
@@ -425,27 +430,50 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   await until(() => failed.querySelector('[role=alert]')?.textContent === 'fixture refused exit', 'guard reports failure');
   check(!bridge(main).checked, 'Failed guarded save dropped the draft');
   button('放弃修改并离开', failed).click();
-  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.startsWith('账号与配额')
-    && !main.querySelector('[data-agy-section=main-chat-mcp-bridge]') && !main.querySelector(guardSelector), 'discard opens accounts');
-  check(Boolean(main.querySelector('.dtr-local-list')), 'unified executor status list rendered');
+  await until(() => get('[data-agy-section=config] > button', main).getAttribute('aria-expanded') === 'false'
+    && !main.querySelector('[data-agy-section=main-chat-mcp-bridge]') && !main.querySelector(guardSelector), 'discard collapses bridge config and shows accounts');
+  check(!main.querySelector('.agy-acp-tabs'), 'AGY inner horizontal tabs removed');
   check(!main.querySelector('.dtr-local-paths-grid input[aria-label*="AGY"]'), 'AGY must not render a duplicate path input in Octopus advanced paths');
+  get('[data-agent-tab=codex]', main).click();
+  await until(() => main.querySelector('[data-agent-id=codex]'), 'switch to Codex tab');
+  check(Boolean(main.querySelector('.dtr-local-list')), 'unified executor status list rendered');
   check(renderedText(get('[data-agent-id=codex]', main)).includes('身份未知') && !renderedText(get('[data-agent-id=codex]', main)).includes('已登录'), 'Codex timeout identity-unknown stays unavailable');
+  get('[data-agent-tab=opencode]', main).click();
+  await until(() => main.querySelector('[data-agent-id=opencode]'), 'switch to OpenCode tab');
   check(renderedText(get('[data-agent-id=opencode]', main)).includes('OpenCode 默认关闭'), 'OpenCode default-off explanation stays clear');
-  button(/^桥接配置/, main).click();
-  await until(() => main.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'return to AGY bridge config');
-  bridge(main).click();
-  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.includes('未保存'), 'dirty AGY before LocalAgentsPanel jump');
-  button('添加 AGY 账号', get('[data-agent-id=agy]', main)).click();
+  get('[data-agent-tab=agy]', main).click();
+  await until(() => main.querySelector('[data-agy-section=config] > button'), 'return to AGY tab');
+  await dirty(main);
+  get('[data-agent-tab=codex]', main).click();
   await keep(main);
-  button('添加 AGY 账号', get('[data-agent-id=agy]', main)).click();
+  get('[data-agent-tab=codex]', main).click();
   button('放弃修改并离开', await prompt(main)).click();
-  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.startsWith('账号与配额')
-    && document.activeElement?.textContent?.includes('添加个人号'), 'LocalAgentsPanel AGY entry focuses add-personal after guard');
+  await until(() => get('[data-agent-tab=codex]', main).getAttribute('aria-selected') === 'true'
+    && Boolean(main.querySelector('[data-agent-id=codex]')), 'discard allows switching from AGY tab to Codex tab');
+  await dirty(main);
+  button(/前往.*派单共享工具设置/, get('[data-agy-section=config]', main)).click();
+  button('放弃修改并离开', await prompt(main)).click();
+  await until(() => main.querySelector('[data-agent-tab=shared][aria-selected=true]')
+    && document.activeElement === main.querySelector('.dtr-host-heading'), 'one confirmation opens shared tools from embedded bridge');
+  const sharedTab = get('[data-agent-tab=shared]', main);
+  sharedTab.focus();
+  press(sharedTab, 'ArrowLeft');
+  await until(() => document.activeElement === main.querySelector('[data-agent-tab=opencode]'), 'leave shared tools by keyboard');
+  press(get('[data-agent-tab=opencode]', main), 'ArrowRight');
+  await until(() => document.activeElement === sharedTab, 'a consumed shortcut must not steal tab focus');
+  get('details.dtr-advanced > summary', main).click();
+  await until(() => main.querySelector('.dtr-local-path-readonly button'), 'AGY path action visible');
+  button(t('localAgentsActionAgyPath'), get('.dtr-local-path-readonly', main)).click();
+  await until(() => get('[data-agent-tab=agy]', main).getAttribute('aria-selected') === 'true'
+    && get('[data-agy-section=config] > button', main).getAttribute('aria-expanded') === 'true'
+    && document.activeElement?.getAttribute('aria-label') === 'agy 可执行文件路径', 'LocalAgentsPanel AGY path action opens AGY bridge config and focuses agyBin');
   const widget = mount('badge', 'conversation.session.header.actions');
   await until(() => widget.querySelector('.agy-acp-header-badge'), 'session badge');
   get('.agy-acp-header-badge', widget).click();
   await until(() => document.querySelector('[role=dialog]'), 'AGY console');
   const modal = get('[role=dialog]');
+  check(modal.querySelector('[data-agy-section=sessions] > [aria-expanded=true]')
+    && modal.querySelector('[data-agy-section=accounts] > [aria-expanded=false]'), 'Session shortcut stays focused on sessions');
   await dirty(modal);
   bridge(modal).focus();
   press(bridge(modal), 'Escape');
@@ -561,7 +589,7 @@ export async function run(scenario: string) {
       }
       if (layout) {
         if (accounts) {
-          await until(() => page.querySelector('[data-agent-id=opencode][data-agent-state=ready]'), 'saved OpenCode probe');
+          await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
@@ -726,8 +754,15 @@ function accountService() {
 async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string, mock: ReturnType<typeof accountService>) {
   const { state } = mock;
   const { t } = fixture;
-  const codex = get('[data-agent-id=codex]', page);
-  const openCode = get('[data-agent-id=opencode]', page);
+  const codex = () => get('[data-agent-id=codex]', page);
+  const openCode = () => get('[data-agent-id=opencode]', page);
+  const selectTab = async (id: string) => {
+    const trigger = get(`[data-agent-tab=${id}]`, page);
+    if (trigger.getAttribute('aria-selected') !== 'true') {
+      trigger.click();
+      await until(() => get(`[data-agent-tab=${id}]`, page).getAttribute('aria-selected') === 'true', `${id} tab selected`);
+    }
+  };
   const count = (action: string) => state.actions.filter(a => a === action).length;
   const click = (parent: HTMLElement, action: string | RegExp) => button(action, parent).click();
   const manage = async (parent: HTMLElement) => {
@@ -744,17 +779,20 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     !parent.querySelector('.dtr-accounts > div:first-child button:disabled'), 'account action settled');
   equal(state.actions, [], 'No management requests on initial render');
   check(!page.querySelector('.dtr-accounts, input[type=password]'), 'Management must be lazy');
-  check(/Managed account available|受管账号可用/.test(renderedText(codex)), 'Ready through a managed account');
+  check(/Managed account available|受管账号可用/.test(renderedText(codex())), 'Ready through a managed account');
   check(!page.querySelector('.dtr-local-list [data-shared-state=unknown]'), 'Fixture manifests report actual bridge support');
-  check(!page.querySelector('.dtr-local-list .dtr-local-shared-detail') &&
-    !!page.querySelector('.dtr-host-agents .dtr-host-agent-detail'), 'Protocol details live only in the shared tools area');
+  check(!page.querySelector('.dtr-local-list .dtr-local-shared-detail'), 'Protocol details live only in the shared tools area');
+  await selectTab('shared');
+  check(!!page.querySelector('.dtr-host-agents .dtr-host-agent-detail'), 'Protocol details live only in the shared tools area');
+  await selectTab('codex');
   if (scenario === 'accounts-preview') {
     const list = get('.dtr-local-list', page);
     list.scrollIntoView({ block: 'start', behavior: 'instant' });
     check(list.getBoundingClientRect().height > 0, 'Executor list visible');
     return;
   }
-  const oc = await manage(openCode);
+  await selectTab('opencode');
+  const oc = await manage(openCode());
   check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
   const narrow = scenario.includes('narrow') || scenario.includes('mobile');
   if (scenario === 'accounts-http') {
@@ -882,7 +920,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   state.reject = true;
   click(oc, 'Refresh accounts');
   await until(() => oc.querySelector('[role=alert]'), 'Account API unavailable');
-  check(openCode.dataset.agentState === 'ready' && !page.innerHTML.includes(fakeKey), 'Default still usable after management failure');
+  check(openCode().dataset.agentState === 'ready' && !page.innerHTML.includes(fakeKey), 'Default still usable after management failure');
   state.reject = false;
   await refresh();
   const denied = await edit(oc, 'Add account');
@@ -904,7 +942,8 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   equal(count('opencode/add'), 3, 'No automatic submission on permission or probe changes');
   state.ttl = 300_000;
   await refresh();
-  let cx = await manage(codex);
+  await selectTab('codex');
+  let cx = await manage(codex());
   const start = async () => {
     const form = await edit(cx, 'Add account');
     const trigger = button('Get device code', form);
@@ -917,9 +956,9 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   click(await start(), 'Cancel sign-in');
   await settled(cx);
   await start();
-  click(codex, 'Close accounts');
-  await until(() => count('codex/cancel') === 2 && !codex.querySelector('.dtr-accounts'), 'Closing cancels login');
-  cx = await manage(codex);
+  click(codex(), 'Close accounts');
+  await until(() => count('codex/cancel') === 2 && !codex().querySelector('.dtr-accounts'), 'Closing cancels login');
+  cx = await manage(codex());
   await start();
   await until(() => renderedText(cx).includes('Extra') && !cx.querySelector('.dtr-device-code'), 'Success reloads list and clears code');
   equal(count('codex/start'), 3, 'No duplicate logins');
@@ -927,39 +966,41 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   check(!state.invalid && state.refreshes >= 6, 'Validated transport and saved discovery refresh');
   equal(fixture.writes, [], 'Account management never saves settings');
   check(!page.querySelector('[data-status=dirty]'), 'Account changes are separate from routing drafts');
-  click(codex, 'Close accounts');
+  click(codex(), 'Close accounts');
   const detect = async (mode: typeof state.cli, expected: string) => {
     state.cli = mode;
     const refreshButton = button(t('localAgentsRefresh'), page);
     refreshButton.click();
-    await until(() => !refreshButton.disabled && renderedText(codex).includes(expected), 'Refresh Codex ' + mode);
+    await until(() => !refreshButton.disabled && renderedText(codex()).includes(expected), 'Refresh Codex ' + mode);
   };
   await detect('local', 'No additional account needed');
   await detect('signed-out', 'Add Codex account');
   const beforeLogin = count('codex/start');
-  click(codex, 'Add Codex account');
-  await until(() => codex.querySelector('.dtr-account-edit'), 'Directly enter sign-in confirmation');
+  click(codex(), 'Add Codex account');
+  await until(() => codex().querySelector('.dtr-account-edit'), 'Directly enter sign-in confirmation');
   equal(count('codex/start'), beforeLogin, 'Opening the add flow never requests a code');
   state.loginBlock = 'account_isolation_busy';
-  click(codex, 'Get device code');
-  await until(() => codex.querySelector('[role=alert]')?.textContent?.includes('Close AGY sessions'), 'Safe recovery instructions');
+  click(codex(), 'Get device code');
+  await until(() => codex().querySelector('[role=alert]')?.textContent?.includes('Close AGY sessions'), 'Safe recovery instructions');
   check(!page.innerHTML.includes(fakeKey), 'Raw login diagnostics never reach the page');
   state.loginBlock = '';
-  click(codex, 'Close accounts');
+  click(codex(), 'Close accounts');
   await detect('missing', t('localAgentsActionFixPath'));
   const pathInput = get<HTMLInputElement>('.dtr-local-paths-grid input', page);
   for (const step of ['closed', 'open']) {
-    const fix = button(t('localAgentsActionFixPath'), codex);
+    const fix = button(t('localAgentsActionFixPath'), codex());
     fix.scrollIntoView({ block: 'center' });
     fix.focus();
     fix.click();
     await until(() => document.activeElement === pathInput && pathInput.getBoundingClientRect().top > 0 &&
       pathInput.getBoundingClientRect().bottom < get('.dtr-footer', page).getBoundingClientRect().top, 'Focus path when advanced is ' + step);
   }
+  await selectTab('agy');
   equal(Array.from(page.querySelectorAll('button')).filter(b => b.textContent === t('localAgentsAgyOverrideClear')).length, 1,
     'Only one action clears the ignored AGY override');
+  await selectTab('codex');
   await detect('managed', 'Managed account available');
-  await manage(codex);
+  await manage(codex());
   await accountPickers(fixture, page, mock);
 }
 

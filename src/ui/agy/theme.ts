@@ -729,6 +729,66 @@ const SCOPED_CSS = `
 .agy-acp-collapse-trigger:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.06));
 }
+.agy-acp-collapse-trigger:focus-visible {
+  outline: 2px solid ${theme.accentBlue};
+  outline-offset: -2px;
+}
+.agy-acp-collapse-head-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.agy-acp-collapse-title {
+  font-weight: 600;
+}
+.agy-acp-collapse-meta {
+  font-size: 12px;
+  font-weight: 450;
+  color: ${theme.textTertiary};
+  font-variant-numeric: tabular-nums;
+}
+.agy-acp-collapse-meta[data-alert="true"] {
+  color: ${theme.stateError};
+}
+.agy-acp-collapse-meta[data-dirty="true"] {
+  color: ${theme.stateWarn};
+  font-weight: 550;
+}
+.agy-acp-chevron {
+  font-size: 11px;
+  color: ${theme.textTertiary};
+  flex: none;
+}
+.agy-acp-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.agy-acp-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+.agy-acp-root--embedded { width: 100%; }
+.agy-acp-sections > .agy-acp-collapsible { overflow: clip; }
+.agy-acp-sections-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.agy-acp-env-card--embedded {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}
 
 /* Sticky save action bar */
 .agy-acp-sticky-bar {

@@ -1,6 +1,7 @@
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
 import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
+import type { AgentToolTabId } from './local-agent-tabs.ts';
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
 import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
@@ -215,6 +216,7 @@ export function apply(ctx: Context): void {
   // A plugin instance owns one in-memory draft. A reconnect must be verified
   // even if all editors were collapsed when the connection reset.
   const shared = new RoutingEditor(form, { suspendWhenUnmounted: true });
+  let rememberedToolTab: AgentToolTabId | undefined;
   ctx.effect(() => client.on('connection/reset', directory.reconnect), 'octopus: verify settings on reconnect');
   ctx.effect(() => () => shared.dispose(), 'octopus: dispose routing editor');
 
@@ -324,13 +326,26 @@ export function apply(ctx: Context): void {
       onNavigateSharedTools={!view ? focusInlineSharedTools : undefined}
       externalSharedFocusToken={!view ? inlineSharedFocusToken : 0}
       listenGlobalSharedFocus={Boolean(view)}
+      agyGuardRef={effectiveAgyGuardRef}
+      initialToolTab={panel === 'agents' ? rememberedToolTab : undefined}
+      onToolTabChange={panel === 'agents' ? (next => { rememberedToolTab = next; }) : undefined}
+      renderAgyConsole={panel === 'agents' ? ({ onOpenDelegationSharedTools, pendingTarget, onTargetHandled, onDirtyChange }) => (
+        <AgyAcpSettingsSection
+          embedded
+          locale={locale}
+          onOpenDelegationSharedTools={onOpenDelegationSharedTools}
+          guardRef={effectiveAgyGuardRef}
+          pendingTarget={pendingTarget}
+          onTargetHandled={onTargetHandled}
+          onDirtyChange={onDirtyChange}
+        />
+      ) : undefined}
       onOpenRouting={() => {
         if (view) return openWorkbench('routing');
         const target = document.getElementById(instance + '-scenario-routing');
         target?.focus({ preventScroll: true });
         target?.scrollIntoView({ block: 'start' });
       }}
-      onOpenAgyTarget={target => effectiveAgyGuardRef.current?.openTarget?.(target)}
       onChange={localAgents => editor.edit({...draft,localAgents})}/>;
     const dirtyLabels = state.dirtySections.map(dirtySectionLabel);
     const dirtySeparator = locale === 'zh' ? '、' : ', ';
@@ -350,7 +365,9 @@ export function apply(ctx: Context): void {
           registerField={()=>{}} onAdd={seed=>editor.addCustomCategory(seed)} onUpdate={(id,patch)=>editor.updateCustomCategory(id,patch)}
           onRemove={id=>editor.removeCustomCategory(id)} onModel={()=>{}} onEffort={()=>{}}/>
       </ScenarioRoutes>}
-      {(!view || view === 'agents') && <section className="dtr-section"><h2>{t('agentsShared')}</h2>{agents('agents')}
+      {(!view || view === 'agents') && <section className="dtr-section" aria-label={view ? t('tabLocalAgents') : undefined}>
+        {!view && <h2>{t('tabLocalAgents')}</h2>}
+        {agents('agents')}
       </section>}
       {(!view || view === 'routing') && <details className="dtr-section"><summary>{t('routingAdvanced')}</summary>
         <label className="dtr-check"><input type="checkbox" disabled={disabled} checked={draft.behavior.guidance}
@@ -388,11 +405,7 @@ export function apply(ctx: Context): void {
         </div>
       </footer>
     </div>;
-    if (view) return settings;
-    return <>
-      {settings}
-      <AgyAcpSettingsSection locale={locale} onOpenDelegationSharedTools={focusInlineSharedTools} guardRef={effectiveAgyGuardRef}/>
-    </>;
+    return settings;
   }
 
   const t = client.locale.bind(NS);

@@ -596,10 +596,127 @@ const CSS = `
 }
 .dtr-local-row:first-child { border-block-start: 0; }
 /* The host's saturated status colors are accents, not small text colors. */
-.dtr-local-list, .dtr-host-agents {
+.dtr-local-list, .dtr-host-agents, .dtr-agent-tabs {
   --dtr-warn: color-mix(in srgb, var(--dsw-alias-state-warn-primary, currentColor) 40%, var(--dtr-ink));
   --dtr-success: color-mix(in srgb, var(--dsw-alias-state-success-primary, currentColor) 40%, var(--dtr-ink));
   --dtr-error: color-mix(in srgb, var(--dsw-alias-state-error-primary, currentColor) 45%, var(--dtr-ink));
+}
+.dtr-agents-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-inline-size: 0;
+}
+.dtr-agent-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  min-inline-size: 0;
+}
+.dtr-editor button.dtr-agent-tab {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  justify-items: start;
+  align-content: center;
+  text-align: start;
+  min-inline-size: 0;
+  min-block-size: 46px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dtr-border-soft);
+  background: var(--dtr-surface);
+  color: var(--dtr-ink);
+  cursor: pointer;
+}
+.dtr-editor button.dtr-agent-tab:hover:not([aria-selected=true]) {
+  background: var(--dtr-hover);
+  border-color: var(--dtr-border);
+}
+.dtr-editor button.dtr-agent-tab[aria-selected=true] {
+  background: var(--dtr-raised);
+  border-color: color-mix(in srgb, var(--dtr-brand) 48%, var(--dtr-border));
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--dtr-ink) 8%, transparent);
+}
+.dtr-editor button.dtr-agent-tab:focus-visible {
+  outline: 2px solid var(--dtr-brand);
+  outline-offset: -2px;
+}
+.dtr-agent-tab-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.dtr-agent-tab-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--dtr-muted);
+}
+.dtr-agent-tab-dot[data-tone=ready] { background: var(--dtr-success); }
+.dtr-agent-tab-dot[data-tone=warn] { background: var(--dtr-warn); }
+.dtr-agent-tab-dot[data-tone=err] { background: var(--dtr-error); }
+.dtr-agent-tab-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dtr-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-inline-size: 0;
+}
+.dtr-editor button.dtr-agent-tab[aria-selected=true] .dtr-agent-tab-name {
+  font-weight: 650;
+}
+.dtr-agent-tab-dirty {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  flex: none;
+  margin-inline-start: auto;
+  background: var(--dtr-warn);
+}
+.dtr-agent-tab-status {
+  inline-size: 100%;
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  color: var(--dtr-muted);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+.dtr-agent-tab[data-tab-tone=warn] .dtr-agent-tab-status { color: var(--dtr-warn); }
+.dtr-agent-tab[data-tab-tone=err] .dtr-agent-tab-status { color: var(--dtr-error); }
+.dtr-agent-tabpanel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-inline-size: 0;
+}
+.dtr-agent-tabpanel > .dtr-section {
+  padding-block: 4px 0;
+  border-block-end: 0;
+}
+.dtr-agent-agy-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-inline-size: 0;
+}
+.dtr-agent-agy-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--dtr-border-soft);
+  border-radius: 12px;
+  background: var(--dtr-surface);
+  min-inline-size: 0;
 }
 .dtr-local-card-title > .dtr-pill:first-of-type { font-weight: 600; }
 .dtr-local-row-warn > .dtr-local-row-detail .dtr-local-row-copy { color: var(--dtr-warn); }
@@ -903,6 +1020,11 @@ const CSS = `
   .dtr-mode-check { grid-area: 1 / 3; }
   .dtr-mode-copy { grid-column: 2 / -1; }
   .dtr-controls { justify-content: flex-start; }
+}
+@container dtr-editor (max-width: 34rem) {
+  .dtr-agent-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 @container dtr-editor (max-width: 32rem) {
   .dtr-sample { grid-template-columns: 1fr; }

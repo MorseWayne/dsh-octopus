@@ -662,11 +662,6 @@ export const workbenchStyles = `
   margin-inline: auto;
   padding: 24px 20px 44px;
 }
-.oct-agy-section {
-  margin-block-start: 28px;
-  padding-block-start: 22px;
-  border-block-start: 1px solid var(--oct-line);
-}
 .oct-sim-notice {
   margin: 0 0 10px;
   padding: 9px 12px;
