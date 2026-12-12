@@ -14,7 +14,7 @@ import {
   parseLocalAgentsConfig,
 } from '../src/core/local-agents.ts';
 import { envForLocalAgent } from '../src/adapter/dsh/local-agent-discovery.ts';
-import { localAgentMergeRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentMergeRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,

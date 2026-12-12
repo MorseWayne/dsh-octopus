@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
 import { createDefaultLocalAgentsConfig, type LocalAgentId, type LocalAgentStatus } from '../src/core/local-agents.ts';
-import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { createStatusView, fetchLocalAgentStatuses } from '../src/ui/local-agent-status.ts';
@@ -98,7 +98,7 @@ test('actual registered local-first delegate recovers without opening settings a
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
-    const cfg = createDefaultRoutingConfig(); cfg.localAgents = config();
+    const cfg: ParsedRoutingConfig = createDefaultRoutingConfig(); cfg.localAgents = config();
     cfg.behavior.delegationMode = 'orchestrator';
     cfg.smart = { mode:'best-effort', reviewer:{provider:'offline', model:'review', allowScenarioData:true} };
     cfg.candidatePool = [];

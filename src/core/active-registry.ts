@@ -1,7 +1,7 @@
 import { scenarioRule } from './scenario-routing.ts';
 import { BUILTIN_LIST } from './categories.ts';
 import type { BuiltinGroupId } from './categories.ts';
-import { parseRoutingConfig } from './routing-policy.ts';
+import { resolveRoutingConfig, usesAutomaticDefault } from './routing-policy.ts';
 import type { Binding, FrozenTarget, RoutingConfig } from './routing-policy.ts';
 import { compareCategoryIds, fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
@@ -52,7 +52,7 @@ function indexById(entries: readonly ActiveCategory[]): ReadonlyMap<string, Acti
 }
 
 export function resolveActiveRegistry(input: unknown): ActiveRegistry {
-  const config = freeze(parseRoutingConfig(input));
+  const config = freeze(resolveRoutingConfig(input));
   const entries: ActiveCategory[] = [];
   const routing = (binding: Binding | undefined): Pick<ActiveCategory, 'bindingSource' | 'effectiveTarget'> => (
     binding === undefined || binding.mode === 'default'
@@ -82,28 +82,19 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
   return Object.freeze({ config, configDigest: sha256(fingerprintNormalized(config)), entries: Object.freeze(entries), byId: indexById(entries) });
 }
 
-/** A legacy category-level inherit pins the parent tuple; default-level inherit leaves choice open. */
+/** Compatibility entry point for callers holding a legacy reviewed policy. */
 export function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPolicy): boolean {
-  return reviewed.useAutomaticPool === true || (category.bindingSource === 'default' && category.effectiveTarget.mode === 'inherit');
+  return category.bindingSource === 'default' && usesAutomaticDefault({ reviewed, defaultTarget: category.effectiveTarget });
 }
 
-/**
- * Mode A coexistence:
- * - When smart routing is enabled, categories that follow default (no per-category lock) are
- *   routed by the smart pool + required reviewer, while categories with an explicit per-category
- *   fixed preference honor their fixed binding directly.
- * - Legacy required review keeps its previous pool rules.
- */
+/** Category-specific bindings (including inherit) bypass the automatic default. */
 export function usesSmartPool(category: ActiveCategory, config: RoutingConfig): boolean {
-  if (config.smart) return category.bindingSource === 'default';
-  if (config.reviewed) return usesCandidatePool(category, config.reviewed);
-  return false;
+  return category.bindingSource === 'default' && usesAutomaticDefault(config);
 }
 
 /** A legacy smart pool leaves the default route open; explicit category bindings still apply. */
 export function legacyScenarioTarget(category: ActiveCategory, config: RoutingConfig) {
-  if (category.bindingSource === 'default' && (config.smart || config.reviewed?.useAutomaticPool)) return undefined;
-  return category.effectiveTarget;
+  return usesSmartPool(category, config) ? undefined : category.effectiveTarget;
 }
 
 export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {

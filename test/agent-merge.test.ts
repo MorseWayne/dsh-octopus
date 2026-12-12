@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { LocalAgentTools, type LocalAgentRunner } from '../src/adapter/dsh/local-agent-tools.ts';
-import { LocalAgentRunTracker, localAgentSmartMergeRoute, localAgentSmartMergeDecisionRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentSmartMergeRoute, localAgentSmartMergeDecisionRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, parseLocalAgentsConfig } from '../src/core/local-agents.ts';
@@ -626,6 +627,8 @@ test('only an explicit finding can resume the original thread within its repair 
   const f = fixture(t, async req => {
     attempts++;
     assert.equal(req.resumeThreadId, 'original-thread');
+    assert.equal(req.requireOriginalThread, true);
+    assert.equal(req.fallbackHistoryContext, undefined);
     assert.match(req.prompt, /add the missing fixture assertion/);
     assert.equal(req.cwd, path);
     writeFileSync(join(req.cwd, 'repair'), String(attempts));
@@ -653,6 +656,40 @@ test('only an explicit finding can resume the original thread within its repair 
   await assert.rejects(restored.reviewWorktrees(f.owner as never, 'repair', [last], 'one more'), /repair_unavailable/);
   assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
   assert.equal(f.calls(), 0);
+});
+
+test('repair rechecks the reviewed snapshot, executor and parent before spending a round', async t => {
+  let attempts = 0;
+  const f = fixture(t, async () => {
+    attempts++;
+    return { response: 'unexpected', durationMs: 1 };
+  });
+  f.local.writePolicy = 'worktree';
+  const { id, wt } = await f.start();
+  f.tools.tracker.finish(id, { phase: 'completed', threadId: 'original-thread', response: 'Ready' });
+  await f.batch();
+  const pin = await f.inspect(id);
+  const repair = () => f.tools.reviewWorktrees(f.owner as never, 'repair', [pin], 'Add fixture assertion');
+  f.local.agents.codex.enabled = false;
+  await assert.rejects(repair(), /does not allow/);
+  f.local.agents.codex.enabled = true;
+  const probe = f.tools.discovery.probeAll.bind(f.tools.discovery);
+  let change = () => { f.mock.writable = false; };
+  t.mock.method(f.tools.discovery, 'probeAll', async (...args) => {
+    const result = await probe(...args);
+    change();
+    return result;
+  });
+  await assert.rejects(repair(), /parent write policy/);
+  f.mock.writable = true;
+  change = () => { writeFileSync(join(wt.path, 'changed-after-inspect'), 'unreviewed'); };
+  await assert.rejects(repair(), /snapshot_changed/);
+  const after = f.tools.tracker.get(id)!;
+  assert.equal(after.turns, 1);
+  assert.equal(after.threadId, 'original-thread');
+  assert.equal(after.worktree?.agentMerge?.repairRounds, 0);
+  assert.equal(attempts, 0);
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
 });
 
 test('a conflict in a selected group keeps both worktrees and the original ref until the root selects a compatible subset', async t => {

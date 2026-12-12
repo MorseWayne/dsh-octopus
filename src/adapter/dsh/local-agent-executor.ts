@@ -41,6 +41,9 @@ export interface LocalAgentBridgeBinding {
 
 export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 
+/** Single-use delivery at the user-message write boundary. Never serialize a body into a run. */
+export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
+
 export interface LocalAgentExecutionRequest {
   runId?: string;
   ownerSessionId?: string;
@@ -60,6 +63,7 @@ export interface LocalAgentExecutionRequest {
   cliModel: string;
   cliEffort?: string;
   prompt: string;
+  turnSkill?: TurnSkill;
   images?: LocalAgentImageAttachment[];
   /** Separate system/developer instructions delivered via structured protocol channels. */
   systemInstructions?: string;

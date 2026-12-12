@@ -60,6 +60,7 @@ import {
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
+import { participatesInRoute } from '../core/local-agents.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -2037,7 +2038,7 @@ export function LocalAgentSessionInner({
   const [handoffModel, setHandoffModel] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
   const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy | ''>('');
-  const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(true);
+  const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(false);
   const [handoffNote, setHandoffNote] = React.useState('');
   const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [handoffError, setHandoffError] = React.useState<string | null>(null);
@@ -2104,12 +2105,13 @@ export function LocalAgentSessionInner({
 
   React.useEffect(() => {
     if (!run?.agent) return;
-    const other = agentStatuses.find(s => s.id !== run.agent && s.enabled && s.available)?.id ?? run.agent;
+    const other = agentStatuses.find(s => s.id !== run.agent && s.enabled && s.available && participatesInRoute(s.id, s.manifest, {}))?.id ?? run.agent;
     setHandoffTarget(other);
     setHandoffApproval('');
+    setHandoffShareWorktree(false);
     setHandoffModel('');
     setHandoffEffort('');
-  }, [run?.agent, agentStatuses]);
+  }, [run?.agent, run?.runId, run?.turns, agentStatuses]);
 
   React.useEffect(() => {
     if (!live) {
@@ -2183,6 +2185,8 @@ export function LocalAgentSessionInner({
     }
   };
 
+  const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
+  const canTransferWorktree = run?.worktree?.status === 'active' && handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
   const handleConfirmHandoff = async () => {
     if (!run || live || handoffBusy) return;
     setHandoffBusy(true);
@@ -2193,7 +2197,7 @@ export function LocalAgentSessionInner({
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
       ...(handoffTarget === 'agy' && handoffApproval ? { approvalPolicy: handoffApproval } : {}),
-      shareWorktree: handoffShareWorktree,
+      shareWorktree: canTransferWorktree && handoffShareWorktree,
     });
     setHandoffBusy(false);
     if (res.ok) {
@@ -2248,7 +2252,6 @@ export function LocalAgentSessionInner({
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
   const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
   const handoffModels = handoffTargetStatus?.models ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
@@ -2300,7 +2303,7 @@ export function LocalAgentSessionInner({
                 className="dtr-sv-btn"
                 onClick={() => {
                   setHandoffApproval('');
-                  setHandoffShareWorktree(run.worktree?.status === 'active');
+                  setHandoffShareWorktree(false);
                   setHandoffOpen(v => !v);
                   setHandoffError(null);
                 }}
@@ -2366,12 +2369,16 @@ export function LocalAgentSessionInner({
               searchable={false}
               aria-label={t('localAgentsHandoffTarget')}
               value={handoffTarget}
+              disabled={handoffBusy}
               onChange={next => {
                 setHandoffTarget(next as LocalAgentId);
+                setHandoffShareWorktree(false);
+                setHandoffApproval('');
                 setHandoffModel('');
                 setHandoffEffort('');
               }}
-              options={agentStatuses.map(({ id, label }) => ({
+              options={agentStatuses.map(({ id, label, enabled }) => ({
+                disabled: !enabled,
                 value: id,
                 label: formatLocalAgentLabel(id, label),
               }))}
@@ -2417,10 +2424,11 @@ export function LocalAgentSessionInner({
             )}
           </div>
 
-          {run.worktree?.status === 'active' && (
+          {canTransferWorktree && (
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
                 type="checkbox"
+                disabled={handoffBusy}
                 checked={handoffShareWorktree}
                 onChange={e => setHandoffShareWorktree(e.currentTarget.checked)}
               />
@@ -2434,8 +2442,7 @@ export function LocalAgentSessionInner({
               <OctopusSelect variant="inline" size="sm" searchable={false} disabled={handoffBusy}
                 aria-label={t('octopusApproval')} value={handoffApproval}
                 onChange={next => setHandoffApproval(next as DelegatedApprovalPolicy | '')}
-                options={[{ value: '', label: run.agent === 'agy' && run.evidence?.approvalPolicy
-                  ? t('octopusInheritedApproval', { policy: executionLabel(run.evidence.approvalPolicy, t) }) : t('octopusDefault') },
+                options={[{ value: '', label: t('octopusDefault') },
                   ...(['auto', 'review', 'file-only'] as const).map(p => ({ value: p, label: executionLabel(p, t), detail: p }))]}
               />
             </label>

@@ -68,6 +68,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, sessio
       }
       await privateDirectory(dataDir, fresh);
       const input: SandboxSession = { command: run.command, workspace, dataDir, signal, prompt: run.prompt, model: run.cliModel,
+        ...(run.turnSkill && { turnSkill: run.turnSkill }),
         ...(mcp && { mcp }),
         ...(run.systemInstructions && { instructions: run.systemInstructions }), ...(stored && { thread: stored.thread }),
         ...(run.onEvent && { onEvent: run.onEvent }),

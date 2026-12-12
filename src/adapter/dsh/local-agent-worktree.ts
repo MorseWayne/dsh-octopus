@@ -113,6 +113,8 @@ export interface WorktreeCleanupOptions {
 }
 
 export interface WorktreeCreateOptions {
+  /** The Git root can be broader than the requested working directory. */
+  authorizeRepo?: (repoRoot: string) => void;
   requireNewDirectory?: boolean;
   worktreeSyncUncommitted?: boolean;
   worktreeBaseDir?: string;
@@ -569,6 +571,7 @@ export async function createLocalAgentWorktree(
     throw new PreparationRefused('Worktree isolation could not resolve the Git repository root or HEAD commit.');
   }
 
+  options.authorizeRepo?.(repoRoot);
   const safeId = sanitizeWorktreeId(runId);
   const rootDir = resolve(options.worktreeBaseDir ?? join(tmpdir(), 'dsh-octopus-worktrees'));
   mkdirSync(rootDir, { recursive: true });
@@ -780,6 +783,29 @@ async function trackedPatch(root: string, base: string, paths: string[], limit: 
   return { diff: safeSlice(patch, limit), truncated: patch.length > limit };
 }
 
+async function collectChangeManifest(
+  worktreePath: string,
+  baseRef: string,
+  git: (args: string[]) => Promise<{ stdout: string }>,
+  getExcludedSymlinks: () => ReadonlySet<string>,
+): Promise<LocalAgentDiffFile[]> {
+  const [names, stats, others] = await Promise.all([
+    git(['diff', '--name-status', '-z', baseRef]),
+    git(['diff', '--numstat', '-z', baseRef]),
+    git(['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const files = trackedChanges(names.stdout);
+  applyNumstat(files, stats.stdout);
+  const excludedSymlinks = getExcludedSymlinks();
+  for (const rel of others.stdout.split('\0')) {
+    if (!rel || excludedSymlinks.has(rel)) continue;
+    const { file, missing } = inspectUntracked(worktreePath, rel, MAX_UNTRACKED_FILE_BYTES, false);
+    if (!missing) files.set(rel, file);
+  }
+  for (const rel of excludedSymlinks) files.delete(rel);
+  return [...files.values()];
+}
+
 export async function getLocalAgentWorktreeDiff(
   runId: string, info: LocalAgentWorktreeInfo, options: { mode?: 'summary' | 'full' } = {},
 ): Promise<LocalAgentDiffResponse> {
@@ -788,21 +814,9 @@ export async function getLocalAgentWorktreeDiff(
   if (info.status !== 'active' || !existsSync(info.path)) return result;
 
   const base = info.baselineCommit || info.baseCommit;
-  const [names, stats, others] = await Promise.all([
-    runGit(info.path, ['diff', '--name-status', '-z', base]),
-    runGit(info.path, ['diff', '--numstat', '-z', base]),
-    runGit(info.path, ['ls-files', '--others', '--exclude-standard', '-z']),
-  ]);
-  const files = trackedChanges(names.stdout);
-  applyNumstat(files, stats.stdout);
-  const linked = activeLinkedSymlinks(info);
-  for (const path of others.stdout.split('\0')) {
-    if (!path || linked.has(path)) continue;
-    const { file, missing } = inspectUntracked(info.path, path, MAX_UNTRACKED_FILE_BYTES, false);
-    if (!missing) files.set(path, file);
-  }
-  for (const path of linked) files.delete(path);
-  result.files = [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const files = await collectChangeManifest(info.path, base,
+    args => runGit(info.path, args), () => activeLinkedSymlinks(info));
+  result.files = files.sort((a, b) => a.path.localeCompare(b.path));
   result.hasChanges = result.files.length > 0;
   if (mode === 'summary') return result;
 
@@ -1939,25 +1953,14 @@ function summarizeDiffFiles(files: readonly LocalAgentDiffFile[]): { changedFile
   return { changedFilesCount: files.length, additions, deletions };
 }
 
-async function collectChangedFilesAgainst(
+function collectChangedFilesAgainst(
   worktreePath: string,
   baseRef: string,
   excludedSymlinks: ReadonlySet<string>,
 ): Promise<LocalAgentDiffFile[]> {
-  const [names, stats, others] = await Promise.all([
-    runGit(worktreePath, ['--no-optional-locks', 'diff', '--name-status', '-z', baseRef], RECONCILE_GIT_TIMEOUT_MS),
-    runGit(worktreePath, ['--no-optional-locks', 'diff', '--numstat', '-z', baseRef], RECONCILE_GIT_TIMEOUT_MS),
-    runGit(worktreePath, ['--no-optional-locks', 'ls-files', '--others', '--exclude-standard', '-z'], RECONCILE_GIT_TIMEOUT_MS),
-  ]);
-  const files = trackedChanges(names.stdout);
-  applyNumstat(files, stats.stdout);
-  for (const rel of others.stdout.split('\0')) {
-    if (!rel || excludedSymlinks.has(rel)) continue;
-    const { file, missing } = inspectUntracked(worktreePath, rel, MAX_UNTRACKED_FILE_BYTES, false);
-    if (!missing) files.set(rel, file);
-  }
-  for (const rel of excludedSymlinks) files.delete(rel);
-  return [...files.values()];
+  return collectChangeManifest(worktreePath, baseRef,
+    args => runGit(worktreePath, ['--no-optional-locks', ...args], RECONCILE_GIT_TIMEOUT_MS),
+    () => excludedSymlinks);
 }
 
 export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo): Promise<WorktreeReconcileOutcome> {

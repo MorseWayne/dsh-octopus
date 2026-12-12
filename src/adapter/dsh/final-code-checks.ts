@@ -3,10 +3,13 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { dirname, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { FinalCheck } from '../../core/local-agent-runs.ts';
+import { WORKTREE_CHECK_DEFAULTS } from '../../core/local-agents.ts';
 
 const order = ['typecheck', 'build', 'test'];
-export const defaultScriptSeconds = 600;
-export const defaultCheckBudgetSeconds = 3600;
+export const {
+  worktreeCheckTimeoutSeconds: defaultScriptSeconds,
+  worktreeCheckBudgetSeconds: defaultCheckBudgetSeconds,
+} = WORKTREE_CHECK_DEFAULTS;
 
 export function finalScripts(path: string) {
   const manifest = join(path, 'package.json');

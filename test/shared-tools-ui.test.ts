@@ -327,6 +327,16 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   } as const;
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };
   assert.equal(deriveAgentSharedToolsStatus(verified).state, 'team-not-selected');
+  assert.match(formatAgentSharedToolsBadge(deriveAgentSharedToolsStatus(verified), tZh), /技能逐次确认.*未选看板查询/);
+  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), /技能无需 MCP.*主会话.*逐次确认.*OpenCode Zen.*历史/);
+  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /do not require MCP.*main chat.*OpenCode Zen.*History/);
+  const off = { ...createDefaultHostCapabilitiesConfig(), skills: false };
+  const draft = deriveAgentSharedToolsStatus({ ...verified, draftHostCapabilities: off });
+  assert.match(formatAgentSharedToolsDetail(draft, tZh), /逐次确认.*保存后将关闭技能共享/);
+  const disabled = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: off, draftHostCapabilities: selected });
+  assert.match(formatAgentSharedToolsDetail(disabled, tZh), /技能共享已关闭.*保存后可申请发送技能/);
+  assert.doesNotMatch(formatAgentSharedToolsBadge(disabled, tEn), /Skills by approval/);
+  assert.doesNotMatch(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus({ ...verified, enabled: false }), tZh), /逐次确认/);
   assert.equal(deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...selected, allowWhitelistInReadOnly: false } }).state, 'team-not-selected');
   const openCodeOptIn = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: selected });
   assert.equal(openCodeOptIn.state, 'inherits');

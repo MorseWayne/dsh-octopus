@@ -16,11 +16,8 @@ import {
 } from '../src/core/local-agents.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../src/adapter/dsh/local-agent-executor.ts';
-import {
-  LocalAgentRunTracker,
-  localAgentHandoffRoute,
-  localAgentQueueRoute,
-} from '../src/adapter/dsh/local-agent-tracker.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentHandoffRoute, localAgentQueueRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 
@@ -237,12 +234,15 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
 
     const promptsSeen: string[] = [];
     let releaseFail!: () => void;
+    let staleSteers = 0;
     let resolveSteered!: () => void;
     const steeredDone = new Promise<void>(r => { resolveSteered = r; });
 
     const runner = async (req: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> => {
       promptsSeen.push(req.prompt);
       if (req.prompt.includes('will-fail')) {
+        // A failed runner may exit without detaching its handle.
+        req.onLiveControl?.({ steer: async () => { staleSteers++; return false; }, interrupt: async () => {} });
         await new Promise<void>(r => { releaseFail = r; });
         throw new Error('simulated failure');
       }
@@ -295,6 +295,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     await new Promise(r => setTimeout(r, 15));
 
     const steerRes = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'steered-redirect' });
+    assert.equal(staleSteers, 0);
     assert.equal(steerRes.ok, true);
     assert.equal(steerRes.steered, true);
     await steeredDone;
@@ -443,8 +444,12 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
         tracker: restored, discovery: new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn: async id => makeAgentStatus(id) }),
         runner: async req => { seen.push(req); return { durationMs: 1, response: 'ok' }; },
       });
-    for (const override of [undefined, 'auto', 'review'] as const) {
+    for (const override of [undefined, 'file-only', 'auto', 'review'] as const) {
       const result = await tools.handoffRunFromUi(source, { targetAgent: 'agy', ...(override ? { approvalPolicy: override } : {}) });
+      if (override === 'auto' || override === 'review') {
+        assert.ok(!result.ok && /relax/.test(result.error));
+        continue;
+      }
       assert.ok(result.ok, JSON.stringify(result));
       if (!restored.turnResult(result.runId, 1)) await new Promise<void>(resolve => {
         const off = restored.subscribe(() => { if (restored.turnResult(result.runId, 1)) { off(); resolve(); } });
@@ -460,7 +465,7 @@ describe('phase 2: queue auto-drain, failure pause, steer, model switch, and han
     }
     const unshared = await tools.handoffRunFromUi(source, { targetAgent: 'agy', shareWorktree: true });
     assert.equal(unshared.ok, false);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 2);
   });
 
   test('each handoff section stays bounded while preserving the end of long instructions', () => {

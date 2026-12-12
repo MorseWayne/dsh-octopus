@@ -63,6 +63,6 @@ export interface OpenCodeMcpGrant {
   toolNames: readonly string[];
   openSocket(directory: string, signal: AbortSignal): Promise<() => Promise<void>>;
   waitUntilReady(signal: AbortSignal): Promise<void>;
-  beginPrompt(): void;
+  beginPrompt(rejectArguments?: (json: string) => boolean): void;
   assertSucceeded(): void;
 }

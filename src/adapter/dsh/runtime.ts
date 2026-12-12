@@ -35,14 +35,14 @@ import { NativeTeams } from './native-team.ts';
 import { ReviewedDispatcher, SMART_TOOL } from './reviewed-dispatch.ts';
 import { alpha4Coverage, type ReviewedCoverage } from './reviewed-coverage.ts';
 import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-agent-discovery.ts';
-import { installLocalAgentRunRoutes } from './local-agent-tracker.ts';
+import { installLocalAgentRunRoutes } from './local-agent-run-routes.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { buildLocalAgentsGuidance, effectiveLocalAgentWritePolicy, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
+import { buildLocalAgentsGuidance, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
-import type { Target } from '../../core/routing-policy.ts';
+import { hasManagedRouting, type Target } from '../../core/routing-policy.ts';
 import { Config, installConfigValidation, readRoutingConfig, readRoutingSettings } from './config.ts';
-import { resolveActiveCategory, resolveActiveRegistry } from '../../core/active-registry.ts';
+import { resolveActiveCategory, resolveActiveRegistry, usesSmartPool } from '../../core/active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.ts';
 import { DIAGNOSTICS, PROMPT_LIMIT, buildCategoryPrompt, outcomeState, standaloneBrief, validateDelegateArgs } from '../../core/delegation.ts';
 import type { DelegateArgs } from '../../core/delegation.ts';
@@ -157,7 +157,7 @@ export class TeamRouter {
     const effectiveCoverage = dependencies?.coverage ?? alpha4Coverage(ctx);
     this.reviewed = new ReviewedDispatcher(ctx, { config:()=>readRoutingConfig(configuration), root:a=>this.isLiveRoot(a),
       teamLead:a=>this.teams.tryMembership(a)?.role === 'lead', teamTool:a=>this.ownedTeamTools.get(a), grants:()=>liveAuthorization(ctx),
-      previewLocal: (req, signal) => this.localAgents.previewRoute(req, signal),
+      previewLocal: (req, signal, owner) => this.localAgents.previewRoute(req, signal, owner),
       checkTeamTask: (a, id, revision) => { this.caller(a, true); return this.tasks.check(a, id, revision).revision; },
     },effectiveCoverage);
     this.codexAccounts = new CodexAccounts(stateDir, () => {
@@ -266,7 +266,7 @@ export class TeamRouter {
     const category = requireActiveCategory(registry, args?.category);
     validateDelegateArgs(args);
     const { config, configDigest } = registry;
-    const requiresManaged = scenarioRule(config.scenarioRoutes,category.id) || config.reviewed || (config.smart && category.bindingSource === 'default');
+    const requiresManaged = scenarioRule(config.scenarioRoutes, category.id) || usesSmartPool(category, config);
     if (requiresManaged && !reviewed) throw receiptError('not_started', `Managed Team delegation must enter via ${SMART_TOOL}`);
 
     const initialTask = args.taskId === undefined ? undefined : this.tasks.check(agent, args.taskId);
@@ -391,7 +391,7 @@ export class TeamRouter {
           categories: registry.entries.map(entry => ({
             id: entry.id, origin: entry.origin, group: entry.group, name: entry.nameEn, purpose: entry.purposeEn,
             proactive: entry.proactive, scenarioGroup:scenarioGroup(entry.id)?.id,
-            ...(registry.config.smart || scenarioRule(registry.config.scenarioRoutes,entry.id)
+            ...(usesSmartPool(entry, registry.config) || scenarioRule(registry.config.scenarioRoutes,entry.id)
               ? {source:'scenario', rule:scenarioRule(registry.config.scenarioRoutes,entry.id), savedTarget:entry.effectiveTarget}
               : {source:entry.bindingSource,target:entry.effectiveTarget}),
           })),
@@ -484,13 +484,12 @@ export class TeamRouter {
     return undefined;
   }
   private localPromptContext(config: ReturnType<typeof readRoutingConfig>): LocalAgentsPromptContext | undefined {
-    if (config.reviewed) return undefined;
-    const readyAgents = this.localAgents.activeAgents().filter(id => id !== 'opencode');
+    const readyAgents = this.localAgents.activeAgents('automatic');
     if (readyAgents.length === 0) return undefined;
     const localCfg = effectiveLocalAgentsConfig(config.localAgents);
     return {
       readyAgents,
-      writePolicy: effectiveLocalAgentWritePolicy(localCfg),
+      writePolicy: localCfg.writePolicy,
     };
   }
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
@@ -548,8 +547,8 @@ export class TeamRouter {
           let settings: ReturnType<typeof readRoutingSettings>;
           try { settings = readRoutingSettings(this.configuration); } catch { return ''; }
           const { config, smartGuidance } = settings;
-          if (!config.behavior.guidance || config.reviewed) return '';
-          const ready = this.localAgents.activeAgents().filter(id => id !== 'opencode');
+          if (!config.behavior.guidance) return '';
+          const ready = this.localAgents.activeAgents('automatic');
           const localCfg = effectiveLocalAgentsConfig(config.localAgents);
           const unifiedInPolicy = localCfg.priority === 'local-first'
             && ready.length > 0
@@ -605,7 +604,7 @@ export class TeamRouter {
       let config: ReturnType<typeof readRoutingConfig>;
       try { config = readRoutingConfig(this.configuration); }
       catch { return next(); }
-      if (((config.reviewed || config.smart || config.scenarioRoutes) && this.isLiveRoot(agent)) || !config.behavior.strict) return next(); // managed tickets do not inherit old fixed bindings
+      if ((hasManagedRouting(config) && this.isLiveRoot(agent)) || !config.behavior.strict) return next(); // managed tickets do not inherit old fixed bindings
       const authorization = this.sessionAuthorization();
       const verdict = validateNativeSubagentCall(config, exec.arguments, {
         ...authorization, parentRoute: parentAgentOptionsForDelegation(agent),

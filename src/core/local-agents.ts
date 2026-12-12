@@ -26,8 +26,9 @@ export const DEFAULT_LOCAL_AGENT_PRIORITY = 'dsh-first';
 export const LOCAL_AGENT_WRITE_POLICIES = Object.freeze(['read-only', 'worktree', 'workspace-write'] as const);
 export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
 const DEFAULT_WRITE_POLICY = 'read-only';
+export const DEFAULT_LOCAL_EXECUTION = Object.freeze({ maxConcurrentPerSession: 10, wakeOnResult: true });
 
-/** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
+/** These categories need an explicit request for either kind of write. */
 export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
 
 export const LOCAL_AGENT_STATUS_PATH = 'api/octopus/status';
@@ -1203,11 +1204,10 @@ export function scenarioPreviews(statuses: readonly LocalAgentStatus[], catalog?
       try {
         if (channel === 'local') {
           if (localError) throw new PreparationRefused(localError);
-          const writeMode=effectiveLocalAgentWritePolicy(config);
-          const worktree=shouldAutoWorktree(writeMode,category);
+          const writeBoundary=localTurnWriteBoundary(config.writePolicy,category);
           const local = rankedLocalTargets(config,statuses,{category,scenario,benchmarks,
-            ...(worktree && {constraints:{requiresWorktree:true}}),
-            writeBoundary:worktree ? 'worktree' : writeMode==='workspace-write' && category!=='code-review' ? 'workspace-write':'read-only',
+            ...(writeBoundary === 'worktree' && {constraints:{requiresWorktree:true}}),
+            writeBoundary,
             ...(profile && {effortProfile:profile}),
             ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
           for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
@@ -1245,7 +1245,7 @@ export function recommendScenarioRoutes(...args:Parameters<typeof scenarioPrevie
 
 /** Concise write-policy summary reused across local-first guidance and reminders. */
 export function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string {
-  if (writePolicy === 'workspace-write') return 'workspace writes enabled; pass `worktree: true` for isolated branches';
+  if (writePolicy === 'workspace-write') return 'workspace writes enabled (code-review/scout default to read-only); pass `worktree: true` for isolated branches';
   if (writePolicy === 'worktree') return 'auto-worktree for edits; code-review/scout stay read-only';
   return 'read-only by default; pass `worktree: true` for isolated edits';
 }
@@ -1259,10 +1259,10 @@ export function buildLocalAgentsGuidance(
   if (readyAgents.length === 0) return config.priority === 'local-first' && !Object.values(config.agents).some(entry => entry.enabled)
     ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
   const list = readyAgents.join(', ');
-  const writePolicy = effectiveLocalAgentWritePolicy(config);
+  const { writePolicy } = config;
   const agyGuidance = readyAgents.includes('agy') ? [agyDispatchGuidance] : [];
   const writeBoundary = writePolicy === 'workspace-write'
-    ? 'Workspace writes are enabled for local agents (pass `worktree: true` for isolated Git branch edits with UI diff/merge).'
+    ? 'Workspace writes are enabled for local agents. Code-review and scout default to read-only. Pass `worktree: true` for isolated Git branch edits with UI diff/merge.'
     : writePolicy === 'worktree'
       ? 'Local agents automatically use isolated Git worktree branches with UI diff/merge for non-read-only tasks (code-review and scout stay read-only; pass `worktree: false` to force read-only, or `worktree: true` to force a worktree).'
       : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';

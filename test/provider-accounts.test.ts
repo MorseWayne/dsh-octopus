@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
 import { CodexAccountStore } from '../src/adapter/dsh/codex-account-store.ts';
 import { OPENCODE_ACCOUNTS_PATH } from '../src/core/local-agent-accounts.ts';
+import { LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_RESUME_PATH, LOCAL_AGENT_START_PATH } from '../src/core/local-agent-runs.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, selectLocalAgentTarget, LOCAL_AGENT_STATUS_TTL_MS } from '../src/core/local-agents.ts';
 import { AcpClient } from '../src/adapter/engines/agy/acp/client.ts';
@@ -71,6 +72,7 @@ const hooks = registerHooks({
 });
 const { NativeHarness } = await import('./helpers.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
+const { installLocalAgentRunRoutes } = await import('../src/adapter/dsh/local-agent-run-routes.ts');
 const { installOpenCodeAccounts } = await import('../src/adapter/dsh/opencode-account-route.ts');
 hooks.deregister();
 Reflect.deleteProperty(globalThis, slot);
@@ -120,6 +122,7 @@ async function fixture(t: TestContext, credentials = true) {
   const stateDir = join(h.directory, 'state');
   const router = new TeamRouter(h.ctx, { routing, stateDir } as never);
   const tools = router.localAgents;
+  installLocalAgentRunRoutes(h.ctx, tools.tracker, tools.routeActions());
   await router.start();
   t.after(async () => { router.stop(); await h.close(); });
   const lead = await h.lead();
@@ -212,6 +215,60 @@ test('changing a probed symlink and a failing record service fail closed without
   assert.doesNotMatch(JSON.stringify(f.h.ctx.logger.buffer.map(l => l.args.map(String))), /synthetic-key/);
 });
 
+test('workbench and tools keep named and anonymous runs separate, including after revocation', async t => {
+  const f = await fixture(t);
+  const { fetch, delegate, h, lead, router } = f;
+  const route = { agent: 'opencode', model, category: 'code-review' };
+  const old = await delegate(route);
+  assert.equal(old.response, 'anonymous');
+  const added = await fetch(add);
+  const [{ accountId }] = added.accounts;
+  assert.match(accountId, /^oc-[0-9a-f]{32}$/);
+  assert.deepEqual(added.accounts, [{ accountId, label: add.label, explicitOnly: true, enabled: true, busy: false }]);
+  await fetch({ action: 'rename', accountId, label: 'copy ' + apiKey }, 409);
+  await fetch({ action: 'rename', accountId, label: 'Work' });
+  const status = await h.tool<any>(lead, 'local_agent_status');
+  const oc = status.agents.find((a: any) => a.id === 'opencode');
+  assert.deepEqual(oc.accounts, [{ accountId, label: 'Work', explicitOnly: true, models: [model], modelsComplete: true, quotaState: 'unknown' }]);
+  assert.equal(oc.signedIn, null);
+  assert.equal(oc.manifest.multiAccount, true);
+  assert.equal(f.keyReads(), 0);
+  assert.equal((await fetch(route, 200, '/' + LOCAL_AGENT_PREVIEW_PATH)).selection.accountId, undefined);
+  const pinned = { ...route, accountId };
+  const preview = await fetch(pinned, 200, '/' + LOCAL_AGENT_PREVIEW_PATH);
+  assert.equal(preview.selection.accountId, accountId);
+  assert.equal(preview.selection.accountPinned, true);
+  for (const change of [{ model: 'private-model' }, { writeMode: 'workspace-write' }, { requiresImageAttachment: true }])
+    assert.equal((await fetch({ ...pinned, ...change }, 200, '/' + LOCAL_AGENT_PREVIEW_PATH)).ok, false);
+  const resumed = await delegate({ resume_run_id: old.runId });
+  assert.equal(resumed.response, 'anonymous');
+  assert.equal(resumed.accountId, undefined);
+  await assert.rejects(delegate({ resume_run_id: old.runId, accountId }), /account/i);
+  const { runId } = await fetch({ ...pinned, prompt: 'inspect', sessionId: lead.id }, 200, '/' + LOCAL_AGENT_START_PATH);
+  const tracker = router.localAgents.tracker;
+  await t.waitFor(() => assert.equal(tracker.get(runId)?.phase, 'completed'));
+  assert.equal(tracker.get(runId)?.evidence?.accountId, accountId);
+  assert.equal((await delegate({ resume_run_id: runId })).response, 'named');
+  assert.equal(f.keyReads(), 2);
+  const enable = (enabled: boolean) => fetch({ action: 'setEnabled', accountId, enabled });
+  await enable(false);
+  assert.equal((await fetch({ action: 'rename', accountId, label: 'Disabled' })).accounts[0].enabled, false);
+  const resume = { runId, prompt: 'continue' };
+  await fetch(resume, 409, '/' + LOCAL_AGENT_RESUME_PATH);
+  await assert.rejects(delegate(pinned), /unavailable/);
+  await enable(true);
+  await fetch(resume, 200, '/' + LOCAL_AGENT_RESUME_PATH);
+  await t.waitFor(() => assert.equal(tracker.get(runId)?.phase, 'completed'));
+  assert.equal(f.keyReads(), 3);
+  await writeFile(f.command, 'replacement');
+  await assert.rejects(delegate({ resume_run_id: runId }), /unavailable|changed/);
+  assert.equal(f.keyReads(), 3);
+  assert.deepEqual((await fetch({ action: 'remove', accountId })).accounts, []);
+  assert.equal(f.records.size, 1);
+  await assert.rejects(delegate({ resume_run_id: runId }), /unavailable/);
+  assert.doesNotMatch(JSON.stringify([status, tracker.list(), h.ctx.logger.buffer.map(l => l.args.map(String))]), /synthetic-key|keyHash|apiKey/);
+});
+
 test('missing credentials leaves OpenCode anonymous and mounts no management route', async t => {
   const f = await fixture(t, false);
   assert.equal(f.routes.has(path), false);
@@ -242,6 +299,40 @@ test('installed Connection authorizes only an owner and unregisters the exact ro
     await plugin.dispose();
     assert.equal((await fetch(post(list), connection.browserPeer)).status, 404);
   });
+
+test('unqualified account IDs cannot choose between executors by order, model or saved priority', async t => {
+  const f = await fixture(t);
+  const { local, router, delegate, fetch } = f;
+  const adapters = router.localAgents.adapterRegistry;
+  const accountId = 'duplicate';
+  for (const id of ['alpha', 'beta']) {
+    adapters.register({
+      manifest: { ...adapters.get('codex').manifest, id, label: id, supportsMcpBridge: [] },
+      async probe() {
+        return { id, label: id, enabled: true, available: true, models: [{ id, label: id, efforts: [] }, { id: 'shared', label: 'shared', efforts: [] }],
+          accounts: [{ accountId, signedIn: true }], probedAt: Date.now() };
+      },
+      async executeTurn(req) { return { response: id, durationMs: 1, threadId: req.resumeThreadId ?? id }; },
+    });
+  }
+  const statuses = await router.localAgents.discovery.probeAll(local);
+  const primary = { channel: 'local' as const, agent: 'beta', model: 'beta', accountId };
+  const options = { category: 'code-review', scenarioRoutes: { 'code-review': { primary } },
+    scenario: { workload: 'repository-code' as const, focus: 'none' as const, image: false, depth: 'routine' as const, minContextTokens: 0 } };
+  for (const rows of [statuses, statuses.slice().reverse()]) {
+    assert.throws(() => selectLocalAgentTarget(local, rows, { ...options, accountId }), /multiple local agents/);
+    assert.equal(selectLocalAgentTarget(local, rows, options).agent, 'beta');
+  }
+  assert.equal((await delegate({ accountId, model: 'alpha' })).response, 'alpha');
+  const target = { accountId, model: 'shared' };
+  await assert.rejects(delegate(target), /multiple local agents/);
+  const preview = await fetch(target, 200, '/' + LOCAL_AGENT_PREVIEW_PATH);
+  assert.match(preview.error, /multiple local agents/);
+  const pinned = await delegate({ ...target, agent: 'alpha' });
+  assert.equal(pinned.accountId, accountId);
+  assert.equal((await delegate({ resume_run_id: pinned.runId })).response, 'alpha');
+  await assert.rejects(delegate({ resume_run_id: pinned.runId, agent: 'beta' }), /original agent/);
+});
 
 test('an automatic executor cannot capture an OpenCode pin even when discovery skipped OpenCode', async t => {
   const f = await fixture(t);

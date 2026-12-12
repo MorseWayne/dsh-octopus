@@ -166,7 +166,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     assert.equal(gh?.serverName, 'github');
   });
 
-  test('preflight reports the pinned executor and honors direct write policy for AGY scout turns', async () => {
+  test('AGY scout and review previews require an explicit request for direct writes', async () => {
     const {ctx} = makeRichFakeContext({id:'owner', session:{header:{}}});
     const routing = createDefaultRoutingConfig();
     routing.localAgents = {...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write'};
@@ -179,7 +179,8 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     assert.deepEqual(missing, {ok:false,refused:true,error:'Requested model "absent" is not available on Codex CLI.'});
     const request = {category:'scout', agent:'agy'};
     for (const [args, expected] of [
-      [request,'workspace-write'],
+      [request,'read-only'],
+      [{...request, writeMode:'workspace-write'},'workspace-write'],
       [{...request, writeMode:'read-only'},'read-only'],
       [{...request, category:'code-review'},'read-only'],
     ] as const) {

@@ -1,4 +1,5 @@
-import { operationParameters, requiredOperations, type WorkspaceRequirements } from '../../core/local-task-capabilities.ts';
+import { dshTurnInputs, operationParameters, requiredOperations, turnInputRequirements, unsupportedTurnInputs,
+  type WorkspaceRequirements } from '../../core/local-task-capabilities.ts';
 import type { prepareCoverage } from './local-agent-worktree.ts';
 import type { FinalCheck, LocalAgentRunSnapshot, LocalAgentPreviewRequest, LocalAgentPreviewSelection, WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { RouteEndpoint } from '../../core/scenario-routing.ts';
@@ -14,6 +15,7 @@ import type { ToolCallParent, ToolDefinition, ToolExecution, ToolRunContext, Too
 import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { legacyScenarioTarget, resolveActiveRegistry } from '../../core/active-registry.ts';
+import { DEFAULT_LOCAL_AGENT_PRIORITY } from '../../core/local-agents.ts';
 import { isCandidateEffort, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, standaloneBrief, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
@@ -31,7 +33,7 @@ type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'octopus_delegate
 export const SMART_HINT = 'Delegate by scenario, primary then fallback. Omit unused options instead of filling in empty strings or objects.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
-  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
+  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal, owner: Agent): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
   config(): RoutingConfig; root(agent: Agent): boolean; teamLead(agent: Agent): boolean;
   teamTool(agent: Agent): ToolDefinition | undefined;
   checkTeamTask(agent: Agent, taskId: string, expectedRevision?: number): number;
@@ -919,6 +921,7 @@ export class ReviewedDispatcher {
     };
     const readPaths = parseStringPathArray(rawReadPaths, 'readPaths', 16);
     const imagePaths = parseStringPathArray(rawImagePaths, 'imagePaths', 5);
+    const inputs = turnInputRequirements(imagePaths, readPaths);
     const requested = smartTargetInput(requestedTarget);
     if (requested && (agentId || accountId || (modelId && modelId !== requested.model) || (effort && effort !== requested.reasoningEffort)))
       throw new PreparationRefused('Conflicting one-time route overrides. Use requestedTarget without agent, accountId or conflicting model/effort.');
@@ -927,7 +930,7 @@ export class ReviewedDispatcher {
       : undefined);
     const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
     setStage('Validating scenario attributes');
-    const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image || Boolean(imagePaths?.length),minContextTokens});
+    const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image || !!inputs.requiresImageAttachment,minContextTokens});
     const args = fields as unknown as DelegateArgs;
     // This local validator reports field names/rules, never prompt or description values.
     try { validateDelegateArgs(args); }
@@ -1066,7 +1069,7 @@ export class ReviewedDispatcher {
         appendAuthorized();
       }
     }
-    const channelPriority = initial.config.localAgents?.priority ?? 'dsh-first';
+    const channelPriority = initial.config.localAgents?.priority ?? DEFAULT_LOCAL_AGENT_PRIORITY;
     const hasOpenLocal = allowOpenLocal && localTool && isDeclared(localTool);
     function* orderedOptions(): Generator<Option> {
       if (hasOpenLocal && channelPriority === 'local-first') yield {channel:'local'};
@@ -1079,6 +1082,8 @@ export class ReviewedDispatcher {
     }
     let dshUnconfirmed = false;
     const workspaceNeeds = requiredOperations(constraints);
+    const channel = team ? dshTurnInputs.team : dshTurnInputs.subagent;
+    const dshRefusal = unsupportedTurnInputs(channel.label, channel, inputs);
     const excluded: string[] = [];
     if (allowOpenLocal && !hasOpenLocal && channelPriority === 'local-first') excluded.push('Local delegation unavailable in this step');
     let selected: Explicit | undefined;
@@ -1094,19 +1099,28 @@ export class ReviewedDispatcher {
       }
       if (candidate.channel === 'local') {
         if (open && dshUnconfirmed) throw new PreparationRefused('DSH readiness unconfirmed. '+excluded.join(' '));
-        if (taskId || !this.access.previewLocal || !localTool || !isDeclared(localTool) || scenario.minContextTokens) {
+        if (taskId) {
+          excluded.push('A Team taskId requires native Team dispatch and cannot be sent to a local executor.');
+          continue;
+        }
+        if (!this.access.previewLocal || !localTool || !isDeclared(localTool) || scenario.minContextTokens) {
           excluded.push((candidate.agent ?? 'local') + ': local execution unavailable for this task');
           continue;
         }
         if ((agentId && candidate.agent !== agentId) || (modelId && candidate.model !== modelId)) continue;
         const pinnedAccount = typeof accountId === 'string' ? accountId : candidate.accountId;
+        // Keep a caller's unqualified account unqualified until the shared selector
+        // has checked for collisions. A configured endpoint already names its agent.
+        const unqualified = !!accountId && !agentId;
+        const target = unqualified ? (typeof modelId === 'string' ? { model: modelId } : {})
+          : candidate.agent ? { agent: candidate.agent, model: candidate.model } : {};
         let preview;
         try {
           preview = await bounded(window,this.access.previewLocal({
-            category:cat.id, ...constraints, ...(candidate.agent && {agent:candidate.agent,model:candidate.model}),
+            category:cat.id, ...constraints, ...inputs, ...target,
             ...(pinnedAccount && {accountId:pinnedAccount}),
             workload:scenario.workload,depth:scenario.depth,focus:scenario.focus,requiresImage:scenario.image,
-            ...(difficulty !== undefined && {difficulty:difficulty as Difficulty}),...(effort && {effort})},window));
+            ...(difficulty !== undefined && {difficulty:difficulty as Difficulty}),...(effort && {effort})},window,agent));
         } catch {
           signal.throwIfAborted();
           if (open) throw new PreparationRefused('Local readiness unconfirmed.');
@@ -1120,6 +1134,7 @@ export class ReviewedDispatcher {
           continue;
         }
         const choice = preview.selection;
+        if (unqualified && (choice.agent !== candidate.agent || choice.model !== candidate.model)) continue;
         const body = JSON.stringify({category:cat.id,prompt:args.prompt,description:args.description,agent:choice.agent,model:choice.model,
           ...(requireTaskReport && {require_task_report:true}),
           ...(readPaths?.length && {read_paths:readPaths}),
@@ -1133,6 +1148,10 @@ export class ReviewedDispatcher {
       }
       const {provider,model} = candidate;
       if (agentId || accountId || (oneTime?.model && oneTime.model !== model)) continue;
+      if (dshRefusal) {
+        if (!excluded.includes(dshRefusal)) excluded.push(dshRefusal);
+        continue;
+      }
       if (workspaceNeeds.length) {
         excluded.push(provider + '/' + model + ': child workspace operations unverified (' + workspaceNeeds.join(', ') + ')');
         continue;
@@ -1180,6 +1199,8 @@ export class ReviewedDispatcher {
       }
     }
     if (!selected) {
+      if ((agentId || accountId) && !excluded.length)
+        throw new PreparationRefused('No local endpoint in the matched scenario accepts this pin. Check the configured agent, model and account.');
       const reason = options.some(o => o.channel === 'local') ? 'No eligible scenario endpoint.' : 'No eligible authorized DSH model.';
       throw new PreparationRefused([reason,...excluded].join(' '));
     }
@@ -1244,13 +1265,8 @@ export class ReviewedDispatcher {
       body = JSON.stringify(args);
     } else {
       const {prompt, description} = standaloneBrief(args);
-      const extraLines = [
-        ...(readPaths?.length ? [`[Reference read paths]\n${readPaths.map(p => `- ${p}`).join('\n')}`] : []),
-        ...(imagePaths?.length ? [`[Attached image paths — inspect with read_image]\n${imagePaths.map(p => `- ${p}`).join('\n')}`] : []),
-      ];
-      const enrichedPrompt = extraLines.length ? `${prompt}\n\n${extraLines.join('\n\n')}` : prompt;
       body = JSON.stringify({
-        prompt: buildCategoryPrompt(cat, enrichedPrompt), description,
+        prompt: buildCategoryPrompt(cat, prompt), description,
         ...(args.name === undefined ? {} : { name: args.name }),
         provider: effectiveTarget.provider, model: effectiveTarget.model,
         ...(effectiveTarget.reasoningEffort === undefined ? {} : { reasoning_effort: effectiveTarget.reasoningEffort }),

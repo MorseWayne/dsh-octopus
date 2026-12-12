@@ -214,6 +214,7 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
       timeoutMs: request.timeoutMs,
       signal: request.signal,
       ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
+      ...(request.requireOriginalThread && { requireOriginalThread: true }),
       ...(request.turnIndex !== undefined ? { turnIndex: request.turnIndex } : {}),
       ...(request.fastMode !== undefined ? { fastMode: request.fastMode } : {}),
       ...(request.modelSupportsFastTier !== undefined ? { modelSupportsFastTier: request.modelSupportsFastTier } : {}),

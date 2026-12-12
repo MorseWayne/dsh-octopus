@@ -36,6 +36,9 @@ export interface AgentSharedToolsView {
   verifiableReadOnlySubset: boolean;
   /** True only for OpenCode, which only requests bridge auth when requiresMcpBridge=true. */
   optInMcpBridgeOnly: boolean;
+  /** Saved permission to ask, not a grant or an MCP probe result. */
+  textSkillEnabled?: boolean;
+  draftTextSkillEnabled?: boolean;
   confinementUnavailable: boolean;
   transports: readonly ('http' | 'stdio')[];
   unavailableReason?: 'missing-executable' | 'signed-out';
@@ -176,6 +179,9 @@ export function deriveAgentSharedToolsStatus(input: {
   const staleSnapshot = Boolean(input.probeError && status);
 
   const savedResult = deriveBaseState(input, bridgeKind);
+  const savedCaps = effectiveHostCapabilitiesConfig(input.hostCapabilities);
+  const draftCaps = input.draftHostCapabilities ?? savedCaps;
+  const showSkill = optInMcpBridgeOnly && manifest?.id === input.id && input.enabled && savedCaps.enabled && !status?.coInstallConflict?.detected;
   let draftState: AgentSharedToolsState | undefined;
   let hasDraftChange = false;
 
@@ -206,6 +212,9 @@ export function deriveAgentSharedToolsStatus(input: {
     bridgeKind,
     verifiableReadOnlySubset,
     optInMcpBridgeOnly,
+    ...(showSkill && { textSkillEnabled: savedCaps.skills }),
+    ...(showSkill && draftCaps.enabled && input.draftEnabled !== false && draftCaps.skills !== savedCaps.skills &&
+      { draftTextSkillEnabled: draftCaps.skills }),
     confinementUnavailable,
     staleSnapshot,
     ...(input.probeError ? { probeError: input.probeError } : {}),
@@ -318,7 +327,7 @@ export function formatSharedToolsStateLabel(
 }
 
 export function formatAgentSharedToolsBadge(view: AgentSharedToolsView, t: Translate): string {
-  const base = formatSharedToolsStateLabel(view.state, {
+  const base = view.textSkillEnabled && view.state === 'team-not-selected' ? t('hostAgentSkillOnly') : formatSharedToolsStateLabel(view.state, {
     verifiableReadOnlySubset: view.verifiableReadOnlySubset,
     optInMcpBridgeOnly: view.optInMcpBridgeOnly,
     ...(view.unknownReason ? { unknownReason: view.unknownReason } : {}),
@@ -406,13 +415,19 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
       break;
   }
 
+  if (view.textSkillEnabled !== undefined) {
+    parts.push(t(view.textSkillEnabled ? 'hostAgentDetailOpenCodeSkill' : 'hostAgentDetailSkillOff'));
+  }
+  if (view.draftTextSkillEnabled !== undefined) {
+    parts.push(t(view.draftTextSkillEnabled ? 'hostAgentDraftSkillOn' : 'hostAgentDraftSkillOff'));
+  }
   if (view.draftState) {
     const nextLabel = formatSharedToolsStateLabel(view.draftState, {
       verifiableReadOnlySubset: view.verifiableReadOnlySubset,
       optInMcpBridgeOnly: view.optInMcpBridgeOnly,
     }, t);
     parts.push(t('hostAgentDetailDraftTransition', { next: nextLabel }));
-  } else if (view.hasDraftChange) {
+  } else if (view.hasDraftChange && view.draftTextSkillEnabled === undefined) {
     parts.push(t('hostAgentDetailDraftPending'));
   }
 

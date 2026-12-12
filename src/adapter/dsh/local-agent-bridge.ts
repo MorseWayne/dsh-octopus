@@ -750,6 +750,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
   const listedReply = Promise.withResolvers<void>();
   let ready = false;
   let admitted = false;
+  let rejectArguments: ((json: string) => boolean) | undefined;
   let denied = false;
   const lifetime = new AbortController();
 
@@ -766,6 +767,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
     const properties = tool.inputSchema.properties;
     if (!isObject(properties) || !Object.hasOwn(properties, 'toolSummary')) delete args.toolSummary;
     if (isolated && !admitted) return textResult('OpenCode MCP call outside the active prompt', true);
+    if (rejectArguments?.(JSON.stringify(args))) return textResult('OpenCode MCP arguments rejected', true);
     if (isolated && active.has(id)) return textResult('Duplicate active request id', true);
     if (active.size >= limit) return textResult('Bridge concurrency limit reached', true);
     const controller = new AbortController();
@@ -873,6 +875,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
 
   const subscriptions: (() => void)[] = [];
   const revoke = () => {
+    rejectArguments = undefined;
     shared?.dispose();
     for (const off of subscriptions.splice(0)) off();
     lifetime.abort();
@@ -920,9 +923,10 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
       if (!bound || lifetime.signal.aborted || !listed.every(tool => stillAuthorized(tool.name))) throw new Error('Required OpenCode MCP initialize/tools/list handshake failed');
       ready = true;
     },
-    beginPrompt() {
+    beginPrompt(blocked) {
       if (!ready || admitted || denied || lifetime.signal.aborted || !listed.every(tool => stillAuthorized(tool.name)))
         throw new Error('Required OpenCode MCP grant unavailable at prompt submission');
+      rejectArguments = blocked;
       admitted = true;
     },
     assertSucceeded() {

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
+import { DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
 import { resolveRoutingSettings } from '../../core/routing-policy.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 
@@ -9,8 +10,8 @@ const text = () => Schema.string().pattern(/\S/);
 export const Config = Schema.object({
   routing: Schema.any().volatile(), stateDir: text(), agyAcp: Schema.dict(Schema.any()),
   localAgentExecution: Schema.object({
-    maxConcurrentPerSession: Schema.natural().min(1).default(10),
-    wakeOnResult: Schema.boolean().default(true),
+    maxConcurrentPerSession: Schema.natural().min(1).default(DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession),
+    wakeOnResult: Schema.boolean().default(DEFAULT_LOCAL_EXECUTION.wakeOnResult),
   }),
 });
 export type Config = ReturnType<typeof Config>;

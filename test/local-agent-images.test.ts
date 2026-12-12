@@ -5,7 +5,13 @@ import { dataUrlForImage, validateLocalAgentImages, MAX_LOCAL_AGENT_IMAGE_BYTES 
 import { codexUserInput } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import { agyPromptInput } from '../src/adapter/engines/agy/acp/protocol.ts';
 import { buildCodexExecArgs } from '../src/adapter/dsh/local-agent-executor.ts';
-import { localAgentResumeRoute, localAgentQueueRoute, workbenchRoute, localAgentImageRoute, LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import {
+  localAgentResumeRoute,
+  localAgentQueueRoute,
+  workbenchRoute,
+  localAgentImageRoute,
+} from '../src/adapter/dsh/local-agent-run-routes.ts';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

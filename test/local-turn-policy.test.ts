@@ -1,0 +1,589 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
+import { LocalAgentTurnDriver } from '../src/adapter/dsh/local-agent-turn-driver.ts';
+import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
+import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktree.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentResumeRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
+import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
+import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { AccountModelUnsupportedError, BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig,
+  type LocalAgentStatus } from '../src/core/local-agents.ts';
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'turn-policy-'));
+  const cwd = join(dir, 'project'), reference = join(dir, 'reference');
+  mkdirSync(cwd);
+  mkdirSync(reference);
+  const owner = { id: 'owner', session: { id: 'owner', header: { cwd } } };
+  const policy = { sessionId: owner.id, workspaceRoot: cwd, mode: 'workspace-write' };
+  const routing = createDefaultRoutingConfig();
+  const local = routing.localAgents = createDefaultLocalAgentsConfig();
+  local.priority = 'local-first';
+  local.writePolicy = 'workspace-write';
+  local.agents.opencode = { enabled: true };
+  local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
+  const calls: LocalAgentExecutionRequest[] = [];
+  const state = { available: true, signedIn: true, account: 'original', model: 'model', owner, probe: () => {} };
+  const adapters = Object.values(BUILTIN_AGENT_MANIFESTS).map((manifest): AgentAdapter => ({
+    manifest, requiresExecutable: true,
+    async probe(): Promise<LocalAgentStatus> {
+      state.probe();
+      const id = manifest.id;
+      return { id, label: id, command: 'fixture', enabled: true, available: state.available, signedIn: state.signedIn,
+        probedAt: Date.now(), models: [{ id: state.model, label: 'Fixture', efforts: [], imageInput: true }],
+        ...(id === 'opencode' && { verifiedMcpBridge: 'http' }),
+        ...(id === 'agy' && { accounts: [{ accountId: state.account, signedIn: state.signedIn }] }) };
+    },
+    async executeTurn(req) {
+      calls.push(req);
+      return { durationMs: 1, response: 'reply', threadId: req.resumeThreadId ?? 'thread' };
+    },
+  }));
+  const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry(adapters) });
+  const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  let registry: { get(name: string, owner: unknown): { execute(input: object, exec: object): Promise<{runId: string}> } };
+  const ctx = {
+    agents: { get: () => state.owner, list: () => [state.owner] },
+    get: (name: string) => name === 'sandboxPolicy' ? { resolve: () => policy } : undefined,
+    tools: { include: (reg: typeof registry) => { registry = reg; } },
+    effect() {}, logger: { warn() {} },
+  };
+  const tools = new LocalAgentTools(ctx as never, { config: () => routing, root: () => true }, { discovery, tracker });
+  tools.install();
+  tools.stopMaintenanceTimers();
+  tools.refresh(owner as never);
+  let seq = 0;
+  const delegate = (input: object) => registry.get('local_agent_delegate', owner).execute({
+    prompt: 'read', description: 'test', category: 'scout', run_in_background: false, ...input,
+  }, { agent: owner, signal: new AbortController().signal, callId: 'call-' + ++seq });
+  const wait = (id: string, turn: number) => t.waitFor(() => assert.ok(tracker.turnResult(id, turn)));
+  t.after(() => {
+    tracker.flushToDisk();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { tools, tracker, delegate, wait, local, routing, calls, state, cwd, reference, policy, dir };
+}
+
+test('scout and code-review need explicit writes, local permission and the current parent workspace', async t => {
+  const { tools, delegate, calls, tracker, local, policy, reference } = fixture(t);
+  for (const category of ['scout', 'code-review']) {
+    const args = { category, agent: 'codex' };
+    const preview = await tools.previewRoute(args);
+    assert.ok(preview.ok && preview.selection.writeBoundary === 'read-only');
+    await delegate({ ...args, worktree: false });
+    assert.equal(calls.at(-1)?.allowWrite, false);
+    await delegate({ ...args, constraints: { writeMode: 'workspace-write' } });
+    assert.equal(calls.at(-1)?.allowWrite, true);
+    assert.equal(calls.at(-1)?.inWorktree, false);
+  }
+  await assert.rejects(delegate({ agent: 'codex', cwd: reference, category: 'deep' }), /parent write policy/);
+  policy.mode = 'read-only';
+  await assert.rejects(delegate({ agent: 'codex', worktree: true }), /parent write policy/);
+  assert.equal((await tools.previewRoute({ agent: 'codex', writeMode: 'workspace-write' })).ok, false);
+  policy.mode = 'workspace-write';
+  local.writePolicy = 'worktree';
+  await assert.rejects(delegate({ constraints: { writeMode: 'workspace-write' } }), /workspace-write/);
+  await assert.rejects(delegate({ worktree: true, constraints: { writeMode: 'read-only' } }), /Conflicting/);
+  assert.equal(calls.length, 4);
+  assert.equal(tracker.list().length, 4);
+});
+
+test('a writable subdirectory does not authorize creating a worktree for the enclosing repository', async t => {
+  const { delegate, calls, dir, cwd } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-qb', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', 'commit', '--allow-empty', '-qm', 'base');
+  const branches = git('branch', '--list');
+  await assert.rejects(delegate({ agent: 'codex', cwd, worktree: true }), /parent write policy/);
+  assert.equal(git('branch', '--list'), branches);
+  assert.equal(calls.length, 0);
+});
+
+test('approval cannot pick an executor, relax review or switch the original account and workspace', async t => {
+  const { tools, tracker, delegate, local, calls, state, reference } = fixture(t);
+  local.agyPermissionReview = true;
+  for (const approvalPolicy of ['auto', 'review', 'file-only'] as const) {
+    assert.equal((await tools.previewRoute({ approvalPolicy })).ok, false);
+    assert.equal((await tools.startRunFromUi({ prompt: 'check', approvalPolicy })).ok, false);
+    await assert.rejects(delegate({ approval_policy: approvalPolicy }), /AGY/);
+  }
+  await assert.rejects(delegate({ agent: 'agy', approval_policy: 'auto' }), /relax/);
+  await assert.rejects(delegate({ agent: 'agy', approval_policy: 'review', approvalPolicy: 'file-only' }), /Conflicting/);
+  const first = await delegate({ agent: 'agy', read_paths: [reference] });
+  assert.equal(calls[0]?.approvalPolicy, 'review');
+  assert.deepEqual(calls[0]?.additionalReadRoots, [reference]);
+  const follow = { resume_run_id: first.runId };
+  await assert.rejects(delegate({ ...follow, cwd: reference }), /original workspace/);
+  await assert.rejects(delegate({ ...follow, agent: 'codex' }), /original agent/);
+  await assert.rejects(delegate({ ...follow, account_id: 'other' }), /switch account/);
+  state.account = 'new';
+  await assert.rejects(delegate(follow), /original|account/i);
+  state.account = 'original';
+  await delegate({ ...follow, approval_policy: 'file-only' });
+  assert.equal(calls[1]?.approvalPolicy, 'file-only');
+  assert.equal(calls[1]?.additionalReadRoots, undefined);
+  assert.equal(tracker.get(first.runId)?.readPaths, undefined);
+  local.agyPermissionReview = false;
+  await assert.rejects(delegate({ ...follow, approval_policy: 'review' }), /relax/);
+  await delegate({ ...follow, read_paths: [reference] });
+  assert.equal(calls[2]?.approvalPolicy, 'file-only');
+  assert.deepEqual(calls[2]?.additionalReadRoots, [reference]);
+  const route = localAgentResumeRoute(tools.routeActions());
+  for (const fields of [{ approval_policy: 'file-only', approvalPolicy: 'auto' }, { accountId: 'original', account_id: 'new' }, { cwd: reference }]) {
+    const response = await route.fetch(new Request('http://fixture/runs/resume', {
+      method: 'POST', body: JSON.stringify({ ...fields, runId: first.runId, prompt: 'test' }),
+    }));
+    assert.equal(response.status, 400);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(tracker.get(first.runId)?.turns, 3);
+});
+
+test('a scenario-selected OpenCode bridge needs a Team whitelist and the original ToolStep', async t => {
+  const { tools, routing, local, tracker, delegate, calls } = fixture(t);
+  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'opencode', model: 'model' } } };
+  const bridge = local.hostCapabilities!;
+  bridge.enabled = true;
+  bridge.allowWhitelistInReadOnly = true;
+  bridge.allowedTools = ['mnemon_recall'];
+  const args = { category: 'scout', requiresMcpBridge: true };
+  const preview = await tools.previewRoute(args);
+  assert.ok(!preview.ok && /read-only Team/.test(preview.error));
+  const dispatch = () => delegate({ constraints: { requiresMcpBridge: true }, run_in_background: true });
+  await assert.rejects(dispatch(), /read-only Team/);
+  bridge.allowedTools = ['team_task_get'];
+  bridge.allowWhitelistInReadOnly = false;
+  assert.equal((await tools.previewRoute(args)).ok, false);
+  bridge.allowWhitelistInReadOnly = true;
+  assert.ok((await tools.previewRoute(args)).ok);
+  await assert.rejects(dispatch(), /original tool step/);
+  assert.equal((await tools.startRunFromUi({ ...args, prompt: 'query' })).ok, false);
+  assert.equal(tracker.list().length, 0);
+  assert.equal(calls.length, 0);
+});
+
+test('a required bridge that cannot start leaves both new and resumed turns unadmitted', async t => {
+  const { delegate, local, tracker, tools, calls } = fixture(t);
+  local.hostCapabilities!.enabled = true;
+  const constraints = { requiresMcpBridge: true };
+  await assert.rejects(delegate({ agent: 'codex', constraints }), /bridge is unavailable/);
+  assert.equal(tracker.list().length, 0);
+  const { runId } = await delegate({ agent: 'codex' });
+  const before = tracker.get(runId)!;
+  assert.equal((await tools.resumeRunFromUi(runId, 'requires bridge', { constraints })).ok, false);
+  assert.equal(tracker.get(runId)?.turns, before.turns);
+  assert.deepEqual(tracker.get(runId)?.transcript, before.transcript);
+  assert.equal(calls.length, 1);
+});
+
+test('queue admission rechecks policy, model, account and parent without losing image refs or starting twice', async t => {
+  const { tools, local, tracker, delegate, wait, calls, policy, state, dir } = fixture(t);
+  const { runId } = await delegate({ category: 'deep', agent: 'agy' });
+  const item = tracker.enqueuePrompt(runId, { prompt: 'inspect screenshot', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
+  tracker.setQueuePaused(runId, true);
+  const replacement = await tools.queueActionFromUi(runId, { action: 'steer', itemId: item.id,
+    images: [{ mimeType: 'image/png', dataBase64: 'ZGVm' }] });
+  assert.ok(!replacement.ok && /replace images/.test(replacement.error));
+  assert.deepEqual(tracker.get(runId)?.queuedPrompts, [item]);
+  const resume = () => tools.queueActionFromUi(runId, { action: 'resume-queue' });
+  const blocked = async () => {
+    const result = await resume();
+    assert.equal(result.ok, false, JSON.stringify(result));
+    const snapshot = tracker.get(runId)!;
+    assert.equal(snapshot.turns, 1);
+    assert.equal(snapshot.queuePaused, true);
+    assert.deepEqual(snapshot.queuedPrompts, [item]);
+    assert.equal(tracker.resolveImages(runId, item.images!)[0]?.dataBase64, 'YWJj');
+    assert.equal(calls.length, 1);
+  };
+  local.writePolicy = 'worktree';
+  await blocked();
+  local.writePolicy = 'workspace-write';
+  policy.mode = 'read-only';
+  await blocked();
+  policy.mode = 'workspace-write';
+  state.available = false;
+  await blocked();
+  state.available = true;
+  state.signedIn = false;
+  await blocked();
+  state.signedIn = true;
+  state.model = 'other';
+  await blocked();
+  state.model = 'model';
+  state.account = 'other';
+  await blocked();
+  state.account = 'original';
+  local.agents.agy.enabled = false;
+  await blocked();
+  local.agents.agy.enabled = true;
+  state.probe = () => { policy.mode = 'read-only'; };
+  await blocked();
+  policy.mode = 'workspace-write';
+  state.probe = () => {};
+  tracker.flushToDisk();
+  assert.deepEqual(new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') }).get(runId)?.queuedPrompts, [item]);
+  const retries = await Promise.all([resume(), resume()]);
+  assert.equal(retries.filter(r => r.ok && r.turn === 2).length, 1);
+  await wait(runId, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.images?.[0]?.dataBase64, 'YWJj');
+  assert.equal(calls[1]?.accountId, 'original');
+  assert.equal(calls[1]?.resumeThreadId, 'thread');
+  assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
+});
+
+test('handoff drops direct writes and external read paths, and looser policy cannot promote a read-only follow-up', async t => {
+  const { tools, tracker, delegate, local, calls, wait, reference, cwd } = fixture(t);
+  await assert.rejects(delegate({ agent: 'codex', category: 'deep', read_paths: [reference] }), /additional read paths/);
+  const { runId } = await delegate({ agent: 'agy', category: 'deep', read_paths: [reference] });
+  assert.equal(calls[0]?.allowWrite, true);
+  assert.deepEqual(calls[0]?.additionalReadRoots, [reference]);
+  const handoff = await tools.handoffRunFromUi(runId, { targetAgent: 'codex' });
+  assert.ok(handoff.ok);
+  await wait(handoff.runId, 1);
+  assert.equal(calls[1]?.allowWrite, false);
+  assert.equal(calls[1]?.additionalReadRoots, undefined);
+  assert.equal(calls[1]?.cwd, cwd);
+  assert.equal(tracker.get(handoff.runId)?.readPaths, undefined);
+  assert.equal(tracker.get(handoff.runId)?.sessionId, 'owner');
+  assert.deepEqual(tracker.get(runId)?.readPaths, [reference]);
+  local.writePolicy = 'read-only';
+  const read = await delegate({ category: 'deep', agent: 'codex' });
+  local.writePolicy = 'workspace-write';
+  assert.ok((await tools.resumeRunFromUi(read.runId, 'continue')).ok);
+  await wait(read.runId, 2);
+  assert.equal(calls.at(-1)?.allowWrite, false);
+});
+
+test('direct dispatch and preview check the actual payload before choosing a configured executor', async t => {
+  const { tools, routing, delegate, calls, tracker, reference, wait } = fixture(t);
+  const primary = { channel: 'local', agent: 'opencode', model: 'model' } as const;
+  const fallback = { ...primary, agent: 'agy' };
+  routing.scenarioRoutes = { scout: { primary, fallback } };
+  const request = { category: 'scout' };
+  const preview = await tools.previewRoute({ ...request, requiresAdditionalReadRoots: true });
+  assert.ok(preview.ok && preview.selection.agent === 'agy');
+  const explicit = await tools.previewRoute({ ...request, agent: 'opencode', requiresAdditionalReadRoots: true });
+  assert.ok(!explicit.ok && /additional read paths/.test(explicit.error));
+  await assert.rejects(delegate({ agent: 'opencode', read_paths: [reference] }), /additional read paths/);
+  await assert.rejects(delegate({ read_paths: [join(reference, 'secret-filename')] }),
+    err => err instanceof Error && /does not exist/.test(err.message) && !err.message.includes('secret-filename'));
+  assert.equal(tracker.list().length, 0);
+  await delegate({ read_paths: [reference] });
+  assert.equal(calls[0]?.agent, 'agy');
+  assert.deepEqual(calls[0]?.additionalReadRoots, [reference]);
+  assert.equal(calls[0]?.allowWrite, false);
+
+  // The fixture advertises a vision model even on the text-only endpoint.
+  routing.scenarioRoutes.scout = { primary, fallback: { ...primary, agent: 'codex' } };
+  await delegate({ constraints: { requiresImage: true }, image_paths: [], read_paths: [] });
+  assert.equal(calls[1]?.agent, 'opencode');
+  const images = [{ mimeType: 'image/png', dataBase64: 'YWJj' }];
+  const refused = await tools.startRunFromUi({ ...request, agent: 'opencode', prompt: 'Inspect', images });
+  assert.ok(!refused.ok && /image attachments/.test(refused.error));
+  const accepted = await tools.startRunFromUi({ ...request, prompt: 'Inspect', images });
+  assert.ok(accepted.ok);
+  await wait(accepted.runId, 1);
+  assert.equal(calls[2]?.agent, 'codex');
+  assert.ok(calls[2]?.images?.[0]?.localPath);
+  assert.equal(calls[2]?.images?.[0]?.dataBase64, undefined);
+  assert.equal(calls.length, 3);
+});
+
+test('only parent-backed AGY registrations inherit the child confinement prerequisite', async t => {
+  const { tools, delegate, calls, routing } = fixture(t);
+  const adapter = tools.adapterRegistry.get('agy');
+  const manifest = { ...adapter.manifest, supportsStrictReadOnly: false, supportsWorktreeConfinement: false };
+  Object.defineProperty(adapter, 'manifest', { value: manifest });
+  const args = { agent: 'agy', category: 'scout' };
+  await delegate(args);
+  assert.equal(calls[0]?.agent, 'agy');
+  Object.defineProperty(adapter, 'requiresParent', { value: true });
+  const refused = await tools.previewRoute(args);
+  assert.ok(!refused.ok && /confined child/.test(refused.error));
+  await assert.rejects(delegate(args), /confined child/);
+  routing.scenarioRoutes = { scout: { primary: {channel:'local',agent:'agy',model:'model'},
+    fallback:{channel:'local',agent:'codex',model:'model'} } };
+  await delegate({});
+  assert.deepEqual(calls.map(req => req.agent), ['agy','codex']);
+});
+
+test('cold recovery cannot attach history to a newly selected account or implicit model', async t => {
+  const { tools, tracker, calls, cwd, state } = fixture(t);
+  for (const meta of [{ agent: 'codex' }, { agent: 'agy', model: 'model' }, { agent: 'codex', model: 'obsolete' }]) {
+    const id = tracker.start({ ...meta, cwd, sessionId: 'owner', category: 'scout', readOnly: true, background: true,
+      prompt: 'private history', description: 'interrupted' });
+    tracker.finish(id, { phase: 'failed' });
+    assert.equal((await tools.resumeRunFromUi(id, 'again')).ok, false);
+    assert.equal(tracker.get(id)?.turns, 1);
+  }
+  const id = tracker.start({ agent: 'codex', model: state.model, cwd, sessionId: 'owner', category: 'scout',
+    readOnly: true, background: true, prompt: 'private history', description: 'interrupted' });
+  tracker.finish(id, { phase: 'failed' });
+  state.probe = () => { state.owner = { ...state.owner }; };
+  assert.equal((await tools.resumeRunFromUi(id, 'again')).ok, false);
+  assert.equal(calls.length, 0);
+});
+
+test('replacing the project at the same path blocks resume and handoff', async t => {
+  const { tools, delegate, cwd, calls, tracker } = fixture(t);
+  const { runId } = await delegate({ agent: 'codex' });
+  renameSync(cwd, cwd + '-original');
+  mkdirSync(cwd);
+  assert.equal((await tools.resumeRunFromUi(runId, 'continue')).ok, false);
+  assert.equal((await tools.handoffRunFromUi(runId, { targetAgent: 'agy' })).ok, false);
+  assert.equal(tracker.get(runId)?.turns, 1);
+  assert.equal(calls.length, 1);
+});
+
+test('start, resume and handoff publish each tool event after its activity, metadata and transcript', async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const activity = t.mock.method(LocalAgentTurnDriver.prototype, 'noteActivity');
+  const published: string[] = [];
+  const append = tracker.appendEvent.bind(tracker);
+  t.mock.method(tracker, 'appendEvent', (...args: Parameters<typeof append>) => {
+    const [id, kind, summary] = args;
+    if (kind === 'tool') {
+      const snapshot = tracker.get(id);
+      assert.deepEqual(activity.mock.calls.at(-1)?.arguments, [id, { kind, summary, toolStatus: 'running' }]);
+      assert.equal(snapshot?.threadId, snapshot?.agent + '-thread');
+      assert.deepEqual(snapshot?.usage, { tokens: published.length + 1 });
+      assert.equal(snapshot?.transcript?.at(-1)?.id, summary);
+      if (snapshot?.turns === 2) assert.equal(tracker.handoffCorrection(id), 'follow-up');
+      published.push(id);
+    }
+    append(...args);
+  });
+  for (const agent of ['codex', 'agy']) {
+    tools.adapterRegistry.get(agent).executeTurn = async req => {
+      const summary = agent + '-' + req.turnIndex;
+      const threadId = agent + '-thread';
+      req.onEvent?.({ kind: 'tool', summary, detail: 'reading', threadId, usage: { tokens: published.length + 1 },
+        transcript: { id: summary, kind: 'tool', title: summary, toolName: 'read', startedAt: 1, updatedAt: 2, status: 'running' } });
+      return { threadId, response: 'ok', durationMs: 1 };
+    };
+  }
+  const { runId } = await delegate({ agent: 'codex' });
+  await delegate({ resume_run_id: runId, prompt: 'follow-up' });
+  const next = await tools.handoffRunFromUi(runId, { targetAgent: 'agy' });
+  assert.ok(next.ok);
+  await wait(next.runId, 1);
+  assert.deepEqual(published, [runId, runId, next.runId]);
+  const events = (id: string) => tracker.get(id)?.events.filter(e => e.kind === 'tool').map(e => [e.summary, e.detail]);
+  assert.deepEqual(events(runId), [['codex-1', 'reading'], ['codex-2', 'reading']]);
+  assert.deepEqual(events(next.runId), [['agy-1', 'reading']]);
+});
+
+test('late callbacks from account retry, prior turn and cancellation cannot replace live control or write events', async t => {
+  const { tools, tracker, delegate, wait } = fixture(t);
+  const adapter = tools.adapterRegistry.get('agy');
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...await probe(...args), accounts: [
+    { accountId: 'first', signedIn: true }, { accountId: 'second', signedIn: true },
+  ] });
+  const stale = t.mock.fn(async () => true);
+  const steer = t.mock.fn(async () => true);
+  const attempts: LocalAgentExecutionRequest[] = [];
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  adapter.executeTurn = async req => {
+    attempts.push(req);
+    if (req.accountId === 'first')
+      throw new UnsupportedModelError('first', req.cliModel, 'rejected', 'account-specific model selection');
+    req.onEvent?.({ kind: 'meta', summary: 'ready', threadId: 'thread', agyCliVersion: '1.2.3' });
+    req.onLiveControl?.({ steer, interrupt: async () => {} });
+    await gates[req.turnIndex! - 1]!.promise;
+    return { threadId: 'thread', response: 'ok', durationMs: 1 };
+  };
+  const replay = (req: LocalAgentExecutionRequest) => {
+    req.onEvent?.({ kind: 'tool', summary: 'stale', threadId: 'wrong', agyTerminalRequested: true });
+    req.onLiveControl?.(undefined);
+    req.onLiveControl?.({ steer: stale, interrupt: async () => {} });
+  };
+  const { runId } = await delegate({ agent: 'agy', run_in_background: true });
+  for (const [i, gate] of gates.entries()) {
+    const turn = i + 1;
+    try {
+      if (i) assert.ok((await tools.resumeRunFromUi(runId, 'continue')).ok);
+      await t.waitFor(() => assert.equal(attempts.length, turn + 1));
+      replay(attempts[i]!);
+      const result = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'clarify' });
+      assert.ok(result.ok && result.turn === turn);
+      assert.equal(steer.mock.callCount(), turn);
+      assert.equal(stale.mock.callCount(), 0);
+      if (i) {
+        assert.equal(tracker.cancel(runId), 'requested');
+        replay(attempts.at(-1)!);
+      }
+    } finally { gate.resolve(); }
+    await wait(runId, turn);
+    const run = tracker.get(runId);
+    assert.equal(run?.phase, i ? 'killed' : 'completed');
+    assert.equal(run?.threadId, 'thread');
+    assert.equal(run?.events.some(e => e.summary === 'stale'), false);
+    assert.deepEqual(run?.evidence?.agyReadOnlyProbe, { observedTerminalRequest: false, cliVersion: '1.2.3' });
+  }
+});
+
+test('tightening policy while a turn runs blocks live steer and pauses automatic drain until one retry', async t => {
+  const { tools, local, delegate, calls, tracker, wait } = fixture(t);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const steer = t.mock.fn(async () => true);
+  const original = tools.adapterRegistry.get('codex').executeTurn;
+  t.mock.method(tools.adapterRegistry.get('codex'), 'executeTurn', async (req: LocalAgentExecutionRequest) => {
+    req.onEvent?.({ kind: 'meta', summary: 'ready', threadId: 'thread' });
+    req.onLiveControl?.({ steer, interrupt: async () => {} });
+    entered.resolve();
+    await release.promise;
+    req.onLiveControl?.(undefined);
+    return original(req);
+  }, { times: 1 });
+  const { runId } = await delegate({ agent: 'codex', category: 'deep', run_in_background: true });
+  await entered.promise;
+  try {
+    const live = await tools.queueActionFromUi(runId, { action: 'steer', prompt: 'clarification' });
+    assert.ok(live.ok && live.steered && live.turn === 1);
+    assert.ok((await tools.queueActionFromUi(runId, { action: 'enqueue', prompt: 'next' })).ok);
+    local.writePolicy = 'read-only';
+    const itemId = tracker.get(runId)!.queuedPrompts![0]!.id;
+    assert.equal((await tools.queueActionFromUi(runId, { action: 'steer', itemId })).ok, false);
+    assert.equal(steer.mock.callCount(), 1);
+  } finally { release.resolve(); }
+  await t.waitFor(() => assert.equal(tracker.get(runId)?.queuePaused, true));
+  assert.equal(tracker.get(runId)?.turns, 1);
+  assert.equal(tracker.get(runId)?.queuedPrompts?.[0]?.prompt, 'next');
+  local.writePolicy = 'workspace-write';
+  assert.ok((await tools.queueActionFromUi(runId, { action: 'resume-queue' })).ok);
+  await wait(runId, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.prompt, 'next');
+});
+
+test('a shared handoff needs a confined, authorized target and restores ownership if launch fails', async t => {
+  const { tools, tracker, wait, state, policy, dir, cwd, reference, calls } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  git('init', '-qb', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', 'commit', '--allow-empty', '-qm', 'base');
+  const wt = await createLocalAgentWorktree(cwd, 'original', join(dir, 'worktrees'));
+  const id = tracker.start({ cwd: wt.path, worktree: wt, sessionId: 'owner', agent: 'codex',
+    readOnly: false, readPaths: [reference], model: 'model', category: 'deep', description: 'source', background: true });
+  tracker.finish(id, { phase: 'completed', response: 'ready', threadId: 'source-thread' });
+  const handoff = (targetAgent = 'agy') => tools.handoffRunFromUi(id, { targetAgent, shareWorktree: true });
+  assert.equal((await handoff('opencode')).ok, false);
+  state.available = false;
+  assert.equal((await handoff()).ok, false);
+  state.available = true;
+  state.probe = () => { policy.mode = 'read-only'; };
+  assert.equal((await handoff()).ok, false);
+  assert.equal(tracker.get(id)?.worktree?.status, 'active');
+  assert.equal(tracker.list().length, 1);
+  assert.equal(calls.length, 0);
+  state.probe = () => {};
+  policy.mode = 'workspace-write';
+  const rejected = t.mock.method(tools.adapterRegistry.get('agy'), 'executeTurn', async () => { throw Error('startup refused'); });
+  const failed = await handoff();
+  assert.ok(failed.ok);
+  await wait(failed.runId, 1);
+  assert.equal(rejected.mock.callCount(), 1);
+  rejected.mock.restore();
+  const restored = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
+  assert.equal(restored.get(id)?.worktree?.status, 'active');
+  assert.equal(restored.get(id)?.threadId, 'source-thread');
+  assert.equal(restored.get(failed.runId)?.canResume, false);
+  const accepted = await handoff();
+  assert.ok(accepted.ok);
+  await wait(accepted.runId, 1);
+  assert.equal(calls[0]?.cwd, wt.path);
+  assert.equal(calls[0]?.allowWrite, true);
+  assert.equal(calls[0]?.additionalReadRoots, undefined);
+  assert.equal(tracker.get(id)?.worktree?.handedOffToRunId, accepted.runId);
+  assert.deepEqual(tracker.list().filter(s => s.worktree?.status === 'active').map(s => s.runId), [accepted.runId]);
+});
+
+test('a third-party adapter can reject a fresh account before submission, never replay a possibly started turn', async t => {
+  const { tools, delegate, tracker, routing, calls } = fixture(t);
+  const agent = 'test-engine', model = 'synthetic';
+  let failure = 'before';
+  tools.adapterRegistry.register({
+    manifest: { ...BUILTIN_AGENT_MANIFESTS.codex, id: agent, multiAccount: true, supportsMcpBridge: [] },
+    async probe() {
+      return { id: agent, label: agent, enabled: true, available: true, probedAt: 1,
+        models: [{ id: model, label: model, efforts: ['low', 'high'] }],
+        accounts: ['A', 'B', 'C'].map(accountId => ({ accountId, signedIn: true, preferred: accountId === 'A',
+          modelEfforts: { [model]: [accountId === 'A' ? 'low' : 'high'] } })) };
+    },
+    async executeTurn(req) {
+      calls.push(req);
+      if (req.accountId === 'C' && !req.resumeThreadId) return { response: 'ok', durationMs: 1, threadId: 'bound' };
+      if (failure === 'accepted') req.onEvent?.({ kind: 'meta', summary: 'accepted', promptAccepted: true });
+      if (failure === 'activity') req.onEvent?.({ kind: 'tool', summary: 'already running' });
+      if (failure === 'ordinary') throw Object.assign(new Error('unsupported'), { beforePrompt: true, accountId: 'B', model });
+      throw new AccountModelUnsupportedError(failure === 'account' ? 'other' : req.accountId!,
+        failure === 'model' ? 'other' : req.cliModel, 'unsupported', failure !== 'late');
+    },
+  });
+  routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent, model }, effort: 'high' } };
+  const preview = await tools.previewRoute({ agent, category: 'scout' });
+  assert.ok(preview.ok && preview.selection.accountId === 'B' && preview.selection.effort === 'high');
+  const { runId } = await delegate({ model });
+  assert.deepEqual(calls.splice(0).map(r => [r.accountId, r.cliEffort]), [['B', 'high'], ['C', 'high']]);
+  assert.equal(tracker.get(runId)?.evidence?.accountId, 'C');
+  assert.match(tracker.get(runId)!.routeSummary!, /account C/);
+  await assert.rejects(delegate({ resume_run_id: runId }), /unsupported/);
+  assert.deepEqual(calls.splice(0).map(r => r.accountId), ['C']);
+  await assert.rejects(delegate({ model, account_id: 'B' }), /unsupported/);
+  assert.deepEqual(calls.splice(0).map(r => r.accountId), ['B']);
+  for (failure of ['ordinary', 'account', 'model', 'late', 'accepted', 'activity']) {
+    await assert.rejects(delegate({ model }), /unsupported/);
+    assert.deepEqual(calls.splice(0).map(r => r.accountId), ['B'], failure);
+  }
+});
+
+test('a vision extension can receive inline images on new and bound turns without acquiring a read-only bridge or read roots', async t => {
+  const { tools, local, wait, calls, reference } = fixture(t);
+  const agent = 'vision-fixture';
+  tools.adapterRegistry.register({
+    manifest: { ...BUILTIN_AGENT_MANIFESTS.agy, id: agent, label: agent, multiAccount: false,
+      supportsImageAttachments: true, supportsAdditionalReadRoots: true, mcpBridgeScope: 'read-only' },
+    async probe() {
+      return { id: agent, label: agent, enabled: true, available: true, probedAt: 1,
+        models: [{ id: 'vision', label: 'vision', efforts: [], imageInput: true }] };
+    },
+    async executeTurn(req) {
+      calls.push(req);
+      return { response: 'ok', durationMs: 1, threadId: 'bound' };
+    },
+  });
+  local.hostCapabilities!.enabled = true;
+  const images = [{ mimeType: 'image/png', dataBase64: 'YWJj' }];
+  const start = { agent, category: 'scout', prompt: '', images };
+  const selected = await tools.previewRoute({ agent, category: 'scout', requiresImageAttachment: true });
+  assert.ok(selected.ok);
+  const result = await tools.startRunFromUi(start);
+  assert.ok(result.ok, JSON.stringify(result));
+  await wait(result.runId, 1);
+  assert.ok((await tools.resumeRunFromUi(result.runId, '', { images })).ok);
+  await wait(result.runId, 2);
+  assert.equal(calls[1]?.resumeThreadId, 'bound');
+  for (const req of calls) {
+    assert.equal(req.images?.[0]?.dataBase64, 'YWJj');
+    assert.equal(req.capabilityBridge, undefined);
+    assert.equal(req.additionalReadRoots, undefined);
+  }
+  const roots = await tools.startRunFromUi({ ...start, readPaths: [reference] });
+  assert.ok(!roots.ok && /additional read paths/.test(roots.error) && !/image attachments/.test(roots.error));
+  const bridge = await tools.startRunFromUi({ ...start, requiresMcpBridge: true });
+  assert.ok(!bridge.ok && /compatible host tool bridge/.test(bridge.error));
+  const opencode = await tools.startRunFromUi({ ...start, agent: 'opencode' });
+  assert.ok(!opencode.ok && /image attachments/.test(opencode.error));
+  assert.equal(calls.length, 2);
+});

@@ -2,14 +2,16 @@
 
 > Open **Dispatch Center** in the left sidebar to manage multi-agent tasks, worktree diffs, local engines/accounts, and smart routing in one place—or run `/octo` in any chat to check status or preview routes.
 
-`dsh-octopus` is the multi-agent Dispatch Center and workbench for DeepSeek Harness (DSH). It coordinates **DSH native subagents**, **Agent Teams**, **Codex CLI**, and an **embedded Antigravity (AGY) engine** so each agent contributes its native strengths under one shared DSH brain.
+Octopus coordinates DSH subagents and Agent Teams with Codex CLI, the embedded Antigravity (AGY) engine and optional OpenCode.
 
-## 4 Flat Workbench Views
+## Where to start
 
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE reasoning and tool calls, inspect line-by-line Git worktree diffs, send inline annotations back to the same session losslessly, and safely merge or discard.
-- **Quick setup**: View ready local agents and smart-routing status at a glance, configure channel priority (*local-first* / *DSH-first*) and default write boundaries, and toggle the **Host Capability Bridge** to share DSH Skills, web/image readers, and plugin/MCP tools with local agents.
-- **Agents & accounts**: Manage Codex CLI (including Fast 2x priority tier) and the embedded AGY engine—sign in multiple AGY accounts, inspect live 5h/7d quota windows, set preferred accounts, and configure geo-fence checks.
-- **Advanced routing**: Curate DSH subagent candidate pools, bind fixed rules across 13 built-in categories (+ up to 8 custom categories), configure an optional independent reviewer, run free **Dispatch simulation** previews, and browse the capability atlas.
+- **Work style** controls delegation, write access, reasoning effort and worktree automation.
+- **Agents & accounts** shows what’s ready and which tools you can share. If status is unknown, refresh detection or run `/octo doctor` before changing your login.
+- **Scenario routing** lets you choose channel priority and primary and fallback models, inspect benchmarks and preview local execution with saved settings.
+
+Workbench accepts inline images on compatible new turns, follow-ups and queue submissions. Handoffs and OpenCode are text-only. Image paths and extra read grants belong to chat delegation. Queue actions cannot set report requirements, accounts or approval policy.
 
 ## Core Capabilities
 
@@ -25,18 +27,25 @@ For integration the root selects compatible snapshots from one repository. The H
 
 Validation uses the existing offline Linux Bubblewrap runner. Commands share a candidate checkout and can read the target repository’s installed dependencies. The defaults are 600 seconds per script and 3,600 seconds per verification attempt, shared with baseline comparisons. To run the same checks locally, use `node --experimental-strip-types scripts/check-final-code.mjs /path/to/source-snapshot /path/to/target-repository`.
 
-### 2. Per-Turn Authenticated DSH Host Capability Bridge
-- No need to duplicate rules, memory, Skills, or MCP servers across Codex and AGY. Each delegated turn spins up a temporary localhost MCP gateway secured with a 256-bit Bearer token and tears it down when the turn ends.
-- Recursive delegation, duplicate local file/shell tools, and memory-write tools are automatically filtered out; large toolsets expose on-demand discovery via `dsh_discover_tools` / `dsh_call_tool`.
+### 2. Share DSH tools with delegated agents
+- Choose tools once under **Dispatch Center → Agents & accounts**. Existing selections and disabled options are preserved. The list is a ceiling: OpenCode only accepts explicitly selected, native `team_task_list` and `team_task_get` queries when the owning session has access, read-only allowlisting is on, and the turn asks for `requiresMcpBridge`. Tool results may be sent to the model used for that turn.
+- Codex and AGY start each turn with a fresh set of permissions. Removing a tool or disabling sharing blocks new calls and pending results for the rest of that turn. Already delivered content and directory access remain available. AGY main-chat settings are separate.
+- Codex and AGY filter recursive delegation, duplicate file/shell tools and memory writes. They use `dsh_discover_tools` / `dsh_call_tool` for large selections. OpenCode’s MCP bridge only exposes authorized Team queries.
+- To share one standalone text skill, enable global sharing and **DSH skills**. In chat, specify `skillName` on an explicit OpenCode delegation or a bound follow-up. DSH asks once per request before sending the text to the selected model through OpenCode Zen. The skill grants no tools or directory access. Later turns omit the text unless named and approved again. Prior history may retain it and cannot be recalled.
 
-### 3. Native Structured Engines, Embedded AGY Multi-Account & Read-Only Sandbox
-- **Codex CLI (`app-server` JSON-RPC 2.0)**: Delivers rules via `developerInstructions` and supports native `thread/resume`, live `turn/steer`, `turn/interrupt`, and Codex Fast 2x (`serviceTier: "priority"`).
-- **Embedded AGY Engine (`agy acp`)**: Built-in multi-account 5h/7d quota scheduling and automatic failover; read-only tasks (`scout` / `code-review`) run in a confined read-only sandbox that blocks out-of-workspace reads, symlink escapes, `.env` secrets, writes, and shell execution.
-- Automatically yields AGY registrations without conflict if standalone `@morsewayne/dsh-agy-acp` is also enabled.
+### 3. Which account will a task use?
 
-### 4. Smart Routing, Optional Independent Reviewer & `/octo` Commands
-- Supports both fixed rules and evidence-backed smart selection (`smart_subagent`); when an independent reviewer is configured, decline, timeout, or unavailability refuses dispatch rather than silently downgrading.
-- Slash commands in any chat: `/octo status`, `/octo runs`, `/octo preview [category]`, `/octo doctor`.
+Open **Dispatch Center → Agents & accounts**. Most users can leave advanced settings alone. Save agent switches and routing together. **Account actions take effect immediately.** Discarding the draft cannot undo them.
+
+- **Codex** keeps your CLI login. For a separate ChatGPT account, enter the device code on OpenAI’s sign-in page. Enabled accounts can take new tasks automatically. Wait until an account is idle before changing it. Removal deletes its local credentials and Codex sessions.
+- **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Codex and OpenCode use the general command paths. AGY uses its own `agyBin` setting.
+- **OpenCode** runs only when enabled and explicitly requested by a task or scenario. It stays keyless unless you specify a Zen account. Zen requires the verified official 2.5.1 Linux x64 executable. DSH’s credentials service stores a new personal API key dedicated to Zen. Add it through DSH’s own HTTPS listener or a local loopback listener. Disabling or removing the account cancels its active turns.
+
+To switch accounts, start a new task or hand off. Disabling an account blocks resumes. Removal permanently breaks the binding. Zen keeps the [same two models](opencode.zh.md#启用和选模), provider and network destination. Seeing a model cannot confirm authentication, remaining quota or continued free use.
+
+### 4. Scenario routing and `/octo` commands
+- `smart_subagent` checks scenario rules, current permissions and task requirements. For the same local model, an unpinned route prefers accounts that support the saved effort. If it is unavailable, the summary explains the actual choice. One-time effort requests remain strict. Only an explicit account rejection before first prompt submission allows retry on another eligible account. Pinned and resumed tasks keep their accounts.
+- Run `/octo status`, `/octo runs`, `/octo preview [category]` or `/octo doctor` in chat.
 
 ## Compatibility & Safe Defaults
 - Target host: DSH **`0.2.3-alpha.4`** on Node.js `>=24`.

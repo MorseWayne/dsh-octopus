@@ -168,9 +168,18 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
     // Carry a manual takeover that happened during snapshot inspection into the repair turn.
     const admitted = host.tracker.get(run.runId, false)!.worktree!.agentMerge!;
     const round = (admitted.repairRounds ?? 0) + 1;
+    const checkRepair = async () => {
+      await checkPins();
+      assertWritable(host.ctx, owner, [repo]);
+      const live = current(first.member);
+      const prior = live.worktree!.agentMerge!;
+      if (live.threadId !== run.threadId || live.accountId !== run.accountId || live.agent !== run.agent ||
+          live.readOnly || live.receipt?.policyDenials || (prior.repairRounds ?? 0) !== round - 1 ||
+          prior.automatic !== admitted.automatic || round > host.maxRepairs()) throw new Error('repair_unavailable');
+    };
     const turn = await host.repair(run, owner, 'Address this specific review finding in your existing worktree. Leave changes in the worktree for Host integration.\n' + reason,
       { ...admitted, status: 'processing', stage: 'resolving', reason: 'resuming_agent', reviewGaps: [reason!], repairRounds: round,
-        progress: [...(receipt.progress ?? []), { step: 'repair', round, at: Date.now(), reason: 'resuming_agent', detail: reason! }] });
+        progress: [...(receipt.progress ?? []), { step: 'repair', round, at: Date.now(), reason: 'resuming_agent', detail: reason! }] }, checkRepair);
     return { runId: run.runId, turn, round, handedBack: true };
   }
   if (action !== 'integrate') throw new Error('run_ineligible');

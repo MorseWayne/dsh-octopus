@@ -1,11 +1,16 @@
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { createEmbeddedAgyAdapter } from '../src/adapter/agents/agy-adapter.ts';
+import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
+import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
+import type { DelegatedTurnOptions } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
 import {defineTool, type ToolExecution, type ToolEnvironmentId} from '@deepseek-ai/dsh-tools';
 import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
 import { it } from 'node:test';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -16,7 +21,7 @@ import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewe
 import { MODEL_EVIDENCE } from '../src/core/model-evidence.ts';
 import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
-import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { BUILTIN_AGENT_MANIFESTS, createDefaultHostCapabilitiesConfig, createDefaultLocalAgentsConfig, scenarioPreviews } from '../src/core/local-agents.ts';
 import { fixtureAgyAdapter, NativeHarness, OfflineAdapter, safeRouting } from './helpers.ts';
 
 const acp = 'antigravity-acp', neon = 'gemini-4-neon';
@@ -1142,6 +1147,276 @@ it('an incompatible effort profile cannot switch a selected DSH model to its bac
   assert.equal(refused.isError,true);
   assert.match(refused.error.message,/No compatible automatic effort.*gemini-4-neon/);
   assert.equal(h.created.length,1);
+});
+
+function localInputsFixture() {
+  const calls: LocalAgentExecutionRequest[] = [];
+  const delegated: DelegatedTurnOptions[] = [];
+  const state = { confined: true, probes: 0, image: true };
+  const engine = {
+    active: true, getConfig: () => ({enabled:true}), resolveBin: () => 'fixture', canConfine: () => state.confined,
+    accounts: { getAccountStates: () => [{id:'one'}], isAccountEligible: () => true },
+    pool: {
+      getAccountHealthSnapshots: () => [{id:'one',label:'One',enabled:true,authStatus:'logged_in',families:{}}],
+      refreshAccountQuota: async () => {}, refreshModels: async () => { state.probes++; },
+      getStatus: () => ({models:[{value:neon,name:'Neon',efforts:[]}]}),
+      getAccountCatalogSnapshot: () => ({models:[neon],complete:true,unsupportedModels:[],modelEfforts:{},image:state.image}),
+    },
+    delegation: { runReadOnly: async (_req: unknown, opts: DelegatedTurnOptions) => {
+      delegated.push(opts);
+      return {text:'done',acpSessionId:'fixture-acp'};
+    } },
+  };
+  const endpoint = (agent: string, model: string) => ({channel:'local' as const,agent,model});
+  const agy = endpoint('agy',neon), codex = endpoint('codex','gpt-6.2-sol'), opencode = endpoint('opencode','opencode/big-pickle');
+  const adapter = (route: typeof codex): AgentAdapter => ({
+    manifest: BUILTIN_AGENT_MANIFESTS[route.agent as 'codex' | 'opencode'],
+    async probe(entry) {
+      return {id:route.agent,label:route.agent,enabled:entry.enabled,available:true,command:'fixture',probedAt:1,
+        models:[{id:route.model,label:route.model,efforts:[],imageInput:true}]};
+    },
+    async executeTurn(req) { calls.push(req); return {response:'done',durationMs:1}; },
+  });
+  const embedded = createEmbeddedAgyAdapter(engine as never);
+  const registry = new AgentAdapterRegistry([adapter(codex), embedded, adapter(opencode)]);
+  const discovery = new LocalAgentDiscovery({adapterRegistry:registry});
+  const localAgents = createDefaultLocalAgentsConfig();
+  localAgents.priority = 'local-first';
+  localAgents.agents.opencode = {enabled:true};
+  localAgents.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled:false };
+  return {calls,delegated,state,agy,codex,opencode,discovery,localAgents};
+}
+
+function assertToolRecord(value: unknown): asserts value is Record<string, unknown> {
+  assert.ok(value !== null && typeof value === 'object' && !Array.isArray(value));
+}
+
+function localInputReceipt(value: unknown, expectedAgent: string) {
+  assertToolRecord(value);
+  const {runId, explanation} = value;
+  assert.ok(typeof runId === 'string');
+  assertToolRecord(explanation);
+  const {chosen, excluded} = explanation;
+  assertToolRecord(chosen);
+  assert.equal(chosen.agent, expectedAgent);
+  assert.ok(Array.isArray(excluded));
+  return {runId, excluded: excluded.join(' ')};
+}
+
+it('rechecks embedded confinement on a warm catalog for suggestions, preview and actual open smart dispatch', async t => {
+  const {calls,state,agy,codex,discovery,localAgents} = localInputsFixture();
+  const {h,invoke,runtime,root} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  h.updatePolicy({routing:{...config,localAgents}});
+  const statuses = await discovery.probeAll(localAgents);
+  const suggest = () => scenarioPreviews(discovery.snapshot(localAgents)!.agents,undefined,localAgents)['frontend-visual']!;
+  assert.equal(statuses.find(s => s.id === 'agy')?.available,true);
+  assert.deepEqual(suggest().primary?.endpoint,agy);
+  const before = state.probes;
+  state.confined = false;
+  assert.deepEqual(suggest().primary?.endpoint,codex);
+  assert.equal(suggest().fallback,undefined);
+  const preview = (extra = {}) => runtime.localAgents.previewRoute({category:task.category,...extra});
+  const automatic = await preview();
+  assert.ok(automatic.ok && automatic.selection.agent === 'codex');
+  assert.ok(automatic.selection.explanation.excluded.some(e => e.agent === 'agy' && /confined child/.test(e.detail)));
+  for (const extra of [{agent:'agy'}, {agent:'agy',writeMode:'worktree'}, {model:neon}, {accountId:'one'}]) {
+    const pinned = await preview(extra);
+    assert.ok(!pinned.ok && /confined child|worktree confinement/.test(pinned.error),JSON.stringify(pinned));
+  }
+  await assert.rejects(h.tool(root,'local_agent_delegate',{...task,agent:'agy'}),/confined child/);
+  const unmatched = await invoke(SMART_TOOL,{...task,agent:'agy'});
+  assert.ok(unmatched.isError && /No local endpoint/.test(unmatched.error.message));
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  const actual = await invoke(SMART_TOOL);
+  assert.equal(actual.isError,false,JSON.stringify(actual));
+  const {runId} = localInputReceipt(actual.value,'codex');
+  await t.waitFor(() => assert.ok(runtime.localAgents.tracker.turnResult(runId,1)));
+  await h.idle(root);
+  assert.deepEqual(calls.map(r => [r.agent,r.allowWrite]),[['codex',false]]);
+  state.confined = true;
+  assert.deepEqual(suggest().primary?.endpoint,agy);
+  const recovered = await preview();
+  assert.ok(recovered.ok && recovered.selection.agent === 'agy');
+  assert.equal(state.probes,before);
+  localAgents.writePolicy = 'workspace-write';
+  h.updatePolicy({routing:{...config,localAgents}});
+  state.confined = false;
+  const writable = await preview();
+  assert.ok(writable.ok && writable.selection.agent === 'codex' && writable.selection.writeBoundary === 'workspace-write');
+  const named = await preview({agent:'agy'});
+  assert.ok(!named.ok && /confined child.*workspace-write/.test(named.error));
+  h.updatePolicy({routing:{...config,localAgents,scenarioRoutes:{'frontend-visual':{primary:agy,fallback:codex}}}});
+  const pinned = await invoke(SMART_TOOL,{...task,agent:'agy'});
+  assert.ok(pinned.isError && /confined child.*workspace-write/.test(pinned.error.message));
+  assert.equal(calls.length,1);
+  state.confined = true;
+  const restored = await preview();
+  assert.ok(restored.ok && restored.selection.agent === 'agy');
+});
+
+it('losing active confinement between smart preview and local admission cannot switch executors or start a turn', async t => {
+  const {discovery,localAgents,calls,state,delegated} = localInputsFixture();
+  const {h,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  h.updatePolicy({routing:{...config,localAgents}});
+  const submitted:string[] = [];
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (exec.name === 'local_agent_delegate') {
+      assertToolRecord(exec.arguments);
+      assert.ok(typeof exec.arguments.agent === 'string');
+      submitted.push(exec.arguments.agent);
+      state.confined = false;
+    }
+    return next();
+  });
+  assert.equal((await invoke(SMART_TOOL)).isError,true);
+  assert.deepEqual(submitted,['agy']);
+  assert.equal(h.created.length,1);
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  assert.deepEqual([calls.length,delegated.length],[0,0]);
+});
+
+it('a DSH-first attachment uses only an authorized local option and cannot reopen a disabled channel',async t => {
+  const {discovery,localAgents,codex,calls} = localInputsFixture();
+  localAgents.priority = 'dsh-first';
+  const {h,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  const image = join(h.directory,'PRIVATE_PATH.png');
+  const bytes = Buffer.from('iVBORw0KGgo=','base64');
+  await writeFile(image,bytes);
+  const request = {...task,imagePaths:[image]};
+  const primary = {channel:'dsh' as const,...chosen};
+  localAgents.agents.codex.enabled = false;
+  h.updatePolicy({routing:{...config,localAgents,scenarioRoutes:{'frontend-visual':{primary,fallback:codex}}}});
+  const blocked = await invoke(SMART_TOOL,request);
+  assert.ok(blocked.isError && /image attachments/.test(blocked.error.message));
+  assert.doesNotMatch(JSON.stringify(blocked),/PRIVATE_PATH/);
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  localAgents.agents.codex.enabled = true;
+  h.updatePolicy({routing:{...config,localAgents,scenarioRoutes:{'frontend-visual':{primary,fallback:codex}}}});
+  const result = await invoke(SMART_TOOL,request);
+  assert.equal(result.isError,false,JSON.stringify(result));
+  const {runId, excluded} = localInputReceipt(result.value,'codex');
+  assert.match(excluded,/DSH subagent.*image attachments/);
+  await t.waitFor(() => assert.ok(runtime.localAgents.tracker.turnResult(runId,1)));
+  assert.equal(calls.length,1);
+  assert.deepEqual(await readFile(calls[0]!.images![0]!.localPath!),bytes);
+  assert.equal(h.created.length,1);
+});
+
+for (const team of [false,true]) it(`rejects undeliverable inputs without disclosing paths to ${team?'Team':'subagent'} or redirecting a pin`, async t => {
+  const {discovery,localAgents,codex,calls} = localInputsFixture();
+  const {h,root,invoke,bridge,runtime} = await fixture(team,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  const resolve = t.mock.method(bridge,'resolveModel',async (provider: string, model: string) => ({
+    provider,id:model,name:model,inputModalities:['text','image'],context:{contextWindow:65536},
+  }));
+  const dsh = {channel:'dsh' as const,...chosen};
+  const route = (mixed: boolean) => h.updatePolicy({routing:{...config,localAgents,scenarioRoutes:{
+    'frontend-visual':{primary:dsh,...(mixed && {fallback:codex})},
+  }}});
+  const nested: string[] = [];
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (['subagent','octopus_delegate','local_agent_delegate'].includes(exec.name)) nested.push(exec.name);
+    return next();
+  });
+  const refuse = async (extra:object, reason:RegExp) => {
+    const result = await invoke(SMART_TOOL,{...task,...extra});
+    assert.equal(result.isError,true,JSON.stringify(result));
+    assert.match(result.error.message,reason);
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE_PATH/);
+  };
+  route(false);
+  const imagePaths = ['/PRIVATE_PATH/screen.png'], readPaths = ['/PRIVATE_PATH/reference'];
+  await refuse({imagePaths},/not_started.*image attachments/);
+  await refuse({readPaths},/not_started.*additional read paths/);
+  route(true);
+  await refuse({imagePaths,requestedTarget:{...chosen,reasoningEffort:'low'}},/image attachments/);
+  if (team) {
+    const card = await h.ctx.agentTeams.createTask(root,{subject:'Inspect',description:'Original brief'});
+    await refuse({taskId:card.id,imagePaths,readPaths},/readPaths.*imagePaths/);
+    assert.deepEqual((await h.status(root)).executions,[]);
+  }
+  assert.equal(nested.length,0);
+  assert.equal(calls.length,0);
+  assert.equal(resolve.mock.callCount(),0);
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  assert.equal(h.created.length,1);
+  const vision = await invoke(SMART_TOOL,{...task,readPaths:[],imagePaths:[],...(team?{image:true}:{constraints:{requiresImage:true}})});
+  assert.equal(vision.isError,false,JSON.stringify(vision));
+  assertToolRecord(vision.value);
+  assertToolRecord(vision.value.selectedTarget);
+  assert.equal(vision.value.selectedTarget.model,neon);
+  assert.deepEqual(nested,[team?'octopus_delegate':'subagent']);
+});
+
+it('smart dispatch previews only input flags and submits real paths once to the eligible configured local fallback',async t => {
+  const {calls,delegated,discovery,localAgents,opencode,agy,codex,state} = localInputsFixture();
+  const {h,root,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  const route = (primary: typeof agy, fallback: typeof agy) => h.updatePolicy({routing:{...config,localAgents,
+    scenarioRoutes:{'frontend-visual':{primary,fallback}}}});
+  route(opencode,agy);
+  const readPaths = [join(h.directory,'PRIVATE_PATH.txt')], imagePaths = [join(h.directory,'PRIVATE_PATH.png')];
+  await writeFile(readPaths[0]!,'reference');
+  const bytes = Buffer.from('iVBORw0KGgo=','base64');
+  await writeFile(imagePaths[0]!,bytes);
+  const preview = t.mock.method(runtime.localAgents,'previewRoute');
+  const submitted:Record<string,unknown>[] = [];
+  h.ctx.on('tools/pre-execute',(exec,next) => {
+    if (exec.name === 'local_agent_delegate') {
+      assertToolRecord(exec.arguments);
+      submitted.push(exec.arguments);
+    }
+    return next();
+  });
+  const dispatch = async (extra:object, expected:string) => {
+    const result = await invoke(SMART_TOOL,{...task,...extra});
+    assert.equal(result.isError,false,JSON.stringify(result));
+    const {runId, excluded} = localInputReceipt(result.value,expected);
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE_PATH/);
+    await t.waitFor(() => assert.ok(runtime.localAgents.tracker.turnResult(runId,1)));
+    await h.idle(root);
+    return excluded;
+  };
+  for (const pin of [{agent:'opencode'},{model:opencode.model},{accountId:'missing'}]) {
+    const blocked = await invoke(SMART_TOOL,{...task,...pin,readPaths});
+    assert.equal(blocked.isError,true);
+    assert.doesNotMatch(JSON.stringify(blocked),/PRIVATE_PATH/);
+  }
+  assert.equal(submitted.length,0);
+  const excluded = await dispatch({readPaths},'agy');
+  assert.match(excluded,/additional read paths/);
+  assert.deepEqual(submitted[0]?.read_paths,readPaths);
+  assert.equal(submitted[0]?.image_paths,undefined);
+  assert.deepEqual(delegated[0]?.additionalReadRoots,readPaths);
+  assert.equal(delegated[0]?.images,undefined);
+  await dispatch({readPaths,imagePaths},'agy');
+  assert.deepEqual(submitted[1]?.image_paths,imagePaths);
+  assert.deepEqual(delegated[1]?.additionalReadRoots,readPaths);
+  assert.equal(delegated[1]?.images?.[0]?.dataBase64,bytes.toString('base64'));
+  assert.equal(delegated[1]?.images?.[0]?.localPath,undefined);
+  const requests = preview.mock.calls.map(call => call.arguments[0]);
+  assert.doesNotMatch(JSON.stringify(requests),/PRIVATE_PATH/);
+  assert.ok(requests.every(r => r.requiresAdditionalReadRoots));
+  assert.ok(requests.slice(-2).every(r => r.requiresImageAttachment && r.requiresImage));
+  assert.deepEqual(requests.slice(-2).map(r => r.agent),['opencode','agy']);
+  await dispatch({imagePaths:[],readPaths:[]},'opencode');
+  assert.equal(calls[0]?.allowWrite,false);
+  assert.equal(calls[0]?.images,undefined);
+  assert.equal(calls[0]?.additionalReadRoots,undefined);
+  route(agy,codex);
+  state.image = false;
+  discovery.invalidate();
+  const pinned = await invoke(SMART_TOOL,{...task,imagePaths,accountId:'one'});
+  assert.ok(pinned.isError && /image attachments/.test(pinned.error.message));
+  const fallback = await dispatch({imagePaths},'codex');
+  assert.match(fallback,/image attachments/);
+  assert.deepEqual(await readFile(calls[1]!.images![0]!.localPath!),bytes);
+  assert.equal(calls[1]?.additionalReadRoots,undefined);
+  assert.equal(h.created.length,1);
+  assert.equal(submitted.length,4);
 });
 
 it('preserves required operations across smart preview and the admitted local tool call', async t => {

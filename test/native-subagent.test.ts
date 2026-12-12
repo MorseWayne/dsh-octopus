@@ -510,6 +510,14 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
     assert.equal((await tool(h, root, call('fast'), 'no-explicit')).isError, true);
     assert.equal((await tool(h, root, {}, 'inherit')).isError, false);
     assert.equal(calls.length, 4);
+    inherit.behavior.smartGuidance = true;
+    h.updatePolicy({ routing: inherit });
+    assert.match(await section(h, root) ?? '', /smart_subagent/);
+    const denied = await tool(h, root, call('fast'), 'prompt-only');
+    assert.equal(denied.isError, true);
+    assert.match(JSON.stringify(denied.content), /Strict task-category routing/);
+    assert.equal((await tool(h, root, {}, 'prompt-only-inherit')).isError, false);
+    assert.equal(calls.length, 5);
   });
 
   it('keeps one trailing user-role reminder across a bridged tool loop and re-emits on mode change', async t => {
@@ -625,7 +633,6 @@ describe('native subagent routing integration', { concurrency: false, timeout: 3
       priority: 'local-first',
       agents: { codex: { enabled: true }, agy: { enabled: true } },
       exceptions: [],
-      allowWrite: false,
       writePolicy: 'worktree',
       timeoutSeconds: 600,
     };

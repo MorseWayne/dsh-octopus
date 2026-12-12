@@ -43,6 +43,13 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 **第三层 · 执行器与协议**位于 `src/adapter/agents/`。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。CodexAdapter 通过 App Server JSON-RPC 探测和执行。第一阶段的 AGY 适配器沿用 CLI 探测与 ACP 执行。第二阶段将独立插件 `@morsewayne/dsh-agy-acp` 的完整实现并入 `src/adapter/engines/agy/`，由同一个进程内引擎服务主提供方与委派适配器。OpenCode 2.5.1 通过同一 SPI 接入，仅在启用并指名执行器或配置显式场景后参与派单，详见 [OpenCode 使用说明](../opencode.zh.md)。
 
+### 接入下一个执行器：先做一个只能回答文本的版本
+
+1. 实现现有的 `AgentAdapter` 并注册。`manifest` 描述能力边界，`probe` 报告本机实际可用的模型和能力，`executeTurn` 负责把本轮请求交给原生协议并取回最后答复。无需实现账号池、ACP 或 MCP 才能接普通文本单。
+2. 例如，一个暂时只供点名使用的文本执行器，在清单中设置 `defaultEnabled: false`、`routingParticipation: 'explicit'`、`supportsMcpBridge: []`。启用后，点名或匹配的已保存场景才会把它列为候选；输入模型名或配置普通模型例外不会自动选择它。未声明新策略的旧适配器沿用原有默认行为。
+3. 设置和探测只能决定候选，不签发工具权限。比如 `mcpBridgeVerification: 'http-handshake'` 要求 `probe` 在握手并列出工具后才报告 `verifiedMcpBridge: 'http'`。传输通了，不代表已为该适配器接好宿主工具，更不代表当前会话授权。续聊找回历史也不延长上一轮的授权。
+4. 新增能力时，先用[适配器合同测试](../../test/octopus-adapter-spi.test.ts)验证路由、状态及拒绝行为，再用该执行器的真实协议验证执行结果。模拟执行器能证明注册契约可用，不能证明某个真实模型已调用工具。沙箱、凭据、原生会话恢复等实现留在各自的适配器，不按 Agent 名字在每一层重写同一个判断。
+
 ## 标识符与零中断兼容契约
 
 | 标识或资源 | 切换与兼容要求 |

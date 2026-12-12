@@ -41,13 +41,13 @@ import {
   presentLocalAgentStatusCall,
   presentLocalAgentStatusResult,
 } from '../src/adapter/dsh/local-agent-tools.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import {
-  LocalAgentRunTracker,
   localAgentCancelRoute,
   localAgentResumeRoute,
   localAgentRunsRoute,
   localAgentStreamRoute,
-} from '../src/adapter/dsh/local-agent-tracker.ts';
+} from '../src/adapter/dsh/local-agent-run-routes.ts';
 import {
   createLocalAgentWorktree,
   discardLocalAgentWorktree,

@@ -1,58 +1,107 @@
 # 在 Octopus 中使用 OpenCode 2.5.1
 
-OpenCode 支持只读文本任务、后台结果和原生续跑。默认关闭，关闭时跳过 CLI 探测。普通自动选模、自动能力回退和自动填表继续使用原有执行器。仅填写模型名不会启用 OpenCode。
+OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加账号或改动 AGY。默认关闭，关闭时跳过检测。启用后仍要在派单或场景规则里点名 OpenCode。只填模型名不会启用它。没有点名时，自动选模、回退和自动填表都会跳过它。
 
 ## 启用和选模
 
-1. 在运行 DSH 的 **Linux x86-64** 主机准备 OpenCode **2.5.1** 独立可执行文件。本版针对 Debian/Ubuntu 的 glibc 布局，要求支持非特权 user、PID 和网络 namespace 的系统 bwrap（含 `--disable-userns`）、`/usr/bin/dash`、`/usr/bin/socat`、OpenSSL 3 运行库和系统 CA。bwrap 和辅助程序须由 root 所有，禁止 setuid、setgid 和组或其他用户写入。
-2. 在 Octopus 本机 Agent 设置打开 **OpenCode** 并保存。高级设置可填 CLI 路径；留空时按 PATH、`~/.opencode/bin/opencode` 查找。只读执行器要求本轮实际写策略为只读。在自动 worktree 策略下，普通 `code-review` 和 `scout` 任务保持只读。
-3. 刷新本机状态，或调用 `local_agent_status({"refresh":true})`。探测在独立沙箱中创建空 ACP 会话，读取 model 配置项，不发 prompt。结果取会话目录与本版免密名单（`opencode/big-pickle`、`opencode/deepseek-v4.1-flash-free`）的交集。实际可选项以当前返回为准。执行时重新检查目录，并要求 CLI 确认选中值。
+1. 在运行 DSH 的 Linux x64 主机上安装 [OpenCode 2.5.1 独立程序](https://github.com/anomalyco/opencode/releases/tag/v2.5.1)。在**调度中心 → 代理与账号**启用 OpenCode 并保存。通常不用填命令路径，系统先查 `PATH`，再查 `~/.opencode/bin/opencode`。
+2. 刷新检测或运行 `/octo doctor`。状态未知时先重试，找不到程序时再检查安装和路径。检测通过免密会话读取模型列表，不发任务提示。执行前会再次核对模型。免密和 Zen 都只允许 `opencode/big-pickle` 和 `opencode/deepseek-v4.1-flash-free`，以当次实际列出的为准。
+3. 派只读任务，例如默认只读的 `code-review` 或 `scout`。看到模型不代表密钥已通过认证、账号还有额度或模型一直免费。使用前请核对服务商当前的价格和限制。
 
-已有配置也可在 `routing.localAgents.agents` 下增加一项，保留现有 Codex 和 AGY 配置。
+## 需要用自己的 Zen 账号时
 
-```json
-"opencode": { "enabled": true, "command": "/absolute/path/to/opencode" }
-```
+- **添加前**请先保存设置并刷新检测。只有通过文件校验的官方 2.5.1 Linux x64 程序可用。仅版本号相同不够。更换程序或路径后，原绑定可能失效。
+- **添加密钥**需要 DSH 所有者身份和凭据服务。DSH 自身须监听 HTTPS，或仅监听回环地址并从本机回环地址访问。只给反向代理启用 HTTPS 不够。请为自己新建一把专用 Zen API 密钥，交给 DSH 凭据服务保存，别贴到聊天、账号名称或路由草稿中。若凭据服务不可用，可继续使用免密模式。参见 [OpenCode 官方服务商说明](https://opencode.ai/docs/providers/)。
+- **派单时**在请求或场景规则中明确指定 `accountId` 才会使用这个账号。没指定就走免密模式。想换号请新建任务或交接，原地续聊保持原账号或免密方式。
+- **账号操作立即生效**，撤销草稿不会恢复。改名保留绑定，停用或删除会取消该账号正在执行的任务。停用后可重新启用，删除后原任务不能再用该绑定续聊。删除本地记录不会替你在 Zen 撤销密钥。
 
 ## 派单、取结果和续跑
 
-在拥有项目的 DSH 主会话调用 `local_agent_delegate`。若省略 `model`，Octopus 从该执行器本次可用模型中选取。下面的调用使用默认后台模式。
+在项目所属的 DSH 主会话调用 `local_agent_delegate`。下例省略了模型，Octopus 会从本次可用的模型中选择。若要使用 Zen，在 `agent` 旁加入 `"accountId": "<账号 ID>"`，填入 `/octo doctor` 列出的账号 ID。Zen 任务禁用本地工具，请把需要分析的文本直接写进提示。
 
 ```json
 {
   "agent": "opencode",
   "category": "code-review",
-  "description": "核对入口的错误处理",
-  "prompt": "请阅读 src/index.ts，指出错误如何返回给调用方。",
+  "description": "检查报错是否清楚",
+  "prompt": "导入空文件时报错“操作失败”。请建议一句能告诉用户下一步该做什么的提示。",
   "constraints": { "requiresStrictReadOnly": true }
 }
 ```
 
 - 从回执取 `runId` 和 `turn`，调用 `local_agent_result({"run_id":"<runId>","turn":1})` 读取该轮结果。运行中可用同一组参数调用 `local_agent_cancel`。
-- 续跑调用 `local_agent_delegate({"category":"code-review","description":"复核结论","prompt":"哪处最需要补测试？","resume_run_id":"<runId>"})`。保留原 DSH 会话和目录，使用新回执中的轮号取结果。
+- 续聊调用 `local_agent_delegate({"category":"code-review","description":"复核结论","prompt":"如果是格式错误，提示应该怎么写？","resume_run_id":"<runId>"})`。保留原 DSH 会话和目录，使用新回执中的轮号取结果。
 - 场景路由也可手动把某个分类的主选或备选设为探测到的 OpenCode 模型。例如在 `routing.scenarioRoutes` 保存 `"code-review":{"primary":{"channel":"local","agent":"opencode","model":"opencode/big-pickle"}}`，该分类即可通过 `smart_subagent` 派单。通用模型例外表不为自动派单引入 OpenCode。
+
+## 让 OpenCode 使用 DSH 工具
+
+打开**调度中心 → 代理与账号 → 共享工具**。Codex、AGY 和 OpenCode 派单共用 `routing.localAgents.hostCapabilities`：原来勾选的项不用重选，关闭的项也不会被自动打开。AGY **主对话模型**有自己的工具设置，不影响派单。
+
+### 本轮发送一项 DSH 技能
+
+技能只在 DSH 维护。开启共享总开关和 **DSH 技能库**并保存。无需开启只读额外工具或配置 MCP，额外白名单也不能代替这两个开关。在项目主会话里直接说「请让 OpenCode 用 `review-tone` 技能检查这句提示：操作失败」。把 `review-tone` 换成当前会话可用的技能名。主助手会在 `local_agent_delegate` 中填写参数，你不用手写 JSON：
+
+```json
+{
+  "agent": "opencode",
+  "category": "code-review",
+  "description": "检查提示语气",
+  "prompt": "请给“操作失败”这句提示提两条改进建议。",
+  "skillName": "review-tone"
+}
+```
+
+只填一个准确名称，不要把正文或路径粘进提示。技能须是独立的纯文本说明，最多 16 KiB。普通 `SKILL.md` 可以有所在目录。带外部资源引用、脚本、代码围栏、链接或二进制附件的内容可能被拒绝。只发送正文作为本轮用户任务资料，不附带目录、元数据或工具权限。
+
+**确认前请核对技能名和实际模型。** 免密和指定账号都会通过 OpenCode Zen 外发。DSH 原生技能读取审批与这次外发确认分开。审批禁用、拒绝、取消或发送前失去权限时，本轮失败，不自动开权、换执行器或省掉技能继续。
+
+没有出现确认框时，请检查当前会话是否允许审批、技能名是否准确、共享开关是否已保存。若提示技能不能独立使用，请改选无需脚本、链接或附件的纯文本技能。不要把正文粘进派单来绕过确认。
+
+用原任务的 `resume_run_id` 续聊时可省略 `agent`。如需再次注入，请重新指定 `skillName` 并确认。省略时不会主动重发。已发送的正文可能留在 OpenCode 原生会话和模型历史中，后续推理可能继续使用，无法撤回。工作台和自动路由不发送技能。
+
+### 单独授权 Team 看板查询
+
+OpenCode 的 MCP 桥只提供 DSH 原生 Team 看板的 `team_task_list`（列出任务）和 `team_task_get`（查看一项）。两者可以单独选择。不会暴露 `skill` 工具、Mnemon、网页、读图、第三方 MCP 或任何写工具。需要同时使用技能正文和查询时，两者分别核验。
+
+1. 在 DSH 主会话启用 Team 看板，确认自己有权查询该看板。在共享设置中开启总开关，显式勾选需要的 Team 查询，并允许只读任务使用额外勾选的工具，保存。**允许只读任务使用额外工具是全局开关**：请先检查已为其他执行器勾选的插件/MCP 工具，不要为了试 OpenCode 误放开不需要的权限。
+2. 在这个主会话里让模型点名 OpenCode 派单，使用该会话的本地项目目录，并加上 `"constraints": { "requiresStrictReadOnly": true, "requiresMcpBridge": true }`。只有发起这一步时模型自己就能调用的 Team 查询，才可能交给 OpenCode。工作台可以派普通文本任务，但不能代替主会话授权；需要工具时请回到主会话。续聊若仍需要工具，要再次带上 `requiresMcpBridge`；不带就是普通文本轮。
+3. 若没有已授权的查询，或该轮握手、列工具失败，要求工具的派单会失败，不悄悄降级为文本。刷新状态探测到 HTTP 只说明本机 CLI 能握手和列工具，不代表某个会话有权查任务。每轮结束即撤销该轮授权；续聊保留对话历史，但不沿用工具令牌。
+
+**查到的任务内容可能随下一次推理请求发给所选云模型。** 只在允许把这些内容交给模型的看板上使用。
 
 ## 数据和执行边界
 
 - 每轮重新复制允许的工作区文件，以只读快照挂载为 `/workspace`。根目录包括 README 系列 Markdown、LICENSE、package.json、tsconfig.json。递归目录限 `src`、`docs`、`test` 和 `tests`，扩展名限 JS/TS、Markdown、Python、Rust、Go、Java、CSS、HTML、C/C++ 源文件。跳过隐藏项、node_modules、项目 AGENTS.md / CLAUDE.md、链接、子挂载、特殊文件和超过 1 MiB 的文件。总量超过 32 MiB、扫描超过 30,000 项或深度超过 32 层时拒绝。未跟踪的普通源码也可能进入快照，请按实际提交给模型的项目内容选择工作目录。
-- 进程从空环境启动，使用私有 HOME、临时目录和只读 `OPENCODE_CONFIG_DIR/AGENTS.md`。仅挂载列出的运行库、程序、CA、快照和本任务数据库。模型请求通过私有网络 namespace 内的回环端口和本轮专用 Unix socket 转发至 `opencode.ai:443`；TLS 由 OpenCode 处理。需要宿主可以直连该端点。用户的代理、Unix socket、凭据、MCP、插件、Git 元数据和主机 HOME 均不会挂入。
+- 进程使用独立的 HOME、临时目录和只读规则，不继承本机 OpenCode 登录、插件或 MCP。Zen 密钥通过本轮私有配置传给核验过的程序。两种模式的模型请求都只能发往 `opencode.ai:443`，不增加供应商或网络出口。DSH 工具使用独立通道，工具桥令牌留在宿主。
 - 每个 DSH 会话与 run 的组合在 `<stateDir>/opencode/` 下有自己的私有目录。原生会话数据库及宿主侧绑定记录保留以供续跑，按规范路径、设备和 inode 校验工作目录，使用 SQLite 写锁互斥执行。清理这些目录会使对应 run 无法原生续跑。正常结束、取消和超时会终止私有进程组并移除本轮快照和规则。
-- 本版不接受工作区写入、worktree、图片、外部读取路径、账号、MCP 桥、实时 steer、自选推理强度或 Fast Mode。仅需文本回复时可无桥运行。没有经过验证的通用 shell、目录枚举或全库搜索能力声明。沙箱、依赖或协议校验失败时，状态或该轮结果会给出失败原因。
-- CLI 若上报本轮 token 用量，会随结果返回经校验的计数；不估算费用或剩余额度。免费模型即使出现在目录中也可能返回 HTTP 429，此时不会改用另一个账号或收费模型。
+- 本版不接受工作区写入、worktree、图片附件、外部读取路径、自带 MCP 服务、实时插话、自选推理强度或 Fast Mode。工具共享不会开放通用 shell、目录枚举或全库搜索。
+- CLI 上报的 token 用量仅供参考，不能推算费用或剩余额度。遇到 HTTP 429 不会自动换号或改用收费模型。
+
+**沙箱启动失败时**请检查 Debian/Ubuntu 的 glibc 布局、支持非特权 user、PID 和网络命名空间的系统 bwrap（含 `--disable-userns`）、`/usr/bin/dash`、`/usr/bin/socat`、OpenSSL 3 运行库和系统 CA。bwrap 和辅助程序须归 root 所有，不能设 setuid、setgid 或允许组和其他用户写入。
 
 ## 开发与验收
 
-`node --experimental-strip-types --test test/opencode.test.ts test/octopus-adapter-spi.test.ts` 使用受控 ACP 子进程验证路由、后台派单、结果、取消、超时和续跑。具备所需 namespace 的 Linux 主机还会运行离线沙箱见证程序，检查文件、环境和写边界；受限容器检查拒绝路径。该测试不调用模型服务。
+`test/opencode.test.ts` 和 `test/opencode-mcp.test.ts` 覆盖只读派单、工具授权与续聊。`test/opencode-skill.test.ts` 使用本机 alpha.4 原生技能和审批服务、合成技能及离线 ACP 对端检查单轮授权、撤权和历史边界。可设置 `DSH_INSTALL_DIR` 指向安装目录。`test/provider-accounts.test.ts`、`test/opencode-identities.test.ts` 和 `test/opencode-zen-offline.test.ts` 使用合成凭据或离线服务检查账号边界，不验证真实 Zen 密钥、线上推理或计费。
 
 在源码仓库根目录可做进一步验收（不会更新正在运行的 DSH 配置）：
 
 ```bash
 # 真实本机 CLI + DSH 测试宿主，核对工具注册与可选模型，不发模型提示
 node --experimental-strip-types scripts/smoke-opencode-routing.mjs --probe
+# 宿主禁用共享时，要求工具的派单必须被拒，工具调用次数必须为零（无需模型）
+node --experimental-strip-types scripts/smoke-opencode-routing.mjs --bridge-denial
+# 在临时原生 Team 会话核对授权、查询清单和授权到期，不向模型发请求
+node --experimental-strip-types scripts/smoke-opencode-routing.mjs --bridge-preflight
+# 断网：正式派单 → 真实 OpenCode ACP → 原生 Team get → 同一轮取回随机值；模型应答由本地脚本提供
+node --experimental-strip-types scripts/smoke-opencode-routing.mjs --bridge-offline
 # 断网验证工具发现、调用、撤权、在途取消；真实 CLI，本地脚本模拟模型上游
 python3 scripts/opencode-capability-probe.py --fixture
+# 可选：原生 DSH 派单 + 真实 CLI + 免密模型，查询临时 Team 看板并取回随机值
+node --experimental-strip-types scripts/smoke-opencode-routing.mjs --bridge-live
 # 可选：用指定的免密云模型做两轮原生派单，需要网络及可用额度
 node --experimental-strip-types scripts/smoke-opencode-routing.mjs --live
 ```
+
+`--bridge-offline` 需要能创建网络命名空间的 Linux 主机、本机 OpenCode 2.5.1，以及含原生 Team 插件的 DSH 安装。可用 `OPENCODE_SMOKE_BIN`、`DSH_INSTALL_DIR` 指定已安装的程序和宿主目录。环境不满足时命令失败，不会切到云模型。它验证的是一次 `team_task_get` 的实际回传，不把列出工具当成查过看板，也不验证公网推理。
 
 关于图片、会话分叉和宿主工具共享的实测及未开放范围，见[接入决策与能力记录](architecture/opencode-acp.md)。

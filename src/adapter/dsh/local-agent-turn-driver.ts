@@ -2,8 +2,10 @@ import { LocalTurnFailure, type LocalTaskReport, type LocalTurnReceipt } from '.
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
+import { DEFAULT_LOCAL_EXECUTION } from '../../core/local-agents.ts';
 import { formatRunDuration, safeSlice, truncateRunText } from '../../core/local-agent-runs.ts';
-import type { LocalAgentRunTracker, LocalAgentTurnResult } from './local-agent-tracker.ts';
+import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
+import type { LocalAgentTurnResult } from './local-agent-turn-history.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -95,7 +97,7 @@ export class LocalAgentTurnDriver {
   checkAdmission(owner: Agent | undefined, runId?: string): void {
     if (this.closed || (owner && !this.live(owner))) throw new PreparationRefused('Local agent owner is no longer available');
     if (runId && this.active.has(runId)) throw new PreparationRefused('Local agent run is currently active');
-    const limit = this.policy.maxConcurrentPerSession ?? 10;
+    const limit = this.policy.maxConcurrentPerSession ?? DEFAULT_LOCAL_EXECUTION.maxConcurrentPerSession;
     if ([...this.active.values()].filter(t => t.owner?.id === owner?.id).length >= limit) {
       throw new PreparationRefused(`Local agent limit reached for this session (${limit}); finish or cancel an active turn first`);
     }
@@ -355,9 +357,13 @@ export class LocalAgentTurnDriver {
       source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
     });
     try {
-      if (entry.owner.status === 'idle' && this.policy.wakeOnResult !== false) entry.owner.followup(message);
-      else entry.owner.inject(message);
+      this.notify(entry.owner, message);
     } catch { this.warn(`${summary}; could not enqueue stall notice.`); }
+  }
+
+  private notify(owner: Agent, message: ReturnType<typeof createUserMessage>): void {
+    if (owner.status === 'idle' && (this.policy.wakeOnResult ?? DEFAULT_LOCAL_EXECUTION.wakeOnResult)) owner.followup(message);
+    else owner.inject(message);
   }
 
   private deliver(entry: ActiveTurn, result: LocalAgentTurnResult): void {
@@ -375,8 +381,7 @@ export class LocalAgentTurnDriver {
       source: { kind: 'octopus-local-result', form: 'notice', summary, runId, turn },
     });
     try {
-      if (entry.owner.status === 'idle' && this.policy.wakeOnResult !== false) entry.owner.followup(message);
-      else entry.owner.inject(message);
+      this.notify(entry.owner, message);
     } catch { this.warn(`${summary}; could not enqueue notice. The saved turn can still be read.`); }
   }
 

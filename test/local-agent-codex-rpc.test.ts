@@ -276,6 +276,13 @@ test('a missing thread requires history before opening a replacement', async t =
   assert.ok(!(await f.frames()).some(m => m.method === 'thread/start'));
 });
 
+for (const mode of ['missing', 'archived']) test('repair refuses a missing or different thread before turn/start: ' + mode, async t => {
+  const f = await fixture(t, mode);
+  await assert.rejects(f.run({ resumeThreadId: 'old', requireOriginalThread: true, fallbackHistoryPrompt: 'history' }),
+    mode === 'missing' ? /no rollout found/ : /original thread/);
+  assert.ok(!(await f.frames()).some(m => m.method === 'thread/start' || m.method === 'turn/start'));
+});
+
 async function codexProbeScript(
   t: TestContext,
   accountBehavior: 'local-login' | 'custom-provider' | 'signed-out' | 'timeout' | 'rpc-error' | 'ambiguous' | 'close-early',

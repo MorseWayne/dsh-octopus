@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test, { type TestContext } from 'node:test';
 import { checkFinalDirectory, failedTestName, finalSandboxArgs, type BaselineCache, type CheckRunner } from '../src/adapter/dsh/final-code-checks.ts';
-import { parseLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { parseLocalAgentsConfig, WORKTREE_CHECK_DEFAULTS } from '../src/core/local-agents.ts';
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'final-checks-'));
@@ -18,6 +18,30 @@ function fixture(t: TestContext) {
   mkdirSync(join(repo, 'node_modules'));
   return { candidate, baseline, repo, signal: new AbortController().signal };
 }
+
+test('script and total check limits fall back independently without persisting missing options', async t => {
+  const { candidate, repo, signal } = fixture(t);
+  const defaults = parseLocalAgentsConfig({});
+  assert.deepEqual(WORKTREE_CHECK_DEFAULTS, { worktreeCheckTimeoutSeconds: 600, worktreeCheckBudgetSeconds: 3600 });
+  for (const key of Object.keys(WORKTREE_CHECK_DEFAULTS)) assert.ok(!Object.hasOwn(defaults, key));
+  t.mock.method(performance, 'now', () => 0);
+  for (const [options, expectedMs] of [
+    [{}, 600_000],
+    [{ timeoutSeconds: 7200 }, 3_600_000],
+    [{ budgetSeconds: 12 }, 12_000],
+    [{ budgetSeconds: 12, timeoutSeconds: 7 }, 7_000],
+  ] as const) {
+    const limits: number[] = [];
+    await checkFinalDirectory(candidate, repo, 'head', signal, async () => assert.fail(), {
+      ...options,
+      run: async (_path, _args, _name, _signal, limit) => {
+        limits.push(limit);
+        return { status: 'passed', output: '' };
+      },
+    });
+    assert.deepEqual(limits, [expectedMs, expectedMs, expectedMs]);
+  }
+});
 
 test('one mount plan survives all three npm scripts and recognizes an empty mount point on retry', async t => {
   const { candidate, repo, signal } = fixture(t);

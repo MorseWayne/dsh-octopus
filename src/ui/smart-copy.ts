@@ -1,5 +1,5 @@
 export const smartEn = {
- smartTitle:'Smart routing', repair:'Sync model authorization', smartIntro:'Choose a model for the work, not a permanent model for every category.', activePolicy:'Saved policy: {mode}', smartOff:'Smart routing off', smartOld:'Review with existing bindings', smartOn:'Automatic selection with review',
+ smartTitle:'Smart routing', smartIntro:'Choose a model for the work, not a permanent model for every category.', activePolicy:'Saved policy: {mode}', smartOff:'Smart routing off', smartOld:'Review with existing bindings', smartOn:'Automatic selection with review',
  incompletePool:'No nomination among verified routes; part of the catalog is unknown.',
  codexReviewerUnavailable:'Codex subscription is listed, but this host cannot verify which plugin handles its review requests. It is not offered as a reviewer. Existing child-model permissions are unchanged.',
  reviewerRoles:'Access to a child model does not authorize it as a reviewer. A reviewer receives a separate request with no chat history or tools; only verified connections are allowed.',
@@ -85,7 +85,7 @@ export const smartEn = {
  modeSaveUnknown:'The host did not confirm the mode or reviewer change. Check the saved policy before retrying. Your draft has been kept.',
 };
 export const smartZh:Record<keyof typeof smartEn,string> = {
- smartTitle:'智能路由', repair:'补齐模型授权', smartIntro:'为这次任务选合适的模型，不必给每个类别固定一个型号。', activePolicy:'已保存：{mode}', smartOff:'智能路由未启用', smartOld:'逐次复核，沿用已有绑定', smartOn:'自动选模并逐次复核',
+ smartTitle:'智能路由', smartIntro:'为这次任务选合适的模型，不必给每个类别固定一个型号。', activePolicy:'已保存：{mode}', smartOff:'智能路由未启用', smartOld:'逐次复核，沿用已有绑定', smartOn:'自动选模并逐次复核',
  incompletePool:'已核验范围内暂无候选；部分目录尚未核验。',
  codexReviewerUnavailable:'已发现 Codex 订阅。当前宿主不能核实裁判请求实际由哪个插件接收，暂不列为裁判；原有子助手授权不受影响。',
  reviewerRoles:'能做子助手，不等于已获准当裁判。裁判只收到一条单独的复核请求，不带聊天历史或工具；必须核实实际接入方式才能使用。',

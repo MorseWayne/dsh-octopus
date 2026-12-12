@@ -77,7 +77,7 @@ export function installOctopusCommand(
           kind: 'success',
           text: [
             'DSH Octopus · ' +
-              (routing.reviewed ? 'reviewed' : routing.smart ? 'smart' : 'fixed') +
+              (routing.smart ? 'smart' : 'fixed') +
               ' · ' +
               local.priority,
             ...lines,

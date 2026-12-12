@@ -2,20 +2,25 @@
 
 本插件是 **DSH 原生子智能体与 Agent Teams 的分类选模插件（V3 配置）**。主助手先决定是否有值得委派的工作；插件提供活跃类别及选模入口，不自行发起委派。子智能体生命周期、执行权限与会话授权仍由 DSH 负责。
 
-## 固定规则、智能选模与旧版强制复核
+## V3 配置兼容与保存
 
-| 模式 | 设置/入口 | 范围 |
-|---|---|---|
-| 固定规则（默认） | 没有 `routing.smart` 或 `routing.reviewed`。普通会话用宿主 model-selecting `subagent`；Team Lead 可用 `octopus_delegate` 兜底。 | 使用活跃类别的固定绑定和默认目标；`behavior.strict` 仅校验不匹配的原生调用，不调用裁判。 |
-| 智能选模 | `routing.smart.mode: best-effort`，由 `smart_subagent` 处理新委派。 | 类别有固定偏好就沿用；默认类别从候选池选模并要求独立裁判同意。仅限插件受管调用，不全局控制 raw `subagent`、fork、workflow 或桥接内部委派。 |
-| 旧版强制复核 | `routing.reviewed.mode: required`，由 `reviewed_subagent` 处理新委派。 | 继续执行原 profile 级宿主门槛和根会话防绕行。`useAutomaticPool` 只在该旧策略中生效，不等于新智能选模。 |
+宿主和编辑器共用 [routing-policy.ts](../src/core/routing-policy.ts) 的解析规则。读取时严格校验旧字段，草稿和运行时只保留有效设置。打开页面、撤销修改或重复保存都不会写入。实际修改时按宿主修订号只提交一次 `routing`，清除 `reviewed`、`preference`、`candidatePool` 和 `smart.reviewer`。设置页只读诊断 DSH 模型授权，派单时按当前会话复核。
 
-- **草稿与持久化**：`smart` 和 `reviewed` 互斥；已保存的 `reviewed` 不会自动迁移，明确确认切换后也须保存。切入智能选模时未配置的 `candidatePool` 初始化为 `[]`，不会把目录或内置研究资料变成候选；旧明确档位与固定规则仍保留。`smart` 持久值必须有显式候选名单；同一渠道型号按目录实时声明的档位展开，旧明确档位继续限制该条目。在设置页保存修改过的候选名单时，路由设置先写入，再按渠道与型号去重、补齐 DSH 子模型授权；移除候选不撤销授权。加载或预览配置不写授权，裁判同意也不从候选名单推导。
-- **两个保存门槛**：配置表单使用宿主修订号提交一个 `routing` 更新。旧严格策略启用/扩大时仍检查受支持的主模型、裁判、全量 provider 注册与已加载根会话的空闲和执行器；正式写入前拦截。新智能策略不以 profile 混合连接或其他会话的活动状态为门槛；保存智能策略时需要配置裁判；裁判本身的目录与宿主原生 API 接入身份也需核验。旧配置没有裁判仍可加载，但不能发起候选池派单；这不会放宽会话授权。
+| 输入 | 生效方式 |
+|---|---|
+| 未设置 `routing` | 新装启用 `scout` 和智能提示。首次保存沿用继承默认且没有场景规则时，写入 `behavior.smartGuidance: true` 保留提示。Team 仍可直接用 `octopus_delegate` 继承父模型。 |
+| 已有 `{ version: 3 }` | 沿用存量类别开关和普通提示。场景规则可启用智能提示，只有匹配的类别走相应场景。 |
+| `smart`、`reviewed.useAutomaticPool: true`，或 `reviewed` 配合继承默认 | 跟随默认的类别按 `best-effort` 派单，原显式默认保持休眠。类别单独指定的模型或继承绑定保留。场景规则仍按类别、组、全局的顺序匹配。 |
+| 其他显式默认 | 保留固定模型。旧候选池和偏好不会开启智能派单。 |
+
+`behavior.smartGuidance` 是可选布尔值，只为继承默认保留智能提示，不改变绑定、派单入口、模型授权或 `strict` 校验。选择显式默认时该提示偏好休眠。已有智能路由及场景规则按各自的规则提供提示。
+
+本地写策略只保存 `writePolicy`（`read-only`、`worktree`、`workspace-write`）。缺省时兼容旧 `allowWrite`，仅 `true` 映射为直接写工作区。非法策略会被拒绝。单次执行请求与回执的写权限仍按各自的执行边界计算。工作树验证的每条命令默认限时 600 秒，总预算默认 3600 秒。设置页和执行器共用核心默认值，未指定的时限不写入配置。
+
 - **选模证据**：以精确 `(provider, model, effort)` 求候选名单、会话授权、实时目录/能力、任务条件和离线资料的交集。新智能路径在缺少同口径测量时可使用明确映射的产品能力和任务定性依据，不为缺失测量造分，不把别的渠道或档位的跑分继承过来，也不绕过任务硬限制。样例只用配置与目录做本地提名，不代表真实会话已授权。详见[离线资料说明](<model-evidence.zh-CN.md>)。
-- **普通会话与 Team**：两个受管工具仅供已加载的根助手使用，并需要 alpha.4 可核实的原生工具注册表与 `spawn` 后端。普通会话按原步骤声明核对 `subagent` 的定义对象。它须由 alpha.4 原生工具实例直接注册在全局或调用 Agent 所属的作用域链中，并启用 `provider: spawn`、`modelSelection: true`。Web 预设可以提供自己的定义，同名替换或其他预设的注册不能作为凭据；Team Lead 走该插件的 `octopus_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
-- **选模复核与 Auto 审批是两件事**：智能候选池的独立裁判只看结构化任务属性与候选证据；固定偏好不需要这次选模复核。启用宿主 Auto 权限时，两条路径都要审核外层请求和实际的内层调用。alpha.4 通过同一根调用下成对的嵌套派发事件核对工具和参数；外层获准不等于内层获准。
-- **提交与拒单**：宿主审批后，智能路径只对发生刷新的目标目录限次重验，不重新选人；授权撤回、目标失效或无法取得稳定结果则不派单。严格复核模式仍拒绝目录代次变化。一次性票据只在匹配调用上消费。拒单区分 `AUTO_REVIEW_FAILED`（审批过程失败）、`AUTO_REVIEW_DENIED`（审批拒绝）、`APPROVAL_*`（人工审批结果）及策略变化；提示 `submission unconfirmed` 时先核查子代理是否已经启动，不自动重试。
+- **普通会话与 Team**：受管派单仅供已加载的根助手使用，并需要 alpha.4 可核实的原生工具注册表与 `spawn` 后端。普通会话按原步骤声明核对 `subagent` 的定义对象。它须由 alpha.4 原生工具实例直接注册在全局或调用 Agent 所属的作用域链中，并启用 `provider: spawn`、`modelSelection: true`。Web 预设可以提供自己的定义，同名替换或其他预设的注册不能作为凭据；Team Lead 走该插件的 `octopus_delegate` 执行路径，保留原有执行记录与取消。智能选模不要求全 profile 的父传输都是原生 API，但若当前根没有所需工具链，实际调用仍可能拒绝，不换入口兜底。已有工作续跑不受切换影响。
+- 启用 **宿主 Auto 审批** 时，宿主分别审核外层请求和实际的内层调用。旧裁判配置不参与派单。
+- **提交与拒单**：宿主审批后，智能路径只对发生刷新的目标目录限次重验，不重新选人；授权撤回、目标失效或无法取得稳定结果则不派单。一次性票据只在匹配调用上消费。拒单区分 `AUTO_REVIEW_FAILED`（审批过程失败）、`AUTO_REVIEW_DENIED`（审批拒绝）、`APPROVAL_*`（人工审批结果）及策略变化；提示 `submission unconfirmed` 时先核查子代理是否已经启动，不自动重试。
 
 ## 托管回执与 Team 任务
 
@@ -83,26 +88,30 @@ src/
 | T8 | `internal/config` 钩子，用于保存前全量校验 `routing`（1.0.0 已移除旧策略备份） | [config.ts](<../src/adapter/dsh/config.ts>) | 🔴 | 上游提案 §3 |
 | T9 | `agent/created`、`subagent/start`、`agent/disposed`、`session/event` 事件与工具注册（`octopus_delegate` 接受 `string` 并在执行前与预检后按实时活跃注册表校验；已移除 `team_route_set`/`team_route_reset`） | runtime.ts | 🟢 | 上游提案 §2 可删掉专用委派工具 |
 | T10 | `session.requestHeader().config`，用于报告实际模型 | runtime.ts | 🟡 | — |
-| T11 | 客户端以 `configForms` 修订号保存 `octopus` 的单字段 `routing`，插入 `plugins.bundle.config` / `settings.section`；`subagent-model-selection-settings`、`remote.pluginManager` / `remote.settings` 用于固定规则授权诊断与补齐。智能选模及模式切换不写授权。 | [client.tsx](<../src/ui/client.tsx>)、[routing-editor.ts](<../src/ui/routing-editor.ts>)、[model-grants.ts](<../src/ui/model-grants.ts>) | 🟡 | 上游提案 §1 后可只读 |
+| T11 | 客户端以 `configForms` 修订号保存 `octopus` 的单字段 `routing`，插入 `plugins.bundle.config` / `settings.section`；只读订阅 `subagent-model-selection-settings` 用于诊断。 | [client.tsx](<../src/ui/client.tsx>)、[routing-editor.ts](<../src/ui/routing-editor.ts>)、[model-grants.ts](<../src/ui/model-grants.ts>) | 🟡 | 宿主管理模型授权 |
 | T12 | 可选依赖 `systemPrompt.section`（`DEPLOYMENT_PERSONA_SUFFIX` 前一位，有限数值检查，失败回退 `10199`；`interpolate: false`），组装回调的 `modelSelection` 与 `tools.get('subagent', agent)` 选模检查 | runtime.ts | 🟡 | 上游提案 §2 后可简化 |
 | T13 | `tools/pre-execute` 固定规则严格校验；受管根委派不继承旧绑定的校验。 | runtime.ts | 🟢 | 上游提案 §2 后可删除 |
 | T14 | `agent/pre-step` 瀑布钩子与 `MessageSourceMap` 扩展；首步依据本步模型选择生成提醒，以 `agent.session.deriveMessages()` 读取不含本轮输入的已提交可见消息（含 `surfaceOp: replace` 结果），去重并每 6 轮保鲜 | runtime.ts | 🟡 | — |
-| T15 | 旧版强制复核的 profile 级只读预检：经核实的 alpha.4 `connection.fetch` owner 路由只返回原因码。不是新智能选模的保存门槛，不写配置、不授予权限、不调用模型。 | [activation-preflight.ts](<../src/adapter/dsh/activation-preflight.ts>)、[reviewed-readiness.ts](<../src/adapter/dsh/reviewed-readiness.ts>) | 🟡 | 宿主表单支持结构化保存诊断后可简化 |
-| T16 | `tools.guard` 校验受管派单的一次性内部票据；只在旧强制复核下增加全局根会话防绕行。宿主 `NativeToolRegistry`、`spawn` 插件与裁判连接身份需核实。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
+| T15 | 旧强制复核配置只在 V3 输入边界兼容，保存时不执行裁判预检。 | [routing-policy.ts](<../src/core/routing-policy.ts>) | 🟢 | — |
+| T16 | `tools.guard` 校验受管派单的一次性内部票据，核实宿主工具注册表与 `spawn` 后端。 | [reviewed-dispatch.ts](<../src/adapter/dsh/reviewed-dispatch.ts>)、[reviewed-coverage.ts](<../src/adapter/dsh/reviewed-coverage.ts>) | 🔴 | 宿主公开传输和执行器身份核验能力 |
 | T17 | `agentTeams.getTask` 提供当前修订、负责人、依赖是否就绪和写范围警告；这些事实由宿主管理，不从执行历史反推。 | [team-task.ts](<../src/adapter/dsh/team-task.ts>) | 🟢 | — |
-| T18 | `connection.fetch` 本机 Agent API 路由（状态探活、可共享宿主工具目录 `host-tools`、运行列表/详情、SSE 实时推流、取消、多轮续聊、Worktree Diff/Merge/Discard）与客户端 `sessionActivities` / `sidebarRight` / `tool.call.toolview` 槽位。 | [local-agent-discovery.ts](<../src/adapter/dsh/local-agent-discovery.ts>)、[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[client.tsx](<../src/ui/client.tsx>) | 🟡 | — |
+| T18 | `connection.fetch` 提供本机状态、共享工具目录、任务和工作树 API，客户端使用 `sessionActivities`、`sidebarRight` 和 `tool.call.toolview` 插槽。Codex 与 OpenCode 账号管理仅接受同源的 DSH 所有者请求。Zen 另需宿主 `credentials` 服务，添加密钥时检查 `webServer` 实际监听。 | [account-route.ts](../src/adapter/dsh/account-route.ts)、[runtime.ts](../src/adapter/dsh/runtime.ts)、[local-agent-discovery.ts](../src/adapter/dsh/local-agent-discovery.ts)、[local-agent-run-routes.ts](../src/adapter/dsh/local-agent-run-routes.ts)、[client.tsx](../src/ui/client.tsx) | 🟡 | — |
 | T19 | `workingDirectory` 与根会话收件箱/通知投递，用于解析工作目录及在本机 Agent 后台轮次结束时向主会话发送进程内尽力完成通知（不再接入 DSH `jobs` 注册表，普通 DSH job 行为保持不变）。 | [local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>) | 🟡 | — |
 
 🔴 项是升级时最容易「静默失效」的地方，每次加入新宿主版本都应优先人工核对。
 
-## 本机 CLI Agent 协同（Codex / AGY）
+## 本机 CLI Agent 协同（Codex / AGY / OpenCode）
 
-插件通过独立的 `local_agent_delegate`、`local_agent_result`、`local_agent_cancel` 与 `local_agent_status` 工具为本机已安装的 **Codex CLI** 与 **Antigravity（`agy`）** 提供受控协同能力，并严格与原生 DSH 子助手及 DSH `jobs` 隔离：
+`local_agent_status`、`local_agent_delegate`、`local_agent_result` 和 `local_agent_cancel` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。
 
-- **发现、额度监控、Fast 模式与选模（[local-agent-discovery.ts](<../src/adapter/dsh/local-agent-discovery.ts>)、[local-agents.ts](<../src/core/local-agents.ts>)）**：按需探活本地二进制、版本、登录态、实时可用模型/推理档位/服务速度档位（`serviceTiers` 与本地默认 `service_tier`）及订阅额度（Codex `account/rateLimits/read`、AGY `agy -p /usage`，并在启动时注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与 `NO_PROXY=127.0.0.1,localhost`）；支持 Codex Fast 模式配置开关与单次 `fast` 覆盖（开启下发 `serviceTier: "priority"`，关闭下发 `serviceTierForTurn: "default"`，不支持的模型自动平稳降级）；在创建 Git Worktree 之前先完成选模与二进制派前体检，避免半途残留空分支。
-- **按单生效的 DSH 临时能力桥与白名单共享（[local-agent-bridge.ts](<../src/adapter/dsh/local-agent-bridge.ts>)、[host-tool-policy.ts](<../src/core/host-tool-policy.ts>)、[HostCapabilitiesSection.tsx](<../src/ui/HostCapabilitiesSection.tsx>)）**：每轮分配一次性 Bearer 令牌并监听 `127.0.0.1` 随机端口（附零依赖直连 stdio 转发器 [local-agent-stdio-bridge.ts](<../src/adapter/dsh/local-agent-stdio-bridge.ts>) 防代理劫持），默认共享三组内置推荐（Mnemon 只读检索、DSH 技能简短目录 + 按需 `skill` 读取、只读研发辅助工具），其余宿主插件与 DSH 内挂载的第三方 MCP 工具支持在设置页分组搜索勾选白名单；硬屏蔽一切 Mnemon 写入工具与递归委派工具，超预算时自动切入 `dsh_discover_tools` / `dsh_call_tool` 按需发现，并通过无 `log` 的 `ctx.tools.execute` 执行以完整保留宿主权限守卫且不污染主会话历史；子助手新发现统一以 `### Memory Candidates` 交回主助手审核。
-- **双协议结构化执行、原生插话、交接与按轮控制（[local-agent-codex-rpc.ts](<../src/adapter/dsh/local-agent-codex-rpc.ts>)、[local-agent-acp.ts](<../src/adapter/dsh/local-agent-acp.ts>)、[local-agent-executor.ts](<../src/adapter/dsh/local-agent-executor.ts>)、[local-agent-tools.ts](<../src/adapter/dsh/local-agent-tools.ts>)）**：默认通过 **`codex app-server`**（原样复用 `~/.codex/config.toml` 的自有 MCP/plugin/规则、线程级无冲突叠加 DSH 能力桥并做 `mcpServerStatus/list` 连活校验、`developerInstructions` 与续派规则变更补声明、按轮 `readOnly` / 定向 `workspaceWrite` 沙箱，以及原生免重启 `turn/steer` 与 `turn/interrupt`）与 **`agy acp`**（继承本机 AGY 自有 MCP 与技能、`_meta.antigravity.systemPrompt.append` 规则送达、同时兼容 `configOptions` 与 `session/set_model`，以及精细化 `session/request_permission` 守卫：锁死越界读写与危险命令的同时在只读模式下放行 DSH 能力桥与用户自有 MCP）驱动执行，并保留透明续派标记（`new_thread` / `resumed_thread` / `restarted_with_history`）。本机 Agent **不使用 DSH `jobs`**：`run_in_background: true` 立即返回 `{ status: 'background', runId, turn }`，完成后在进程内尽力向主会话发送一次完成通知；主会话通过 `local_agent_result({ run_id, turn, offset? })` 分页重读结果，通过 `local_agent_cancel({ run_id, turn })` 停止指定轮次，续跑仍用 `local_agent_delegate({ resume_run_id })`。
-- **SSE 推流与历史保存（[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[local-agent-run-store.ts](<../src/adapter/dsh/local-agent-run-store.ts>)）**：`GET /api/octopus/runs/stream` 仍推送实时快照。磁盘上的 v3 索引 `<stateDir>/local-agent-runs.json` 只列任务及其详情文件；更新时只写有变化的任务到旁边的 `.runs` 目录，再原子替换索引。互相关联的任务（例如 worktree 交接双方）一起发布。启动可读取并迁移 v1/v2 索引；备份或回退旧版本前应停掉宿主并备份整个状态目录，不要只复制索引，也不要让不同版本共用同一份运行中的历史。
+- [检测](../src/adapter/dsh/local-agent-discovery.ts)读取已保存的配置。[诊断](../src/core/executor-diagnostics.ts)区分草稿、实际路径、身份和额度。Codex、OpenCode 使用通用命令路径。内置 [AGY 引擎](../src/adapter/engines/agy/engine.ts)只读取自身的 `agyBin`，按模型组检查额度。
+- [公共选号](../src/core/local-agents.ts)先检查可用性和任务要求。若一个账号 ID 仍匹配多个代理，必须指定代理。原地续聊保留原绑定，原先用本机 CLI 或免密的任务不会切到新增账号。Codex 与 Zen 账号的变更独立于路由草稿，成功后使检测缓存失效。
+- [Codex](../src/adapter/agents/codex-account-adapter.ts) 保留本机 CLI 环境。新增 ChatGPT 账号通过[设备登录](../src/adapter/dsh/codex-accounts.ts)使用独立的 `HOME` 和 `CODEX_HOME`，由 Codex 保存凭据，不沿用本机自定义服务或 MCP 配置。启用后可参与自动选号。[账号存储](../src/adapter/dsh/codex-account-store.ts)校验命令路径，[app-server](../src/adapter/dsh/local-agent-codex-rpc.ts) 连接复核登录身份，支持原生续聊、插话、中断与可用的 Fast 档。
+- [OpenCode](../src/adapter/agents/opencode-adapter.ts) 默认关闭，仅在启用且点名时参与。检测走免密目录，明确指定 [Zen 账号](../src/adapter/engines/opencode/identities.ts)的轮次才读取密钥。Zen 模式下宿主核验官方程序并绑定文件身份，不从目录推断认证或额度。见[当前范围与历史实验](architecture/opencode-acp.md)。
+- [本轮技能](../src/adapter/dsh/turn-skill.ts)由宿主在原始工具步骤中执行原生 `skill`，检查会话作用域、可见性和技能版本，并向 DSH 请求单次外发审批。只有点名的 OpenCode 首轮和原会话续聊能收到一次性交付函数。[ACP](../src/adapter/engines/opencode/acp.ts) 确认模型后，在写入用户消息前再次核验。正文不进入系统提示、Octopus 运行记录或工具桥，原生会话历史可能保留正文。
+- [每轮共享工具](../src/adapter/dsh/local-agent-bridge.ts)保留 DSH 执行守卫。Codex 和 AGY 通过回环 HTTP 或 [stdio 转发](../src/adapter/dsh/local-agent-stdio-bridge.ts)连接本轮工具桥。直接工具和按需网关 `dsh_discover_tools`、`dsh_call_tool` 受[共享策略](../src/core/host-tool-policy.ts)限制，撤销后本轮不能再调用或接收在途结果。OpenCode 只接受单独授权的原生 Team 查询。
+- [本机任务](../src/adapter/dsh/local-agent-tools.ts)使用[统一执行接口](../src/adapter/dsh/local-agent-executor.ts)。[内置 AGY](../src/adapter/agents/agy-adapter.ts) 通过 `agy acp` 在受限子会话中执行。后台派单立即返回 `runId` 和 `turn`，完成后尽力通知主会话。用 `local_agent_result({ run_id, turn, offset? })` 分页读结果，用 `local_agent_cancel({ run_id, turn })` 停止指定轮次，用 `local_agent_delegate({ resume_run_id })` 续聊。
+- **SSE 推流与历史保存（[local-agent-run-routes.ts](<../src/adapter/dsh/local-agent-run-routes.ts>)、[local-agent-tracker.ts](<../src/adapter/dsh/local-agent-tracker.ts>)、[local-agent-run-store.ts](<../src/adapter/dsh/local-agent-run-store.ts>)）**：`GET /api/octopus/runs/stream` 仍推送实时快照。磁盘上的 v3 索引 `<stateDir>/local-agent-runs.json` 只列任务及其详情文件；更新时只写有变化的任务到旁边的 `.runs` 目录，再原子替换索引。互相关联的任务（例如 worktree 交接双方）一起发布。启动可读取并迁移 v1/v2 索引；备份或回退旧版本前应停掉宿主并备份整个状态目录，不要只复制索引，也不要让不同版本共用同一份运行中的历史。
 - **重启与查看**：完整回执仍按轮放在 `.turns` 目录。重启时，若有已提交的对应回执就恢复真实结果，否则中断的活跃任务记为 `killed`，不会自动重跑。每个任务保留最近 32 个结束轮次，全局目标为 40 条，不淘汰活跃任务。前端仍可折叠已结束的思考/工具步骤，查看隔离区改动和后台完成提醒。
 - **Git Worktree 隔离环境准备与批注闭环（[local-agent-worktree.ts](<../src/adapter/dsh/local-agent-worktree.ts>)、[diff-annotations.ts](<../src/core/diff-annotations.ts>)）**：支持三档写入策略（只读 / 自动隔离分支 / 直接写工作区）；创建隔离分支 `octopus/<runId>` 时自动复制 `.worktreeinclude` 中的忽略文件、软链配置的共享忽略目录并可选运行初始化命令（忽略/软链项不进入 Diff 与提交）。右侧栏支持行级批注一键打包发回修改、普通/Squash 合并与自定义提交说明，以及冲突自动回滚保护与一键交给 Agent 解冲突。
 - **仍属范围之外**：Cursor 等外部 IDE 或桥接内部私有再委派循环仍不由本插件管控；独立的 DSH provider 插件在目录中可见也不等于具备会话授权或可担任裁判（如 Codex 订阅路线仍不作为 API 裁判）。

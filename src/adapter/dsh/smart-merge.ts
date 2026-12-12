@@ -22,7 +22,8 @@ export interface MergeHost {
   cleanupAfterMerge(): boolean;
   autoMergeEnabled(): boolean;
   maxRepairs(): number;
-  repair(run: LocalAgentRunSnapshot, owner: Agent, prompt: string, receipt: WorktreeAgentMerge): Promise<number>;
+  repair(run: LocalAgentRunSnapshot, owner: Agent, prompt: string, receipt: WorktreeAgentMerge,
+    checkRepair: () => Promise<void>): Promise<number>;
   finalChecks: FinalCheckOptions;
 }
 

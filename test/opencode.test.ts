@@ -160,8 +160,17 @@ test('timeout and cancellation terminate the ACP leader and its helper in their 
       timeoutMs: timeout ? 900 : 8000, onEvent: e => { if (!timeout && e.kind === 'thinking') controller.abort(); } });
     await assert.rejects(result, /abort|timeout/i);
     for (const pid of JSON.parse(await readFile(pidFile, 'utf8')) as number[]) {
-      const status = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
-      assert.ok(!status || /\) [ZX] /.test(status), 'helper is still running');
+      // Waiting for the direct child does not wait for its helper to finish exiting
+      // after the same process-group signal. Still fail if either stays alive.
+      await t.waitFor(async () => {
+        try {
+          const status = await readFile('/proc/' + pid + '/stat', 'utf8');
+          assert.match(status, /\) [ZX] /, `fixture process ${pid} is still running`);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ESRCH') throw err;
+        }
+      }, { interval: 20, timeout: 2000 });
     }
   }
 });

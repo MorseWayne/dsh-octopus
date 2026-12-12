@@ -41,19 +41,13 @@ export function candidateSelected(pool: readonly CandidatePoolEntry[] | undefine
   return pool === undefined || pool.some(row => row.provider === candidate.provider && row.model === candidate.model
     && (row.effort === undefined || row.effort === candidate.effort));
 }
-export interface SmartPolicy { mode: 'best-effort'; reviewer?: ReviewedPolicy['reviewer'] }
+export interface SmartPolicy { mode: 'best-effort' }
 export interface RoutingConfig {
   version: 3;
   scenarioRoutes?: Record<string, ScenarioRouteRule>;
   effortProfile?: EffortProfile;
-  /** Absent for every legacy route; enable explicitly for new root delegations. */
-  reviewed?: ReviewedPolicy;
-  /** Only delegations explicitly routed by this plugin. No profile-wide coverage promise. */
+  /** Automatic selection for categories following the default. */
   smart?: SmartPolicy;
-  /** Dormant while reviewed selection is disabled; never opts the profile into routing. */
-  preference?: ReviewedPolicy['priority'];
-  /** Omitted: legacy research pool. []: no candidates. Dormant for fixed dispatch. */
-  candidatePool?: CandidatePoolEntry[];
   /** Optional local CLI agent routing settings (Codex / AGY). Omitted keeps default auto-detect behavior. */
   localAgents?: LocalAgentsConfig;
   defaultTarget: Target;

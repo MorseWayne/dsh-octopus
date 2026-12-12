@@ -14,7 +14,7 @@ import {ExecutionStore} from '../src/core/execution-store.ts';
 const policy={mode:'required',reviewer:{provider:'offline',model:'review',allowScenarioData:true},priority:'balanced'} as const;
 const card={...MODEL_EVIDENCE[0]!,provider:'offline',model:'fast'};
 async function fixture(team:boolean, candidates=[card], grants=['fast'], parentEffort?: string) {
- const config=safeRouting(); config.reviewed=policy;
+ const config={...safeRouting(), reviewed:policy};
  const h=await NativeHarness.create({routing:config},team);
  try {
   await h.unloadRouter(); h.fibers.push(await h.ctx.plugin(nativeTool,{provider:'spawn',modelSelection:true}));

@@ -81,6 +81,54 @@ function hasScopeTag(context: Context): boolean {
   return false;
 }
 
+// Cordis creates a fresh traced view on each get(). Only compare the underlying
+// service identity here. All actual calls still use the scoped public view.
+export function serviceIdentity(service: object | undefined): unknown {
+  return service && (Reflect.get(service, Symbol.for('cordis.original')) ?? service);
+}
+
+type RegistryLookup = { get(name: string, scope?: Agent): ToolDefinition | undefined };
+type Layer = { tools: RegistryLookup; includes: { values(): Iterable<RegistryLookup> } };
+type ToolLayers = {global: Layer; peek(scope: object): Layer | undefined};
+
+// alpha.4 registers native tools directly in the fiber's scope. A root lookup
+// by name alone can instead return an inherited or included tool.
+function toolLayers(context: Context): ToolLayers | undefined {
+  return (context.tools as unknown as {layers?: ToolLayers}).layers;
+}
+
+/** alpha.4 tool-skill registers one direct entry in the mount's own layer.
+ * A same-name shadow, including one already present at step capture, is not it. */
+export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefinition, name: string) {
+  const host = alpha4ToolsModule(ctx);
+  if (!host || definition.name !== 'skill') return false;
+  const { scopeOf, scopeChainOf } = host('@deepseek-ai/dsh-scope');
+  const layers = toolLayers(ctx);
+  if (!layers || scopeOf(agent.ctx) !== agent) return false;
+  const pkg = '@deepseek-ai/dsh-tool-skill';
+  for (const req of hostPackageSources(ctx)) try {
+    if (req(pkg + '/package.json').version !== '0.2.3-alpha.4') continue;
+    const tool = createRequire(req.resolve(pkg));
+    const registry = createRequire(tool.resolve('@deepseek-ai/dsh-skill'));
+    if (registry('@deepseek-ai/dsh-skill/package.json').version !== '0.2.3-alpha.4' ||
+        Object.getPrototypeOf(ctx.get('skills')) !== registry('@deepseek-ai/dsh-skill').SkillRegistry.prototype ||
+        registry('@deepseek-ai/dsh-scope').scopeOf(agent.ctx) !== agent) continue;
+    for (const fiber of ctx.registry.get(req(pkg))?.fibers ?? []) {
+      if (fiber.state !== 2 || fiber.ctx.fiber !== fiber || !fiber.getEffects().some(e => e.label === 'tools.register()')) continue;
+      const scope = scopeOf(fiber.ctx);
+      if (scope === undefined ? hasScopeTag(fiber.ctx) : !scopeChainOf(agent).includes(scope)) continue;
+      const layer = scope === undefined ? layers.global : layers.peek(scope);
+      if (layer?.tools.get('skill') !== definition) continue;
+      const excluded = (fiber.effectiveConfig as { excludedSkills?: string[] }).excludedSkills;
+      if (excluded?.includes(name)) return false;
+      if (['tools', 'skills', 'workingDirectory'].every(key =>
+        serviceIdentity(ctx.get(key)) === serviceIdentity(fiber.ctx.get(key)) &&
+        serviceIdentity(ctx.get(key)) === serviceIdentity(agent.ctx.get(key)))) return true;
+    }
+  } catch { /* Unverified mounts confer no authority. */ }
+  return false;
+}
+
 export function alpha4Coverage(ctx: Context): ReviewedCoverage {
   const sources = hostPackageSources(ctx);
   function prototypes(pkg: string, key: string): Set<object> {
@@ -119,15 +167,6 @@ export function alpha4Coverage(ctx: Context): ReviewedCoverage {
     const llm = ctx.llm as unknown as { registration?(id: string): { adapter?: object } };
     if (!directInstance(llm.registration?.(provider)?.adapter, load().api))
       throw new PreparationRefused(`Reviewed routing unsupported: the ${role} adapter is not a verified alpha.4 host-only API transport (agent-native/ACP paths are not covered).`);
-  }
-  type RegistryLookup = { get(name: string, scope?: Agent): ToolDefinition | undefined };
-  type Layer = { tools: RegistryLookup; includes: { values(): Iterable<RegistryLookup> } };
-  type ToolLayers = {global: Layer; peek(scope: object): Layer | undefined};
-
-  // alpha.4 registers the native tool directly in the fiber's scope. Looking
-  // up the name in a root view can instead return an inherited or included tool.
-  function toolLayers(context: Context): ToolLayers | undefined {
-    return (context.tools as unknown as {layers?: ToolLayers}).layers;
   }
   function mounted(pkg: string, accept: (config: Record<string,unknown>) => boolean,
     caller?: {agent: Agent; tool: ToolDefinition}): boolean {

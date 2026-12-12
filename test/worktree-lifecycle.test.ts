@@ -15,11 +15,13 @@ import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { LocalAgentTools } from '../src/adapter/dsh/local-agent-tools.ts';
-import { LocalAgentRunTracker, installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { installLocalAgentRunRoutes } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import {
   cleanupWorktrees,
   computeDirectorySizeBytes,
   createLocalAgentWorktree,
+  getLocalAgentWorktreeDiff,
   reconcileLocalAgentWorktree,
   scanWorktreeStorage,
 } from '../src/adapter/dsh/local-agent-worktree.ts';
@@ -131,6 +133,47 @@ test('worktree path helper and worktreeAutoCleanDays config parsing', () => {
   for (const invalid of [-1, 366, 1.5, Number.NaN, '7', null, true]) {
     assert.throws(() => parseLocalAgentsConfig({ worktreeAutoCleanDays: invalid }), TypeError);
   }
+});
+
+test('diff and reconciliation count the same worker edits while orphan scans use HEAD and repo links', async t => {
+  const { repo, baseDir } = makeFixture(t);
+  writeFileSync(join(repo, 'app.ts'), 'uncommitted user edit\n');
+  writeFileSync(join(repo, '.gitignore'), 'shared/\n');
+  mkdirSync(join(repo, 'shared'));
+  const wt = await createLocalAgentWorktree(repo, 'manifest', {
+    worktreeBaseDir: baseDir, worktreeSyncUncommitted: true, sharedDirs: ['shared'],
+  });
+  assert.ok(wt.baselineCommit && wt.baselineCommit !== wt.baseCommit);
+  assert.ok(wt.setup?.linked?.includes('shared'));
+  git(wt.path, 'mv', 'rename-src.txt', 'renamed.txt');
+  git(wt.path, 'commit', '-qm', 'worker rename');
+  rmSync(join(wt.path, 'remove-me.txt'));
+  writeFileSync(join(wt.path, 'binary'), Buffer.from([0, 255]));
+  writeFileSync(join(wt.path, 'a file'), 'line one\nline two');
+  symlinkSync(join(repo, 'app.ts'), join(wt.path, 'manual-link'));
+
+  const summary = await getLocalAgentWorktreeDiff('manifest', wt, { mode: 'summary' });
+  assert.deepEqual(summary.files.map(f => [f.path, f.status]), [
+    ['a file', 'untracked'], ['binary', 'untracked'], ['manual-link', 'untracked'],
+    ['remove-me.txt', 'deleted'], ['renamed.txt', 'renamed'],
+  ]);
+  assert.equal(summary.files.at(-1)?.oldPath, 'rename-src.txt');
+  assert.deepEqual((await getLocalAgentWorktreeDiff('manifest', wt)).files, summary.files);
+  const rec = await reconcileLocalAgentWorktree(wt);
+  assert.equal(rec.state, 'pending_changes');
+  assert.deepEqual([rec.changedFilesCount, rec.additions, rec.deletions], [5, 3, 1]);
+
+  // An orphan has no setup record. It excludes both links back into the repo
+  // and the committed rename, but still counts the deletion and untracked files.
+  const [orphan] = (await scanWorktreeStorage({ baseDir, runs: [], autoCleanDays: 7 })).items;
+  assert.equal(orphan?.classification, 'orphan_dirty');
+  assert.deepEqual([orphan.changedFilesCount, orphan.additions, orphan.deletions], [3, 2, 1]);
+
+  rmSync(join(wt.path, 'shared'));
+  writeFileSync(join(wt.path, 'shared'), 'replacement\n');
+  const fresh = await getLocalAgentWorktreeDiff('manifest', wt, { mode: 'summary' });
+  assert.equal(fresh.files.find(f => f.path === 'shared')?.additions, 1);
+  assert.equal((await reconcileLocalAgentWorktree(wt)).changedFilesCount, 6);
 });
 
 test('reconcile detects external git merge and cleans up worktree and branch', async t => {

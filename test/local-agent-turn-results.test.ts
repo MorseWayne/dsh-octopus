@@ -6,7 +6,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, ut
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { LocalAgentRunTracker, localAgentCancelRoute, localAgentStreamRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentCancelRoute, localAgentStreamRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 
 const missing = { source: 'worker', delivery: 'missing', acceptance: 'not_requested', sideEffects: 'unknown' };
 const answer = { ...missing, delivery: 'answer' };

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff, InvalidDiffPath } from '../src/adapter/dsh/local-agent-worktree.ts';
-import { localAgentDiffRoute } from '../src/adapter/dsh/local-agent-tracker.ts';
+import { localAgentDiffRoute } from '../src/adapter/dsh/local-agent-run-routes.ts';
 import { fetchLocalAgentDiff, fetchLocalAgentFileDiff } from '../src/ui/local-agent-runs-client.ts';
 import type { LocalAgentWorktreeInfo } from '../src/core/local-agent-runs.ts';
 

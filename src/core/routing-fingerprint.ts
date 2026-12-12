@@ -1,12 +1,12 @@
 import { BUILTINS, BUILTIN_IDS } from './categories.ts';
-import type { RoutingConfig } from './routing-policy.ts';
+import type { ParsedRoutingConfig } from './routing-policy.ts';
 
 export function compareCategoryIds(a: { id: string }, b: { id: string }): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 /** Internal canonical representation of an already parsed configuration. */
-export function fingerprintNormalized(config: RoutingConfig): string {
+export function fingerprintNormalized(config: ParsedRoutingConfig): string {
   const local = config.localAgents;
   const extraIds = local ? Object.keys(local.agents).filter(id => id !== 'codex' && id !== 'agy').sort() : [];
   const localAgents = local && extraIds.length ? { ...local, agents: Object.fromEntries(

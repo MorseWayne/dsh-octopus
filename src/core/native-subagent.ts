@@ -100,7 +100,6 @@ function isLocalFirstActive(config: RoutingConfig, local?: LocalAgentsPromptCont
   return Boolean(
     local
     && local.readyAgents.length > 0
-    && !config.reviewed
     && effectiveLocalAgentsConfig(config.localAgents).priority === 'local-first',
   );
 }

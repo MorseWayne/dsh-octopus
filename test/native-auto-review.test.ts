@@ -13,6 +13,7 @@ import * as router from '../src/index.ts';
 import { alpha4Coverage } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import { OfflineAdapter, safeRouting, text } from './helpers.ts';
+import type { ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 
 const hostAnchor = process.env.DSH_INSTALL_DIR;
 const hostOnly = { skip: !hostAnchor && 'Set DSH_INSTALL_DIR to an installed DSH 0.2.3-alpha.4 CLI package directory', timeout: 15_000 };
@@ -136,7 +137,7 @@ async function installedFixture(t: TestContext, team: boolean, route: RouteCase,
   await mount('dsh-user-approval', { policy: 'ask' });
   await mount('dsh-permission-presets');
   await mount('dsh-experimental-auto-review', undefined, true);
-  const routing = safeRouting();
+  const routing: ParsedRoutingConfig = safeRouting();
   if (route.label === 'legacy reviewed profile') {
     routing.reviewed = { mode: 'required', reviewer, priority: 'balanced', useAutomaticPool: true };
     routing.candidatePool = [{ provider: pooled.provider, model: pooled.model, effort: pooled.reasoningEffort }];

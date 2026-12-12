@@ -383,7 +383,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
             unarchived = true;
             continue;
           }
-          if (!req.fallbackHistoryPrompt || !/no rollout found|(?:thread|session|rollout)\b.*(?:not found|does not exist)|unknown thread/i.test(err.message)) throw err;
+          if (req.requireOriginalThread || !req.fallbackHistoryPrompt || !/no rollout found|(?:thread|session|rollout)\b.*(?:not found|does not exist)|unknown thread/i.test(err.message)) throw err;
           opened = await start();
           continuationMode = 'restarted_with_history';
           prompt = req.fallbackHistoryPrompt;
