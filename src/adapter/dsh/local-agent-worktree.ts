@@ -2508,7 +2508,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   // Surface settled active runs whose directory is already missing from disk so callers can reconcile/clean them.
   for (const run of options.runs) {
     const wt = run.worktree;
-    if (!wt || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
+    if (!wt || wt.openCodeEdit || wt.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
     const resolvedPath = resolve(wt.path);
     if (seenPaths.has(resolvedPath) || existsSync(resolvedPath)) continue;
     seenPaths.add(resolvedPath);

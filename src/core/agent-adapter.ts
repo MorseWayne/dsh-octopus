@@ -10,7 +10,7 @@ export type DelegatedApprovalPolicy = typeof DELEGATED_APPROVAL_POLICIES[number]
 export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApprovalPolicy {
   return DELEGATED_APPROVAL_POLICIES.some(policy => policy === value);
 }
-export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+export type LocalAgentContinuationMode = 'new_thread' | 'forked_thread' | 'resumed_thread' | 'restarted_with_history';
 
 /** Adapters may certify a model/effort rejection only before sending the first prompt. */
 export class AccountModelUnsupportedError extends Error {
@@ -68,8 +68,10 @@ export type LocalAgentRunEvidence = {
   agyAttemptTimings?: AgyAttemptTiming[];
   writeBoundary: 'read-only' | 'worktree' | 'workspace-write';
   approvalPolicy: DelegatedApprovalPolicy;
+  /** Approved source for this attempt. Successful forks also report forked_thread. */
+  openCodeFork?: { runId: string; turn: number };
   /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
-  openCodeGrant?: { teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean };
+  openCodeGrant?: { teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean; imageSent?: true; contextTools?: string[] };
   /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
   agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
   accountId?: string;

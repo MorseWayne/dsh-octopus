@@ -1,6 +1,6 @@
 # 在 Octopus 中使用 OpenCode 2.5.1
 
-OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加账号或改动 AGY。默认关闭，关闭时跳过检测。启用后仍要在派单或场景规则里点名 OpenCode。只填模型名不会启用它。没有点名时，自动选模、回退和自动填表都会跳过它。
+OpenCode 默认执行只读文本任务，可以继续免密使用，无需添加账号或改动 AGY。默认关闭，关闭时跳过检测。启用后仍要在派单或场景规则里点名 OpenCode。只填模型名不会启用它。没有点名时，自动选模、回退和自动填表都会跳过它。
 
 ## 启用和选模
 
@@ -39,7 +39,7 @@ OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加�
 
 - `local_agent_status` 的 `declared` 记录 CLI 握手声明。只有通过 2.5.1 / ACP 1 检查且列出允许模型的程序才会显示可用。即使 CLI 声明支持图片或分叉，也不会开放这些功能。
 - `manifest.routingParticipation` 为 `explicit`。须点名 OpenCode 或命中指定它的场景。看到 `verifiedMcpBridge: "http"` 仅说明检查时成功握手、列出工具。
-- 派单发送提示后，可在本轮 `evidence.openCodeGrant` 查看获准的 Team 查询名和是否发送技能正文（`skillSent`）。它不包含令牌或技能正文，也不能证明模型调用了工具。下一轮重新核验。
+- 派单发送提示后，可在本轮 `evidence.openCodeGrant` 查看获准的 Team 查询名、是否主动注入点名技能（`skillSent`）和按需共享时开放的工具名（`contextTools`）。它不包含令牌或正文，也不能证明模型调用了工具。下一轮重新核验。
 - `failed` 表示本轮没有交付完整答案。`killed` 表示已停止。已接单的失败可读 `receipt.code`、`receipt.source` 和 `error`。检测失败看该执行器的 `code`。派单前的拒绝可能只返回带方括号代码的提示，没有新轮号。
 
 | 代码 | 建议操作 |
@@ -56,6 +56,12 @@ OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加�
 ## 让 OpenCode 使用 DSH 工具
 
 打开**调度中心 → 代理与账号 → 共享工具**。Codex、AGY 和 OpenCode 派单共用 `routing.localAgents.hostCapabilities`：原来勾选的项不用重选，关闭的项也不会被自动打开。AGY **主对话模型**有自己的工具设置，不影响派单。
+
+### 让 OpenCode 自己找相关资料
+
+在项目主会话里说：「请让 OpenCode 对照之前的设计检查账号管理模块，按需查代码、文档、项目记忆、技能和看板。」不需要先找出每份文档的 ID、路径或技能名。主助手用 `sharedContext: true` 发起免密只读任务，DSH 列出本轮可用的来源和实际模型，你确认后才允许查询。未获授权的来源不会出现。若没有确认框，请先检查审批策略和共享总开关。
+
+同一轮可组合使用六类来源。只索引既有沙箱快照；Mnemon 仅接受可核实的项目存储，不读取全局资料或个人热记忆。查看[共享范围和示例](opencode-context.zh.md)及[项目记忆的条件](opencode-mnemon.zh.md)。只需要指定技能或看板时，仍可使用下面更窄的入口。
 
 ### 本轮发送一项 DSH 技能
 
@@ -81,7 +87,7 @@ OpenCode 仅支持只读文本任务，可以继续免密使用，无需添加�
 
 ### 单独授权 Team 看板查询
 
-OpenCode 的 MCP 桥只提供 DSH 原生 Team 看板的 `team_task_list`（列出任务）和 `team_task_get`（查看一项）。两者可以单独选择。不会暴露 `skill` 工具、Mnemon、网页、读图、第三方 MCP 或任何写工具。需要同时使用技能正文和查询时，两者分别核验。
+不带 `sharedContext` 而只指定 `requiresMcpBridge` 时，工具桥只提供 DSH 原生 Team 看板的 `team_task_list`（列出任务）和 `team_task_get`（查看一项）。两者可以单独选择。不会附带技能、Mnemon、网页、读图、第三方 MCP 或任何写工具。需要同时使用点名技能正文和查询时，两者分别核验。
 
 1. 在 DSH 主会话启用 Team 看板，确认自己有权查询该看板。在共享设置中开启总开关，显式勾选需要的 Team 查询，并允许只读任务使用额外勾选的工具，保存。**允许只读任务使用额外工具是全局开关**：请先检查已为其他执行器勾选的插件/MCP 工具，不要为了试 OpenCode 误放开不需要的权限。
 2. 在这个主会话里让模型点名 OpenCode 派单，使用该会话的本地项目目录，并加上 `"constraints": { "requiresStrictReadOnly": true, "requiresMcpBridge": true }`。只有发起这一步时模型自己就能调用的 Team 查询，才可能交给 OpenCode。工作台可以派普通文本任务，但不能代替主会话授权；需要工具时请回到主会话。续聊若仍需要工具，要再次带上 `requiresMcpBridge`；不带就是普通文本轮。
@@ -89,12 +95,20 @@ OpenCode 的 MCP 桥只提供 DSH 原生 Team 看板的 `team_task_list`（列�
 
 **查到的任务内容可能随下一次推理请求发给所选云模型。** 只在允许把这些内容交给模型的看板上使用。
 
+## 独立任务和修改建议
+
+- [从已完成任务分叉](opencode-fork.zh.md)：提供 `fork_run_id`，确认后把可核验的父对话历史发给原模型，产生独立任务。父任务可继续，工具授权不随历史复制。
+- [单文件编辑](opencode-worktree.zh.md)：明确选择 `worktree: true` 和 `editPaths` 中的一个合规文件。仅在工作树策略和审批均允许时，宿主把模型的建议写入专用副本。可查看差异、丢弃，不会写回原项目或自动合并。
+- [图片理解](opencode-image.zh.md)：已实现隔离传输与校验，尚无获准的生产模型。当前带图请求会被拒绝，不自动丢图改用文本。
+
+这些任务互斥，也不能与按需共享混用。特殊入口只接受原生主会话的显式请求，不向自动选路增加新权限。
+
 ## 数据和执行边界
 
 - 每轮重新复制允许的工作区文件，以只读快照挂载为 `/workspace`。根目录包括 README 系列 Markdown、LICENSE、package.json、tsconfig.json。递归目录限 `src`、`docs`、`test` 和 `tests`，扩展名限 JS/TS、Markdown、Python、Rust、Go、Java、CSS、HTML、C/C++ 源文件。跳过隐藏项、node_modules、项目 AGENTS.md / CLAUDE.md、链接、子挂载、特殊文件和超过 1 MiB 的文件。总量超过 32 MiB、扫描超过 30,000 项或深度超过 32 层时拒绝。未跟踪的普通源码也可能进入快照，请按实际提交给模型的项目内容选择工作目录。
 - 进程使用独立的 HOME、临时目录和只读规则，不继承本机 OpenCode 登录、插件或 MCP。Zen 密钥通过本轮私有配置传给核验过的程序。两种模式的模型请求都只能发往 `opencode.ai:443`，不增加供应商或网络出口。DSH 工具使用独立通道，工具桥令牌留在宿主。
 - 每个 DSH 会话与 run 的组合在 `<stateDir>/opencode/` 下有自己的私有目录。原生会话数据库及宿主侧绑定记录保留以供续跑，按规范路径、设备和 inode 校验工作目录，使用 SQLite 写锁互斥执行。清理这些目录会使对应 run 无法原生续跑。正常结束、取消和超时会终止私有进程组并移除本轮快照和规则。
-- 本版不接受工作区写入、worktree、图片附件、外部读取路径、自带 MCP 服务、实时插话、自选推理强度或 Fast Mode。工具共享不会开放通用 shell、目录枚举或全库搜索。
+- 不接受直接写入项目、通用可写工作树、外部读取路径、自带 MCP 服务、实时插话、自选推理强度或 Fast Mode。工具共享不开放通用 shell 或快照外的目录枚举和搜索。
 - CLI 上报的 token 用量仅供参考，不能推算费用或剩余额度。遇到 HTTP 429，Octopus 不会重新派单、换号或改用收费模型。OpenCode 自身可能在同一轮内重试。若超时前未收到明确的限流错误，宿主只报告超时，不推断额度是否用尽。
 
 **沙箱启动失败时**请检查 Debian/Ubuntu 的 glibc 布局、支持非特权 user、PID 和网络命名空间的系统 bwrap（含 `--disable-userns`）、`/usr/bin/dash`、`/usr/bin/socat`、OpenSSL 3 运行库和系统 CA。bwrap 和辅助程序须归 root 所有，不能设 setuid、setgid 或允许组和其他用户写入。

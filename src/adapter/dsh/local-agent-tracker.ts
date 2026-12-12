@@ -468,7 +468,7 @@ export class LocalAgentRunTracker {
     return source;
   }
 
-  start(input: StartTrackedRunInput): string {
+  start(input: StartTrackedRunInput, protectId?: string): string {
     const now = Date.now();
     const runId = `lar-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const clippedPrompt = input.prompt ? clipBounded(input.prompt, MAX_PROMPT_CHARS) : undefined;
@@ -560,7 +560,7 @@ export class LocalAgentRunTracker {
       this.emitChange({ type: 'upsert', runId: previousSnapshot.runId,
         ...(input.sessionId ? { sessionId: input.sessionId } : {}) }, true);
     }
-    this.prune(input.handoffFromRunId);
+    this.prune(input.handoffFromRunId ?? protectId);
     this.emitChange({
       type: 'upsert',
       runId,
@@ -1200,7 +1200,8 @@ export class LocalAgentRunTracker {
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
+      .filter(rec => rec.snapshot.runId !== protectId && !(rec.snapshot.worktree?.openCodeEdit && rec.snapshot.worktree.status === 'active') &&
+        !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
         !(rec.snapshot.worktree?.agentMerge?.rootReview && rec.snapshot.worktree.status === 'active' && rec.snapshot.worktree.agentMerge.stage !== 'complete') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {

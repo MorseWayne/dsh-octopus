@@ -34,7 +34,7 @@ export interface AgentSharedToolsView {
   bridgeKind: ReturnType<typeof hostMcpBridgeKind>;
   /** The host implements a scoped read-only bridge for this executor. */
   verifiableReadOnlySubset: boolean;
-  /** True only for OpenCode, which only requests bridge auth when requiresMcpBridge=true. */
+  /** OpenCode's bridge requires either a Team request or approved shared context. */
   optInMcpBridgeOnly: boolean;
   /** Saved permission to ask, not a grant or an MCP probe result. */
   textSkillEnabled?: boolean;
@@ -356,7 +356,7 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
     case 'inherits':
       if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
       if (view.optInMcpBridgeOnly) {
-        parts.push(t('hostAgentDetailOpenCodeOptIn'));
+        parts.push(t('hostAgentDetailOpenCodeOptIn'), t('hostAgentDetailOpenCodeSharedContext'));
       } else if (view.verifiableReadOnlySubset) {
         parts.push(t('hostAgentDetailReadOnlySubset'));
       } else {
@@ -372,7 +372,7 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
           ? t('localAgentsSignedOut')
           : t('localAgentsUnconfirmed');
       parts.push(t('hostAgentDetailNotReady', { reason }));
-      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeOptIn'));
+      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeOptIn'), t('hostAgentDetailOpenCodeSharedContext'));
       else if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
       break;
     }
@@ -396,6 +396,7 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
     case 'team-not-selected':
       if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
       parts.push(t('hostAgentDetailTeamNotSelected'));
+      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeSharedContext'));
       break;
     case 'unsupported':
       parts.push(t('hostAgentDetailUnsupported'));

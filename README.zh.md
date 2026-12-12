@@ -118,7 +118,8 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 ### 3. 主会话无缝协同工具
 主助手在对话中会按你设定的委派策略自动调用对应能力：
 - **`local_agent_delegate`** 按任务选择本地 Agent、模型、推理档位与账号。勘察和审查默认只读，开发任务遵循写入设置。用 `resume_run_id` 续聊时，上一轮通过 `read_paths` 指定的额外文件需重新申请。交接默认只读，要把改动交给另一个 Agent 继续编辑，请明确勾选转交工作树。
-- **OpenCode** 仅支持只读文本任务。启用并保存后，还要在本次请求或场景规则中点名 `"agent": "opencode"`。只有明确要求 `requiresMcpBridge` 的轮次才可使用已授权的原生 Team 查询。见 [OpenCode 使用说明](docs/opencode.zh.md)。
+- **OpenCode** 默认只读。启用并保存后，还要在本次请求或场景规则中点名 `"agent": "opencode"`。在项目主会话里说「请让 OpenCode 按需查项目资料，核对实现和设计」，主助手可用 `sharedContext: true` 申请[本轮按需共享](docs/opencode-context.zh.md)。免密任务经确认后可组合查询代码、仓库文档、Mnemon 项目文档和长期记忆、纯文本技能及 Team 看板，以实际获准的来源为限。单独要求 `requiresMcpBridge` 仍只申请看板查询。
+- **独立授权**：[分叉](docs/opencode-fork.zh.md)会重发原对话历史；[单文件编辑](docs/opencode-worktree.zh.md)由宿主把修改建议写入专用工作树，只供审阅或丢弃，不直接改项目。两者都不能与按需共享混用。[图片通道](docs/opencode-image.zh.md)尚无获准生产模型。
 - **给 OpenCode 一项 DSH 技能**。只在 DSH 维护技能。开启共享总开关和 **DSH 技能**后，在主会话明确指定 OpenCode 和本轮的 `skillName`。只支持当前模型可见、无需附件的纯文本技能，最多 16 KiB。核对技能名和模型后，单次确认发往 OpenCode Zen。拒绝则停止派单。续聊省略名称就不再注入，已进入历史的正文仍可能被使用，无法撤回。见[使用示例](docs/opencode.zh.md#本轮发送一项-dsh-技能)。
 - 团队负责人使用 `octopus_delegate`、`octopus_status` 和 `octopus_cancel` 发起、查看和取消路由任务。
 - **`smart_subagent`**：按场景规则、当前授权和任务需求，在符合条件的本机 Agent 和 DSH 子助手中选路。

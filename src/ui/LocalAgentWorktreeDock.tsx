@@ -12,7 +12,7 @@ import {
 import type { Translate } from './settings-copy.ts';
 import {
   dockIssueId, getSessionSmartMergeUiState, updateDockDisclosure,
-  getActiveSmartMergeDecision, getActiveWorktreeAction, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
+  getActiveSmartMergeDecision, getActiveWorktreeAction, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
   subscribeSessionSmartMerge, subscribeWorktreeAction, tryAcquireWorktreeAction, type SharedWorktreeAction,
   type SmartMergeWorkflowView,
 } from './worktree-agent-merge.ts';
@@ -144,8 +144,9 @@ async function performAction(runId: string, action: Action, t: Translate): Promi
   }
 }
 
-export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, disabled = false, onView, onAlreadyMerged, onConflict, onFeedback, onActionStart, announceFeedback = true }: {
+export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = false, disabled = false, reviewOnlyLabel = true, onView, onAlreadyMerged, onConflict, onFeedback, onActionStart, announceFeedback = true }: {
   run: PendingRun; t: Translate; mergeLabel?: 'wtMerge' | 'wtQuickMerge' | 'wtMergeShort'; discard?: boolean; disabled?: boolean;
+  reviewOnlyLabel?: boolean;
   onView?: () => void;
   onAlreadyMerged?: () => void;
   onConflict?: (identity: string) => void;
@@ -165,16 +166,19 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
   );
   const [confirm, setConfirm] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean; conflict?: boolean; conflicts?: WorktreeConflictSummary }>();
+  const reviewOnly = isOpenCodeEditWorktree(run.worktree);
   const agentMerge = readWorktreeAgentMerge(run.worktree);
   const processingAgentMerge = agentMerge?.status === 'processing';
   const locked = disabled || !!busy || processingAgentMerge || sessionSmartMerging;
-  const view = onView ?? (() => openLocalAgentRunInSidebar(run.runId));
+  const view = onView ?? (() => openLocalAgentRunInSidebar(run.runId, reviewOnly ? 'diff' : undefined));
+  const showViewDiff = !reviewOnly || run.phase === 'completed';
+  const showDiscard = discard || reviewOnly;
   const refreshLists = () => {
     if (run.sessionId) observeLocalAgentRunsList(run.sessionId).refresh();
     observeLocalAgentRunsList().refresh();
   };
   const act = async (action: Action) => {
-    if (locked) return;
+    if (locked || (reviewOnly && action !== 'discard')) return;
     onActionStart?.();
     setFeedback(undefined);
     setConfirm(false);
@@ -201,18 +205,19 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
   const prompt = t('wtDiscardPrompt', { branch: run.worktree.branch });
   return <>
     <div className="wt-actions" aria-busy={!!busy || processingAgentMerge || sessionSmartMerging}>
+      {reviewOnly && reviewOnlyLabel && <span className="wt-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>}
       {confirm ? <>
         <span className="wt-confirm-prompt" title={prompt}>{prompt}</span>
         <button type="button" className="wt-destructive" disabled={locked} onClick={() => void act('discard')}>{t('localAgentsWorktreeConfirmDiscard')}</button>
         <button type="button" onClick={() => setConfirm(false)}>{t('localAgentsWorktreeCancel')}</button>
       </> : <>
-        <button type="button" className="wt-view" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtViewDiff')}</button>
-        <button type="button" className="wt-merge" disabled={locked} onClick={() => void act('merge')}>{t(busy === 'merge' ? 'wtMerging' : mergeLabel)}</button>
-        {discard && <button type="button" disabled={locked} onClick={() => setConfirm(true)}>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</button>}
+        {showViewDiff && <button type="button" className="wt-view" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtViewDiff')}</button>}
+        {!reviewOnly && <button type="button" className="wt-merge" disabled={locked} onClick={() => void act('merge')}>{t(busy === 'merge' ? 'wtMerging' : mergeLabel)}</button>}
+        {showDiscard && <button type="button" disabled={locked} onClick={() => setConfirm(true)}>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</button>}
       </>}
     </div>
-    <WorktreeAgentMergeNotice worktree={run.worktree} t={t} className="wt-feedback-agent"/>
-    {feedback && <div className="wt-feedback" role={announceFeedback ? feedback.error ? 'alert' : 'status' : undefined}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text} {feedback.conflict && <button type="button" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtInspect')}</button>}</div>}
+    {!reviewOnly && <WorktreeAgentMergeNotice worktree={run.worktree} t={t} className="wt-feedback-agent"/>}
+    {feedback && <div className="wt-feedback" role={announceFeedback ? feedback.error ? 'alert' : 'status' : undefined}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text} {feedback.conflict && !reviewOnly && <button type="button" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtInspect')}</button>}</div>}
   </>;
 }
 
@@ -221,14 +226,39 @@ export function LocalAgentWorktreeDock({ sessionId, t }: { sessionId: string; t:
   return scopedSessionId ? <SessionDock key={scopedSessionId} sessionId={scopedSessionId} t={t}/> : null;
 }
 
+function ReviewOnlyWorktreeDock({ runs, t }: { runs: readonly PendingRun[]; t: Translate }) {
+  return <section className="smw-card" data-variant="dock" data-review-only="true" aria-label={t('wtReviewOnlyLabel')}>
+    <div className="smw-head">
+      <div className="smw-head-main">
+        <span className="smw-heading">{t('wtReviewOnlyLabel')}</span>
+        <span className="wt-pill">{t('wtReviewOnlyCount', { count: runs.length })}</span>
+      </div>
+    </div>
+    <div className="smw-dock-details">
+      <ul className="smw-list">
+        {runs.map(run => <li key={run.runId} className="smw-row smw-pending-row" data-run-id={run.runId}>
+          <span className="smw-title" title={run.description.trim() || run.runId}>{run.description.trim() || run.runId}</span>
+          <WorktreeActions run={run} t={t} discard reviewOnlyLabel={false} onView={() => openLocalAgentRunInSidebar(run.runId, 'diff')}/>
+        </li>)}
+      </ul>
+    </div>
+  </section>;
+}
+
 function SessionDock({ sessionId, t }: { sessionId: string; t: Translate }) {
   const store = React.useMemo(() => observeLocalAgentRunsList(sessionId), [sessionId]);
   const { runs } = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const controller = useSessionSmartMergeController(sessionId, runs, t, { variant: 'dock' });
-  if (!controller.showButton && !controller.showWorkflow && !controller.historyOpen) return null;
+  const reviewOnlyRuns = React.useMemo(
+    () => runs.filter((run): run is PendingRun => run.sessionId === sessionId && hasReviewOnlyWorktree(run)),
+    [runs, sessionId],
+  );
+  const showSmartMerge = controller.showButton || controller.showWorkflow || controller.historyOpen;
+  if (!showSmartMerge && reviewOnlyRuns.length === 0) return null;
   return <div className="wt-dock-shell">
     <style>{worktreeActionStyles}</style>
-    <SessionSmartMergePanel controller={controller} t={t} variant="dock"/>
+    {showSmartMerge && <SessionSmartMergePanel controller={controller} t={t} variant="dock"/>}
+    {reviewOnlyRuns.length > 0 && <ReviewOnlyWorktreeDock runs={reviewOnlyRuns} t={t}/>}
   </div>;
 }
 

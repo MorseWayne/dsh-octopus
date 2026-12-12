@@ -21,6 +21,7 @@ import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
   formatWorktreeAgentMergeSummary,
   getSessionSmartMergeVersion,
+  isOpenCodeEditWorktree,
   isRunPendingMerge,
   subscribeSessionSmartMerge,
 } from './worktree-agent-merge.ts';
@@ -753,11 +754,16 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               {fullGroup.settledDeletableIds.length > 0 && <button type="button" className="oct-group-clear oct-icon-button oct-icon-danger" aria-label={t('octopusClearSettled')} title={t('octopusClearSettled')} onClick={() => requestDelete({ kind: 'group', group: fullGroup })}><WorkbenchIcon name="trash"/></button>}
             </div>
             {expanded && <div className="oct-group-runs">{group.runs.map(run => {
+              const reviewOnly = isOpenCodeEditWorktree(run.worktree);
               const agentMergeSummary = formatWorktreeAgentMergeSummary(run.worktree, t);
+              const branchBadgeTitle = reviewOnly ? t('wtReviewOnlyLabel') : agentMergeSummary?.badge;
+              const showBranchIcon = isLocalAgentRunLive(run.phase)
+                ? run.worktree?.status === 'active'
+                : isRunPendingMerge(run) || (reviewOnly && run.worktree?.status === 'active');
               const tooltip = [
                 run.description,
                 [run.agentLabel, run.model, run.effort].filter(Boolean).join(' · '),
-                executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t),
+                reviewOnly ? t('wtReviewOnlyLabel') : executionLabel(run.evidence?.writeBoundary ?? (run.worktree ? 'worktree' : run.readOnly ? 'read-only' : 'workspace-write'), t),
                 formatRunDuration(run.durationMs ?? ((run.finishedAt ?? now) - run.startedAt)),
                 run.worktree?.branch,
                 agentMergeSummary ? [agentMergeSummary.badge, agentMergeSummary.detail].filter(Boolean).join(' · ') : '',
@@ -765,7 +771,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
               return <div key={run.runId} className="oct-run" data-selected={run.runId === selected}>
                 <button type="button" className="oct-run-main" aria-pressed={run.runId === selected} title={tooltip} onClick={() => openWorkbench('tasks', run.runId)}>
                   <span className="oct-run-dot" data-state={runDotState(run.phase, run.receipt)} data-unread={unread.unreadIds.has(run.runId)} title={phaseLabel(run.phase, t, run.receipt)} aria-label={phaseLabel(run.phase, t, run.receipt)}/><span className="oct-run-title">{run.description}</span>
-                  <span className="oct-run-rest">{(isLocalAgentRunLive(run.phase) ? run.worktree?.status === 'active' : isRunPendingMerge(run)) && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} title={agentMergeSummary?.badge} aria-label={agentMergeSummary?.badge}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
+                  <span className="oct-run-rest">{showBranchIcon && <span className="oct-branch-icon" data-agent-merge={agentMergeSummary?.status} data-review-only={reviewOnly ? 'true' : undefined} title={branchBadgeTitle} aria-label={branchBadgeTitle}><WorkbenchIcon name="branch"/></span>}<time>{formatCompactRelativeTime(run.finishedAt ?? run.updatedAt ?? run.startedAt, now, t('language'))}</time></span>
                 </button>
                 <button type="button" className="oct-run-delete oct-icon-button oct-icon-danger" aria-label={t('octopusDelete')} title={t('octopusDelete')} onClick={event => { event.stopPropagation(); requestDelete({ kind: 'run', run }); }}><WorkbenchIcon name="trash"/></button>
               </div>;

@@ -18,6 +18,7 @@ import {
 } from './SessionSmartMergeControls.tsx';
 import {
   getSessionSmartMergeVersion,
+  hasReviewOnlyWorktree,
   hasVisibleSessionSmartMergeState,
   isRunPendingMerge,
   subscribeSessionSmartMerge,
@@ -377,6 +378,7 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
         const stopping = stoppingIds[run.runId] === (run.turns ?? 1);
         const unread = unreadIds.has(run.runId);
         const pendingWorktree = isRunPendingMerge(run);
+        const reviewOnlyWorktree = hasReviewOnlyWorktree(run);
 
         return (
           <div key={run.runId}>
@@ -395,8 +397,8 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
                 {unread && (
                   <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
                 )}
-                {(live ? run.worktree?.status === 'active' : pendingWorktree) && run.worktree && (
-                  <span className="dtr-la-wt-tag" title={run.worktree.branch}>wt</span>
+                {(live ? run.worktree?.status === 'active' : pendingWorktree || reviewOnlyWorktree) && run.worktree && (
+                  <span className="dtr-la-wt-tag" title={reviewOnlyWorktree ? t('wtReviewOnlyLabel') : run.worktree.branch}>wt</span>
                 )}
                 <span className="dtr-la-dur">{duration}</span>
                 <span className="dtr-la-open" aria-hidden>
@@ -418,6 +420,9 @@ export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: Loca
             </div>
             {pendingWorktree && <div className="dtr-la-wt-subrow">
               <WorktreeActions run={run} t={t} mergeLabel="wtMergeShort" onView={() => openRun(run)} />
+            </div>}
+            {reviewOnlyWorktree && <div className="dtr-la-wt-subrow">
+              <WorktreeActions run={run} t={t} discard onView={() => openRun(run)} />
             </div>}
           </div>
         );

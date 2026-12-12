@@ -3,6 +3,9 @@ import { copyFile, open, realpath, unlink, type FileHandle } from 'node:fs/promi
 import { createHash } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 
+// Official anomalyco/opencode v2.5.1, linux-x64 ELF (not the release archive).
+export const OPENCODE_ELF_SHA256 = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
+
 /** Linux O_PATH pins the inode without opening a racing FIFO or device for I/O. */
 export async function pinOpenCodeCli(command: string) {
   const file = await open(await realpath(command), 0x200000 | constants.O_NOFOLLOW);

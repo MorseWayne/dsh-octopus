@@ -5,10 +5,11 @@ import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
 import { exchange, type OpenCodeTurn } from './acp.ts';
 import { allowedOpenCodeModel, OpenCodeFailure } from '../../../core/opencode.ts';
 import { projectWorkspace } from './workspace.ts';
-import { pinOpenCodeCli, snapshotOpenCodeCli } from './pinned-cli.ts';
+import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, pinOpenCodeCli, snapshotOpenCodeCli } from './pinned-cli.ts';
+import { imageConfig } from './image.ts';
 import { deliverZenConfig, zenConfig, zenMount, zenTools, type ZenIdentity } from './zen.ts';
 import { stageZenDatabase } from './zen-database.ts';
-import { mcpPort } from './mcp.ts';
+import { keylessMcpConfig, mcpPort } from './mcp.ts';
 import { providerTunnel, proxyPort, proxyUrl } from './provider-tunnel.ts';
 
 // Paths passed to bwrap must stay under non-replaceable ancestors after validation.
@@ -34,6 +35,7 @@ export interface SandboxSession extends OpenCodeTurn {
   command: string;
   signal: AbortSignal;
   workspace?: FileHandle;
+  proposal?: { path: string; sha256: string };
   dataDir?: string;
   instructions?: string;
   identity?: ZenIdentity;
@@ -41,7 +43,15 @@ export interface SandboxSession extends OpenCodeTurn {
 
 export async function sandboxSession(input: SandboxSession) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('OpenCode requires Linux x86-64');
-  const { identity } = input;
+  const { identity, image } = input;
+  if (image && (identity || input.forkStage || input.workspace || input.dataDir || input.instructions || input.mcp || input.turnSkill ||
+      input.thread !== undefined || !input.prompt || !input.checkWorkspace)) throw new OpenCodeFailure('opencode_image_scope');
+  const imageSettings = image && imageConfig(input.model);
+  if (input.forkStage && (identity || input.mcp || input.turnSkill || !input.dataDir || !input.workspace))
+    throw new OpenCodeFailure('opencode_denied');
+  if (input.proposal && (image || input.forkStage || identity || input.mcp || input.thread || input.turnSkill ||
+      !input.workspace || !input.prompt || !input.checkWorkspace)) throw new OpenCodeFailure('opencode_denied');
+  const needsVerifiedCli = !!(image || input.forkStage || input.mcp?.context || input.proposal);
   if (identity && (input.prompt === undefined || !input.workspace || !input.dataDir || !allowedOpenCodeModel(input.model)))
     throw new Error('OpenCode accounts require an explicit supported turn');
   if (identity) zenTools(input.mcp);
@@ -68,14 +78,15 @@ export async function sandboxSession(input: SandboxSession) {
       await writeFile(join(config, 'opencode.json'), '', { mode: 0o400, flag: 'wx' });
     }
     const data = database?.data ?? input.dataDir ?? join(temp, 'data');
-    if (!input.dataDir) await mkdir(data);
+    if (!input.dataDir && !image) await mkdir(data);
     await writeFile(join(config, 'AGENTS.md'), [
-      'The workspace is a read-only source snapshot at /workspace. Report missing files and inspection limits.',
+      image ? 'Only the attached image is available. Do not call tools or reproduce encoded image data.'
+        : 'The workspace is a read-only source snapshot at /workspace. Report missing files and inspection limits.',
       input.instructions ?? '',
     ].join('\n\n') + '\n');
     await writeFile(join(temp, 'hosts'), '127.0.0.1 localhost\n');
     await writeFile(join(temp, 'passwd'), 'root:x:0:0:Octopus:/home/agent:/bin/sh\n');
-    if (input.workspace) await projectWorkspace(input.workspace, workspace, input.signal).catch(() => {
+    if (input.workspace) await projectWorkspace(input.workspace, workspace, input.signal, input.proposal ?? input.mcp?.context?.addFile).catch(() => {
       throw new OpenCodeFailure('opencode_workspace');
     });
 
@@ -84,11 +95,14 @@ export async function sandboxSession(input: SandboxSession) {
       '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home/agent', '--perms', '0700', '--dir', '/tmp/runtime',
       // Copy the verified, unlinked snapshot into the private root before its
       // read-only remount. A bind-data executable may be unlaunchable (ENOENT).
-      ...(identity ? ['--perms', '0500', '--file', '3'] : ['--ro-bind', '/proc/self/fd/3']),
-      '/bin/opencode', '--ro-bind', config, '/rules', '--bind', data, '/data',
+      ...(identity || needsVerifiedCli ? ['--perms', '0500', '--file', '3'] : ['--ro-bind', '/proc/self/fd/3']),
+      '/bin/opencode', '--ro-bind', config, '/rules',
+      // The CLI stores ACP image parts in its own session DB. Never bind a host DB for these turns.
+      ...(image ? ['--tmpfs', '/data'] : ['--bind', data, '/data']),
       '--ro-bind', workspace, '/workspace', '--ro-bind', join(temp, 'hosts'), '/etc/hosts',
       '--ro-bind', join(temp, 'passwd'), '/etc/passwd'];
     if (identity) args.push(...zenMount);
+    if (imageSettings) args.push('--setenv', 'OPENCODE_CONFIG_CONTENT', JSON.stringify(imageSettings));
     const env = {
       HOME: '/home/agent', PATH: '/bin', SHELL: '/bin/sh', TMPDIR: '/tmp', XDG_RUNTIME_DIR: '/tmp/runtime', OPENCODE_DB: '/data/opencode.db',
       OPENCODE_CONFIG_DIR: '/rules', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1',
@@ -107,16 +121,15 @@ export async function sandboxSession(input: SandboxSession) {
         '--setenv', 'HTTPS_PROXY', proxyUrl, '--setenv', 'https_proxy', proxyUrl,
         '--setenv', 'NO_PROXY', 'localhost,127.0.0.1,::1', '--setenv', 'no_proxy', 'localhost,127.0.0.1,::1');
     }
+    // Host edits and forks have no tool grant. Pin auxiliary requests to the approved model too.
+    if (input.proposal || input.forkStage)
+      args.push('--setenv', 'OPENCODE_CONFIG_CONTENT', JSON.stringify(keylessMcpConfig(undefined, input.model)));
     if (input.mcp) {
       closeMcp = await input.mcp.openSocket(temp, input.signal).catch(() => {
         throw new OpenCodeFailure('opencode_mcp_handshake');
       });
       args.push('--ro-bind', join(temp, 'mcp.sock'), '/mcp.sock');
-      if (!identity) args.push('--setenv', 'OPENCODE_CONFIG_CONTENT',
-        JSON.stringify({ permissions: [
-          { action: '*', resource: '*', effect: 'deny' },
-          ...input.mcp.toolNames.map(name => ({ action: input.mcp!.serverName + '_' + name, resource: '*', effect: 'allow' })),
-        ] }));
+      if (!identity) args.push('--setenv', 'OPENCODE_CONFIG_CONTENT', JSON.stringify(keylessMcpConfig(input.mcp, input.model)));
     }
     for (const lib of libs) args.push('--ro-bind', await trustedFile(libdir + lib), libdir + lib);
     const loader = '/lib64/ld-linux-x86-64.so.2';
@@ -135,7 +148,10 @@ export async function sandboxSession(input: SandboxSession) {
     input.signal.throwIfAborted();
     const cli = identity
       ? await snapshotOpenCodeCli(input.command, identity.digest, identity.binding, temp, input.signal)
-      : await pinOpenCodeCli(input.command);
+      : needsVerifiedCli
+        ? await snapshotOpenCodeCli(input.command, OPENCODE_ELF_SHA256,
+          await openCodeCliFingerprint(input.command, OPENCODE_ELF_SHA256), temp, input.signal)
+        : await pinOpenCodeCli(input.command);
     try {
       const secret = await identity?.readKey();
       const settings = identity ? zenConfig(input.model!, secret!, input.mcp) : undefined;

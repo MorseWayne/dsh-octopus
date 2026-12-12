@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, opendir, readFile, realpath, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
@@ -38,7 +39,10 @@ const sourceFile = /\.(?:[cm]?[jt]sx?|md|py|rs|go|java|css|html|c|cpp|h)$/i;
 
 // Copy through pinned Linux file descriptors. A path replacement, symlink, bind mount,
 // hard link or socket must never turn a workspace entry into access to a host resource.
-export async function projectWorkspace(root: FileHandle, dest: string, signal: AbortSignal) {
+export async function projectWorkspace(root: FileHandle, dest: string, signal: AbortSignal,
+  mode?: { path: string; sha256: string } | ((path: string, data: Buffer) => void)) {
+  const proposal = typeof mode === 'function' ? undefined : mode;
+  let projected = false;
   const sourceMount = await mountId(root);
   let entries = 0;
   let bytes = 0;
@@ -48,6 +52,10 @@ export async function projectWorkspace(root: FileHandle, dest: string, signal: A
       if (++entries > 30000 || depth > 32) throw new Error('OpenCode workspace exceeds projection limits');
       if (entry.name.startsWith('.') || ['node_modules', 'AGENTS.md', 'CLAUDE.md'].includes(entry.name)) continue;
       const directory = entry.isDirectory();
+      if (proposal) {
+        const path = relative(dest, join(target, entry.name));
+        if (directory ? !proposal.path.startsWith(path + '/') : path !== proposal.path) continue;
+      }
       if (depth === 0 && !(directory ? ['src', 'docs', 'test', 'tests'].includes(entry.name) : rootFiles.test(entry.name))) continue;
       if (!directory && (!entry.isFile() || (depth > 0 && !sourceFile.test(entry.name)))) continue;
       // O_PATH pins even a racing special file without opening its device driver.
@@ -66,11 +74,16 @@ export async function projectWorkspace(root: FileHandle, dest: string, signal: A
             const data = Buffer.alloc(st.size);
             const { bytesRead } = await input.read(data);
             if (bytesRead !== st.size) throw new Error('OpenCode workspace changed during projection');
+            if (proposal && createHash('sha256').update(data).digest('hex') !== proposal.sha256)
+              throw new Error('OpenCode proposal source changed');
+            projected = true;
             await writeFile(out, data, { flag: 'wx', mode: 0o400 });
+            if (typeof mode === 'function') mode(relative(dest, out), data);
           } finally { await input.close(); }
         }
       } finally { await pinned.close(); }
     }
   }
   await visit(root, dest, 0);
+  if (proposal && !projected) throw new Error('OpenCode proposal source unavailable');
 }

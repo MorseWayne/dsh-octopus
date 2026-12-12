@@ -24,7 +24,7 @@ function save(host: MergeHost, runId: string, tree: LocalAgentWorktreeInfo, rece
 
 export function queuedReview(run: LocalAgentRunSnapshot, automatic: boolean, batchId = randomUUID(), batchStartedAt = Date.now()): WorktreeAgentMerge | undefined {
   const wt = run.worktree;
-  if (!wt || wt.status !== 'active' || wt.acknowledgedWithoutProof || isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) return;
+  if (!wt || wt.openCodeEdit || wt.status !== 'active' || wt.acknowledgedWithoutProof || isLocalAgentRunLive(run.phase) || run.queuedPrompts?.length) return;
   const turn = run.turns ?? 1, prior = wt.agentMerge;
   if (prior?.turn === turn) {
     if (prior.stage === 'complete' || prior.status === 'merged' || prior.outcome === 'acknowledged' || prior.outcome === 'ai_covered') return;

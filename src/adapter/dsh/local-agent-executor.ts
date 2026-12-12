@@ -50,6 +50,8 @@ export interface LocalAgentExecutionRequest {
   ownerSessionId?: string;
   /** Last synchronous ownership check before writing an OpenCode prompt. */
   checkOpenCodeTurn?: () => void;
+  /** Further narrow the anonymous read-only projection for a host edit proposal. */
+  openCodeProposal?: { path: string; sha256: string };
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
   agent: LocalAgentId;
@@ -66,7 +68,9 @@ export interface LocalAgentExecutionRequest {
   cliModel: string;
   cliEffort?: string;
   prompt: string;
+  openCodeFork?: import('../engines/opencode/fork.ts').OpenCodeFork;
   turnSkill?: TurnSkill;
+  openCodeImage?: import('../engines/opencode/image.ts').OpenCodeImage;
   images?: LocalAgentImageAttachment[];
   /** Separate system/developer instructions delivered via structured protocol channels. */
   systemInstructions?: string;

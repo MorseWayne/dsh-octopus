@@ -16,7 +16,7 @@ import {
 } from './local-agent-runs-client.ts';
 import { hasPendingWorktree, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import { WorktreeAgentMergeNotice } from './WorktreeMergeNotice.tsx';
-import { readWorktreeAgentMerge } from './worktree-agent-merge.ts';
+import { hasReviewOnlyWorktree, isOpenCodeEditWorktree, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
 import { classificationLabels } from './worktree-storage.ts';
 import { SimpleMarkdown } from './SimpleMarkdown.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -447,6 +447,12 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
           ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} mergeLabel="wtQuickMerge" discard/>
           : <WorktreeAgentMergeNotice worktree={liveRun.worktree} t={t} className="wt-feedback-agent"/>}
       </div>}
+      {!supersededTurn && liveRun && hasReviewOnlyWorktree(liveRun) && <div className="dtr-tv-card wt-card-status" data-review-only="true">
+        <span className="wt-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>
+        {(resultRunId || (blockCallId && liveRun.callId === blockCallId))
+          ? <WorktreeActions key={liveRun.runId} run={liveRun} t={t} discard reviewOnlyLabel={false}/>
+          : null}
+      </div>}
       {worktree?.status === 'merged' && (() => {
         const mergedOutcome = readWorktreeAgentMerge(worktree)?.outcome;
         return <div className="dtr-tv-meta">{t(
@@ -482,7 +488,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
             {category && <span><span className="dtr-tv-fact-k">{t('localAgentsFactCategory')}</span>{category}</span>}
              {(hasWorktree || readOnly !== undefined || isBackground) && <span>
                <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
-               {hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
+               {isOpenCodeEditWorktree(worktree) ? t('wtReviewOnlyLabel') : hasWorktree || savedBoundary === 'worktree' ? t('localAgentsWorktreeTag') : readOnly === undefined ? '' : readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')}
                {isBackground ? ` · ${t('localAgentsBackgroundTag')}` : ''}
              </span>}
             {reviewVerdict && (

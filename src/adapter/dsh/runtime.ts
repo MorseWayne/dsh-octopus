@@ -10,6 +10,7 @@ import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
 import { createOpenCodeIdentities } from '../engines/opencode/identities.ts';
+import { OPENCODE_ELF_SHA256 } from '../engines/opencode/pinned-cli.ts';
 import { installOpenCodeAccounts } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
@@ -57,9 +58,6 @@ export { Config } from './config.ts';
 
 export const name = 'octopus';
 export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm'];
-
-// Official anomalyco/opencode v2.5.1, linux-x64 ELF (not the release archive).
-const OPENCODE_ELF_SHA256 = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
 const READ_WINDOW_GUIDANCE = 'When reading a file for context, omit `limit` by default; `read` returns up to 2000 lines. For larger files, read 250–500 lines or more per call instead of paging in 30–80-line slices. Use a smaller range for a known, specific target.';

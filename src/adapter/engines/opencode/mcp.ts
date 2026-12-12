@@ -1,5 +1,6 @@
 import { createServer, request } from 'node:http';
 import { open } from 'node:fs/promises';
+import { allowedOpenCodeModel } from '../../../core/opencode.ts';
 
 export const mcpPort = 18444;
 const sandboxOrigin = `http://127.0.0.1:${mcpPort}`;
@@ -57,12 +58,40 @@ export async function openMcpSocket(directory: string, port: number, bearer: Buf
 }
 
 export interface OpenCodeMcpGrant {
+  context?: {
+    bind(model: string, account: string | undefined, owner: string, path: string, verify: () => void): void;
+    addFile(path: string, bytes: Buffer): void;
+  };
   workspaceIdentity?: { path: string; dev: bigint; ino: bigint };
   revoke(): void;
   serverName: string;
   toolNames: readonly string[];
   openSocket(directory: string, signal: AbortSignal): Promise<() => Promise<void>>;
   waitUntilReady(signal: AbortSignal): Promise<void>;
-  beginPrompt(rejectArguments?: (json: string) => boolean): void;
-  assertSucceeded(): void;
+  beginPrompt(rejectArguments?: (json: string) => boolean, model?: string): void;
+  assertSucceeded(answer?: string): void;
+}
+
+// Keep the anonymous Team and probe configurations unchanged. A shared
+// turn also pins the auxiliary models that may see the native history.
+export function keylessMcpConfig(grant: OpenCodeMcpGrant | undefined, model?: string) {
+  const names = grant?.toolNames.map(name => grant.serverName + '_' + name) ?? [];
+  const permissions = [
+    { action: '*', resource: '*', effect: 'deny' },
+    ...names.map(action => ({ action, resource: '*', effect: 'allow' })),
+  ];
+  if (grant && !grant.context) return { permissions };
+  if (!allowedOpenCodeModel(model)) throw new Error('Invalid OpenCode model');
+  return {
+    model, small_model: model, enabled_providers: ['opencode'],
+    agents: { title: { model }, summary: { model }, compaction: { model } },
+    policies: [
+      { action: 'provider.use', resource: '*', effect: 'deny' },
+      { action: 'provider.use', resource: 'opencode', effect: 'allow' },
+      ...['plugin.use', 'skill.use', 'websearch.use', 'integration.connect', 'tool.use'].map(action =>
+        ({ action, resource: '*', effect: 'deny' })),
+      ...names.map(name => ({ action: 'tool.use', resource: name + ':*', effect: 'allow' })),
+    ],
+    permissions,
+  };
 }

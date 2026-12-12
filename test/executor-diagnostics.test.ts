@@ -477,6 +477,24 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     onChange: () => {},
   }));
   assert.match(zhOpencodeHtml, /内置免登录（仅严格只读沙箱）/);
+  assert.doesNotMatch(zhOpencodeHtml, /只读文本/);
+  assert.match(zhOpencodeHtml, /默认免密只读，须在派单或场景中点名.*查资料、分叉或单文件编辑.*主会话单独确认.*不支持图片/);
+
+  const enReadyOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('en'),
+    locale: 'en',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't2-oc-en',
+    view: 'agents',
+    initialToolTab: 'opencode',
+    agyStatus: zhReadyAgy,
+    statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onChange: () => {},
+  }));
+  assert.doesNotMatch(enReadyOpencodeHtml, /Read-only text/);
+  assert.match(enReadyOpencodeHtml, /Keyless and read-only by default.*Name OpenCode in the task or scenario.*Approve shared context, forks or single-file edits in the main chat.*Images are not enabled/);
 });
 
 test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy wire entry targets and guard contract natively', async () => {

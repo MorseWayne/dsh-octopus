@@ -330,6 +330,8 @@ export interface SmartMergeDecision {
 }
 
 export interface LocalAgentWorktreeInfo {
+  /** A private single-file checkout. Never eligible for generic integration or cleanup. */
+  openCodeEdit?: { project: string; head: string; file: string; seal: string };
   agentMerge?: WorktreeAgentMerge;
   /** Explicit owner acknowledgement, never proof that a checkout is safe to delete. */
   acknowledgedWithoutProof?: boolean;
@@ -521,7 +523,7 @@ export interface LocalAgentRunSnapshot {
   queuedPrompts?: LocalAgentQueuedPrompt[];
   queuePaused?: boolean;
   handoffFromRunId?: string;
-  continuationMode?: 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+  continuationMode?: 'new_thread' | 'forked_thread' | 'resumed_thread' | 'restarted_with_history';
   fastApplied?: boolean;
   canCancel: boolean;
   cancelRequested?: boolean;
@@ -542,7 +544,7 @@ export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boo
 
 export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
   if (isLocalAgentRunLive(snapshot.phase)) return false;
-  if (!snapshot.agent || (snapshot.agent === 'opencode' && !snapshot.threadId)) return false;
+  if (!snapshot.agent || (snapshot.agent === 'opencode' && (!snapshot.threadId || snapshot.worktree))) return false;
   if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;
 }

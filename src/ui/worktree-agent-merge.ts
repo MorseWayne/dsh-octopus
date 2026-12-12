@@ -1329,8 +1329,21 @@ export function parseSessionSmartMergeItem(raw: unknown): SessionSmartMergeItem 
   };
 }
 
+type OpenCodeEditWorktreeInfo = LocalAgentWorktreeInfo & {
+  openCodeEdit: NonNullable<LocalAgentWorktreeInfo['openCodeEdit']>;
+};
+
+/** A single-file review checkout is not a branch of the original repository. */
+export function isOpenCodeEditWorktree(
+  worktree: LocalAgentWorktreeInfo | undefined,
+): worktree is OpenCodeEditWorktreeInfo {
+  const edit = worktree?.openCodeEdit;
+  return !!edit && typeof edit.project === 'string' && typeof edit.head === 'string' &&
+    typeof edit.file === 'string' && typeof edit.seal === 'string';
+}
+
 export function readWorktreeAgentMerge(worktree?: LocalAgentWorktreeInfo): WorktreeAgentMergeInfo | undefined {
-  if (!worktree || typeof worktree !== 'object') return undefined;
+  if (!worktree || typeof worktree !== 'object' || isOpenCodeEditWorktree(worktree)) return undefined;
   if (worktree.agentMerge?.stage === 'awaiting_decision') worktree = finalWorktreeReceipt(worktree);
   const raw = (worktree as { agentMerge?: unknown }).agentMerge;
   let parsed: WorktreeAgentMergeInfo | undefined;
@@ -1434,10 +1447,18 @@ export function isRunWorktreeCompleted(run: LocalAgentRunSnapshot): boolean {
   return isCompletedSmartMergeOutcome(resolveEffectiveOutcome(info, wt));
 }
 
+/** True when a settled run owns an active OpenCode single-file review-only worktree. */
+export function hasReviewOnlyWorktree(
+  run: LocalAgentRunSnapshot,
+): run is LocalAgentRunSnapshot & { worktree: OpenCodeEditWorktreeInfo } {
+  return !isLocalAgentRunLive(run.phase) && isOpenCodeEditWorktree(run.worktree) && run.worktree.status === 'active';
+}
+
 /** Canonical pending-worktree predicate shared across dock, activity badge/panel, tool views, and workbench filters. */
 export function hasPendingWorktree(
   run: LocalAgentRunSnapshot,
 ): run is LocalAgentRunSnapshot & { worktree: LocalAgentWorktreeInfo } {
+  if (isOpenCodeEditWorktree(run.worktree)) return false;
   const receipt = run.worktree?.agentMerge;
   const deferred = receipt?.turn === (run.turns ?? 1) && receipt?.outcome === 'skipped' && receipt.stage === 'complete';
   return !deferred && !isLocalAgentRunLive(run.phase) && run.worktree?.status === 'active' && !isRunWorktreeCompleted(run);

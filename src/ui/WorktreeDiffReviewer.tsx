@@ -1,6 +1,6 @@
 import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
-import { readWorktreeAgentMerge } from './worktree-agent-merge.ts';
+import { isOpenCodeEditWorktree, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -1226,6 +1226,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     onDiscard,
     onResolveConflict,
   } = props;
+  const reviewOnly = isOpenCodeEditWorktree(worktree);
   const agentMerge = readWorktreeAgentMerge(worktree);
   const processingAgentMerge = agentMerge?.status === 'processing';
 
@@ -1527,7 +1528,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
   };
 
   const openNoteEditor = (line: ParsedDiffLine, existing?: DiffAnnotation) => {
-    if (!line.annotatable) return;
+    if (reviewOnly || !line.annotatable) return;
     setEditingLine(line);
     setEditingNoteId(existing?.id ?? null);
     setNoteDraft(existing?.note ?? '');
@@ -1708,6 +1709,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
             <DvIcon name="branch" />
             <span>{worktree.branch}</span>
           </span>
+          {reviewOnly && <span className="dtr-sv-pill" data-review-only="true">{t('wtReviewOnlyLabel')}</span>}
           {diffData && (
             <span className="oct-dv-summary">
               <span>{partitioned.hiddenGeneratedCount
@@ -1730,7 +1732,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
         </div>
 
         <div className="oct-dv-bar-right">
-          {annotations.length > 0 && (
+          {!reviewOnly && annotations.length > 0 && (
             <>
               <button
                 type="button"
@@ -1838,14 +1840,16 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
           {!live && worktree.status === 'active' && (
             <>
               <span className="oct-dv-sep" aria-hidden="true" />
-              <button
-                type="button"
-                className="oct-dv-btn oct-dv-btn-primary"
-                disabled={busyAction !== null || processingAgentMerge || (diffData !== null && !diffData.hasChanges)}
-                onClick={() => onConfirmActionChange(confirmAction === 'merge' ? null : 'merge')}
-              >
-                {t('localAgentsWorktreeMerge')}
-              </button>
+              {!reviewOnly && (
+                <button
+                  type="button"
+                  className="oct-dv-btn oct-dv-btn-primary"
+                  disabled={busyAction !== null || processingAgentMerge || (diffData !== null && !diffData.hasChanges)}
+                  onClick={() => onConfirmActionChange(confirmAction === 'merge' ? null : 'merge')}
+                >
+                  {t('localAgentsWorktreeMerge')}
+                </button>
+              )}
               <button
                 type="button"
                 className="oct-dv-btn oct-dv-btn-danger"
@@ -1861,7 +1865,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       <WorktreeAgentMergeNotice worktree={worktree} t={t} className="oct-dv-subbar" />
 
-      {!live && worktree.status === 'active' && confirmAction === 'merge' && (
+      {!live && !reviewOnly && worktree.status === 'active' && confirmAction === 'merge' && (
         <div className="oct-dv-subbar">
           <WorktreeMergeNotice preview={preflight ?? null} t={t}/>
           <label className="oct-dv-radio">
@@ -1925,7 +1929,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       {feedback && (
         <div className="oct-dv-subbar" role={feedback.tone === 'error' ? 'alert' : 'status'} data-tone={feedback.tone}>
           <div style={{ flex: '1 1 auto' }}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text}</div>
-          {feedback.conflict && canResume && !live && worktree.status === 'active' && (
+          {feedback.conflict && !reviewOnly && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
               className="oct-dv-btn oct-dv-btn-primary"
@@ -2130,11 +2134,12 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
                                     <button
                                       type="button"
                                       className="oct-dv-gutter-btn"
-                                      title={t('localAgentsDiffAddNote')}
-                                      aria-label={`${t('localAgentsDiffAddNote')} (${leftLine.oldLine ?? ''})`}
+                                      disabled={reviewOnly}
+                                      title={reviewOnly ? undefined : t('localAgentsDiffAddNote')}
+                                      aria-label={reviewOnly ? String(leftLine.oldLine ?? '') : `${t('localAgentsDiffAddNote')} (${leftLine.oldLine ?? ''})`}
                                       onClick={() => openNoteEditor(leftLine.raw)}
                                     >
-                                      <span className="oct-dv-plus" aria-hidden="true">+</span>
+                                      {!reviewOnly && <span className="oct-dv-plus" aria-hidden="true">+</span>}
                                       <span className="oct-dv-ln">{leftLine.oldLine ?? ''}</span>
                                     </button>
                                     <span className="oct-dv-sigil" aria-hidden="true">
@@ -2163,11 +2168,12 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
                                     <button
                                       type="button"
                                       className="oct-dv-gutter-btn"
-                                      title={t('localAgentsDiffAddNote')}
-                                      aria-label={`${t('localAgentsDiffAddNote')} (${rightLine.newLine ?? ''})`}
+                                      disabled={reviewOnly}
+                                      title={reviewOnly ? undefined : t('localAgentsDiffAddNote')}
+                                      aria-label={reviewOnly ? String(rightLine.newLine ?? '') : `${t('localAgentsDiffAddNote')} (${rightLine.newLine ?? ''})`}
                                       onClick={() => openNoteEditor(rightLine.raw)}
                                     >
-                                      <span className="oct-dv-plus" aria-hidden="true">+</span>
+                                      {!reviewOnly && <span className="oct-dv-plus" aria-hidden="true">+</span>}
                                       <span className="oct-dv-ln">{rightLine.newLine ?? ''}</span>
                                     </button>
                                     <span className="oct-dv-sigil" aria-hidden="true">
@@ -2221,11 +2227,12 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
                                 <button
                                   type="button"
                                   className="oct-dv-gutter-btn"
-                                  title={t('localAgentsDiffAddNote')}
-                                  aria-label={`${t('localAgentsDiffAddNote')} (${line.anchorLine ?? ''})`}
+                                  disabled={reviewOnly}
+                                  title={reviewOnly ? undefined : t('localAgentsDiffAddNote')}
+                                  aria-label={reviewOnly ? String(line.anchorLine ?? '') : `${t('localAgentsDiffAddNote')} (${line.anchorLine ?? ''})`}
                                   onClick={() => openNoteEditor(line.raw)}
                                 >
-                                  <span className="oct-dv-plus" aria-hidden="true">+</span>
+                                  {!reviewOnly && <span className="oct-dv-plus" aria-hidden="true">+</span>}
                                   <span className="oct-dv-ln">{line.oldLine ?? ''}</span>
                                   <span className="oct-dv-ln">{line.newLine ?? ''}</span>
                                 </button>

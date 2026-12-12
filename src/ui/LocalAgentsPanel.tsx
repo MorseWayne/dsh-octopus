@@ -882,8 +882,8 @@ export function LocalAgentsPanel({
                   </>
                 )}
                 {id === 'opencode' && summary.state === 'ready' && <span>{zh
-                  ? '只读文本，须在派单或场景中点名。工具每轮单独授权。'
-                  : 'Read-only text. Name OpenCode in the task or scenario. Tools require a grant each turn.'}</span>}
+                  ? '默认免密只读，须在派单或场景中点名。按需查资料、分叉或单文件编辑，请在主会话单独确认。暂不支持图片。'
+                  : 'Keyless and read-only by default. Name OpenCode in the task or scenario. Approve shared context, forks or single-file edits in the main chat. Images are not enabled.'}</span>}
                 {summary.modelCount === 0 && capText && <span>{capText}</span>}
               </div>
             )}
