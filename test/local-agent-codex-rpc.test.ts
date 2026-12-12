@@ -283,9 +283,19 @@ for (const mode of ['missing', 'archived']) test('repair refuses a missing or di
   assert.ok(!(await f.frames()).some(m => m.method === 'thread/start' || m.method === 'turn/start'));
 });
 
+type ProbeOptionalBehavior = number | 'hang' | 'error';
+
+interface CodexProbeScriptOptions {
+  accountDelayMs?: number;
+  modelDelayMs?: number;
+  quotaBehavior?: ProbeOptionalBehavior;
+  configBehavior?: ProbeOptionalBehavior;
+}
+
 async function codexProbeScript(
   t: TestContext,
   accountBehavior: 'local-login' | 'custom-provider' | 'signed-out' | 'timeout' | 'rpc-error' | 'ambiguous' | 'close-early',
+  options: CodexProbeScriptOptions = {},
 ): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'dtr-codex-probe-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -295,28 +305,49 @@ import { createInterface } from 'node:readline';
 if (process.argv[2] === '--version') { console.log('codex-cli 0.99.1'); process.exit(0); }
 if (process.argv[2] !== 'app-server') process.exit(2);
 const mode = ${JSON.stringify(accountBehavior)};
+const opts = ${JSON.stringify(options)};
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const reply = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\\n');
+const replyOptional = (id, behavior, result, secretTag) => {
+  if (behavior === 'hang') return;
+  const send = () => behavior === 'error'
+    ? reply(id, { error: { code: -32000, message: 'optional failed: ' + secretTag } })
+    : reply(id, { result });
+  if (typeof behavior === 'number' && behavior > 0) setTimeout(send, behavior);
+  else send();
+};
 let sawAccount = false;
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') return reply(msg.id, { result: {} });
   if (msg.method === 'model/list') {
-    reply(msg.id, { result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] } });
-    if (mode === 'close-early' && !sawAccount) setTimeout(() => process.exit(0), 25);
+    const sendModels = () => {
+      reply(msg.id, { result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] } });
+      if (mode === 'close-early' && !sawAccount) setTimeout(() => process.exit(0), 25);
+    };
+    if (typeof opts.modelDelayMs === 'number' && opts.modelDelayMs > 0) setTimeout(sendModels, opts.modelDelayMs);
+    else sendModels();
     return;
   }
-  if (msg.method === 'account/rateLimits/read') return reply(msg.id, { result: { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796887642 } } } });
-  if (msg.method === 'config/read') return reply(msg.id, { result: { config: { service_tier: 'priority' } } });
+  if (msg.method === 'account/rateLimits/read') {
+    return replyOptional(msg.id, opts.quotaBehavior, { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796887642 } } }, 'PRIVATE-QUOTA');
+  }
+  if (msg.method === 'config/read') {
+    return replyOptional(msg.id, opts.configBehavior, { config: { service_tier: 'priority' } }, 'PRIVATE-CONFIG');
+  }
   if (msg.method === 'account/read') {
     sawAccount = true;
     if (mode === 'timeout' || mode === 'close-early') return;
-    if (mode === 'local-login') return reply(msg.id, { result: { account: { email: 'user@example.com' }, requiresOpenaiAuth: true } });
-    if (mode === 'custom-provider') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: false } });
-    if (mode === 'signed-out') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: true } });
-    if (mode === 'rpc-error') return reply(msg.id, { error: { code: -32000, message: 'token check failed: PRIVATE-FIXTURE' } });
-    if (mode === 'ambiguous') return reply(msg.id, { result: {} });
+    const sendAccount = () => {
+      if (mode === 'local-login') return reply(msg.id, { result: { account: { email: 'user@example.com' }, requiresOpenaiAuth: true } });
+      if (mode === 'custom-provider') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: false } });
+      if (mode === 'signed-out') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: true } });
+      if (mode === 'rpc-error') return reply(msg.id, { error: { code: -32000, message: 'token check failed: PRIVATE-FIXTURE' } });
+      if (mode === 'ambiguous') return reply(msg.id, { result: {} });
+    };
+    if (typeof opts.accountDelayMs === 'number' && opts.accountDelayMs > 0) setTimeout(sendAccount, opts.accountDelayMs);
+    else sendAccount();
   }
 });
 `;
@@ -350,12 +381,18 @@ test('Codex probe preserves usable local logins and custom providers while refus
   assert.equal(signedOut.models.length, 1);
 
   const timeoutBin = await codexProbeScript(t, 'timeout');
-  const timedOut = await adapter.probe({ enabled: true, command: timeoutBin });
+  // A model list that arrives late must not extend the identity deadline.
+  const lateBin = await codexProbeScript(t, 'local-login', { accountDelayMs: 5250, modelDelayMs: 5500 });
+  const [timedOut, late] = await Promise.all([timeoutBin, lateBin].map(command => adapter.probe({ enabled: true, command })));
   assert.equal(timedOut.available, false);
   assert.equal(timedOut.signedIn, undefined);
   assert.equal(timedOut.unavailableReason, undefined);
   assert.equal(timedOut.models.length, 1);
-  assert.match(timedOut.error ?? '', /timed out|confirm/i);
+  assert.match(timedOut.error ?? '', /account status timed out/i);
+  assert.equal(late.available, false);
+  assert.equal(late.signedIn, undefined);
+  assert.equal(late.models.length, 1);
+  assert.equal(late.error, timedOut.error);
 
   const rpcErrBin = await codexProbeScript(t, 'rpc-error');
   const rpcErr = await adapter.probe({ enabled: true, command: rpcErrBin });
@@ -410,4 +447,66 @@ test('cliProbe respects explicit available=false and LocalAgentDiscovery respect
   assert.deepEqual(discovery.detectActiveAgents(cfg), [], 'agents.agy.command override must not activate AGY when hasConfiguration() is false');
   configured = true;
   assert.deepEqual(discovery.detectActiveAgents(cfg), ['agy']);
+});
+
+test('Codex probe confirms slow (>900ms) identity without waiting 5s for missing optional data', { timeout: 4000 }, async t => {
+  const adapter = createCodexAdapter();
+  const probe = async (mode: 'local-login' | 'custom-provider', options: CodexProbeScriptOptions) => {
+    const command = await codexProbeScript(t, mode, options);
+    return adapter.probe({ enabled: true, command });
+  };
+  const [local, custom, late, optionalMissing] = await Promise.all([
+    probe('local-login', { accountDelayMs: 1300, quotaBehavior: 1050, configBehavior: 1100 }),
+    probe('custom-provider', { accountDelayMs: 1250 }),
+    // Quota would be included if a second 900ms grace started after account/read.
+    probe('local-login', { accountDelayMs: 1250, quotaBehavior: 1750, configBehavior: 'error' }),
+    probe('local-login', { quotaBehavior: 'hang', configBehavior: 'hang' }),
+  ]);
+  assert.equal(custom.available, true);
+  assert.equal(custom.signedIn, undefined);
+  for (const status of [local, late, optionalMissing]) {
+    assert.equal(status.available, true);
+    assert.equal(status.signedIn, true);
+    assert.equal(status.models.length, 1);
+  }
+  assert.equal(local.quota?.status, 'ok');
+  assert.equal(local.defaultServiceTier, 'priority');
+  assert.doesNotMatch(JSON.stringify(late), /PRIVATE-CONFIG/);
+  for (const status of [late, optionalMissing]) {
+    assert.equal(status.quota, undefined);
+    assert.equal(status.defaultServiceTier, undefined);
+  }
+});
+
+test('Codex probe keeps slow (>900ms) signed-out, error, and cancelled probes unavailable', async t => {
+  const adapter = createCodexAdapter();
+  const [slowSignedOutBin, slowRpcErrBin, slowAbortBin] = await Promise.all([
+    codexProbeScript(t, 'signed-out', { accountDelayMs: 1150 }),
+    codexProbeScript(t, 'rpc-error', { accountDelayMs: 1150 }),
+    codexProbeScript(t, 'local-login', { accountDelayMs: 3000 }),
+  ]);
+
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(() => abortController.abort(), 150);
+  t.after(() => clearTimeout(abortTimer));
+  const [slowSignedOut, slowRpcErr, aborted] = await Promise.all([
+    adapter.probe({ enabled: true, command: slowSignedOutBin }),
+    adapter.probe({ enabled: true, command: slowRpcErrBin }),
+    adapter.probe({ enabled: true, command: slowAbortBin }, { signal: abortController.signal }),
+  ]);
+
+  assert.equal(slowSignedOut.available, false);
+  assert.equal(slowSignedOut.signedIn, false);
+  assert.equal(slowSignedOut.unavailableReason, 'signed-out');
+  assert.equal(slowSignedOut.models.length, 1);
+
+  assert.equal(slowRpcErr.available, false);
+  assert.equal(slowRpcErr.signedIn, undefined);
+  assert.equal(slowRpcErr.models.length, 1);
+  assert.match(slowRpcErr.error ?? '', /identity could not be confirmed/i);
+  assert.doesNotMatch(JSON.stringify(slowRpcErr), /PRIVATE-FIXTURE/);
+
+  assert.equal(aborted.available, false);
+  assert.equal(aborted.signedIn, undefined);
+  assert.match(aborted.error ?? '', /cancelled/i);
 });

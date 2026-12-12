@@ -7,6 +7,8 @@ import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts'
 import { cliProbe, envForLocalAgent, type ProbeOutput } from './cli.ts';
 
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
+const CODEX_ACCOUNT_TIMEOUT_MS = 5_000;
+const CODEX_OPTIONAL_GRACE_MS = 900;
 
 type CodexAuthKind = 'local-login' | 'custom-provider' | 'signed-out' | 'unknown';
 
@@ -36,11 +38,15 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     let accountDone = false;
     let quotaDone = false;
     let configDone = false;
+    let accountTimedOut = false;
+    let optionalTimedOut = false;
     let accountTimer: ReturnType<typeof setTimeout> | undefined;
+    let optionalTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
       clearTimeout(deadline);
       clearTimeout(accountTimer);
+      clearTimeout(optionalTimer);
       signal?.removeEventListener('abort', onAbort);
       try { child.stdin.end(); } catch { /* ignore */ }
       if (!child.killed) {
@@ -64,7 +70,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const deadline = setTimeout(() => {
-      fail(new Error('codex app-server model probe timed out'));
+      if (modelsResult !== undefined) finish(buildResult('timeout'));
+      else fail(new Error('codex app-server model probe timed out'));
     }, CODEX_PROBE_TIMEOUT_MS);
 
     const buildResult = (reason: 'complete' | 'timeout' | 'closed'): ProbeOutput => {
@@ -84,15 +91,9 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     };
 
     const maybeFinish = () => {
-      if (modelsResult === undefined) return;
-      if (accountDone && quotaDone && configDone) {
-        finish(buildResult('complete'));
-      } else if (!accountTimer) {
-        // Don't wait long for account/read, rateLimits/read, or config/read once model/list is already complete.
-        accountTimer = setTimeout(() => {
-          finish(buildResult('timeout'));
-        }, 900);
-      }
+      if (settled || modelsResult === undefined) return;
+      if (accountTimedOut) return finish(buildResult('timeout'));
+      if (accountDone && (optionalTimedOut || (quotaDone && configDone))) finish(buildResult('complete'));
     };
 
     child.on('error', err => fail(err));
@@ -107,7 +108,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     child.stdout.on('data', chunk => {
       buffer += String(chunk);
       let idx = buffer.indexOf('\n');
-      while (idx >= 0) {
+      while (!settled && idx >= 0) {
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         idx = buffer.indexOf('\n');
@@ -115,6 +116,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
         if (msg.id === 1) {
+          if (accountTimer || accountDone || accountTimedOut) continue;
           if (msg.error) {
             fail(new Error('Codex app-server initialization failed'));
             return;
@@ -125,19 +127,34 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
             child.stdin.write(`${JSON.stringify({ id: 3, method: 'account/read', params: { refreshToken: false } })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 4, method: 'account/rateLimits/read', params: {} })}\n`);
             child.stdin.write(`${JSON.stringify({ id: 5, method: 'config/read', params: {} })}\n`);
+            // A cold account/read can outlast the optional metadata window even with an instant model list.
+            accountTimer = setTimeout(() => {
+              accountTimedOut = true;
+              maybeFinish();
+            }, CODEX_ACCOUNT_TIMEOUT_MS);
           } catch (err) {
             fail(err instanceof Error ? err : new Error(String(err)));
             return;
           }
         } else if (msg.id === 2) {
+          if (modelsResult !== undefined) continue;
           if (msg.error) {
             fail(new Error('Codex model/list failed'));
             return;
           }
           modelsResult = parseCodexModelList(msg.result);
+          // Stop waiting for optional data after this grace period, but keep any that arrives before identity.
+          if (!quotaDone || !configDone) {
+            optionalTimer = setTimeout(() => {
+              optionalTimedOut = true;
+              maybeFinish();
+            }, CODEX_OPTIONAL_GRACE_MS);
+          }
           maybeFinish();
         } else if (msg.id === 3) {
+          if (accountDone || accountTimedOut) continue;
           accountDone = true;
+          clearTimeout(accountTimer);
           if (msg.error) {
             // Probe summaries also reach the Workbench and agent tools. Never
             // reflect the credential service's raw error or device-code data.
@@ -164,12 +181,14 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
           }
           maybeFinish();
         } else if (msg.id === 4) {
+          if (quotaDone) continue;
           quotaDone = true;
           if (!msg.error && msg.result !== undefined) {
             quotaResult = parseCodexRateLimits(msg.result);
           }
           maybeFinish();
         } else if (msg.id === 5) {
+          if (configDone) continue;
           configDone = true;
           if (!msg.error && msg.result !== undefined) {
             defaultServiceTier = readServiceTierFromConfigResult(msg.result);
