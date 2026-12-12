@@ -62,6 +62,21 @@ it('generates ASCII slugs with deterministic fallback, collisions and length bou
 });
 
 describe('V3 strict parsing and fingerprint', () => {
+  it('validates and fingerprints the optional prompt preference without adding it to existing V3', () => {
+    const base = parseRoutingConfig({ version: 3 });
+    const withFlag = (smartGuidance: unknown) => ({ ...base, behavior: { smartGuidance, ...base.behavior } });
+    assert.ok(!Object.hasOwn(base.behavior, 'smartGuidance'));
+    for (const flag of [false, true]) {
+      const parsed = parseRoutingConfig(withFlag(flag));
+      assert.equal(parsed.behavior.smartGuidance, flag);
+      assert.equal(parsed.smart, undefined);
+      assert.equal(routingConfigFingerprint(withFlag(flag)), routingConfigFingerprint(JSON.parse(JSON.stringify(parsed))));
+      assert.notEqual(routingConfigFingerprint(withFlag(flag)), routingConfigFingerprint(base));
+    }
+    assert.notEqual(routingConfigFingerprint(withFlag(false)), routingConfigFingerprint(withFlag(true)));
+    for (const invalid of [undefined, null, 0, 1, 'true', {}, []]) rejectConfig(withFlag(invalid), /smartGuidance/);
+  });
+
   it('accepts a bounded detached set of exact candidate rows; absence, empty and effort pins have distinct digests', () => {
     const base = createDefaultRoutingConfig();
     const a = {provider:'p',model:'m'}, b = {provider:'another',model:'m',effort:'high'};

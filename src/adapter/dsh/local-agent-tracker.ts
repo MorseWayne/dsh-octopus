@@ -91,6 +91,7 @@ export interface StartTrackedRunInput {
   readOnly: boolean;
   readPaths?: string[];
   cwd?: string;
+  cwdIdentity?: string;
   worktree?: LocalAgentWorktreeInfo;
   handoffFromRunId?: string;
   agent?: LocalAgentId;
@@ -554,6 +555,7 @@ export class LocalAgentRunTracker {
       readOnly: input.readOnly,
       ...(input.readPaths?.length ? { readPaths: [...input.readPaths] } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.cwdIdentity ? { cwdIdentity: input.cwdIdentity } : {}),
       ...(input.worktree ? { worktree: deepCloneJson(input.worktree) } : {}),
       ...(input.handoffFromRunId ? { handoffFromRunId: input.handoffFromRunId } : {}),
       phase: 'selecting',
@@ -653,8 +655,16 @@ export class LocalAgentRunTracker {
   }
 
   prepareResume(runId: string, prompt: string, {
-    recreated, queuedItemId, images, callId, requireTaskReport, resolution,
-  }: { resolution?: NonNullable<LocalAgentWorktreeInfo['agentMerge']>; callId?: string | undefined; requireTaskReport?: boolean | undefined; recreated?: LocalAgentWorktreeInfo | undefined; queuedItemId?: string | undefined; images?: LocalAgentImageAttachment[] | undefined } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
+    recreated, queuedItemId, images, callId, requireTaskReport, resolution, turnMeta,
+  }: {
+    resolution?: NonNullable<LocalAgentWorktreeInfo['agentMerge']>;
+    callId?: string | undefined;
+    requireTaskReport?: boolean | undefined;
+    recreated?: LocalAgentWorktreeInfo | undefined;
+    queuedItemId?: string | undefined;
+    images?: LocalAgentImageAttachment[] | undefined;
+    turnMeta?: Pick<LocalAgentRunSnapshot, 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'readPaths' | 'evidence' | 'routeSummary' | 'readOnly'>;
+  } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
@@ -685,6 +695,7 @@ export class LocalAgentRunTracker {
     }
     delete rec.snapshot.receipt;
     delete rec.snapshot.taskReport;
+    delete rec.snapshot.readPaths;
     if (rec.snapshot.worktree) {
       if (resolution) {
         rec.history.recordMerge({ ...resolution, status: 'needs_attention', stage: 'complete' });
@@ -701,7 +712,10 @@ export class LocalAgentRunTracker {
     rec.snapshot.updatedAt = now;
     delete rec.snapshot.finishedAt;
     delete rec.snapshot.jobId; // A legacy job, if present, belonged to an earlier turn.
-    if (rec.snapshot.evidence) {
+    if (turnMeta) {
+      delete rec.snapshot.cliEffort;
+      Object.assign(rec.snapshot, turnMeta);
+    } else if (rec.snapshot.evidence) {
       const { approvalPolicy, writeBoundary, accountId, threadId } = rec.snapshot.evidence;
       rec.snapshot.evidence = { approvalPolicy, writeBoundary, ...(accountId ? { accountId } : {}), ...(threadId ? { threadId } : {}) };
     }

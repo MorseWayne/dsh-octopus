@@ -69,7 +69,7 @@ export function installOctopusCommand(
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
             ...(s.accounts?.map(
-              (a) => a.accountId + ' (' + (a.signedIn ? (a.quotaState ?? 'unknown quota') : 'signed out') + ')',
+              (a) => a.accountId + ' (' + (a.signedIn === undefined ? 'login unverified' : a.signedIn ? (a.quotaState ?? 'unknown quota') : 'signed out') + ')',
             ) ?? []),
           ].join(' · '),
         );

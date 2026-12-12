@@ -1,7 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { isSensitivePathSegment } from './permission-manager.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { codexAccountRoots, codexStoreInUse, isSensitivePathSegment } from './permission-manager.ts'
 
 const LINUX_CA_BUNDLE_CANDIDATES = [
   '/etc/ssl/certs/ca-bundle.crt',
@@ -132,6 +134,7 @@ const MAX_WORKSPACE_MASK_ENTRIES = 4_000
 export interface DelegatedBwrapMaskOptions {
   workspaceRoot: string
   mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+  stateDir?: string | undefined
   hostHome?: string | undefined
   activeAccountHome?: string | undefined
   executablePath?: string | undefined
@@ -152,6 +155,67 @@ function canonicalIfExists(target: string | undefined): string | null {
 function isSubpath(child: string, parent: string): boolean {
   const rel = path.relative(parent, child)
   return rel !== '' && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
+}
+
+// Apply to all AGY sessions. A keep-visible mount must never override this mask.
+export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] {
+  const visible = [options.workspaceRoot, options.activeAccountHome, options.executablePath,
+    ...(options.additionalWritableRoots ?? []), ...(options.additionalReadRoots ?? [])]
+    .map(canonicalIfExists).filter((p): p is string => p !== null)
+  const tmp = canonicalIfExists(options.privateTmpRoot)
+  const masks: string[] = []
+  const masked = new Set<string>()
+  for (const root of codexAccountRoots(options.stateDir, options.hostHome)) {
+    if (!codexStoreInUse(root)) continue
+    const store = realpathSync.native(root)
+    if (masked.has(store)) continue
+    if (visible.some(p => p === store || isSubpath(p, store)))
+      throw new Error('AGY launch path overlaps protected Codex account storage')
+    // A subtree explicitly rebound under a private /tmp can expose the store again.
+    if (tmp && isSubpath(store, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(store, p))) continue
+    masks.push('--tmpfs', store, '--remount-ro', store)
+    masked.add(store)
+  }
+  return masks
+}
+
+const bwrap = '/usr/bin/bwrap'
+const isolationArgs = ['--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
+
+// Never let the account's PATH select the program that hides the other accounts.
+export function trustedBwrap(): string {
+  if (process.platform !== 'linux') throw new Error('Linux bwrap required for managed account isolation')
+  for (const file of ['/', '/usr', '/usr/bin', bwrap]) {
+    const st = lstatSync(file)
+    if (st.uid !== 0 || (st.mode & 0o022) ||
+        (file === bwrap ? !st.isFile() || (st.mode & 0o6000) || !(st.mode & 0o001) : !st.isDirectory()))
+      throw new Error('Untrusted system bwrap')
+  }
+  return bwrap
+}
+
+export async function probeCodexIsolation(signal: AbortSignal) {
+  // Exercise namespace creation and the read-only overlay without granting writes.
+  await promisify(execFile)(trustedBwrap(), ['--ro-bind', '/', '/', ...isolationArgs,
+    '--tmpfs', '/tmp', '--remount-ro', '/tmp', '--', '/usr/bin/true'],
+    { cwd: '/', env: {}, timeout: 3000, signal, maxBuffer: 4096 })
+}
+
+/** Only the unchanged command of a full-access primary session may inherit host writes.
+ * Existing Host profiles keep all their original mounts and restrictions. */
+export function maskCodexAccounts(argv: string[], command: string[], options: DelegatedBwrapMaskOptions, delegated: boolean) {
+  const masks = codexAccountMasks(options)
+  if (!masks.length) return argv
+  if (!delegated && options.mode === 'danger-full-access' && argv.length === command.length && argv.every((arg, i) => arg === command[i]))
+    return [trustedBwrap(), '--bind', '/', '/', ...isolationArgs, ...masks, '--', ...command]
+  const separator = argv.indexOf('--')
+  if (separator < 1 || !isSystemBwrapCommand(argv))
+    throw new Error('AGY cannot isolate protected Codex account storage without bwrap')
+  return [trustedBwrap(), ...argv.slice(1, separator), ...masks, ...argv.slice(separator)]
+}
+
+export function isSystemBwrapCommand(argv: string[]) {
+  return argv[0] === 'bwrap' || argv[0] === bwrap || (argv[0] === '/bin/bwrap' && canonicalIfExists(argv[0]) === bwrap)
 }
 
 /**
@@ -185,8 +249,8 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
       !mountedUnderTmp.some(root => realTarget === root || isSubpath(realTarget, root)),
     )
 
-  const args: string[] = []
-  const seen = new Set<string>()
+  const args = codexAccountMasks(options)
+  const seen = new Set(args.filter(arg => path.isAbsolute(arg)))
 
   const canMount = (targetPath: string): { realPath: string; stats: Stats } | null => {
     const realPath = canonicalIfExists(targetPath)

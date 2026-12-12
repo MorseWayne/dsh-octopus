@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { mkdir, open, opendir, readFile, writeFile, type FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, open, opendir, readFile, realpath, writeFile, type FileHandle } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
 
 const fdPath = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
 const mountId = async (handle: FileHandle) => {
@@ -8,6 +8,31 @@ const mountId = async (handle: FileHandle) => {
   if (!id) throw new Error('Cannot verify OpenCode workspace mount');
   return id;
 };
+
+/** Bind the grant to a directory on the owning project's mount. Recheck this
+ * identity against the open projection fd, even for a fresh session. */
+export async function authorizeBridgeWorkspace(root: string, cwd: string) {
+  const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+  const outside = () => new Error('Required OpenCode MCP workspace is outside the owning session workspace.');
+  const within = (base: string, target: string) => {
+    const child = relative(base, target);
+    return !isAbsolute(child) && child.split('/')[0] !== '..';
+  };
+  const canonicalRoot = await realpath(root);
+  if (!within(root, cwd) && !within(canonicalRoot, cwd)) throw outside();
+  const owner = await open(canonicalRoot, flags);
+  try {
+    const target = await realpath(cwd);
+    if (!within(canonicalRoot, target)) throw outside();
+    const workspace = await open(target, flags);
+    try {
+      const path = await realpath(fdPath(workspace));
+      if (!within(await realpath(fdPath(owner)), path) || await mountId(owner) !== await mountId(workspace)) throw outside();
+      const { dev, ino } = await workspace.stat({ bigint: true });
+      return { path, dev, ino };
+    } finally { await workspace.close(); }
+  } finally { await owner.close(); }
+}
 const rootFiles = /^(README(?:\.[a-zA-Z-]+)?\.md|LICENSE|package\.json|tsconfig\.json)$/;
 const sourceFile = /\.(?:[cm]?[jt]sx?|md|py|rs|go|java|css|html|c|cpp|h)$/i;
 

@@ -1,11 +1,11 @@
 /// <reference lib="es2024.promise" />
-import type { AgyTimingPhase } from '../../../../core/agent-adapter.ts'
+import { AccountModelUnsupportedError, type AgyTimingPhase } from '../../../../core/agent-adapter.ts'
 import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../../../../core/local-turn-receipt.ts'
 import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
 import { agyPromptInput } from '../acp/protocol.ts'
-import { cancelled, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
+import { cancelled, codexAccountRoots, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -74,7 +74,7 @@ import {
   requireFileCredentialMode,
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
-import { buildDelegatedBwrapMaskArgs, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { buildDelegatedBwrapMaskArgs, maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, trustedBwrap, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
@@ -103,9 +103,7 @@ export class EgressCheckError extends Error {
   }
 }
 
-export class UnsupportedModelError extends Error {
-  readonly accountId: string
-  readonly model: string
+export class UnsupportedModelError extends AccountModelUnsupportedError {
   readonly stage?: string
   constructor(
     accountId: string,
@@ -113,9 +111,7 @@ export class UnsupportedModelError extends Error {
     message = `ACP account ${accountId} did not advertise model ${model}`,
     stage?: string,
   ) {
-    super(message)
-    this.accountId = accountId
-    this.model = model
+    super(accountId, model, message, stage === 'account-specific model selection')
     if (stage) this.stage = stage
     this.name = 'UnsupportedModelError'
   }
@@ -210,6 +206,7 @@ interface TurnPermissions {
 }
 
 export interface SessionPoolDeps {
+  stateDir?: string | undefined
   getConfig: () => PluginConfig
   resolveBin: () => string | null
   readPolicy: (key: string) => SessionPolicy
@@ -363,7 +360,8 @@ export class AcpSessionPool extends EventEmitter {
       if (route?.effort) modelEfforts[model] = [route.effort]
       else if (observed) modelEfforts[model] = [...observed].sort()
     }
-    return { models, complete: Boolean(entry.complete), unsupportedModels: [...(entry.unsupportedModels ?? [])], modelEfforts }
+    return { models, complete: Boolean(entry.complete), unsupportedModels: [...(entry.unsupportedModels ?? [])], modelEfforts,
+      ...(entry.image !== undefined && { image: entry.image }) }
   }
 
   private accountEffortSupport(accountId: string, model: string, effort: string): boolean | undefined {
@@ -1054,6 +1052,23 @@ export class AcpSessionPool extends EventEmitter {
     } }
   }
 
+  // Existing processes cannot acquire a new mount mask in place. Do not create
+  // the first credential while a pre-existing, unmasked client can still see it.
+  private unmaskedClients = 0
+  get hasUnmaskedClients() { return this.unmaskedClients > 0 }
+
+  async canIsolateCodexAccounts(signal: AbortSignal): Promise<boolean> {
+    try {
+      await probeCodexIsolation(signal)
+      if (this.enabledAccountCount()) {
+        const argv = await this.deps.prepareArgv(['/usr/bin/true'], { sessionId: '__catalog__', mode: 'read-only',
+          workspaceRoot: this.deps.getConfig().workspaceRoot || process.cwd() }, signal)
+        if (!isSystemBwrapCommand(argv) || !argv.includes('--')) return false
+      }
+      return true
+    } catch { return false }
+  }
+
   private async newClient(
     account: string | { pendingEnterpriseBin: string }, // a pending login has no scheduler identity
     policy: FilePolicy,
@@ -1079,10 +1094,19 @@ export class AcpSessionPool extends EventEmitter {
     // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs,
     // and all delegated Linux bwrap launches receive mount-namespace masks for host credentials, sibling
     // AGY accounts, workspace sensitive files (e.g. `.env*`), and read-only `.git` protection on writes.
+    const isBwrap = process.platform === 'linux' && basename(argv[0] ?? '') === 'bwrap'
+    const separator = isBwrap ? argv.indexOf('--') : -1
+    const hasTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
+    const mounts = {
+      stateDir: this.deps.stateDir, workspaceRoot: policy.workspaceRoot, mode: policy.mode,
+      activeAccountHome: home ?? env?.HOME, executablePath: bin,
+      additionalWritableRoots: filePolicy.additionalWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
+    }
+    const unmasked = !!this.deps.stateDir && !codexStoreInUse(join(this.deps.stateDir, 'codex-accounts'))
+    if (!delegation || separator < 0) {
+      argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
+    }
     if (process.platform === 'linux' && delegation) {
-      const isBwrap = basename(argv[0] ?? '') === 'bwrap'
-      const separator = isBwrap ? argv.indexOf('--') : -1
-      const hasTmp = isBwrap && hasPrivateTmpMount(argv, '/tmp')
       const canonical = (target: string | undefined) => {
         if (!target) return undefined
         try { return realpathSync.native(target) } catch { return undefined }
@@ -1111,13 +1135,12 @@ export class AcpSessionPool extends EventEmitter {
             }
           }
         }
+        if (codexAccountRoots(this.deps.stateDir).some(codexStoreInUse)) {
+          if (!isSystemBwrapCommand(argv)) throw new Error('Untrusted AGY isolation command')
+          argv = [trustedBwrap(), ...argv.slice(1)]
+        }
         const masks = buildDelegatedBwrapMaskArgs({
-          workspaceRoot: policy.workspaceRoot,
-          mode: policy.mode,
-          activeAccountHome: home ?? env?.HOME,
-          executablePath: bin,
-          additionalWritableRoots: filePolicy.additionalWritableRoots,
-          additionalReadRoots: delegation.additionalReadRoots,
+          ...mounts,
           ...(privateTmp ? { privateTmpRoot: '/tmp' } : {}),
         })
         // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace when mounting a private /tmp.
@@ -1145,6 +1168,10 @@ export class AcpSessionPool extends EventEmitter {
     const temp = createPrivateProcessTemp(env, { argv })
     const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
+    if (unmasked) {
+      this.unmaskedClients++
+      void closed.promise.then(() => { this.unmaskedClients-- })
+    }
     const client = new AcpClient({ bin: exe, args, env: childEnv, cwd: policy.workspaceRoot, privateAuthDiagnostics:business || !!delegation,
       onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
       defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation ? undefined : this.deps.log })

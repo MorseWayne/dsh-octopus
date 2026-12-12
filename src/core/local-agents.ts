@@ -1,6 +1,6 @@
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
-import { BUILTIN_AGENT_MANIFESTS, missingManifestCapability, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -21,9 +21,11 @@ export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
 
 export const LOCAL_AGENT_PRIORITIES = Object.freeze(['dsh-first', 'local-first'] as const);
 export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
+export const DEFAULT_LOCAL_AGENT_PRIORITY = 'dsh-first';
 
 export const LOCAL_AGENT_WRITE_POLICIES = Object.freeze(['read-only', 'worktree', 'workspace-write'] as const);
 export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
+const DEFAULT_WRITE_POLICY = 'read-only';
 
 /** Built-in read-only categories that remain read-only under the automatic `worktree` write policy unless `worktree: true` is passed explicitly. */
 export const LOCAL_AGENT_READ_ONLY_CATEGORIES = Object.freeze(['code-review', 'scout'] as const);
@@ -39,6 +41,18 @@ export const MAX_WORKTREE_SETUP_COMMAND_CHARS = 1024;
 export const DEFAULT_WORKTREE_AUTO_CLEAN_DAYS = 7;
 export const MIN_WORKTREE_AUTO_CLEAN_DAYS = 0;
 export const MAX_WORKTREE_AUTO_CLEAN_DAYS = 365;
+/** Apply at display and execution time so omitted check limits stay omitted in saved V3. */
+export const WORKTREE_CHECK_DEFAULTS = Object.freeze({
+  worktreeCheckTimeoutSeconds: 600,
+  worktreeCheckBudgetSeconds: 3600,
+});
+const WORKTREE_DEFAULTS = Object.freeze({
+  worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
+  worktreeMergeRepairRounds: 2,
+  worktreeAutoAgentMerge: false,
+  worktreeSyncUncommitted: false,
+  worktreeCleanupAfterMerge: false,
+});
 
 export const LOCAL_AGENT_LABELS: Readonly<Record<LocalAgentId, string>> = Object.freeze({
   codex: BUILTIN_AGENT_MANIFESTS.codex.label,
@@ -75,10 +89,8 @@ export interface LocalAgentsConfig {
   priority: LocalAgentPriority;
   agents: Record<BuiltinLocalAgentId, LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
   exceptions: LocalAgentException[];
-  /** Legacy boolean kept synchronized with `writePolicy === 'workspace-write'` for backwards compatibility. */
-  allowWrite: boolean;
   /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
-  writePolicy?: LocalAgentWritePolicy;
+  writePolicy: LocalAgentWritePolicy;
   timeoutSeconds: number;
   /** Optional repository-relative gitignored directories to symlink into new isolated worktrees (e.g. node_modules, .cache). */
   worktreeSharedDirs?: string[];
@@ -135,6 +147,8 @@ export interface LocalAgentQuotaInfo {
 export interface LocalAgentStatus {
   coInstallConflict?: { detected: true; owner: string; reason: string };
   manifest?: AgentCapabilityManifest;
+  /** Probe evidence only. Dispatch must still obtain a turn-scoped grant. */
+  verifiedMcpBridge?: 'http';
   atlasProvider?: string;
   accounts?: readonly AgentAccountStatus[];
   id: LocalAgentId;
@@ -160,14 +174,21 @@ export interface LocalAgentStatusResponse {
   fresh?: boolean;
 }
 
-export function localAgentEnabled(config: LocalAgentsConfig, id: string): boolean {
-  return config.agents[id]?.enabled ?? (id !== 'opencode');
+export function localAgentEnabled(config: LocalAgentsConfig, id: string, manifest?: AgentCapabilityManifest): boolean {
+  return config.agents[id]?.enabled ?? manifest?.defaultEnabled ?? builtinManifest(id)?.defaultEnabled ?? true;
 }
 
-/** OpenCode must be named by the caller or by an effective scenario endpoint. */
-export function requestsOpenCode(agent?: string, rule?: ScenarioRouteRule, model?: string) {
-  if (agent) return agent === 'opencode';
-  return [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === 'opencode' && (!model || e.model === model));
+export interface LocalAgentParticipationRequest {
+  agent?: string | undefined;
+  rule?: ScenarioRouteRule | undefined;
+  model?: string | undefined;
+}
+
+export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined, request: LocalAgentParticipationRequest): boolean {
+  const policy = (manifest?.id === id ? manifest.routingParticipation : undefined) ?? builtinManifest(id)?.routingParticipation;
+  if (policy !== 'explicit' || request.agent === id) return true;
+  if (request.agent) return false;
+  return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
 }
 
 export function localDiscoveryKey(config: LocalAgentsConfig): string {
@@ -197,12 +218,20 @@ export function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWrit
 }
 
 export function effectiveLocalAgentWritePolicy(
-  config: Pick<LocalAgentsConfig, 'writePolicy' | 'allowWrite'> | undefined,
+  config: { writePolicy?: unknown; allowWrite?: unknown } | undefined,
+  basePath = 'routing.localAgents',
 ): LocalAgentWritePolicy {
-  if (config?.writePolicy && isLocalAgentWritePolicy(config.writePolicy)) {
+  if (config === undefined) return DEFAULT_WRITE_POLICY;
+  if (Object.hasOwn(config, 'allowWrite') && typeof config.allowWrite !== 'boolean') {
+    fail(`${basePath}.allowWrite`, 'must be a boolean');
+  }
+  if (Object.hasOwn(config, 'writePolicy')) {
+    if (!isLocalAgentWritePolicy(config.writePolicy)) {
+      fail(`${basePath}.writePolicy`, `expected ${LOCAL_AGENT_WRITE_POLICIES.join(', ')}`);
+    }
     return config.writePolicy;
   }
-  return config?.allowWrite === true ? 'workspace-write' : 'read-only';
+  return Object.hasOwn(config, 'allowWrite') && config.allowWrite === true ? 'workspace-write' : DEFAULT_WRITE_POLICY;
 }
 
 export function shouldAutoWorktree(
@@ -216,30 +245,38 @@ export function shouldAutoWorktree(
   return !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(categoryId);
 }
 
+export function localTurnWriteBoundary(policy: LocalAgentWritePolicy, category: string,
+  mode?: LocalAgentWritePolicy, worktree?: boolean): LocalAgentWritePolicy {
+  if (mode && worktree !== undefined && worktree !== (mode === 'worktree'))
+    throw new PreparationRefused('Conflicting worktree and writeMode constraints.');
+  if (mode === 'workspace-write' && policy !== 'workspace-write')
+    throw new PreparationRefused('Current policy does not allow workspace-write.');
+  if (mode) return mode;
+  if (shouldAutoWorktree(policy, category, worktree)) return 'worktree';
+  return policy === 'workspace-write' && !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(category)
+    ? 'workspace-write' : 'read-only';
+}
+
 export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
   return {
-    priority: 'dsh-first',
+    priority: DEFAULT_LOCAL_AGENT_PRIORITY,
     agents: {
       codex: { enabled: true },
       agy: { enabled: true },
     },
     exceptions: [],
-    allowWrite: false,
-    writePolicy: 'read-only',
+    writePolicy: DEFAULT_WRITE_POLICY,
     timeoutSeconds: LOCAL_AGENT_DEFAULT_TIMEOUT_SECONDS,
-    worktreeAutoCleanDays: DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
-    worktreeAutoAgentMerge: false,
-    worktreeMergeRepairRounds: 2,
-    worktreeSyncUncommitted: false,
-    worktreeCleanupAfterMerge: false,
+    ...WORKTREE_DEFAULTS,
   };
 }
 
-export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined): LocalAgentsConfig {
-  if (!localAgents) return createDefaultLocalAgentsConfig();
-  return { ...localAgents, worktreeAutoCleanDays: localAgents.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
-    worktreeAutoAgentMerge: localAgents.worktreeAutoAgentMerge === true,
-    worktreeCleanupAfterMerge: localAgents.worktreeCleanupAfterMerge === true };
+export function effectiveLocalAgentsConfig(localAgents: LocalAgentsConfig | undefined) {
+  // In-progress editor values (e.g. a blank numeric field) are validated on save.
+  const source = localAgents ?? createDefaultLocalAgentsConfig();
+  const config = Object.hasOwn(source, 'allowWrite') || !isLocalAgentWritePolicy(source.writePolicy)
+    ? parseLocalAgentsConfig(source) : source;
+  return { ...WORKTREE_DEFAULTS, ...config };
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -407,20 +444,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     exceptions.sort((a, b) => (a.agent === b.agent ? a.scope.localeCompare(b.scope, 'en') : a.agent.localeCompare(b.agent, 'en')));
   }
 
-  let allowWrite = defaults.allowWrite;
-  if (Object.hasOwn(src, 'allowWrite')) {
-    if (typeof src.allowWrite !== 'boolean') fail(`${basePath}.allowWrite`, 'must be a boolean');
-    allowWrite = src.allowWrite;
-  }
-
-  let writePolicy: LocalAgentWritePolicy = allowWrite ? 'workspace-write' : 'read-only';
-  if (Object.hasOwn(src, 'writePolicy') && src.writePolicy !== undefined) {
-    if (!isLocalAgentWritePolicy(src.writePolicy)) {
-      fail(`${basePath}.writePolicy`, `expected ${LOCAL_AGENT_WRITE_POLICIES.join(', ')}`);
-    }
-    writePolicy = src.writePolicy;
-    allowWrite = writePolicy === 'workspace-write';
-  }
+  const writePolicy = effectiveLocalAgentWritePolicy(src, basePath);
 
   let timeoutSeconds = defaults.timeoutSeconds;
   if (Object.hasOwn(src, 'timeoutSeconds')) {
@@ -471,17 +495,20 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     if (trimmed.length > 0) worktreeSetupCommand = trimmed;
   }
 
-  for (const key of ['worktreeAutoAgentMerge', 'worktreeCleanupAfterMerge', 'worktreeSyncUncommitted'] as const) {
-    if (Object.hasOwn(src, key) && typeof src[key] !== 'boolean') fail(`${basePath}.${key}`, 'must be a boolean');
-  }
+  const worktreeFlag = (key: 'worktreeAutoAgentMerge' | 'worktreeCleanupAfterMerge' | 'worktreeSyncUncommitted') => {
+    if (!Object.hasOwn(src, key)) return WORKTREE_DEFAULTS[key];
+    const value = src[key];
+    if (typeof value !== 'boolean') fail(`${basePath}.${key}`, 'must be a boolean');
+    return value;
+  };
   for (const key of ['worktreeCheckBudgetSeconds', 'worktreeCheckTimeoutSeconds'] as const) {
     const seconds = src[key];
     if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 7200))
       fail(basePath + '.' + key, 'expected 1–7200 seconds');
   }
-  const rounds = src.worktreeMergeRepairRounds ?? 2;
+  const { worktreeMergeRepairRounds: rounds = WORKTREE_DEFAULTS.worktreeMergeRepairRounds } = src;
   if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 0 || rounds > 3) fail(basePath + '.worktreeMergeRepairRounds', 'expected 0–3');
-  let worktreeAutoCleanDays = defaults.worktreeAutoCleanDays ?? DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
+  let worktreeAutoCleanDays = DEFAULT_WORKTREE_AUTO_CLEAN_DAYS;
   if (Object.hasOwn(src, 'worktreeAutoCleanDays') && src.worktreeAutoCleanDays !== undefined) {
     const v = src.worktreeAutoCleanDays;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < MIN_WORKTREE_AUTO_CLEAN_DAYS || v > MAX_WORKTREE_AUTO_CLEAN_DAYS) {
@@ -496,16 +523,15 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,
     exceptions,
-    allowWrite,
     writePolicy,
     timeoutSeconds,
     worktreeAutoCleanDays,
-    worktreeMergeRepairRounds: rounds as number,
+    worktreeMergeRepairRounds: rounds,
     ...(typeof src.worktreeCheckBudgetSeconds === 'number' && { worktreeCheckBudgetSeconds: src.worktreeCheckBudgetSeconds }),
     ...(typeof src.worktreeCheckTimeoutSeconds === 'number' && { worktreeCheckTimeoutSeconds: src.worktreeCheckTimeoutSeconds }),
-    worktreeAutoAgentMerge: src.worktreeAutoAgentMerge === true,
-    worktreeSyncUncommitted: src.worktreeSyncUncommitted === true,
-    worktreeCleanupAfterMerge: src.worktreeCleanupAfterMerge === true,
+    worktreeAutoAgentMerge: worktreeFlag('worktreeAutoAgentMerge'),
+    worktreeSyncUncommitted: worktreeFlag('worktreeSyncUncommitted'),
+    worktreeCleanupAfterMerge: worktreeFlag('worktreeCleanupAfterMerge'),
     ...(worktreeSharedDirs !== undefined ? { worktreeSharedDirs } : {}),
     ...(worktreeSetupCommand ? { worktreeSetupCommand } : {}),
   };
@@ -840,6 +866,8 @@ export interface LocalAgentSelectionRequest {
   writeBoundary?: LocalAgentWritePolicy;
   approvalPolicy?: DelegatedApprovalPolicy;
   accountId?: string;
+  /** An existing run with no managed identity cannot participate in automatic failover. */
+  implicitOnly?: boolean;
   constraints?: TaskConstraints;
   manifests?: Readonly<Record<string, AgentCapabilityManifest>>;
   /** Explicit local agent requested by the user/caller; omitted means auto-choose across enabled ready local agents. */
@@ -911,13 +939,37 @@ function quotaTier(health: AgentQuotaHealth): number {
 }
 
 export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEntry, manifest: AgentCapabilityManifest | undefined,
-  pin: string | undefined, requestedEffort: string | undefined, excluded: Exclusion[]): AccountChoice | undefined {
-  if (!status.accounts && pin === undefined) return { quotaState: quotaForModel(manifest, model, status) };
-  const matches = status.accounts?.filter(a => pin === undefined || a.accountId === pin) ?? [];
+  pin: string | undefined, requestedEffort: string | undefined, excluded: Exclusion[], requiresImageAttachment = false,
+  savedEffort?: string, implicitOnly = false, requiresImage = requiresImageAttachment): AccountChoice | undefined {
+  function supportsImage(account?: AgentAccountStatus) {
+    if (!requiresImage) return true;
+    const reported = account?.modelCapabilities
+      ? account.modelCapabilities[model.id]?.imageInput : model.imageInput;
+    // The original CLI may rely on its legacy atlas. Managed inventories require
+    // their own positive observation, even if another account advertises vision.
+    const image = reported ?? ((!account?.modelCapabilities || account.implicit)
+      ? atlasForRoute(manifest?.atlasProvider ?? status.id, model.id)?.image : undefined);
+    if (image) return true;
+    excluded.push({ agent: status.id, ...(account && { accountId: account.accountId }), reason: 'missing-capability',
+      detail: status.id + '/' + model.id + (image === false ? ' does not support image input.' : ' has no confirmed image input.') });
+    return false;
+  }
+  // Adding an optional key must not change how an unbound turn runs.
+  if ((!status.accounts && (pin === undefined || pin === manifest?.implicitAccountId)) ||
+       (pin === undefined && manifest?.anonymousWithExplicitKeys))
+    return supportsImage() ? { quotaState: quotaForModel(manifest, model, status) } : undefined;
+  const matches = status.accounts?.filter(a => a.accountId.trim() && (pin !== undefined
+    ? a.accountId === pin
+    : !a.explicitOnly && (!implicitOnly || a.implicit))) ?? [];
   if (!matches.length) excluded.push({ agent: status.id, ...(pin !== undefined ? { accountId: pin } : {}),
     reason: 'account-mismatch', detail: `Account ${pin ?? 'catalog'} unavailable for ${model.id}.` });
   const available = [];
   for (const account of matches) {
+    if (requiresImageAttachment && account.supportsImageAttachments === false) {
+      excluded.push({ agent: status.id, accountId: account.accountId, reason: 'missing-capability',
+        detail: `${status.label} cannot deliver image attachments on this account. Select a compatible account or omit imagePaths.` });
+      continue;
+    }
     let detail: string | undefined;
     const advertisedEfforts = account.modelEfforts?.[model.id];
     if (account.unsupportedModels?.includes(model.id) || (account.modelsComplete && !account.models?.includes(model.id))) {
@@ -931,14 +983,27 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
       excluded.push({ agent: status.id, accountId: account.accountId, reason: 'model-mismatch', detail });
       continue;
     }
+    if (!supportsImage(account)) continue;
+    const namedKey = manifest?.anonymousWithExplicitKeys && account.explicitOnly && pin !== undefined;
+    const usable = account.signedIn === true || (account.signedIn === undefined &&
+      (namedKey || (account.implicit && account.accountId === manifest?.implicitAccountId)));
     const quotaState = quotaForModel(manifest, model, status, account);
-    if (!account.signedIn || quotaState === 'exhausted') {
+    if (!usable || quotaState === 'exhausted') {
       excluded.push({ agent: status.id, accountId: account.accountId,
-        reason: account.signedIn ? 'account-exhausted' : 'account-mismatch',
-        detail: `${account.accountId} is ${account.signedIn ? 'exhausted' : 'signed out'} for ${model.id}.` });
+        reason: usable ? 'account-exhausted' : 'account-mismatch',
+        detail: `${account.accountId} is ${usable ? 'exhausted' : 'signed out'} for ${model.id}.` });
     } else available.push({ account, quotaState });
   }
-  available.sort((a, b) => Number(!!b.account.models?.includes(model.id)) - Number(!!a.account.models?.includes(model.id))
+  // Smart dispatch repeats the preview's effort at admission. Keep verified support first in both cases.
+  const preference = !pin && savedEffort && savedEffort !== 'auto' && (!requestedEffort || requestedEffort === savedEffort) && model.efforts.includes(savedEffort)
+    ? savedEffort : undefined;
+  const effortRank = (account: AgentAccountStatus) => {
+    if (!preference) return 0;
+    const advertised = account.modelEfforts?.[model.id];
+    return !advertised ? 1 : advertised.includes(preference) ? 2 : 0;
+  };
+  available.sort((a, b) => effortRank(b.account) - effortRank(a.account)
+    || Number(!!b.account.models?.includes(model.id)) - Number(!!a.account.models?.includes(model.id))
     || Number(!!b.account.preferred) - Number(!!a.account.preferred)
     || quotaTier(a.quotaState) - quotaTier(b.quotaState));
   const best = available[0];
@@ -947,7 +1012,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
     if (quotaTier(other.quotaState) > quotaTier(best.quotaState)) excluded.push({ agent: status.id,
       accountId: other.account.accountId, reason: 'quota-avoided', detail: `Tighter quota for ${model.id}.` });
   }
-  return { accountId: best.account.accountId, quotaState: best.quotaState };
+  return { ...(!best.account.implicit && { accountId: best.account.accountId }), quotaState: best.quotaState };
 }
 
 /** Advertised efforts for which at least one matching account can run the model. */
@@ -970,8 +1035,22 @@ export class LocalCandidatesUnavailable extends PreparationRefused {}
 function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
   request: LocalAgentSelectionRequest): LocalAgentSelectionResult[] {
   const { category, requestedModel, requestedEffort, constraints } = request;
+  const boundary = request.writeBoundary ?? constraints?.writeMode ?? localTurnWriteBoundary(config.writePolicy, category);
   const rule = scenarioRule(request.scenarioRoutes, category);
-  statuses = statuses.filter(s => s.id !== 'opencode' || (localAgentEnabled(config, s.id) && requestsOpenCode(request.agent, rule, requestedModel)));
+  const participation = { agent: request.agent, rule, model: requestedModel };
+  const manifestFor = (s: LocalAgentStatus) => request.manifests?.[s.id] ?? (s.manifest?.id === s.id ? s.manifest : builtinManifest(s.id));
+  if (request.accountId !== undefined && !request.agent) {
+    // Only an explicit model may narrow the namespace. Never use preset order,
+    // automatic ranking, account health or the first matching row to break a tie.
+    const owners = statuses.filter(s => s.enabled && s.available && localAgentEnabled(config, s.id, manifestFor(s)) &&
+      (!requestedModel || findModelInAgent(s, requestedModel)) &&
+      (s.accounts?.some(a => a.accountId === request.accountId) || manifestFor(s)?.implicitAccountId === request.accountId));
+    if (new Set(owners.map(s => s.id)).size > 1)
+      throw new PreparationRefused('Account ID matches multiple local agents. Specify agent explicitly.');
+  }
+  const declared = new Map(statuses.map(s => [s.id, manifestFor(s)]));
+  const named = { agent: request.agent };
+  statuses = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), participation));
   const excluded: Exclusion[] = [];
   const options: LocalOption[] = [];
   const add = (endpoint: RouteEndpoint | undefined, mode: LocalAgentSelectionMode, lock?: string) => {
@@ -981,7 +1060,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   add(rule?.fallback, 'scenario-fallback', rule?.effort);
   if (!rule?.primary && !rule?.fallback) {
     for (const scope of [category, '*']) {
-      for (const row of config.exceptions.filter(e => e.scope === scope && (e.agent !== 'opencode' || request.agent === e.agent))) {
+      for (const row of config.exceptions.filter(e => e.scope === scope && participatesInRoute(e.agent, declared.get(e.agent), named))) {
         add({ channel: 'local', agent: row.agent, model: row.model }, scope === '*' ? 'exception-agent' : 'exception-category', rule?.effort ?? row.effort);
       }
     }
@@ -989,7 +1068,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   const hasChain = !!(rule?.primary || rule?.fallback);
   // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
   if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
-    const defaults = statuses.filter(s => s.id !== 'opencode' || request.agent === s.id).flatMap(status => status.models.map(model => ({
+    const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named)).flatMap(status => status.models.map(model => ({
       endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
     }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
       || Number(b.isDefault) - Number(a.isDefault));
@@ -997,7 +1076,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   }
   const byId = new Map(statuses.map(s => [s.id,s]));
   const matches = requestedModel ? statuses.filter(s => (!request.agent || s.id === request.agent) && s.enabled && s.available
-    && config.agents[s.id]?.enabled !== false && findModelInAgent(s, requestedModel)) : [];
+    && localAgentEnabled(config, s.id, manifestFor(s)) && findModelInAgent(s, requestedModel)) : [];
   if (requestedModel && matches.length > 1 && !request.accountId) throw new PreparationRefused('Requested model matched multiple local agents; specify agent explicitly.');
   const ready: LocalAgentSelectionResult[] = [];
   const seen = new Set<string>();
@@ -1013,31 +1092,30 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     if (!status || !status.available || (status.signedIn === false && !status.accounts?.some(a => a.signedIn))) {
       reject('unavailable', agent + ' is unavailable or signed out.'); continue;
     }
-    if (!status.enabled || config.agents[agent]?.enabled === false) { reject('disabled', agent + ' is disabled.'); continue; }
-    if (agent === 'opencode' && (request.writeBoundary ?? constraints?.writeMode ?? 'read-only') !== 'read-only') {
-      reject('missing-capability', 'OpenCode requires read-only execution'); continue;
-    }
+    if (!status.enabled || !localAgentEnabled(config, agent, manifestFor(status))) { reject('disabled', agent + ' is disabled.'); continue; }
     const match = findModelInAgent(status, endpoint.model);
     if (!match) { reject('model-mismatch', agent + ' does not advertise ' + endpoint.model); continue; }
     const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;
     if (requestedModel && explicit?.entry.id !== match.entry.id) continue;
     const model = match.entry;
+    // Naming a model must not append an unpinned copy of a configured endpoint.
+    if (requestedModel && (mode === 'auto-ranked' || mode === 'fallback-default') &&
+        [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === agent && e.accountId &&
+          findModelInAgent(status, e.model)?.entry === model)) continue;
     const advertised = request.manifests?.[agent] ?? status.manifest;
-    const manifest = advertised ?? (isBuiltinLocalAgentId(agent) ? BUILTIN_AGENT_MANIFESTS[agent] : undefined);
-    const missing = unavailableOperations(agent, advertised?.workspaceOperations, (request.writeBoundary ?? constraints?.writeMode ?? 'read-only') === 'read-only',
-      request.approvalPolicy === 'file-only', constraints);
+    const manifest = manifestFor(status);
+    const missing = executorRefusal(agent, manifest, boundary, constraints)
+      ?? unavailableOperations(agent, advertised?.workspaceOperations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
+      ?? manifestRefusal(manifest, constraints, status);
     if (missing) { reject('missing-capability', missing); continue; }
-    if (missingManifestCapability(manifest, constraints)
-      || ((constraints?.requiresImage || request.scenario.image) && !(model.imageInput ?? atlasForRoute(manifest?.atlasProvider ?? agent,model.id)?.image))) {
-      reject('missing-capability', agent + '/' + model.id + ' cannot satisfy task constraints.'); continue;
-    }
     if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)
       throw new PreparationRefused('Requested effort conflicts with model variant.');
     const override = requestedEffort ?? explicit?.impliedEffort;
-    const choice = chooseAccount(status, model, manifest, account, override, excluded);
+    const choice = chooseAccount(status, model, manifest, account, override, excluded, constraints?.requiresImageAttachment,
+      rule?.effort, request.implicitOnly, !!(constraints?.requiresImageAttachment || constraints?.requiresImage || request.scenario.image));
     if (!choice) continue;
     if (choice.quotaState === 'exhausted') { reject('account-exhausted', agent + '/' + model.id + ' is exhausted.'); continue; }
-    const accountEfforts = status.accounts?.find(a => a.accountId === choice.accountId)?.modelEfforts?.[model.id];
+    const accountEfforts = status.accounts?.find(a => choice.accountId === undefined ? a.implicit : a.accountId === choice.accountId)?.modelEfforts?.[model.id];
     const efforts = accountEfforts ? model.efforts.filter(e => accountEfforts.includes(e)) : model.efforts;
     if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
     let effort;
@@ -1050,7 +1128,9 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     }
     if (!effort && (efforts.length || (model.cliModelByEffort && !efforts.length))) { reject('model-mismatch', model.id + ' has no eligible effort.'); continue; }
     const selectionMode = requestedModel || requestedEffort ? 'requested-once' : mode;
-    const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort})};
+    const saved = rule?.effort;
+    const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort}),
+      ...(!override && saved && saved !== 'auto' && effort !== saved && { unavailableEffort: saved })};
     const result = { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
       ...resolveCliModelInvocation(model, effort), selectionMode,
       explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
@@ -1070,12 +1150,12 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     }
     return ordered.map(c=>c.result);
   }
-  const reasons = excluded.map(e => e.detail).join(' ');
+  const reasons = [...new Set(excluded.map(e => e.detail))].join(' ');
   if (requestedModel && !matches.length) {
     const executor = request.agent ? ' on ' + formatLocalAgentLabel(request.agent, byId.get(request.agent)?.label) : '';
     throw new PreparationRefused([`Requested model "${requestedModel}" is not available${executor}.`, reasons].filter(Boolean).join(' '));
   }
-  const inconclusive = statuses.some(s => s.enabled && config.agents[s.id]?.enabled !== false && (!request.agent || request.agent === s.id)
+  const inconclusive = statuses.some(s => s.enabled && localAgentEnabled(config, s.id, manifestFor(s)) && (!request.agent || request.agent === s.id)
     && (!s.available || !s.models.length) && !s.unavailableReason);
   if (inconclusive) throw new PreparationRefused('Local readiness unconfirmed. '+reasons);
   throw new LocalCandidatesUnavailable(reasons || 'No enabled local agent is ready.');
@@ -1087,7 +1167,9 @@ export function selectLocalAgentTarget(config: LocalAgentsConfig, statuses: read
 }
 
 export function routeSummary(chosen: RouteDecisionExplanation['chosen'], mode: LocalAgentSelectionMode): string {
-  return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ' (' + chosen.effort + ')' : ''}${chosen.accountId ? ' · account ' + chosen.accountId : ''} · quota ${chosen.quotaState}`;
+  const fallback = chosen.unavailableEffort
+    ? ` · saved effort "${chosen.unavailableEffort}" unavailable on this route, using ${chosen.effort ?? 'model default'}` : '';
+  return `${mode}: ${chosen.label} · ${chosen.model}${chosen.effort ? ' (' + chosen.effort + ')' : ''}${chosen.accountId ? ' · account ' + chosen.accountId : ''} · quota ${chosen.quotaState}${fallback}`;
 }
 
 export function previewWorkload(group:string): Scenario['workload'] {

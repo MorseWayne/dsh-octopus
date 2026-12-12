@@ -12,6 +12,37 @@ export type WorkspaceOperations = {
   writable: readonly WorkspaceRequirement[];
 };
 
+/** Presence only. The original payload stays at the submitting entry point. */
+export interface TurnInputRequirements {
+  requiresImageAttachment?: boolean;
+  requiresAdditionalReadRoots?: boolean;
+}
+
+export function turnInputRequirements(images?: readonly unknown[], readPaths?: readonly string[]): TurnInputRequirements {
+  return {
+    ...(images?.length && { requiresImageAttachment: true }),
+    ...(readPaths?.length && { requiresAdditionalReadRoots: true }),
+  };
+}
+
+/** A model's input modalities do not establish either executor binding. */
+export interface TurnInputCapabilities {
+  readonly supportsImageAttachments?: boolean;
+  readonly supportsAdditionalReadRoots?: boolean;
+}
+
+export function unsupportedTurnInputs(label: string, capabilities: TurnInputCapabilities | undefined, needs?: TurnInputRequirements) {
+  const missing = [];
+  if (needs?.requiresAdditionalReadRoots && !capabilities?.supportsAdditionalReadRoots)
+    missing.push('additional read paths (readPaths)');
+  if (needs?.requiresImageAttachment && !capabilities?.supportsImageAttachments)
+    missing.push('image attachments (imagePaths)');
+  if (missing.length) {
+    const omit = missing.length > 1 ? 'both inputs' : needs?.requiresAdditionalReadRoots ? 'external read paths' : 'attachments';
+    return `${label} does not support ${missing.join(' or ')}. Select a compatible local executor or omit ${omit}.`;
+  }
+}
+
 export const shellWorkspaceOperations = ['requiresShell', 'requiresDirectoryListing', 'requiresWorkspaceSearch'] as const;
 
 export function requiredOperations(req?: WorkspaceRequirements) {

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { BUILTIN_IDS } from '../src/core/categories.ts';
 import { SCENARIO_GROUPS, resolveScenarioEffort, scenarioRule } from '../src/core/scenario-routing.ts';
 import { parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { routingConfigToDraft, routingDraftToConfig } from '../src/ui/routing-editor.ts';
 import { createDefaultLocalAgentsConfig, parseCodexRateLimits, recommendScenarioRoutes, selectLocalAgentTarget,
   type LocalAgentSelectionRequest, type LocalAgentStatus } from '../src/core/local-agents.ts';
 
@@ -45,6 +46,39 @@ test('v3 legacy fields load with custom, category, group and wildcard routes; ke
   assert.equal(pick('deep',{scenarioRoutes:routes,requestedModel:fallback.model}).agent,'agy');
   assert.equal(routingConfigFingerprint(cfg),routingConfigFingerprint({...cfg,scenarioRoutes:Object.fromEntries(Object.entries(routes).reverse())}));
   assert.throws(()=>parseRoutingConfig({...cfg,scenarioRoutes:{typo:{primary}}}),/unknown scenario/);
+});
+
+test('V3 edits keep channel priority, scenario endpoints and local exception precedence separate', () => {
+  const catalog = { groups: [{ id: 'native', name: 'Native', models: [{ id: 'native-model', name: 'Native' }] }], failures: [] };
+  const exact = { ...primary, model: 'gpt-6.2-sol' };
+  const global = { ...primary, model: 'gpt-6-luna' };
+  for (const priority of ['dsh-first', 'local-first'] as const) {
+    const draft = routingConfigToDraft({
+      version: 3, localAgents: {
+        priority, allowWrite: false,
+        exceptions: [{ ...global, scope: '*' }, { ...exact, scope: 'deep' }].map(({ agent, model, scope }) => ({ agent, model, scope })),
+      },
+      scenarioRoutes: { '*': { primary: fallback }, engineering: { effort: 'medium' }, deep: { effort: 'low' } },
+    });
+    draft.historyLimit = '21';
+    const { localAgents, scenarioRoutes } = routingDraftToConfig(draft);
+    assert.ok(localAgents && scenarioRoutes);
+    assert.equal(localAgents.priority, priority);
+    assert.equal(localAgents.writePolicy, 'read-only');
+    assert.ok(!Object.hasOwn(localAgents, 'allowWrite'));
+    const choose = (category: string, routes = scenarioRoutes) =>
+      selectLocalAgentTarget(localAgents, both, { category, scenario, scenarioRoutes: routes });
+    // An effort-only row inherits the global endpoint, ahead of both local exceptions.
+    assert.equal(choose('deep').model, fallback.model);
+    assert.equal(choose('deep').effort, 'low');
+    assert.equal(choose('backend-data').effort, 'medium');
+    assert.equal(choose('deep', { engineering: { primary } }).model, primary.model);
+    assert.equal(choose('deep', { deep: { primary }, engineering: { primary: fallback } }).model, primary.model);
+    assert.equal(choose('deep', { deep: { effort: 'high' } }).model, exact.model);
+    assert.equal(choose('writing', {}).model, global.model);
+    const preview = recommendScenarioRoutes(both, catalog, localAgents);
+    assert.equal(preview.engineering?.primary?.channel, priority === 'local-first' ? 'local' : 'dsh');
+  }
 });
 
 test('effort follows difficulty after selection and explicit overrides are validated',()=>{
@@ -230,4 +264,43 @@ test('fallback uses only its supported account efforts and high benchmark scores
   const exhausted=[both[0]!,{...both[1]!,accounts:[{accountId:'empty',signedIn:true,quotaState:'exhausted' as const}]}];
   const benchmarks=[{suite:'frontier' as const,agent:'agy',model:fallback.model,effort:'high',score:100,samples:132,url:'fixture'}];
   assert.equal(pick('deep',{benchmarks},exhausted).agent,'codex');
+});
+
+test('a saved effort prefers an eligible account on the same model without changing auto, overrides or pins', () => {
+  const model = fallback.model;
+  const account = (accountId: string, effort: string) => ({
+    accountId, signedIn: true, models: [model], modelEfforts: { [model]: [effort] },
+  });
+  const a = { ...account('A', 'low'), preferred: true };
+  const b = account('B', 'high');
+  const catalog = { ...both[1]!, accounts: [a, b] };
+  const route = { scenarioRoutes: { engineering: { primary: fallback, effort: 'high' } } };
+  const choose = (changes = {}, s: LocalAgentStatus = catalog) => pick('deep', { ...route, ...changes }, [s]);
+  assert.equal(choose().accountId, 'B');
+  assert.equal(choose().effort, 'high');
+  assert.equal(choose({ requestedModel: model }).accountId, 'B');
+  assert.equal(choose({ requestedEffort: 'low' }).accountId, 'A');
+  assert.equal(choose({ scenarioRoutes: { engineering: { primary: fallback, effort: 'auto' } } }).accountId, 'A');
+  assert.equal(choose({ accountId: 'A' }).accountId, 'A');
+  assert.throws(() => choose({ accountId: 'A', requestedEffort: 'high' }), /does not support effort/);
+  const pinned = { requestedModel: model, scenarioRoutes: { engineering: { primary: { ...fallback, accountId: 'A' }, effort: 'high' } } };
+  assert.equal(choose(pinned).accountId, 'A');
+  assert.throws(() => choose({ ...pinned, requestedEffort: 'high' }), /does not support effort/);
+  const unknown = { ...catalog, accounts: [{ accountId: 'unknown', preferred: true, signedIn: true, models: [model] }, b] };
+  assert.equal(choose({}, unknown).accountId, 'B');
+  assert.equal(choose({ requestedModel: model, requestedEffort: 'high' }, unknown).accountId, 'B');
+  const blocked = [
+    { ...b, signedIn: false }, { ...b, modelGroupQuotas: { gemini: 'exhausted' as const } },
+    { ...b, modelsComplete: true, models: [] }, { ...b, unsupportedModels: [model] },
+    { ...b, supportsImageAttachments: false },
+  ];
+  for (const other of blocked) {
+    const s = { ...catalog, accounts: [a, other] };
+    const constraints = { requiresImageAttachment: true };
+    const result = choose({ constraints }, s);
+    assert.equal(result.accountId, 'A');
+    assert.equal(result.effort, 'low');
+    assert.match(result.explanation.summary, /saved effort "high" unavailable.*using low/);
+    assert.throws(() => choose({ constraints, requestedEffort: 'high' }, s), /does not support effort/);
+  }
 });

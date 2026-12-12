@@ -24,16 +24,38 @@ test('execution evidence and task phases are localized without exposing internal
   assert.equal(runDotState('completed', { delivery: 'answer' }), 'done');
 });
 
-test('all four workbench views navigate through the same layout and keep the selected run', () => {
+test('all five workbench views navigate through the same layout and keep the selected run', () => {
   const panels: (string | null)[] = [];
   const unbind = bindOctopusLayout({ selectPanel: panel => panels.push(panel) });
   const snapshots: string[] = [];
   const unsubscribe = workbenchNavigation.subscribe(() => snapshots.push(workbenchNavigation.snapshot().activeTab));
   openWorkbench('tasks', 'run-1');
-  for (const tab of ['basics', 'agents', 'routing'] as const) openWorkbench(tab);
-  assert.deepEqual(snapshots, ['tasks', 'basics', 'agents', 'routing']);
+  for (const tab of ['worktrees', 'basics', 'agents', 'routing'] as const) openWorkbench(tab);
+  assert.deepEqual(snapshots, ['tasks', 'worktrees', 'basics', 'agents', 'routing']);
   assert.equal(workbenchNavigation.snapshot().selectedRunId, 'run-1');
   backToChat();
-  assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', null]);
+  assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
   unsubscribe(); unbind();
+});
+
+test('controlled jumps and chat exit wait for the agents form and never resume into a new layout', () => {
+  const panels: (string | null)[] = [];
+  const pending: Array<() => void> = [];
+  const service = { selectPanel: (panel: string | null) => panels.push(panel) };
+  const unbind = bindOctopusLayout(service, proceed => pending.push(proceed));
+  openWorkbench('agents');
+  openWorkbench('tasks', 'requested', 'owner');
+  assert.equal(workbenchNavigation.snapshot().activeTab, 'agents');
+  assert.equal(pending.length, 1);
+  pending.shift()!();
+  assert.deepEqual(workbenchNavigation.snapshot(), { activeTab: 'tasks', selectedRunId: 'requested', sessionId: 'owner' });
+  openWorkbench('agents');
+  backToChat();
+  assert.deepEqual(panels, ['octopus', 'octopus', 'octopus']);
+  unbind();
+  const unbindNext = bindOctopusLayout(service);
+  pending.shift()!();
+  assert.equal(panels.length, 3);
+  assert.equal(workbenchNavigation.snapshot().selectedRunId, undefined);
+  unbindNext();
 });

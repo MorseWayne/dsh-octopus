@@ -33,6 +33,7 @@ import {
   type SuiteStatusInfo,
 } from './benchmark-board-model.ts';
 import { BENCHMARK_BOARD_CSS } from './benchmark-board-styles.ts';
+import { en, zh as zhCopy } from './settings-copy.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 
 export type { BenchmarkSourceState };
@@ -105,6 +106,8 @@ type BoardProps = {
   scenarioRoutes?: Record<string, ScenarioRouteRule> | undefined;
   initialGroup?: string | undefined;
   initialLocalOnly?: boolean | undefined;
+  collapsible?: boolean | undefined;
+  initialExpanded?: boolean | undefined;
 };
 
 type ChipTone = 'muted' | 'brand' | 'success' | 'warn' | 'error';
@@ -225,7 +228,26 @@ function renderCandidateMetric(
   );
 }
 
-export function BenchmarkBoard({
+export function BenchmarkBoard(props: BoardProps) {
+  const [expanded, setExpanded] = React.useState(props.initialExpanded ?? false);
+  const id = React.useId();
+  if (!props.collapsible) return <BenchmarkContents {...props}/>;
+  const copy = props.locale === 'zh' ? zhCopy : en;
+  return <section className="dtr-section dtr-benchmark-fold">
+    <div className="dtr-benchmark-fold-head">
+      <div className="dtr-benchmark-fold-copy">
+        <h3>{copy.benchmarkFoldTitle}</h3>
+        <p className="dtr-muted">{copy.benchmarkFoldDesc}</p>
+      </div>
+      <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(open => !open)}>
+        {expanded ? copy.benchmarkToggleCollapse : copy.benchmarkToggleExpand}
+      </button>
+    </div>
+    <div id={id} hidden={!expanded}>{expanded && <BenchmarkContents {...props}/>}</div>
+  </section>;
+}
+
+function BenchmarkContents({
   locale,
   source,
   local,
@@ -235,6 +257,7 @@ export function BenchmarkBoard({
   scenarioRoutes,
   initialGroup = 'engineering',
   initialLocalOnly = true,
+  collapsible = false,
 }: BoardProps) {
   const zh = locale === 'zh';
   const idPrefix = React.useId();
@@ -307,7 +330,7 @@ export function BenchmarkBoard({
             type="button"
             className="dtr-bb-inline-toggle"
             aria-expanded={expanded}
-            aria-controls={panelId}
+            aria-controls={expanded ? panelId : undefined}
             onClick={() => toggleCell(cellIdKey)}
           >
             <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
@@ -371,7 +394,7 @@ export function BenchmarkBoard({
               type="button"
               className="dtr-bb-inline-toggle"
               aria-expanded={expanded}
-              aria-controls={panelId}
+              aria-controls={expanded ? panelId : undefined}
               onClick={() => toggleCell(cellIdKey)}
             >
               <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
@@ -474,14 +497,12 @@ export function BenchmarkBoard({
   return (
     <section className="dtr-section dtr-benchmark-board" data-scope={localOnly ? 'local' : 'public'}>
       <style>{BENCHMARK_BOARD_CSS}</style>
-      <div className="dtr-bb-head">
+      {!collapsible && <div className="dtr-bb-head">
         <h3>{zh ? '代理与模型跑分' : 'Agent and model benchmarks'}</h3>
-        <p className="dtr-bb-caveat">
-          {zh
-            ? '公开评测成绩与成本，不代表本机成功率或订阅账单。'
-            : 'Public benchmark scores and costs, not your local success rate or subscription bill.'}
-        </p>
-      </div>
+        <p className="dtr-bb-caveat">{zh
+          ? '公开评测成绩与成本，不代表本机成功率或订阅账单。'
+          : 'Public benchmark scores and costs, not your local success rate or subscription bill.'}</p>
+      </div>}
 
       <div className="dtr-bb-sources" aria-label={zh ? '评测数据源状态' : 'Benchmark sources'}>
         {suites.map(suite => {
@@ -752,7 +773,7 @@ export function BenchmarkBoard({
             type="button"
             className="dtr-bb-drawer-btn"
             aria-expanded={showExtraEfforts}
-            aria-controls={extraPanelId}
+            aria-controls={showExtraEfforts ? extraPanelId : undefined}
             onClick={() => setShowExtraEfforts(open => !open)}
           >
             <span className="dtr-bb-drawer-title">
@@ -786,7 +807,7 @@ export function BenchmarkBoard({
             type="button"
             className="dtr-bb-drawer-btn"
             aria-expanded={showPeerAgents}
-            aria-controls={peerPanelId}
+            aria-controls={showPeerAgents ? peerPanelId : undefined}
             onClick={() => setShowPeerAgents(open => !open)}
           >
             <span className="dtr-bb-drawer-title">

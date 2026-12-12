@@ -72,7 +72,7 @@ export async function fetchLocalAgentStatuses(
       return {
         ok: false,
         agents: [],
-        error: typeof payload?.error === 'string' ? payload.error : 'Invalid status response',
+        error: 'Invalid status response',
       };
     }
     return { ok: true, agents: payload.agents as LocalAgentStatus[],
@@ -80,11 +80,12 @@ export async function fetchLocalAgentStatuses(
       ...(Number.isFinite(payload.checkedAt) ? { checkedAt:payload.checkedAt! } : {}),
       ...(Number.isFinite(payload.expiresAt) ? { expiresAt:payload.expiresAt! } : {}) };
   } catch (error) {
-    return { ok: false, agents: [], error: error instanceof Error ? error.message : 'Request failed' };
+    return { ok: false, agents: [], error: 'Request failed' };
   }
 }
 
-type View = { agents?: LocalAgentStatus[]; checkedAt?: number; expiresAt?: number; busy: boolean; error?: string | undefined };
+type View = { agents?: LocalAgentStatus[]; checkedAt?: number; expiresAt?: number; fresh?: boolean; busy: boolean; error?: string | undefined };
+export type LocalAgentStatusView = View;
 /** In-memory projection for one saved config/host, never browser storage.
  * Unmount only unsubscribes; other tabs/consumers may still want this request. */
 export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
@@ -101,7 +102,8 @@ export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
         if (!r.ok) throw new Error(r.error ?? 'unavailable');
         if (r.agents.length) {
           const checkedAt = r.checkedAt ?? Math.max(...r.agents.map(s => s.probedAt));
-          publish({ agents: r.agents, checkedAt, expiresAt: r.expiresAt ?? checkedAt + LOCAL_AGENT_STATUS_TTL_MS, busy:false });
+          const expiresAt = r.expiresAt ?? checkedAt + LOCAL_AGENT_STATUS_TTL_MS;
+          publish({ agents: r.agents, checkedAt, expiresAt, fresh: r.fresh ?? (expiresAt > Date.now()), busy: false });
         }
       };
       if (!force) {
@@ -121,7 +123,12 @@ export function createStatusView(fetchStatus = fetchLocalAgentStatuses) {
       .finally(() => { force = false; pending = undefined; });
     return pending;
   }
-  return { load, snapshot: () => view, subscribe: (f: () => void) => { listeners.add(f); return () => { listeners.delete(f); }; } };
+  // A probe started before an account mutation cannot attest the new state.
+  async function refreshAfterChange() {
+    if (pending) await pending;
+    await load(true);
+  }
+  return { load, refreshAfterChange, snapshot: () => view, subscribe: (f: () => void) => { listeners.add(f); return () => { listeners.delete(f); }; } };
 }
 
 let lastView: {key:string; store:ReturnType<typeof createStatusView>} | undefined;

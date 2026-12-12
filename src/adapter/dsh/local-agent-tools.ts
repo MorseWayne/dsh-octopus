@@ -1,9 +1,8 @@
 import { defaultCheckBudgetSeconds, defaultScriptSeconds, type CheckRunner, type BaselineCache } from './final-code-checks.ts';
 import { BenchmarkStore } from './benchmark-store.ts';
-import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
+import { agyReadOnlyGuidance, availableOperations, operationParameters, requiredOperations, turnInputRequirements, unavailableOperations, workspaceRequirements } from '../../core/local-task-capabilities.ts';
 import { taskReportPrompt } from '../../core/local-turn-receipt.ts';
 import { AgentAdapterRegistry, resolveAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
-import { UnsupportedModelError } from '../engines/agy/runtime/session-pool.ts';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -18,7 +17,7 @@ import { resolveActiveRegistry } from '../../core/active-registry.ts';
 import { buildCategoryPrompt, validateDelegateArgs } from '../../core/delegation.ts';
 import { delegationInput } from './delegation-input.ts';
 import { buildHandoffPrompt } from '../../core/diff-annotations.ts';
-import { IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
+import { DEFAULT_EFFORT_PROFILE, IncompatibleEffortProfile, scenarioRule } from '../../core/scenario-routing.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   canResumeLocalAgentRun,
@@ -37,25 +36,24 @@ import {
   type WorktreeStorageSnapshot, type LocalAgentImageAttachment, MAX_LOCAL_AGENT_IMAGE_BYTES, MAX_LOCAL_AGENT_IMAGES, validateLocalAgentImages
 } from '../../core/local-agent-runs.ts';
 import {
-  isProtectedExternalReadPath, MAX_EXPLICIT_READ_PATHS, sanitizeAdditionalReadRoots, validateExplicitReadPaths,
+  isCodexAccountPath, isProtectedExternalReadPath, isWithinRoots, sanitizeAdditionalReadRoots, validateExplicitReadPaths,
 } from '../engines/agy/runtime/permission-manager.ts';
 import {
-  DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
+  DEFAULT_LOCAL_AGENT_PRIORITY, DEFAULT_WORKTREE_AUTO_CLEAN_DAYS,
   DELEGATED_APPROVAL_POLICIES,
   createAgyAttemptTimer, type AgyAttemptTiming,
   isDelegatedApprovalPolicy,
-  missingManifestCapability,
-  chooseAccount, localAgentEnabled, requestsOpenCode,
+  executorInputRefusal, executorRefusal, manifestRefusal, missingManifestCapability,
+  AccountModelUnsupportedError, chooseAccount, localAgentEnabled, participatesInRoute,
   type LocalAgentSelectionMode,
   routeSummary,
   formatLocalAgentLabel,
-  effectiveHostCapabilitiesConfig,
+  effectiveHostCapabilitiesConfig, hostMcpBridgeKind,
   effectiveLocalAgentWritePolicy,
   effectiveLocalAgentsConfig,
   findModelInAgent,
   isLocalAgentId,
   isLocalAgentWritePolicy,
-  resolveCliModelInvocation,
   selectLocalAgentTarget, LocalCandidatesUnavailable,
   shouldAutoWorktree,
   type HostToolCatalogItem,
@@ -75,6 +73,7 @@ import {
   type LocalAgentBridgeBinding,
   type LocalAgentExecutionRequest,
   type LocalAgentExecutionResult,
+  type LocalAgentStreamEvent,
 } from './local-agent-executor.ts';
 import { LocalAgentTurnDriver, resultPage, type CompletedLocalTurn, type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
 import {
@@ -104,7 +103,9 @@ import {
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { queuedReview, queueRootReviews, runRootReview, recoverPublication, rootPending, type MergeMember } from './root-merge.ts';
 import { eligible, decideSmartMerge, type MergeHost } from './smart-merge.ts';
-import type { ReviewedCoverage } from './reviewed-coverage.ts';
+import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
+import type { ToolStep } from '@deepseek-ai/dsh-tools';
+import { isTeamBoardQuery, type ReviewedCoverage } from './reviewed-coverage.ts';
 
 function retainWorktree(run: LocalAgentRunSnapshot): boolean {
   return !!run.receipt && (run.requireTaskReport === true || run.phase === 'killed' || run.receipt.source === 'host_policy' || (!!run.agent && run.phase === 'failed'));
@@ -151,6 +152,8 @@ const RECONCILE_STATES = new Set<WorktreeReconcileState>(['pending_changes', 'em
 
 export type LocalAgentRunner = (request: LocalAgentExecutionRequest) => Promise<LocalAgentExecutionResult>;
 
+type TurnRequest = Omit<LocalAgentExecutionRequest, 'onLiveControl' | 'onEvent'>;
+
 interface LocalAgentAccess {
   config(): RoutingConfig;
   root(agent: Agent): boolean;
@@ -177,6 +180,7 @@ export function loadImagePathsAsAttachments(
   value: unknown,
   baseDir: string,
   existingCount = 0,
+  stateDir?: string,
 ): LocalAgentImageAttachment[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new PreparationRefused('image_paths must be an array of local image file paths.');
@@ -196,21 +200,23 @@ export function loadImagePathsAsAttachments(
       real = realpathSync.native(resolvedInput);
       st = statSync(real);
     } catch {
-      throw new PreparationRefused(`image_paths entry does not exist or is unreadable: ${basename(trimmed) || trimmed}`);
+      throw new PreparationRefused('image_paths entry does not exist or is unreadable.');
     }
     if (!st.isFile()) {
-      throw new PreparationRefused(`image_paths entry must be a regular image file: ${basename(trimmed) || trimmed}`);
+      throw new PreparationRefused('image_paths entry must be a regular image file.');
     }
-    if (isProtectedExternalReadPath(real)) {
+    if (isProtectedExternalReadPath(real, stateDir)) {
       throw new PreparationRefused('image_paths entry points to a protected or sensitive location and is not permitted.');
     }
     if (st.size <= 0 || st.size > MAX_LOCAL_AGENT_IMAGE_BYTES) {
-      throw new PreparationRefused(`Image "${basename(real)}" must be between 1 byte and ${Math.floor(MAX_LOCAL_AGENT_IMAGE_BYTES / (1024 * 1024))} MiB.`);
+      throw new PreparationRefused(`Image must be between 1 byte and ${Math.floor(MAX_LOCAL_AGENT_IMAGE_BYTES / (1024 * 1024))} MiB.`);
     }
-    const bytes = readFileSync(real);
+    let bytes: Buffer;
+    try { bytes = readFileSync(real); }
+    catch { throw new PreparationRefused('image_paths entry is unreadable.'); }
     const mimeType = sniffLocalImageMimeType(bytes);
     if (!mimeType) {
-      throw new PreparationRefused(`Image "${basename(real)}" is not a supported PNG, JPEG, WebP, or GIF file.`);
+      throw new PreparationRefused('Image is not a supported PNG, JPEG, WebP, or GIF file.');
     }
     attachments.push({
       mimeType,
@@ -221,12 +227,19 @@ export function loadImagePathsAsAttachments(
   return validateLocalAgentImages(attachments);
 }
 
-function parseExplicitReadPaths(raw: unknown, baseDir: string): string[] {
+function parseExplicitReadPaths(raw: unknown, baseDir: string, stateDir?: string): string[] {
   try {
-    return validateExplicitReadPaths(raw, baseDir);
+    return validateExplicitReadPaths(raw, baseDir, stateDir);
   } catch (err) {
     throw new PreparationRefused(err instanceof Error ? err.message : 'Invalid read_paths.');
   }
+}
+
+function checkRequiredBridgePolicy(executor: LocalAgentId | undefined, cfg: LocalAgentsConfig) {
+  const policy = effectiveHostCapabilitiesConfig(cfg.hostCapabilities);
+  if (!policy.enabled) throw new PreparationRefused('Required MCP bridge is disabled in settings.');
+  if (executor === 'opencode' && (!policy.allowWhitelistInReadOnly || !policy.allowedTools.some(isTeamBoardQuery)))
+    throw new PreparationRefused('Required OpenCode MCP bridge has no selected read-only Team queries.');
 }
 
 function checkWriteBoundary(constraints: TaskConstraints | undefined, mode: LocalAgentWritePolicy): void {
@@ -236,6 +249,52 @@ function checkWriteBoundary(constraints: TaskConstraints | undefined, mode: Loca
   if (constraints?.requiresStrictReadOnly && mode !== 'read-only') {
     throw new PreparationRefused('Strict read-only requires a read-only turn.');
   }
+  if (constraints?.requiresWorktree && mode !== 'worktree')
+    throw new PreparationRefused('Task requires an isolated worktree.');
+}
+
+function turnApproval(agent: LocalAgentId | undefined, cfg: LocalAgentsConfig,
+  requested?: DelegatedApprovalPolicy, inherited?: DelegatedApprovalPolicy): DelegatedApprovalPolicy {
+  if (requested !== undefined && (!isDelegatedApprovalPolicy(requested) || agent !== 'agy'))
+    throw new PreparationRefused('approval_policy requires an explicit AGY executor or an existing AGY run.');
+  if (agent && agent !== 'agy') return 'auto';
+  const minimum = inherited === 'file-only' ? 'file-only'
+    : cfg.agyPermissionReview || inherited === 'review' ? 'review' : 'auto';
+  if (requested && DELEGATED_APPROVAL_POLICIES.indexOf(requested) < DELEGATED_APPROVAL_POLICIES.indexOf(minimum))
+    throw new PreparationRefused('Cannot relax the current AGY approval policy.');
+  return requested ?? minimum;
+}
+
+function resumeBoundary(run: LocalAgentRunSnapshot): LocalAgentWritePolicy {
+  const prior = run.evidence?.writeBoundary;
+  if (run.worktree) {
+    if (run.readOnly || (prior && prior !== 'worktree') || (run.cwd && run.cwd !== run.worktree.path))
+      throw new PreparationRefused('Cannot change the original worktree binding.');
+    return 'worktree';
+  }
+  if (prior === 'worktree') throw new PreparationRefused('The original worktree is unavailable.');
+  return run.readOnly === false && prior !== 'read-only' ? 'workspace-write' : 'read-only';
+}
+
+function sameRunBinding(a: LocalAgentRunSnapshot, b: LocalAgentRunSnapshot) {
+  return a.sessionId === b.sessionId && a.agent === b.agent && a.turns === b.turns && a.phase === b.phase &&
+    a.accountId === b.accountId && a.threadId === b.threadId && a.model === b.model && a.cliModel === b.cliModel &&
+    a.effort === b.effort && a.cliEffort === b.cliEffort && a.cwd === b.cwd && a.cwdIdentity === b.cwdIdentity && a.readOnly === b.readOnly &&
+    a.evidence?.writeBoundary === b.evidence?.writeBoundary && a.evidence?.approvalPolicy === b.evidence?.approvalPolicy &&
+    a.worktree?.status === b.worktree?.status && a.worktree?.path === b.worktree?.path &&
+    a.worktree?.repoRoot === b.worktree?.repoRoot && a.worktree?.branch === b.worktree?.branch &&
+    a.worktree?.directoryIdentity === b.worktree?.directoryIdentity;
+}
+
+function directWorkspaceIdentity(cwd: string) {
+  const stat = statSync(cwd, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isDirectory()) throw new PreparationRefused('The local workspace directory is unavailable.');
+  return stat.dev + '/' + stat.ino;
+}
+
+function checkDirectWorkspace(run: LocalAgentRunSnapshot) {
+  if (!run.worktree && run.cwdIdentity && (!run.cwd || directWorkspaceIdentity(run.cwd) !== run.cwdIdentity))
+    throw new PreparationRefused('The original workspace directory was replaced.');
 }
 
 function resolveWorkingDirectory(ctx: Context, agent: Agent | undefined, requestedCwd?: unknown): string {
@@ -299,7 +358,7 @@ export function presentLocalAgentStatusResult(_args: unknown, result: ToolResult
   if (result.isError) return undefined;
   const data = parseToolResultJson(result);
   if (!data) return undefined;
-  const priority = typeof data.priority === 'string' ? data.priority : 'dsh-first';
+  const priority = typeof data.priority === 'string' ? data.priority : DEFAULT_LOCAL_AGENT_PRIORITY;
   const writePolicy = isLocalAgentWritePolicy(data.writePolicy)
     ? data.writePolicy
     : (data.allowWrite === true ? 'workspace-write' : 'read-only');
@@ -432,6 +491,7 @@ export class LocalAgentTools {
   readonly benchmarks: BenchmarkStore | undefined;
   readonly tracker: LocalAgentRunTracker;
   private readonly runner: LocalAgentRunner;
+  private readonly stateDir: string | undefined;
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new AgentToolRegistry();
   private readonly lifetime = new AbortController();
@@ -462,6 +522,7 @@ export class LocalAgentTools {
     this.checkScript = dependencies?.checkScript;
     this.ctx = ctx;
     this.access = access;
+    this.stateDir = dependencies?.stateDir;
     this.benchmarks = dependencies?.stateDir ? new BenchmarkStore(dependencies.stateDir) : undefined;
     const shared = dependencies?.discovery?.adapterRegistry;
     if (shared && dependencies?.adapterRegistry && shared !== dependencies.adapterRegistry) {
@@ -519,6 +580,47 @@ export class LocalAgentTools {
     }
   }
 
+  private checkWorkspace(cwd: string) {
+    if (isCodexAccountPath(cwd, this.stateDir, true))
+      throw new PreparationRefused('Workspace overlaps protected Codex account storage. Choose a separate project directory.');
+  }
+
+  private checkParent(owner: Agent | undefined, boundary: LocalAgentWritePolicy, workspace: string) {
+    this.checkWorkspace(workspace);
+    if (!owner) return;
+    if (!this.access.root(owner) || (owner.session?.id && owner.session.id !== owner.id) ||
+        (this.ctx.agents?.get && this.ctx.agents.get(owner.id) !== owner))
+      throw new PreparationRefused('The owning session changed.');
+    if (this.ctx.get('workingDirectory')?.environment?.(owner.session))
+      throw new PreparationRefused('Local delegation requires a local session workspace.');
+    const policy = (owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session });
+    if (!policy) return; // Hosts without the optional sandbox service retain the local policy.
+    if (policy.sessionId && policy.sessionId !== owner.id)
+      throw new PreparationRefused('The parent policy belongs to another session.');
+    if (boundary === 'read-only' || policy.mode === 'danger-full-access') return;
+    // Managed checkouts live in plugin storage. Authorize their source repository.
+    if (policy.mode !== 'workspace-write' || !policy.workspaceRoot ||
+        !isWithinRoots([workspace], policy.workspaceRoot, policy.additionalWritableRoots))
+      throw new PreparationRefused('Delegated workspace is outside the parent write policy.');
+  }
+
+  private checkExecutor(agent: string, cfg: LocalAgentsConfig, status: LocalAgentStatus | undefined,
+    boundary: LocalAgentWritePolicy, constraints?: TaskConstraints): asserts status is LocalAgentStatus {
+    const adapter = this.adapterRegistry.get(agent);
+    const manifest = this.adapterRegistry.manifest(agent)!;
+    if (!localAgentEnabled(cfg, agent, manifest) || !status?.enabled || !status.available ||
+        (status.signedIn === false && !status.accounts?.some(a => a.signedIn)))
+      throw new PreparationRefused(`Local agent ${agent} is disabled or unavailable.`);
+    if (adapter.requiresExecutable && !status.command)
+      throw new PreparationRefused(`Local agent ${agent} has no executable path.`);
+    const required = { ...constraints, writeMode: boundary };
+    const refusal = executorRefusal(agent, manifest, boundary, required)
+      ?? manifestRefusal(manifest, required, status)
+      ?? (status.manifest && manifestRefusal(status.manifest, required, status));
+    if (refusal) throw new PreparationRefused(refusal);
+    if (constraints?.requiresMcpBridge) checkRequiredBridgePolicy(agent, cfg);
+  }
+
   private agyTerminalOptions(agent: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig, inWorktree: boolean) {
     if (agent !== 'agy') return {};
     return { ...(owner ? { parentAgent: owner } : {}), agyPermissionReview: localCfg.agyPermissionReview === true, agyLiveTerminalPolicy: () => {
@@ -533,22 +635,24 @@ export class LocalAgentTools {
 
   private async runFreshTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined,
     status: LocalAgentStatus, chosen: Parameters<typeof routeSummary>[0], mode: LocalAgentSelectionMode,
-    pinned: boolean, route: { accountId?: string; routeSummary: string }, request: LocalAgentExecutionRequest) {
+    pinned: boolean, route: { accountId?: string; routeSummary: string }, request: TurnRequest) {
     const triedAccounts = new Set<string>();
     const attempts: AgyAttemptTiming[] = [];
     for (;;) {
       request.signal.throwIfAborted();
+      let submitted = false;
       try {
-        return await this.runTurn(runId, worktree, { ...request, ...route }, false, attempts);
+        return await this.runTurn(runId, worktree, { ...request, ...route }, false, attempts, () => { submitted = true; });
       } catch (err) {
-        if (!(err instanceof UnsupportedModelError) || err.stage !== 'account-specific model selection'
-          || request.signal.aborted || request.resumeThreadId || pinned || err.accountId !== route.accountId) throw err;
+        if (!(err instanceof AccountModelUnsupportedError) || err.beforePrompt !== true || submitted ||
+            request.signal.aborted || request.resumeThreadId || request.turnIndex !== 1 || pinned ||
+            !route.accountId || err.accountId !== route.accountId || err.model !== request.cliModel) throw err;
         triedAccounts.add(err.accountId);
         this.discovery.invalidate();
         const model = status.models.find(m => m.id === chosen.model);
         const accounts = status.accounts?.filter(a => !triedAccounts.has(a.accountId));
         if (!model || !accounts?.length) throw err;
-        const next = chooseAccount({ ...status, accounts }, model, status.manifest, undefined, chosen.effort, []);
+        const next = chooseAccount({ ...status, accounts }, model, status.manifest, undefined, chosen.effort, [], !!request.images?.length);
         if (!next?.accountId) throw err;
         Object.assign(chosen, next);
         route.accountId = next.accountId;
@@ -560,8 +664,27 @@ export class LocalAgentTools {
     }
   }
 
-  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: LocalAgentExecutionRequest, coldRecovery = false,
-    attempts: AgyAttemptTiming[] = []) {
+  private recordTurnEvent(runId: string, event: LocalAgentStreamEvent): void {
+    this.driver.noteActivity(runId, {
+      kind: event.kind,
+      summary: event.summary,
+      ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
+    });
+    if (event.threadId || event.usage) {
+      this.tracker.updateMeta(runId, {
+        ...(event.threadId ? { threadId: event.threadId } : {}),
+        ...(event.usage ? { usage: event.usage } : {}),
+      });
+    }
+    if (event.transcript) {
+      this.tracker.upsertTranscript(runId, event.transcript);
+    }
+    this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
+  }
+
+  private async runTurn(runId: string, worktree: LocalAgentWorktreeInfo | undefined, request: TurnRequest, coldRecovery = false,
+    attempts: AgyAttemptTiming[] = [], onSubmission?: () => void) {
+    this.checkWorkspace(request.cwd);
     const approvalPolicy = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
     const evidence: LocalAgentRunEvidence = {
       approvalPolicy, writeBoundary: worktree ? 'worktree' : request.allowWrite ? 'workspace-write' : 'read-only',
@@ -576,19 +699,44 @@ export class LocalAgentTools {
     }
     if (request.agent === 'agy' && worktree) await verifyManagedWorktree(worktree);
     const turn = request.turnIndex ?? 1;
+    // A retry shares both runId and turn with the rejected account.
     let collecting = true;
+    const isCurrent = () => collecting && !request.signal.aborted && this.tracker.isLiveTurn(runId, turn);
+    let control: CodexLiveTurnHandle | undefined;
+    const clearControl = () => {
+      if (control && this.liveControls.get(runId) === control) this.liveControls.delete(runId);
+      control = undefined;
+    };
+    const cancel = () => {
+      clearControl();
+      request.capabilityBridge?.revoke?.();
+    };
+    request.signal.throwIfAborted();
+    request.signal.addEventListener('abort', cancel, { once: true });
     let promptConfirmed = false;
     const timer = request.agent === 'agy' && request.accountId ? createAgyAttemptTimer() : undefined;
     try {
       const ownerSessionId = request.agent === 'opencode' ? this.tracker.get(runId, false)?.sessionId : undefined;
       const execution = await this.runner({ ...request, ...(ownerSessionId && { runId, ownerSessionId }), approvalPolicy, inWorktree: worktree?.status === 'active',
-        ...(timer ? { onAgyPhase: timer.mark } : {}),
+        ...(timer ? { onAgyPhase: phase => {
+          if (phase === 'execution') onSubmission?.();
+          timer.mark(phase);
+        } } : {}),
+        onLiveControl: handle => {
+          if (!isCurrent()) return;
+          if (!handle) return clearControl();
+          onSubmission?.();
+          control = handle;
+          this.liveControls.set(runId, handle);
+        },
         onEvent: event => {
-          if (!collecting || request.signal.aborted || !this.tracker.isLiveTurn(runId, turn)) return;
-          if (turn > 1 && !promptConfirmed && (event.promptAccepted || event.kind === 'message' ||
+          if (!isCurrent()) return;
+          if (event.usage) onSubmission?.();
+          if (!promptConfirmed && (event.promptAccepted || event.kind === 'message' ||
               event.kind === 'thinking' || event.kind === 'tool' || event.agyTerminalRequested)) {
             promptConfirmed = true;
-            this.tracker.confirmTurnPrompt(runId, turn);
+            onSubmission?.();
+            if (turn > 1) this.tracker.confirmTurnPrompt(runId, turn);
           }
           if (request.agent === 'agy' && !request.allowWrite && !worktree && (event.threadId || event.agyTerminalRequested || event.agyCliVersion)) {
             const probe = evidence.agyReadOnlyProbe ??= { observedTerminalRequest: false };
@@ -596,7 +744,7 @@ export class LocalAgentTools {
             if (typeof event.agyCliVersion === 'string' && event.agyCliVersion.length <= 48 &&
                 /^v?\d+(?:\.\d+){1,4}(?:-(?:alpha|beta|rc|dev)(?:[.-]?\d+)?)?$/.test(event.agyCliVersion)) probe.cliVersion = event.agyCliVersion;
           }
-          request.onEvent?.(event);
+          this.recordTurnEvent(runId, event);
         },
       });
       if (execution.threadId) evidence.threadId = execution.threadId;
@@ -606,6 +754,8 @@ export class LocalAgentTools {
       return { ...execution, continuationMode: evidence.continuationMode, evidence };
     } finally {
       collecting = false;
+      request.signal.removeEventListener('abort', cancel);
+      clearControl();
       if (timer) {
         attempts.push(timer.finish());
         evidence.agyAttemptTimings = [...attempts];
@@ -627,6 +777,7 @@ export class LocalAgentTools {
     localCfg: LocalAgentsConfig,
     chosenStatus: LocalAgentStatus | undefined,
     modelId: string,
+    accountId?: string,
     explicitFast?: boolean,
   ): { fastMode?: boolean; modelSupportsFastTier?: boolean } {
     if (agentId === 'opencode' && explicitFast !== undefined) throw new PreparationRefused('OpenCode does not support fast mode.');
@@ -634,13 +785,24 @@ export class LocalAgentTools {
     const fastMode = explicitFast !== undefined ? explicitFast : localCfg.agents.codex.fastMode;
     const catalogHasTiers = Boolean(chosenStatus?.models.some(m => Array.isArray(m.serviceTiers)));
     const matched = chosenStatus ? findModelInAgent(chosenStatus, modelId)?.entry : undefined;
-    const modelSupportsFastTier = catalogHasTiers
-      ? Boolean(matched?.serviceTiers?.includes('priority'))
-      : undefined;
+    const account = chosenStatus?.accounts?.find(a => accountId === undefined ? a.implicit : a.accountId === accountId);
+    const modelSupportsFastTier = account?.modelCapabilities
+      ? account.modelCapabilities[matched?.id ?? modelId]?.fastTier
+      : catalogHasTiers ? Boolean(matched?.serviceTiers?.includes('priority')) : undefined;
     return {
       ...(fastMode !== undefined ? { fastMode } : {}),
       ...(modelSupportsFastTier !== undefined ? { modelSupportsFastTier } : {}),
     };
+  }
+
+  private checkOpenCodeOrigin(owner: Agent | undefined, step: ToolStep | undefined, cfg: LocalAgentsConfig) {
+    if (!owner || !step || step.agent !== owner)
+      throw new PreparationRefused('Dispatch required OpenCode MCP tasks from the owning session’s original tool step.');
+    checkRequiredBridgePolicy('opencode', cfg);
+    const policy = effectiveHostCapabilitiesConfig(cfg.hostCapabilities);
+    if (!step.declarations.some(def => isTeamBoardQuery(def.name) && policy.allowedTools.includes(def.name) &&
+        this.coverage?.ownsTeamQuery?.(owner, def)))
+      throw new PreparationRefused('Required OpenCode MCP bridge has no selected and authorized read-only tools in the original step.');
   }
 
   private async withTurnCapabilityBridge<T>(
@@ -652,30 +814,70 @@ export class LocalAgentTools {
     explicitReadPaths: readonly string[] | undefined,
     fn: (bridge: LocalAgentBridgeBinding | undefined, supplement: string | undefined, additionalReadRoots: readonly string[]) => Promise<T>,
     approvalPolicy?: DelegatedApprovalPolicy,
+    requiresMcpBridge = false,
+    originatingStep?: ToolStep,
+    opened?: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>,
   ): Promise<T> {
-    if (executor === 'opencode' && explicitReadPaths?.length) throw new PreparationRefused('OpenCode does not support additional read paths.');
+    const { bridge, supplement, additionalReadRoots } = opened ?? await this.openTurnBridge(
+      executor, owner, localCfg, cwd, readOnlyRun, explicitReadPaths, approvalPolicy, requiresMcpBridge, originatingStep);
+    try {
+      return await fn(bridge, supplement, additionalReadRoots);
+    } finally {
+      if (!opened) await bridge?.dispose().catch(() => {});
+    }
+  }
+
+  private async openTurnBridge(executor: LocalAgentId, owner: Agent | undefined, localCfg: LocalAgentsConfig,
+    cwd: string, readOnlyRun: boolean, explicitReadPaths?: readonly string[], approvalPolicy?: DelegatedApprovalPolicy,
+    requiresMcpBridge = false, originatingStep?: ToolStep) {
     const manifest = this.adapterRegistry.get(executor).manifest;
+    this.checkWorkspace(cwd);
+    const bridgeKind = hostMcpBridgeKind(executor, manifest);
+    const teamBridge = bridgeKind === 'opencode-team';
+    const refusal = executorInputRefusal(executor, manifest, turnInputRequirements(undefined, explicitReadPaths));
+    if (refusal) throw new PreparationRefused(refusal);
     const readOnlyOps = availableOperations(executor, manifest.workspaceOperations, true, approvalPolicy === 'file-only');
     const shellAccess = readOnlyOps.includes('requiresShell');
     const run = (bridge?: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>>) => {
-      const explicit = sanitizeAdditionalReadRoots(explicitReadPaths, cwd, MAX_EXPLICIT_READ_PATHS);
-      const skillRoots = bridge?.skillReadRoots ?? [];
-      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots], cwd, 80);
+      if (requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
+      const explicit = explicitReadPaths ?? [];
+      const skillRoots = teamBridge ? [] : bridge?.skillReadRoots ?? [];
+      const additionalReadRoots = sanitizeAdditionalReadRoots([...explicit, ...skillRoots], cwd, 80, this.stateDir);
+      // Only discovered skill roots are optional. A requested root must still resolve to the validated path.
+      if (explicit.some((path, i) => path !== additionalReadRoots[i]))
+        throw new PreparationRefused('Additional read paths changed during preflight.');
       const supplement = [
         executor === 'agy' && readOnlyRun
           ? agyReadOnlyGuidance(resolve(cwd), shellAccess, bridge, { explicitPaths: explicit, hasSkillRoots: skillRoots.length > 0 })
           : undefined,
         bridge?.buildCapabilityPromptSupplement(),
       ].filter(Boolean).join('\n');
-      return fn(bridge, supplement || undefined, additionalReadRoots);
+      return { bridge, supplement: supplement || undefined, additionalReadRoots };
     };
+    if (bridgeKind === 'unwired' || bridgeKind === 'none') {
+      if (requiresMcpBridge) throw new PreparationRefused(`${manifest.label} has no compatible host tool bridge.`);
+      return run();
+    }
+    if (teamBridge && !requiresMcpBridge) return run();
     const policy = effectiveHostCapabilitiesConfig(localCfg.hostCapabilities);
-    if (!manifest.supportsMcpBridge.length || !policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
+    let workspaceIdentity: { path: string; dev: bigint; ino: bigint } | undefined;
+    if (teamBridge) {
+      if (!owner || !this.access.root(owner)) throw new PreparationRefused('Required OpenCode MCP bridge needs its owning root session.');
+      this.checkOpenCodeOrigin(owner, originatingStep, localCfg);
+      const wd = this.ctx.get('workingDirectory');
+      const root = wd?.get(owner.session);
+      if (!root || wd?.environment(owner.session)) throw new PreparationRefused('OpenCode needs a local session workspace.');
+      if (isProtectedExternalReadPath(realpathSync.native(root), this.stateDir)) throw new PreparationRefused('OpenCode requires a project workspace outside protected paths.');
+      workspaceIdentity = await authorizeBridgeWorkspace(root, cwd);
+    }
+    if (!policy.enabled || typeof this.ctx.tools?.getAll !== 'function') {
       return await run();
     }
     let bridge: Awaited<ReturnType<typeof startLocalAgentCapabilityBridge>> | undefined;
     try {
       const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
+      const session = owner?.session;
+      const command = localCfg.agents[executor]?.command;
       bridge = await startLocalAgentCapabilityBridge({
         ctx: this.ctx,
         ...(owner ? { agent: owner } : {}),
@@ -683,8 +885,36 @@ export class LocalAgentTools {
         ...(auditedRoot ? { auditedRoot } : {}),
         policy,
         readOnlyRun,
+        ...(workspaceIdentity && { workspaceIdentity }),
+        ...(originatingStep && { originatingStep }),
+        ...(!teamBridge && {
+          lifetime: this.lifetime.signal,
+          livePolicy: () => {
+            const current = effectiveLocalAgentsConfig(this.access.config().localAgents);
+            const liveManifest = this.adapterRegistry.manifest(executor);
+            const root = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
+            if (owner?.session !== session || root?.root !== auditedRoot?.root ||
+                !localAgentEnabled(current, executor, liveManifest) || current.agents[executor]?.command !== command ||
+                hostMcpBridgeKind(executor, liveManifest) !== 'shared') return;
+            this.checkParent(owner, 'read-only', cwd);
+            return effectiveHostCapabilitiesConfig(current.hostCapabilities);
+          },
+        }),
+        ...(teamBridge && { openCodeAuthorized: def => {
+          const current = effectiveLocalAgentsConfig(this.access.config().localAgents);
+          const live = effectiveHostCapabilitiesConfig(current.hostCapabilities);
+          const delegate = owner && this.ctx.tools.get(LOCAL_AGENT_DELEGATE_TOOL, owner);
+          const root = owner && this.coverage?.auditedRoot?.(owner);
+          return auditedRoot?.kind === 'native' && root?.root === auditedRoot.root && !!delegate && originatingStep?.declares(delegate) === true && !this.lifetime.signal.aborted &&
+            localAgentEnabled(current, executor) && !!owner && this.access.root(owner) && live.enabled && live.allowWhitelistInReadOnly &&
+            live.allowedTools.includes(def.name) && this.coverage?.ownsTeamQuery?.(owner, def) === true;
+        } }),
       });
     } catch (err) {
+      if (teamBridge) {
+        if (err instanceof PreparationRefused) throw err;
+        throw new PreparationRefused('Required OpenCode MCP bridge could not verify scoped tools or start its endpoint.');
+      }
       this.ctx.logger?.warn?.(`Could not start per-run DSH capability bridge: ${err instanceof Error ? err.message : String(err)}`);
       return await run();
     }
@@ -693,9 +923,10 @@ export class LocalAgentTools {
       return await run();
     }
     try {
-      return await run(bridge);
-    } finally {
+      return run(bridge);
+    } catch (err) {
       await bridge.dispose().catch(() => {});
+      throw err;
     }
   }
 
@@ -799,99 +1030,108 @@ export class LocalAgentTools {
     });
   }
 
-  private async executeResumedTurn(
-    runId: string,
-    prompt: string,
-    turn: number,
-    runSignal: AbortSignal,
-    options?: LocalAgentResumeOptions,
-  ): Promise<CompletedLocalTurn> {
-    const existing = this.tracker.get(runId, false);
-    if (!existing || !existing.agent) {
-      throw new PreparationRefused(`Cannot resume local agent run "${runId}": missing agent.`);
-    }
-    if (options?.approvalPolicy && existing.agent !== 'agy')
-      throw new PreparationRefused('approval_policy requires the AGY executor.');
-    if (options?.accountId !== undefined && options.accountId !== existing.accountId)
-      throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
+  private matchesAccount(run: LocalAgentRunSnapshot, requested: string | undefined) {
+    return requested === undefined || requested === run.accountId ||
+      (run.accountId === undefined && !!run.agent && requested === this.adapterRegistry.manifest(run.agent)?.implicitAccountId);
+  }
+
+  private async prepareContinuation(run: LocalAgentRunSnapshot, owner: Agent | undefined,
+    options: LocalAgentResumeOptions, signal: AbortSignal, originatingStep?: ToolStep) {
+    const agent = run.agent;
+    if (!agent || !this.adapterRegistry.manifest(agent))
+      throw new PreparationRefused('The original local agent is unavailable.');
+    if (run.sessionId !== owner?.id || (!owner && this.adapterRegistry.get(agent).requiresParent))
+      throw new PreparationRefused('Open the owning session before resuming this run.');
+    if (!this.matchesAccount(run, options.accountId) ||
+        (run.accountId !== undefined && !run.accountId.trim()) ||
+        (run.evidence?.accountId !== undefined && run.evidence.accountId !== run.accountId))
+      throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead.');
     const routing = this.access.config();
+    const fingerprint = routingConfigFingerprint(routing);
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-    if (!localAgentEnabled(localCfg, existing.agent)) {
-      throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
-    }
-    const statuses = await this.discovery.probeAll(localCfg, { signal: runSignal, includeOpenCode: existing.agent === 'opencode' });
-    const chosenStatus = statuses.find(s => s.id === existing.agent);
-    if (!chosenStatus || (this.adapterRegistry.get(chosenStatus.id).requiresExecutable && !chosenStatus.command)) {
-      throw new PreparationRefused(`Local agent ${formatLocalAgentLabel(existing.agent, existing.agentLabel)} has no executable path.`);
-    }
-    const effectiveCwd = existing.worktree?.status === 'active'
-      ? existing.worktree.path
-      : (existing.cwd ?? process.cwd());
-    const effectiveAllowWrite = existing.worktree?.status === 'active'
-      ? true
-      : !existing.readOnly && existing.evidence?.writeBoundary !== 'worktree';
-
-    const writeBoundary = existing.worktree?.status === 'active' ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only';
-    checkWriteBoundary(options?.constraints, writeBoundary);
-    let displayModel = existing.model ?? existing.cliModel ?? '';
-    let displayEffort: string | null = existing.effort ?? null;
-    let cliModel = existing.cliModel ?? existing.model ?? '';
-    let cliEffort = existing.cliEffort ?? (existing.effort ?? undefined);
-
-    if (options?.model || options?.effort) {
-      const targetModelQuery = options.model ?? displayModel;
-      const found = targetModelQuery ? findModelInAgent(chosenStatus, targetModelQuery) : undefined;
-      if (options.model && !found) {
-        throw new PreparationRefused(`Requested model "${options.model}" is not available on ${chosenStatus.label}.`);
+    const boundary = resumeBoundary(run);
+    const approval = turnApproval(agent, localCfg, options.approvalPolicy, run.evidence?.approvalPolicy);
+    const workspace = run.worktree?.repoRoot ?? run.cwd;
+    const model = options.model ?? run.model ?? run.cliModel;
+    if (!run.threadId && !isLocalAgentRunLive(run.phase) && (!model || !workspace))
+      throw new PreparationRefused('Cold recovery requires the original model and workspace. Start a new task or hand off explicitly.');
+    if (!workspace && boundary !== 'read-only')
+      throw new PreparationRefused('The original writable workspace is unavailable.');
+    const cwd = run.worktree?.path ?? workspace ?? resolveWorkingDirectory(this.ctx, owner);
+    const constraints = { ...options.constraints, ...turnInputRequirements(options.images, options.readPaths),
+      requiresResume: !!run.threadId || !!options.constraints?.requiresResume,
+      ...(options.images?.length && { requiresImage: true }) };
+    const checkPolicy = () => {
+      signal.throwIfAborted();
+      if (routingConfigFingerprint(this.access.config()) !== fingerprint)
+        throw new PreparationRefused('Routing policy changed during preflight.');
+      checkDirectWorkspace(run);
+      if (!localAgentEnabled(localCfg, agent, this.adapterRegistry.manifest(agent)))
+        throw new PreparationRefused('Current routing policy does not allow resuming this local agent.');
+      if (boundary === 'workspace-write' && localCfg.writePolicy !== 'workspace-write')
+        throw new PreparationRefused('Current policy no longer allows direct workspace writes.');
+      checkWriteBoundary(constraints, boundary);
+      this.checkParent(owner, boundary, workspace ?? cwd);
+      this.checkRequiredOperations(agent, boundary, approval, constraints);
+      if (constraints.requiresMcpBridge) {
+        checkRequiredBridgePolicy(agent, localCfg);
+        if (agent === 'opencode') this.checkOpenCodeOrigin(owner, originatingStep, localCfg);
       }
-      if (found) {
-        const nextEffort = options.effort
-          ?? found.impliedEffort
-          ?? (displayEffort && found.entry.efforts.includes(displayEffort) ? displayEffort : found.entry.defaultEffort ?? found.entry.efforts[0]);
-        if (options.effort && found.entry.efforts.length > 0 && !found.entry.efforts.includes(options.effort)) {
-          throw new PreparationRefused(`Requested effort "${options.effort}" is not supported by "${found.entry.id}" on ${chosenStatus.label}.`);
-        }
-        const inv = resolveCliModelInvocation(found.entry, nextEffort);
-        displayModel = found.entry.id;
-        displayEffort = nextEffort ?? null;
-        cliModel = inv.cliModel;
-        cliEffort = inv.cliEffort;
+    };
+    const recheck = () => {
+      const current = this.tracker.get(run.runId, false);
+      if (!current || !sameRunBinding(current, run))
+        throw new PreparationRefused('The original turn or workspace changed during preflight.');
+      checkPolicy();
+    };
+    recheck();
+    const statuses = await this.discovery.probeAll(localCfg, { signal, route: { agent }, boundAgent: agent, forceRefresh: true });
+    recheck();
+    const status = statuses.find(s => s.id === agent);
+    this.checkExecutor(agent, localCfg, status, boundary, constraints);
+    // Older native threads may have no catalog metadata. Never choose a new
+    // model or account for them merely because today's routing rule has one.
+    const implicit = status.accounts?.find(a => a.implicit);
+    if (!model && (run.accountId || (status.accounts && !this.adapterRegistry.manifest(agent)?.anonymousWithExplicitKeys &&
+        (!implicit || implicit.signedIn === false || implicit.quotaState === 'exhausted')) || options.effort || constraints.requiresImage))
+      throw new PreparationRefused('The original model is unavailable.');
+    const effort = options.effort ?? (!options.model ? run.effort ?? run.cliEffort : undefined);
+    const selection = model ? selectLocalAgentTarget(localCfg, statuses, {
+      agent, category: run.category, requestedModel: model, writeBoundary: boundary, approvalPolicy: approval,
+      ...(routing.effortProfile && { effortProfile: routing.effortProfile }),
+      ...(run.accountId ? { accountId: run.accountId } : { implicitOnly: true }), ...(effort && { requestedEffort: effort }),
+      ...this.selectionManifests(statuses), constraints,
+      scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: !!constraints.requiresImage, minContextTokens: 0 },
+    }) : undefined;
+    if (selection?.accountId !== run.accountId) throw new PreparationRefused('Cannot change account on resume.');
+    if (run.cliModel && !options.model && !options.effort && selection?.cliModel !== run.cliModel)
+      throw new PreparationRefused('The original model binding changed. Select the model explicitly or hand off.');
+    const displayModel = selection?.model ?? '';
+    const displayEffort = selection?.effort ?? null;
+    const fastOpts = this.resolveCodexFastOptions(agent, localCfg, status, displayModel, selection?.accountId, options.fast);
+    const route = { ...(selection && { routeSummary: selection.explanation.summary }), ...(run.accountId && { accountId: run.accountId }) };
+    const evidence: LocalAgentRunEvidence = { approvalPolicy: approval, writeBoundary: boundary,
+      ...(run.accountId && { accountId: run.accountId }), ...(run.threadId && { threadId: run.threadId }) };
+    const checkExecutor = () => this.checkExecutor(agent, localCfg, status, boundary, constraints);
+    return { agent, owner, cwd, localCfg, status, boundary, approval, evidence, route, displayModel, displayEffort,
+      cliModel: selection?.cliModel ?? '', cliEffort: selection?.cliEffort, fastOpts, checkPolicy,
+      recheck: () => { recheck(); checkExecutor(); } };
+  }
 
-      }
-    }
-
+  private async executeResumedTurn(
+    existing: LocalAgentRunSnapshot, prompt: string, turn: number, runSignal: AbortSignal,
+    options: LocalAgentResumeOptions, plan: Awaited<ReturnType<LocalAgentTools['prepareContinuation']>>,
+    capabilities: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>>, repair: boolean,
+  ): Promise<CompletedLocalTurn> {
+    const { runId } = existing;
+    const { owner, agent, localCfg, status: chosenStatus, displayModel, displayEffort, cliModel, cliEffort,
+      fastOpts, route, approval: resumeApprovalPolicy } = plan;
+    const { bridge, supplement, additionalReadRoots } = capabilities;
+    plan.checkPolicy();
+    const effectiveCwd = existing.worktree?.path ?? plan.cwd;
+    const effectiveAllowWrite = plan.boundary !== 'read-only';
     const cold = !existing.threadId;
-    let resumeAccount = existing.accountId;
-    let summary = existing.routeSummary;
-    if ((cold && !cliModel) || options?.constraints || options?.images?.length || existing.accountId || chosenStatus.accounts || (existing.routeSummary && (options?.model || options?.effort))) {
-      const selection = selectLocalAgentTarget(localCfg, statuses, {
-        ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
-        agent: existing.agent, category: existing.category, ...(displayModel ? { requestedModel: displayModel } : {}),
-        ...(existing.accountId ? { accountId: existing.accountId } : {}),
-        ...(displayEffort ? { requestedEffort: displayEffort } : {}),
-        approvalPolicy: options?.approvalPolicy ?? existing.evidence?.approvalPolicy ?? 'auto',
-        ...this.operationManifests(options?.constraints), writeBoundary,
-        constraints: { ...options?.constraints, requiresResume: Boolean(existing.threadId || options?.constraints?.requiresResume), ...(options?.images?.length ? { requiresImage: true } : {}) },
-        scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: Boolean(options?.images?.length), minContextTokens: 0 },
-      });
-      if (cold && !resumeAccount) resumeAccount = selection.accountId;
-      if (cold && !cliModel) {
-        displayModel = selection.model;
-        displayEffort = selection.effort ?? null;
-        cliModel = selection.cliModel;
-        cliEffort = selection.cliEffort;
-      }
-      if (selection.accountId !== resumeAccount) throw new PreparationRefused('Cannot change account on resume.');
-      summary = selection.explanation.summary;
-    } else if (existing.threadId && chosenStatus.manifest?.supportsNativeResume === false) {
-      throw new PreparationRefused(`${chosenStatus.label} does not support native resume.`);
-    }
-    const route = { ...(summary ? { routeSummary: summary } : {}), ...(resumeAccount ? { accountId: resumeAccount } : {}) };
-    this.tracker.updateMeta(runId, { ...route, model: displayModel, effort: displayEffort, cliModel,
-      ...(cliEffort ? { cliEffort } : {}) });
     if (cold) {
-      const previous = this.tracker.turnResult(runId, turn - 1);
-      prompt = await coldRecoveryPrompt(this.tracker.get(runId, true)!, turn, previous?.error ?? previous?.response, prompt);
       this.tracker.updateMeta(runId, { continuationMode: 'restarted_with_history' });
       this.tracker.upsertTranscript(runId, { kind: 'status', id: `cold-recovery-${turn}`, at: Date.now(),
         title: 'In-place cold recovery on a fresh thread', detail: effectiveCwd });
@@ -902,77 +1142,42 @@ export class LocalAgentTools {
     const boundaryLine = existing.worktree?.status === 'active'
       ? WORKTREE_BOUNDARY
       : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
-    const policyChanged = Boolean(existing.readOnly) === effectiveAllowWrite;
-    const priorCommitted = turn > 1 ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
-    const priorDetail = !priorCommitted ? this.tracker.get(runId, true) : undefined;
-    const priorAnswer = priorCommitted ?? priorDetail?.response ?? priorDetail?.responsePreview;
+    const priorAnswer = !repair && !cold ? this.tracker.turnResult(runId, turn - 1)?.response : undefined;
     const fallbackHistoryContext = priorAnswer
       ? `[Previous Session Context]\nTask: ${existing.description}\nPrior assistant report:\n${truncateRunText(priorAnswer, 8_000)}`
       : undefined;
-    const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
-    const fastOpts = this.resolveCodexFastOptions(existing.agent, localCfg, chosenStatus, displayModel, options?.fast);
-
-    const label = `${formatLocalAgentLabel(existing.agent, existing.agentLabel)} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
+    const label = `${formatLocalAgentLabel(agent, existing.agentLabel)} · ${displayModel}${displayEffort ? ` (${displayEffort})` : ''} (turn ${turn}) running…`;
     this.tracker.setPhase(runId, 'running', label, false);
     this.driver.noteActivity(runId, { kind: 'phase', summary: label });
 
-    const mergedReadPaths = sanitizeAdditionalReadRoots([...(existing.readPaths ?? []), ...(options?.readPaths ?? [])], effectiveCwd, MAX_EXPLICIT_READ_PATHS);
-    if (mergedReadPaths.length && mergedReadPaths.length !== (existing.readPaths?.length ?? 0)) {
-      this.tracker.updateMeta(runId, { readPaths: mergedReadPaths });
-    }
     runSignal.throwIfAborted();
-    const resumeApprovalPolicy = options?.approvalPolicy ?? existing.evidence?.approvalPolicy;
-    const execution = await this.withTurnCapabilityBridge(existing.agent, owner, localCfg, effectiveCwd, !effectiveAllowWrite, mergedReadPaths, async (bridge, supplement, additionalReadRoots) => {
-      if (options?.constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
-      const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
-      const policyUpdateNotice = policyChanged ? (boundaryLine ?? 'Execution policy updated to workspace-write.') : undefined;
-      return await this.runTurn(runId, existing.worktree?.status === 'active' ? existing.worktree : undefined, {
-        ...(resumeApprovalPolicy ? { approvalPolicy: resumeApprovalPolicy } : {}),
-        ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
-        agent: existing.agent!,
-        ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
-        ...route,
-        ...this.agyTerminalOptions(existing.agent!, owner, localCfg, existing.worktree?.status === 'active'),
-        command: chosenStatus.command ?? '',
-        cliModel,
-        ...(cliEffort ? { cliEffort } : {}),
-        prompt: wrappedPrompt,
-        ...(options?.images?.length ? { images: options.images } : {}),
-        ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
-        ...(policyUpdateNotice ? { policyUpdateNotice } : {}),
-        ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
-        cwd: effectiveCwd,
-        allowWrite: effectiveAllowWrite,
-        ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
-        timeoutMs: localCfg.timeoutSeconds * 1000,
-        signal: runSignal,
-        ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
-        turnIndex: turn,
-        ...fastOpts,
-        ...(bridge ? { capabilityBridge: bridge } : {}),
-        onLiveControl: ctrl => {
-          if (ctrl) this.liveControls.set(runId, ctrl);
-          else this.liveControls.delete(runId);
-        },
-        onEvent: event => {
-          this.driver.noteActivity(runId, {
-            kind: event.kind,
-            summary: event.summary,
-            ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-          });
-          if (event.threadId || event.usage) {
-            this.tracker.updateMeta(runId, {
-              ...(event.threadId ? { threadId: event.threadId } : {}),
-              ...(event.usage ? { usage: event.usage } : {}),
-            });
-          }
-          if (event.transcript) {
-            this.tracker.upsertTranscript(runId, event.transcript);
-          }
-          this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-        },
-      }, cold);
-    }, resumeApprovalPolicy);
+    const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
+    const execution = await this.runTurn(runId, existing.worktree, {
+      approvalPolicy: resumeApprovalPolicy,
+      ...(options?.requireTaskReport ? { requireTaskReport: true } : {}),
+      agent,
+      ...(existing.agent === 'opencode' && options?.constraints?.requiresMcpBridge && { requiresMcpBridge: true }),
+      ...(options?.constraints?.requiresImage && { requiresImage: true }),
+      ...(options?.constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
+      ...route,
+      ...this.agyTerminalOptions(agent, owner, localCfg, existing.worktree?.status === 'active'),
+      command: chosenStatus.command ?? '',
+      cliModel,
+      ...(cliEffort ? { cliEffort } : {}),
+      prompt: wrappedPrompt,
+      ...(options?.images?.length ? { images: options.images } : {}),
+      ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
+      ...(fallbackHistoryContext ? { fallbackHistoryContext } : {}),
+      cwd: effectiveCwd,
+      allowWrite: effectiveAllowWrite,
+      ...(additionalReadRoots.length ? { additionalReadRoots } : {}),
+      timeoutMs: localCfg.timeoutSeconds * 1000,
+      signal: runSignal,
+      ...(existing.threadId ? { resumeThreadId: existing.threadId } : {}),
+      turnIndex: turn,
+      ...fastOpts,
+      ...(bridge ? { capabilityBridge: bridge } : {}),
+    }, cold);
 
     if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
       this.tracker.updateMeta(runId, {
@@ -989,7 +1194,7 @@ export class LocalAgentTools {
       ...(execution.fastApplied !== undefined ? { fastApplied: execution.fastApplied } : {}),
       agent: existing.agent,
       ...route,
-      agentLabel: formatLocalAgentLabel(existing.agent, existing.agentLabel),
+      agentLabel: formatLocalAgentLabel(agent, existing.agentLabel),
       model: displayModel,
       effort: displayEffort,
       cliModel,
@@ -1014,9 +1219,9 @@ export class LocalAgentTools {
     };
   }
 
-  private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options?: LocalAgentResumeOptions,
-    launch: { callId?: string; notify?: boolean; foreground?: AbortSignal; evidence?: LocalAgentRunEvidence; queuedItemId?: string; repair?: NonNullable<LocalAgentWorktreeInfo['agentMerge']> } = {}) {
-    const { foreground, evidence, queuedItemId } = launch;
+  private startResumedTurn(runId: string, owner: Agent | undefined, prompt: string, options: LocalAgentResumeOptions = {},
+    launch: { originatingStep?: ToolStep; callId?: string; notify?: boolean; foreground?: AbortSignal; checkRepair?: () => Promise<void>; queuedItemId?: string; repair?: NonNullable<LocalAgentWorktreeInfo['agentMerge']> } = {}) {
+    const { foreground, queuedItemId } = launch;
     // Cleanup and resume must agree on which checkout is active. Release the
     // repository lock as soon as the driver owns the turn, before awaiting it.
     const start = async () => {
@@ -1025,70 +1230,62 @@ export class LocalAgentTools {
       if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Run is currently active' };
       const blocker = resumeBlocker(run);
       if (blocker) return { ok: false as const, status: 400, error: blocker };
-      if (owner ? !this.access.root(owner) : run.sessionId || (run.agent && this.adapterRegistry.get(run.agent).requiresParent))
-        return { ok: false as const, status: 409, error: 'Open the owning session before resuming this run' };
-
       let recreated: LocalAgentWorktreeInfo | undefined;
+      let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
       try {
         this.driver.checkAdmission(owner, runId);
-        foreground?.throwIfAborted();
-        const worktree = run.worktree && (run.worktree.status === 'active' || isEmptyCleanedWorktree(run.worktree));
-        const writable = !run.worktree && !run.readOnly && run.evidence?.writeBoundary !== 'worktree';
-        const boundary = worktree ? 'worktree' : writable ? 'workspace-write' : 'read-only';
-        const approval = options?.approvalPolicy ?? run.evidence?.approvalPolicy;
-        if (run.agent === 'agy') this.checkRequiredOperations(run.agent, boundary, approval, options?.constraints, owner);
-        if (options?.images?.length) {
-          const routing = this.access.config();
-          const cfg = effectiveLocalAgentsConfig(routing.localAgents);
-          const statuses = await this.discovery.probeAll(cfg, { includeOpenCode: run.agent === 'opencode', signal: foreground ?? this.lifetime.signal });
-          if (!run.agent || !run.model) throw new PreparationRefused('Active model is unavailable for image input');
-          selectLocalAgentTarget(cfg, statuses, {
-            ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
-            ...(routing.effortProfile ? { effortProfile: routing.effortProfile } : {}),
-            agent: run.agent, category: run.category, requestedModel: options.model ?? run.model,
-            ...(run.accountId ? { accountId: run.accountId } : {}),
-            ...(run.agent === 'agy' && {
-              ...this.operationManifests(options.constraints),
-              writeBoundary: boundary,
-              ...(approval && { approvalPolicy: approval }),
-            }),
-            constraints: { ...options.constraints, requiresImage: true, requiresResume: Boolean(run.threadId) },
-            scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: true, minContextTokens: 0 },
-          });
-        }
-        if (run.agent && run.agent !== 'agy') this.checkRequiredOperations(run.agent, boundary, approval, options?.constraints);
+        const signal = foreground ? AbortSignal.any([foreground, this.lifetime.signal]) : this.lifetime.signal;
+        const checkQueue = () => {
+          if (queuedItemId && !this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === queuedItemId))
+            throw new PreparationRefused('Queued prompt is no longer available.');
+        };
+        checkQueue();
+        const plan = await this.prepareContinuation(run, owner, options, signal, launch.originatingStep);
         if (run.worktree && isEmptyCleanedWorktree(run.worktree)) {
-          const cfg = effectiveLocalAgentsConfig(this.access.config().localAgents);
-          if (run.agent && !localAgentEnabled(cfg, run.agent))
-            throw new PreparationRefused('Current routing policy does not allow resuming this local agent');
-          checkWriteBoundary(options?.constraints, 'worktree');
-          if (run.agent === 'agy' && owner && this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
-            throw new PreparationRefused('Delegated workspace is outside the parent write policy');
           try {
             recreated = await createLocalAgentWorktree(run.worktree.repoRoot, runId, {
-              ...this.worktreeCreateOptions(cfg), requireNewDirectory: true,
+              ...this.worktreeCreateOptions(plan.localCfg), requireNewDirectory: true,
             });
           } catch (err) {
-            return { ok: false as const, status: 409, error: `Could not recreate the empty worktree: ${err instanceof Error ? err.message : String(err)}` };
+            throw new PreparationRefused(`Could not recreate the empty worktree: ${err instanceof Error ? err.message : String(err)}`);
           }
-          // Admission or ownership can change during Git and project setup.
-          this.driver.checkAdmission(owner, runId);
-          foreground?.throwIfAborted();
         }
+        const worktree = recreated ?? run.worktree;
+        const cwd = worktree?.path ?? plan.cwd;
+        const readPaths = options.readPaths?.length ? parseExplicitReadPaths(options.readPaths, cwd, this.stateDir) : [];
+        if (worktree) await verifyManagedWorktree(worktree);
+        const previous = this.tracker.turnResult(runId, run.turns ?? 1);
+        const executionPrompt = run.threadId ? prompt : await coldRecoveryPrompt({
+          ...this.tracker.get(runId, true)!, ...(worktree && { worktree }),
+        }, (run.turns ?? 1) + 1, previous?.error ?? previous?.response, prompt);
+        plan.recheck();
+        const capabilities = opened = await this.openTurnBridge(plan.agent, owner, plan.localCfg, cwd,
+          plan.boundary === 'read-only', readPaths, plan.approval, options.constraints?.requiresMcpBridge, launch.originatingStep);
+        // Recheck after all asynchronous preparation, before consuming any queued input.
+        plan.recheck();
+        this.driver.checkAdmission(owner, runId);
+        checkQueue();
         if (owner && launch.callId && this.tracker.admittedCall(String(owner.id), launch.callId))
           throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
         const refs = options?.images?.length ? this.tracker.storeImages(runId, options.images) : [];
         const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, run.agent !== 'codex') : undefined;
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
-          ...(launch.repair && { resolution: launch.repair }), requireTaskReport: options?.requireTaskReport || (run.agent === 'agy' && !run.readOnly) });
+          turnMeta: { evidence: plan.evidence, readOnly: plan.boundary === 'read-only',
+            ...(readPaths.length && { readPaths }), ...(plan.route.routeSummary && { routeSummary: plan.route.routeSummary }),
+            ...(plan.displayModel && { model: plan.displayModel, effort: plan.displayEffort, cliModel: plan.cliModel }),
+            ...(plan.cliEffort && { cliEffort: plan.cliEffort }) },
+          ...(launch.repair && { resolution: launch.repair }), requireTaskReport: options.requireTaskReport || (run.agent === 'agy' && plan.boundary !== 'read-only') });
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
-        if (evidence) this.tracker.updateMeta(runId, { evidence });
         const done = this.launchManagedTurn(owner, runId, prepared.turn, launch.notify ?? false,
-          signal => this.executeResumedTurn(runId, prompt, prepared.turn, signal, executionOptions), foreground);
-        return { ok: true as const, ...prepared, done };
+          signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
+            executionOptions, plan, capabilities, !!launch.repair), foreground);
+        const dispose = () => capabilities.bridge?.dispose().catch(() => {});
+        void done.then(dispose, dispose);
+        return { ok: true as const, ...prepared, done, evidence: plan.evidence };
       } catch (err) {
+        await opened?.bridge?.dispose().catch(() => {});
         if (recreated) await discardLocalAgentWorktree(recreated);
         return { ok: false as const, status: 409, error: err instanceof Error ? err.message : String(err) };
       }
@@ -1105,7 +1302,7 @@ export class LocalAgentTools {
   ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }> {
     const existing = this.tracker.get(runId, false);
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
-    if (options?.accountId !== undefined && options.accountId !== existing.accountId)
+    if (!this.matchesAccount(existing, options?.accountId))
       return { ok: false, status: 409, error: 'Cannot switch account on an in-place resume; use handoff instead' };
     const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
     const started = await this.startResumedTurn(runId, owner, prompt, options, queuedItemId ? { queuedItemId } : {});
@@ -1158,16 +1355,21 @@ export class LocalAgentTools {
       return { ok: true, runId, turn: started.turn };
     }
 
-    const promptText = req.prompt?.trim() ?? '';
+    const queued = req.itemId ? existing.queuedPrompts?.find(item => item.id === req.itemId) : undefined;
+    if (req.itemId && !queued) return { ok: false, status: 404, error: 'Queued prompt not found' };
+    if (queued?.images?.length && req.images?.length)
+      return { ok: false, status: 400, error: 'Cannot replace images on a queued prompt.' };
+    const promptText = req.prompt?.trim() ?? queued?.prompt ?? '';
     let images: LocalAgentImageAttachment[];
     try {
-      const queued = req.itemId ? existing.queuedPrompts?.find(item => item.id === req.itemId) : undefined;
       images = queued?.images?.length ? this.tracker.resolveImages(runId, queued.images) : validateLocalAgentImages(req.images ?? []);
     } catch { return { ok: false, status: 400, error: 'Invalid images' }; }
     if (!promptText && !images.length) return { ok: false, status: 400, error: 'Prompt is required' };
     let imageOpt: { images?: LocalAgentImageAttachment[] } = images.length ? { images } : {};
-    const modelOpt = req.model ? { model: req.model } : {};
-    const effortOpt = req.effort ? { effort: req.effort } : {};
+    const model = req.model ?? queued?.model;
+    const effort = req.effort ?? queued?.effort;
+    const modelOpt = model ? { model } : {};
+    const effortOpt = effort ? { effort } : {};
 
     if (req.action === 'enqueue') {
       if (!isLocalAgentRunLive(existing.phase) && !existing.queuePaused && canResumeLocalAgentRun(existing)) {
@@ -1193,62 +1395,52 @@ export class LocalAgentTools {
     if (images.some(image => image.id)) pins.push(this.tracker.pinImages(runId, images));
     let transferred = false;
     try {
-    const observedTurn = existing.turns;
-    if (images.length) {
-      try {
-        const routing = this.access.config();
-        const cfg = effectiveLocalAgentsConfig(routing.localAgents);
-        const statuses = await this.discovery.probeAll(cfg, { includeOpenCode: existing.agent === 'opencode', signal: this.lifetime.signal });
-        if (!existing.agent || !existing.model) throw new Error('Active model is unavailable');
-        selectLocalAgentTarget(cfg, statuses, {
-          ...(routing.scenarioRoutes ? { scenarioRoutes: routing.scenarioRoutes } : {}),
-          ...(routing.effortProfile ? { effortProfile: routing.effortProfile } : {}),
-          agent: existing.agent, category: existing.category, requestedModel: req.model ?? existing.model,
-          ...(existing.accountId ? { accountId: existing.accountId } : {}),
-          constraints: { requiresImage: true },
-          scenario: { workload: 'repository-code', depth: 'routine', focus: 'none', image: true, minContextTokens: 0 },
-        });
-        const current = this.tracker.get(runId, false);
-        if (!current || !isLocalAgentRunLive(current.phase) || current.turns !== observedTurn) return { ok: false, status: 409, error: 'Active turn changed' };
-      } catch { return { ok: false, status: 400, error: 'Active model or account does not support images' }; }
-    }
-    if (!req.model && !req.effort) {
-      const liveControl = this.liveControls.get(runId);
-      const refs = images.length ? this.tracker.storeImages(runId, images) : [];
-      if (refs.length) pins.push(this.tracker.pinImages(runId, refs));
-      if (refs.length) imageOpt = { images: refs };
-      const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
-      if (liveControl && await liveControl.steer(promptText, executionImages)) {
-        const now = Date.now();
-        this.tracker.upsertTranscript(runId, {
-          id: `steer-${now}`,
-          kind: 'user',
-          at: now,
-          text: promptText,
-          ...(refs.length ? { images: refs } : {}),
-          ...(observedTurn ? { turn: observedTurn } : {}),
-        });
-        if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
-        this.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
-        return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
+      const observedTurn = existing.turns;
+      const owner = existing.sessionId ? this.ctx.agents?.get?.(SessionId(existing.sessionId)) : undefined;
+      const plan = await this.prepareContinuation(existing, owner, { ...modelOpt, ...effortOpt, ...imageOpt }, this.lifetime.signal);
+      if (existing.worktree) await verifyManagedWorktree(existing.worktree);
+      plan.recheck();
+      if (req.itemId && !this.tracker.get(runId, false)?.queuedPrompts?.some(item => item.id === req.itemId))
+        return { ok: false, status: 409, error: 'Queued prompt changed' };
+      if (!model && !effort) {
+        const liveControl = this.liveControls.get(runId);
+        const refs = images.length ? this.tracker.storeImages(runId, images) : [];
+        if (refs.length) pins.push(this.tracker.pinImages(runId, refs));
+        if (refs.length) imageOpt = { images: refs };
+        const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, existing.agent !== 'codex') : [];
+        if (liveControl && await liveControl.steer(promptText, executionImages)) {
+          const now = Date.now();
+          this.tracker.upsertTranscript(runId, {
+            id: `steer-${now}`,
+            kind: 'user',
+            at: now,
+            text: promptText,
+            ...(refs.length ? { images: refs } : {}),
+            ...(observedTurn ? { turn: observedTurn } : {}),
+          });
+          if (req.itemId) this.tracker.removeQueuedPrompt(runId, req.itemId);
+          this.tracker.appendEvent(runId, 'phase', 'Steered active session in-place', truncateRunText(promptText, 140));
+          return { ok: true, runId, steered: true, ...(observedTurn ? { turn: observedTurn } : {}) };
+        }
+        const afterSteer = this.tracker.get(runId, false);
+        if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
+        if (!isLocalAgentRunLive(afterSteer.phase)) {
+          const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
+          if (!started.ok) return started;
+          return { ok: true, runId, steered: true, turn: started.turn };
+        }
       }
-      const afterSteer = this.tracker.get(runId, false);
-      if (!afterSteer) return { ok: false, status: 404, error: 'Run not found' };
-      if (!isLocalAgentRunLive(afterSteer.phase)) {
-        const started = await this.resumeRunFromUi(runId, promptText, { ...modelOpt, ...effortOpt, ...imageOpt }, req.itemId);
-        if (!started.ok) return started;
-        return { ok: true, runId, steered: true, turn: started.turn };
+      const releaseImages = () => { for (const release of pins) release(); };
+      this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(req.itemId ? { itemId: req.itemId } : {}), releaseImages });
+      transferred = true;
+      if (this.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
+        this.pendingSteers.delete(runId);
+        transferred = false;
+        return { ok: false, status: 409, error: 'Could not stop the active turn' };
       }
-    }
-    const releaseImages = () => { for (const release of pins) release(); };
-    this.pendingSteers.set(runId, { prompt: promptText, ...modelOpt, ...effortOpt, ...imageOpt, ...(req.itemId ? { itemId: req.itemId } : {}), releaseImages });
-    transferred = true;
-    if (this.tracker.cancel(runId, 'Steered by user', observedTurn) !== 'requested') {
-      this.pendingSteers.delete(runId);
-      transferred = false;
-      return { ok: false, status: 409, error: 'Could not stop the active turn' };
-    }
-    return { ok: true, runId, steered: true };
+      return { ok: true, runId, steered: true };
+    } catch (error) {
+      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
     } finally { if (!transferred) for (const release of pins) release(); this.steeringRuns.delete(runId); }
   }
 
@@ -1269,20 +1461,21 @@ export class LocalAgentTools {
     const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
     if (req.approvalPolicy && req.approvalPolicy !== 'auto' && req.targetAgent !== 'agy')
       return { ok: false, status: 400, error: 'This approval policy requires AGY.' };
-    if (!localAgentEnabled(localCfg, req.targetAgent)) {
+    if (!localAgentEnabled(localCfg, req.targetAgent, this.adapterRegistry.manifest(req.targetAgent))) {
       return { ok: false, status: 409, error: `${formatLocalAgentLabel(req.targetAgent)} is disabled in settings` };
     }
     const fingerprint = routingConfigFingerprint(routing);
-    const statuses = await this.discovery.probeAll(localCfg, { includeOpenCode: req.targetAgent === 'opencode', signal: this.lifetime.signal });
-    return this.withWorktreeWrite(sourceRunId, async () => {
-      try {
+    try {
+      const statuses = await this.discovery.probeAll(localCfg, { route: { agent: req.targetAgent }, signal: this.lifetime.signal,
+        boundAgent: req.targetAgent, forceRefresh: true });
+      return await this.withWorktreeWrite(sourceRunId, async () => {
         const current = this.tracker.get(sourceRunId, false);
         if (req.shareWorktree && current?.worktree?.status === 'active') await verifyManagedWorktree(current.worktree);
         return this.commitHandoff(source, owner, req, statuses, fingerprint);
-      } catch (error) {
-        return { ok: false as const, status: 409, error: error instanceof Error ? error.message : String(error) };
-      }
-    });
+      });
+    } catch (error) {
+      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   private commitHandoff(observed: LocalAgentRunSnapshot, owner: Agent | undefined, req: LocalAgentHandoffRequest,
@@ -1395,7 +1588,7 @@ export class LocalAgentTools {
       ? WORKTREE_BOUNDARY
       : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
     const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${handoffPrompt}` : handoffPrompt;
-    const fastOpts = this.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel);
+    const fastOpts = this.resolveCodexFastOptions(req.targetAgent, localCfg, targetStatus, chosenModel, selection.accountId);
 
     const targetCommand = targetStatus.command ?? '';
     void this.launchManagedTurn(owner, newRunId, 1, false, async (runSignal) => {
@@ -1428,27 +1621,6 @@ export class LocalAgentTools {
           turnIndex: 1,
           ...fastOpts,
           ...(bridge ? { capabilityBridge: bridge } : {}),
-          onLiveControl: ctrl => {
-            if (ctrl) this.liveControls.set(newRunId, ctrl);
-            else this.liveControls.delete(newRunId);
-          },
-          onEvent: event => {
-            this.driver.noteActivity(newRunId, {
-              kind: event.kind,
-              summary: event.summary,
-              ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-            });
-            if (event.threadId || event.usage) {
-              this.tracker.updateMeta(newRunId, {
-                ...(event.threadId ? { threadId: event.threadId } : {}),
-                ...(event.usage ? { usage: event.usage } : {}),
-              });
-            }
-            if (event.transcript) {
-              this.tracker.upsertTranscript(newRunId, event.transcript);
-            }
-            this.tracker.appendEvent(newRunId, event.kind, event.summary, event.detail);
-          },
         });
       }, approvalPolicy);
       if (execution.continuationMode || execution.fastApplied !== undefined) {
@@ -1485,13 +1657,12 @@ export class LocalAgentTools {
     return { ok: true, runId: newRunId, turn: 1 };
   }
 
-  private operationManifests(constraints?: TaskConstraints) {
-    if (!requiredOperations(constraints).length) return {};
-    return { manifests: Object.fromEntries(this.adapterRegistry.ids().map(id => [id, this.adapterRegistry.get(id).manifest])) };
+  private selectionManifests(statuses: readonly LocalAgentStatus[]) {
+    return { manifests: Object.fromEntries(statuses.map(({id}) => [id, this.adapterRegistry.manifest(id)!])) };
   }
 
   private checkRequiredOperations(agent: LocalAgentId, boundary: LocalAgentWritePolicy, approval: DelegatedApprovalPolicy | undefined,
-    constraints: TaskConstraints | undefined, owner?: Agent) {
+    constraints: TaskConstraints | undefined) {
     const hasOperations = requiredOperations(constraints).length > 0;
     const explicitCapability = constraints?.requiresStrictReadOnly || constraints?.requiresResume ||
       constraints?.requiresMcpBridge || constraints?.requiresWorktree || constraints?.writeMode === 'worktree';
@@ -1501,14 +1672,11 @@ export class LocalAgentTools {
     if (missing) throw new PreparationRefused(missing);
     if (agent !== 'agy') return;
     checkWriteBoundary(constraints, boundary);
-    if (constraints?.requiresWorktree && boundary !== 'worktree') throw new PreparationRefused('Task requires an isolated worktree.');
     const capability = missingManifestCapability(manifest, { ...constraints, writeMode: boundary });
     if (capability) throw new PreparationRefused(`AGY cannot provide ${capability} for this turn.`);
-    if (boundary !== 'read-only' && owner && this.ctx.get('sandboxPolicy')?.resolve({ session: owner.session }).mode === 'read-only')
-      throw new PreparationRefused('Delegated workspace is outside the parent write policy');
   }
 
-  private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }, owner?: Agent) {
+  private prepareRoute(args: LocalAgentPreviewRequest & { constraints?: TaskConstraints }) {
     const routing = this.access.config();
     const registry = resolveActiveRegistry(routing);
     const cat = registry.byId.get(args.category ?? (registry.byId.has('deep') ? 'deep' : registry.entries[0]?.id ?? ''));
@@ -1520,8 +1688,8 @@ export class LocalAgentTools {
     const requestedAgent = args.agent ?? (agyOnly ? 'agy' : undefined);
     if (requestedAgent !== undefined && !this.adapterRegistry.ids().includes(requestedAgent))
       throw new PreparationRefused('Unknown adapter: ' + requestedAgent);
-    if (requestedAgent === 'opencode' && !localAgentEnabled(localCfg, requestedAgent))
-      throw new PreparationRefused('OpenCode is disabled in local agent settings.');
+    if (requestedAgent && !localAgentEnabled(localCfg, requestedAgent, this.adapterRegistry.manifest(requestedAgent)))
+      throw new PreparationRefused(`${this.adapterRegistry.get(requestedAgent).manifest.label} is disabled in local agent settings.`);
     const requestedModel = args.model?.trim();
     const requestedEffort = args.effort?.trim();
     const accountId = args.accountId;
@@ -1541,14 +1709,15 @@ export class LocalAgentTools {
       ...(args.requiresWorktree ? { requiresWorktree: true } : {}),
       ...(args.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
       ...(args.requiresResume ? { requiresResume: true } : {}),
-      ...(args.requiresImage ? { requiresImage: true } : {}),
+      ...(args.requiresImageAttachment && { requiresImageAttachment: true }),
+      ...(args.requiresAdditionalReadRoots && { requiresAdditionalReadRoots: true }),
+      ...((args.requiresImage || args.requiresImageAttachment) && { requiresImage: true }),
       ...(args.requiresMcpBridge ? { requiresMcpBridge: true } : {}),
     };
     checkWriteBoundary(constraints, writeBoundary);
-    if (requestedAgent === 'agy') this.checkRequiredOperations('agy', writeBoundary, approvalPolicy, constraints, owner);
-    if (constraints.requiresMcpBridge && !effectiveHostCapabilitiesConfig(localCfg.hostCapabilities).enabled)
-      throw new PreparationRefused('Required MCP bridge is disabled in settings.');
-    const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none', image: Boolean(args.requiresImage || args.constraints?.requiresImage) });
+    if (requestedAgent === 'agy') this.checkRequiredOperations('agy', writeBoundary, approvalPolicy, constraints);
+    if (constraints.requiresMcpBridge) checkRequiredBridgePolicy(requestedAgent, localCfg);
+    const scenario = scenarioSchema.parse({ workload: args.workload ?? 'repository-code', depth: args.depth ?? 'routine', focus: args.focus ?? 'none', image: !!constraints.requiresImage });
     const fingerprint = routingConfigFingerprint(routing);
     const assertPolicy = () => {
       if (routingConfigFingerprint(this.access.config()) !== fingerprint) {
@@ -1556,17 +1725,19 @@ export class LocalAgentTools {
       }
     };
     const prepare = async (runSignal: AbortSignal) => {
-      const includeOpenCode = requestsOpenCode(requestedAgent, scenarioRule(routing.scenarioRoutes, cat.id), requestedModel);
-      const statuses = await this.discovery.probeAll(localCfg, { includeOpenCode, signal: runSignal, forceRefresh: args.refresh === true,
+      const route = { agent: requestedAgent, rule: scenarioRule(routing.scenarioRoutes, cat.id), model: requestedModel };
+      const statuses = await this.discovery.probeAll(localCfg, { route, signal: runSignal,
+        forceRefresh: args.refresh === true || constraints.requiresMcpBridge === true,
         ...(localCfg.priority === 'local-first' ? { dispatch: requestedAgent ?? 'auto' as const } : {}) });
       runSignal.throwIfAborted();
       assertPolicy();
       if (localCfg.priority === 'local-first') {
-        const eligible = statuses.filter(s => s.enabled && (s.id !== 'opencode' || includeOpenCode) && (!requestedAgent || s.id === requestedAgent));
+        const eligible = statuses.filter(s => s.enabled && (!requestedAgent || s.id === requestedAgent));
         if (!eligible.some(s => s.available && s.models.length)) {
           const known = eligible.every(s => !!s.unavailableReason);
           const details = eligible.map(s => `${s.id}: ${s.unavailableReason ?? 'probe inconclusive'}`).join('; ') || 'disabled in settings';
-          const canFallback = known && !requiredOperations(constraints).length && !requestedAgent && !requestedModel && !requestedEffort && accountId === undefined;
+          const canFallback = known && !requiredOperations(constraints).length && !constraints.requiresImageAttachment &&
+            !constraints.requiresAdditionalReadRoots && !requestedAgent && !requestedModel && !requestedEffort && accountId === undefined;
           const Refusal = known ? LocalCandidatesUnavailable : PreparationRefused;
           throw new Refusal(`No CLI task started. ${known ? 'Local unavailable' : 'Local readiness unconfirmed'} (${details}). ${canFallback ? 'Report the reason before using the configured DSH fallback.' : 'Do not switch channels.'}`);
         }
@@ -1577,7 +1748,7 @@ export class LocalAgentTools {
       const selection = selectLocalAgentTarget(localCfg, statuses, {
         ...(evidence && {benchmarks:[...evidence.terminal.rows,...evidence.frontier.rows]}),
         ...(routing.scenarioRoutes && {scenarioRoutes:routing.scenarioRoutes}), ...(routing.effortProfile && {effortProfile:routing.effortProfile}),
-        ...this.operationManifests(constraints), approvalPolicy, writeBoundary,
+        ...this.selectionManifests(statuses), approvalPolicy, writeBoundary,
         constraints: requestedWorktree ? { ...constraints, writeMode: 'worktree' } : constraints,
         ...(accountId !== undefined ? { accountId } : {}),
         ...(requestedAgent ? { agent: requestedAgent } : {}),
@@ -1587,10 +1758,27 @@ export class LocalAgentTools {
         ...(requestedModel ? { requestedModel } : {}),
         ...(requestedEffort ? { requestedEffort } : {}),
       });
-      return { statuses, selection };
+      if (accountId && !requestedAgent) {
+        // Explicit-only executors were deliberately not probed on this route.
+        // Check their non-secret inventory without activating them.
+        for (const id of this.adapterRegistry.ids()) {
+          const adapter = this.adapterRegistry.get(id);
+          if (statuses.some(s => s.id === id) || !localAgentEnabled(localCfg, id, adapter.manifest)) continue;
+          const cached = this.discovery.freshProbe(localCfg, id);
+          if ((cached && (!requestedModel || findModelInAgent(cached, requestedModel)) &&
+              cached.accounts?.some(a => a.accountId === accountId)) || await adapter.hasRoutingAccount?.(accountId, requestedModel))
+            throw new PreparationRefused('Account ID matches multiple local agents. Specify agent explicitly.');
+        }
+        runSignal.throwIfAborted();
+        assertPolicy();
+      }
+      const chosenStatus = statuses.find(status => status.id === selection.agent);
+      this.checkExecutor(selection.agent, localCfg, chosenStatus, writeBoundary, constraints);
+      this.checkRequiredOperations(selection.agent, writeBoundary, approvalPolicy, constraints);
+      return { chosenStatus, selection };
     };
-    return { routing, cat, localCfg, approvalPolicy, requestedWorktree, initialAllowWrite, autoWorktree,
-      requestedAgent, requestedModel, requestedEffort, accountId, scenario, constraints, prepare, assertPolicy, writeBoundary };
+    return { cat, localCfg, approvalPolicy, requestedWorktree, initialAllowWrite, autoWorktree,
+      constraints, prepare, assertPolicy, writeBoundary };
   }
 
   async previewRoute(args: LocalAgentPreviewRequest, signal = this.lifetime.signal) {
@@ -1610,6 +1798,8 @@ export class LocalAgentTools {
   }
 
   async startRunFromUi(req: LocalAgentStartRequest) {
+    if (req.agent === 'opencode' && req.requiresMcpBridge)
+      return { ok: false as const, status: 409, error: 'Dispatch required OpenCode MCP tasks from the owning session’s original tool step.' };
     const roots = this.ctx.agents?.list?.().filter(agent => this.access.root(agent)) ?? [];
     const chooseOwner = (error: string) => ({ ok: false as const, status: 409, error, sessionIds: roots.map(agent => String(agent.id)) });
     const source = req.sourceRunId ? this.tracker.get(req.sourceRunId, false) : undefined;
@@ -1636,24 +1826,29 @@ export class LocalAgentTools {
   }
 
   private async startPreparedTurn(args: LocalAgentStartRequest & { constraints?: TaskConstraints; fast?: boolean },
-    caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal) {
-    const { cat, routing, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, requestedAgent, requestedModel,
-      requestedEffort, accountId, approvalPolicy, scenario, constraints, prepare, assertPolicy } = this.prepareRoute(args.images?.length ? { ...args, requiresImage: true } : args, caller);
+    caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal, originatingStep?: ToolStep) {
+    const { cat, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, writeBoundary, approvalPolicy, constraints, prepare, assertPolicy } =
+      this.prepareRoute({ ...args, ...turnInputRequirements(args.images, args.readPaths) });
     const prompt = args.prompt;
     const images = validateLocalAgentImages(args.images ?? []);
     const description = args.description ?? (prompt.trim().slice(0, 200) || 'Image');
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
     const baseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd?.trim() || '.');
-    const explicitReadPaths = args.readPaths?.length ? parseExplicitReadPaths(args.readPaths, baseCwd) : [];
-    const prepared = callId && !requiredOperations(constraints).length ? undefined : await prepare(signal);
+    const explicitReadPaths = args.readPaths?.length ? parseExplicitReadPaths(args.readPaths, baseCwd, this.stateDir) : [];
+    this.checkParent(caller, writeBoundary, baseCwd);
+    const { selection, chosenStatus } = await prepare(signal);
+    const { agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort } = selection;
+    const chosen = selection.explanation.chosen;
+    const fastOpts = this.resolveCodexFastOptions(finalAgent, localCfg, chosenStatus, finalModel, selection.accountId, explicitFast);
     if (args.sourceRunId) {
       const current = this.tracker.get(args.sourceRunId, false);
       if (!current || current.sessionId !== caller?.id)
         throw new PreparationRefused('Selected task changed during preflight');
     }
-    if (!caller && prepared) {
-      const { selection } = prepared;
+    if (finalAgent === 'opencode' && constraints.requiresMcpBridge)
+      this.checkOpenCodeOrigin(caller, originatingStep, localCfg);
+    if (!caller) {
       const parentRequired = this.adapterRegistry.get(selection.agent).requiresParent ||
         (selection.agent === 'agy' && requiredOperations(constraints).length > 0);
       if (parentRequired && !this.ctx.agents?.create)
@@ -1666,38 +1861,52 @@ export class LocalAgentTools {
     }
     const categoryPrompt = buildCategoryPrompt(cat, prompt);
 
-    this.driver.checkAdmission(caller);
-    const runId = this.tracker.start({
-      ...(caller ? { sessionId: String(caller.id) } : {}),
-      ...(callId ? { callId } : {}),
-      ...(args.requireTaskReport ? { requireTaskReport: true } : {}),
-      background: runInBackground,
-      category: cat.id,
-      description,
-      prompt,
-      ...(images.length ? { images } : {}),
-      readOnly: requestedWorktree || !initialAllowWrite,
-      ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
-      cwd: baseCwd,
-      ...(requestedAgent ? { agent: requestedAgent, agentLabel: formatLocalAgentLabel(requestedAgent) } : {}),
-      ...(requestedModel ? { model: requestedModel } : {}),
-      ...(requestedEffort ? { effort: requestedEffort } : {}),
-    });
+    // A required direct bridge must be usable before reserving a turn or saving images.
+    const opened = constraints.requiresMcpBridge && !requestedWorktree
+      ? await this.openTurnBridge(finalAgent, caller, localCfg, baseCwd, !initialAllowWrite,
+        explicitReadPaths, approvalPolicy, true, originatingStep) : undefined;
+    const dispose = () => opened?.bridge?.dispose().catch(() => {});
+    let runId: string;
+    try {
+      signal.throwIfAborted();
+      assertPolicy();
+      this.checkParent(caller, writeBoundary, baseCwd);
+      this.checkExecutor(finalAgent, localCfg, chosenStatus, writeBoundary, constraints);
+      this.driver.checkAdmission(caller);
+      if (caller && callId && this.tracker.admittedCall(String(caller.id), callId))
+        throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
+      runId = this.tracker.start({
+        ...(caller ? { sessionId: String(caller.id) } : {}),
+        ...(callId ? { callId } : {}),
+        requireTaskReport: args.requireTaskReport === true || (finalAgent === 'agy' && initialAllowWrite),
+        background: runInBackground,
+        category: cat.id,
+        description,
+        prompt,
+        ...(images.length ? { images } : {}),
+        readOnly: requestedWorktree || !initialAllowWrite,
+        ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
+        cwd: baseCwd,
+        cwdIdentity: directWorkspaceIdentity(baseCwd),
+        agent: finalAgent, agentLabel: chosen.label, model: finalModel, effort: finalEffort ?? null,
+        cliModel: finalCliModel, ...(finalCliEffort && { cliEffort: finalCliEffort }),
+        ...(chosen.accountId && { accountId: chosen.accountId }),
+      });
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
     const startItem = this.tracker.get(runId, true)?.transcript?.find(entry => entry.kind === 'user' && entry.turn === 1);
     const startImages = startItem?.kind === 'user' ? startItem.images ?? [] : [];
 
-    this.tracker.updateMeta(runId, { evidence: { approvalPolicy,
-      writeBoundary: requestedWorktree ? 'worktree' : initialAllowWrite ? 'workspace-write' : 'read-only',
-      ...(accountId ? { accountId } : {}) } });
+    this.tracker.updateMeta(runId, { evidence: { approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
+      writeBoundary, ...(chosen.accountId && { accountId: chosen.accountId }) } });
 
     // Both modes use the same runner and tracker; neither registers a native job.
     const executePipeline = async (runSignal: AbortSignal): Promise<CompletedLocalTurn> => {
-      // 1) Zero-side-effect preflight: probe & select target BEFORE creating any Git worktree branch.
       runSignal.throwIfAborted();
-      const { statuses, selection } = prepared ?? await prepare(runSignal);
       assertPolicy();
-      const chosen = selection.explanation.chosen;
-      const {agent: finalAgent, model: finalModel, effort: finalEffort, cliModel: finalCliModel, cliEffort: finalCliEffort} = selection;
+      this.checkParent(caller, writeBoundary, baseCwd);
       const executionImages = startImages.length
         ? finalAgent === 'codex' ? this.tracker.resolveImages(runId, startImages, false)
           : startImages.map((image, index) => ({ ...image, dataBase64: images[index]!.dataBase64! }))
@@ -1707,34 +1916,8 @@ export class LocalAgentTools {
           title:selection.explanation.summary,detail:selection.explanation.excluded.map(e => e.detail).join(' ')});
       }
       const route = {routeSummary: selection.explanation.summary, ...(chosen.accountId && {accountId: chosen.accountId})};
-      this.tracker.updateMeta(runId, {
-        agent: finalAgent,
-        requireTaskReport: args.requireTaskReport === true || (finalAgent === 'agy' && initialAllowWrite),
-        ...route,
-        agentLabel: chosen.label,
-        model: finalModel,
-        effort: finalEffort ?? null,
-        cliModel: finalCliModel,
-        ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
-        selectionMode: selection.selectionMode,
-      });
+      this.tracker.updateMeta(runId, { ...route, selectionMode: selection.selectionMode });
 
-      const chosenStatus = statuses.find(s => s.id === finalAgent);
-      if (!chosenStatus || (this.adapterRegistry.get(chosenStatus.id).requiresExecutable && !chosenStatus.command)) {
-        throw new PreparationRefused(`Resolved local agent ${chosen.label} has no executable path.`);
-      }
-
-      if (this.adapterRegistry.get(finalAgent).requiresParent && !caller)
-        throw new PreparationRefused('Open a local root session for this delegation.');
-      if (finalAgent === 'agy' && requestedWorktree && chosenStatus.manifest?.supportsWorktreeConfinement === false)
-        throw new PreparationRefused('AGY requires a confined account for worktree delegation.');
-      if (finalAgent === 'agy' && caller && initialAllowWrite &&
-          this.ctx.get('sandboxPolicy')?.resolve({ session: caller.session }).mode === 'read-only')
-        throw new PreparationRefused('Delegated workspace is outside the parent write policy');
-
-      assertPolicy();
-      runSignal.throwIfAborted();
-      // 2) Create isolated Git worktree ONLY after preflight succeeds.
       let effectiveCwd = baseCwd;
       let useWorktree = requestedWorktree;
       let effectiveAllowWrite = initialAllowWrite;
@@ -1798,7 +1981,6 @@ export class LocalAgentTools {
         ? WORKTREE_BOUNDARY
         : (effectiveAllowWrite ? undefined : READ_ONLY_BOUNDARY);
       const fullPrompt = boundaryLine ? `${boundaryLine}\n\n${categoryPrompt}` : categoryPrompt;
-      const fastOpts = this.resolveCodexFastOptions(finalAgent, localCfg, chosenStatus, finalModel, explicitFast);
 
       const runningLabel = `${chosen.label} · ${finalModel}${finalEffort ? ` (${finalEffort})` : ''} running…`;
       this.tracker.setPhase(runId, 'running', runningLabel);
@@ -1806,12 +1988,17 @@ export class LocalAgentTools {
 
       runSignal.throwIfAborted();
       const execution = await this.withTurnCapabilityBridge(finalAgent, caller, localCfg, effectiveCwd, !effectiveAllowWrite, explicitReadPaths, async (bridge, supplement, additionalReadRoots) => {
-        if (constraints?.requiresMcpBridge && !bridge) throw new PreparationRefused('Required MCP bridge is unavailable.');
+        assertPolicy();
+        const effectiveBoundary = useWorktree ? 'worktree' : effectiveAllowWrite ? 'workspace-write' : 'read-only';
+        this.checkParent(caller, effectiveBoundary, worktreeInfo?.repoRoot ?? baseCwd);
+        this.checkExecutor(finalAgent, localCfg, chosenStatus, effectiveBoundary, constraints);
         const sysParts = [boundaryLine, supplement].filter((s): s is string => Boolean(s));
         return await this.runFreshTurn(runId, worktreeInfo, chosenStatus, chosen, selection.selectionMode, selection.accountPinned === true, route, {
           approvalPolicy: finalAgent === 'agy' ? approvalPolicy : 'auto',
           ...(args.requireTaskReport ? { requireTaskReport: true } : {}),
           agent: finalAgent,
+          ...(finalAgent === 'opencode' && constraints.requiresMcpBridge && { requiresMcpBridge: true }),
+          ...(constraints?.requiresImage && { requiresImage: true }),
           ...(constraints?.requiresStrictReadOnly ? { requiresStrictReadOnly: true } : {}),
           ...route,
           command: chosenStatus.command ?? '',
@@ -1829,29 +2016,8 @@ export class LocalAgentTools {
           turnIndex: 1,
           ...fastOpts,
           ...(bridge ? { capabilityBridge: bridge } : {}),
-          onLiveControl: ctrl => {
-            if (ctrl) this.liveControls.set(runId, ctrl);
-            else this.liveControls.delete(runId);
-          },
-          onEvent: event => {
-            this.driver.noteActivity(runId, {
-              kind: event.kind,
-              summary: event.summary,
-              ...(event.transcript?.kind === 'tool' ? { toolStatus: event.transcript.status } : {}),
-            });
-            if (event.threadId || event.usage) {
-              this.tracker.updateMeta(runId, {
-                ...(event.threadId ? { threadId: event.threadId } : {}),
-                ...(event.usage ? { usage: event.usage } : {}),
-              });
-            }
-            if (event.transcript) {
-              this.tracker.upsertTranscript(runId, event.transcript);
-            }
-            this.tracker.appendEvent(runId, event.kind, event.summary, event.detail);
-          },
         });
-      }, approvalPolicy);
+      }, approvalPolicy, constraints.requiresMcpBridge, originatingStep, opened);
 
       if (execution.continuationMode || execution.fastApplied !== undefined || execution.threadId) {
         this.tracker.updateMeta(runId, {
@@ -1887,6 +2053,7 @@ export class LocalAgentTools {
     };
 
     const done = this.launchManagedTurn(caller, runId, 1, runInBackground && !!callId, executePipeline, runInBackground ? undefined : signal);
+    if (opened) void done.then(dispose, dispose);
     const bgReceipt = (detached = false) => {
       const snap = this.tracker.get(runId, false);
       return JSON.parse(JSON.stringify({
@@ -1896,9 +2063,7 @@ export class LocalAgentTools {
         ...(snap?.evidence ? { evidence: snap.evidence } : {}),
         ...(snap?.accountId ? { accountId: snap.accountId } : {}),
         ...(snap?.routeSummary ? { routeSummary: snap.routeSummary } : {}),
-        ...(snap?.agent
-          ? { agent: snap.agent, agentLabel: snap.agentLabel ?? formatLocalAgentLabel(snap.agent) }
-          : (requestedAgent ? { agent: requestedAgent, agentLabel: formatLocalAgentLabel(requestedAgent) } : {})),
+        agent: finalAgent, agentLabel: chosen.label,
       }));
     };
     if (!runInBackground) return await this.driver.waitOrDetach(runId, done, () => bgReceipt(true));
@@ -2589,7 +2754,7 @@ export class LocalAgentTools {
     const active = new Set<LocalAgentId>(this.discovery.detectActiveAgents(localCfg));
     for (const rule of Object.values(config.scenarioRoutes ?? {})) {
       for (const endpoint of [rule?.primary, rule?.fallback]) {
-        if (endpoint?.channel === 'local' && localAgentEnabled(localCfg, endpoint.agent)) {
+        if (endpoint?.channel === 'local' && localAgentEnabled(localCfg, endpoint.agent, this.adapterRegistry.manifest(endpoint.agent))) {
           active.add(endpoint.agent);
         }
       }
@@ -2800,13 +2965,13 @@ export class LocalAgentTools {
           forceRefresh: args.refresh === true,
           signal,
         });
-        const writePolicy = effectiveLocalAgentWritePolicy(localCfg);
+        const { writePolicy } = localCfg;
         return JSON.parse(JSON.stringify({
           priority: localCfg.priority,
           writePolicy,
           allowWrite: writePolicy === 'workspace-write',
           timeoutSeconds: localCfg.timeoutSeconds,
-          effortProfile: routing.effortProfile ?? {preset:'balanced'},
+          effortProfile: routing.effortProfile ?? DEFAULT_EFFORT_PROFILE,
           exceptions: localCfg.exceptions,
           agents: agents.map(s => ({
             id: s.id,
@@ -2817,6 +2982,7 @@ export class LocalAgentTools {
             signedIn: s.signedIn ?? null,
             defaultServiceTier: s.defaultServiceTier ?? null,
             fastMode: localCfg.agents[s.id]?.fastMode ?? null,
+            ...(s.verifiedMcpBridge && { verifiedMcpBridge: s.verifiedMcpBridge }),
             manifest: s.manifest ?? this.adapterRegistry.get(s.id).manifest,
             ...(s.accounts ? { accounts: s.accounts.map(a => ({ ...a,
               quotaState: s.manifest?.quotaGranularity === 'none' ? 'unknown' : a.quotaState ?? a.quota?.status ?? 'unknown' })) } : {}),
@@ -2888,8 +3054,6 @@ export class LocalAgentTools {
         const args = delegationInput(raw, 'local');
         const routing = this.access.config();
         const registry = resolveActiveRegistry(routing);
-        const localCfg = effectiveLocalAgentsConfig(routing.localAgents);
-
         const categoryId = typeof args.category === 'string' ? args.category.trim() : '';
         const prompt = typeof args.prompt === 'string' ? args.prompt : '';
         const description = typeof args.description === 'string' ? args.description : '';
@@ -2910,7 +3074,6 @@ export class LocalAgentTools {
         const requestedApproval = args.approval_policy;
         if (requestedApproval !== undefined && !isDelegatedApprovalPolicy(requestedApproval))
           throw new PreparationRefused('Invalid delegated approval policy.');
-        const approvalPolicy: DelegatedApprovalPolicy = requestedApproval ?? (localCfg.agyPermissionReview ? 'review' : 'auto');
         if (requestedApproval && args.agent && args.agent !== 'agy')
           throw new PreparationRefused('approval_policy requires the AGY executor. Omit approval_policy for other agents.');
         const requestedAgent = (args.agent ?? (requestedApproval ? 'agy' : undefined)) as LocalAgentId | undefined;
@@ -2921,8 +3084,16 @@ export class LocalAgentTools {
           ? args.resume_run_id.trim()
           : undefined;
         const runInBackground = args.run_in_background !== false;
+        const originatingStep = args.constraints?.requiresMcpBridge && exec.toolStep?.agent === caller && typeof exec.token === 'symbol' &&
+          exec.definition && exec.definition === this.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) &&
+          exec.toolStep.declares(exec.definition) ? exec.toolStep : undefined;
         const rawReadPaths = args.read_paths;
         const rawImagePaths = args.image_paths;
+        const boundAgent = requestedAgent ?? (resumeRunId && this.tracker.get(resumeRunId, false)?.agent);
+        if (boundAgent && (rawReadPaths?.length || rawImagePaths?.length)) {
+          const refusal = executorInputRefusal(boundAgent, this.adapterRegistry.manifest(boundAgent), turnInputRequirements(rawImagePaths, rawReadPaths));
+          if (refusal) throw new PreparationRefused(refusal);
+        }
 
         const callId = exec.callId ? String(exec.callId) : randomUUID();
         const admitted = this.tracker.admittedCall(String(caller.id), callId);
@@ -2945,7 +3116,7 @@ export class LocalAgentTools {
           if (!existing || existing.sessionId !== String(caller.id)) {
             throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": run not found.`);
           }
-          if (accountId !== undefined && accountId !== existing.accountId)
+          if (!this.matchesAccount(existing, accountId))
             throw new PreparationRefused('Cannot switch account on an in-place resume; use handoff instead');
           if (requestedAgent && requestedAgent !== existing.agent) {
             throw new PreparationRefused('Resume must use the original agent and account.');
@@ -2953,13 +3124,8 @@ export class LocalAgentTools {
           if (existing.agent === 'opencode' && (args.worktree || args.cwd !== undefined && resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd) !== existing.cwd))
             throw new PreparationRefused('OpenCode resume requires the original read-only workspace.');
           const resumeBaseCwd = existing.cwd ?? resolveWorkingDirectory(this.ctx, caller);
-          const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd);
-          const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd);
-          const evidence: LocalAgentRunEvidence = {
-            approvalPolicy: requestedApproval ?? existing.evidence?.approvalPolicy ?? approvalPolicy,
-            writeBoundary: existing.worktree ? 'worktree' : existing.readOnly ? 'read-only' : 'workspace-write',
-            ...(existing.accountId ? { accountId: existing.accountId } : {}), ...(existing.threadId ? { threadId: existing.threadId } : {}),
-          };
+          const resumeReadPaths = parseExplicitReadPaths(rawReadPaths, resumeBaseCwd, this.stateDir);
+          const resumeImages = loadImagePathsAsAttachments(rawImagePaths, resumeBaseCwd, 0, this.stateDir);
           const resumeOpts: LocalAgentResumeOptions = {
             ...(resumeImages.length ? { images: resumeImages } : {}),
             ...(resumeReadPaths.length ? { readPaths: resumeReadPaths } : {}),
@@ -2972,13 +3138,13 @@ export class LocalAgentTools {
             ...(explicitFast !== undefined ? { fast: explicitFast } : {}),
           };
           const started = await this.startResumedTurn(resumeRunId, caller, prompt, resumeOpts, {
-            callId, notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }), evidence,
+            ...(originatingStep && { originatingStep }), callId, notify: runInBackground, ...(runInBackground ? {} : { foreground: exec.signal }),
           });
           if (!started.ok) throw new PreparationRefused(`Cannot resume local agent run "${resumeRunId}": ${started.error}`);
           const { turn: resumeTurn, snapshot, done } = started;
           const bgReceipt = (detached = false) => JSON.parse(JSON.stringify({
-            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId, evidence,
-            category: existing.category, description, readOnly: existing.readOnly,
+            status: 'background', ...(detached ? { detached: true } : {}), resumed: true, turn: resumeTurn, runId: resumeRunId, evidence: started.evidence,
+            category: existing.category, description, readOnly: snapshot.readOnly,
             ...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
             ...(existing.accountId ? { accountId: existing.accountId } : {}),
             ...(existing.routeSummary ? { routeSummary: existing.routeSummary } : {}),
@@ -2989,8 +3155,8 @@ export class LocalAgentTools {
         }
 
         const freshBaseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.');
-        const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd);
-        const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd);
+        const freshReadPaths = parseExplicitReadPaths(rawReadPaths, freshBaseCwd, this.stateDir);
+        const freshImages = loadImagePathsAsAttachments(rawImagePaths, freshBaseCwd, 0, this.stateDir);
 
         return this.startPreparedTurn({
           ...(args.require_task_report ? { requireTaskReport: true } : {}),
@@ -3000,7 +3166,7 @@ export class LocalAgentTools {
           ...(requestedAgent ? { agent: requestedAgent } : {}),
           ...(requestedApproval ? { approvalPolicy: requestedApproval } : {}),
           ...(accountId ? { accountId } : {}),
-        }, caller, callId, runInBackground, exec.signal);
+        }, caller, callId, runInBackground, exec.signal, originatingStep);
       },
     });
     let removeDelegate = this.registry.register(delegateTool());

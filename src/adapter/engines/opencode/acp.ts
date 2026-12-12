@@ -2,6 +2,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent } from '../../dsh/local-agent-executor.ts';
 
+import { sandboxMcpUrl, type OpenCodeMcpGrant } from './mcp.ts';
+
 type Fields = Record<string, unknown>;
 function object(value: unknown): Fields {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -22,16 +24,19 @@ function turnUsage(value: unknown) {
   return Object.keys(usage).length ? usage : undefined;
 }
 
-// Restrict the rolling anonymous catalog to the entries observed in the isolated 2.5.1 session.
-const anonymous = new Set(['opencode/big-pickle', 'opencode/deepseek-v4.1-flash-free']);
+// Authentication must never expand the original 2.5.1 catalog.
+export function allowedOpenCodeModel(model: unknown): model is string {
+  return model === 'opencode/big-pickle' || model === 'opencode/deepseek-v4.1-flash-free';
+}
 function sessionModels(reply: Fields): LocalAgentModelEntry[] {
   const model = modelOption(reply);
   if (!Array.isArray(model?.options)) return [];
-  return model.options.map(object).flatMap(o => typeof o.value === 'string' && anonymous.has(o.value)
+  return model.options.map(object).flatMap(o => allowedOpenCodeModel(o.value)
     ? [{ id: o.value, label: typeof o.name === 'string' ? o.name : o.value, efforts: [], imageInput: false, isDefault: model.currentValue === o.value }] : []);
 }
 
 export interface OpenCodeTurn {
+  mcp?: OpenCodeMcpGrant;
   thread?: string;
   prompt?: string;
   model?: string;
@@ -39,7 +44,7 @@ export interface OpenCodeTurn {
   onEvent?: (e: LocalAgentStreamEvent) => void;
 }
 
-export async function exchange(child: ChildProcessWithoutNullStreams, signal: AbortSignal, turn: OpenCodeTurn) {
+export async function exchange(child: ChildProcessWithoutNullStreams, signal: AbortSignal, turn: OpenCodeTurn, secret?: string) {
   let sequence = 0;
   let pending: { id: number; method: string; resolve: (result: Fields) => void; reject: (reason: Error) => void } | undefined;
   let failure: Error | undefined;
@@ -66,12 +71,16 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   function receive(msg: Fields) {
     if (msg.jsonrpc !== '2.0') throw new Error('Invalid OpenCode JSON-RPC envelope');
     if (msg.method !== undefined && msg.id !== undefined) {
-      if (msg.method === 'session/request_permission') send({ id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+      if (msg.method === 'session/request_permission') {
+        send({ id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+        if (secret || turn.mcp) throw new Error('OpenCode requested unauthorized permission during a restricted turn');
+      }
       else send({ id: msg.id, error: { code: -32601, message: 'Client method unavailable' } });
     } else if (pending && pending.id === msg.id) {
       if (msg.error || !msg.result || typeof msg.result !== 'object') {
         const err = object(msg.error), data = object(err.data);
         const status = typeof data.status === 'number' && Number.isInteger(data.status) && data.status >= 100 && data.status < 600 ? ` (HTTP ${data.status})` : '';
+        if (secret) throw new Error(`OpenCode ${pending.method} failed${status}`);
         throw new Error(`OpenCode ${pending.method} failed${status}: ${String(err.message ?? 'invalid reply').slice(0, 240)}`);
       }
       pending.resolve(object(msg.result));
@@ -84,6 +93,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       const update = object(params.update);
       if (Object.hasOwn(object(update._meta), 'opencode/child-session')) return;
       const kind = update.sessionUpdate;
+      if (turn.mcp && (kind === 'tool_call' || kind === 'tool_call_update') && update.status === 'failed')
+        throw new Error('OpenCode reported a failed tool during a required MCP turn');
       if (kind === 'agent_message_chunk') {
         const content = object(update.content);
         if (content.type !== 'text' || typeof content.text !== 'string') return;
@@ -110,10 +121,11 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         buffer = buffer.slice(end + 1);
         if (line) receive(object(JSON.parse(line)));
       }
-    } catch (err) { fail(err instanceof Error ? err : new Error('Invalid ACP frame')); }
+    } catch (err) { fail(!secret && err instanceof Error ? err : new Error('OpenCode rejected the ACP response')); }
   });
   let stderr = '';
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-400); });
+  if (secret) child.stderr.resume();
+  else child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-400); });
   child.once('error', fail);
   child.once('close', (code, sig) => fail(new Error('OpenCode sandbox/ACP exited (' + (sig ?? code) + '): ' + stderr.trim())));
   child.stdin.on('error', fail);
@@ -136,14 +148,17 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
     const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'octopus', version: '2' } });
     if (init.protocolVersion !== 1 || object(init.agentInfo).version !== '2.5.1') throw new Error('OpenCode ACP requires version 2.5.1 and protocol 1');
     const caps = object(init.agentCapabilities);
+    if (turn.mcp && object(caps.mcpCapabilities).http !== true) throw new Error('Required OpenCode HTTP MCP transport unavailable');
+    const mcpServers = turn.mcp ? [{ type: 'http', name: turn.mcp.serverName, url: sandboxMcpUrl, headers: [] }] : [];
     let resumedVia: 'load' | 'resume' | undefined;
     if (thread && caps.loadSession === true) resumedVia = 'load';
     else if (thread && object(caps.sessionCapabilities).resume) resumedVia = 'resume';
     if (thread && !resumedVia) throw new Error('OpenCode did not advertise session load or resume');
-    const session = await rpc('session/' + (resumedVia ?? 'new'), { cwd: '/workspace', mcpServers: [], ...(thread && { sessionId: thread }) });
+    const session = await rpc('session/' + (resumedVia ?? 'new'), { cwd: '/workspace', mcpServers, ...(thread && { sessionId: thread }) });
+    await turn.mcp?.waitUntilReady(signal);
     if (session.sessionId !== undefined && thread && thread !== session.sessionId) throw new Error('OpenCode session mismatch');
     thread ??= typeof session.sessionId === 'string' ? session.sessionId : undefined;
-    if (!thread || !/^[\w-]{1,160}$/.test(thread)) throw new Error('Invalid OpenCode session ID');
+    if (!thread || !/^[\w-]{1,160}$/.test(thread) || (secret && thread.includes(secret))) throw new Error('Invalid OpenCode session ID');
     const models = sessionModels(session);
     let usage;
     if (turn.prompt !== undefined) {
@@ -151,12 +166,15 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       const set = await rpc('session/set_config_option', { sessionId: thread, configId: 'model', value: turn.model });
       if (modelOption(set)?.currentValue !== turn.model) throw new Error('OpenCode did not confirm the requested model');
       await turn.onSession?.(thread);
+      turn.mcp?.beginPrompt();
       prompting = true;
       const result = await rpc('session/prompt', { sessionId: thread, prompt: [{ type: 'text', text: turn.prompt }] });
       signal.throwIfAborted();
+      turn.mcp?.assertSucceeded();
+      if (secret && (answer.includes(secret) || result.stopReason !== 'end_turn')) throw new Error('OpenCode rejected the final response');
       if (result.stopReason !== 'end_turn' || !answer.trim()) throw new Error('OpenCode returned no final answer or stopped early: ' + String(result.stopReason));
       usage = turnUsage(result.usage);
     }
-    return { models, thread, answer: answer.trim(), resumedVia, ...(usage && { usage }) };
-  } finally { clearTimeout(cancelTimer); signal.removeEventListener('abort', abort); }
+    return { models: secret ? [] : models, mcpReady: Boolean(turn.mcp), httpMcp: object(caps.mcpCapabilities).http === true, thread, answer: answer.trim(), resumedVia, ...(usage && { usage }) };
+  } finally { turn.mcp?.revoke(); clearTimeout(cancelTimer); signal.removeEventListener('abort', abort); }
 }

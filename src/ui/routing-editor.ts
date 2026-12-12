@@ -4,23 +4,24 @@ import {
 } from '../core/categories.ts';
 import type { BuiltinId } from '../core/categories.ts';
 import {
-  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS, isValidAgentId,
+  LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS,
+  WORKTREE_CHECK_DEFAULTS, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
+import { compareCategoryIds, fingerprintNormalized } from '../core/routing-fingerprint.ts';
 import {
-  createDefaultRoutingConfig, parseCandidatePool, parseRoutingConfig, routingConfigFingerprint,
+  resolveRoutingConfig, resolveRoutingSettings, routingConfigFingerprint, routingConfigForSave,
 } from '../core/routing-policy.ts';
 import type {
-  Binding, BuiltinOverride, CustomCategory, RoutingBehavior, RoutingConfig, Target,
+  Binding, BuiltinOverride, CustomCategory, ParsedRoutingConfig, RoutingBehavior, RoutingConfig, Target,
 } from '../core/routing-policy.ts';
-import { sameReviewerRoute } from './activation-request.ts';
-import { SCENARIO_GROUPS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
-import { planModelGrant, requiredModelRoutes } from './model-grants.ts';
-import type { ModelAuthorizationForm, Route } from './model-grants.ts';
+import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS, SCENARIO_GROUPS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
+import { requiredModelRoutes } from './model-grants.ts';
+import { sameHostCapabilitiesConfig } from './shared-tools-status.ts';
 
 export interface RoutingFormValue {
-  routing?: RoutingConfig | null;
+  routing?: ParsedRoutingConfig | null;
 }
 export interface RoutingFormSnapshot {
   status: 'loading' | 'ready' | 'unavailable';
@@ -49,17 +50,10 @@ export interface CustomCategoryDraft {
   proactive: boolean;
   binding: Binding;
 }
-export interface SmartDraft {
-  mode: 'best-effort';
-  reviewer?: NonNullable<RoutingConfig['smart']>['reviewer'];
-}
 export interface RoutingDraft {
   scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
   effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
-  candidatePool?: NonNullable<RoutingConfig['candidatePool']>;
-  preference?: NonNullable<RoutingConfig['preference']>;
-  reviewed?: NonNullable<RoutingConfig['reviewed']>;
-  smart?: SmartDraft;
+  smart?: NonNullable<RoutingConfig['smart']>;
   localAgents?: LocalAgentsConfig;
   defaultTarget: Target;
   behavior: RoutingBehavior;
@@ -80,20 +74,40 @@ export interface RoutingValidationIssue {
   detail?: string;
 }
 export type RoutingEditorError = {
-  kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'grantUnavailable' | 'grantReadOnly' | 'grantFailed' | 'smartReviewerUnavailable';
+  kind: 'validation' | 'refused' | 'transport' | 'previewChanged' | 'smartReviewerUnavailable';
   detail: string;
-  retryRoutes?: Route[]; // A partial save retries only what the user just tried to authorize.
 };
+export type RoutingDirtySection = 'basics' | 'agents' | 'routing';
 export interface RoutingEditorSnapshot {
   draft: RoutingDraft | undefined;
   revision: number | undefined;
   dirty: boolean;
+  dirtySections: readonly RoutingDirtySection[];
   saving: boolean;
   stale: boolean;
   issue: RoutingValidationIssue | undefined;
   error: RoutingEditorError | undefined;
   notice: 'saved' | undefined;
 }
+export type ScenarioFillStatus = 'filled' | 'empty' | 'noEmpty' | 'incompatible' | 'stale';
+export interface ScenarioFillReport {
+  status: ScenarioFillStatus;
+  filledIds: readonly string[];
+  skippedExistingIds: readonly string[];
+  skippedIncompatibleIds: readonly string[];
+}
+export interface ScenarioReplaceItem {
+  groupId: string;
+  before: ScenarioRouteRule;
+  after: ScenarioRouteRule;
+  effortCleared?: string;
+}
+export interface ScenarioReplacePreview {
+  items: readonly ScenarioReplaceItem[];
+}
+export type ScenarioReplacePrepareResult =
+  | { status: 'ready'; preview: ScenarioReplacePreview }
+  | { status: 'empty' | 'unchanged' | 'stale' };
 export type BuiltinPreset = 'all' | 'classic7';
 export interface CustomCategorySeed {
   id?: string;
@@ -105,6 +119,75 @@ export interface CustomCategorySeed {
 
 const UNSAFE_TEXT = /[\p{Cc}\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 const CLASSIC7_SET = new Set<BuiltinId>(CLASSIC7_IDS);
+const SCENARIO_GROUP_IDS = new Set(SCENARIO_GROUPS.map(g => g.id));
+
+const defaultAgents = JSON.stringify(parseLocalAgentsConfig(createDefaultLocalAgentsConfig()));
+
+// Keep optional settings absent when a control is put back to its implicit value.
+function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
+  const profile = draft.effortProfile;
+  if (profile) {
+    for (const tier of ['light', 'standard', 'heavy'] as const) {
+      if (saved.effortProfile?.[tier] === undefined && profile[tier] === EFFORT_PRESETS[DEFAULT_EFFORT_PROFILE.preset][tier]) {
+        delete profile[tier];
+      }
+    }
+    if (!saved.effortProfile && profile.preset === DEFAULT_EFFORT_PROFILE.preset && Object.keys(profile).length === 1) {
+      delete draft.effortProfile;
+    }
+  }
+  const local = draft.localAgents;
+  if (!local) return;
+  const baseline = saved.localAgents;
+  if (sameHostCapabilitiesConfig(baseline?.hostCapabilities, local.hostCapabilities)) {
+    if (baseline?.hostCapabilities) local.hostCapabilities = structuredClone(baseline.hostCapabilities);
+    else delete local.hostCapabilities;
+  }
+  for (const key of ['worktreeCheckTimeoutSeconds', 'worktreeCheckBudgetSeconds'] as const) {
+    if (baseline?.[key] === undefined && local[key] === WORKTREE_CHECK_DEFAULTS[key]) delete local[key];
+  }
+  if (baseline?.agyPermissionReview === undefined && local.agyPermissionReview === false) delete local.agyPermissionReview;
+  if (!baseline?.worktreeSharedDirs && !local.worktreeSharedDirs?.length) delete local.worktreeSharedDirs;
+  if (!baseline) {
+    try {
+      if (JSON.stringify(parseLocalAgentsConfig(local)) === defaultAgents) delete draft.localAgents;
+    } catch { /* Preserve incomplete inputs for validation. */ }
+  }
+}
+
+// Partition parsed fields once. Invalid intermediate input still belongs to its own section.
+function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes }: RoutingConfig | RoutingDraft) {
+  const { delegationMode, ...routingBehavior } = behavior;
+  const {
+    priority, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
+    worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds, ...agents
+  } = effectiveLocalAgentsConfig(localAgents);
+  return {
+    basics: [delegationMode, effortProfile, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
+      worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
+    agents,
+    routing: [priority, routingBehavior, routes, [...custom].sort(compareCategoryIds)],
+  };
+}
+
+type ScenarioLoader = () => Promise<Record<string, ScenarioRouteRule>>;
+type SupportedEfforts = (endpoint: ScenarioRouteRule['primary']) => readonly string[];
+interface ScenarioRequest {
+  edited?: Set<string>;
+  current?: (() => boolean) | undefined;
+  preview?: ScenarioReplacePreview;
+}
+
+function proposedRule(before: ScenarioRouteRule, row: ScenarioRouteRule, supported?: SupportedEfforts) {
+  const effort = before.effort;
+  const clear = effort && effort !== 'auto' && supported && !supported(row.primary).includes(effort);
+  const after: ScenarioRouteRule = {
+    primary: row.primary!,
+    ...(row.fallback && { fallback: row.fallback }),
+    ...(!clear && effort && { effort }),
+  };
+  return { after, ...(clear && effort ? { effortCleared: effort } : {}) };
+}
 
 function validSingleLine(value: string, limit: number): boolean {
   if (UNSAFE_TEXT.test(value)) return false;
@@ -113,11 +196,19 @@ function validSingleLine(value: string, limit: number): boolean {
 }
 
 export function routingFormConfig(value: RoutingFormValue): RoutingConfig {
-  return value.routing === undefined ? createDefaultRoutingConfig() : parseRoutingConfig(value.routing);
+  return resolveRoutingSettings(value.routing).config;
+}
+
+// Compare the validated source for concurrency, including legacy-only changes and absence.
+export function routingFormFingerprint(value: RoutingFormValue): string | undefined {
+  return value.routing === undefined ? undefined : routingConfigFingerprint(value.routing);
 }
 
 export function routingConfigToDraft(input: unknown, persistedCustomIds?: ReadonlySet<string>): RoutingDraft {
-  const config = parseRoutingConfig(input);
+  return draftFromConfig(resolveRoutingConfig(input), persistedCustomIds);
+}
+
+function draftFromConfig(config: RoutingConfig, persistedCustomIds?: ReadonlySet<string>): RoutingDraft {
   const builtins = Object.create(null) as Record<BuiltinId, BuiltinDraftEntry>;
   for (const id of BUILTIN_IDS) {
     const override = config.builtins[id];
@@ -141,9 +232,6 @@ export function routingConfigToDraft(input: unknown, persistedCustomIds?: Readon
     ...(config.effortProfile && {effortProfile: structuredClone(config.effortProfile)}),
     defaultTarget: structuredClone(config.defaultTarget),
     behavior: { ...config.behavior },
-    ...(config.candidatePool === undefined ? {} : {candidatePool: structuredClone(config.candidatePool)}),
-    ...(config.preference ? {preference:config.preference} : {}),
-    ...(config.reviewed ? {reviewed:structuredClone(config.reviewed)} : {}),
     ...(config.smart ? {smart:structuredClone(config.smart)} : {}),
     ...(config.localAgents ? {localAgents:structuredClone(config.localAgents)} : {}),
     builtins,
@@ -171,16 +259,13 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     proactive: entry.proactive,
     binding: entry.binding,
   }));
-  return parseRoutingConfig({
+  return resolveRoutingConfig({
     version: 3,
     ...(draft.scenarioRoutes && {scenarioRoutes: draft.scenarioRoutes}),
     ...(draft.effortProfile && {effortProfile: draft.effortProfile}),
     defaultTarget: draft.defaultTarget,
     behavior: draft.behavior,
-    ...(draft.candidatePool === undefined ? {} : {candidatePool: draft.candidatePool}),
-    ...(draft.preference ? {preference:draft.preference} : {}),
-    ...(draft.reviewed ? {reviewed:draft.reviewed} : {}),
-    ...(draft.smart ? { smart: draft.smart.reviewer ? { mode: 'best-effort', reviewer: draft.smart.reviewer } : { mode: 'best-effort' } } : {}),
+    ...(draft.smart !== undefined && { smart: draft.smart }),
     ...(draft.localAgents ? { localAgents: draft.localAgents } : {}),
     builtins,
     custom,
@@ -188,43 +273,12 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   });
 }
 
-// Distinguish policy edits from fixed-binding edits when planning authorization.
-export function changesPolicy(draft: RoutingDraft, baseline: RoutingConfig): boolean {
-  if (JSON.stringify(draft.reviewed) !== JSON.stringify(baseline.reviewed) || draft.preference !== baseline.preference
-      || Boolean(draft.smart) !== Boolean(baseline.smart) || !sameReviewerRoute(draft.smart?.reviewer, baseline.smart?.reviewer)) return true;
-  try {
-    const key = (rows: RoutingDraft['candidatePool']) => rows === undefined ? undefined : JSON.stringify(parseCandidatePool(rows));
-    return key(draft.candidatePool) !== key(baseline.candidatePool);
-  } catch { return true; } // Invalid drafts cannot authorize; save reports the validation issue.
-}
-export function policyOnlyEdit(draft: RoutingDraft, baseline: RoutingConfig): boolean {
-  try {
-    const fixedConfig = ({ reviewed: _review, smart: _smart, preference: _priority, candidatePool: _pool, ...fixed }: RoutingConfig) => fixed;
-    const after = routingDraftToConfig(draft);
-    return changesPolicy(draft, baseline) && routingConfigFingerprint(fixedConfig(baseline)) === routingConfigFingerprint(fixedConfig(after));
-  } catch { return false; }
+export function routingRequiredGrantRoutes(draft: RoutingDraft) {
+  return requiredModelRoutes(routingDraftToConfig(draft));
 }
 
-function configForSave(draft: RoutingDraft, baseline?: RoutingConfig): RoutingConfig {
-  const config = routingDraftToConfig(draft);
-  if (baseline && routingConfigFingerprint(config) === routingConfigFingerprint(baseline)) return config;
-  // A legacy smart profile can have a dormant explicit default. Keep that choice dormant on edit.
-  const keepSmartDefault = config.defaultTarget.mode === 'explicit' && (config.smart || config.reviewed?.useAutomaticPool);
-  delete config.smart;
-  delete config.reviewed;
-  delete config.preference;
-  delete config.candidatePool;
-  if (keepSmartDefault) config.smart = {mode:'best-effort'};
-  return config;
-}
-
-export function routingSaveGrantRoutes(draft: RoutingDraft, baseline?: RoutingConfig, config?: RoutingConfig) {
-  try { return requiredModelRoutes(config ?? configForSave(draft,baseline)); }
-  catch { return []; } // An incomplete draft cannot authorize routes.
-}
-
-export function routingConfigMutations(input: unknown): RoutingMutation[] {
-  return [{ op: 'set', path: ['routing'], value: parseRoutingConfig(input) }];
+export function routingConfigMutations(input: unknown, missingRouting = false): RoutingMutation[] {
+  return [{ op: 'set', path: ['routing'], value: routingConfigForSave(input, missingRouting) }];
 }
 
 function validateExplicitTarget(
@@ -254,7 +308,7 @@ export function routingDraftIssue(
   draft: RoutingDraft,
   catalog?: ModelCatalog,
   catalogReady = catalog !== undefined,
-  ignoreSavedTargets = draft.reviewed?.useAutomaticPool === true,
+  skipCatalogForSection?: (section: RoutingSection, target: Extract<Target, { mode: 'explicit' }>) => boolean,
 ): RoutingValidationIssue | undefined {
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
@@ -276,7 +330,9 @@ export function routingDraftIssue(
   // When smart routing is enabled, defaultTarget is dormant (default categories use smart routing),
   // whereas explicit per-category fixed bindings remain active under Mode A.
   if (draft.defaultTarget.mode === 'explicit') {
-    const issue = validateExplicitTarget('default', draft.defaultTarget, !ignoreSavedTargets && !draft.smart && anyEnabledFollowsDefault, catalog, catalogReady);
+    const checkCatalog = !draft.smart && anyEnabledFollowsDefault
+      && !skipCatalogForSection?.('default', draft.defaultTarget);
+    const issue = validateExplicitTarget('default', draft.defaultTarget, checkCatalog, catalog, catalogReady);
     if (issue) return issue;
   }
 
@@ -284,7 +340,8 @@ export function routingDraftIssue(
     const entry = draft.builtins[id];
     if (!entry || entry.binding.mode !== 'explicit') continue;
     // Dormant bindings on disabled categories still need valid structure, but stale catalog entries never block saving or disabling.
-    const issue = validateExplicitTarget(id, entry.binding, !ignoreSavedTargets && entry.enabled, catalog, catalogReady);
+    const checkCatalog = entry.enabled && !skipCatalogForSection?.(id, entry.binding);
+    const issue = validateExplicitTarget(id, entry.binding, checkCatalog, catalog, catalogReady);
     if (issue) return issue;
   }
 
@@ -304,7 +361,8 @@ export function routingDraftIssue(
       return { section, field: 'avoid', reason: 'text' };
     }
     if (entry.binding.mode === 'explicit') {
-      const issue = validateExplicitTarget(section, entry.binding, !ignoreSavedTargets && entry.enabled, catalog, catalogReady);
+      const checkCatalog = entry.enabled && !skipCatalogForSection?.(section, entry.binding);
+      const issue = validateExplicitTarget(section, entry.binding, checkCatalog, catalog, catalogReady);
       if (issue) return issue;
     }
   }
@@ -347,21 +405,44 @@ export function routingDraftIssue(
   return undefined;
 }
 
-function sameEffectiveActiveTargets(a: RoutingConfig, b: RoutingConfig): boolean {
-  const strip = (config: RoutingConfig) => {
-    const { localAgents: _la, ...rest } = config;
-    return routingConfigFingerprint({
-      ...rest,
-      behavior: { guidance: true, delegationMode: 'passive', strict: false },
-    });
-  };
-  return strip(a) === strip(b);
+function sameExplicitTarget(
+  a: Extract<Target, { mode: 'explicit' }>,
+  b: Binding | Target | undefined,
+): boolean {
+  return b?.mode === 'explicit'
+    && a.provider.trim() === b.provider.trim()
+    && a.model.trim() === b.model.trim()
+    && (a.reasoningEffort?.trim() || undefined) === (b.reasoningEffort?.trim() || undefined);
+}
+
+function hasSavedActiveDefault(config: RoutingConfig): boolean {
+  if (config.smart) return false;
+  for (const id of BUILTIN_IDS) {
+    const entry = config.builtins[id];
+    if ((entry?.enabled ?? BUILTINS[id].defaultEnabled) && (entry?.binding?.mode ?? 'default') === 'default') return true;
+  }
+  return config.custom.some(entry => entry.enabled && entry.binding.mode === 'default');
+}
+
+function isUnchangedActiveTarget(
+  section: RoutingSection,
+  target: Extract<Target, { mode: 'explicit' }>,
+  saved: RoutingConfig | undefined,
+): boolean {
+  if (!saved) return false;
+  if (section === 'default') return hasSavedActiveDefault(saved) && sameExplicitTarget(target, saved.defaultTarget);
+  if (isBuiltinId(section)) {
+    const prev = saved.builtins[section];
+    return (prev?.enabled ?? BUILTINS[section].defaultEnabled) && sameExplicitTarget(target, prev?.binding);
+  }
+  const prev = saved.custom.find(entry => entry.id === section);
+  return !!prev?.enabled && sameExplicitTarget(target, prev.binding);
 }
 
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */
 export class RoutingEditor {
   private state: RoutingEditorSnapshot = {
-    draft: undefined, revision: undefined, dirty: false, saving: false, stale: false,
+    draft: undefined, revision: undefined, dirty: false, dirtySections: [], saving: false, stale: false,
     issue: undefined, error: undefined, notice: undefined,
   };
   private listeners = new Set<() => void>();
@@ -369,24 +450,68 @@ export class RoutingEditor {
   private readonly explicitTargets = new Map<string, Extract<Target, { mode: 'explicit' }>>();
   private savedConfig: RoutingConfig | undefined;
   private savedFingerprint: string | undefined;
+  private sourceFingerprint: string | undefined;
   private persistedCustomIds = new Set<string>();
-  private readonly stop: () => void;
+  private stopFormSub: (() => void) | undefined;
+  private readonly suspendWhenUnmounted: boolean;
+  private mountCount = 0;
+  private scenario: ScenarioRequest | undefined;
+  private activeSave: Promise<boolean> | undefined;
   private disposed = false;
   private readonly form: RoutingForm;
-  private readonly grants: ModelAuthorizationForm;
 
-  constructor(form: RoutingForm, grants: ModelAuthorizationForm) {
+  constructor(form: RoutingForm, options: { suspendWhenUnmounted?: boolean } = {}) {
     this.form = form;
-    this.grants = grants;
+    this.suspendWhenUnmounted = Boolean(options.suspendWhenUnmounted);
     this.accept();
-    this.stop = form.subscribe(() => {
+    if (!this.suspendWhenUnmounted) {
+      this.ensureFormSubscribed();
+    }
+  }
+
+  private ensureFormSubscribed(): void {
+    if (this.disposed || this.stopFormSub) return;
+    this.stopFormSub = this.form.subscribe(() => {
       if (this.state.saving) return;
       if (!this.state.dirty) this.accept();
       else {
-        const stale = this.baselineChanged(form.getSnapshot());
+        const host = this.form.getSnapshot();
+        const stale = this.baselineChanged(host);
+        if (stale || !host.writable) this.scenario = undefined;
         this.publish({ ...this.state, stale });
       }
     });
+  }
+
+  private releaseFormSubscription(): void {
+    if (this.stopFormSub) {
+      this.stopFormSub();
+      this.stopFormSub = undefined;
+    }
+  }
+
+  /** Suspend observation between mounts without losing the in-memory draft. */
+  retain(): () => void {
+    if (this.disposed) return () => {};
+    this.mountCount += 1;
+    if (this.mountCount === 1) {
+      this.ensureFormSubscribed();
+      if (!this.state.saving) {
+        const stale = this.baselineChanged(this.form.getSnapshot());
+        if (stale && !this.state.dirty) this.accept();
+        else if (stale !== this.state.stale) this.publish({ ...this.state, stale });
+      }
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.mountCount = Math.max(0, this.mountCount - 1);
+      if (this.suspendWhenUnmounted && this.mountCount === 0) {
+        this.scenario = undefined;
+        this.releaseFormSubscription();
+      }
+    };
   }
 
   readonly getSnapshot = (): RoutingEditorSnapshot => this.state;
@@ -394,7 +519,7 @@ export class RoutingEditor {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-  dispose(): void { this.disposed = true; this.stop(); this.listeners.clear(); }
+  dispose(): void { this.disposed = true; this.scenario = undefined; this.releaseFormSubscription(); this.listeners.clear(); }
 
   private publish(state: RoutingEditorSnapshot): void {
     if (this.disposed) return;
@@ -422,43 +547,50 @@ export class RoutingEditor {
 
   private baselineChanged(host: RoutingFormSnapshot): boolean {
     if (!host.value || host.status !== 'ready' || host.revision !== this.state.revision) return true;
-    try { return routingConfigFingerprint(routingFormConfig(host.value)) !== this.savedFingerprint; }
+    try { return routingFormFingerprint(host.value) !== this.sourceFingerprint; }
     catch { return true; }
   }
 
-  private computeDirty(draft: RoutingDraft): boolean {
-    if (this.savedFingerprint === undefined) return true;
+  private dirtySections(draft: RoutingDraft): RoutingDirtySection[] {
+    const saved = this.savedConfig!;
+    let before, after;
     try {
-      return routingConfigFingerprint(routingDraftToConfig(draft)) !== this.savedFingerprint;
+      const parsed = routingDraftToConfig(draft);
+      if (fingerprintNormalized(parsed) === this.savedFingerprint) return [];
+      before = sectionValues(saved);
+      after = sectionValues(parsed);
     } catch {
-      return true;
+      before = sectionValues(draftFromConfig(saved));
+      after = sectionValues(draft);
     }
+    return (Object.keys(before) as RoutingDirtySection[]).filter(key =>
+      JSON.stringify(before[key]) !== JSON.stringify(after[key]));
   }
 
   private accept(notice?: 'saved'): void {
+    this.scenario = undefined;
     const host = this.form.getSnapshot();
     try {
       const config = host.value === undefined ? undefined : routingFormConfig(host.value);
-      const fingerprint = config === undefined ? undefined : routingConfigFingerprint(config);
-      const partial = !notice && this.state.error?.kind === 'grantFailed' && this.savedFingerprint === fingerprint
-        ? this.state.error : undefined;
+      this.sourceFingerprint = host.value && routingFormFingerprint(host.value);
       this.savedConfig = config;
-      this.savedFingerprint = fingerprint;
+      this.savedFingerprint = config && fingerprintNormalized(config);
       this.persistedCustomIds = new Set(config?.custom.map(entry => entry.id) ?? []);
-      const draft = config === undefined ? undefined : routingConfigToDraft(config, this.persistedCustomIds);
+      const draft = config === undefined ? undefined : draftFromConfig(config, this.persistedCustomIds);
       this.customBindings.clear();
       this.explicitTargets.clear();
       if (draft) this.remember(draft, true);
       this.publish({
-        draft, revision: host.revision, dirty: false, saving: false, stale: false,
-        issue: undefined, error: partial, notice,
+        draft, revision: host.revision, dirty: false, dirtySections: [], saving: false, stale: false,
+        issue: undefined, error: undefined, notice,
       });
     } catch (error) {
       this.savedConfig = undefined;
       this.savedFingerprint = undefined;
+      this.sourceFingerprint = undefined;
       this.persistedCustomIds.clear();
       this.publish({
-        ...this.state, draft: undefined, revision: host.revision, dirty: false, saving: false, stale: false,
+        ...this.state, draft: undefined, revision: host.revision, dirty: false, dirtySections: [], saving: false, stale: false,
         issue: undefined, error: { kind: 'validation', detail: error instanceof Error ? error.message : String(error) }, notice: undefined,
       });
     }
@@ -466,13 +598,20 @@ export class RoutingEditor {
 
   edit(draft: RoutingDraft, revision = this.state.revision): void {
     const host = this.form.getSnapshot();
-    if (this.disposed || this.state.saving || host.status !== 'ready' || !host.writable) return;
+    if (this.disposed || !this.savedConfig || this.state.saving || host.status !== 'ready' || !host.writable) return;
     const stale = host.revision !== revision || this.baselineChanged(host);
     const cloned = structuredClone(draft);
+    // Editing the default itself selects a fixed route. An untouched explicit default stays dormant.
+    if (cloned.defaultTarget.mode === 'explicit' && !sameExplicitTarget(cloned.defaultTarget, this.state.draft?.defaultTarget)) {
+      delete cloned.smart;
+    }
     if (cloned.scenarioRoutes && !Object.keys(cloned.scenarioRoutes).length) delete cloned.scenarioRoutes;
+    restoreOmissions(cloned, this.savedConfig);
+    if (this.scenario) this.trackScenarioEdit(this.state.draft!, cloned);
     this.remember(cloned);
+    const dirtySections = this.dirtySections(cloned);
     this.publish({
-      ...this.state, draft: cloned, revision, dirty: this.computeDirty(cloned), stale,
+      ...this.state, draft: cloned, revision, dirty: dirtySections.length > 0, dirtySections, stale,
       issue: undefined, error: undefined, notice: undefined,
     });
   }
@@ -509,7 +648,11 @@ export class RoutingEditor {
     if (!draft) return;
     if (section === 'default') {
       if (binding.mode === 'default') return;
-      this.edit({ ...draft, defaultTarget: binding }, revision);
+      const next = { ...draft, defaultTarget: binding };
+      // Re-selecting a dormant model is an explicit choice, even if its tuple is unchanged.
+      if (binding.mode === 'explicit') delete next.smart;
+      else if (this.savedConfig?.smart) next.smart = this.savedConfig.smart;
+      this.edit(next, revision);
       return;
     }
     if (isBuiltinId(section)) {
@@ -616,30 +759,116 @@ export class RoutingEditor {
     this.edit({...draft,scenarioRoutes:routes});
   }
 
-  async fillScenarioRoutes(load: () => Promise<Record<string, ScenarioRouteRule>>, supported?: (endpoint: ScenarioRouteRule['primary']) => string[]): Promise<'filled'|'empty'|'stale'> {
-    const {draft,revision} = this.state;
-    if (!draft || this.state.stale || this.state.saving) return 'stale';
+  private trackScenarioEdit(before: RoutingDraft, after: RoutingDraft): void {
+    const edited = this.scenario?.edited;
+    if (!edited || JSON.stringify([before.localAgents, before.effortProfile]) !== JSON.stringify([after.localAgents, after.effortProfile])) {
+      this.scenario = undefined;
+      return;
+    }
+    // A fill may finish for untouched groups. Remember edits even if later undone.
+    for (const id of new Set([...Object.keys(before.scenarioRoutes ?? {}), ...Object.keys(after.scenarioRoutes ?? {})])) {
+      if (JSON.stringify(before.scenarioRoutes?.[id]) === JSON.stringify(after.scenarioRoutes?.[id])) continue;
+      if (!SCENARIO_GROUP_IDS.has(id)) { this.scenario = undefined; return; }
+      edited.add(id);
+    }
+  }
+
+  private scenarioReady(): boolean {
+    const host = this.form.getSnapshot();
+    return !this.disposed && (!this.suspendWhenUnmounted || this.mountCount > 0)
+      && !!this.state.draft && !this.state.stale && !this.state.saving
+      && host.writable && !this.baselineChanged(host);
+  }
+
+  private beginScenario(request: ScenarioRequest) {
+    if (!this.scenarioReady()) return;
+    const previous = this.scenario;
+    this.scenario = request;
+    if (previous?.preview || this.state.error?.kind === 'previewChanged') {
+      this.publish({ ...this.state, error: this.state.error?.kind === 'previewChanged' ? undefined : this.state.error });
+    }
+    return true;
+  }
+
+  private isCurrent(request: ScenarioRequest): boolean {
+    return this.scenario === request && this.scenarioReady() && request.current?.() !== false;
+  }
+
+  async fillScenarioRoutes(load: ScenarioLoader, supported?: SupportedEfforts): Promise<'filled'|'empty'|'stale'> {
+    const { status } = await this.fillScenarioRoutesDetailed(load, supported);
+    return status === 'filled' || status === 'stale' ? status : 'empty';
+  }
+
+  async fillScenarioRoutesDetailed(load: ScenarioLoader, supported?: SupportedEfforts, current?: () => boolean): Promise<ScenarioFillReport> {
     const edited = new Set<string>();
-    const stop = this.subscribe(() => {
-      for (const {id} of SCENARIO_GROUPS) {
-        if (JSON.stringify(this.state.draft?.scenarioRoutes?.[id]) !== JSON.stringify(draft.scenarioRoutes?.[id])) edited.add(id);
+    const request = { edited, current };
+    const proposed = this.beginScenario(request) && await load();
+    const filledIds: string[] = [], skippedExistingIds: string[] = [], skippedIncompatibleIds: string[] = [];
+    const report = (status: ScenarioFillStatus) => ({ status, filledIds, skippedExistingIds, skippedIncompatibleIds });
+    if (!proposed || !this.isCurrent(request)) return report('stale');
+    this.scenario = undefined;
+    const draft = this.state.draft!;
+    const routes = { ...draft.scenarioRoutes };
+    for (const { id } of SCENARIO_GROUPS) {
+      if (edited.has(id)) continue;
+      const before = routes[id] ?? {};
+      if (before.primary || before.fallback) { skippedExistingIds.push(id); continue; }
+      const row = proposed[id];
+      if (!row?.primary) continue;
+      const { after, effortCleared } = proposedRule(before, row, supported);
+      if (effortCleared) { skippedIncompatibleIds.push(id); continue; }
+      routes[id] = after;
+      filledIds.push(id);
+    }
+    if (filledIds.length) {
+      this.edit({ ...draft, scenarioRoutes: routes });
+      return report('filled');
+    }
+    if (skippedIncompatibleIds.length) return report('incompatible');
+    return report(SCENARIO_GROUPS.some(({ id }) => proposed[id]?.primary) ? 'noEmpty' : 'empty');
+  }
+
+  async prepareScenarioReplace(load: ScenarioLoader, supported?: SupportedEfforts, current?: () => boolean): Promise<ScenarioReplacePrepareResult> {
+    const request: ScenarioRequest = { current };
+    const proposed = this.beginScenario(request) && await load();
+    if (!proposed || !this.isCurrent(request)) return { status: 'stale' };
+    const items: ScenarioReplaceItem[] = [];
+    let found = false;
+    for (const { id } of SCENARIO_GROUPS) {
+      const row = proposed[id];
+      if (!row?.primary) continue;
+      found = true;
+      const before = this.state.draft!.scenarioRoutes?.[id] ?? {};
+      const change = proposedRule(before, row, supported);
+      if (JSON.stringify([before.primary, before.fallback]) !== JSON.stringify([change.after.primary, change.after.fallback]) || change.effortCleared) {
+        items.push(structuredClone({ groupId: id, before, ...change }));
       }
-    });
-    try {
-      const proposed = await load();
-      const current = this.state;
-      if (this.disposed || !current.draft || current.stale || current.saving || current.revision !== revision) return 'stale';
-      if (!Object.values(proposed).some(row => row.primary)) return 'empty';
-      const routes = {...current.draft.scenarioRoutes};
-      for (const {id} of SCENARIO_GROUPS) {
-        const row = proposed[id];
-        if (!row?.primary || edited.has(id)) continue;
-        const effort = routes[id]?.effort;
-        routes[id] = {primary:row.primary, ...(row.fallback && {fallback:row.fallback}), ...(effort && (!supported || supported(row.primary).includes(effort)) && {effort})};
-      }
-      this.edit({...current.draft,scenarioRoutes:routes},revision);
-      return 'filled';
-    } finally { stop(); }
+    }
+    if (!items.length) return { status: found ? 'unchanged' : 'empty' };
+    request.preview = { items };
+    return { status: 'ready', preview: request.preview };
+  }
+
+  isScenarioReplacePreviewValid(preview: ScenarioReplacePreview): boolean {
+    return this.scenario?.preview === preview && this.isCurrent(this.scenario);
+  }
+
+  cancelScenarioReplace(preview: ScenarioReplacePreview): void {
+    if (this.scenario?.preview === preview) this.scenario = undefined;
+  }
+
+  applyScenarioReplace(preview: ScenarioReplacePreview): boolean {
+    if (!this.isScenarioReplacePreviewValid(preview)) {
+      this.publish({ ...this.state, error: { kind: 'previewChanged', detail: '' } });
+      return false;
+    }
+    const draft = this.state.draft!;
+    const routes = { ...draft.scenarioRoutes };
+    for (const item of preview.items) {
+      if (SCENARIO_GROUP_IDS.has(item.groupId)) routes[item.groupId] = item.after;
+    }
+    this.edit({ ...draft, scenarioRoutes: routes });
+    return true;
   }
 
   discard(): void { if (!this.disposed && !this.state.saving) this.accept(); }
@@ -649,7 +878,7 @@ export class RoutingEditor {
     if (this.disposed || this.state.saving || !this.state.draft || host.status !== 'ready' || !host.writable) return false;
     try {
       if (revision === undefined || revision !== host.revision || revision !== this.state.revision
-        || preview.baselineFingerprint !== routingConfigFingerprint(routingDraftToConfig(this.state.draft))) {
+        || preview.baselineFingerprint !== fingerprintNormalized(routingDraftToConfig(this.state.draft))) {
         this.publish({ ...this.state, error: { kind: 'previewChanged', detail: '' } });
         return false;
       }
@@ -662,107 +891,64 @@ export class RoutingEditor {
   }
 
   async save(options: { catalog?: ModelCatalog; catalogReady?: boolean } = {}): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.activeSave) return this.activeSave;
     const state = this.state;
     const host = this.form.getSnapshot();
-    if (this.disposed || state.saving || !state.draft || state.revision === undefined
+    if (state.saving || !state.draft || state.revision === undefined
       || host.status !== 'ready' || !host.writable) return false;
     if (state.stale || this.baselineChanged(host)) {
       this.publish({ ...state, stale: true, error: { kind: 'refused', detail: '' } });
       return false;
     }
 
-    const behaviorOnlyCandidate = (() => {
-      if (!this.savedConfig) return false;
-      try {
-        const candidate = routingDraftToConfig(state.draft);
-        return sameEffectiveActiveTargets(candidate, this.savedConfig);
-      } catch {
-        return false;
-      }
-    })();
-
     const catalogReady = options.catalogReady ?? options.catalog !== undefined;
-    const policyOnly = this.savedConfig !== undefined && policyOnlyEdit(state.draft, this.savedConfig);
-    const policyChange = !!this.savedConfig && changesPolicy(state.draft, this.savedConfig);
-    const retryRoutes = !state.dirty ? state.error?.retryRoutes : undefined;
-    if (!retryRoutes && !policyOnly && (!behaviorOnlyCandidate || catalogReady)) {
-      const before = this.savedConfig;
-      const sameBindings = !!before && (() => {
-        try {
-          const after = routingDraftToConfig(state.draft!);
-          const targets = (c: RoutingConfig) => JSON.stringify([c.defaultTarget, c.builtins, c.custom.map(x => [x.id, x.binding, x.enabled])]);
-          return targets(before) === targets(after);
-        } catch { return false; }
-      })();
-      const issue = routingDraftIssue(state.draft, options.catalog, catalogReady, !!state.draft.reviewed?.useAutomaticPool || ((policyChange || !!state.draft.smart || !!state.draft.scenarioRoutes) && sameBindings));
-      if (issue) {
-        this.publish({ ...state, issue, error: undefined, notice: undefined });
-        return false;
-      }
+    const issue = routingDraftIssue(
+      state.draft,
+      options.catalog,
+      catalogReady,
+      (section, target) => isUnchangedActiveTarget(section, target, this.savedConfig),
+    );
+    if (issue) {
+      this.publish({ ...state, issue, error: undefined, notice: undefined });
+      return false;
     }
 
     let parsedConfig: RoutingConfig;
-    try { parsedConfig = configForSave(state.draft,this.savedConfig); }
+    try { parsedConfig = routingDraftToConfig(state.draft); }
     catch (error) {
       this.publish({ ...state, error: { kind: 'validation', detail: error instanceof Error ? error.message : String(error) } });
       return false;
     }
 
-    const required = retryRoutes ?? routingSaveGrantRoutes(state.draft, this.savedConfig, parsedConfig);
-    const grant = planModelGrant(required, this.grants.getSnapshot());
-    const configDirty = this.savedFingerprint === undefined || routingConfigFingerprint(parsedConfig) !== this.savedFingerprint;
-    if (!configDirty && grant.kind === 'complete') return false;
-    if (grant.kind === 'unavailable' || grant.kind === 'readOnly') {
-      if (!retryRoutes) this.publish({ ...state, error: { kind: grant.kind === 'readOnly' ? 'grantReadOnly' : 'grantUnavailable', detail: '' }, notice: undefined });
-      return false;
-    }
+    const configDirty = fingerprintNormalized(parsedConfig) !== this.savedFingerprint;
+    if (!configDirty) return false;
 
+    this.scenario = undefined;
     this.publish({ ...state, saving: true, issue: undefined, error: undefined, notice: undefined });
-    try {
-      // Never grant on a failed/stale routing write. Re-saving an unchanged config only repairs authorization.
-      if (configDirty && !await this.form.mutate(routingConfigMutations(parsedConfig), state.revision)) {
+    const run = (async () => {
+      try {
+        if (!await this.form.mutate(routingConfigMutations(parsedConfig, host.value?.routing === undefined), state.revision)) {
+          this.publish({
+            ...state, saving: false, stale: this.baselineChanged(this.form.getSnapshot()),
+            error: { kind: 'refused', detail: '' }, notice: undefined,
+          });
+          return false;
+        }
+      } catch (error) {
         this.publish({
-          ...state, saving: false, stale: this.form.getSnapshot().revision !== state.revision,
-          error: { kind: 'refused', detail: '' }, notice: undefined,
+          ...state, saving: false, stale: this.baselineChanged(this.form.getSnapshot()),
+          error: { kind: 'transport', detail: error instanceof Error ? error.message : String(error) }, notice: undefined,
         });
         return false;
       }
-    } catch (error) {
-      this.publish({
-        ...state, saving: false, stale: this.form.getSnapshot().revision !== state.revision,
-        error: { kind: 'transport', detail: error instanceof Error ? error.message : String(error) }, notice: undefined,
-      });
-      return false;
-    }
-
-    try {
-      if (grant.kind === 'write') {
-        // The two settings entries have separate revisions. A newer routing edit may have disabled a category.
-        const live = this.form.getSnapshot();
-        if (live.revision !== state.revision) {
-          const active = live.value && requiredModelRoutes(routingFormConfig(live.value));
-          if (!active || required.some(r => !active.some(a => a.provider === r.provider && a.model === r.model))) {
-            this.accept();
-            this.publish({...this.state,error:{kind:'refused',detail:''}});
-            return false;
-          }
-        }
-        const accepted = await this.grants.mutate([
-          { op: 'set', path: ['enabled'], value: true },
-          { op: 'set', path: ['allowedModels'], value: grant.routes },
-        ], grant.revision);
-        if (!accepted) throw new Error('Authorization write refused');
-      }
-      if (planModelGrant(required, this.grants.getSnapshot()).kind !== 'complete') throw new Error('Authorization not confirmed');
-    } catch {
-      this.accept(); // Config is already persisted. Retry from current Host revisions without rewriting it.
-      if (this.savedFingerprint === routingConfigFingerprint(parsedConfig)) {
-        this.publish({ ...this.state, error: { kind: 'grantFailed', detail: '', retryRoutes:required }, notice: undefined });
-      }
-      return false;
-    }
-
-    this.accept('saved');
-    return true;
+      if (this.disposed) return false;
+      this.accept('saved');
+      return true;
+    })().finally(() => {
+      if (this.activeSave === run) this.activeSave = undefined;
+    });
+    this.activeSave = run;
+    return run;
   }
 }

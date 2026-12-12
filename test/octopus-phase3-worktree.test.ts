@@ -165,7 +165,7 @@ exec "$@"
     const resume = { resume_run_id: first.runId };
     await assert.rejects(invoke('next', { ...resume, accountId: id === 'acct-a' ? 'acct-b' : 'acct-a' }),
       e => e instanceof PreparationRefused && /Cannot switch account/.test(e.message));
-    for (const [i, approval] of ['file-only', undefined, 'review'].entries()) {
+    for (const [i, approval] of ['review', 'file-only', undefined].entries()) {
       const next = await invoke('next', { ...resume, ...(approval ? { approval_policy: approval } : {}) });
       assert.equal(next.response, 'allowed,allowed,denied,denied,denied,denied,denied,denied,' + (approval === 'review' ? 'allowed' : 'denied') + ',denied,denied');
       assert.equal(next.threadId, first.threadId);
@@ -177,6 +177,8 @@ exec "$@"
       const retained = await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: i + 2 });
       assert.deepEqual(retained.evidence, next.evidence);
     }
+    await assert.rejects(invoke('next', { ...resume, approval_policy: 'review' }), /Cannot relax/);
+    assert.equal(runtime.localAgents.tracker.get(first.runId)?.turns, 4);
     if (method === 'load') {
       for (const [mode, source] of [['empty', 'host_policy'], ['intro', 'host_policy'], ['rpc', 'upstream'], ['cancel', 'peer_cancel']]) {
         await assert.rejects(invoke('next', { ...resume, prompt: 'receipt-case ' + mode }), (err: Error) => {

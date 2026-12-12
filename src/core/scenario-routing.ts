@@ -7,6 +7,7 @@ export type RouteEndpoint =
 export interface ScenarioRouteRule { primary?: RouteEndpoint; fallback?: RouteEndpoint; effort?: string }
 export type Difficulty = 'light' | 'standard' | 'heavy';
 export interface EffortProfile { preset: 'balanced' | 'fast' | 'custom'; light?: string; standard?: string; heavy?: string }
+export const DEFAULT_EFFORT_PROFILE = Object.freeze({ preset: 'balanced' } as const);
 
 const neon = 'gemini-4-neon', opus = 'claude-opus-5-5', sonnet = 'claude-sonnet-5-5';
 const astra = 'gpt-6.2-astra', sol = 'gpt-6.2-sol', terra = 'gpt-6.1-terra';
@@ -58,8 +59,8 @@ export function resolveScenarioEffort(efforts: readonly string[], category: stri
   const tier = difficulty ?? (depth === 'complex' ? 'heavy'
     : category === 'scout' || category === 'quick' ? 'light' : 'standard');
   const fixed = lock && lock !== 'auto' ? lock : undefined;
-  const target = fixed ?? (profile?.preset === 'custom' ? profile[tier] : EFFORT_PRESETS[profile?.preset ?? 'balanced'][tier])
-    ?? EFFORT_PRESETS.balanced[tier];
+  const target = fixed ?? (profile?.preset === 'custom' ? profile[tier] : EFFORT_PRESETS[profile?.preset ?? DEFAULT_EFFORT_PROFILE.preset][tier])
+    ?? EFFORT_PRESETS[DEFAULT_EFFORT_PROFILE.preset][tier];
   const candidates = efforts.filter(e => (e !== 'ultra' || fixed === 'ultra')
     && (fixed || profile?.preset !== 'fast' || !['xhigh', 'max'].includes(e)));
   if (candidates.includes(target)) return target;
@@ -82,7 +83,7 @@ export function selectedModelEffort(model: string, efforts: readonly string[], c
   difficulty: Difficulty | undefined, profile: EffortProfile | undefined, lock: string | undefined, explicit: string | undefined) {
   const value = resolveScenarioEffort(efforts,category,depth,difficulty,profile,lock,explicit);
   if (!value && !explicit && (!lock || lock === 'auto') && efforts.some(e => e !== 'ultra')) {
-    throw new IncompatibleEffortProfile(`No compatible automatic effort on selected model "${model}" for the ${profile?.preset ?? 'balanced'} profile.`);
+    throw new IncompatibleEffortProfile(`No compatible automatic effort on selected model "${model}" for the ${profile?.preset ?? DEFAULT_EFFORT_PROFILE.preset} profile.`);
   }
   return value;
 }

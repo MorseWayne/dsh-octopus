@@ -18,6 +18,7 @@ export interface StatusStoreDeps {
 export interface StatusStore {
   getSnapshot(): SnapshotState
   subscribe(listener: () => void): () => void
+  subscribePassive(listener: () => void): () => void
   applyStatus(next: StatusSnapshot): void
   dispose(): void
 }
@@ -56,6 +57,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
 
   let state: SnapshotState = initialSnapshot
   const listeners = new Set<() => void>()
+  const passiveListeners = new Set<() => void>()
   let es: EventSourceLike | null = null
   let onStatusHandler: ((ev: MessageEvent<string>) => void) | null = null
   let onErrorHandler: (() => void) | null = null
@@ -65,7 +67,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
   let disposed = false
 
   const emit = (): void => {
-    for (const listener of [...listeners]) {
+    for (const listener of new Set([...listeners, ...passiveListeners])) {
       try {
         listener()
       } catch {
@@ -89,6 +91,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
 
   const closeConnection = (resetLiveToConnecting: boolean): void => {
     generation++
+    inFlightFetch = false
     if (es) {
       if (onStatusHandler) es.removeEventListener('status', onStatusHandler)
       if (onErrorHandler) es.removeEventListener('error', onErrorHandler)
@@ -115,7 +118,8 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
     }
 
     if (!es) {
-      const gen = ++generation
+      // With no EventSource, another subscriber must not invalidate an in-flight GET.
+      const gen = generation
       const created = createEventSource('/plugins/agy-acp/events')
       if (created) {
         es = created
@@ -144,13 +148,13 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
       inFlightFetch = true
       void fetchStatus()
         .then((snap) => {
-          inFlightFetch = false
           if (disposed || gen !== generation) return
+          inFlightFetch = false
           dispatch(snap ? { type: 'initial', value: snap } : { type: 'readFailed' })
         })
         .catch(() => {
-          inFlightFetch = false
           if (disposed || gen !== generation) return
+          inFlightFetch = false
           dispatch({ type: 'readFailed' })
         })
     }
@@ -178,6 +182,12 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
         }
       }
     },
+    subscribePassive(listener: () => void): () => void {
+      passiveListeners.add(listener)
+      return () => {
+        passiveListeners.delete(listener)
+      }
+    },
     applyStatus(next: StatusSnapshot): void {
       if (isValidSnapshot(next)) {
         dispatch({ type: 'action', value: next })
@@ -191,6 +201,7 @@ export function createStatusStore(deps: StatusStoreDeps = {}): StatusStore {
       }
       closeConnection(false)
       listeners.clear()
+      passiveListeners.clear()
     },
   }
 }

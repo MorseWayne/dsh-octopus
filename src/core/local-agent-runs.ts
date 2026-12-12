@@ -1,4 +1,4 @@
-import type { WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
+import type { TurnInputRequirements, WorkspaceRequirement, WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from './local-turn-receipt.ts';
 export type { LocalTurnReceipt, LocalTaskReport } from './local-turn-receipt.ts';
 import type { DelegatedApprovalPolicy, LocalAgentRunEvidence, RouteDecisionExplanation } from './agent-adapter.ts';
@@ -49,7 +49,7 @@ export interface WorktreeConflictPreparation {
   message: string;
 }
 
-export interface LocalAgentPreviewRequest extends WorkspaceRequirements {
+export interface LocalAgentPreviewRequest extends WorkspaceRequirements, TurnInputRequirements {
   category?: string;
   agent?: string;
   accountId?: string;
@@ -499,6 +499,8 @@ export interface LocalAgentRunSnapshot {
   readOnly: boolean;
   readPaths?: string[];
   cwd?: string;
+  /** Physical identity of a direct workspace. Managed checkouts carry their own identity. */
+  cwdIdentity?: string;
   worktree?: LocalAgentWorktreeInfo;
   phase: LocalAgentRunPhase;
   phaseDetail?: string;

@@ -1,5 +1,6 @@
-import { shellWorkspaceOperations, type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
-import type { LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
+import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
+  type WorkspaceOperations, type WorkspaceRequirements } from './local-task-capabilities.ts';
+import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
 import type { BenchmarkCoverage } from './combination-benchmarks.ts';
 
 export const DELEGATED_APPROVAL_POLICIES = ['auto', 'review', 'file-only'] as const;
@@ -9,6 +10,21 @@ export function isDelegatedApprovalPolicy(value: unknown): value is DelegatedApp
   return DELEGATED_APPROVAL_POLICIES.some(policy => policy === value);
 }
 export type LocalAgentContinuationMode = 'new_thread' | 'resumed_thread' | 'restarted_with_history';
+
+/** Adapters may certify a model/effort rejection only before sending the first prompt. */
+export class AccountModelUnsupportedError extends Error {
+  readonly accountId: string;
+  readonly model: string;
+  readonly beforePrompt: boolean;
+
+  constructor(accountId: string, model: string, message: string, beforePrompt: boolean) {
+    super(message);
+    this.name = 'AccountModelUnsupportedError';
+    this.accountId = accountId;
+    this.model = model;
+    this.beforePrompt = beforePrompt;
+  }
+}
 
 // Named-account execution only. All fields are elapsed milliseconds on one monotonic clock.
 export type AgyAttemptTiming = {
@@ -69,13 +85,27 @@ export function isValidAgentId(value: unknown): value is AgentId {
     && value !== 'constructor' && value !== 'prototype' && value !== '__proto__';
 }
 
-export interface AgentCapabilityManifest {
+export interface AgentCapabilityManifest extends TurnInputCapabilities {
   readonly id: AgentId;
   readonly label: string;
   readonly atlasProvider: string;
   readonly multiAccount: boolean;
+  /** Stable selector for an unbound CLI turn, even with no managed inventory. */
+  readonly implicitAccountId?: string;
+  /** Keep an anonymous default; use stored credentials only on an explicit pin.
+   * An advertised key is not proof of authentication or remaining quota. */
+  readonly anonymousWithExplicitKeys?: true;
   readonly quotaGranularity: 'model-group' | 'account' | 'none';
+  /** Defaults for adapters registered without a saved settings entry. */
+  readonly defaultEnabled?: boolean;
+  /** Explicit adapters enter a route only through a named agent or matching scenario endpoint. */
+  readonly routingParticipation?: 'automatic' | 'explicit';
+  /** HTTP support needs a successful adapter handshake and tools/list probe. */
+  readonly mcpBridgeVerification?: 'http-handshake';
+  readonly mcpBridgeScope?: 'read-only' | 'full';
   readonly workspaceOperations?: WorkspaceOperations;
+  /** A prerequisite of this executor, even when the caller specified no constraints. */
+  readonly executionBoundary?: 'confined' | 'read-only';
   readonly supportsStrictReadOnly: boolean;
   readonly supportsWorktreeConfinement: boolean;
   readonly supportsNativeResume: boolean;
@@ -86,30 +116,54 @@ export interface AgentCapabilityManifest {
 export const BUILTIN_AGENT_MANIFESTS = {
   codex: {
     id: 'codex', label: 'Codex CLI', atlasProvider: 'openai-codex', multiAccount: false,
+    // The app-server binding sends localImage blocks, but has no scoped extra read grant.
+    supportsImageAttachments: true, supportsAdditionalReadRoots: false,
     workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
     quotaGranularity: 'account', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: true, supportsMcpBridge: ['stdio'],
   },
   agy: {
     id: 'agy', label: 'Antigravity (AGY)', atlasProvider: 'antigravity-acp', multiAccount: true,
+    supportsImageAttachments: true, supportsAdditionalReadRoots: true,
     workspaceOperations: { readOnly: shellWorkspaceOperations, writable: shellWorkspaceOperations },
     quotaGranularity: 'model-group', supportsStrictReadOnly: true, supportsWorktreeConfinement: true,
     supportsNativeResume: true, supportsLiveSteer: false, supportsMcpBridge: ['http', 'stdio'],
   },
+  opencode: {
+    id: 'opencode', label: 'OpenCode', atlasProvider: 'opencode', multiAccount: false, quotaGranularity: 'none',
+    anonymousWithExplicitKeys: true,
+    executionBoundary: 'read-only', supportsImageAttachments: false, supportsAdditionalReadRoots: false,
+    defaultEnabled: false, routingParticipation: 'explicit', mcpBridgeVerification: 'http-handshake', mcpBridgeScope: 'read-only',
+    supportsStrictReadOnly: true, supportsWorktreeConfinement: false, supportsNativeResume: true,
+    supportsLiveSteer: false, supportsMcpBridge: [],
+  },
 } as const satisfies Record<string, AgentCapabilityManifest>;
+
+export function builtinManifest(id: string): AgentCapabilityManifest | undefined {
+  if (Object.hasOwn(BUILTIN_AGENT_MANIFESTS, id)) return BUILTIN_AGENT_MANIFESTS[id as keyof typeof BUILTIN_AGENT_MANIFESTS];
+}
 
 export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
 export interface AgentAccountStatus {
+  /** Peer handshake for this account. No observation is distinct from a negative one. */
+  supportsImageAttachments?: boolean;
   /** Positively observed on this account. Absence is conclusive only for a complete inventory. */
   models?: readonly string[];
   modelsComplete?: boolean;
   unsupportedModels?: readonly string[];
   /** Only definitive observations. An empty array means the model accepts no effort. */
   modelEfforts?: Readonly<Record<string, readonly string[]>>;
+  /** Per-account observations take precedence over the combined model catalog. */
+  modelCapabilities?: Readonly<Record<string, { imageInput?: boolean; fastTier?: boolean }>>;
   accountId: string;
   label?: string;
-  signedIn: boolean;
+  /** Omitted when login has not been established (e.g. a stored key). */
+  signedIn?: boolean;
+  /** Never enter automatic account selection. */
+  explicitOnly?: true;
+  /** A selector for the original CLI channel. Never persist it as a managed identity. */
+  implicit?: true;
   preferred?: boolean;
   quota?: LocalAgentQuotaInfo;
   quotaState?: AgentQuotaHealth;
@@ -120,7 +174,7 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
   return /^(gemini|claude)(?:[-\s]|$)/i.exec(modelId)?.[1]?.toLowerCase();
 }
 
-export interface TaskConstraints extends WorkspaceRequirements {
+export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;
@@ -129,20 +183,79 @@ export interface TaskConstraints extends WorkspaceRequirements {
   requiresMcpBridge?: boolean;
 }
 
+export function requiresMcpHandshake(manifest: AgentCapabilityManifest | undefined): boolean {
+  return !!manifest && (manifest.mcpBridgeVerification ?? builtinManifest(manifest.id)?.mcpBridgeVerification) === 'http-handshake';
+}
+
+export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undefined, status?: LocalAgentStatus): AgentCapabilityManifest['supportsMcpBridge'] {
+  if (requiresMcpHandshake(manifest)) {
+    return status?.available && status.verifiedMcpBridge === 'http' ? ['http'] : [];
+  }
+  return manifest?.supportsMcpBridge ?? [];
+}
+
+/** Host implementations available for the registered executor. A probe cannot add a binding. */
+export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentCapabilityManifest | undefined) {
+  if (!manifest) return 'none';
+  if (executor !== manifest.id) return 'unwired';
+  if (executor === 'opencode') return 'opencode-team';
+  if (manifest.mcpBridgeScope === 'read-only' || requiresMcpHandshake(manifest)) return 'unwired';
+  return manifest.supportsMcpBridge.length ? 'shared' : 'none';
+}
+
+/** Shared by ranking and admission. A live executor can lose confinement after discovery. */
+export function executorRefusal(id: string, manifest: AgentCapabilityManifest | undefined,
+  boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements) {
+  const label = manifest?.label ?? id;
+  const policy = builtinManifest(id)?.executionBoundary ?? manifest?.executionBoundary;
+  if (policy === 'read-only' && boundary !== 'read-only') return `${label} requires read-only execution.`;
+  if (policy === 'confined' && !(boundary === 'read-only' ? manifest?.supportsStrictReadOnly : manifest?.supportsWorktreeConfinement))
+    return `${label} requires a live confined child session for ${boundary} execution. Restore confinement before retrying.`;
+  return executorInputRefusal(id, manifest, needs);
+}
+
+export function executorInputRefusal(id: string, manifest: AgentCapabilityManifest | undefined, needs?: TurnInputRequirements) {
+  if (!needs?.requiresAdditionalReadRoots && !needs?.requiresImageAttachment) return;
+  const bridge = hostMcpBridgeKind(id, manifest);
+  // Inline attachments need no host bridge. Extra filesystem access still requires a compatible binding.
+  const inputs = id === 'opencode' || manifest?.id !== id ? undefined
+    : bridge === 'unwired' ? { supportsImageAttachments: manifest.supportsImageAttachments === true } : manifest;
+  return unsupportedTurnInputs(manifest?.label ?? id, inputs, needs);
+}
+
+/** Expose verified transports on status.manifest for callers that read the legacy probe result. */
+export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
+  return { ...status, manifest: requiresMcpHandshake(manifest)
+    ? { ...manifest, supportsMcpBridge: effectiveMcpTransports(manifest, status) } : manifest };
+}
+
 /** Requirements decidable without a live model or account catalog. */
-export function missingManifestCapability(manifest: AgentCapabilityManifest | undefined, constraints?: TaskConstraints) {
+export function missingManifestCapability(manifest: AgentCapabilityManifest | undefined, constraints?: TaskConstraints, status?: LocalAgentStatus) {
   if (constraints?.requiresStrictReadOnly && !manifest?.supportsStrictReadOnly) return 'strict read-only';
   if (constraints?.requiresResume && !manifest?.supportsNativeResume) return 'native resume';
-  if (constraints?.requiresMcpBridge && !manifest?.supportsMcpBridge.length) return 'an MCP bridge';
+  if (constraints?.requiresMcpBridge) {
+    if (!effectiveMcpTransports(manifest, status).length) return 'an MCP bridge';
+    const kind = hostMcpBridgeKind(status?.id ?? manifest?.id, manifest);
+    if (kind !== 'shared' && kind !== 'opencode-team') return 'a compatible host tool bridge';
+  }
   if ((constraints?.requiresWorktree || constraints?.writeMode === 'worktree') && !manifest?.supportsWorktreeConfinement)
     return 'worktree confinement';
+}
+
+export function manifestRefusal(manifest: AgentCapabilityManifest | undefined, constraints: TaskConstraints | undefined, status: LocalAgentStatus) {
+  const missing = missingManifestCapability(manifest, constraints, status);
+  if (!missing) return;
+  if (missing === 'a compatible host tool bridge') return `${status.label} has no compatible host tool bridge.`;
+  if (missing === 'an MCP bridge' && requiresMcpHandshake(manifest))
+    return `Required ${status.label} HTTP MCP handshake failed or tools/list was not confirmed.`;
+  return `${status.label} cannot satisfy task constraints. This turn requires ${missing}.`;
 }
 
 export interface RouteDecisionExplanation {
   summary: string;
   benchmarkCoverage?: BenchmarkCoverage;
   selectionMode: LocalAgentSelectionMode;
-  chosen: { agent: AgentId; label: string; model: string; effort?: string; accountId?: string; quotaState: AgentQuotaHealth };
+  chosen: { agent: AgentId; label: string; model: string; effort?: string; unavailableEffort?: string; accountId?: string; quotaState: AgentQuotaHealth };
   excluded: Array<{
     agent: AgentId;
     accountId?: string;

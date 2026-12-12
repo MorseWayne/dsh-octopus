@@ -12,8 +12,9 @@ import {
   type StatusSnapshot,
 } from '../../core/agy-types.ts'
 import { sessionAccountLabel } from './account-display.ts'
+import { canNavigateToSharedTools, openSharedToolsSettings } from '../octopus-navigation.ts'
 import { AccountsPanel } from './accounts-panel.ts'
-import { ConfigFieldset, ConfigPanel, type Operation } from './config-panel.ts'
+import { ConfigFieldset, ConfigPanel, type ConfigPanelActions, type Operation } from './config-panel.ts'
 import { EnvSetupBanner } from './env-setup-banner.ts'
 import { AgyAcpToolRow, type AgyToolViewSlotProps, type PrimitivesModule } from './mirror-tool-view.ts'
 import { postJson, resetSessions, type SessionResetTarget } from './panel-actions.ts'
@@ -106,11 +107,10 @@ function sameCatalog(a: McpToolCatalogSnapshot | undefined, b: McpToolCatalogSna
 }
 
 function useStableValue<T>(value: T, isEqual: (a: T, b: T) => boolean): T {
-  const ref = React.useRef(value)
-  if (!isEqual(ref.current, value)) {
-    ref.current = value
-  }
-  return ref.current
+  const [stable, setStable] = React.useState(() => value)
+  if (isEqual(stable, value)) return stable
+  setStable(() => value)
+  return value
 }
 
 function sameConfig(a: StatusSnapshot['config'] | undefined, b: StatusSnapshot['config'] | undefined): boolean {
@@ -156,9 +156,48 @@ function useAgyAcpStatus(): StatusView {
   return { ...snapshot, applyStatus }
 }
 
+function resolveAgyLocale(locale?: 'en' | 'zh'): 'en' | 'zh' {
+  if (locale === 'en' || locale === 'zh') return locale
+  if (typeof document !== 'undefined') {
+    const lang = document.documentElement?.lang?.toLowerCase() ?? ''
+    if (lang.startsWith('en')) return 'en'
+  }
+  return 'zh'
+}
+
+export type AgyEntryTarget =
+  | { section: 'accounts'; focus?: 'accounts' | 'add-personal' | 'add-enterprise' }
+  | { section: 'env'; focus?: 'check' | 'install' }
+  | { section: 'config'; focus?: 'agy-bin' }
+
+export interface AgyUnsavedGuard {
+  requestLeave(proceed: () => void): void
+  openTarget?(target: AgyEntryTarget): void
+}
+
+export function leaveAgy(guard: AgyUnsavedGuard | null | undefined, proceed: () => void) {
+  if (guard) guard.requestLeave(proceed)
+  else proceed()
+}
+
 /** Embedded accounts and runtime settings console. */
-export function AgyAcpSettingsSection(): React.ReactNode {
-  return h(SettingsView, { ...useAgyAcpStatus(), initialPanel: 'accounts' })
+export function AgyAcpSettingsSection(props?: {
+  locale?: 'en' | 'zh'
+  onOpenDelegationSharedTools?: (() => void) | undefined
+  guardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined
+}): React.ReactNode {
+  const customJump = props?.onOpenDelegationSharedTools
+  const handleOpenDelegationSharedTools = React.useCallback(() => {
+    if (customJump) customJump()
+    else openSharedToolsSettings()
+  }, [customJump])
+  return h(SettingsView, {
+    ...useAgyAcpStatus(),
+    initialPanel: 'accounts',
+    locale: resolveAgyLocale(props?.locale),
+    onOpenDelegationSharedTools: handleOpenDelegationSharedTools,
+    ...(props?.guardRef ? { guardRef: props.guardRef } : {}),
+  })
 }
 
 type Panel = 'sessions' | 'accounts' | 'config'
@@ -200,26 +239,137 @@ export function SettingsView({
   applyStatus,
   initialPanel = 'sessions',
   inModal = false,
-}: StatusView & { initialPanel?: Panel; inModal?: boolean }): React.ReactNode {
+  locale,
+  onOpenDelegationSharedTools,
+  guardRef,
+}: StatusView & {
+  initialPanel?: Panel
+  inModal?: boolean
+  locale?: 'en' | 'zh' | undefined
+  onOpenDelegationSharedTools?: (() => void) | undefined
+  guardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined
+}): React.ReactNode {
+  const activeLocale = resolveAgyLocale(locale)
+  const isEn = activeLocale === 'en'
   React.useEffect(() => {
     ensureAgyAcpStyles()
   }, [])
 
   const [panel, setPanel] = React.useState(initialPanel)
   const [operation, setOperation] = React.useState(null as Operation)
-  const busy = operation !== null
   const [sessionMsg, setSessionMsg] = React.useState('')
   const [modelMsg, setModelMsg] = React.useState('')
   const [refreshingModels, setRefreshingModels] = React.useState(false)
-  const [configDirty, setConfigDirty] = React.useState(false)
+  const busy = operation !== null || refreshingModels
+  const [configState, setConfigState] = React.useState({ dirty: false, validationError: '' })
+  const onDirtyChange = React.useCallback((dirty: boolean, validationError: string) => {
+    setConfigState(prev => prev.dirty === dirty && prev.validationError === validationError ? prev : { dirty, validationError })
+  }, [])
+  const currentDirty = panel === 'config' && configState.dirty
+  const [pendingLeave, setPendingLeave] = React.useState<{
+    proceed: () => void; origin: HTMLElement | null; error?: string
+  } | null>(null)
+  const [busyBlocked, setBusyBlocked] = React.useState(false)
+  const configActionsRef = React.useRef<ConfigPanelActions | null>(null)
+  const guardBannerRef = React.useRef<HTMLDivElement | null>(null)
+  const [envFocusRequest, setEnvFocusRequest] = React.useState<{ seq: number; focus: 'check' | 'install' } | undefined>(undefined)
+  const [accountsFocusRequest, setAccountsFocusRequest] = React.useState<{ seq: number; focus: 'accounts' | 'add-personal' | 'add-enterprise' } | undefined>(undefined)
+  const [focusAgyBinSeq, setFocusAgyBinSeq] = React.useState(0)
+  const focusSeqRef = React.useRef(0)
+  const pendingTargetRef = React.useRef<AgyEntryTarget | null>(null)
 
-  // Keep stable references for low-frequency config slices so high-frequency SSE usage/session ticks
-  // do not trigger re-renders inside memoized ConfigPanel.
-  const emptyModelsRef = React.useRef([] as AcpModelOption[])
-  const emptyProvidersRef = React.useRef([] as ReviewProviderOption[])
+  React.useLayoutEffect(() => {
+    if (!busy) setBusyBlocked(false)
+    if (!currentDirty) setPendingLeave(null)
+  }, [busy, currentDirty])
+
+  React.useLayoutEffect(() => {
+    if (pendingLeave) guardBannerRef.current?.focus()
+  }, [pendingLeave])
+
+  const requestLeave = React.useCallback((proceed: () => void) => {
+    if (busy) {
+      setBusyBlocked(true)
+      return
+    }
+    if (!currentDirty) {
+      proceed()
+      return
+    }
+    const origin = typeof document !== 'undefined' && typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    setPendingLeave({ proceed, origin })
+  }, [busy, currentDirty])
+
+  const triggerTargetFocus = React.useCallback((target: AgyEntryTarget) => {
+    const seq = ++focusSeqRef.current
+    if (target.section === 'env') {
+      setEnvFocusRequest({ seq, focus: target.focus ?? 'check' })
+    } else if (target.section === 'accounts') {
+      setAccountsFocusRequest({ seq, focus: target.focus ?? 'accounts' })
+    } else if (target.section === 'config') {
+      setFocusAgyBinSeq(seq)
+    }
+  }, [])
+
+  const openTarget = React.useCallback((target: AgyEntryTarget) => {
+    if (busy) {
+      setBusyBlocked(true)
+      return
+    }
+    if (!status) {
+      pendingTargetRef.current = target
+      return
+    }
+    if (target.section === 'env') {
+      triggerTargetFocus(target)
+      return
+    }
+    if (panel === target.section) {
+      triggerTargetFocus(target)
+      return
+    }
+    requestLeave(() => {
+      setPanel(target.section)
+      triggerTargetFocus(target)
+    })
+  }, [busy, status, panel, requestLeave, triggerTargetFocus])
+
+  React.useEffect(() => {
+    if (!status || !pendingTargetRef.current) return
+    const queued = pendingTargetRef.current
+    pendingTargetRef.current = null
+    openTarget(queued)
+  }, [status, openTarget])
+
+  React.useImperativeHandle(guardRef, () => ({ requestLeave, openTarget }), [requestLeave, openTarget])
+
+  const guardedDelegationJump = React.useMemo(() => onOpenDelegationSharedTools
+    ? () => requestLeave(onOpenDelegationSharedTools)
+    : undefined, [onOpenDelegationSharedTools, requestLeave])
+
+  async function resolveLeave(action: 'keep' | 'discard' | 'save') {
+    const actions = configActionsRef.current
+    if (busy || !pendingLeave || !actions) return
+    if (action === 'save') {
+      const result = await actions.save()
+      if (!configActionsRef.current) return // The owning slot closed while saving.
+      if (!result.ok) {
+        setPendingLeave({ ...pendingLeave, error: result.error || (isEn ? 'Save failed. Draft kept.' : '保存失败，草稿已保留。') })
+        return
+      }
+    }
+    if (action === 'discard') actions.discard()
+    setPendingLeave(null)
+    pendingLeave.origin?.focus()
+    if (action !== 'keep') pendingLeave.proceed()
+  }
+
+  // Keep low-frequency config slices stable across SSE usage and session ticks.
   const stableConfig = useStableValue(status?.config, sameConfig)
-  const stableModels = useStableValue(status?.models ?? emptyModelsRef.current, sameModels)
-  const stableReviewProviders = useStableValue(status?.reviewProviders ?? emptyProvidersRef.current, sameReviewProviders)
+  const stableModels = useStableValue(status?.models ?? [], sameModels)
+  const stableReviewProviders = useStableValue(status?.reviewProviders ?? [], sameReviewProviders)
   const stableCatalog = useStableValue(status?.mcpToolCatalog, sameCatalog)
 
   const handleRefreshModels = React.useCallback(async (): Promise<void> => {
@@ -293,14 +443,15 @@ export function SettingsView({
       environment: status.environment,
       agentVersion: status.agentVersion,
       applyStatus,
-      onOpenConfig: () => setPanel('config'),
-      onOpenAccounts: () => setPanel('accounts'),
+      onOpenConfig: () => openTarget({ section: 'config', focus: 'agy-bin' }),
+      onOpenAccounts: () => openTarget({ section: 'accounts', focus: 'accounts' }),
+      focusRequest: envFocusRequest,
     }),
 
     !notice && status.enabled && !accounts.length && panel !== 'accounts'
       ? h('div', { className: 'agy-acp-notice', role: 'status' },
           h('span', null, '尚未添加账号。添加账号后才能使用 Antigravity 模型。'),
-          h('button', { type: 'button', className: 'agy-acp-btn agy-acp-btn--sm', onClick: () => setPanel('accounts') }, '前往添加账号'))
+          h('button', { type: 'button', className: 'agy-acp-btn agy-acp-btn--sm', onClick: () => requestLeave(() => setPanel('accounts')) }, '前往添加账号'))
       : null,
 
     // Diagnostic error banner (from Phase 2 sanitized lastError)
@@ -331,6 +482,48 @@ export function SettingsView({
       ? h('div', { role: 'status', className: 'agy-acp-notice', style: { padding: '8px 12px' } }, modelMsg)
       : null,
 
+    busyBlocked && busy
+      ? h('div', { role: 'alert', className: 'agy-acp-notice agy-acp-notice--warn' },
+          isEn ? 'Wait for the AGY operation to finish.' : '请等待 AGY 操作完成。')
+      : null,
+
+    pendingLeave && currentDirty
+      ? h('div', {
+          ref: guardBannerRef,
+          tabIndex: -1,
+          role: 'alertdialog',
+          'aria-label': isEn ? 'Unsaved AGY configuration' : 'AGY 配置有未保存修改',
+          className: 'agy-acp-guard-banner',
+          'data-agy-unsaved-guard': 'true',
+          onKeyDown: (event: React.KeyboardEvent) => {
+            if (event.key !== 'Escape') return
+            event.preventDefault()
+            event.stopPropagation()
+            void resolveLeave('keep')
+          },
+        },
+        h('strong', null, isEn ? 'Save AGY main-chat changes before leaving?' : '离开前保存 AGY 主对话设置？'),
+        h('span', null, isEn ? 'AGY saves separately from Octopus.' : 'AGY 与 Octopus 派单设置独立保存。'),
+        (pendingLeave.error || configState.validationError)
+          ? h('div', { role: 'alert', style: { color: theme.stateError } }, pendingLeave.error || configState.validationError)
+          : null,
+        h('div', { className: 'agy-acp-guard-actions' },
+          h('button', {
+            type: 'button', disabled: busy, className: 'agy-acp-btn agy-acp-btn--sm',
+            onClick: () => void resolveLeave('keep'),
+          }, isEn ? 'Keep editing' : '继续编辑'),
+          h('button', {
+            type: 'button', disabled: busy, className: 'agy-acp-btn agy-acp-btn--sm agy-acp-btn--danger',
+            onClick: () => void resolveLeave('discard'),
+          }, isEn ? 'Discard & leave' : '放弃修改并离开'),
+          h('button', {
+            type: 'button', disabled: busy || Boolean(configState.validationError),
+            className: 'agy-acp-btn agy-acp-btn--sm agy-acp-btn--primary',
+            onClick: () => void resolveLeave('save'),
+          }, operation === 'save' ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Save & leave' : '先保存再离开')),
+        ))
+      : null,
+
     // Segmented console navigation tabs
     h(
       'div',
@@ -338,7 +531,7 @@ export function SettingsView({
       ...([
         ['sessions', `会话与用量 · ${sessions.length}${status.mcpBridge?.lastError ? '（桥接告警）' : ''}`],
         ['accounts', `账号与配额 · ${accounts.length}${attentionCount ? `（${attentionCount} 个快照告警）` : ''}`],
-        ['config', `桥接配置${configDirty ? ' · 未保存' : ''}`],
+        ['config', `桥接配置${currentDirty ? ' · 未保存' : ''}`],
       ] as const).map(([key, label]) =>
         h(
           'button',
@@ -346,7 +539,10 @@ export function SettingsView({
             key,
             type: 'button',
             'aria-pressed': panel === key,
-            onClick: () => setPanel(key),
+            onClick: () => {
+              if (key === panel) return
+              requestLeave(() => setPanel(key))
+            },
             className: 'agy-acp-tab',
           },
           label,
@@ -368,6 +564,8 @@ export function SettingsView({
           resettingSessions: operation === 'resetSessions',
           sessionMsg,
           onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
+          locale: activeLocale,
+          onOpenDelegationSharedTools: guardedDelegationJump,
         })
       : panel === 'accounts'
         ? h(AccountsPanel, {
@@ -383,6 +581,7 @@ export function SettingsView({
             activeLogin: status.activeLogin,
             serverPlatform: status.serverPlatform,
             applyStatus,
+            focusRequest: accountsFocusRequest,
           })
         : stableConfig
           ? h(ConfigPanel, {
@@ -398,7 +597,11 @@ export function SettingsView({
               onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
               onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
               applyStatus,
-              onDirtyChange: setConfigDirty,
+              onDirtyChange,
+              locale: activeLocale,
+              onOpenDelegationSharedTools: guardedDelegationJump,
+              actionsRef: configActionsRef,
+              focusAgyBinSeq,
             })
           : null,
   )
@@ -414,8 +617,29 @@ function portalToBody(node: React.ReactNode): React.ReactNode {
 /** Compact header badge + body-portaled console modal (`conversation.session.header.actions`). */
 function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
   const [open, setOpen] = React.useState(false)
+  const modalGuardRef = React.useRef<AgyUnsavedGuard | null>(null)
   const state = useAgyAcpStatus()
   const { status, stream } = state
+
+  const dialogRef = React.useRef<HTMLDivElement>(null)
+  const badgeRef = React.useRef<HTMLButtonElement>(null)
+  const jumpAfterClose = React.useRef(false)
+  const requestModalClose = React.useCallback(() => {
+    leaveAgy(modalGuardRef.current, () => setOpen(false))
+  }, [])
+
+  React.useLayoutEffect(() => {
+    if (!open) {
+      if (jumpAfterClose.current) {
+        jumpAfterClose.current = false
+        openSharedToolsSettings()
+      }
+      return
+    }
+    const trigger = badgeRef.current
+    dialogRef.current?.querySelector<HTMLButtonElement>('.agy-acp-modal-close')?.focus()
+    return () => { if (!jumpAfterClose.current) trigger?.focus() }
+  }, [open])
 
   React.useEffect(() => {
     ensureAgyAcpStyles()
@@ -424,7 +648,10 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
   React.useEffect(() => {
     if (!open || typeof window === 'undefined') return
     const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Escape') setOpen(false)
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
+        ev.preventDefault()
+        requestModalClose()
+      }
     }
     window.addEventListener('keydown', onKey)
     const prevOverflow = typeof document !== 'undefined' && document.body ? document.body.style.overflow : ''
@@ -437,7 +664,7 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
         document.body.style.overflow = prevOverflow
       }
     }
-  }, [open])
+  }, [open, requestModalClose])
 
   const notice = snapshotNotice(state)
   const current = !notice ? status?.sessions.find(s => s.dshSessionKey === props?.sessionId) : undefined
@@ -473,14 +700,27 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
           'div',
           {
             onClick: (ev: { target: unknown; currentTarget: unknown }) => {
-              if (ev.target === ev.currentTarget) setOpen(false)
+              if (ev.target === ev.currentTarget) requestModalClose()
             },
             style: styles.modalOverlay,
           },
           h(
             'div',
             {
+              ref: dialogRef,
               role: 'dialog',
+              onKeyDown: (ev: React.KeyboardEvent<HTMLDivElement>) => {
+                if (ev.key !== 'Tab' || ev.defaultPrevented) return
+                const controls = Array.from(ev.currentTarget.querySelectorAll<HTMLElement>(
+                  'button, input, a[href], select, textarea, summary, [tabindex="0"]',
+                )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length)
+                const first = controls[0], last = controls.at(-1)
+                if (first && last && ev.target === (ev.shiftKey ? first : last)) {
+                  ev.preventDefault()
+                  const target = ev.shiftKey ? last : first
+                  target.focus()
+                }
+              },
               'aria-modal': 'true',
               'aria-label': 'Antigravity ACP 控制台',
               style: styles.modalDialog,
@@ -505,7 +745,7 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
                   'button',
                   {
                     type: 'button',
-                    onClick: () => setOpen(false),
+                    onClick: requestModalClose,
                     title: '关闭 (Esc)',
                     'aria-label': '关闭控制台',
                     className: 'agy-acp-modal-close',
@@ -518,7 +758,19 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
             h(
               'div',
               { className: 'agy-acp-modal-body' },
-              h(SettingsView, { ...state, inModal: true }),
+              h(SettingsView, {
+                ...state,
+                inModal: true,
+                guardRef: modalGuardRef,
+                ...(canNavigateToSharedTools()
+                  ? {
+                      onOpenDelegationSharedTools: () => {
+                        jumpAfterClose.current = true
+                        setOpen(false)
+                      },
+                    }
+                  : {}),
+              }),
             ),
           ),
         ),
@@ -532,10 +784,12 @@ function AgyAcpConsoleWidget(props?: SlotOwnerProps): React.ReactNode {
       'button',
       {
         type: 'button',
+        ref: badgeRef,
         className: 'agy-acp-header-badge',
         onClick: (ev: { stopPropagation?: () => void }) => {
           ev.stopPropagation?.()
-          setOpen((v: boolean) => !v)
+          if (open) requestModalClose()
+          else setOpen(true)
         },
         title: current
           ? `${current.currentModel} · 使用账号 ${sessionAccountLabel(current.accountId, status?.accounts ?? [])} · 推理强度 ${effortLabel(current.currentEffort) || '未报告'} · ACP 上下文 ${contextLabel(current)}`

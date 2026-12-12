@@ -36,6 +36,16 @@ const h = React.createElement
 
 export type Operation = 'save' | 'resetConfig' | 'resetSessions' | null
 
+export interface ConfigPanelSaveResult {
+  ok: boolean
+  error?: string | undefined
+}
+
+export interface ConfigPanelActions {
+  save(): Promise<ConfigPanelSaveResult>
+  discard(): void
+}
+
 function clampIdleMinutes(ms: number | undefined): number {
   const raw = typeof ms === 'number' && Number.isFinite(ms) ? Math.round(ms / 60_000) : 30
   return Math.min(SESSION_IDLE_TTL_MAX_MS / 60_000, Math.max(SESSION_IDLE_TTL_MIN_MS / 60_000, raw))
@@ -102,11 +112,13 @@ function equalBaseline(a: FormBaseline, b: FormBaseline): boolean {
 
 /** Native fieldset semantics lock all descendant controls, including any future configuration fields. */
 export function ConfigFieldset({
+  ref,
   operation,
   hidden,
   onEdit,
   children,
 }: {
+  ref?: React.Ref<HTMLFieldSetElement>
   operation: Operation
   hidden?: boolean
   onEdit: () => void
@@ -116,6 +128,7 @@ export function ConfigFieldset({
   return h(
     'fieldset',
     {
+      ref,
       disabled: writing,
       'aria-busy': writing,
       'aria-label': '桥接配置',
@@ -143,7 +156,13 @@ export interface ConfigPanelProps {
   onRefreshModels?: (() => void) | undefined
   onResetSessions: (target: SessionResetTarget) => void
   applyStatus: (next: StatusSnapshot) => void
-  onDirtyChange?: (dirty: boolean) => void
+  onDirtyChange?: (dirty: boolean, validationError: string) => void
+  locale?: 'en' | 'zh' | undefined
+  onOpenDelegationSharedTools?: (() => void) | undefined
+  /** Fallback for standalone panels without a SettingsView navigation owner. */
+  guardUnsavedNavigation?: boolean | undefined
+  actionsRef?: React.MutableRefObject<ConfigPanelActions | null> | undefined
+  focusAgyBinSeq?: number | undefined
 }
 
 export const ConfigPanel = React.memo(function ConfigPanel({
@@ -160,11 +179,18 @@ export const ConfigPanel = React.memo(function ConfigPanel({
   onResetSessions,
   applyStatus,
   onDirtyChange,
+  locale = 'zh',
+  onOpenDelegationSharedTools,
+  guardUnsavedNavigation = false,
+  actionsRef,
+  focusAgyBinSeq,
 }: ConfigPanelProps): React.ReactNode {
+  const isEn = locale === 'en'
   const busy = operation !== null
   const writing = operation === 'save' || operation === 'resetConfig'
   const [savedMsg, setSavedMsg] = React.useState('')
   const [effortNotice, setEffortNotice] = React.useState('')
+  const [unsavedNavNotice, setUnsavedNavNotice] = React.useState('')
   const [needsSessionResetHint, setNeedsSessionResetHint] = React.useState(false)
   const [confirmResetConfig, setConfirmResetConfig] = React.useState(false)
 
@@ -204,6 +230,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     setIdleMinutes(nextBase.idleMinutes)
     setTimeoutSeconds(nextBase.timeoutSeconds)
     setEffortNotice('')
+    setUnsavedNavNotice('')
     setConfirmResetConfig(false)
   }, [])
 
@@ -242,9 +269,19 @@ export const ConfigPanel = React.memo(function ConfigPanel({
 
   const dirty = React.useMemo(() => !equalBaseline(currentForm, baseline), [currentForm, baseline])
 
-  React.useEffect(() => {
-    onDirtyChange?.(dirty)
-  }, [dirty, onDirtyChange])
+  const handleOpenDelegationSharedTools = React.useCallback(() => {
+    if (!onOpenDelegationSharedTools) return
+    if (guardUnsavedNavigation && dirty) {
+      setUnsavedNavNotice(
+        isEn
+          ? 'You have unsaved AGY main-chat bridge changes. Save or discard them below before opening delegation shared tools so your draft is not lost.'
+          : '当前 AGY 主对话桥接配置有未保存修改。请先点击下方「保存并应用」或「放弃修改」，再跳转至派单共享工具设置，以免丢失草稿。',
+      )
+      return
+    }
+    setUnsavedNavNotice('')
+    onOpenDelegationSharedTools()
+  }, [dirty, guardUnsavedNavigation, isEn, onOpenDelegationSharedTools])
 
   // Sync incoming server config only when form is clean and server config actually changed.
   React.useEffect(() => {
@@ -329,6 +366,23 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     parsedTimeoutSec <= REQUEST_TIMEOUT_MAX_MS / 1_000
 
   const advancedInvalid = !idleValid || !timeoutValid
+  const [advancedOpen, setAdvancedOpen] = React.useState(advancedInvalid)
+  const agyBinInputRef = React.useRef<HTMLInputElement | null>(null)
+  const agyBinFocusPendingRef = React.useRef(false)
+  React.useEffect(() => {
+    if (advancedInvalid) setAdvancedOpen(true)
+  }, [advancedInvalid])
+  React.useEffect(() => {
+    if (!focusAgyBinSeq) return
+    setAdvancedOpen(true)
+    agyBinFocusPendingRef.current = true
+  }, [focusAgyBinSeq])
+  React.useEffect(() => {
+    if (!agyBinFocusPendingRef.current || !(advancedOpen || advancedInvalid)) return
+    agyBinFocusPendingRef.current = false
+    agyBinInputRef.current?.scrollIntoView?.({ block: 'nearest' })
+    agyBinInputRef.current?.focus?.()
+  }, [focusAgyBinSeq, advancedOpen, advancedInvalid])
   const advancedDirty =
     agyBin !== baseline.agyBin ||
     workspaceRoot !== baseline.workspaceRoot ||
@@ -346,6 +400,10 @@ export const ConfigPanel = React.memo(function ConfigPanel({
           : incompatibleReviewEffort
             ? '当前选择的自动审查推理强度不适用于所选审查模型'
             : ''
+
+  React.useEffect(() => {
+    if (!dirty) setUnsavedNavNotice('')
+  }, [dirty])
 
   const mcpPolicyChanged =
     mcpBridge !== baseline.mcpBridge || !equalEffectiveMcpToolPolicy(mcpToolPolicy, baseline.mcpToolPolicy)
@@ -423,14 +481,17 @@ export const ConfigPanel = React.memo(function ConfigPanel({
     setMcpToolPolicy(resolveEffectiveMcpToolPolicy())
   }, [])
 
-  const handleDiscardChanges = (): void => {
+  const handleDiscardChanges = React.useCallback((): void => {
     syncFormTo(baseline)
-    setSavedMsg('已放弃未保存的修改')
-  }
+    setSavedMsg(isEn ? 'Discarded unsaved changes' : '已放弃未保存的修改')
+  }, [baseline, isEn, syncFormTo])
 
-  const handleSaveConfig = async (): Promise<void> => {
-    if (validationError) return
+  const saving = React.useRef(false)
+  const handleSaveConfig = React.useCallback(async (): Promise<ConfigPanelSaveResult> => {
+    if (validationError) return { ok: false, error: validationError }
+    if (saving.current || operation !== null) return { ok: false, error: isEn ? 'Another operation is in progress.' : '当前有操作正在进行，请稍候。' }
     const hadMcpChanges = mcpPolicyChanged
+    saving.current = true
     setOperation('save')
     setSavedMsg('')
     setConfirmResetConfig(false)
@@ -461,13 +522,26 @@ export const ConfigPanel = React.memo(function ConfigPanel({
             ? '已保存并持久化；新对话立即生效，已有活跃会话可点击按钮重置连接以刷新工具表'
             : '已保存并持久化到本机配置',
         )
-      } else {
-        setSavedMsg(res.error || '保存失败，请重试')
+        return { ok: true }
       }
+      const errMsg = res.error || (isEn ? 'Save failed. Please retry.' : '保存失败，请重试')
+      setSavedMsg(errMsg)
+      return { ok: false, error: errMsg }
     } finally {
+      saving.current = false
       setOperation(null)
     }
-  }
+  }, [
+    agyBin, applyStatus, autoReviewEffort, autoReviewModel, autoReviewProvider, defaultEffort, defaultModel,
+    geoFenceMode, isEn, mcpBridge, mcpPolicyChanged, mcpToolPolicy, operation, parsedIdleMin, parsedTimeoutSec,
+    quotaAwareScheduling, setOperation, syncFormTo, validationError, workspaceRoot,
+  ])
+
+  // The parent may only navigate using actions from a committed form.
+  const registerForm = React.useCallback((node: HTMLFieldSetElement | null) => {
+    if (actionsRef) actionsRef.current = node ? { save: handleSaveConfig, discard: handleDiscardChanges } : null
+    if (node) onDirtyChange?.(dirty, validationError)
+  }, [actionsRef, onDirtyChange, dirty, validationError, handleSaveConfig, handleDiscardChanges])
 
   const handleResetConfig = async (): Promise<void> => {
     setOperation('resetConfig')
@@ -490,7 +564,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
 
   return h(
     ConfigFieldset,
-    { operation, onEdit: () => setSavedMsg('') },
+    { ref: registerForm, operation, onEdit: () => setSavedMsg('') },
     // Card 1: Core model & auto-review routing
     h(
       'div',
@@ -770,15 +844,26 @@ export const ConfigPanel = React.memo(function ConfigPanel({
       ),
     ),
 
-    // Card 2: Reverse MCP Bridge & Tool Policy
+    // Card 2: Reverse MCP Bridge & Tool Policy (AGY main chat only; preserves all original settings)
     h(
       'div',
-      { className: 'agy-acp-card' },
+      { className: 'agy-acp-card', 'data-agy-section': 'main-chat-mcp-bridge' },
+      h(
+        'div',
+        { className: 'agy-acp-section-head', style: { marginBottom: '8px' } },
+        h(
+          'span',
+          { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info agy-acp-pill--wrap' },
+          isEn ? 'AGY main chat only — does not affect delegations' : '仅用于 AGY 主对话，不影响派单',
+        ),
+      ),
       h(ToggleSwitch, {
         checked: mcpBridge,
         onChange: setMcpBridge,
-        title: '主对话模型的反向 MCP 桥接',
-        description: '当 Antigravity 作为主对话模型时，将 DSH 工具共享给该会话。',
+        title: isEn ? 'Reverse MCP bridge for AGY main chat' : '主对话模型的反向 MCP 桥接',
+        description: isEn
+          ? 'Only for AGY main chat; does not affect delegations. Shares DSH tools when Antigravity is used as the main chat model.'
+          : '仅用于 AGY 主对话，不影响派单。当 Antigravity 作为主对话模型时，将 DSH 工具共享给该会话。',
       }),
       h(McpToolPolicyPanel, {
         enabled: mcpBridge,
@@ -791,6 +876,38 @@ export const ConfigPanel = React.memo(function ConfigPanel({
         onClearOverrides: handleClearOverrides,
         onResetPolicyDefaults: handleResetPolicyDefaults,
       }),
+      h(
+        'div',
+        { className: 'agy-acp-scope-bar' },
+        h(
+          'span',
+          { className: 'agy-acp-muted' },
+          isEn
+            ? 'Shared tools for supported local-agent delegations are managed in one place under Agents & accounts → Shared tools.'
+            : '派单给支持的本机 Agent 时的共享工具，请在「代理与账号 · 派单共享工具」中统一配置。',
+        ),
+        onOpenDelegationSharedTools
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'agy-acp-btn agy-acp-btn--sm',
+                'aria-label': isEn
+                  ? 'Go to Delegation shared tools in Agents & accounts'
+                  : '前往「代理与账号」的派单共享工具设置',
+                onClick: handleOpenDelegationSharedTools,
+              },
+              isEn ? 'Open delegation shared tools ↗' : '前往派单共享工具设置 ↗',
+            )
+          : null,
+        unsavedNavNotice
+          ? h(
+              'div',
+              { role: 'status', className: 'agy-acp-scope-warn' },
+              unsavedNavNotice,
+            )
+          : null,
+      ),
     ),
 
     h('section', { className: 'agy-acp-card' },
@@ -835,7 +952,11 @@ export const ConfigPanel = React.memo(function ConfigPanel({
 
       h(
         'details',
-        { className: 'agy-acp-collapsible', open: advancedInvalid || undefined },
+        {
+          className: 'agy-acp-collapsible',
+          open: (advancedOpen || advancedInvalid) || undefined,
+          onToggle: (e: { currentTarget: { open: boolean } }) => setAdvancedOpen(e.currentTarget.open),
+        },
         h(
           'summary',
           null,
@@ -862,6 +983,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
               null,
               h('div', { className: 'agy-acp-field-label' }, 'agy 可执行文件路径（留空自动探测）'),
               h('input', {
+                ref: agyBinInputRef,
                 type: 'text',
                 'aria-label': 'agy 可执行文件路径',
                 value: agyBin,
@@ -929,6 +1051,9 @@ export const ConfigPanel = React.memo(function ConfigPanel({
       h(
         'div',
         { style: { flex: '1 1 220px', minWidth: 0, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        dirty && savedMsg
+          ? h('span', { role: 'alert', style: { color: theme.stateError, overflowWrap: 'anywhere' } }, savedMsg)
+          : null,
         validationError
           ? h('span', { role: 'alert', style: { fontSize: '12px', fontWeight: 500, color: theme.stateError } }, validationError)
           : dirty

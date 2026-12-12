@@ -7,12 +7,18 @@ import { formatTime } from './ui-primitives.ts'
 
 const h = React.createElement
 
+export interface EnvFocusRequest {
+  seq: number
+  focus: 'check' | 'install'
+}
+
 export interface EnvSetupBannerProps {
   environment?: EnvironmentSnapshot | undefined
   agentVersion?: string | null
   applyStatus: (next: StatusSnapshot) => void
   onOpenConfig?: () => void
   onOpenAccounts?: () => void
+  focusRequest?: EnvFocusRequest | undefined
 }
 
 function levelColor(level: 'pass' | 'warn' | 'fail'): string {
@@ -33,6 +39,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
   applyStatus,
   onOpenConfig,
   onOpenAccounts,
+  focusRequest,
 }: EnvSetupBannerProps): React.ReactNode {
   const agyFound = environment?.agyFound ?? true
   const task = environment?.installTask
@@ -46,6 +53,10 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
   const [proxyInput, setProxyInput] = React.useState('')
   const [feedback, setFeedback] = React.useState('')
   const [copiedCmd, setCopiedCmd] = React.useState(false)
+  const sectionRef = React.useRef<HTMLElement | null>(null)
+  const checkBtnRef = React.useRef<HTMLButtonElement | null>(null)
+  const installBtnRef = React.useRef<HTMLButtonElement | null>(null)
+  const pendingFocusRef = React.useRef<'check' | 'install' | null>(null)
 
   // Auto-open whenever agy is missing or an installation/check failure demands attention.
   React.useEffect(() => {
@@ -53,6 +64,21 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
       setExpanded(true)
     }
   }, [agyFound, isInstalling, task?.state])
+
+  React.useEffect(() => {
+    if (!focusRequest?.seq) return
+    pendingFocusRef.current = focusRequest.focus
+    setExpanded(true)
+  }, [focusRequest?.seq, focusRequest?.focus])
+
+  React.useEffect(() => {
+    if (!environment || !expanded || !pendingFocusRef.current) return
+    const target = pendingFocusRef.current === 'check' ? checkBtnRef.current : installBtnRef.current
+    pendingFocusRef.current = null
+    sectionRef.current?.scrollIntoView?.({ block: 'nearest' })
+    if (target && !target.disabled) target.focus?.()
+    else sectionRef.current?.focus?.()
+  }, [environment, expanded, focusRequest?.seq])
 
   if (!environment) return null
 
@@ -154,7 +180,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
 
   return h(
     'section',
-    { className: cardClass, 'aria-label': '环境检查与一键准备' },
+    { ref: sectionRef, tabIndex: -1, className: cardClass, 'aria-label': '环境检查与一键准备' },
     h(
       'div',
       { className: 'agy-acp-section-head', style: { marginBottom: '10px' } },
@@ -186,6 +212,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
         h(
           'button',
           {
+            ref: checkBtnRef,
             type: 'button',
             disabled: checking || isInstalling,
             onClick: () => void handleCheck(),
@@ -224,6 +251,7 @@ export const EnvSetupBanner = React.memo(function EnvSetupBanner({
       h(
         'button',
         {
+          ref: installBtnRef,
           type: 'button',
           disabled: isInstalling || startingInstall,
           onClick: () => void handleInstall(agyFound ? 'update' : 'install'),

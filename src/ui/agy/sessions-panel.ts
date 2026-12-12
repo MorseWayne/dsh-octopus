@@ -33,6 +33,8 @@ export interface SessionsPanelProps {
   resettingSessions: boolean
   sessionMsg: string
   onResetSessions: (target: SessionResetTarget) => void
+  locale?: 'en' | 'zh' | undefined
+  onOpenDelegationSharedTools?: (() => void) | undefined
 }
 
 const CAPABILITY_ITEMS = [
@@ -55,7 +57,10 @@ export const SessionsPanel = React.memo(function SessionsPanel({
   resettingSessions,
   sessionMsg,
   onResetSessions,
+  locale = 'zh',
+  onOpenDelegationSharedTools,
 }: SessionsPanelProps): React.ReactNode {
+  const isEn = locale === 'en'
   const [confirmAll, setConfirmAll] = React.useState(false)
 
   const totals = usageTotals ?? {
@@ -144,7 +149,7 @@ export const SessionsPanel = React.memo(function SessionsPanel({
           : null,
       ),
 
-      // Bridge runtime strip
+      // Bridge runtime strip (AGY main chat only)
       mcpBridge
         ? h(
             'div',
@@ -160,15 +165,45 @@ export const SessionsPanel = React.memo(function SessionsPanel({
             },
             h(
               'div',
-              { className: 'agy-acp-muted', style: { fontSize: '11.5px' } },
-              [
-                `桥接运行态：挂载会话 ${mcpBridge.activeBridges}`,
-                `在途调用 ${mcpBridge.inFlightCalls}`,
-                `累计调用 ${mcpBridge.totalCalls}`,
-                mcpBridge.failedCalls > 0 && `失败/超时 ${mcpBridge.failedCalls}`,
-                mcpBridge.lastToolName && `最近工具 ${mcpBridge.lastToolName}`,
-                `实际传输：${mcpBridge.activeBridges > 0 ? actualTransport(mcpBridge.transport) : '未挂载'}`,
-              ].filter(Boolean).join(' · '),
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '6px 10px',
+                },
+              },
+              h(
+                'div',
+                { className: 'agy-acp-muted', style: { fontSize: '11.5px' } },
+                [
+                  isEn
+                    ? `Main-chat reverse MCP bridge (AGY main chat only — does not affect delegations): active ${mcpBridge.activeBridges}`
+                    : `主对话反向 MCP 桥接运行态（仅用于 AGY 主对话，不影响派单）：挂载会话 ${mcpBridge.activeBridges}`,
+                  isEn ? `in-flight ${mcpBridge.inFlightCalls}` : `在途调用 ${mcpBridge.inFlightCalls}`,
+                  isEn ? `total ${mcpBridge.totalCalls}` : `累计调用 ${mcpBridge.totalCalls}`,
+                  mcpBridge.failedCalls > 0 && (isEn ? `failed/timeout ${mcpBridge.failedCalls}` : `失败/超时 ${mcpBridge.failedCalls}`),
+                  mcpBridge.lastToolName && (isEn ? `last tool ${mcpBridge.lastToolName}` : `最近工具 ${mcpBridge.lastToolName}`),
+                  isEn
+                    ? `transport: ${mcpBridge.activeBridges > 0 ? actualTransport(mcpBridge.transport) : 'not mounted'}`
+                    : `实际传输：${mcpBridge.activeBridges > 0 ? actualTransport(mcpBridge.transport) : '未挂载'}`,
+                ].filter(Boolean).join(' · '),
+              ),
+              onOpenDelegationSharedTools
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'agy-acp-btn agy-acp-btn--link',
+                      'aria-label': isEn
+                        ? 'Go to Delegation shared tools in Agents & accounts'
+                        : '前往「代理与账号」的派单共享工具设置',
+                      onClick: onOpenDelegationSharedTools,
+                    },
+                    isEn ? 'Delegation shared tools ↗' : '派单共享工具设置 ↗',
+                  )
+                : null,
             ),
             mcpBridge.lastError
               ? h(
@@ -178,7 +213,41 @@ export const SessionsPanel = React.memo(function SessionsPanel({
                 )
               : null,
           )
-        : h('div', { className: 'agy-acp-caption', style: { marginBottom: '10px' } }, '桥接运行态：未上报'),
+        : h(
+            'div',
+            {
+              className: 'agy-acp-caption',
+              style: {
+                marginBottom: '10px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '6px 10px',
+              },
+            },
+            h(
+              'span',
+              null,
+              isEn
+                ? 'Main-chat reverse MCP bridge runtime (AGY main chat only — does not affect delegations): not reported'
+                : '主对话反向 MCP 桥接运行态（仅用于 AGY 主对话，不影响派单）：未上报',
+            ),
+            onOpenDelegationSharedTools
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'agy-acp-btn agy-acp-btn--link',
+                    'aria-label': isEn
+                      ? 'Go to Delegation shared tools in Agents & accounts'
+                      : '前往「代理与账号」的派单共享工具设置',
+                    onClick: onOpenDelegationSharedTools,
+                  },
+                  isEn ? 'Delegation shared tools ↗' : '派单共享工具设置 ↗',
+                )
+              : null,
+          ),
 
       // Handshake capabilities collapsible
       h(

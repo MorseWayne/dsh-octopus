@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import { envForLocalAgent } from '../agents/cli.ts';
 import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
@@ -15,6 +16,11 @@ export interface CodexLiveTurnHandle {
 
 export interface CodexRpcExecutionRequest extends Omit<LocalAgentExecutionRequest, 'agent'> {
   agent?: 'codex';
+  managed?: {
+    accountId: string;
+    home: string;
+    verify(rpc: CodexConnection): Promise<void>;
+  };
   developerInstructions?: string;
   developerInstructionsOnResume?: string;
   policyUpdateNotice?: string;
@@ -66,16 +72,36 @@ function replyToServer(method: string): Fields {
 
 class RpcError extends Error {}
 
+function checkManagedConfig(config: Fields) {
+  // A managed login must never reuse a profile, custom provider or inherited servers.
+  const provider = fields(fields(config.model_providers).openai);
+  if (config.profile || (config.model_provider != null && config.model_provider !== 'openai') ||
+      (config.cli_auth_credentials_store != null && config.cli_auth_credentials_store !== 'file') ||
+      (config.chatgpt_base_url != null && config.chatgpt_base_url !== 'https://chatgpt.com/backend-api/' &&
+        config.chatgpt_base_url !== 'https://chatgpt.com/backend-api') ||
+      config.openai_base_url || provider.base_url || provider.env_key ||
+      Object.keys(fields(config.mcp_servers)).length)
+    throw new Error('Unexpected managed Codex configuration');
+}
+
 // A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-function connect(req: CodexRpcExecutionRequest, notify: (method: string, params: Fields) => void) {
-  const child = spawn(req.command, ['app-server'], {
-    cwd: req.cwd, env: envForLocalAgent('codex', req.command), stdio: ['pipe', 'pipe', 'pipe'],
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs'> & { signal?: AbortSignal },
+  notify: (method: string, params: Fields) => void, home?: string) {
+  // Start outside the project and user home. thread/start supplies the actual workspace.
+  const env = home ? {
+    HOME: home, CODEX_HOME: home, USERPROFILE: home,
+    PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),
+  } : process.env;
+  const args = home ? ['app-server', '-c', 'cli_auth_credentials_store="file"', '-c', 'model_provider="openai"'] : ['app-server'];
+  const child = spawn(req.command, args, {
+    cwd: home ?? req.cwd, env: envForLocalAgent('codex', req.command, env), stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32', windowsHide: true,
   });
   const pending = new Map<number, ReturnType<typeof deferred<Fields>>>();
   const failure = deferred<never>();
   const closed = deferred<void>();
   let stopped: Error | undefined;
+  let verifyingAccount = false;
   let nextId = 0;
   let stderr = '';
   function stop(error: Error) {
@@ -92,6 +118,9 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
   function frame(line: string) {
     const msg = fields(JSON.parse(line));
     if (typeof msg.method === 'string') {
+      // Login itself may emit account/updated. Once an identity check begins
+      // the connection must never continue under a different identity.
+      if (verifyingAccount && msg.method === 'account/updated') throw new Error('Codex account changed');
       if ('id' in msg) send({ id: msg.id, ...replyToServer(msg.method) });
       else notify(msg.method, fields(msg.params));
     } else if (typeof msg.id === 'number') {
@@ -120,7 +149,7 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
       }
     } catch (err) { stop(new Error(`Invalid Codex RPC frame: ${err}`)); }
   });
-  child.stderr.setEncoding('utf8').on('data', (s: string) => { stderr = (stderr + s).slice(-4096); });
+  child.stderr.setEncoding('utf8').on('data', (s: string) => { if (!home) stderr = (stderr + s).slice(-4096); });
   child.on('error', stop);
   for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', stop);
   child.once('close', (code, signal) => {
@@ -128,8 +157,8 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
     stop(new Error(`Codex app-server exited (${signal ?? code}) ${stderr.trim()}`.trim()));
   });
   const abort = () => stop(new Error('Codex execution cancelled'));
-  req.signal.addEventListener('abort', abort, { once: true });
-  if (req.signal.aborted) abort();
+  req.signal?.addEventListener('abort', abort, { once: true });
+  if (req.signal?.aborted) abort();
   const timer = setTimeout(() => stop(new Error(`Codex execution timed out after ${req.timeoutMs}ms`)), req.timeoutMs);
   function kill(signal: NodeJS.Signals) {
     if (!child.pid) return;
@@ -140,7 +169,16 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
   }
   return {
     failure: failure.promise, send,
+    async initialize() {
+      await this.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '2.1.0' }, capabilities: {} });
+      send({ method: 'initialized', params: {} });
+      const settings = await this.call('config/read', {});
+      const config = fields(settings.config);
+      if (home) checkManagedConfig(config);
+      return config;
+    },
     async call(method: string, params: Fields) {
+      if (home && method === 'account/read') verifyingAccount = true;
       const id = ++nextId;
       send({ method, params, id });
       const call = deferred<Fields>();
@@ -149,7 +187,7 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
     },
     async close() {
       clearTimeout(timer);
-      req.signal.removeEventListener('abort', abort);
+      req.signal?.removeEventListener('abort', abort);
       stop(new Error('Codex turn settled'));
       child.stdin.end();
       kill('SIGTERM');
@@ -167,6 +205,8 @@ function connect(req: CodexRpcExecutionRequest, notify: (method: string, params:
     },
   };
 }
+
+export type CodexConnection = ReturnType<typeof connectCodex>;
 
 function display(value: unknown): string {
   if (value == null) return '';
@@ -247,6 +287,7 @@ function requiredId(value: unknown, kind: string): string {
 }
 
 export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<CodexRpcExecutionResult> {
+  if (req.accountId !== req.managed?.accountId) throw new Error('Codex account unavailable');
   if (req.signal.aborted) throw new Error('Codex execution cancelled before start');
   const startedAt = Date.now();
   const prefix = (req.turnIndex ?? 1) > 1 ? `t${req.turnIndex}-` : '';
@@ -295,15 +336,13 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage });
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }
-  const rpc = connect(req, notify);
+  const rpc = connectCodex(req, notify, req.managed?.home);
   const input = codexUserInput;
   async function execute() {
-    await rpc.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '2.1.0' }, capabilities: {} });
-    rpc.send({ method: 'initialized', params: {} });
-    const settings = await rpc.call('config/read', {});
-    const configObj = fields(settings.config);
+    const configObj = await rpc.initialize();
+    await req.managed?.verify(rpc);
     const inherited = fields(configObj.mcp_servers);
-    const configuredNetworkAccess = fields(configObj.sandbox_workspace_write).network_access === true;
+    const configuredNetworkAccess = !req.managed && fields(configObj.sandbox_workspace_write).network_access === true;
     let bridge = req.bridgeServerName;
     let config: Fields | undefined;
     const baseBridge = bridge ?? 'dsh';
@@ -357,6 +396,8 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
     } else opened = await start();
 
     threadId = requiredId(opened.thread, 'thread');
+    if ((req.requireOriginalThread || (req.managed && continuationMode === 'resumed')) && threadId !== req.resumeThreadId)
+      throw new Error('Repair requires the original thread.');
     event({ kind: 'meta', summary: 'Codex thread ready', threadId });
     status('codex-init', 'Codex session initialized');
     if (req.fastMode) status('codex-fast', fastApplied ? 'Codex Fast mode enabled (priority)' :

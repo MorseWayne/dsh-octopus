@@ -340,25 +340,32 @@ test('WorktreeDiffReviewer renders split & unified views cleanly without raw git
   assert.match(onlyGenHtml, /显示全部 1 个生成文件/);
 });
 
-test('scenario editor renders seven primary rows and folds category overrides in both languages', async () => {
+test('scenario editor renders seven primary rows, folds benchmarks on demand, removes duplicate code-review model controls, and keeps all category toggles', async () => {
   const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
   const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
+  const { editorStyles } = await loadUiModule('src/ui/settings-styles.tsx');
   const draft = routingConfigToDraft({version:3,scenarioRoutes:{engineering:{effort:'max'},architecture:{primary:{channel:'local',agent:'agy',model:'unknown-efforts'}},'*':{fallback:{channel:'local',agent:'codex',model:'gpt-6.2-astra'}}}});
   for (const dict of [en, zh]) {
     const html = renderToStaticMarkup(React.createElement(ScenarioRoutes, {t:makeT(dict), draft, editor:{}, disabled:false}));
     const [visible, details] = html.split('<details');
-    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 22);
+    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 21);
+    assert.match(visible!, /aria-expanded="false"[^>]*>(?:Expand benchmarks|展开跑分)/);
     assert.match(visible!, /Use model default|使用模型默认强度/);
     assert.match(visible!, /global fallback model is configured|已设置全局兜底模型/);
     assert.match(visible!, /max · (saved|已保存)/);
     assert.ok(visible!.includes(dict.scenarioFill));
+    assert.ok(visible!.includes(dict.scenarioPreviewReplace));
     for (const label of [dict.routePrimary,dict.routeFallback,dict.routeEffort]) {
       assert.equal(visible!.split(`class="dtr-scenario-label">${label}</span>`).length-1,7);
     }
-    assert.match(visible!, /@media\(max-width:640px\).*\.dtr-scenario-label\{display:block\}/);
+    assert.match(renderToStaticMarkup(editorStyles), /@container dtr-editor \(max-width: 640px\)[\s\S]*?\.dtr-scenario-label \{ display: block; \}/);
 
     assert.ok(details!.includes(dict.scenarioDetail));
     assert.equal((details!.match(/type="checkbox"/g) ?? []).length, 13);
+    assert.match(details!, /data-category-toggle="code-review"/);
+    assert.ok(details!.includes(dict.codeReviewGroupNote));
+    // Global (*) + 12 non-code-review builtins = 13 rows inside details (code-review has no duplicate model row).
+    assert.equal((details!.match(/class="dtr-scenario-row"/g) ?? []).length, 13);
   }
 });
 
@@ -661,4 +668,73 @@ test('editing a scenario clears only an incompatible lock on a changed selection
   assert.equal(editScenarioRule(original,'primary',JSON.stringify(endpoint('unknown')),supported).effort,undefined);
   assert.equal(editScenarioRule(original,'fallback',JSON.stringify(endpoint('light')),supported).effort,'max');
   assert.equal(editScenarioRule({effort:'max'},'effort','',supported).effort,undefined);
+});
+
+test('ScenarioRoutes shows fill + preview replace buttons, disabled code-review badge with kept rule, and foldable BenchmarkBoard in en/zh', async () => {
+  const { ScenarioRoutes } = await loadUiModule('src/ui/ScenarioRoutes.tsx');
+  const { BenchmarkBoard } = await loadUiModule('src/ui/BenchmarkBoard.tsx');
+  const { routingConfigToDraft } = await import('../src/ui/routing-editor.ts');
+  const draft = routingConfigToDraft({
+    version: 3,
+    scenarioRoutes: {
+      'code-review': {
+        primary: { channel: 'dsh', provider: 'openai', model: 'gpt-5' },
+      },
+    },
+    builtins: {
+      'code-review': { enabled: false, binding: { mode: 'inherit' } },
+    },
+  });
+  const enHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(en), draft, editor: {}, disabled: false }));
+  const zhHtml = renderToStaticMarkup(React.createElement(ScenarioRoutes, { t: makeT(zh), draft, editor: {}, disabled: false }));
+  for (const [html, dict] of [[enHtml, en], [zhHtml, zh]] as const) {
+    assert.ok(html.includes(dict.scenarioFill));
+    assert.ok(html.includes(dict.scenarioPreviewReplace));
+    assert.ok(html.includes(dict.codeReviewDisabledBadge));
+    assert.ok(html.includes(dict.codeReviewGroupNote));
+    assert.equal(html.includes('code-review" disabled'), false);
+  }
+  const source = {
+    status: 'ready' as const,
+    snapshot: {
+      terminal: { rows: [] },
+      frontier: { rows: [] },
+    },
+    refreshing: false,
+    stale: false,
+  };
+  const foldedZh = renderToStaticMarkup(React.createElement(BenchmarkBoard, { locale: 'zh', local: [], recommendations: {}, source, disabled: false, collapsible: true }));
+  const expandedZh = renderToStaticMarkup(React.createElement(BenchmarkBoard, { locale: 'zh', local: [], recommendations: {}, source, disabled: false, collapsible: true, initialExpanded: true }));
+  const foldedEn = renderToStaticMarkup(React.createElement(BenchmarkBoard, { locale: 'en', local: [], recommendations: {}, source, disabled: false, collapsible: true }));
+  assert.ok(foldedZh.includes(zh.benchmarkFoldTitle));
+  assert.ok(foldedZh.includes(zh.benchmarkToggleExpand));
+  assert.ok(foldedZh.includes('aria-expanded="false"'));
+  assert.ok(expandedZh.includes(zh.benchmarkToggleCollapse));
+  assert.ok(expandedZh.includes('aria-expanded="true"'));
+  assert.ok(foldedEn.includes(en.benchmarkFoldTitle.replace('&', '&amp;')));
+  assert.ok(foldedEn.includes(en.benchmarkToggleExpand));
+});
+
+test('concurrent AGY surfaces share the initial read without EventSource, including remount during the grace period', async () => {
+  const { createStatusStore, isValidSnapshot } = await import('../src/ui/agy/status-store.ts');
+  let reads = 0;
+  const store = createStatusStore({
+    createEventSource: () => null,
+    fetchStatus: async () => {
+      reads++;
+      const snapshot = { updatedAt: 42, accounts: [], sessions: [] };
+      assert.ok(isValidSnapshot(snapshot));
+      return snapshot;
+    },
+  });
+  try {
+    store.subscribe(() => {})();
+    const detach = store.subscribe(() => {});
+    const second = store.subscribe(() => {});
+    await Promise.resolve();
+    assert.equal(reads, 1);
+    assert.equal(store.getSnapshot().status?.updatedAt, 42);
+    detach();
+    second();
+  } finally { store.dispose(); }
 });

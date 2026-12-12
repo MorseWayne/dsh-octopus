@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
-import { createDefaultRoutingConfig, parseRoutingConfig } from '../../core/routing-policy.ts';
+import { resolveRoutingSettings } from '../../core/routing-policy.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 
 const text = () => Schema.string().pattern(/\S/);
@@ -15,13 +15,12 @@ export const Config = Schema.object({
 });
 export type Config = ReturnType<typeof Config>;
 
+export function readRoutingSettings(config: Config) {
+  return resolveRoutingSettings(config.routing.get());
+}
+
 export function readRoutingConfig(config: Config): RoutingConfig {
-  const raw: unknown = config.routing.get();
-  const parsed = raw === undefined ? createDefaultRoutingConfig() : parseRoutingConfig(raw);
-  const {reviewed, smart, preference, candidatePool, ...current} = parsed;
-  const usedAutomaticPool = !!smart || reviewed?.useAutomaticPool === true ||
-    (reviewed !== undefined && current.defaultTarget.mode === 'inherit');
-  return usedAutomaticPool ? {...current, smart:{mode:'best-effort'}} : current;
+  return readRoutingSettings(config).config;
 }
 
 // T8: replace this Cordis-internal hook when the Host offers public pre-save validation.

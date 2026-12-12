@@ -528,6 +528,9 @@ test('failed empty-worktree recreation preserves the settled record, queued prom
   const tracker = new LocalAgentRunTracker();
   const tools = makeTools(stateDir, { tracker });
   const id = tracker.start({ background: true, category: 'deep', description: 'Resume me', readOnly: false, agent: 'codex' });
+  t.mock.method(tools.discovery, 'probeAll', async () => [{
+    id: 'codex', label: 'Codex', available: true, enabled: true, command: 'fixture', probedAt: 1, models: [],
+  }]);
   const worktree = await createLocalAgentWorktree(repo, id, baseDir);
   tracker.updateMeta(id, { cwd: worktree.path, worktree });
   tracker.finish(id, { phase: 'completed', response: 'Which file?', threadId: 'thread' });

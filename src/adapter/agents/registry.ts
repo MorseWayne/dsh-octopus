@@ -25,6 +25,15 @@ export class AgentAdapterRegistry {
 
   ids(): string[] { return [...this.entries.keys()]; }
 
+  manifest(id: string) {
+    const adapter = this.entries.get(id);
+    const manifest = adapter?.manifest;
+    // Older account-backed AGY registrations indicate the child-session contract through requiresParent.
+    if (manifest && id === 'agy' && !manifest.executionBoundary && adapter.requiresParent)
+      return { ...manifest, executionBoundary: 'confined' as const };
+    return manifest;
+  }
+
   get(id: string): AgentAdapter {
     const adapter = this.entries.get(id);
     if (!adapter) throw new TypeError(`Unknown adapter: ${id}`);

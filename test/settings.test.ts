@@ -11,9 +11,10 @@ import type { ProfileContext } from '@deepseek-ai/dsh-app-boot';
 import { ConfigEditor } from '@deepseek-ai/dsh-config-editor';
 import { SettingsConflictError, SettingsForms } from '@deepseek-ai/dsh-settings';
 import { Config, installConfigValidation, readRoutingConfig } from '../src/adapter/dsh/config.ts';
-import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { RoutingEditor, type RoutingFormValue } from '../src/ui/routing-editor.ts';
 import { en, zh } from '../src/ui/settings-copy.ts';
-import { customCategory, explicitTarget } from './helpers.ts';
+import { NativeHarness, customCategory, explicitTarget } from './helpers.ts';
 
 const namespace = 'octopus-routing-test';
 /** Real native Loader entry, with production Config and the same pre-save validation. */
@@ -93,8 +94,20 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   };
   const live = () => entry().fiber!.effectiveConfig as Config;
   const save = (value: unknown, revision = descriptor().revision) => ctx().settings.mutate(namespace, [{ op: 'set', path: ['routing'], value }], revision);
+  const editor = () => new RoutingEditor({
+    getSnapshot() {
+      const { value, revision } = descriptor();
+      return { status: 'ready', value: value as RoutingFormValue, revision, writable: true };
+    },
+    subscribe: () => () => {},
+    async mutate(ops, revision) {
+      assert.deepEqual(ops.map(op => [op.op, op.path]), [['set', ['routing']]]);
+      await save(ops[0]!.value, revision);
+      return true;
+    },
+  });
   await start();
-  return { ctx, entry, descriptor, live, save, start, stop, patchPath, stateDir, staticValue, inherited };
+  return { ctx, entry, descriptor, live, save, editor, start, stop, patchPath, stateDir, staticValue, inherited };
 }
 
 it('uses clear lead coordinator copy in both locales', () => {
@@ -105,6 +118,111 @@ it('uses clear lead coordinator copy in both locales', () => {
 });
 
 describe('native V3 Settings persistence and CAS', { concurrency: false, timeout: 30_000 }, () => {
+  it('keeps direct Team inheritance and the original system prompt through two edits and reboots', async t => {
+    const h = await settingsFixture(t);
+    const team = await NativeHarness.create();
+    t.after(() => team.close());
+    const lead = await team.lead();
+    const policy = async () => (await team.ctx.systemPrompt.assemble({ scope: lead, agent: lead }))
+      .sections.find(section => section.name === 'octopus:policy')?.text ?? '';
+    let attempt = 0;
+    for (const fresh of [true, false]) {
+      if (!fresh) await h.save({ version: 3 });
+      const apply = () => team.updatePolicy(h.descriptor().value as typeof team.policy);
+      apply();
+      const originalPrompt = await policy();
+      assert.equal(originalPrompt.includes('smart_subagent'), fresh);
+      const verify = async () => {
+        assert.equal(await policy(), originalPrompt);
+        const receipt = await team.delegate(lead, 'deep', 'direct-' + ++attempt);
+        assert.deepEqual(receipt.target, { mode: 'inherit' });
+        const child = await team.child(lead, receipt.executionId);
+        await team.idle(child, 1);
+        assert.equal(team.requests(child)[0]!.model, 'strong');
+        const config = readRoutingConfig(h.live());
+        assert.equal(config.smart, undefined);
+        assert.equal(!!config.builtins.scout?.enabled, fresh);
+      };
+      await verify();
+      for (const field of ['historyLimit', 'strict']) {
+        const editor = h.editor();
+        const baseline = h.descriptor().revision;
+        assert.equal(await editor.save(), false);
+        assert.equal(h.descriptor().revision, baseline);
+        if (field === 'historyLimit') editor.edit({ ...editor.getSnapshot().draft!, historyLimit: '23' });
+        else editor.editBehavior({ strict: true });
+        assert.equal(await editor.save(), true);
+        assert.equal(await editor.save(), false);
+        editor.dispose();
+        apply();
+        await verify();
+        await h.stop();
+        await h.start();
+        apply();
+        await verify();
+        const saved = h.live().routing.get();
+        assert.equal(saved.historyLimit, 23);
+        assert.equal(saved.behavior.strict, field === 'strict');
+        assert.equal(saved.behavior.smartGuidance, fresh ? true : undefined);
+      }
+    }
+  });
+
+  it('edits only history in native Settings without dropping the Team guard or writing legacy keys', async t => {
+    const h = await settingsFixture(t);
+    const original = {
+      version: 3,
+      reviewed: { mode: 'required', priority: 'quality', reviewer: { provider: 'offline', model: 'review', allowScenarioData: true } },
+      preference: 'cost', candidatePool: [],
+      scenarioRoutes: { writing: { primary: { channel: 'dsh', provider: 'offline', model: 'fast' } } },
+      localAgents: {
+        priority: 'local-first', allowWrite: true, writePolicy: 'worktree',
+        worktreeAutoCleanDays: 0, worktreeMergeRepairRounds: 0, worktreeSyncUncommitted: false,
+        agents: { codex: { enabled: false, fastMode: false }, agy: { enabled: true, fastMode: true } },
+        exceptions: [{ agent: 'agy', scope: '*', model: 'legacy-model' }],
+      },
+    };
+    await h.save(original);
+    const team = await NativeHarness.create({ routing: h.live().routing.get() });
+    t.after(() => team.close());
+    const lead = await team.lead();
+    const verify = async () => {
+      await assert.rejects(team.delegate(lead, 'deep'), /must enter via smart_subagent/);
+      assert.equal(team.created.length, 1);
+      assert.deepEqual((await team.status(lead)).routing, readRoutingConfig(h.live()));
+    };
+    await verify();
+    const before = await readFile(h.patchPath);
+    const editor = h.editor();
+    const draft = editor.getSnapshot().draft!;
+    assert.equal(draft.localAgents!.writePolicy, 'worktree');
+    assert.ok(!Object.hasOwn(draft.localAgents!, 'allowWrite'));
+    assert.equal(await editor.save(), false);
+    assert.deepEqual(h.live().routing.get(), original);
+    assert.deepEqual(await readFile(h.patchPath), before);
+    editor.edit({ ...draft, historyLimit: '42' });
+    assert.equal(await editor.save(), true);
+    const revision = h.descriptor().revision;
+    assert.equal(await editor.save(), false);
+    assert.equal(h.descriptor().revision, revision);
+    editor.dispose();
+    await h.stop();
+    await h.start();
+    const saved = h.live().routing.get();
+    assert.deepEqual(saved.smart, { mode: 'best-effort' });
+    assert.equal(saved.historyLimit, 42);
+    assert.deepEqual(saved.localAgents.agents, original.localAgents.agents);
+    assert.deepEqual(saved.localAgents.exceptions, original.localAgents.exceptions);
+    assert.equal(saved.localAgents.priority, 'local-first');
+    assert.equal(saved.localAgents.worktreeAutoCleanDays, 0);
+    assert.equal(saved.localAgents.worktreeMergeRepairRounds, 0);
+    assert.equal(saved.localAgents.worktreeSyncUncommitted, false);
+    assert.equal(saved.localAgents.writePolicy, 'worktree');
+    assert.doesNotMatch(await readFile(h.patchPath, 'utf8'), /allowWrite|reviewed|reviewer|candidatePool|preference|subagent-model-selection-settings/);
+    team.updatePolicy({ routing: saved });
+    await verify();
+  });
+
   it('commits routes and behavior together on the same Fiber/ref and persists on reboot', async t => {
     const h = await settingsFixture(t);
     const entry = h.entry(), fiber = entry.fiber!, ref = h.live().routing;
@@ -133,7 +251,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
 
   it('reopens and edits a saved smart policy without a reviewer', async t => {
     const h = await settingsFixture(t);
-    const routing = createDefaultRoutingConfig();
+    const routing: ParsedRoutingConfig = createDefaultRoutingConfig();
     routing.candidatePool = [{ provider: 'api', model: 'child' }];
     routing.smart = { mode: 'best-effort' };
     await h.save(routing);

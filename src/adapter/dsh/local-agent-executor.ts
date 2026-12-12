@@ -30,6 +30,9 @@ export interface LocalAgentStreamEvent {
 }
 
 export interface LocalAgentBridgeBinding {
+  /** Withdraw shared tools immediately when the turn is cancelled, before runner teardown. */
+  revoke?(): void;
+  readonly openCode?: import('../engines/opencode/mcp.ts').OpenCodeMcpGrant;
   readonly toolNames?: readonly string[];
   readonly serverName: string;
   toAcpMcpServer(options?: { preferHttp?: boolean; name?: string }): AgyAcpMcpServerSpec;
@@ -48,6 +51,8 @@ export interface LocalAgentExecutionRequest {
   inWorktree?: boolean;
   approvalPolicy?: DelegatedApprovalPolicy;
   requiresStrictReadOnly?: boolean;
+  requiresImage?: boolean;
+  requiresMcpBridge?: boolean;
   accountId?: string;
   routeSummary?: string;
   /** Empty for in-process adapters without an executable. */
@@ -76,6 +81,8 @@ export interface LocalAgentExecutionRequest {
   signal: AbortSignal;
   /** Optional existing CLI thread/conversation ID to continue in-place. */
   resumeThreadId?: string;
+  /** A reviewed repair may only execute on the inspected task's native thread. */
+  requireOriginalThread?: boolean;
   /** 1-based turn index so resumed turns generate distinct transcript item IDs. */
   turnIndex?: number;
   /** Codex Fast Mode preference (`true` = priority, `false` = default standard speed, `undefined` = inherit). */

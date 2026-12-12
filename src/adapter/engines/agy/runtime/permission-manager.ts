@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs'
+import { lstatSync, opendirSync, realpathSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { AcpToolCallUpdate, PermissionOption, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
@@ -537,7 +537,7 @@ export function hasSensitiveTargetInRoots(
 
   for (const target of targets) {
     const realTarget = resolveRealPath(target, workspaceRoot)
-    if (!realTarget) return true
+    if (!realTarget || isCodexAccountPath(realTarget)) return true
     const matchingRoot = resolvedRoots.find((root) => {
       const rel = path.relative(root, realTarget)
       return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
@@ -1091,16 +1091,46 @@ function canonicalOrLexical(target: string): string {
   return canonicalIfExists(target) ?? path.resolve(target)
 }
 
+/** Keep this per Host. A process may have multiple Octopus instances with different storage roots. */
+export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
+  const custom = process.env.DSH_HOME?.trim()
+  const states = [path.join(hostHome, '.dsh', 'storages', 'octopus')]
+  if (custom) states.push(path.join(custom, 'storages', 'octopus'))
+  if (stateDir) states.push(stateDir)
+  return [...new Set(states.map(dir => path.resolve(dir, 'codex-accounts')))]
+}
+
+// Reservations, disabled identities and unfinished removals all have entries.
+// Never infer emptiness from the enabled account list or from a failed read.
+export function codexStoreInUse(root: string): boolean {
+  const st = lstatSync(root, { throwIfNoEntry: false })
+  if (!st) return false
+  if (!st.isDirectory()) return true
+  const dir = opendirSync(root, { bufferSize: 1 })
+  try { return dir.readSync() !== null }
+  finally { dir.closeSync() }
+}
+
+export function isCodexAccountPath(target: string, stateDir?: string, includeParents = false): boolean {
+  const real = canonicalOrLexical(target)
+  if (/(?:^|\/)\.dsh\/storages\/octopus\/codex-accounts(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true
+  return codexAccountRoots(stateDir).some(root => {
+    const existing = canonicalIfExists(root)
+    const store = existing ?? path.join(canonicalOrLexical(path.dirname(root)), 'codex-accounts')
+    return isSubpathOf(real, store) || (includeParents && isSubpathOf(store, real) && codexStoreInUse(root))
+  })
+}
+
 /**
  * Checks whether a canonical absolute path hits a sensitive segment, protected credential
  * store, system directory, or overly broad root (such as `/`, `~`, or `~/.dsh` itself).
  * Used for any read path outside `workspaceRoot`.
  */
-export function isProtectedExternalReadPath(realPath: string): boolean {
+export function isProtectedExternalReadPath(realPath: string, stateDir?: string): boolean {
   if (!realPath || realPath.includes('\0') || !path.isAbsolute(realPath)) return true
   const normalized = normalizePathCase(realPath)
   const parsedRoot = normalizePathCase(path.parse(realPath).root)
-  if (!parsedRoot || normalized === parsedRoot) return true
+  if (!parsedRoot || normalized === parsedRoot || isCodexAccountPath(realPath, stateDir, true)) return true
 
   // Check every path segment for sensitive files/directories (e.g. `.ssh`, `.env`, `.git`, private keys).
   const rest = realPath.slice(path.parse(realPath).root.length)
@@ -1182,7 +1212,7 @@ export function isProtectedExternalReadPath(realPath: string): boolean {
  * Resolve one candidate external read-only root (existing regular file or directory)
  * to its canonical path, failing closed on missing/dangling/protected paths.
  */
-export function resolveAdditionalReadRoot(candidate: string, baseDir?: string): string | null {
+export function resolveAdditionalReadRoot(candidate: string, baseDir?: string, stateDir?: string): string | null {
   if (typeof candidate !== 'string') return null
   const trimmed = candidate.trim()
   if (!trimmed || trimmed.length > MAX_READ_PATH_CHARS || trimmed.includes('\0')) return null
@@ -1196,7 +1226,7 @@ export function resolveAdditionalReadRoot(candidate: string, baseDir?: string): 
     return null
   }
   if (!st.isFile() && !st.isDirectory()) return null
-  if (isProtectedExternalReadPath(real)) return null
+  if (isProtectedExternalReadPath(real, stateDir)) return null
   return real
 }
 
@@ -1205,13 +1235,14 @@ export function sanitizeAdditionalReadRoots(
   candidates: readonly string[] | undefined,
   baseDir?: string,
   maxCount = 64,
+  stateDir?: string,
 ): string[] {
   if (!Array.isArray(candidates) || candidates.length === 0) return []
   const seen = new Set<string>()
   const out: string[] = []
   for (const raw of candidates) {
     if (out.length >= maxCount) break
-    const resolved = resolveAdditionalReadRoot(raw, baseDir)
+    const resolved = resolveAdditionalReadRoot(raw, baseDir, stateDir)
     if (!resolved) continue
     const key = normalizePathCase(resolved)
     if (seen.has(key)) continue
@@ -1222,7 +1253,7 @@ export function sanitizeAdditionalReadRoots(
 }
 
 /** Fail-closed validation for caller-supplied `read_paths`. Throws an Error on any invalid or protected path. */
-export function validateExplicitReadPaths(value: unknown, baseDir: string): string[] {
+export function validateExplicitReadPaths(value: unknown, baseDir: string, stateDir?: string): string[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw new Error('read_paths must be an array of file or directory paths.')
   if (value.length > MAX_EXPLICIT_READ_PATHS) {
@@ -1242,12 +1273,12 @@ export function validateExplicitReadPaths(value: unknown, baseDir: string): stri
       real = realpathSync.native(resolvedInput)
       st = statSync(real)
     } catch {
-      throw new Error(`read_paths entry does not exist or is unreadable: ${path.basename(trimmed) || trimmed}`)
+      throw new Error('read_paths entry does not exist or is unreadable.')
     }
     if (!st.isFile() && !st.isDirectory()) {
-      throw new Error(`read_paths entry must be a regular file or directory: ${path.basename(trimmed) || trimmed}`)
+      throw new Error('read_paths entry must be a regular file or directory.')
     }
-    if (isProtectedExternalReadPath(real)) {
+    if (isProtectedExternalReadPath(real, stateDir)) {
       throw new Error('read_paths entry points to a protected, sensitive, or overly broad path and is not permitted.')
     }
     const key = normalizePathCase(real)

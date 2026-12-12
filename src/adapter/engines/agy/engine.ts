@@ -98,7 +98,7 @@ export function createAgyAcpEngine(
   if (!hasExplicitStorageDir && storageDir) {
     options?.prepareDefaultStorageDir?.(storageDir)
   }
-  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir) }
+  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir, stateDir) }
 }
 
 export type AgyAcpEngine = ReturnType<typeof createAgyAcpEngine>
@@ -135,7 +135,7 @@ function pendingLoginEnv(pendingId: string, homeDir: string, proxyUrl?: string):
   })!
 }
 
-function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string) {
+function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string, stateDir?: string) {
   const storeOptions = (file: string) => ({ log, ...(storageDir ? { filePath: join(storageDir, file) } : {}) })
   const baseCfg = resolveConfig(entryConfig)
   const log = (msg: string): void => {
@@ -417,7 +417,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   const usageStore = new UsageStore(storeOptions('usage.json'))
   usageStore.load()
   const pool: AcpSessionPool = new AcpSessionPool({
-    usageStore,
+    stateDir, usageStore,
     getConfig: () => cfg,
     resolveBin: () => resolveAgyBin(cfg.agyBin),
     accountProvider: multiAccountPool,

@@ -1,20 +1,14 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
-import { runCodexRpcTask } from '../dsh/local-agent-codex-rpc.ts';
+import { runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
 import { parseCodexModelList, parseCodexRateLimits, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts';
-import { cliProbe, envWithBinaryDir } from './cli.ts';
+import { cliProbe, envForLocalAgent, type ProbeOutput } from './cli.ts';
 
 const CODEX_PROBE_TIMEOUT_MS = 12_000;
 
-interface CodexProbeOutput {
-  models: LocalAgentModelEntry[];
-  signedIn?: boolean;
-  quota?: LocalAgentQuotaInfo;
-  defaultServiceTier?: string;
-  error?: string;
-}
+type CodexAuthKind = 'local-login' | 'custom-provider' | 'signed-out' | 'unknown';
 
 function readServiceTierFromConfigResult(result: unknown): string | undefined {
   if (!result || typeof result !== 'object') return undefined;
@@ -24,19 +18,19 @@ function readServiceTierFromConfigResult(result: unknown): string | undefined {
   return typeof tier === 'string' && tier.trim() ? tier.trim() : undefined;
 }
 
-async function probeCodexAppServer(command: string, signal?: AbortSignal): Promise<CodexProbeOutput> {
+async function probeCodexAppServer(command: string, signal?: AbortSignal): Promise<ProbeOutput> {
   signal?.throwIfAborted();
-  return new Promise<CodexProbeOutput>((resolveProbe, rejectProbe) => {
+  return new Promise<ProbeOutput>((resolveProbe, rejectProbe) => {
     const child = spawn(command, ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: envWithBinaryDir(command),
+      env: envForLocalAgent('codex', command),
       windowsHide: true,
     });
     let settled = false;
     let buffer = '';
-    let stderrTail = '';
     let modelsResult: LocalAgentModelEntry[] | undefined;
-    let signedIn: boolean | undefined;
+    let authKind: CodexAuthKind = 'unknown';
+    let accountError: string | undefined;
     let quotaResult: LocalAgentQuotaInfo | undefined;
     let defaultServiceTier: string | undefined;
     let accountDone = false;
@@ -53,7 +47,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
       }
     };
-    const finish = (value: CodexProbeOutput) => {
+    const finish = (value: ProbeOutput) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -73,46 +67,41 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
       fail(new Error('codex app-server model probe timed out'));
     }, CODEX_PROBE_TIMEOUT_MS);
 
+    const buildResult = (reason: 'complete' | 'timeout' | 'closed'): ProbeOutput => {
+      const models = modelsResult ?? [];
+      const result = {
+        models,
+        ...(quotaResult && { quota: quotaResult }),
+        ...(defaultServiceTier && { defaultServiceTier }),
+      };
+      if (authKind === 'local-login') return { ...result, signedIn: true };
+      if (authKind === 'custom-provider') return result;
+      if (authKind === 'signed-out') return { ...result, signedIn: false, error: 'Codex CLI is not signed in' };
+      const error = accountError ?? (reason === 'timeout'
+        ? 'Codex account status timed out before identity could be confirmed'
+        : 'Codex app-server exited before account identity could be confirmed');
+      return { ...result, available: false, error };
+    };
+
     const maybeFinish = () => {
       if (modelsResult === undefined) return;
       if (accountDone && quotaDone && configDone) {
-        finish({
-          models: modelsResult,
-          ...(signedIn !== undefined ? { signedIn } : {}),
-          ...(quotaResult ? { quota: quotaResult } : {}),
-          ...(defaultServiceTier ? { defaultServiceTier } : {}),
-          ...(signedIn === false ? { error: 'Codex CLI is not signed in' } : {}),
-        });
+        finish(buildResult('complete'));
       } else if (!accountTimer) {
         // Don't wait long for account/read, rateLimits/read, or config/read once model/list is already complete.
         accountTimer = setTimeout(() => {
-          finish({
-            models: modelsResult!,
-            ...(signedIn !== undefined ? { signedIn } : modelsResult!.length > 0 ? { signedIn: true } : {}),
-            ...(quotaResult ? { quota: quotaResult } : {}),
-            ...(defaultServiceTier ? { defaultServiceTier } : {}),
-          });
+          finish(buildResult('timeout'));
         }, 900);
       }
     };
 
     child.on('error', err => fail(err));
     child.stdin.on('error', () => { /* handled via close */ });
-    child.stderr.on('data', chunk => {
-      stderrTail = (stderrTail + String(chunk)).slice(-500);
-    });
+    child.stderr.resume();
     child.on('close', () => {
       if (settled) return;
-      if (modelsResult !== undefined) {
-        finish({
-          models: modelsResult,
-          ...(signedIn !== undefined ? { signedIn } : {}),
-          ...(quotaResult ? { quota: quotaResult } : {}),
-          ...(defaultServiceTier ? { defaultServiceTier } : {}),
-        });
-      } else {
-        fail(new Error(`codex app-server exited before listing models${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`));
-      }
+      if (modelsResult !== undefined) finish(buildResult('closed'));
+      else fail(new Error('Codex app-server exited before listing models'));
     });
 
     child.stdout.on('data', chunk => {
@@ -127,9 +116,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
         try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
         if (msg.id === 1) {
           if (msg.error) {
-            const m = typeof (msg.error as { message?: unknown }).message === 'string'
-              ? (msg.error as { message: string }).message : 'initialize failed';
-            fail(new Error(`codex app-server initialize failed: ${m}`));
+            fail(new Error('Codex app-server initialization failed'));
             return;
           }
           try {
@@ -144,19 +131,36 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
           }
         } else if (msg.id === 2) {
           if (msg.error) {
-            const m = typeof (msg.error as { message?: unknown }).message === 'string'
-              ? (msg.error as { message: string }).message : 'model/list failed';
-            fail(new Error(`codex model/list failed: ${m}`));
+            fail(new Error('Codex model/list failed'));
             return;
           }
           modelsResult = parseCodexModelList(msg.result);
           maybeFinish();
         } else if (msg.id === 3) {
           accountDone = true;
-          if (!msg.error && typeof msg.result === 'object' && msg.result !== null) {
+          if (msg.error) {
+            // Probe summaries also reach the Workbench and agent tools. Never
+            // reflect the credential service's raw error or device-code data.
+            authKind = 'unknown';
+            accountError = 'Codex account identity could not be confirmed';
+          } else if (typeof msg.result === 'object' && msg.result !== null) {
             const res = msg.result as { account?: unknown; requiresOpenaiAuth?: unknown };
-            if (res.requiresOpenaiAuth === true && res.account === null) signedIn = false;
-            else if (res.account !== null && res.account !== undefined) signedIn = true;
+            const account = res.account && typeof res.account === 'object' && !Array.isArray(res.account)
+              ? res.account as { type?: unknown; email?: unknown } : undefined;
+            if ((typeof account?.type === 'string' && account.type.trim()) ||
+                (typeof account?.email === 'string' && account.email.trim())) {
+              authKind = 'local-login';
+            } else if (res.account == null && res.requiresOpenaiAuth === false) {
+              authKind = 'custom-provider';
+            } else if (res.account === null && res.requiresOpenaiAuth === true) {
+              authKind = 'signed-out';
+            } else {
+              authKind = 'unknown';
+              accountError = 'Codex account status did not confirm identity';
+            }
+          } else {
+            authKind = 'unknown';
+            accountError = 'Codex account status returned an invalid response';
           }
           maybeFinish();
         } else if (msg.id === 4) {
@@ -187,7 +191,8 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
   });
 }
 
-async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult> {
+export async function executeCodexTurn(request: LocalAgentExecutionRequest, managed?: CodexRpcExecutionRequest['managed']): Promise<LocalAgentExecutionResult> {
+  if (request.accountId !== managed?.accountId) throw new Error('Codex account unavailable');
   const bridge = request.capabilityBridge;
   const codexFallbackPrompt = request.fallbackHistoryPrompt
     ?? (request.fallbackHistoryContext
@@ -195,6 +200,7 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
       : undefined);
   try {
     const outcome = await runCodexRpcTask({
+      ...(managed && { managed, accountId: managed.accountId }),
       command: request.command,
       cliModel: request.cliModel,
       ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
@@ -236,5 +242,5 @@ async function executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAg
 
 export function createCodexAdapter(): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
-  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn };
+  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn: executeCodexTurn };
 }

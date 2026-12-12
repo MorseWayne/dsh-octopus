@@ -34,6 +34,7 @@ export function lookupPtcBinding(
  * exact class identity (never an adapter label) and released package versions are mandatory.
  * Unrecognized implementations stay closed, not implicitly treated as OpenAI-compatible/trusted. */
 export interface ReviewedCoverage {
+  ownsTeamQuery?(agent: Agent, definition: ToolDefinition): boolean;
   assertParentTransport(provider: string): void;
   assertNativeRegistry(agent: Agent): void;
   assertManagedRegistry?(agent: Agent): void;
@@ -42,6 +43,10 @@ export interface ReviewedCoverage {
   assertBackend(agent: Agent, native: ToolDefinition|undefined, team: boolean): void;
   auditedRoot?(agent: Agent): AuditedRoot | undefined;
 }
+export function isTeamBoardQuery(name: string) {
+  return name === 'team_task_get' || name === 'team_task_list';
+}
+
 export function hostPackageSources(ctx: Context) {
   const sources = [createRequire(import.meta.url)];
   const profile = ctx.get?.('profileContext') as {installAnchor?: string} | undefined;
@@ -54,6 +59,26 @@ export function hostPackageSources(ctx: Context) {
     } catch { /* Non-filesystem or synthetic argv[1] entry. */ }
   }
   return sources;
+}
+
+/** Resolve dependencies from the exact implementation that owns this service.
+ * The Team plugin can legitimately import its registry class from another graph. */
+export function alpha4ToolsModule(ctx: Context) {
+  for (const source of hostPackageSources(ctx)) try {
+    const host = createRequire(source.resolve('@deepseek-ai/dsh-tools'));
+    if (host('@deepseek-ai/dsh-tools/package.json').version === '0.2.3-alpha.4' &&
+        host('@deepseek-ai/dsh-tools').ToolsService.prototype === Object.getPrototypeOf(ctx.tools)) return host;
+  } catch { /* optional install anchor */ }
+  return undefined;
+}
+
+// alpha.4 tags scoped contexts with a module-private Symbol('dsh.scope').
+// A foreign tag cannot establish a scope; it can only disqualify a global mount.
+function hasScopeTag(context: Context): boolean {
+  for (let current: object | null = context; current; current = Object.getPrototypeOf(current)) {
+    if (Object.getOwnPropertySymbols(current).some(key => key.description === 'dsh.scope')) return true;
+  }
+  return false;
 }
 
 export function alpha4Coverage(ctx: Context): ReviewedCoverage {
@@ -95,7 +120,8 @@ export function alpha4Coverage(ctx: Context): ReviewedCoverage {
     if (!directInstance(llm.registration?.(provider)?.adapter, load().api))
       throw new PreparationRefused(`Reviewed routing unsupported: the ${role} adapter is not a verified alpha.4 host-only API transport (agent-native/ACP paths are not covered).`);
   }
-  type Layer = {tools: {get(name: string): ToolDefinition | undefined}};
+  type RegistryLookup = { get(name: string, scope?: Agent): ToolDefinition | undefined };
+  type Layer = { tools: RegistryLookup; includes: { values(): Iterable<RegistryLookup> } };
   type ToolLayers = {global: Layer; peek(scope: object): Layer | undefined};
 
   // alpha.4 registers the native tool directly in the fiber's scope. Looking
@@ -148,7 +174,53 @@ export function alpha4Coverage(ctx: Context): ReviewedCoverage {
   function assertManagedRegistry(agent: Agent) {
     if (!auditedRoot(agent)) throw new PreparationRefused('Managed routing requires an audited alpha.4 native or PTC tool registry.');
   }
-  return { auditedRoot, assertNativeRegistry, assertManagedRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
+  // alpha.4's Team plugin includes one AgentToolRegistry for its entire mounted
+  // lifetime. Its unscoped entry identifies the implementation only. Admission
+  // and execution both require the same definition in the owner's native root.
+  function ownsTeamQuery(agent: Agent, definition: ToolDefinition): boolean {
+    if (!isTeamBoardQuery(definition.name)) return false;
+    if (auditedRoot(agent)?.kind !== 'native' || ctx.tools.get(definition.name, agent) !== definition) return false;
+    const pkg = '@deepseek-ai/dsh-tool-agent-team';
+    const host = alpha4ToolsModule(ctx);
+    if (!host) return false;
+    const { scopeOf, scopeChainOf } = host('@deepseek-ai/dsh-scope');
+    const layers = toolLayers(ctx);
+    if (!layers || Object.getPrototypeOf(agent.ctx.tools) !== Object.getPrototypeOf(ctx.tools) ||
+        layers !== toolLayers(agent.ctx) || scopeOf(agent.ctx) !== agent) return false;
+    const chain = scopeChainOf(agent);
+    const visibleMounts = new Set<object>();
+    const matches = new Set<object>();
+    for (const req of sources) try {
+      const manifest = req(pkg + '/package.json');
+      if (manifest.name !== pkg || manifest.version !== '0.2.3-alpha.4') continue;
+      const team = createRequire(req.resolve(pkg));
+      const teamTools = createRequire(team.resolve('@deepseek-ai/dsh-tools'));
+      if (teamTools('@deepseek-ai/dsh-tools/package.json').version !== '0.2.3-alpha.4') continue;
+      const registryProto = teamTools('@deepseek-ai/dsh-tools/pipeline').AgentToolRegistry.prototype;
+      const teamScopeOf = teamTools('@deepseek-ai/dsh-scope').scopeOf;
+      const runtime = ctx.registry.get(req(pkg));
+      for (const fiber of runtime?.fibers ?? []) {
+        if (fiber.state !== 2 || fiber.uid === null || fiber.ctx.fiber !== fiber ||
+            Object.getPrototypeOf(fiber.ctx.tools) !== Object.getPrototypeOf(ctx.tools) || toolLayers(fiber.ctx) !== layers) continue;
+        const scope = scopeOf(fiber.ctx);
+        const foreignScope = teamScopeOf(fiber.ctx);
+        if (foreignScope !== undefined && foreignScope !== scope) continue;
+        if (scope === undefined ? hasScopeTag(fiber.ctx) : !chain.includes(scope)) continue;
+        visibleMounts.add(fiber);
+        const effects = fiber.getEffects();
+        if (!effects.some(effect => effect.label === 'tools.include()') ||
+            !effects.some(effect => effect.label === 'tool-agent-team.' + definition.name)) continue;
+        const layer = scope === undefined ? layers.global : layers.peek(scope);
+        const candidates = [...layer?.includes.values() ?? []].filter(source => source.get(definition.name));
+        const registry = candidates[0];
+        if (candidates.length === 1 && registry && directInstance(registry, new Set([registryProto])) &&
+            registry.get(definition.name) === definition && registry.get(definition.name, agent) === definition)
+          matches.add(fiber);
+      }
+    } catch { /* Unknown registry/package layout has no authority. */ }
+    return visibleMounts.size === 1 && matches.size === 1;
+  }
+  return { auditedRoot, ownsTeamQuery, assertNativeRegistry, assertManagedRegistry, assertParentTransport: provider => assertTransport(provider, 'parent'),
     assertReviewer: provider => assertTransport(provider, 'reviewer'), assertBackend(agent,native,team) {
     if (!mounted('@deepseek-ai/dsh-subagent-spawn-in-process',c=>c.providerName==='spawn') || !ctx.subagents.getProvider('spawn')?.prepareContinuable)
       throw new PreparationRefused('Reviewed routing requires the verified alpha.4 fresh spawn backend, not an arbitrary in-process provider.');

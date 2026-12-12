@@ -1,0 +1,747 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { AccountHealthSnapshot, StatusSnapshot } from '../src/core/agy-types.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
+import {
+  collectAffectedBindings,
+  deriveExecutorDiagnostics,
+} from '../src/core/executor-diagnostics.ts';
+import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import type { AgyEntryTarget, AgyUnsavedGuard } from '../src/ui/agy/index.ts';
+import { routingConfigToDraft, type RoutingDraft } from '../src/ui/routing-editor.ts';
+import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
+import { customCategory, explicitTarget } from './helpers.ts';
+
+const req = createRequire(import.meta.url);
+const jsx = req('react/jsx-runtime') as {
+  jsx: (type: unknown, props: Record<string, unknown>, key?: unknown) => React.ReactElement;
+  jsxs: (type: unknown, props: Record<string, unknown>, key?: unknown) => React.ReactElement;
+};
+const repoRoot = new URL('..', import.meta.url);
+
+function makeT(locale: 'en' | 'zh'): Translate {
+  const dict = locale === 'zh' ? zh : en;
+  return (key, params) => {
+    let text: string = dict[key];
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return text;
+  };
+}
+
+function makeDraft(overrides: Partial<RoutingDraft> = {}): RoutingDraft {
+  const base = routingConfigToDraft(createDefaultRoutingConfig());
+  return {
+    ...base,
+    defaultTarget: explicitTarget('deepseek-chat'),
+    custom: [
+      {
+        ...customCategory('custom-audit', {
+          name: 'Audit Spec',
+          purpose: 'Security audit',
+          proactive: false,
+          binding: { mode: 'inherit' },
+        }),
+        persisted: true,
+        avoid: 'No edits',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeAgyAccount(overrides: Partial<AccountHealthSnapshot> = {}): AccountHealthSnapshot {
+  return {
+    id: 'a1',
+    label: 'Work',
+    enabled: true,
+    hasSandboxHome: true,
+    activeLeases: 0,
+    families: {},
+    lastError: null,
+    lastUsedAt: null,
+    authMethod: 'oauth-personal',
+    authStatus: 'logged_in',
+    ...overrides,
+  };
+}
+
+function makeAgySnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
+  return {
+    providerId: 'antigravity-acp',
+    enabled: true,
+    connected: false,
+    agentName: null,
+    agentVersion: null,
+    tierName: null,
+    activeSessions: 0,
+    sessions: [],
+    mcpBridgeActive: false,
+    usageTotals: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      reasoningTokens: 0,
+    },
+    accounts: [],
+    models: [],
+    reviewProviders: [],
+    config: {
+      agyBin: '',
+      workspaceRoot: '',
+      defaultModel: '',
+      defaultEffort: '',
+      mcpBridge: true,
+      sessionIdleTtlMs: 1_800_000,
+      requestTimeoutMs: 600_000,
+      geoFenceMode: 'block',
+    },
+    environment: {
+      platform: 'linux',
+      agyFound: true,
+      agyBinPath: '/usr/local/bin/agy',
+      agyVersion: '0.4.2',
+      manualInstallCommand: 'npm i -g agy',
+      installTask: {
+        state: 'idle',
+        action: 'install',
+        message: '',
+        logs: [],
+        startedAt: 0,
+        manualCommand: 'npm i -g agy',
+      },
+    },
+    lastError: null,
+    updatedAt: 1000,
+    ...overrides,
+  };
+}
+
+interface CapturedControl {
+  tag: unknown;
+  props: Record<string, unknown>;
+}
+
+async function loadNativeUiModule(relPath: string): Promise<{
+  exports: Record<string, unknown>;
+  controls: CapturedControl[];
+  render: (element: React.ReactElement) => string;
+}> {
+  const entry = fileURLToPath(new URL(relPath, repoRoot));
+  const bundled = await build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    external: ['react', 'react-dom', 'react-dom/server', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+    define: { 'import.meta.url': JSON.stringify(entry) },
+  });
+  const code = bundled.outputFiles[0]!.text;
+  const controls: CapturedControl[] = [];
+
+  const wrappedReact = {
+    ...React,
+    createElement(tag: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
+      const nextProps: Record<string, unknown> = props ? { ...props } : {};
+      if (nextProps.children === undefined && children.length > 0) {
+        nextProps.children = children.length === 1 ? children[0] : children;
+      }
+      controls.push({ tag, props: nextProps });
+      return (React.createElement as (...args: unknown[]) => React.ReactElement)(tag, props, ...children);
+    },
+  };
+
+  const wrapJsx = (orig: typeof jsx.jsx) => (type: unknown, props: Record<string, unknown>, key?: unknown) => {
+    controls.push({ tag: type, props });
+    return orig(type, props, key);
+  };
+
+  const customReq = (id: string) => {
+    if (id === 'react') return wrappedReact;
+    if (id === 'react/jsx-runtime') return { ...jsx, jsx: wrapJsx(jsx.jsx), jsxs: wrapJsx(jsx.jsxs) };
+    return req(id);
+  };
+
+  const mod = { exports: {} as Record<string, unknown> };
+  const fn = new Function('require', 'module', 'exports', code);
+  fn(customReq, mod, mod.exports);
+
+  return {
+    exports: mod.exports,
+    controls,
+    render(element: React.ReactElement): string {
+      controls.length = 0;
+      return renderToStaticMarkup(element);
+    },
+  };
+}
+
+test('deriveExecutorDiagnostics distinguishes all health states, freshness, paths, and affected bindings', () => {
+  const saved = createDefaultLocalAgentsConfig();
+  saved.agents.codex = { enabled: false };
+  saved.agents.agy = { enabled: true, command: '/stale/legacy/agy' };
+
+  const scenarioRoutes = {
+    review: { primary: { channel: 'local' as const, agent: 'codex', model: 'gpt-5' } },
+    quick: { fallback: { channel: 'local' as const, agent: 'agy', model: 'gemini' } },
+  };
+  saved.exceptions = [{ scope: 'custom-audit', agent: 'codex', model: 'gpt-5' }];
+
+  const bindings = collectAffectedBindings('codex', saved, scenarioRoutes);
+  assert.deepEqual(bindings, { scenarios: ['review'], exceptions: ['custom-audit'], total: 2 });
+
+  const codexDisabled = deriveExecutorDiagnostics({ id: 'codex', savedConfig: saved, scenarioRoutes });
+  assert.equal(codexDisabled.state, 'disabled');
+  assert.equal(codexDisabled.detailKind, 'disabled-user');
+  assert.equal(codexDisabled.nextAction, 'enable-agent');
+  assert.equal(codexDisabled.affectedBindings.total, 2);
+
+  const opencodeDefaultOff = deriveExecutorDiagnostics({ id: 'opencode', savedConfig: saved });
+  assert.equal(opencodeDefaultOff.state, 'disabled');
+  assert.equal(opencodeDefaultOff.detailKind, 'disabled-default');
+
+  saved.agents.codex = { enabled: true };
+  saved.agents.opencode = { enabled: true };
+
+  const checking = deriveExecutorDiagnostics({ id: 'codex', savedConfig: saved, probeMeta: { busy: true } });
+  assert.equal(checking.state, 'checking');
+  assert.equal(checking.freshness, 'checking');
+
+  const probeFailed = deriveExecutorDiagnostics({ id: 'codex', savedConfig: saved, probeMeta: { error: 'ECONNREFUSED' } });
+  assert.equal(probeFailed.state, 'probe-failed');
+  assert.equal(probeFailed.freshness, 'failed');
+
+  const readyCodexLocal: LocalAgentStatus = {
+    id: 'codex',
+    label: 'Codex CLI',
+    enabled: true,
+    available: true,
+    signedIn: true,
+    command: '/usr/bin/codex',
+    version: '0.98.0',
+    models: [{ id: 'gpt-5', label: 'GPT-5', efforts: ['medium'] }],
+    manifest: BUILTIN_AGENT_MANIFESTS.codex,
+    probedAt: 1000,
+  };
+  const { signedIn: _codexSignedIn, ...codexWithoutSignedIn } = readyCodexLocal;
+
+  const expiredLive = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: saved,
+    status: readyCodexLocal,
+    probeMeta: { fresh: false, error: 'refresh timeout' },
+  });
+  assert.equal(expiredLive.state, 'ready');
+  assert.equal(expiredLive.freshness, 'failed');
+  assert.equal(expiredLive.accountMode, 'local-login');
+
+  const customProvider = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: saved,
+    status: codexWithoutSignedIn,
+  });
+  assert.equal(customProvider.state, 'ready');
+  assert.equal(customProvider.accountMode, 'custom-provider');
+  assert.equal(customProvider.detailKind, 'ready-custom-provider');
+
+  const identityUnknown = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: saved,
+    status: {
+      ...codexWithoutSignedIn,
+      available: false,
+      error: 'Codex account status timed out before identity could be confirmed',
+    },
+  });
+  assert.equal(identityUnknown.state, 'identity-unknown');
+  assert.equal(identityUnknown.accountMode, 'unknown');
+  assert.equal(identityUnknown.modelCount, 1);
+  assert.equal(identityUnknown.nextAction, 'codex-login');
+
+  const signedOut = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: saved,
+    status: { ...readyCodexLocal, available: false, signedIn: false, unavailableReason: 'signed-out' },
+  });
+  assert.equal(signedOut.state, 'signed-out');
+  assert.equal(signedOut.detailKind, 'codex-signed-out');
+
+  const missingCli = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: saved,
+    status: { ...readyCodexLocal, available: false, unavailableReason: 'missing-executable', models: [] },
+  });
+  assert.equal(missingCli.state, 'missing-executable');
+  assert.equal(missingCli.nextAction, 'terminal-install');
+
+  const invalidPathCfg = createDefaultLocalAgentsConfig();
+  invalidPathCfg.agents.codex = { enabled: true, command: '/bad/codex' };
+  const invalidPath = deriveExecutorDiagnostics({
+    id: 'codex',
+    savedConfig: invalidPathCfg,
+    status: { ...readyCodexLocal, available: false, unavailableReason: 'missing-executable', models: [] },
+  });
+  assert.equal(invalidPath.state, 'invalid-path');
+  assert.equal(invalidPath.nextAction, 'edit-command-path');
+
+  const openCodeWin = deriveExecutorDiagnostics({
+    id: 'opencode',
+    savedConfig: saved,
+    status: {
+      id: 'opencode',
+      label: 'OpenCode',
+      enabled: true,
+      available: false,
+      models: [],
+      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
+      probedAt: 1000,
+      error: 'Built-in OpenCode requires Linux x86-64',
+    },
+  });
+  assert.equal(openCodeWin.state, 'confinement-unavailable');
+  assert.equal(openCodeWin.detailKind, 'opencode-platform-unsupported');
+  assert.equal(openCodeWin.accountMode, 'passwordless');
+
+  const openCodeReady = deriveExecutorDiagnostics({
+    id: 'opencode',
+    savedConfig: saved,
+    status: {
+      id: 'opencode',
+      label: 'OpenCode',
+      enabled: true,
+      available: true,
+      models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }],
+      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
+      probedAt: 1000,
+    },
+  });
+  assert.equal(openCodeReady.state, 'ready');
+  assert.equal(openCodeReady.accountMode, 'passwordless');
+
+  const baseSnap = makeAgySnapshot();
+  const agyMissingBin = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    agySnapshot: makeAgySnapshot({
+      environment: {
+        ...baseSnap.environment!,
+        agyFound: false,
+        agyBinPath: null,
+      },
+    }),
+  });
+  assert.equal(agyMissingBin.state, 'missing-executable');
+  assert.equal(agyMissingBin.nextAction, 'agy-install');
+  assert.equal(agyMissingBin.commandPath.effectiveOwner, 'agy-engine');
+  assert.equal(agyMissingBin.commandPath.ineffectiveOverride, '/stale/legacy/agy');
+
+  const agyConfiguredInvalid = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    agySnapshot: makeAgySnapshot({
+      config: { ...baseSnap.config, agyBin: '/bad/agy-bin' },
+      environment: { ...baseSnap.environment!, agyFound: false },
+    }),
+  });
+  assert.equal(agyConfiguredInvalid.state, 'invalid-path');
+  assert.equal(agyConfiguredInvalid.nextAction, 'agy-path');
+
+  const agyNoAccount = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    agySnapshot: makeAgySnapshot({ accounts: [] }),
+  });
+  assert.equal(agyNoAccount.state, 'no-account');
+  assert.equal(agyNoAccount.nextAction, 'agy-add-account');
+
+  const agyMixedAccounts = deriveExecutorDiagnostics({
+    id: 'agy',
+    savedConfig: saved,
+    status: {
+      id: 'agy',
+      label: 'AGY',
+      enabled: true,
+      available: true,
+      signedIn: true,
+      accounts: [
+        { accountId: 'a1', label: 'Work', signedIn: true, quotaState: 'ok', preferred: true },
+        { accountId: 'a2', label: 'Backup', signedIn: false },
+      ],
+      models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }],
+      manifest: BUILTIN_AGENT_MANIFESTS.agy,
+      probedAt: 1000,
+    },
+    agySnapshot: makeAgySnapshot({
+      accounts: [
+        makeAgyAccount({
+          id: 'a1',
+          label: 'Work',
+          isPreferred: true,
+          isEffectiveActive: true,
+          authStatus: 'logged_in',
+        }),
+        makeAgyAccount({
+          id: 'a2',
+          label: 'Backup',
+          isPreferred: false,
+          isEffectiveActive: false,
+          authStatus: 'not_logged_in',
+        }),
+      ],
+      models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
+    }),
+  });
+  assert.equal(agyMixedAccounts.state, 'ready');
+  assert.equal(agyMixedAccounts.accountSummary.usable, 1);
+  assert.equal(agyMixedAccounts.accountSummary.attention, 1);
+});
+
+test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-write or fake logins', async () => {
+  const mod = await loadNativeUiModule('src/ui/LocalAgentsPanel.tsx');
+  const LocalAgentsPanel = mod.exports.LocalAgentsPanel as React.ComponentType<Record<string, unknown>>;
+
+  const cfg = createDefaultLocalAgentsConfig();
+  cfg.agents.agy = { enabled: true, command: '/stale/legacy/agy' };
+  cfg.agents.codex = { enabled: true };
+  cfg.agents.opencode = { enabled: true };
+  cfg.exceptions = [{ scope: 'custom-audit', agent: 'codex', model: 'gpt-5' }];
+  const draft = makeDraft({
+    localAgents: cfg,
+    scenarioRoutes: { engineering: { primary: { channel: 'local', agent: 'codex', model: 'gpt-5' } } },
+  });
+
+  const statuses: LocalAgentStatus[] = [
+    {
+      id: 'codex',
+      label: 'Codex CLI',
+      enabled: true,
+      available: false,
+      command: '/usr/bin/codex',
+      version: '0.99.0',
+      models: [{ id: 'gpt-5', label: 'GPT-5', efforts: ['medium'] }],
+      manifest: BUILTIN_AGENT_MANIFESTS.codex,
+      error: 'Codex account status timed out before identity could be confirmed',
+      probedAt: 1000,
+    },
+    {
+      id: 'agy',
+      label: 'Antigravity',
+      enabled: true,
+      available: false,
+      signedIn: false,
+      accounts: [],
+      models: [],
+      manifest: BUILTIN_AGENT_MANIFESTS.agy,
+      probedAt: 1000,
+    },
+    {
+      id: 'opencode',
+      label: 'OpenCode',
+      enabled: true,
+      available: false,
+      models: [],
+      manifest: BUILTIN_AGENT_MANIFESTS.opencode,
+      error: 'Built-in OpenCode requires Linux x86-64',
+      probedAt: 1000,
+    },
+  ];
+
+  const changes: unknown[] = [];
+  const jumps: AgyEntryTarget[] = [];
+  const agySnapshot = makeAgySnapshot({ accounts: [] });
+
+  const enHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('en'),
+    locale: 'en',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't1',
+    view: 'agents',
+    agyStatus: agySnapshot,
+    statusSnapshot: { agents: statuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
+    onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
+    onChange: (next: unknown) => changes.push(next),
+  }));
+
+  assert.equal(changes.length, 0, 'Rendering LocalAgentsPanel must never auto-mutate config');
+  assert.match(enHtml, /class="dtr-local-list"/);
+  assert.match(enHtml, /data-agent-id="codex"[^>]*data-agent-state="identity-unknown"/);
+  assert.match(enHtml, /Identity unknown/);
+  assert.match(enHtml, /Account: identity unconfirmed/);
+  assert.doesNotMatch(enHtml, /Signed in/);
+  assert.match(enHtml, /Impacts .*Exception: Audit Spec/);
+  assert.match(enHtml, /Accountless \(strict read-only sandbox\)/);
+  assert.match(enHtml, /isolation cannot be relaxed/);
+  assert.match(enHtml, /Unused legacy override `\/stale\/legacy\/agy`/);
+  assert.match(enHtml, /class="dtr-local-path-readonly"/);
+  assert.doesNotMatch(enHtml, /aria-label="AGY command path"|Antigravity command path/);
+
+  const addAgyBtn = mod.controls.find(c => c.tag === 'button' && c.props.children === 'Add AGY account');
+  assert.ok(addAgyBtn, 'AGY add-account button must exist');
+  (addAgyBtn.props.onClick as () => void)();
+  assert.deepEqual(jumps, [{ section: 'accounts', focus: 'add-personal' }]);
+
+  const clearOverrideBtn = mod.controls.find(c => c.tag === 'button' && c.props.children === 'Remove unused override');
+  assert.ok(clearOverrideBtn, 'AGY unused override removal button must exist');
+  (clearOverrideBtn.props.onClick as () => void)();
+  assert.equal(changes.length, 1);
+  const cleaned = changes[0] as { agents: Record<string, { command?: string }> };
+  assert.equal(cleaned.agents.agy?.command, undefined, 'Clicking removal must clear legacy override');
+
+  const zhHtml = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('zh'),
+    locale: 'zh',
+    draft,
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't2',
+    view: 'agents',
+    agyStatus: makeAgySnapshot({
+      accounts: [
+        makeAgyAccount({
+          id: 'p1',
+          label: 'Main',
+          isPreferred: true,
+          isEffectiveActive: true,
+        }),
+      ],
+      models: [{ value: 'gemini-3', name: 'Gemini 3', efforts: ['high'] }],
+    }),
+    statusSnapshot: {
+      agents: [
+        { ...statuses[0]!, available: true },
+        { ...statuses[1]!, available: true, signedIn: true, models: [{ id: 'gemini-3', label: 'Gemini 3', efforts: ['high'] }] },
+        { ...statuses[2]!, available: true, models: [{ id: 'big-pickle', label: 'Big Pickle', efforts: [] }] },
+      ],
+      checkedAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      fresh: true,
+      busy: false,
+    },
+    onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
+    onChange: () => {},
+  }));
+  assert.match(zhHtml, /账号：自定义提供方/);
+  assert.match(zhHtml, /账号：1\/1 个可用/);
+  assert.match(zhHtml, /内置免登录（仅严格只读沙箱）/);
+});
+
+test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy wire entry targets and guard contract natively', async () => {
+  const agyMod = await loadNativeUiModule('src/ui/agy/index.ts');
+  const SettingsView = agyMod.exports.SettingsView as React.ComponentType<Record<string, unknown>>;
+  const leaveAgy = agyMod.exports.leaveAgy as (guard: AgyUnsavedGuard | null | undefined, proceed: () => void) => void;
+  const envMod = await loadNativeUiModule('src/ui/agy/env-setup-banner.ts');
+  const EnvSetupBanner = envMod.exports.EnvSetupBanner as React.ComponentType<Record<string, unknown>>;
+  const accMod = await loadNativeUiModule('src/ui/agy/accounts-panel.ts');
+  const AccountsPanel = accMod.exports.AccountsPanel as React.ComponentType<Record<string, unknown>>;
+  const cfgMod = await loadNativeUiModule('src/ui/agy/config-panel.ts');
+  const ConfigPanel = cfgMod.exports.ConfigPanel as React.ComponentType<Record<string, unknown>>;
+
+  const snapshot = makeAgySnapshot({
+    accounts: [],
+    config: { ...makeAgySnapshot().config, agyBin: '/custom/bin/agy' },
+  });
+
+  // 1. SettingsView native SSR across sessions / accounts / config panels
+  const sessionsHtml = agyMod.render(React.createElement(SettingsView, {
+    status: snapshot,
+    stream: 'live',
+    failed: false,
+    applyStatus: () => {},
+    initialPanel: 'sessions',
+    locale: 'zh',
+  }));
+  assert.match(sessionsHtml, /尚未添加账号/);
+  assert.match(sessionsHtml, /前往添加账号/);
+
+  const accountsHtml = agyMod.render(React.createElement(SettingsView, {
+    status: snapshot,
+    stream: 'live',
+    failed: false,
+    applyStatus: () => {},
+    initialPanel: 'accounts',
+    locale: 'zh',
+  }));
+  assert.match(accountsHtml, /aria-pressed="true"[^>]*>账号与配额/);
+  assert.match(accountsHtml, /\+ 添加个人号/);
+
+  const configHtml = agyMod.render(React.createElement(SettingsView, {
+    status: snapshot,
+    stream: 'live',
+    failed: false,
+    applyStatus: () => {},
+    initialPanel: 'config',
+    locale: 'zh',
+  }));
+  assert.match(configHtml, /aria-pressed="true"[^>]*>桥接配置/);
+  assert.match(configHtml, /agy 可执行文件路径/);
+
+  // 2. EnvSetupBanner expands on missing agy and routes manually configured binary to ConfigPanel
+  let openedConfig = 0;
+  const missingEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
+    environment: { ...snapshot.environment!, agyFound: false, agyBinPath: null },
+    agentVersion: null,
+    applyStatus: () => {},
+    onOpenConfig: () => { openedConfig += 1; },
+  }));
+  assert.match(missingEnvHtml, /一键安装 agy/);
+  const manualPathBtn = envMod.controls.find(c => c.tag === 'button' && c.props.children === '手动指定路径');
+  assert.ok(manualPathBtn);
+  (manualPathBtn.props.onClick as () => void)();
+  assert.equal(openedConfig, 1);
+
+  const readyEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
+    environment: snapshot.environment,
+    agentVersion: '0.4.2',
+    applyStatus: () => {},
+  }));
+  assert.match(readyEnvHtml, /本地环境已就绪/);
+  assert.match(readyEnvHtml, /环境与升级/);
+
+  // 3. AccountsPanel disables adding personal account when agy executable is missing
+  const disabledAccHtml = accMod.render(React.createElement(AccountsPanel, {
+    accounts: [],
+    models: [],
+    agyFound: false,
+    applyStatus: () => {},
+  }));
+  assert.match(disabledAccHtml, /<button[^>]*disabled=""[^>]*>\+ 添加个人号<\/button>/);
+
+  // 4. ConfigPanel renders collapsed Advanced & Environment Settings with single effective agyBin path and shared-tools link
+  let delegatedJumps = 0;
+  const cfgHtml = cfgMod.render(React.createElement(ConfigPanel, {
+    config: snapshot.config,
+    hasPersistedConfig: true,
+    models: [],
+    reviewProviders: [],
+    activeSessionCount: 0,
+    operation: null,
+    refreshingModels: false,
+    setOperation: () => {},
+    onResetSessions: () => {},
+    applyStatus: () => {},
+    locale: 'zh',
+    guardUnsavedNavigation: true,
+    onOpenDelegationSharedTools: () => { delegatedJumps += 1; },
+  }));
+  assert.match(cfgHtml, /<details class="agy-acp-collapsible">/);
+  assert.doesNotMatch(cfgHtml, /<details class="agy-acp-collapsible" open=""/);
+  assert.match(cfgHtml, /agy 可执行文件路径/);
+  assert.match(cfgHtml, /value="\/custom\/bin\/agy"/);
+  const delegationBtn = cfgMod.controls.find(
+    c => c.tag === 'button' && typeof c.props.children === 'string' && c.props.children.includes('前往派单共享工具设置'),
+  );
+  assert.ok(delegationBtn);
+  (delegationBtn.props.onClick as () => void)();
+  assert.equal(delegatedJumps, 1);
+
+  // 5. leaveAgy routes navigation through guard.requestLeave when present
+  let proceedCount = 0;
+  let guardedCount = 0;
+  leaveAgy({ requestLeave: (proceed) => { guardedCount += 1; proceed(); } }, () => { proceedCount += 1; });
+  assert.equal(guardedCount, 1);
+  assert.equal(proceedCount, 1);
+  leaveAgy(null, () => { proceedCount += 1; });
+  assert.equal(proceedCount, 2);
+});
+
+test('LocalAgentsPanel keeps Advanced collapsed initially, omits AGY input, and wires path actions', async () => {
+  const mod = await loadNativeUiModule('src/ui/LocalAgentsPanel.tsx');
+  const LocalAgentsPanel = mod.exports.LocalAgentsPanel as React.ComponentType<Record<string, unknown>>;
+
+  const cfg = createDefaultLocalAgentsConfig();
+  cfg.agents.codex = { enabled: true, command: '/bad/codex' };
+  const jumps: AgyEntryTarget[] = [];
+
+  const html = mod.render(React.createElement(LocalAgentsPanel, {
+    t: makeT('en'),
+    locale: 'en',
+    draft: makeDraft({ localAgents: cfg }),
+    savedAgents: cfg,
+    disabled: false,
+    instance: 't-adv',
+    view: 'agents',
+    agyStatus: makeAgySnapshot({ accounts: [] }),
+    statusSnapshot: {
+      agents: [{
+        id: 'codex',
+        label: 'Codex',
+        enabled: true,
+        available: false,
+        unavailableReason: 'missing-executable',
+        error: 'Executable not found: /bad/codex',
+        models: [],
+        manifest: BUILTIN_AGENT_MANIFESTS.codex,
+        probedAt: 1000,
+      }],
+      busy: false,
+      fresh: true,
+    },
+    onOpenAgyTarget: (target: AgyEntryTarget) => jumps.push(target),
+    onChange: () => {},
+  }));
+  assert.match(html, /<details class="dtr-section dtr-card dtr-advanced">/);
+  assert.doesNotMatch(html, /<details class="dtr-section dtr-card dtr-advanced" open=""/);
+  assert.match(html, /value="\/bad\/codex"/);
+  assert.doesNotMatch(html, /aria-label="AGY command path"|Antigravity command path/);
+
+  const fixPathBtn = mod.controls.find(c => c.tag === 'button' && c.props.children === 'Edit command path');
+  assert.ok(fixPathBtn);
+  (fixPathBtn.props.onClick as () => void)();
+
+  const setAgyPathBtn = mod.controls.find(c => c.tag === 'button' && c.props.children === 'Set AGY path');
+  assert.ok(setAgyPathBtn);
+  (setAgyPathBtn.props.onClick as () => void)();
+  assert.deepEqual(jumps, [{ section: 'config', focus: 'agy-bin' }]);
+});
+
+test('LocalAgentStatusToolView shows failure reason for unavailable enabled executors', async () => {
+  const mod = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
+  const LocalAgentStatusToolView = mod.exports.LocalAgentStatusToolView as React.ComponentType<Record<string, unknown>>;
+  const payload = {
+    agents: [
+      {
+        id: 'codex',
+        label: 'Codex CLI',
+        enabled: true,
+        available: false,
+        error: 'Codex account status timed out before identity could be confirmed',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }],
+      },
+      {
+        id: 'agy',
+        label: 'AGY',
+        enabled: true,
+        available: false,
+        signedIn: false,
+        error: 'AGY has no active account',
+        models: [],
+      },
+    ],
+  };
+  const html = mod.render(React.createElement(LocalAgentStatusToolView, {
+    t: makeT('en'),
+    phase: 'result',
+    block: {
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+    },
+    useDisclosure: () => ({ expanded: true, toggle: () => {} }),
+  }));
+  assert.match(html, /Unavailable/);
+  assert.match(html, /Not signed in/);
+  assert.match(html, /Codex account status timed out before identity could be confirmed/);
+  assert.match(html, /AGY has no active account/);
+});

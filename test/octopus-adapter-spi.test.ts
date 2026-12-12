@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createVolatile } from '@deepseek-ai/cosmokit';
+import { Server } from 'node:http';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
 import { UnsupportedModelError } from '../src/adapter/engines/agy/runtime/session-pool.ts';
@@ -189,6 +191,211 @@ test('local empty overrides preserve auto-selection, account aliases and the ori
   assert.equal(pinned.accountId,'acct-b');
   assert.equal((await delegate(blank)).agent,(await delegate({})).agent);
   assert.equal(calls.length,5);
+});
+
+test('a disabled legacy adapter supplies diagnostics and never suppresses retry of the enabled candidate', async t => {
+  const { registry } = fixture();
+  const legacy = registry.get(multi.id);
+  const cfg = createDefaultLocalAgentsConfig();
+  cfg.agents[multi.id] = { enabled: false };
+  const adapterProbe = t.mock.method(legacy, 'probe');
+  const codex = registry.get('codex');
+  const probeCodex = codex.probe.bind(codex);
+  let codexReady = false;
+  codex.probe = async (...args) => ({ ...await probeCodex(...args), available: codexReady });
+  const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([codex, legacy]) });
+
+  const inventory = await discovery.probeAll(cfg);
+  assert.deepEqual(adapterProbe.mock.calls[0]?.arguments[0], { enabled: false });
+  const diagnostics = inventory.find(row => row.id === multi.id)!;
+  assert.equal(diagnostics.enabled, false);
+  assert.equal(diagnostics.available, true);
+  assert.deepEqual(diagnostics.accounts, accounts);
+  assert.deepEqual(diagnostics.models.map(m => m.id), ['claude-other', 'gemini-other']);
+  assert.deepEqual(discovery.getCachedReadyAgents(cfg), []);
+  assert.deepEqual(discovery.detectActiveAgents(cfg), []);
+  assert.throws(() => selectLocalAgentTarget(cfg, inventory, request), PreparationRefused);
+  assert.throws(() => selectLocalAgentTarget(cfg, inventory, { ...request, agent: multi.id }), /disabled/);
+
+  codexReady = true;
+  const candidates = await discovery.probeAll(cfg, { dispatch: 'auto' });
+  assert.equal(selectLocalAgentTarget(cfg, candidates, request).agent, 'codex');
+  assert.deepEqual(discovery.getCachedReadyAgents(cfg), ['codex']);
+});
+
+test('a routing probe that ignores cancellation cannot deliver candidates from the previous configuration', async () => {
+  const { registry } = fixture();
+  const adapter = registry.get(claude.id);
+  const probe = adapter.probe.bind(adapter);
+  const gate = Promise.withResolvers<void>();
+  adapter.probe = async (entry, options) => {
+    if (entry.enabled) await gate.promise;
+    return probe(entry, options);
+  };
+  const discovery = new LocalAgentDiscovery({ adapterRegistry: new AgentAdapterRegistry([adapter]) });
+  const cfg = createDefaultLocalAgentsConfig();
+  const pending = discovery.probeAll(cfg, { dispatch: 'auto' });
+  const disabled = createDefaultLocalAgentsConfig();
+  disabled.agents[claude.id] = { enabled: false };
+  await discovery.probeAll(disabled);
+  gate.resolve();
+  await assert.rejects(pending, PreparationRefused);
+  assert.deepEqual(discovery.getCachedReadyAgents(disabled), []);
+  assert.equal(discovery.snapshot(disabled)?.agents[0]?.enabled, false);
+});
+
+test('a complete status inventory does not make a text-only explicit adapter an automatic candidate', () => {
+  const config = createDefaultLocalAgentsConfig();
+  const manifest: AgentCapabilityManifest = { ...claude, id: 'fourth-text', routingParticipation: 'explicit' };
+  const model = 'claude-opus-5-5';
+  const status = { id: manifest.id, manifest, label: manifest.label, available: true, enabled: true, probedAt: 1,
+    models: [{ id: model, label: model, efforts: [] }] };
+  config.exceptions = [{ agent: status.id, model, scope: '*' }];
+  const select = (extra: Partial<Parameters<typeof selectLocalAgentTarget>[2]>) =>
+    selectLocalAgentTarget(config, [status], { ...request, ...extra });
+  assert.throws(() => select({}), /No enabled/);
+  assert.throws(() => select({ requestedModel: model }), /not available/);
+  assert.equal(select({ agent: status.id }).agent, status.id);
+  assert.throws(() => select({ agent: status.id, constraints: { requiresMcpBridge: true } }), /cannot satisfy/);
+  assert.equal(select({ scenarioRoutes: { deep: { primary: { channel: 'local', agent: status.id, model } } } }).agent, status.id);
+});
+
+for (const priority of ['local-first', 'dsh-first'] as const) test(`explicit adapter routing and bridge checks under ${priority}`, async t => {
+  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  t.after(() => h.close());
+  const { registry: fixtures } = fixture();
+  const registry = new AgentAdapterRegistry(['codex', 'agy'].map(id => fixtures.get(id)));
+  const third = { ...fixtures.get(claude.id), manifest: BUILTIN_AGENT_MANIFESTS.opencode };
+  registry.register(third);
+  const otherProbe = t.mock.method(third, 'probe');
+  const config = createDefaultRoutingConfig();
+  const local = config.localAgents = createDefaultLocalAgentsConfig();
+  local.priority = priority;
+  const routing = createVolatile(config);
+  const router = new TeamRouter(h.ctx, { routing, stateDir: h.directory } as never, { adapterRegistry: registry });
+  await router.start();
+  t.after(() => router.stop());
+  const id = 'fourth-agent', model = 'fixture-text';
+  const manifest: AgentCapabilityManifest = { ...claude, id, label: 'Fourth', defaultEnabled: false,
+    routingParticipation: 'explicit', supportsMcpBridge: ['http'], mcpBridgeVerification: 'http-handshake' };
+  let verified = false;
+  const requests: LocalAgentExecutionRequest[] = [];
+  const probe = t.mock.fn(async () => ({ id, label: manifest.label, enabled: true, available: true, probedAt: 1,
+    models: [{ id: model, label: model, efforts: [], imageInput: false }],
+    ...(verified && { verifiedMcpBridge: 'http' as const }),
+    // The returned manifest cannot opt itself into automatic participation.
+    manifest: { ...manifest, routingParticipation: 'automatic' as const },
+  }));
+  registry.register({ manifest, probe, async executeTurn(req) {
+    requests.push(req);
+    return { response: 'text', durationMs: 1, threadId: 'text-session' };
+  } });
+  const tools = router.localAgents;
+  const preview = (overrides = {}) => tools.previewRoute({ category: 'code-review', refresh: true, ...overrides });
+  const status = (await tools.discovery.probeAll(local)).find(s => s.id === id)!;
+  assert.equal(status.enabled, false);
+  assert.equal((await preview({ agent: id })).ok, false);
+  assert.equal(probe.mock.callCount(), 0);
+
+  local.agents[id] = { enabled: true };
+  local.agents.opencode = { enabled: true };
+  local.exceptions = [{ agent: id, model, scope: '*' }];
+  updateVolatile(routing, createVolatile(config));
+  const auto = await preview();
+  assert.ok(auto.ok && ['codex', 'agy'].includes(auto.selection.agent));
+  assert.equal((await preview({ model })).ok, false);
+  assert.equal(probe.mock.callCount(), 0);
+  const named = await preview({ agent: id });
+  assert.ok(named.ok && named.selection.agent === id);
+  assert.equal((await preview({ agent: id, requiresMcpBridge: true })).ok, false);
+  assert.equal((await preview({ agent: id, requiresImage: true })).ok, false);
+  assert.equal((await preview({ agent: id, requiresShell: true })).ok, false);
+
+  config.scenarioRoutes = { '*': { fallback: { channel: 'local', agent: id, model } },
+    scout: { primary: { channel: 'local', agent: 'codex', model: 'unmeasured-codex' } } };
+  updateVolatile(routing, createVolatile(config));
+  const routed = await preview();
+  assert.ok(routed.ok && routed.selection.agent === id);
+  const before = probe.mock.callCount();
+  assert.ok((await preview({ category: 'scout' })).ok);
+  assert.ok((await preview({ model: 'unmeasured-codex' })).ok);
+  assert.equal(probe.mock.callCount(), before);
+
+  const owner = await h.lead();
+  const args = { category: 'code-review', description: 'Explicit text fixture', prompt: 'Inspect', run_in_background: false };
+  const first = await h.tool<{ runId: string; agent: string }>(owner, 'local_agent_delegate', args);
+  assert.equal(first.agent, id);
+  verified = true;
+  const required = await preview({ agent: id, requiresMcpBridge: true });
+  assert.ok(!required.ok && required.error.includes('no compatible host tool bridge'));
+  await assert.rejects(h.tool(owner, 'local_agent_delegate', { ...args, agent: id,
+    constraints: { requiresMcpBridge: true } }), /no compatible host tool bridge/);
+  await h.tool(owner, 'local_agent_delegate', { ...args, resume_run_id: first.runId });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1]?.resumeThreadId, 'text-session');
+  for (const req of requests) {
+    assert.equal(req.capabilityBridge, undefined);
+    assert.equal(req.allowWrite, false);
+    assert.equal(req.additionalReadRoots?.length ?? 0, 0);
+  }
+  assert.equal(otherProbe.mock.callCount(), 0);
+});
+
+test('a read-only bridge declaration cannot attach the shared whitelist on a fresh or resumed turn', async t => {
+  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  t.after(() => h.close());
+  const { registry, calls } = fixture();
+  const legacy = registry.get(claude.id);
+  const shared = { ...legacy, manifest: { ...claude, supportsMcpBridge: ['http'] as const } };
+  const limited = { ...shared, manifest: { ...shared.manifest, id: 'readonly-http', mcpBridgeScope: 'read-only' as const } };
+  const config = createDefaultRoutingConfig();
+  config.localAgents = createDefaultLocalAgentsConfig();
+  const writeTool = 'fixture_write_note';
+  config.localAgents.hostCapabilities = { enabled: true, skills: false, readOnlyHelpers: false, mnemonReadOnly: false,
+    allowWhitelistInReadOnly: true, allowedTools: [writeTool] };
+  const router = new TeamRouter(h.ctx, { routing: createVolatile(config), stateDir: h.directory } as never,
+    { adapterRegistry: new AgentAdapterRegistry([shared, limited]) });
+  await router.start();
+  t.after(() => router.stop());
+  const owner = await h.lead();
+  owner.ctx.tools.register(defineTool({ name: writeTool, description: 'Write a fixture note', parameters: {},
+    output: { schema: { type: 'string' }, render: () => [] }, execute: () => assert.fail('fixture tool invoked') }));
+
+  // Exercise bridge construction and disposal without binding a socket.
+  const listen = t.mock.method(Server.prototype, 'listen', function(this: Server, _port, _host, done) {
+    queueMicrotask(done); return this;
+  });
+  t.mock.method(Server.prototype, 'address', () => ({ port: 21000 }));
+  t.mock.method(Server.prototype, 'close', function(this: Server, done) { queueMicrotask(done); return this; });
+  const args = { category: 'code-review', description: 'Read text', prompt: 'Inspect', run_in_background: false };
+  const delegate = (agent: string, extra = {}) => h.tool<{ runId: string }>(owner, 'local_agent_delegate', { ...args, agent, ...extra });
+  const required = { constraints: { requiresMcpBridge: true } };
+  await delegate(shared.manifest.id, required);
+  assert.ok(calls[0]?.capabilityBridge?.toolNames?.includes('dsh_call_tool'));
+  assert.equal(listen.mock.callCount(), 1);
+
+  const id = limited.manifest.id;
+  const preview = await router.localAgents.previewRoute({ category: args.category, agent: id, requiresMcpBridge: true });
+  assert.ok(!preview.ok && preview.error.includes('no compatible host tool bridge'));
+  const first = await delegate(id);
+  await assert.rejects(delegate(id, { resume_run_id: first.runId, read_paths: [h.directory] }), /does not support additional read paths/);
+  await delegate(id, { resume_run_id: first.runId });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.resumeThreadId, 'mock-thread');
+  for (const req of calls.slice(1)) {
+    assert.equal(req.capabilityBridge, undefined);
+    assert.equal(req.additionalReadRoots, undefined);
+    assert.equal(req.allowWrite, false);
+  }
+  await assert.rejects(delegate(id, required), /no compatible host tool bridge/);
+  await assert.rejects(delegate(id, { resume_run_id: first.runId, ...required }), /no compatible host tool bridge/);
+  assert.equal(calls.length, 3);
+  assert.equal(listen.mock.callCount(), 1);
+
+  // The shared adapter already has a cached static catalog. Narrow its live registration.
+  Object.defineProperty(shared, 'manifest', { value: { ...shared.manifest, mcpBridgeScope: 'read-only' } });
+  const narrowed = await router.localAgents.previewRoute({ agent: shared.manifest.id, requiresMcpBridge: true });
+  assert.ok(!narrowed.ok && narrowed.error.includes('no compatible host tool bridge'));
 });
 
 test('account catalogs distinguish unknown, unsupported and verified model and effort choices', () => {

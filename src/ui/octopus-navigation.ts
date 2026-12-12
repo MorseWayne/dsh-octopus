@@ -1,4 +1,9 @@
 export type OctopusTab = 'tasks' | 'worktrees' | 'basics' | 'agents' | 'routing';
+export type OctopusFocusTarget = 'shared-tools';
+export interface OctopusFocusRequest {
+  target: OctopusFocusTarget;
+  seq: number;
+}
 export interface OctopusLayout {
   panelInfo?: { getSnapshot(): { activePanelId: string | null }; subscribe(listener: () => void): () => void };
   selectPanel(panel: string | null): void;
@@ -7,9 +12,13 @@ interface NavigationState {
   activeTab: OctopusTab;
   selectedRunId?: string;
   sessionId?: string;
+  focusRequest?: OctopusFocusRequest;
 }
 let state: NavigationState = { activeTab: 'tasks' };
-let layout: OctopusLayout | undefined;
+type LeaveAgents = (proceed: () => void) => void;
+let layout: { service: OctopusLayout; leaveAgents: LeaveAgents | undefined } | undefined;
+let focusSeq = 0;
+let consumedFocusSeq = 0;
 const listeners = new Set<() => void>();
 
 export const workbenchNavigation = {
@@ -22,15 +31,16 @@ export const workbenchNavigation = {
   snapshot: () => state,
 };
 
-export function bindOctopusLayout(service: OctopusLayout) {
-  layout = service;
+export function bindOctopusLayout(service: OctopusLayout, leaveAgents?: LeaveAgents) {
+  const binding = { service, leaveAgents };
+  layout = binding;
   const panel = service.panelInfo;
   const unsubscribe = panel?.subscribe(() => {
     if (panel.getSnapshot().activePanelId !== 'octopus') selectWorkbenchRun();
   });
   return () => {
     unsubscribe?.();
-    if (layout === service) {
+    if (layout === binding) {
       layout = undefined;
       state = { activeTab: 'tasks' };
     }
@@ -39,14 +49,54 @@ export function bindOctopusLayout(service: OctopusLayout) {
 export function hasWorkbench() {
   return !!layout;
 }
-export function backToChat() {
-  layout?.selectPanel(null);
+// Only intercept Octopus actions. The host still owns its global navigation.
+function navigate(target: OctopusTab | null, apply: (service: OctopusLayout) => void) {
+  const binding = layout;
+  if (!binding) return;
+  const proceed = () => {
+    if (binding === layout) apply(binding.service);
+  };
+  if (state.activeTab === 'agents' && target !== 'agents' && binding.leaveAgents) binding.leaveAgents(proceed);
+  else proceed();
 }
+
+export function backToChat() {
+  navigate(null, service => service.selectPanel(null));
+}
+
 export function openWorkbench(tab: OctopusTab = 'tasks', runId?: string, sessionId?: string) {
-  if (!layout) return;
-  state = runId ? { activeTab: tab, selectedRunId: runId, ...(sessionId ? { sessionId } : {}) } : { ...state, activeTab: tab };
+  navigate(tab, service => {
+    const { focusRequest: _prevFocus, ...rest } = state;
+    state = runId ? { activeTab: tab, selectedRunId: runId, ...(sessionId ? { sessionId } : {}) } : { ...rest, activeTab: tab };
+    for (const listener of listeners) listener();
+    service.selectPanel('octopus');
+  });
+}
+
+export function openSharedToolsSettings(): boolean {
+  const focusRequest: OctopusFocusRequest = { target: 'shared-tools', seq: ++focusSeq };
+  state = {
+    ...state,
+    activeTab: 'agents',
+    focusRequest,
+  };
+  layout?.service.selectPanel('octopus');
   for (const listener of listeners) listener();
-  layout.selectPanel('octopus');
+  if (layout) return true;
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"]'));
+}
+
+export function isPendingFocusRequest(request: OctopusFocusRequest | undefined, target: OctopusFocusTarget): request is OctopusFocusRequest {
+  return Boolean(request && request.target === target && request.seq > consumedFocusSeq);
+}
+
+export function acknowledgeFocusRequest(seq: number): void {
+  if (seq > consumedFocusSeq) consumedFocusSeq = seq;
+}
+
+export function canNavigateToSharedTools(): boolean {
+  if (layout) return true;
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-octopus-section="shared-tools"]'));
 }
 
 export function selectWorkbenchRun(runId?: string) {

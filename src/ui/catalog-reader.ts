@@ -9,9 +9,9 @@ interface Snapshot {
   confirmedRevision?: number;
 }
 
-/** One reader per client plugin instance. Editors subscribe independently and own their drafts. */
+/** One reader per client plugin instance. Refresh only while a settings view is mounted. */
 export function createCatalogReader(read: () => Promise<CatalogReply>, revision: () => Promise<number | undefined>,
-  listen: (refresh: () => void, reconnect: () => void, verifyRevision: () => void) => Array<() => void>) {
+  listen: (refresh: () => void, verifyRevision: () => void) => Array<() => void>) {
   const listeners = new Set<() => void>();
   let stops: Array<() => void> = [];
   let generation = 0;
@@ -60,20 +60,20 @@ export function createCatalogReader(read: () => Promise<CatalogReply>, revision:
     generation++;
     running = queued = verifying = false;
     publish({busy:true, revisionPending:true});
-    retry();
+    if (listeners.size) retry();
   }
   return {
-    getSnapshot: () => snapshot, retry,
+    getSnapshot: () => snapshot, retry, reconnect,
     subscribe(listener: () => void) {
       listeners.add(listener);
-      if (listeners.size === 1) { stops = listen(retry, reconnect, verifyRevision); retry(); }
+      if (listeners.size === 1) { stops = listen(retry, verifyRevision); retry(); }
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
           for (const stop of stops) stop();
           generation++;
           running = queued = verifying = false;
-          snapshot = {busy:true, revisionPending:false};
+          snapshot = {busy:true, revisionPending:snapshot.revisionPending};
         }
       };
     },

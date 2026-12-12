@@ -54,6 +54,11 @@ const autoQuotaAttempted = new Map<string, { at: number; authStatus?: AccountAut
 
 export const WINDOWS_ENTERPRISE_NOTICE = '原生 Windows 宿主暂不支持企业号终端登录，无法生成登录命令。建议在 Linux 上运行 DSH；个人网页登录尚未在原生 Windows 完整验证。'
 
+export interface AccountsFocusRequest {
+  seq: number
+  focus: 'accounts' | 'add-personal' | 'add-enterprise'
+}
+
 export interface AccountsPanelProps {
   accounts: AccountHealthSnapshot[]
   accountUsage?: StatusSnapshot['accountUsage'] | undefined
@@ -67,6 +72,7 @@ export interface AccountsPanelProps {
   serverPlatform?: string | undefined
   activeLogin?: LoginSessionSnapshot | null | undefined
   applyStatus: (next: StatusSnapshot) => void
+  focusRequest?: AccountsFocusRequest | undefined
 }
 
 export interface ManualEnterpriseLoginPanelProps {
@@ -221,6 +227,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   activeLogin: reportedLogin,
   serverPlatform,
   applyStatus,
+  focusRequest,
 }: AccountsPanelProps): React.ReactNode {
   // A stale enterprise SSE snapshot from an older host must not resurrect the web wizard.
   const activeLogin = reportedLogin?.authMethod === 'oauth-business' ? null : reportedLogin
@@ -233,6 +240,21 @@ export const AccountsPanel = React.memo(function AccountsPanel({
   const [autoQuotaErrors, setAutoQuotaErrors] = React.useState({} as Record<string, string>)
   const mountedRef = React.useRef(true)
   const inFlightAutoRef = React.useRef(new Set<string>())
+  const accountsSectionRef = React.useRef<HTMLElement | null>(null)
+  const addPersonalBtnRef = React.useRef<HTMLButtonElement | null>(null)
+  const addEnterpriseBtnRef = React.useRef<HTMLButtonElement | null>(null)
+
+  React.useEffect(() => {
+    if (!focusRequest?.seq) return
+    accountsSectionRef.current?.scrollIntoView?.({ block: 'nearest' })
+    const btn = focusRequest.focus === 'add-personal'
+      ? addPersonalBtnRef.current
+      : focusRequest.focus === 'add-enterprise'
+        ? addEnterpriseBtnRef.current
+        : null
+    if (btn && !btn.disabled) btn.focus?.()
+    else accountsSectionRef.current?.focus?.()
+  }, [focusRequest?.seq, focusRequest?.focus])
 
   React.useEffect(() => {
     mountedRef.current = true
@@ -1326,7 +1348,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
 
   const accountListCard = h(
     'section',
-    { key: 'accounts', className: 'agy-acp-card' },
+    { ref: accountsSectionRef, tabIndex: -1, key: 'accounts', className: 'agy-acp-card' },
     h(
       'div',
       { className: 'agy-acp-section-head' },
@@ -1346,6 +1368,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
         h(
           'button',
           {
+            ref: addPersonalBtnRef,
             type: 'button',
             disabled: Boolean(effectiveStartingTarget) || !agyFound,
             title: !agyFound ? '请先在顶部一键安装 agy CLI' : '直接打开 Google 登录页添加个人独立账号',
@@ -1357,6 +1380,7 @@ export const AccountsPanel = React.memo(function AccountsPanel({
         h(
           'button',
           {
+            ref: addEnterpriseBtnRef,
             type: 'button',
             disabled: enterpriseUnavailable || !agyFound || Boolean(preparingManualTarget || manualLogin || refreshingManualAuth),
             title: !agyFound ? '请先在顶部安装 agy CLI' : '在 DSH 所在机器的终端完成企业登录',

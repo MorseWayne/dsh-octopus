@@ -1,0 +1,120 @@
+import { parseCodexModelList, parseCodexRateLimits, type AgentAccountStatus, type LocalAgentModelEntry,
+  type LocalAgentQuotaInfo, type LocalAgentStatus } from '../../core/local-agents.ts';
+import { inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
+import type { CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
+import { createCodexAdapter, executeCodexTurn } from './codex-adapter.ts';
+import type { AgentAdapter } from './types.ts';
+
+const cliSelector = 'codex-cli';
+
+interface Inventory {
+  models: LocalAgentModelEntry[];
+  quota?: LocalAgentQuotaInfo;
+}
+
+async function inventory(rpc: CodexConnection, identity: string): Promise<Inventory> {
+  if (await readCodexIdentity(rpc) !== identity) throw new Error('Codex identity changed');
+  const [data, limits] = await Promise.all([
+    rpc.call('model/list', {}), rpc.call('account/rateLimits/read', {}).catch(() => undefined),
+  ]);
+  const models = parseCodexModelList(data).filter(m => /^[\w.-]{1,128}$/.test(m.id)).map(m => ({
+    id: m.id, label: m.id, cliModel: m.id, efforts: m.efforts.filter(e => /^[a-z]{1,16}$/.test(e)),
+    serviceTiers: m.serviceTiers?.filter(t => t === 'priority') ?? [],
+    ...(m.imageInput !== undefined && { imageInput: m.imageInput }), ...(m.isDefault && { isDefault: true }),
+  }));
+  const quota = parseCodexRateLimits(limits);
+  if (quota) {
+    delete quota.planType;
+    delete quota.creditsBalance;
+  }
+  return { models, ...(quota && { quota }) };
+}
+
+function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; label: string; data?: Inventory }>) {
+  const models = new Map<string, LocalAgentModelEntry>();
+  const accounts: AgentAccountStatus[] = [];
+  function include(accountId: string, label: string, data?: Inventory, implicit = false) {
+    const catalog = data?.models ?? [];
+    const reportsTiers = catalog.some(m => m.serviceTiers !== undefined);
+    accounts.push({
+      accountId, label, ...(implicit && data && cli.signedIn === undefined ? {} : { signedIn: !!data }),
+      modelsComplete: true, models: catalog.map(m => m.id),
+      modelEfforts: Object.fromEntries(catalog.map(m => [m.id, m.efforts])),
+      modelCapabilities: Object.fromEntries(catalog.map(m => [m.id, {
+        ...(m.imageInput !== undefined && { imageInput: m.imageInput }),
+        ...(reportsTiers && { fastTier: m.serviceTiers?.includes('priority') === true }),
+      }])),
+      quotaState: data?.quota?.status ?? 'unknown', ...(data?.quota && { quota: data.quota }),
+      ...(implicit && { implicit: true, preferred: true }),
+    });
+    for (const model of catalog) {
+      const prior = models.get(model.id);
+      if (!prior) models.set(model.id, { ...model });
+      // Keep the original CLI's model metadata. Eligibility uses each account's own observations.
+      else prior.efforts = [...new Set([...prior.efforts, ...model.efforts])];
+    }
+  }
+  // The CLI may use a custom provider which explicitly requires no OpenAI login.
+  // This selector is distinct from all cx-... records and never enters a turn.
+  include(cliSelector, 'Codex CLI', cli.available && cli.signedIn !== false ? cli : undefined, true);
+  for (const row of additional) include(row.accountId, row.label, row.data);
+  return {
+    id: cli.id, label: cli.label, enabled: cli.enabled, probedAt: cli.probedAt,
+    ...(cli.available && cli.defaultServiceTier && { defaultServiceTier: cli.defaultServiceTier }),
+    ...(cli.version && { version: cli.version }), ...(cli.command && { command: cli.command }),
+    available: !!cli.command && models.size > 0,
+    ...(cli.available && cli.signedIn === undefined ? {} : { signedIn: accounts.some(a => a.signedIn) }),
+    models: [...models.values()], accounts,
+  };
+}
+
+export function createAccountCodexAdapter(manager: CodexAccounts): AgentAdapter {
+  const cli = createCodexAdapter();
+  const lifetime = manager.lifetime.signal;
+  const manifest = { ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector };
+  return {
+    ...cli, manifest,
+    async probe(entry, options) {
+      const signal = options?.signal ? AbortSignal.any([lifetime, options.signal]) : lifetime;
+      const status = { ...await cli.probe(entry, { signal }), manifest };
+      const { command } = status;
+      if (!command || !entry.enabled) return status;
+      let enabled;
+      try { enabled = manager.store.list().accounts.filter(a => a.enabled); }
+      catch { return status; } // A broken store cannot introduce a named binding.
+      if (!enabled.length) return status;
+      const rows = await Promise.all(enabled.map(async ({ accountId, label }) => {
+        try {
+          const data = await manager.store.use(accountId, command, (home, identity) =>
+            inspectCodex(command, home, signal, rpc => inventory(rpc, identity)));
+          return { accountId, label, data };
+        } catch { return { accountId, label }; }
+      }));
+      signal.throwIfAborted();
+      return { ...combine(status, rows), manifest };
+    },
+    async executeTurn(request) {
+      const { accountId, command } = request;
+      if (accountId === undefined) return cli.executeTurn(request);
+      const signal = AbortSignal.any([lifetime, request.signal]);
+      try {
+        signal.throwIfAborted();
+        return await manager.store.use(accountId, command, (home, identity) =>
+          executeCodexTurn({ ...request, signal }, {
+            home, accountId,
+            async verify(rpc) {
+              const data = await inventory(rpc, identity);
+              const model = data.models.find(m => m.id === request.cliModel);
+              if (!model || data.quota?.status === 'exhausted' ||
+                  (request.cliEffort && !model.efforts.includes(request.cliEffort)) ||
+                  ((request.images?.length || request.requiresImage) && model.imageInput !== true) ||
+                  (request.fastMode && request.modelSupportsFastTier !== false && !model.serviceTiers?.includes('priority')))
+                throw new Error('Codex model unavailable');
+            },
+          }));
+      } catch {
+        throw new Error(signal.aborted ? 'Codex execution cancelled' : 'Managed Codex turn failed. Check the account, model and quota.');
+      }
+    },
+  };
+}

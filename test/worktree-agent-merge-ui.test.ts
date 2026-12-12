@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { createDefaultLocalAgentsConfig, WORKTREE_CHECK_DEFAULTS } from '../src/core/local-agents.ts';
 import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../src/core/local-agent-runs.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import {
@@ -920,6 +920,22 @@ test('No per-task agent-merge actions anywhere across WorktreeActions, WorktreeD
   streamController?.close();
 });
 
+test('LocalAgentsPanel uses the shared worktree check defaults only for omitted limits', async () => {
+  const { exports: { LocalAgentsPanel } } = await loadInteractiveUiModule('src/ui/LocalAgentsPanel.tsx');
+  for (const limits of [{}, { worktreeCheckTimeoutSeconds: 23 }, { worktreeCheckBudgetSeconds: 500 }]) {
+    const localAgents = { ...createDefaultLocalAgentsConfig(), ...limits };
+    const draft = routingConfigToDraft({ ...createDefaultRoutingConfig(), localAgents });
+    const html = renderToStaticMarkup(React.createElement(LocalAgentsPanel, {
+      t: makeT(en), locale: 'en', draft, disabled: false, instance: 'limits', view: 'basics',
+      onChange: () => assert.fail('Displaying defaults must leave the draft untouched'),
+    }));
+    const values = [...html.matchAll(/<input[^>]+max="7200"[^>]+value="(\d+)"/g)].map(match => Number(match[1]));
+    const expected = { ...WORKTREE_CHECK_DEFAULTS, ...limits };
+    assert.deepEqual(values, [expected.worktreeCheckTimeoutSeconds, expected.worktreeCheckBudgetSeconds]);
+    assert.deepEqual(routingDraftToConfig(draft).localAgents, localAgents);
+  }
+});
+
 test('LocalAgentsPanel uses updated 自动智能合入 / Auto smart merge label while keeping cleanup switch and config keys unchanged', async () => {
   const { exports, buttons, clearButtons } = await loadInteractiveUiModule('src/ui/LocalAgentsPanel.tsx');
   const { LocalAgentsPanel } = exports;
@@ -983,6 +999,14 @@ test('LocalAgentsPanel uses updated 自动智能合入 / Auto smart merge label 
         worktreeCleanupAfterMerge: index === 1,
       });
       assert.equal(reopened.localAgents?.worktreeAutoCleanDays, 14);
+    }
+
+    for (const [key, policy] of [['localAgentsWritePolicyWorktree', 'worktree'], ['localAgentsWritePolicyDirect', 'workspace-write']] as const) {
+      const radio = buttons.find(b => b.props.role === 'radio' && b.text.startsWith(t(key)));
+      assert.ok(radio);
+      radio.props.onClick();
+      assert.equal(changes.at(-1).writePolicy, policy);
+      assert.ok(!Object.hasOwn(changes.at(-1), 'allowWrite'));
     }
   }
 

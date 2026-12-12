@@ -1,26 +1,26 @@
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
-import { EFFORT_PRESETS } from '../core/scenario-routing.ts';
-import { AgyAcpSettingsSection } from './agy/index.ts';
+import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
+import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
-import { bindOctopusLayout, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
+import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
 import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import { DELEGATION_MODES, routingConfigFingerprint, type DelegationMode } from '../core/routing-policy.ts';
+import { DELEGATION_MODES, type DelegationMode } from '../core/routing-policy.ts';
 import { createCatalogReader } from './catalog-reader.ts';
 import { indexCatalog } from './catalog-index.ts';
 import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
-import { GrantDiagnostics } from './GrantDiagnostics.tsx';
+import { GrantDiagnostics, type GrantNoticeStatus, type RecheckOutcome } from './GrantDiagnostics.tsx';
 import type { InventoryReader } from './grant-diagnostics.ts';
 import {
-  MODEL_AUTHORIZATION_ENTRY, planModelGrant,
-  type ModelAuthorizationForm,
+  MODEL_AUTHORIZATION_ENTRY, activeModelGrants, inspectModelGrants,
+  type ModelAuthorizationReader, type Route,
 } from './model-grants.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { Icon } from './ModelPicker.tsx';
 import {
-  RoutingEditor, routingSaveGrantRoutes, routingFormConfig, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
+  RoutingEditor, routingRequiredGrantRoutes, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
 import { type ProfileCatalog } from './activation-request.ts';
@@ -51,7 +51,7 @@ interface ClientServices {
   layout?: OctopusLayout;
   locale: { register(ns: string, dictionaries: { en: typeof en; zh: typeof zh }): () => void; bind(ns: string): Translate };
   configForms: {
-    get(entry: typeof MODEL_AUTHORIZATION_ENTRY): ModelAuthorizationForm;
+    get(entry: typeof MODEL_AUTHORIZATION_ENTRY): ModelAuthorizationReader;
     get(entry: 'octopus'): RoutingForm;
     whileServed(namespaces: string[], register: () => () => void): () => void;
   };
@@ -61,7 +61,7 @@ interface ClientServices {
     register(options: Record<string, unknown>, component: (props: any) => React.ReactNode): () => void;
   };
   get(key: 'layout'): OctopusLayout | undefined;
-  get(key: 'pluginNavigation'): { openBundle(name: string): void } | undefined;
+  get(key: 'pluginNavigation'): { openBundle(name: string): void; openList?(): void } | undefined;
   remote: {
     pluginManager?: InventoryReader;
     settings?: { describe(): Promise<{ ok: true; value: { writable: boolean; namespaces: { ns: string; revision: number; value: unknown }[] } } | { ok: false }> };
@@ -178,12 +178,21 @@ export function apply(ctx: Context): void {
     describe = () => settings.describe();
     child.effect(() => () => { describe = undefined; }, 'octopus: release settings probe');
   });
-  const recheck = async (): Promise<'available' | 'unchanged' | 'unknown'> => {
+  const recheck = async (required: readonly Route[]): Promise<RecheckOutcome> => {
     const reply = await describe?.();
     if (!reply?.ok) return 'unknown';
     const row = reply.value.namespaces.find(item => item.ns === MODEL_AUTHORIZATION_ENTRY);
     const v = row?.value as Partial<NonNullable<ReturnType<typeof grants.getSnapshot>['value']>> | undefined;
-    return row && Number.isSafeInteger(row.revision) && typeof v?.enabled === 'boolean' && Array.isArray(v.allowedModels) && reply.value.writable ? 'available' : 'unchanged';
+    const next = inspectModelGrants(required, {
+      status: row ? 'ready' : 'unavailable',
+      writable: reply.value.writable,
+      revision: row?.revision,
+      value: v && typeof v.enabled === 'boolean' && Array.isArray(v.allowedModels)
+        ? { enabled: v.enabled, allowedModels: v.allowedModels }
+        : undefined,
+    });
+    if (next.kind === 'none' || next.kind === 'authorized') return 'available';
+    return next.kind === 'unserved' || next.kind === 'invalid' ? 'unchanged' : 'served';
   };
   const readGrants = () => grants.getSnapshot();
   const subscribeGrants = (listener: () => void) => grants.subscribe(listener);
@@ -195,83 +204,153 @@ export function apply(ctx: Context): void {
     const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'octopus') : undefined;
     const shown = form.getSnapshot();
     if (!row || !shown.value || shown.status !== 'ready' || row.revision !== shown.revision) return;
-    if (routingConfigFingerprint(routingFormConfig(row.value as RoutingFormValue)) !== routingConfigFingerprint(routingFormConfig(shown.value))) return;
+    if (routingFormFingerprint(row.value as RoutingFormValue) !== routingFormFingerprint(shown.value)) return;
     return row.revision;
-  }, (refresh, reconnect, verifyRevision) => [
+  }, (refresh, verifyRevision) => [
     form.subscribe(verifyRevision),
     ...['plugin-manager/changed','llm/adapters-updated','llm/models-updated','settings/document-updated','credentials/record-updated','credentials/reference-updated']
       .map(event => client.remote.$on(event, refresh)),
-    client.on('connection/reset', reconnect),
   ]);
 
-  function Editor({ t, view, simulator }: { t: Translate; view?: OctopusTab; simulator?: React.ReactNode }): React.ReactNode {
+  // A plugin instance owns one in-memory draft. A reconnect must be verified
+  // even if all editors were collapsed when the connection reset.
+  const shared = new RoutingEditor(form, { suspendWhenUnmounted: true });
+  ctx.effect(() => client.on('connection/reset', directory.reconnect), 'octopus: verify settings on reconnect');
+  ctx.effect(() => () => shared.dispose(), 'octopus: dispose routing editor');
+
+  const dirtySectionLabel = (section: RoutingDirtySection): string =>
+    section === 'basics' ? t('octopusBasics') : section === 'agents' ? t('octopusAgents') : t('octopusRouting');
+
+  function Editor({ t, view, simulator, close, agyGuardRef }: {
+    t: Translate;
+    view?: OctopusTab;
+    simulator?: React.ReactNode;
+    close?: (() => void) | undefined;
+    agyGuardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined;
+  }): React.ReactNode {
     const [editor, setEditor] = React.useState<RoutingEditor>();
     React.useLayoutEffect(() => {
-      const mounted = new RoutingEditor(form, grants);
-      setEditor(mounted);
-      return () => mounted.dispose();
+      const release = shared.retain();
+      setEditor(shared);
+      return release;
     }, []);
-    return editor ? <EditorForm t={t} editor={editor} view={view} simulator={simulator} /> : null;
+    return editor ? <EditorForm t={t} editor={editor} view={view} simulator={simulator} close={close} agyGuardRef={agyGuardRef} /> : null;
   }
 
-  function EditorForm({ t, editor, view, simulator }: { t: Translate; editor: RoutingEditor; view: OctopusTab | undefined; simulator?: React.ReactNode }): React.ReactNode {
+  function EditorForm({ t, editor, view, simulator, close, agyGuardRef }: {
+    t: Translate;
+    editor: RoutingEditor;
+    view: OctopusTab | undefined;
+    simulator?: React.ReactNode;
+    close?: (() => void) | undefined;
+    agyGuardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined;
+  }): React.ReactNode {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
     const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
     React.useSyncExternalStore(subscribeInventory, inventory);
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
-    const {catalog, busy:catalogBusy, error:catalogError, revisionPending, confirmedRevision} =
-      React.useSyncExternalStore(directory.subscribe, directory.getSnapshot);
+    const directorySnapshot = React.useSyncExternalStore(directory.subscribe, directory.getSnapshot);
+    const {catalog, busy:catalogBusy, error:catalogError, revisionPending, confirmedRevision} = directorySnapshot;
+    const sourcesCurrent = React.useCallback(() =>
+      readGrants() === grantSnapshot && directory.getSnapshot() === directorySnapshot, [grantSnapshot, directorySnapshot]);
     const awaitingRevision = revisionPending || (confirmedRevision !== undefined && (host.revision === undefined || host.revision < confirmedRevision));
     const instance = React.useId();
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
+    const localAgyGuardRef = React.useRef<AgyUnsavedGuard | null>(null);
+    const effectiveAgyGuardRef = agyGuardRef ?? localAgyGuardRef;
+    const [inlineSharedFocusToken, setInlineSharedFocusToken] = React.useState(0);
+    const focusInlineSharedTools = React.useCallback(() => {
+      setInlineSharedFocusToken(value => value + 1);
+    }, []);
     const draft = state.draft;
 
-    const grantPlan = React.useMemo(() => {
-      if (!draft) return undefined;
+    const requiredRoutes = React.useMemo(() => {
+      if (!draft) return [];
       try {
-        return planModelGrant(state.error?.retryRoutes ?? routingSaveGrantRoutes(draft,host.value ? routingFormConfig(host.value) : undefined), grantSnapshot);
+        return routingRequiredGrantRoutes(draft);
       } catch {
-        return undefined;
+        return [];
       }
-    }, [draft, grantSnapshot, host.value, state.error]);
-    const needsGrant = grantPlan !== undefined && grantPlan.kind !== 'complete';
-    const grantProblem = grantPlan?.kind === 'unavailable' ? grantPlan.reason : grantPlan?.kind === 'readOnly' ? 'readOnly' : undefined;
-    const navigation = grantProblem ? client.get('pluginNavigation') : undefined;
-    const openBundle = React.useCallback((name: string) => navigation?.openBundle(name), [navigation]);
+    }, [draft]);
+    const savedRouting = React.useMemo(() => {
+      try { return host.value && routingFormConfig(host.value); }
+      catch { return undefined; } // Invalid settings are reported by the editor.
+    }, [host.value]);
+    const savedAgents = savedRouting?.localAgents;
+    const grantStatus = React.useMemo(
+      () => inspectModelGrants(requiredRoutes, grantSnapshot),
+      [requiredRoutes, grantSnapshot],
+    );
+    const grantNotice: GrantNoticeStatus | undefined = grantStatus.kind === 'none' || grantStatus.kind === 'authorized' ? undefined : grantStatus;
+    const recheckGrants = React.useCallback(() => recheck(requiredRoutes), [requiredRoutes]);
+    const navigation = grantNotice ? client.get('pluginNavigation') : undefined;
+    const runWithAgyGuard = React.useCallback((proceed: () => void) => {
+      leaveAgy(effectiveAgyGuardRef.current, proceed);
+    }, [effectiveAgyGuardRef]);
+    const openBundle = React.useMemo(
+      () => typeof navigation?.openBundle === 'function'
+        ? (name: string) => runWithAgyGuard(() => { close?.(); navigation.openBundle(name); })
+        : undefined,
+      [navigation, close, runWithAgyGuard],
+    );
+    const openPlugins = React.useMemo(
+      () => typeof navigation?.openList === 'function'
+        ? () => runWithAgyGuard(() => { close?.(); navigation.openList!(); })
+        : undefined,
+      [navigation, close, runWithAgyGuard],
+    );
     const hostDisabled = awaitingRevision || state.saving || host.status !== 'ready' || !host.writable;
     const disabled = hostDisabled || state.stale;
     const catalogReady = !!catalog && !catalogBusy && !catalogError;
     if (!draft) return <p role="status">{state.error?.detail || t(host.status === 'loading' ? 'loading' : 'unavailable')}</p>;
     if (view === 'tasks' || view === 'worktrees') return null;
-    const profile = draft.effortProfile ?? {preset:'balanced' as const};
+    const profile: NonNullable<typeof draft.effortProfile> = draft.effortProfile ?? DEFAULT_EFFORT_PROFILE;
+    const effortControl = (
+      <section className="dtr-section" aria-label={t('effortProfile')}>
+        <label className="dtr-field">{t('effortProfile')}
+          <OctopusSelect value={profile.preset} disabled={disabled} options={[
+            {value:'balanced',label:t('effortBalanced')},{value:'fast',label:t('effortFast')},{value:'custom',label:t('effortCustom')}]}
+            onChange={preset => editor.edit({ ...draft, effortProfile: { ...profile, preset: preset as typeof profile.preset } })}/>
+        </label>
+        {profile.preset === 'custom' && <div className="dtr-inline">{(['light','standard','heavy'] as const).map(tier=>
+          <label key={tier}>{t(tier === 'light' ? 'effortLight' : tier === 'heavy' ? 'effortHeavy' : 'effortStandard')}
+            <input disabled={disabled} value={profile[tier] ?? EFFORT_PRESETS[DEFAULT_EFFORT_PROFILE.preset][tier]} onChange={e=>editor.edit({...draft,effortProfile:{...profile,[tier]:e.target.value}})}/>
+          </label>)}</div>}
+      </section>
+    );
     const agents = (panel: 'agents' | 'basics') => <LocalAgentsPanel view={panel} t={t} locale={locale} draft={draft}
-      savedAgents={host.value?.routing?.localAgents} disabled={disabled} instance={instance} onChange={localAgents => editor.edit({...draft,localAgents})}/>;
-    return <div className="dtr-editor">{editorStyles}
+      savedAgents={savedAgents} savedRoutes={savedRouting?.scenarioRoutes} disabled={disabled} instance={instance}
+      effortSlot={panel === 'basics' ? effortControl : undefined}
+      onNavigateSharedTools={!view ? focusInlineSharedTools : undefined}
+      externalSharedFocusToken={!view ? inlineSharedFocusToken : 0}
+      listenGlobalSharedFocus={Boolean(view)}
+      onOpenRouting={() => {
+        if (view) return openWorkbench('routing');
+        const target = document.getElementById(instance + '-scenario-routing');
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: 'start' });
+      }}
+      onOpenAgyTarget={target => effectiveAgyGuardRef.current?.openTarget?.(target)}
+      onChange={localAgents => editor.edit({...draft,localAgents})}/>;
+    const dirtyLabels = state.dirtySections.map(dirtySectionLabel);
+    const dirtySeparator = locale === 'zh' ? '、' : ', ';
+    const settings = <div className="dtr-editor">{editorStyles}
       {(!view || view === 'basics') && <fieldset disabled={disabled} className="dtr-section">
         <h2>{t('workStyle')}</h2>
         <DelegationSettings t={t} id={instance} mode={draft.behavior.delegationMode}
           onMode={delegationMode=>editor.editBehavior({delegationMode})}/>
         {agents('basics')}
-        <label className="dtr-field">{t('effortProfile')}
-          <OctopusSelect value={profile.preset} disabled={disabled} options={[
-            {value:'balanced',label:t('effortBalanced')},{value:'fast',label:t('effortFast')},{value:'custom',label:t('effortCustom')}]}
-            onChange={preset=>editor.edit({...draft,effortProfile:{...profile,preset:preset as typeof profile.preset}})}/>
-        </label>
-        {profile.preset === 'custom' && <div className="dtr-inline">{(['light','standard','heavy'] as const).map(tier=>
-          <label key={tier}>{t(tier === 'light' ? 'effortLight' : tier === 'heavy' ? 'effortHeavy' : 'effortStandard')}
-            <input value={profile[tier] ?? EFFORT_PRESETS.balanced[tier]} onChange={e=>editor.edit({...draft,effortProfile:{...profile,[tier]:e.target.value}})}/>
-          </label>)}</div>}
       </fieldset>}
-      {(!view || view === 'routing') && <ScenarioRoutes t={t} editor={editor} draft={draft} catalog={catalog} disabled={disabled}
-        grants={grantSnapshot.status==='ready' && grantSnapshot.value?.enabled ? grantSnapshot.value.allowedModels : []}
-        savedAgents={host.value?.routing?.localAgents}>
+      {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} catalog={catalogError ? undefined : catalog} disabled={disabled}
+        grants={activeModelGrants(grantSnapshot)} catalogBusy={catalogBusy}
+        sourcesCurrent={sourcesCurrent}
+        savedAgents={savedAgents}>
         <CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={indexCatalog(catalog)}
           catalogReady={catalogReady} catalogStatus={catalogError} defaultSummary={undefined} disabled={disabled} issue={state.issue}
           registerField={()=>{}} onAdd={seed=>editor.addCustomCategory(seed)} onUpdate={(id,patch)=>editor.updateCustomCategory(id,patch)}
           onRemove={id=>editor.removeCustomCategory(id)} onModel={()=>{}} onEffort={()=>{}}/>
       </ScenarioRoutes>}
       {(!view || view === 'agents') && <section className="dtr-section"><h2>{t('agentsShared')}</h2>{agents('agents')}
-        {!view && <AgyAcpSettingsSection/>}
       </section>}
       {(!view || view === 'routing') && <details className="dtr-section"><summary>{t('routingAdvanced')}</summary>
         <label className="dtr-check"><input type="checkbox" disabled={disabled} checked={draft.behavior.guidance}
@@ -280,33 +359,65 @@ export function apply(ctx: Context): void {
           onChange={e=>editor.edit({...draft,historyLimit:e.target.value})}/></label>
         {simulator}
       </details>}
-      {grantProblem && <GrantDiagnostics id={instance+'-grants'} problem={grantProblem} locale={locale} inventory={inventory}
-        recheck={recheck} dirty={state.dirty} openBundle={navigation ? openBundle : undefined}/>}
+      {grantNotice && <GrantDiagnostics id={instance+'-grants'} status={grantNotice} locale={locale} catalog={catalog} inventory={inventory}
+        recheck={recheckGrants} dirty={state.dirty} openPlugins={openPlugins} openBundle={openBundle}/>}
       {state.issue && <p role="alert">{state.issue.section} · {fieldLabel(t,state.issue.field)} · {state.issue.detail ?? reasonLabel(t,state.issue.reason)}</p>}
-      {state.error && <p role="alert">{state.error.detail || t(state.error.kind === 'grantFailed' ? 'grantFailed' : 'refused')}</p>}
-      {state.notice && <p role="status">{t('saved')}</p>}
-      {state.stale && <p role="status">{t('stale')}</p>}
+      {state.error && <p role="alert">{state.error.detail || t(state.error.kind === 'previewChanged' ? 'previewChanged' : 'refused')}</p>}
+      {state.stale && <p role="status" className="dtr-warning">{t('stale')}</p>}
       <footer className="dtr-footer">
-        <button type="button" disabled={state.saving || (!state.stale && !state.dirty)} onClick={()=>editor.discard()}>{t(state.stale?'reload':'discardChanges')}</button>
-        <button className="dtr-primary" type="button" disabled={disabled || !!grantProblem || (!needsGrant && !state.dirty)}
-          onClick={()=>void editor.save({...(catalog && {catalog}),catalogReady})}>{t(state.saving?'saving':needsGrant&&!state.dirty?'repair':'save')}</button>
+        <div className="dtr-footer-meta">
+          <span
+            className="dtr-status"
+            role="status"
+            data-status={state.dirty ? 'dirty' : state.notice === 'saved' ? 'saved' : 'clean'}
+          >
+            {state.dirty
+              ? t('dirtySectionsPrefix', { sections: dirtyLabels.join(dirtySeparator) })
+              : t(state.notice === 'saved' ? 'saved' : 'current')}
+          </span>
+          <span className="dtr-footer-scope">
+            {t('footerScope')}
+          </span>
+        </div>
+        <div className="dtr-footer-actions">
+          <button type="button" disabled={state.saving || (!state.stale && !state.dirty)} onClick={()=>editor.discard()}>{t(state.stale?'reload':'discardChanges')}</button>
+          <button className="dtr-primary" type="button" disabled={disabled || !state.dirty}
+            onClick={() => {
+              if (directory.getSnapshot() === directorySnapshot) void editor.save({ ...(catalog && { catalog }), catalogReady });
+            }}>{t(state.saving?'saving':'save')}</button>
+        </div>
       </footer>
     </div>;
+    if (view) return settings;
+    return <>
+      {settings}
+      <AgyAcpSettingsSection locale={locale} onOpenDelegationSharedTools={focusInlineSharedTools} guardRef={effectiveAgyGuardRef}/>
+    </>;
   }
 
   const t = client.locale.bind(NS);
   const layout = client.get?.('layout') ?? (Object.hasOwn(client, 'layout') ? client.layout : undefined);
   const hasLayout = typeof layout?.selectPanel === 'function';
-  function WorkbenchSurface({ launcher = false, useSessions }: { launcher?: boolean; useSessions?: (selector: (snapshot: SessionSnapshot) => SessionSnapshot) => SessionSnapshot | undefined }) {
+  const workbenchGuard = React.createRef<AgyUnsavedGuard>();
+  function WorkbenchSurface({ launcher = false, useSessions, close }: { launcher?: boolean; useSessions?: (selector: (snapshot: SessionSnapshot) => SessionSnapshot) => SessionSnapshot | undefined; close?: (() => void) | undefined }) {
     const snapshot = React.useSyncExternalStore(subscribeForm, readForm, readForm);
     const liveSessions = React.useSyncExternalStore(subscribeSessions, () => sessionList?.getSnapshot(), () => undefined);
     const slotSessions = useSessions?.(snapshot => snapshot);
     const config = React.useMemo(() => routingFormConfig(snapshot.value ?? {}), [snapshot.value]);
-    return launcher ? <WorkbenchLauncher config={config} t={t} editor={<Editor t={t}/>}/> :
-      <OctopusWorkbench config={config} t={t} sessionsById={(liveSessions ?? slotSessions)?.byId} renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator}/>}/>;
+    const launcherAgyGuardRef = React.useRef<AgyUnsavedGuard | null>(null);
+    const editorSnap = React.useSyncExternalStore(shared.subscribe, shared.getSnapshot, shared.getSnapshot);
+    const draftDirtySections = React.useMemo(
+      () => editorSnap.dirtySections.map(dirtySectionLabel),
+      [editorSnap.dirtySections],
+    );
+    if (launcher) return <WorkbenchLauncher config={config} t={t} draftDirtySections={draftDirtySections}
+      agyGuardRef={launcherAgyGuardRef} editor={<Editor t={t} close={close} agyGuardRef={launcherAgyGuardRef}/>}/>;
+    return <OctopusWorkbench config={config} t={t} sessionsById={(liveSessions ?? slotSessions)?.byId}
+      draftDirtySections={draftDirtySections} agyGuardRef={workbenchGuard}
+      renderEditor={(view, simulator) => <Editor t={t} view={view} simulator={simulator} agyGuardRef={workbenchGuard}/>}/>;
   }
   if (hasLayout) {
-    ctx.effect(() => bindOctopusLayout(layout!), 'octopus: navigation');
+    ctx.effect(() => bindOctopusLayout(layout!, proceed => leaveAgy(workbenchGuard.current, proceed)), 'octopus: navigation');
     ctx.effect(() => client.slots.inject('main', () => client.slots.register({
       name: 'main', key: 'octopus', locale: NS,
     }, WorkbenchSurface)), 'octopus: workbench');
@@ -317,12 +428,16 @@ export function apply(ctx: Context): void {
       name: 'sidebar.panellist.trailing', id: 'octopus', locale: NS,
     }, ActiveRunsBadge)), 'octopus: active runs');
   }
+  // Both standalone slots show the full editor. The host's view="page" is not a workbench tab.
+  function SettingsEditor({ close }: { close?: (() => void) | undefined }) {
+    return <Editor t={t} close={close}/>;
+  }
   ctx.effect(() => client.configForms.whileServed(['octopus'], () => client.slots.inject('plugins.bundle.config', () => client.slots.register({
     name: 'plugins.bundle.config', key: 'dsh-octopus', locale: NS,
-  }, Editor))), 'octopus: bundle detail configuration');
+  }, SettingsEditor))), 'octopus: bundle detail configuration');
   ctx.effect(() => client.configForms.whileServed(['octopus'], () => client.slots.inject('settings.section', () => client.slots.register({
     name: 'settings.section', id: 'octopus', order: 35, label: () => t('title'), locale: NS,
-  }, hasLayout ? () => <WorkbenchSurface launcher/> : Editor))), 'octopus: settings section');
+  }, hasLayout ? ({ close }: { close?: (() => void) | undefined }) => <WorkbenchSurface launcher close={close}/> : SettingsEditor))), 'octopus: settings section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
     name: 'conversation.session.panel.section',
     id: 'local-agents',

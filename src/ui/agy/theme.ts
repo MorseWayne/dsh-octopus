@@ -180,6 +180,11 @@ const SCOPED_CSS = `
   padding: 1px 8px;
   font-size: 11px;
 }
+.agy-acp-pill--wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 .agy-acp-pill--success {
   border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 35%, transparent);
   background: var(--dsw-alias-state-success-tertiary, rgba(34, 197, 94, 0.12));
@@ -626,6 +631,53 @@ const SCOPED_CSS = `
 .agy-acp-notice--error {
   border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 45%, transparent);
   background: var(--dsw-alias-interactive-bg-hover-danger, rgba(239, 68, 68, 0.1));
+}
+.agy-acp-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 11px;
+  margin-top: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
+  background: var(--dsw-alias-card-tile-fill, rgba(127, 127, 127, 0.05));
+  font-size: 12px;
+}
+.agy-acp-scope-warn {
+  flex-basis: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 42%, transparent);
+  background: var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, 0.1));
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary, #b45309));
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.agy-acp-guard-banner {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 50%, transparent);
+  background: var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, 0.12));
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.agy-acp-guard-banner:focus-visible, .agy-acp-guard-actions button:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-selected, currentColor);
+  outline-offset: 2px;
+}
+.agy-acp-guard-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* Collapsible sections */

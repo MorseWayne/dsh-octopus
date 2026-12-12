@@ -751,13 +751,18 @@ test('shipped client registers native slots, navigates the global layout and ret
         source: { sourceRunId: 'from-b', sessionId: 'project-b' }, sessionsById: { 'project-b': { displayTitle: 'Project B', cwd: '/repo/b' } } }));
       assert.match(startMarkup, /Owning session: Project B/);
       assert.match(startMarkup, /placeholder="\/repo\/b"/);
-      await submit!(formEvent({ prompt: 'write a test', category: 'deep', writeMode: 'worktree' }));
+      assert.doesNotMatch(startMarkup, /name="approvalPolicy"/, 'Automatic selection should not offer AGY-specific approval');
+      await submit!(formEvent({ prompt: 'write a test', category: 'deep', writeMode: 'worktree', approvalPolicy: 'auto' }));
       assert.deepEqual(requests.pop(), {
         url: 'http://fixture.local/dsh/api/octopus/runs/start',
         body: { prompt: 'write a test', category: 'deep', writeMode: 'worktree', sourceRunId: 'from-b', sessionId: 'project-b' },
       });
+      await submit!(formEvent({ prompt: 'inspect', category: 'scout', agent: 'agy', approvalPolicy: 'file-only' }));
+      assert.deepEqual(requests.pop()?.body, {
+        prompt: 'inspect', category: 'scout', agent: 'agy', approvalPolicy: 'file-only', sourceRunId: 'from-b', sessionId: 'project-b',
+      });
       buttons.get('Back to chat')!();
-      assert.deepEqual(panels, ['octopus', 'octopus', 'octopus', 'octopus', 'octopus', 'octopus', null]);
+      assert.deepEqual(panels, [...Array(7).fill('octopus'), null]);
     } else assert.equal(section, slots.get('plugins.bundle.config/dsh-octopus'));
     for (const dispose of cleanup.reverse()) dispose?.();
   }

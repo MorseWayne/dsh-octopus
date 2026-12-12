@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 // fixture. New suites join the fast tier unless listed here.
 const integration = new Set([
   'agy-terminal-permission.test.ts',
+  'codex-accounts.test.ts',
   'integration.test.ts',
   'local-agent-bridge.test.ts',
+  'local-agent-bridge-revocation.test.ts',
   'local-agent-codex-rpc.test.ts',
   'local-agent-executor-result.test.ts',
   'local-agent-images.test.ts',
@@ -22,6 +24,8 @@ const integration = new Set([
   'native-subagent.test.ts',
   'octopus-adapter-spi.test.ts',
   'opencode.test.ts',
+  'opencode-identities.test.ts',
+  'opencode-mcp.test.ts',
   'opencode-pinned-cli.test.ts',
   'opencode-provider-tunnel.test.ts',
   'octopus-agy-credentials-host.test.ts',
@@ -29,6 +33,7 @@ const integration = new Set([
   'octopus-agy-engine.test.ts',
   'octopus-phase3-worktree.test.ts',
   'octopus-phase4-workbench.test.ts',
+  'provider-accounts.test.ts',
   'reviewed-dispatch.test.ts',
   'reviewer-probe-launch.test.ts',
   'reviewer-probe.test.ts',

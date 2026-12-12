@@ -10,6 +10,8 @@ export interface AgentAdapter {
   readonly manifest: AgentCapabilityManifest;
   /** The adapter can report a configured account or engine diagnostic before locating a CLI. */
   hasConfiguration?(): boolean;
+  /** An explicit-only adapter can detect a conflicting pin without starting its CLI. */
+  hasRoutingAccount?(accountId: string, model?: string): Promise<boolean>;
   probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal }): Promise<LocalAgentStatus>;
   executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 }

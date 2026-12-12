@@ -44,8 +44,8 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
     requiresExecutable: true,
     get requiresParent() { return engine.active && engine.accounts.getAccountStates().length > 0; },
     get manifest() {
-      const confined = engine.active && engine.canConfine();
-      return { ...manifest, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined,
+      const confined = engine.active && engine.canConfine?.() === true;
+      return { ...manifest, executionBoundary: 'confined' as const, supportsStrictReadOnly: confined, supportsWorktreeConfinement: confined,
         workspaceOperations: confined ? manifest.workspaceOperations : { readOnly: [], writable: [] } };
     },
     hasConfiguration: () => engine.active && engine.accounts.getAccountStates().length > 0,
@@ -85,12 +85,13 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
           if (rule?.fallback === 'strict' && rule.accountId !== a.id) unsupported.add(id);
         }
         return { ...accountStatus(a, Date.now()),
+          ...(catalog?.image !== undefined && { supportsImageAttachments: catalog.image }),
           ...(catalog ? { models: catalog.models.filter(id => !unsupported.has(id)), modelsComplete: catalog.complete } : {}),
           ...(unsupported.size ? { unsupportedModels: [...unsupported] } : {}),
           ...(catalog && Object.keys(catalog.modelEfforts).length ? { modelEfforts: catalog.modelEfforts } : {}) };
       });
       const signedIn = accounts.some(a => a.signedIn);
-      return { ...status, models, accounts, signedIn, available: Boolean(command && signedIn && models.length),
+      return { ...status, manifest: this.manifest, models, accounts, signedIn, available: Boolean(command && signedIn && models.length),
         ...(command ? { command } : { unavailableReason: 'missing-executable' as const }) };
     },
     async executeTurn(request) {

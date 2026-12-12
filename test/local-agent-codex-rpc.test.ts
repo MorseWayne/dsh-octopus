@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import { watch } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { cliProbe } from '../src/adapter/agents/cli.ts';
+import { createCodexAdapter } from '../src/adapter/agents/codex-adapter.ts';
+import type { AgentAdapter } from '../src/adapter/agents/types.ts';
+import { LocalAgentDiscovery } from '../src/adapter/dsh/local-agent-discovery.ts';
+import { BUILTIN_AGENT_MANIFESTS } from '../src/core/agent-adapter.ts';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { extractCodexDefaultServiceTier, runCodexRpcTask, type CodexLiveTurnHandle, type CodexRpcExecutionRequest } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
 import type { LocalAgentStreamEvent } from '../src/adapter/dsh/local-agent-executor.ts';
 
@@ -85,7 +92,7 @@ async function fixture(t: TestContext, mode = 'normal') {
   const controller = new AbortController();
   const events: LocalAgentStreamEvent[] = [];
   return {
-    cwd, controller, events,
+    cwd, command, controller, events,
     run: (options: Partial<CodexRpcExecutionRequest> = {}) => runCodexRpcTask({
       cwd, command, cliModel: 'model', cliEffort: 'high', prompt: 'hello', allowWrite: false,
       timeoutMs: 5000, signal: controller.signal, onEvent: e => events.push(e), ...options,
@@ -97,6 +104,20 @@ async function fixture(t: TestContext, mode = 'normal') {
     },
   };
 }
+
+test('the Codex adapter delivers a stored image as an RPC input and keeps the read-only sandbox', async t => {
+  const f = await fixture(t);
+  const adapter = createCodexAdapter();
+  assert.equal(adapter.manifest.supportsAdditionalReadRoots, false);
+  assert.equal(adapter.manifest.supportsImageAttachments, true);
+  const localPath = join(f.cwd, 'screen.png');
+  await writeFile(localPath, Buffer.from('iVBORw0KGgo=', 'base64'));
+  await adapter.executeTurn({ agent: 'codex', command: f.command, cwd: f.cwd, cliModel: 'model', allowWrite: false,
+    prompt: 'Inspect', timeoutMs: 5000, signal: f.controller.signal, images: [{ mimeType: 'image/png', localPath }] });
+  const turn = (await f.frames()).find(frame => frame.method === 'turn/start').params;
+  assert.deepEqual(turn.input, [{type:'text',text:'Inspect',text_elements:[]},{type:'localImage',path:localPath}]);
+  assert.deepEqual(turn.sandboxPolicy, { type: 'readOnly' });
+});
 
 test('start handshakes, merges the bridge without owner collisions, and streams one scoped transcript', async t => {
   const f = await fixture(t);
@@ -253,4 +274,133 @@ test('a missing thread requires history before opening a replacement', async t =
   const f = await fixture(t, 'missing');
   await assert.rejects(f.run({ resumeThreadId: 'old' }), /no rollout found/);
   assert.ok(!(await f.frames()).some(m => m.method === 'thread/start'));
+});
+
+async function codexProbeScript(
+  t: TestContext,
+  accountBehavior: 'local-login' | 'custom-provider' | 'signed-out' | 'timeout' | 'rpc-error' | 'ambiguous' | 'close-early',
+): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dtr-codex-probe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'codex');
+  const script = `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+if (process.argv[2] === '--version') { console.log('codex-cli 0.99.1'); process.exit(0); }
+if (process.argv[2] !== 'app-server') process.exit(2);
+const mode = ${JSON.stringify(accountBehavior)};
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const reply = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\\n');
+let sawAccount = false;
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') return reply(msg.id, { result: {} });
+  if (msg.method === 'model/list') {
+    reply(msg.id, { result: { data: [{ id: 'gpt-5', displayName: 'GPT-5', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] } });
+    if (mode === 'close-early' && !sawAccount) setTimeout(() => process.exit(0), 25);
+    return;
+  }
+  if (msg.method === 'account/rateLimits/read') return reply(msg.id, { result: { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796887642 } } } });
+  if (msg.method === 'config/read') return reply(msg.id, { result: { config: { service_tier: 'priority' } } });
+  if (msg.method === 'account/read') {
+    sawAccount = true;
+    if (mode === 'timeout' || mode === 'close-early') return;
+    if (mode === 'local-login') return reply(msg.id, { result: { account: { email: 'user@example.com' }, requiresOpenaiAuth: true } });
+    if (mode === 'custom-provider') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: false } });
+    if (mode === 'signed-out') return reply(msg.id, { result: { account: null, requiresOpenaiAuth: true } });
+    if (mode === 'rpc-error') return reply(msg.id, { error: { code: -32000, message: 'token check failed: PRIVATE-FIXTURE' } });
+    if (mode === 'ambiguous') return reply(msg.id, { result: {} });
+  }
+});
+`;
+  await writeFile(bin, script, 'utf8');
+  await chmod(bin, 0o755);
+  return bin;
+}
+
+test('Codex probe preserves usable local logins and custom providers while refusing false success on timeout/error/exit', async t => {
+  const adapter = createCodexAdapter();
+
+  const localBin = await codexProbeScript(t, 'local-login');
+  const local = await adapter.probe({ enabled: true, command: localBin });
+  assert.equal(local.available, true);
+  assert.equal(local.signedIn, true);
+  assert.equal(local.models.length, 1);
+  assert.equal(local.defaultServiceTier, 'priority');
+  assert.equal(local.quota?.status, 'ok');
+
+  const customBin = await codexProbeScript(t, 'custom-provider');
+  const custom = await adapter.probe({ enabled: true, command: customBin });
+  assert.equal(custom.available, true);
+  assert.equal(custom.signedIn, undefined);
+  assert.equal(custom.models.length, 1);
+
+  const signedOutBin = await codexProbeScript(t, 'signed-out');
+  const signedOut = await adapter.probe({ enabled: true, command: signedOutBin });
+  assert.equal(signedOut.available, false);
+  assert.equal(signedOut.signedIn, false);
+  assert.equal(signedOut.unavailableReason, 'signed-out');
+  assert.equal(signedOut.models.length, 1);
+
+  const timeoutBin = await codexProbeScript(t, 'timeout');
+  const timedOut = await adapter.probe({ enabled: true, command: timeoutBin });
+  assert.equal(timedOut.available, false);
+  assert.equal(timedOut.signedIn, undefined);
+  assert.equal(timedOut.unavailableReason, undefined);
+  assert.equal(timedOut.models.length, 1);
+  assert.match(timedOut.error ?? '', /timed out|confirm/i);
+
+  const rpcErrBin = await codexProbeScript(t, 'rpc-error');
+  const rpcErr = await adapter.probe({ enabled: true, command: rpcErrBin });
+  assert.equal(rpcErr.available, false);
+  assert.equal(rpcErr.signedIn, undefined);
+  assert.equal(rpcErr.models.length, 1);
+  assert.match(rpcErr.error ?? '', /identity could not be confirmed/i);
+  assert.doesNotMatch(JSON.stringify(rpcErr), /PRIVATE-FIXTURE/);
+
+  const ambiguousBin = await codexProbeScript(t, 'ambiguous');
+  const ambiguous = await adapter.probe({ enabled: true, command: ambiguousBin });
+  assert.equal(ambiguous.available, false);
+  assert.equal(ambiguous.signedIn, undefined);
+  assert.match(ambiguous.error ?? '', /confirm/i);
+
+  const closeEarlyBin = await codexProbeScript(t, 'close-early');
+  const closeEarly = await adapter.probe({ enabled: true, command: closeEarlyBin });
+  assert.equal(closeEarly.available, false);
+  assert.equal(closeEarly.signedIn, undefined);
+  assert.equal(closeEarly.models.length, 1);
+  assert.match(closeEarly.error ?? '', /exited before|confirm/i);
+
+  const missingPath = await adapter.probe({ enabled: true, command: '/nonexistent-dtr-test-bin/codex' });
+  assert.equal(missingPath.available, false);
+  assert.equal(missingPath.unavailableReason, 'missing-executable');
+  assert.deepEqual(missingPath.models, []);
+});
+
+test('cliProbe respects explicit available=false and LocalAgentDiscovery respects adapter.hasConfiguration()', async () => {
+  const probe = cliProbe('custom', 'Custom', async () => ({
+    models: [{ id: 'm1', label: 'M1', efforts: ['medium'] }],
+    available: false,
+    error: 'Identity unconfirmed',
+  }));
+  const probed = await probe({ enabled: true, command: process.execPath });
+  assert.equal(probed.available, false);
+  assert.equal(probed.signedIn, undefined);
+  assert.equal(probed.error, 'Identity unconfirmed');
+
+  let configured = false;
+  const fakeAgyAdapter: AgentAdapter = {
+    manifest: BUILTIN_AGENT_MANIFESTS.agy,
+    hasConfiguration: () => configured,
+    probe: async entry => ({ id: 'agy', label: 'AGY', enabled: entry.enabled, available: false, models: [], probedAt: Date.now() }),
+    executeTurn: async () => { throw new Error('unused'); },
+  };
+  const discovery = new LocalAgentDiscovery({ adapters: [fakeAgyAdapter] });
+  const cfg = createDefaultLocalAgentsConfig();
+  cfg.agents.codex.enabled = false; // Test AGY independent of a locally installed Codex.
+  cfg.priority = 'dsh-first';
+  cfg.agents.agy = { enabled: true, command: process.execPath };
+  assert.deepEqual(discovery.detectActiveAgents(cfg), [], 'agents.agy.command override must not activate AGY when hasConfiguration() is false');
+  configured = true;
+  assert.deepEqual(discovery.detectActiveAgents(cfg), ['agy']);
 });

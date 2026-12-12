@@ -1,7 +1,8 @@
 // Real browser scenario, bundled and invoked by scripts/test-ui-settings.mjs.
-// Credentials, Host APIs, and dispatch are intentionally absent from this fixture.
-import { createDefaultRoutingConfig, type RoutingConfig } from '../src/core/routing-policy.ts';
-import type { ModelAuthorizationForm, Route } from '../src/ui/model-grants.ts';
+// Only synthetic account data and mocked transports are used.
+import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, projectProbeStatus } from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import type { ModelAuthorizationSnapshot } from '../src/ui/model-grants.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
 
@@ -29,6 +30,9 @@ const catalog = {
 };
 
 type Disposer = () => void;
+function deferred<T>() {
+  return Promise.withResolvers<T>();
+}
 interface Runtime {
   react: { createElement(component: unknown, props: object): unknown; version: string };
   dom: { version: string; createRoot(node: Element): { render(element: unknown): void; unmount(): void } };
@@ -71,9 +75,25 @@ async function until(predicate: () => unknown, description: string) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
-function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false) {
-  const initial = createDefaultRoutingConfig();
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false) {
+  document.documentElement.lang = locale;
+  const selections: Array<string | null> = [];
+  const panels = { selectPanel(id: string | null) { selections.push(id); } };
+  const initial: ParsedRoutingConfig = createDefaultRoutingConfig();
   initial.builtins.quick = { binding: retained };
+  if (layout) {
+    initial.effortProfile = { preset: 'custom', light: 'minimal', standard: 'medium', heavy: 'max' };
+    initial.scenarioRoutes = { engineering: {
+      primary: { channel: 'local', agent: 'codex', model: 'old-model', accountId: 'acct-before' },
+      fallback: { channel: 'local', agent: 'agy', model: 'old-fallback' }, effort: 'max',
+    } };
+  }
+  if (accounts) {
+    initial.localAgents = createDefaultLocalAgentsConfig();
+    initial.localAgents.agents.opencode = { enabled: true };
+    if (locale === 'en') initial.localAgents.agents.agy.command = '/fixture/unused-agy';
+    initial.scenarioRoutes = { ...initial.scenarioRoutes, '*': { primary: { channel: 'local', agent: 'opencode', model: ocModel, accountId: ocId } } };
+  }
   if (legacy) Object.assign(initial, { reviewed: legacyPolicy, candidatePool: legacyPool });
   if (availability) {
     initial.smart = { mode: 'best-effort', reviewer: legacyPolicy.reviewer };
@@ -83,9 +103,9 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   const writes: { ops: readonly RoutingMutation[]; revision: number }[] = [];
   const events = new Map<string, Set<Disposer>>();
   const unsubs = new Set<Disposer>();
-  const pendingReads: Array<ReturnType<typeof Promise.withResolvers<{ok:true;value:typeof catalog}>>> = [];
+  const pendingReads: Array<ReturnType<typeof deferred<{ok:true;value:typeof catalog}>>> = [];
   function holdRead() {
-    const gate=Promise.withResolvers<{ok:true;value:typeof catalog}>();
+    const gate=deferred<{ok:true;value:typeof catalog}>();
     pendingReads.push(gate);
     return gate;
   }
@@ -99,13 +119,21 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   };
   if (paired) servedCatalog.groups[1]!.models.push(structuredClone(servedCatalog.groups[0]!.models[0]!));
   let refuseNextSave = false;
-  const reconnectRevision = Promise.withResolvers<void>();
+  const reconnectRevision = deferred<void>();
   const subscriptions = new Set<Disposer>();
   const stopEffects: Disposer[] = [];
   const catalogReads: string[] = [];
   const slots = new Map<string, { options: Record<string, unknown>; component: unknown }>();
   const grantListeners = new Set<Disposer>();
-  let grantSnapshot = { status: 'ready', writable: true, revision: 10, value: { enabled: true, allowedModels: [{ provider: retained.provider, model: retained.model }] as Route[] } };
+  let grantWrites = 0;
+  let grantSnapshot: ModelAuthorizationSnapshot = {
+    status: 'ready', writable: true, revision: 10,
+    value: { enabled: true, allowedModels: [{ provider: retained.provider, model: retained.model }] },
+  };
+  const setGrants = (next: ModelAuthorizationSnapshot) => {
+    grantSnapshot = next;
+    for (const listener of grantListeners) listener();
+  };
   const form = {
     snapshot: { status: 'ready', writable: true, revision: 7, value: { routing: structuredClone(initial) } },
     getSnapshot() { return form.snapshot; },
@@ -142,10 +170,10 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   const context = {
     effect(start: () => Disposer) { stopEffects.push(start()); },
     inject(keys:string[], run:(child:unknown)=>void) {
-      if (paired && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect});
+      if ((paired || layout) && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect});
       if (availability && keys.includes('remote.pluginManager')) run({remote:{pluginManager},effect:context.effect});
     },
-    get() { return undefined; }, on: subscribeEvent,
+    get(key: string) { return layout && key === 'layout' ? panels : undefined; }, on: subscribeEvent,
     locale: {
       bind: () => t,
       register(_ns: string, copies: Record<'zh' | 'en', Record<string, string>>) {
@@ -159,16 +187,9 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
         return {
           getSnapshot: () => grantSnapshot,
           subscribe(listener: Disposer) { grantListeners.add(listener); return () => { grantListeners.delete(listener); }; },
-          async mutate(ops: Parameters<ModelAuthorizationForm['mutate']>[0], revision: number) {
-            equal(revision, grantSnapshot.revision, 'Grant revision must be current');
-            const next = { ...grantSnapshot.value };
-            for (const op of ops) {
-              if (op.value === true) next.enabled = true;
-              else next.allowedModels = structuredClone(op.value);
-            }
-            grantSnapshot = { ...grantSnapshot, revision: revision + 1, value: next };
-            for (const listener of grantListeners) listener();
-            return true;
+          async mutate() {
+            grantWrites++;
+            throw new Error('Octopus must never change host model grants');
           },
         };
       },
@@ -195,29 +216,261 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   const section = slots.get('settings.section');
   equal(section?.options.id, 'octopus', 'Client did not register the Octopus Settings section');
   equal(slots.get('plugins.bundle.config')?.options.key, 'dsh-octopus', 'Bundle details slot key changed');
-  const root = dom.createRoot(get('#fixture'));
-  root.render(react.createElement(section!.component, { t }));
-  let second: ReturnType<typeof dom.createRoot> | undefined;
-  if(paired){
-    const el=document.createElement('div');el.id='bundle-detail';document.body.append(el);
-    second=dom.createRoot(el);
-    second.render(react.createElement(slots.get('plugins.bundle.config')!.component,{t}));
+  equal(slots.has('main'), layout, 'Workbench registration follows the layout service');
+  const roots = new Map<string, ReturnType<typeof dom.createRoot>>();
+  function mount(id: string, slot: string) {
+    const el = document.getElementById(id) ?? document.body.appendChild(document.createElement('div'));
+    el.id = id;
+    const root = dom.createRoot(el);
+    roots.set(id, root);
+    root.render(react.createElement(slots.get(slot)!.component, slot === 'plugins.bundle.config' ? { t, view: 'page' } : { t }));
+    return el;
   }
+  function unmount(id: string) {
+    roots.get(id)?.unmount();
+    roots.delete(id);
+  }
+  mount('fixture', 'settings.section');
+  if (paired) mount('bundle-detail', 'plugins.bundle.config');
   return {
-    t, initial, writes, catalogReads, initialRead, holdRead, reconnectRevision,
+    t, initial, writes, catalogReads, initialRead, holdRead, reconnectRevision, selections, mount, unmount,
     enableAgyBundle() { bundleEnabled = true; },
     restoreCatalog() { servedCatalog.groups = structuredClone(catalog.groups); },
     readGrants: () => grantSnapshot,
+    grantWrites: () => grantWrites,
+    setGrants,
     emit:(event:string)=>events.get(event)?.forEach(listener=>listener()),
     refuse:()=>{refuseNextSave=true;},
 
-    saved: (): RoutingConfig => form.snapshot.value.routing,
+    saved: (): ParsedRoutingConfig => form.snapshot.value.routing,
     dispose() {
-      root.unmount(); second?.unmount();
+      for (const root of roots.values()) root.unmount();
       for (const stop of stopEffects.reverse()) stop();
-      equal([subscriptions.size, unsubs.size, slots.size], [0, 0, 0], 'Slot unmount leaked fixture subscriptions');
+      equal([subscriptions.size, grantListeners.size, unsubs.size, slots.size], [0, 0, 0, 0], 'Slot unmount leaked fixture subscriptions');
     },
   };
+}
+
+type Fixture = ReturnType<typeof setup>;
+
+function press(element: HTMLElement, key: string) {
+  element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+}
+
+async function showPreview(page: HTMLElement, t: Translate) {
+  const trigger = button(t('scenarioPreviewReplace'), page);
+  await until(() => !trigger.disabled, 'preview available');
+  const previous = page.querySelector('.dtr-replace-preview');
+  trigger.focus();
+  trigger.click();
+  await until(() => {
+    const region = page.querySelector('.dtr-replace-preview');
+    return region && (region !== previous || !region.querySelector('[role=alert]')) && document.activeElement === region;
+  }, 'preview receives keyboard focus');
+  return get('.dtr-replace-preview', page);
+}
+
+async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
+  const { t, mount, unmount, writes } = fixture;
+  const summary = get('.oct-launch > details > summary', inline);
+  const profile = (page: HTMLElement) => get<HTMLButtonElement>('fieldset section[aria-label] [role=combobox]', page);
+  const tiers = (page: HTMLElement) => Array.from(page.querySelectorAll<HTMLInputElement>('fieldset section[aria-label] .dtr-inline input'), el => el.value);
+  const expected = ['minimal', 'medium', 'max'];
+  equal(tiers(inline), expected, 'Custom effort tiers loaded');
+  const select = profile(inline);
+  select.focus();
+  press(select, 'Enter');
+  await until(() => document.querySelector('[role=option]'), 'keyboard opens effort menu');
+  get('[role=option][data-option-index="1"]').click();
+  await until(() => !tiers(inline).length && inline.querySelector('[data-status=dirty]'), 'fast preset staged');
+  summary.click();
+  await until(() => !inline.querySelector('.dtr-editor'), 'inline unmount');
+  check(renderedText(get('.oct-launch > [role=status]', inline)).includes(t('octopusBasics')), 'Collapsed draft indicator');
+
+  const details = mount('bundle-detail', 'plugins.bundle.config');
+  await until(() => details.querySelector('[data-status=dirty]'), 'draft retained with no editor mounted');
+  check(renderedText(profile(details)).includes(t('effortFast')), 'Detail sees fast preset');
+  profile(details).focus();
+  press(profile(details), 'End');
+  await until(() => document.querySelector('[role=option][data-highlighted=true][data-option-index="2"]'), 'keyboard selects custom');
+  press(profile(details), 'Enter');
+  await until(() => tiers(details).length === 3, 'tiers restored');
+  equal(tiers(details), expected, 'Preset switch preserves all tiers');
+  check(button(t('save'), details).disabled, 'Returning to original preset left an empty edit');
+
+  const first = await showPreview(details, t);
+  for (const text of ['acct-before', 'old-fallback', t('scenarioPreviewEffortCleared', { before: 'max' })]) {
+    check(renderedText(first).includes(text), 'Missing replacement detail ' + text);
+  }
+  button(t('scenarioPreviewCancel'), first).click();
+  await until(() => !details.querySelector('.dtr-replace-preview'), 'explicit preview cancel');
+  equal(writes.length, 0, 'Cancel never persists');
+  check(button(t('save'), details).disabled, 'Cancel leaves a clean draft');
+
+  summary.click();
+  await until(() => inline.querySelector('.dtr-scenario-row'), 'reopened inline');
+  const old = await showPreview(details, t);
+  const competing = await showPreview(inline, t);
+  await until(() => button(t('scenarioPreviewApply'), old).disabled, 'other entry superseded preview');
+  const grants = fixture.readGrants();
+  fixture.setGrants({ ...grants, revision: 11, value: { enabled: true, allowedModels: [{ provider: acp, model: neon }] } });
+  await until(() => button(t('scenarioPreviewApply'), competing).disabled, 'grant revision invalidates preview');
+  const newer = await showPreview(inline, t);
+  check(renderedText(newer).includes(neon), 'Recalculation ignored the new grants');
+  const gate = fixture.holdRead();
+  fixture.emit('llm/models-updated');
+  await until(() => button(t('scenarioPreviewApply'), newer).disabled, 'catalog refresh invalidates preview');
+  fixture.setGrants({ ...grants, revision: 12 });
+  gate.resolve({ ok: true, value: catalog });
+  const ready = await showPreview(inline, t);
+  button(t('scenarioPreviewApply'), ready).click();
+  await until(() => !inline.querySelector('.dtr-replace-preview'), 'confirmed preview closes');
+  check(document.activeElement === button(t('scenarioPreviewReplace'), inline), 'Apply lost keyboard focus');
+  equal(writes.length, 0, 'Applying a preview only stages changes');
+  await until(() => details.querySelector('[data-status=dirty]'), 'detail sees staged replacements');
+  equal(renderedText(get('.dtr-status', details)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Only routing changed');
+
+  button(t('octopusLaunchRouting'), inline).click();
+  const main = mount('workbench', 'main');
+  await until(() => main.querySelector('.oct-sim-notice[data-dirty=true]'), 'saved-only simulator');
+  check(get('.oct-sim-notice', main).textContent?.includes(t('simulatorSavedOnlyNotice')), 'Simulator scope missing');
+  button(t('octopusBasics'), main).click();
+  await until(() => main.querySelector('.dtr-mode-grid'), 'work style tab');
+  const radio = get('.dtr-mode-grid [aria-checked=true]', main);
+  radio.focus();
+  press(radio, 'End');
+  await until(() => main.querySelector('.dtr-mode-grid [aria-checked=true]') !== radio, 'keyboard changes delegation');
+  button(t('octopusAgents'), main).click();
+  await until(() => main.querySelector('.dtr-host-header [role=switch]'), 'shared tools tab');
+  get('.dtr-host-header [role=switch]', main).click();
+  const sections = [t('octopusBasics'), t('octopusAgents'), t('octopusRouting')].join(', ');
+  await until(() => renderedText(get('.dtr-status', details)) === t('dirtySectionsPrefix', { sections }), 'all dirty sections');
+  fixture.emit('connection/reset');
+  await until(() => button(t('save'), details).disabled, 'reconnect suspends save');
+  fixture.reconnectRevision.resolve();
+  await until(() => !button(t('save'), details).disabled, 'verified host revision');
+  const saveMain = button(t('save'), main);
+  const saveDetails = button(t('save'), details);
+  check(!saveMain.disabled && !saveDetails.disabled, 'Both editors should be ready to save');
+  saveMain.click();
+  saveDetails.click();
+  await until(() => writes.length && main.querySelector('[data-status=saved]') && inline.querySelector('[data-status=saved]'), 'one shared save');
+  equal(writes.length, 1, 'Two entries issued duplicate mutations');
+  equal(fixture.saved().effortProfile, fixture.initial.effortProfile, 'Unrelated save preserves effort');
+  equal(fixture.saved().scenarioRoutes?.engineering, { primary: { channel: 'dsh', provider: retained.provider, model: retained.model } }, 'Override and incompatible effort replaced');
+  equal(fixture.saved().localAgents?.hostCapabilities?.enabled, false, 'Saved shared tools edit');
+  equal(fixture.saved().behavior.delegationMode, 'orchestrator', 'Saved work style');
+  equal(writes[0]!.revision, 7, 'Shared draft should save against the verified revision');
+  unmount('workbench');
+}
+
+async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
+  writes: Record<string, unknown>[]; save: ReturnType<typeof deferred<Response>>;
+  snapshot: { config: { mcpBridge: boolean } };
+}) {
+  const { t, mount, selections } = fixture;
+  const guardSelector = '[data-agy-unsaved-guard]';
+  const bridge = (page: HTMLElement) => get<HTMLInputElement>('[data-agy-section=main-chat-mcp-bridge] input[role=switch]', page);
+  async function dirty(page: HTMLElement) {
+    await until(() => page.querySelector('.agy-acp-tabs'), 'AGY available');
+    button(/^桥接配置/, page).click();
+    await until(() => page.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'bridge settings');
+    bridge(page).click();
+    await until(() => page.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.includes('未保存'), 'dirty AGY');
+  }
+  async function prompt(page: HTMLElement) {
+    await until(() => page.querySelector(guardSelector) === document.activeElement, 'AGY guard focus');
+    return get(guardSelector, page);
+  }
+  async function keep(page: HTMLElement) {
+    button('继续编辑', await prompt(page)).click();
+    await until(() => !page.querySelector(guardSelector), 'return to editing');
+    check(!bridge(page).checked, 'AGY edit lost');
+  }
+  await dirty(inline);
+  const summary = get('.oct-launch > details > summary', inline);
+  summary.focus();
+  summary.click();
+  await keep(inline);
+  check(document.activeElement === summary, 'Continue editing lost origin focus');
+  summary.click();
+  button('放弃修改并离开', await prompt(inline)).click();
+  await until(() => !inline.querySelector('.dtr-editor'), 'explicit discard collapses inline');
+  button(t('octopusLaunchAgents'), inline).click();
+  const main = mount('workbench', 'main');
+  await dirty(main);
+  const before = selections.length;
+  button(t('octopusRouting'), main).click();
+  await keep(main);
+  button(t('octopusLaunchRouting'), inline).click();
+  await keep(main);
+  get('.oct-back', main).click();
+  await keep(main);
+  equal(selections.length, before, 'Blocked navigation changed host panel');
+
+  button('保存并应用', main).click();
+  await until(() => agy.writes.length === 1, 'ordinary AGY save');
+  get('.oct-back', main).click();
+  await until(() => main.querySelector('.agy-acp-notice[role=alert]'), 'cannot leave while busy');
+  equal(selections.length, before, 'Busy save allowed exit');
+  agy.save.resolve(Response.json({ error: 'fixture rejected save' }, { status: 409 }));
+  await until(() => main.querySelector('.agy-acp-sticky-bar [role=alert]')?.textContent === 'fixture rejected save', 'ordinary error visible with draft');
+  check(!bridge(main).checked, 'Failed save dropped the draft');
+  button(/^账号与配额/, main).click();
+  const failed = await prompt(main);
+  agy.save = deferred<Response>();
+  button('先保存再离开', failed).click();
+  await until(() => agy.writes.length === 2, 'guarded AGY save');
+  agy.save.resolve(Response.json({ error: 'fixture refused exit' }, { status: 409 }));
+  await until(() => failed.querySelector('[role=alert]')?.textContent === 'fixture refused exit', 'guard reports failure');
+  check(!bridge(main).checked, 'Failed guarded save dropped the draft');
+  button('放弃修改并离开', failed).click();
+  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.startsWith('账号与配额')
+    && !main.querySelector('[data-agy-section=main-chat-mcp-bridge]') && !main.querySelector(guardSelector), 'discard opens accounts');
+  check(Boolean(main.querySelector('.dtr-local-list')), 'unified executor status list rendered');
+  check(!main.querySelector('.dtr-local-paths-grid input[aria-label*="AGY"]'), 'AGY must not render a duplicate path input in Octopus advanced paths');
+  check(renderedText(get('[data-agent-id=codex]', main)).includes('身份未知') && !renderedText(get('[data-agent-id=codex]', main)).includes('已登录'), 'Codex timeout identity-unknown stays unavailable');
+  check(renderedText(get('[data-agent-id=opencode]', main)).includes('OpenCode 默认关闭'), 'OpenCode default-off explanation stays clear');
+  button(/^桥接配置/, main).click();
+  await until(() => main.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'return to AGY bridge config');
+  bridge(main).click();
+  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.includes('未保存'), 'dirty AGY before LocalAgentsPanel jump');
+  button('添加 AGY 账号', get('[data-agent-id=agy]', main)).click();
+  await keep(main);
+  button('添加 AGY 账号', get('[data-agent-id=agy]', main)).click();
+  button('放弃修改并离开', await prompt(main)).click();
+  await until(() => main.querySelector('.agy-acp-tab[aria-pressed=true]')?.textContent?.startsWith('账号与配额')
+    && document.activeElement?.textContent?.includes('添加个人号'), 'LocalAgentsPanel AGY entry focuses add-personal after guard');
+  const widget = mount('badge', 'conversation.session.header.actions');
+  await until(() => widget.querySelector('.agy-acp-header-badge'), 'session badge');
+  get('.agy-acp-header-badge', widget).click();
+  await until(() => document.querySelector('[role=dialog]'), 'AGY console');
+  const modal = get('[role=dialog]');
+  await dirty(modal);
+  bridge(modal).focus();
+  press(bridge(modal), 'Escape');
+  await keep(modal);
+  modal.parentElement!.click();
+  await keep(modal);
+  get('.agy-acp-modal-close', modal).focus();
+  get('.agy-acp-modal-close', modal).click();
+  await keep(modal);
+  button(/前往.*派单共享工具设置/, modal).click();
+  const jump = await prompt(modal);
+  agy.save = deferred<Response>();
+  button('先保存再离开', jump).click();
+  await until(() => agy.writes.length === 3, 'save before jump');
+  equal(agy.writes.map(write => write.mcpBridge), [false, false, false], 'Explicit AGY saves only');
+  agy.save.resolve(Response.json({ status: { ...agy.snapshot, updatedAt: 2, config: { ...agy.snapshot.config, mcpBridge: false } } }));
+  await until(() => !modal.isConnected && document.activeElement === main.querySelector('.dtr-host-heading'), 'one save exits modal and focuses delegation tools');
+  equal(selections.slice(before), ['octopus'], 'A modal jump must navigate exactly once');
+  const badge = get('.agy-acp-header-badge', widget);
+  badge.click();
+  await until(() => document.querySelector('.agy-acp-modal-close') === document.activeElement, 'focus enters reopened modal');
+  press(get('.agy-acp-modal-close'), 'Escape');
+  await until(() => !document.querySelector('[role=dialog]') && document.activeElement === badge, 'clean Escape returns focus');
+  equal(agy.writes.length, 3, 'Clean exit did not save again');
+  equal(fixture.writes.length, 0, 'AGY changes must not mutate Octopus');
 }
 
 export async function run(scenario: string) {
@@ -230,47 +483,155 @@ export async function run(scenario: string) {
   window.addEventListener('unhandledrejection', event => errors.push(String(event.reason?.stack ?? event.reason)));
   window.addEventListener('securitypolicyviolation', event => errors.push(`CSP blocked ${event.violatedDirective}: ${event.blockedURI}`));
   const deny = (name: string) => function () { errors.push(`Unexpected network: ${name}`); throw new Error(`No ${name} in UI fixture`); };
+  const agy = {
+    writes: [] as Record<string, unknown>[],
+    save: deferred<Response>(),
+    snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [], reviewProviders: [],
+      config: { mcpBridge: true, sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
+  };
+  const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
+  const layout = scenario === 'shared' || scenario === 'guard' || !!accounts;
+  let probes = 0;
   Object.assign(window, {
-    fetch: async (url: URL | string) => {
-      if (String(url).includes('/plugins/agy-acp/')) return Response.json({}, {status:503});
-      if (String(url).includes('octopus/status')) return Response.json({agents:[],fresh:true});
+    fetch: async (url: URL | string, init?: RequestInit) => {
+      const accountResponse = accounts?.handle(String(url), init);
+      if (accountResponse) return accountResponse;
+      if (String(url).endsWith('/api/octopus/benchmarks') && init?.method === 'GET')
+        return Response.json({ terminal: { rows: [] }, frontier: { rows: [] } });
+      if (String(url).endsWith('/plugins/agy-acp/status') && !init?.method) {
+        return layout ? Response.json(agy.snapshot) : Response.json({}, { status: 503 });
+      }
+      if (scenario === 'guard' && String(url).endsWith('/plugins/agy-acp/config') && init?.method === 'POST') {
+        agy.writes.push(JSON.parse(String(init.body)));
+        return agy.save.promise;
+      }
+      if (layout && init?.method === 'GET' && String(url).endsWith('/octopus/runs/stream')) return new Response(null, { status: 503 });
+      if (layout && init?.method === 'GET' && String(url).endsWith('/octopus/runs')) return Response.json({ runs: [] });
+      if (String(url).includes('octopus/status')) {
+        probes++;
+        if (scenario === 'guard') {
+          return Response.json({
+            fresh: true,
+            agents: [
+              { id: 'codex', label: 'Codex', enabled: true, available: false, error: 'Codex account status timed out before identity could be confirmed', models: [{ id: 'gpt-5', label: 'GPT-5', efforts: ['medium'] }], probedAt: 1 },
+              { id: 'agy', label: 'AGY', enabled: true, available: false, signedIn: false, accounts: [], models: [], probedAt: 1 },
+              { id: 'opencode', label: 'OpenCode', enabled: false, available: false, models: [], probedAt: 1 },
+            ],
+          });
+        }
+        return Response.json({agents:[],fresh:true});
+      }
       if (String(url).includes('octopus/host-tools')) return Response.json({tools:[]});
       return deny('fetch')();
     },
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
   const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
-  const capture = scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker' : undefined;
+  const capture = scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker' : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
-    const fixture = setup(scenario === 'legacy', scenario === 'narrow' || scenario === 'medium' || capture ? 'zh' : 'en', scenario==='paired', scenario==='availability');
+    const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' || capture ? 'zh' : 'en';
+    const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts);
     try {
+      if (layout) {
+        await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
+        get('.oct-launch > details > summary').click();
+      }
       await until(() => document.querySelector('.dtr-editor') && fixture.catalogReads.length === 1, 'Settings section render and catalog loading');
       const {t} = fixture;
       fixture.initialRead?.resolve({ok:true,value:catalog});
       await until(()=>!!document.querySelector('.dtr-scenario-row button'),'scenario table');
       const page = get('#fixture');
-      const visibleRows = () => [...page.querySelectorAll('.dtr-scenario-row')].filter(row => !row.closest('details') && row.querySelector('button'));
+      const visibleRows = () => [...page.querySelectorAll('.dtr-scenario-row')].filter(row => visible(row) && !row.closest('details.dtr-advanced') && row.querySelector('button'));
       equal(visibleRows().length,7,'seven main scenarios');
       equal(visibleRows().map(row=>row.querySelectorAll('[role=combobox]').length),Array(7).fill(3),'three controls per scenario');
       const advanced = get<HTMLDetailsElement>('.dtr-section > details.dtr-advanced',page);
       check(!advanced.open,'category overrides initially collapsed');
       advanced.open = true;
       equal(advanced.querySelectorAll('input[type=checkbox]').length >= 13,true,'fine-grained controls available');
+      equal(advanced.querySelectorAll('.dtr-scenario-row').length, 13, 'Global fallback and twelve distinct categories');
+      equal(advanced.querySelectorAll('[data-category-toggle=code-review] input').length, 1, 'Review keeps a single enable control');
+      check(!advanced.querySelector('[data-category-toggle=code-review] [role=combobox]'), 'Duplicate review settings');
       advanced.open = false;
-      button(t('scenarioFill'),page).click();
-      await until(()=>!button(t('save'),page).disabled,'staged recommendations');
-      equal(fixture.writes.length,0,'filling routes must leave the saved configuration intact');
-      button(t('save'),page).click();
-      await until(()=>fixture.writes.length === 1 && button(t('save'),page).disabled,'scenario rules saved once');
-      const saved=fixture.saved();
-      equal(Object.keys(saved.scenarioRoutes ?? {}).length,7,'all groups persisted');
-      check(saved.scenarioRoutes?.engineering?.primary?.channel === 'dsh','catalog model selected');
-      check(!saved.smart && !saved.reviewed && !saved.candidatePool,'retired settings migrated');
-      for (const rule of Object.values(saved.scenarioRoutes ?? {})) for (const e of [rule.primary,rule.fallback]) {
-        if (e?.channel === 'dsh') check(fixture.readGrants().value.allowedModels.some(r=>r.provider===e.provider && r.model===e.model),'missing scenario grant');
+      if (fixture.initialRead) {
+        // The paired editors mount before the deferred directory has reached React.
+        const target = get<HTMLButtonElement>('.dtr-scenario-row [role=combobox]', page);
+        target.click();
+        await until(() => [...document.querySelectorAll('[role=option]')].some(row => row.textContent?.includes(retained.model)), 'DSH catalog options');
+        target.click();
       }
-      if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
-      steps.push('Seven editable routes, category overrides, staged fill and Host grants verified.');
+      if (layout) {
+        if (accounts) {
+          await until(() => page.querySelector('[data-agent-id=opencode][data-agent-state=ready]'), 'saved OpenCode probe');
+          await accountFlow(fixture, page, scenario, accounts);
+          steps.push('Production account components with offline host transport, safe submission and account state checks.');
+        } else if (scenario === 'shared') {
+          await sharedFlow(fixture, page);
+          steps.push('One draft across settings, details and Workbench. Efforts, preview invalidation, saved-only simulation and duplicate save checked.');
+        } else {
+          check(probes > 0, 'The guard must reach the mocked same-origin status endpoint');
+          await guardFlow(fixture, page, agy);
+          steps.push('AGY failed saves retain edits. Tabs, inline collapse, modal exit and a single tools jump verified.');
+        }
+        equal(fixture.grantWrites(), 0, 'No grants changed by any surface');
+        if (scenario === 'shared') equal(agy.writes, [], 'No AGY updates from Octopus');
+      } else {
+        await until(() => !button(t('scenarioFill'),page).disabled, 'discovery ready');
+        if (scenario === 'narrow' || scenario === 'desktop') {
+          const preview = await showPreview(page, t);
+          const expand = button(t('benchmarkToggleExpand'), page);
+          expand.focus();
+          expand.click();
+          await until(() => page.querySelector('.dtr-benchmark-board'), 'benchmark expansion');
+          equal(expand.getAttribute('aria-expanded'), 'true', 'Expansion exposed to assistive technology');
+          check(document.activeElement === expand, 'Benchmark disclosure lost focus');
+          expand.click();
+          await until(() => !page.querySelector('.dtr-benchmark-board'), 'benchmark collapse');
+          for (const control of Array.from(page.querySelectorAll('[aria-controls]'))) {
+            check(document.getElementById(control.getAttribute('aria-controls')!), 'Disclosure references a missing element');
+          }
+          if (scenario === 'narrow') {
+            equal(innerWidth, 360, 'Genuine narrow viewport');
+            check(visible(get('.dtr-scenario-label', page)), 'Narrow layout needs per-field labels');
+            check(page.scrollWidth <= page.clientWidth + 1, 'Settings overflow at 360px');
+            check(preview.scrollWidth <= preview.clientWidth + 1, 'Preview overflows at 360px');
+          }
+          preview.focus();
+          press(preview, 'Escape');
+          await until(() => !page.querySelector('.dtr-replace-preview'), 'Escape cancels preview');
+          check(document.activeElement === button(t('scenarioPreviewReplace'), page), 'Cancel lost keyboard focus');
+          check(button(t('save'),page).disabled, 'Cancelling a replacement changed the draft');
+        }
+        button(t('scenarioFill'),page).click();
+        await until(()=>!button(t('save'),page).disabled,'staged recommendations');
+        equal(fixture.writes.length,0,'filling routes must leave the saved configuration intact');
+        button(t('save'),page).click();
+        await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'scenario rules saved once');
+        check(button(t('save'), page).disabled, 'Clean draft must disable save');
+        const saved=fixture.saved();
+        equal(Object.keys(saved.scenarioRoutes ?? {}).length,7,'all groups persisted');
+        check(saved.scenarioRoutes?.engineering?.primary?.channel === 'dsh','catalog model selected');
+        equal(saved.smart, scenario === 'legacy' || scenario === 'availability' ? {mode:'best-effort'} : undefined, 'automatic defaults preserved');
+        check(!saved.reviewed && !saved.candidatePool && !saved.preference,'retired settings migrated');
+        equal(fixture.grantWrites(),0,'saving scenario routes must never write Host model grants');
+        if (!capture) {
+          const leftover = { enabled: false, allowedModels: [{ provider: 'other', model: 'leftover-b' }] };
+          fixture.setGrants({ status: 'ready', writable: true, revision: 10, value: structuredClone(leftover) });
+          await until(() => page.querySelector('.dtr-diagnostics')?.textContent?.includes('openai / gpt-5-mini'), 'diagnostics lists missing model');
+          const diagText = renderedText(get('.dtr-diagnostics', page));
+          check(!/Sync model authorization|补齐模型授权/.test(diagText), 'repair copy must be absent');
+          const routingAdvanced = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(input[max="1000"])', page);
+          routingAdvanced.open = true;
+          get<HTMLInputElement>('input[type=checkbox]', routingAdvanced).click();
+          await until(() => !button(t('save'), page).disabled, 'unrelated save stays enabled when grants disabled');
+          button(t('save'), page).click();
+          await until(() => fixture.writes.length === 2 && page.querySelector('[data-status=saved]'), 'unrelated setting saved with disabled grants');
+          check(button(t('save'), page).disabled, 'Save must disable after unrelated changes');
+          equal(fixture.grantWrites(), 0, 'saving with disabled grants and leftover B must write zero Host grants');
+          equal(fixture.readGrants().value, leftover, 'leftover B and disabled toggle remain untouched');
+        }
+        if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
+        steps.push('Seven editable routes, category overrides, staged fill, non-blocking diagnostics, and zero Host grant writes verified.');
+      }
     } finally { if (!capture) fixture.dispose(); }
     equal(errors, [], 'Unexpected browser console/transport errors');
     report.ok = true;
@@ -280,4 +641,380 @@ export async function run(scenario: string) {
   const data = Array.from(new TextEncoder().encode(JSON.stringify(report)), byte => byte.toString(16).padStart(2, '0')).join('');
   result.textContent = data;
   if (parent !== window) parent.postMessage(data, '*');
+}
+
+// This is an in-memory transport for the production components, never a real login or dispatch.
+const cxId = 'cx-' + '1'.repeat(32);
+const ocId = 'oc-' + '2'.repeat(32);
+const ocModel = 'opencode/big-pickle';
+const fakeKey = 'fixture-only-opaque-value';
+function accountService() {
+  const state = {
+    actions: [] as string[], authorized: true, reject: false, refreshes: 0, invalid: false,
+    cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000, denyAdd: false,
+    preview: undefined as undefined | { agent?: string; accountId?: string },
+  };
+  const rows = {
+    codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
+    opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false }],
+  };
+  const operationId = '3'.repeat(32);
+  function inventory() {
+    const now = Date.now();
+    const available = state.cli === 'managed' || state.cli === 'local';
+    return Response.json({ fresh: true, checkedAt: now, expiresAt: now + state.ttl, agents: [
+      { id: 'codex', label: 'Codex', enabled: true, available, signedIn: available,
+        manifest: { ...BUILTIN_AGENT_MANIFESTS.codex, multiAccount: true, implicitAccountId: 'cli' },
+        ...(state.cli === 'missing' ? { unavailableReason: 'missing-executable' } : { command: '/fixture/codex' }),
+        models: available ? [{ id: 'gpt-5', label: 'GPT-5', efforts: ['medium'] }] : [], probedAt: now,
+        accounts: available ? [{ accountId: '', label: 'Blank fixture', signedIn: true },
+          { accountId: 'cli', label: 'Implicit fixture', implicit: true, signedIn: state.cli === 'local' },
+          ...rows.codex.filter(r => r.enabled).map(r => ({ ...r, signedIn: true, quotaState: 'ok' }))] : [] },
+      { id: 'agy', label: 'AGY', enabled: true, available: false, accounts: [], models: [], probedAt: now,
+        manifest: BUILTIN_AGENT_MANIFESTS.agy },
+      projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
+        id: 'opencode', label: 'OpenCode', command: '/fixture/opencode', version: '2.5.1', enabled: true, available: true, verifiedMcpBridge: 'http',
+        accounts: rows.opencode.filter(r => r.enabled).map(r => ({ ...r, explicitOnly: true })),
+        models: [{ id: ocModel, label: 'Big Pickle', efforts: [] }], probedAt: now }),
+    ] });
+  }
+  function handle(url: string, init?: RequestInit) {
+    const target = new URL(url, 'https://settings.test/');
+    if (target.pathname === '/api/octopus/status') {
+      if (target.searchParams.has('refresh')) state.refreshes++;
+      return inventory();
+    }
+    if (target.pathname === '/api/octopus/routing/preview') {
+      state.preview = JSON.parse(String(init?.body));
+      return Response.json({ ok: true, selection: { agent: 'codex', agentLabel: 'Codex', accountId: cxId,
+        model: 'gpt-5', writeBoundary: 'read-only', approvalPolicy: 'auto', explanation: { summary: 'Selected ' + cxId, excluded: [] } } });
+    }
+    const agent = (['codex', 'opencode'] as const).find(id => target.pathname === '/api/octopus/accounts/' + id);
+    if (!agent) return;
+    const body = JSON.parse(String(init?.body));
+    state.actions.push(agent + '/' + body.action);
+    if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.cache !== 'no-store' || init.redirect !== 'error'
+        || target.search || target.hash || body.action !== 'add' && Object.hasOwn(body, 'apiKey')) state.invalid = true;
+    if (body.action === 'start' && state.loginBlock)
+      return Response.json({ error: state.loginBlock, message: fakeKey }, { status: 409 });
+    if (state.reject && body.action !== 'add') return Response.json({ error: fakeKey }, { status: 409 });
+    if (body.action === 'start') return Response.json({ operationId, verificationUrl: 'https://auth.openai.com/codex/device',
+      userCode: 'DEMO-123', expiresAt: Date.now() + 300_000 });
+    if (body.action === 'status' || body.action === 'cancel') {
+      if (operationId !== body.operationId) state.invalid = true;
+      if (body.action === 'status') rows.codex.push({ accountId: 'cx-' + '4'.repeat(32), label: 'Extra', enabled: true, busy: false });
+      return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded' });
+    }
+    if (body.action === 'add') {
+      if (target.protocol !== 'https:' || agent !== 'opencode' || !state.authorized || body.apiKey !== fakeKey ||
+          Object.keys(body).sort().join(',') !== 'action,apiKey,label') state.invalid = true;
+      if (state.reject || state.denyAdd) return Response.json({ error: fakeKey }, { status: state.denyAdd ? 403 : 409 });
+      rows.opencode.push({ accountId: 'oc-' + '5'.repeat(32), label: body.label, enabled: true, busy: false });
+    } else if (body.action !== 'list') {
+      const item = rows[agent].find(r => r.accountId === body.accountId);
+      if (!item) state.invalid = true;
+      else if (body.action === 'rename') item.label = body.label;
+      else if (body.action === 'setEnabled') item.enabled = body.enabled;
+      else if (body.action === 'remove') rows[agent].splice(rows[agent].indexOf(item), 1);
+      else state.invalid = true;
+    }
+    return Response.json({ accounts: rows[agent], limit: 8, canSubmitApiKey: state.authorized });
+  }
+  return { state, handle };
+}
+
+async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string, mock: ReturnType<typeof accountService>) {
+  const { state } = mock;
+  const { t } = fixture;
+  const codex = get('[data-agent-id=codex]', page);
+  const openCode = get('[data-agent-id=opencode]', page);
+  const count = (action: string) => state.actions.filter(a => a === action).length;
+  const click = (parent: HTMLElement, action: string | RegExp) => button(action, parent).click();
+  const manage = async (parent: HTMLElement) => {
+    click(parent, /^(管理账号|Manage accounts)$/);
+    await until(() => parent.querySelector('.dtr-account-row'), 'read accounts on demand');
+    return get('.dtr-accounts', parent);
+  };
+  const edit = async (parent: HTMLElement, action: string | RegExp) => {
+    click(parent, action);
+    await until(() => parent.querySelector('.dtr-account-edit'), 'account confirmation');
+    return get('.dtr-account-edit', parent);
+  };
+  const settled = (parent: HTMLElement) => until(() => !parent.querySelector('.dtr-account-edit') &&
+    !parent.querySelector('.dtr-accounts > div:first-child button:disabled'), 'account action settled');
+  equal(state.actions, [], 'No management requests on initial render');
+  check(!page.querySelector('.dtr-accounts, input[type=password]'), 'Management must be lazy');
+  check(/Managed account available|受管账号可用/.test(renderedText(codex)), 'Ready through a managed account');
+  check(!page.querySelector('.dtr-local-list [data-shared-state=unknown]'), 'Fixture manifests report actual bridge support');
+  check(!page.querySelector('.dtr-local-list .dtr-local-shared-detail') &&
+    !!page.querySelector('.dtr-host-agents .dtr-host-agent-detail'), 'Protocol details live only in the shared tools area');
+  if (scenario === 'accounts-preview') {
+    const list = get('.dtr-local-list', page);
+    list.scrollIntoView({ block: 'start', behavior: 'instant' });
+    check(list.getBoundingClientRect().height > 0, 'Executor list visible');
+    return;
+  }
+  const oc = await manage(openCode);
+  check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
+  const narrow = scenario.includes('narrow') || scenario.includes('mobile');
+  if (scenario === 'accounts-http') {
+    check(renderedText(oc).includes('HTTPS') && !oc.querySelector('input'), 'Remote HTTP refuses collection');
+    equal(state.actions, ['opencode/list'], 'No key sent over HTTP');
+    return;
+  }
+  if (narrow || scenario.includes('preview')) {
+    const form = await edit(oc, '添加账号');
+    await until(() => oc.querySelector('input[type=password]'), 'secure mobile key field');
+    check(get<HTMLInputElement>('input[type=password]', oc).value === '', 'Never prefill a key');
+    const clearOfFooter = (el: HTMLElement, action: string) => {
+      const rect = el.getBoundingClientRect();
+      const footer = get('.dtr-footer', page).getBoundingClientRect();
+      check(rect.height > 0 && rect.top >= 0 && rect.bottom <= Math.min(innerHeight, footer.top), action + ' visible above save bar');
+    };
+    if (narrow) {
+      equal(innerWidth, 360, 'Genuine account manager mobile viewport');
+      check(page.scrollWidth <= page.clientWidth + 1 && oc.scrollWidth <= oc.clientWidth + 1, 'Mobile account layout overflow');
+      clearOfFooter(get('input:not([type=password])', form), 'Name field');
+      clearOfFooter(button('确认', form), 'Confirm');
+    }
+    if (scenario.includes('preview')) return;
+    press(get('input[type=password]', oc), 'Escape');
+    await settled(oc);
+    await until(() => document.activeElement === button('添加账号', oc), 'Cancel returns focus to trigger');
+    clearOfFooter(button('添加账号', oc), 'Restored focus');
+    const mobileName = '手机测试账号';
+    const fill = (editor: HTMLElement) => {
+      const key = get<HTMLInputElement>('input[type=password]', editor);
+      check(!key.name && !key.value && key.autocomplete === 'new-password', 'Dedicated empty mobile key field');
+      key.value = fakeKey;
+      const submit = button('确认', editor);
+      submit.click(); submit.click();
+      check(String(key.value) === '', 'Mobile key cleared synchronously');
+    };
+    const attempt = await edit(oc, '添加账号');
+    get<HTMLInputElement>('input:not([type=password])', attempt).value = mobileName;
+    state.reject = true;
+    fill(attempt);
+    await settled(oc);
+    const failure = get('[role=alert]', oc);
+    const retry = button('重试并重新输入密钥', oc);
+    clearOfFooter(failure, 'Failure notice');
+    clearOfFooter(retry, 'Retry button');
+    check(document.activeElement === retry && renderedText(failure).includes(mobileName), 'Public name preserved with focused retry');
+    check(!oc.querySelector('input[type=password]') && !page.innerHTML.includes(fakeKey), 'No secret left on failure');
+    equal(count('opencode/add'), 1, 'Failed mobile attempt submitted once');
+    state.reject = false;
+    retry.click();
+    await until(() => oc.querySelector('input[type=password]') === document.activeElement, 'Retry focuses a fresh key input');
+    equal(count('opencode/add'), 1, 'A retry cannot replay the key');
+    equal(count('opencode/list'), 2, 'Check for an uncertain prior addition before retry');
+    const again = get('.dtr-account-edit', oc);
+    equal(get<HTMLInputElement>('input:not([type=password])', again).value, mobileName, 'Legal name restored');
+    clearOfFooter(get('input[type=password]', again), 'Fresh key field');
+    clearOfFooter(button('确认', again), 'Retry confirmation');
+    fill(again);
+    await settled(oc);
+    equal(count('opencode/add'), 2, 'Only explicit mobile submissions send a new key');
+    check(!state.invalid && !page.innerHTML.includes(fakeKey) && !oc.querySelector('input[type=password]'), 'Mobile secret isolation');
+    const next = button('前往场景路由', oc);
+    clearOfFooter(next, 'Route entry');
+    clearOfFooter(get('[role=status]', oc), 'Saved notice');
+    check(document.activeElement === next && renderedText(oc).includes('选择 OpenCode 模型'), 'Saved account explains how to bind');
+    next.click();
+    await until(() => document.activeElement === page.querySelector('h3[id$="-scenario-routing"]'), 'Jump to inline routing without leaving');
+    check(!page.querySelector('[data-status=dirty]') && !fixture.writes.length, 'Jump leaves the routing draft unchanged');
+    return;
+  }
+  const refresh = async () => {
+    const prev = count('opencode/list');
+    click(oc, 'Refresh accounts');
+    await until(() => count('opencode/list') > prev, 'account reload requested');
+    await settled(oc);
+  };
+  state.authorized = false;
+  await refresh();
+  check(!oc.querySelector('input') && renderedText(oc).includes('host does not accept keys'), 'Host denied collection');
+  state.authorized = true;
+  await refresh();
+  const add = async () => {
+    const form = await edit(oc, 'Add account');
+    get<HTMLInputElement>('input:not([type=password])', form).value = 'Extra';
+    const key = get<HTMLInputElement>('input[type=password]', form);
+    check(key.value === '' && !key.name && key.autocomplete === 'new-password', 'Key must never come from saved state');
+    key.value = fakeKey;
+    const submit = button('Confirm', form);
+    submit.click(); submit.click();
+    check(String(key.value) === '', 'Clear the password synchronously');
+    await settled(oc);
+    check(!page.innerHTML.includes(fakeKey) && !JSON.stringify(fixture.writes).includes(fakeKey), 'Secret reflected');
+  };
+  state.reject = true;
+  await add();
+  check(oc.querySelector('[role=alert]') && !oc.querySelector('input[type=password]'), 'Safe failure and cleared key');
+  state.reject = false;
+  await refresh();
+  await add();
+  equal(count('opencode/add'), 2, 'One submission per confirmation');
+  check(renderedText(oc).includes('Extra'), 'New label visible');
+  check(renderedText(oc).includes('Choose an OpenCode model in Scenario routing'), 'Explicit binding guidance');
+  const first = () => get('.dtr-account-row', oc);
+  const rename = await edit(oc, 'Rename');
+  get<HTMLInputElement>('input', rename).value = 'Named';
+  press(get('input', rename), 'Enter');
+  await settled(oc);
+  check(renderedText(first()).includes('Named'), 'Rename from keyboard');
+  const disable = await edit(oc, 'Disable');
+  check(renderedText(disable).includes('existing sessions') && renderedText(disable).includes(t('routeGlobal')), 'Show sessions and affected bindings');
+  click(disable, 'Confirm');
+  await settled(oc);
+  click(await edit(oc, 'Enable'), 'Confirm');
+  await settled(oc);
+  const remove = await edit(oc, 'Remove');
+  check(renderedText(remove).includes('cannot resume'), 'Removal warning');
+  click(remove, 'Cancel');
+  await settled(oc);
+  equal(count('opencode/remove'), 0, 'Cancellation has no side effects');
+  click(await edit(oc, 'Remove'), 'Confirm removal');
+  await settled(oc);
+  equal(count('opencode/remove'), 1, 'Remove is submitted once');
+  equal(Array.from(oc.querySelectorAll('.dtr-account-row strong'), node => node.textContent), ['Extra'],
+    'Only the other account remains after removing Named');
+  state.reject = true;
+  click(oc, 'Refresh accounts');
+  await until(() => oc.querySelector('[role=alert]'), 'Account API unavailable');
+  check(openCode.dataset.agentState === 'ready' && !page.innerHTML.includes(fakeKey), 'Default still usable after management failure');
+  state.reject = false;
+  await refresh();
+  const denied = await edit(oc, 'Add account');
+  get<HTMLInputElement>('input:not([type=password])', denied).value = 'Denied';
+  get<HTMLInputElement>('input[type=password]', denied).value = fakeKey;
+  state.denyAdd = true;
+  click(denied, 'Confirm');
+  await settled(oc);
+  check(!oc.querySelector('input[type=password]') && renderedText(oc).includes('Reconnect') && !page.innerHTML.includes(fakeKey),
+    'Losing host permission closes collection with an actionable message');
+  state.denyAdd = false;
+  state.ttl = 800;
+  await refresh();
+  const expiring = await edit(oc, 'Add account');
+  const expiredKey = get<HTMLInputElement>('input[type=password]', expiring);
+  expiredKey.value = fakeKey;
+  await until(() => !expiredKey.isConnected && oc.querySelector('[role=alert]'), 'Expired detection closes collection');
+  check(!expiredKey.value && renderedText(oc).includes('Refresh accounts'), 'Expiry clears the field and suggests refresh');
+  equal(count('opencode/add'), 3, 'No automatic submission on permission or probe changes');
+  state.ttl = 300_000;
+  await refresh();
+  let cx = await manage(codex);
+  const start = async () => {
+    const form = await edit(cx, 'Add account');
+    const trigger = button('Get device code', form);
+    trigger.click(); trigger.click();
+    await until(() => form.querySelector('.dtr-device-code'), 'Device challenge');
+    equal(get<HTMLAnchorElement>('a', form).hostname, 'auth.openai.com', 'Official host');
+    equal(document.body.innerText.split('DEMO-123').length, 2, 'Code appears only in the device prompt');
+    return form;
+  };
+  click(await start(), 'Cancel sign-in');
+  await settled(cx);
+  await start();
+  click(codex, 'Close accounts');
+  await until(() => count('codex/cancel') === 2 && !codex.querySelector('.dtr-accounts'), 'Closing cancels login');
+  cx = await manage(codex);
+  await start();
+  await until(() => renderedText(cx).includes('Extra') && !cx.querySelector('.dtr-device-code'), 'Success reloads list and clears code');
+  equal(count('codex/start'), 3, 'No duplicate logins');
+  equal(count('codex/status'), 1, 'No polling after cancel');
+  check(!state.invalid && state.refreshes >= 6, 'Validated transport and saved discovery refresh');
+  equal(fixture.writes, [], 'Account management never saves settings');
+  check(!page.querySelector('[data-status=dirty]'), 'Account changes are separate from routing drafts');
+  click(codex, 'Close accounts');
+  const detect = async (mode: typeof state.cli, expected: string) => {
+    state.cli = mode;
+    const refreshButton = button(t('localAgentsRefresh'), page);
+    refreshButton.click();
+    await until(() => !refreshButton.disabled && renderedText(codex).includes(expected), 'Refresh Codex ' + mode);
+  };
+  await detect('local', 'No additional account needed');
+  await detect('signed-out', 'Add Codex account');
+  const beforeLogin = count('codex/start');
+  click(codex, 'Add Codex account');
+  await until(() => codex.querySelector('.dtr-account-edit'), 'Directly enter sign-in confirmation');
+  equal(count('codex/start'), beforeLogin, 'Opening the add flow never requests a code');
+  state.loginBlock = 'account_isolation_busy';
+  click(codex, 'Get device code');
+  await until(() => codex.querySelector('[role=alert]')?.textContent?.includes('Close AGY sessions'), 'Safe recovery instructions');
+  check(!page.innerHTML.includes(fakeKey), 'Raw login diagnostics never reach the page');
+  state.loginBlock = '';
+  click(codex, 'Close accounts');
+  await detect('missing', t('localAgentsActionFixPath'));
+  const pathInput = get<HTMLInputElement>('.dtr-local-paths-grid input', page);
+  for (const step of ['closed', 'open']) {
+    const fix = button(t('localAgentsActionFixPath'), codex);
+    fix.scrollIntoView({ block: 'center' });
+    fix.focus();
+    fix.click();
+    await until(() => document.activeElement === pathInput && pathInput.getBoundingClientRect().top > 0 &&
+      pathInput.getBoundingClientRect().bottom < get('.dtr-footer', page).getBoundingClientRect().top, 'Focus path when advanced is ' + step);
+  }
+  equal(Array.from(page.querySelectorAll('button')).filter(b => b.textContent === t('localAgentsAgyOverrideClear')).length, 1,
+    'Only one action clears the ignored AGY override');
+  await detect('managed', 'Managed account available');
+  await manage(codex);
+  await accountPickers(fixture, page, mock);
+}
+
+async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: ReturnType<typeof accountService>) {
+  const { t } = fixture;
+  async function choose(trigger: HTMLElement, label: string, inspect?: (labels: string[]) => void) {
+    check(trigger.isConnected && !trigger.matches(':disabled'), 'Unavailable picker for ' + label + ': ' + trigger.outerHTML.slice(0,280));
+    trigger.focus();
+    press(trigger, 'Enter');
+    await until(() => document.querySelector('[role=option]'), 'keyboard opens choices for ' + label + ': ' + trigger.outerHTML.slice(0,280));
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('[role=option]'));
+    const names = rows.map(option => renderedText(get('.oct-sel-option-label', option)));
+    inspect?.(names);
+    equal(names.filter(name => name === label).length, 1, 'One matching choice for ' + label);
+    rows[names.indexOf(label)]!.click();
+    await until(() => !document.querySelector('[role=option]'), 'choice committed');
+  }
+  button(t('octopusLaunchRouting'), page).click();
+  const main = fixture.mount('account-workbench', 'main');
+  await until(() => main.querySelector('.oct-sim-notice'), 'real saved-only simulator mounted');
+  const form = get<HTMLFormElement>('.oct-form', main);
+  get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(.oct-sim-notice)', main).open = true;
+  const submit = button(t('octopusSimulate'), form);
+  await choose(button(t('octopusAccount'), form), 'Codex · Work', labels => {
+    check(labels.includes('Codex · Extra') && labels.includes('OpenCode · Extra'), 'Disambiguate matching executor labels');
+    check(!labels.some(s => /Blank fixture|Implicit fixture|cx-|oc-|^$/.test(s)), 'Never offer an opaque or implicit account');
+  });
+  await until(() => !submit.disabled, 'pinned simulation available');
+  submit.click();
+  await until(() => state.preview && !submit.disabled && form.querySelector('section[aria-live=polite] strong')?.textContent?.includes('Work'),
+    'simulation result rendered for the selected account');
+  check(state.preview?.agent === 'codex' && state.preview?.accountId === cxId, 'Pin includes matching executor');
+  check(!renderedText(form).includes(cxId), 'No opaque identifier in simulation');
+  await choose(button(t('octopusExecutor'), form), 'OpenCode');
+  check(submit.disabled && form.querySelector('[role=alert]'), 'Switching executor cannot replace a pin');
+  await choose(button(t('octopusAccount'), form), 'Default without a key');
+  check(!submit.disabled, 'Explicitly clearing restores default dispatch');
+  await choose(button(t('octopusExecutor'), form), 'Codex');
+  await choose(button(t('octopusAccount'), form), 'Codex · Work');
+  const accounts = get('[data-accounts=codex]', page);
+  button('Disable', accounts).click();
+  await until(() => accounts.querySelector('.dtr-account-edit'), 'disable pinned account');
+  button('Confirm', accounts).click();
+  await until(() => submit.disabled && form.querySelector('[role=alert]') && renderedText(accounts).includes('Disabled'), 'refresh invalidates form pin');
+  check(!renderedText(form).includes(cxId), 'Stale pin retains its readable label');
+  const scenario = get('.dtr-scenario-row:not(.dtr-scenario-head)', main);
+  const primary = get('.dtr-scenario-cell', scenario);
+  await choose(get('[role=combobox]', primary), 'OpenCode / ' + ocModel);
+  await until(() => primary.querySelectorAll('[role=combobox]').length === 2, 'separate account selector for chosen model');
+  await choose(primary.querySelectorAll<HTMLElement>('[role=combobox]')[1]!, 'Extra');
+  equal(fixture.writes.length, 0, 'Picker changes are drafts');
+  await until(() => !button(t('save'), main).disabled, 'scenario pin can be saved');
+  button(t('save'), main).click();
+  await until(() => fixture.writes.length === 1, 'scenario pin persisted');
+  const pinned = fixture.saved().scenarioRoutes?.['frontend-visual']?.primary;
+  check(pinned?.channel === 'local' && pinned.agent === 'opencode' && pinned.accountId === 'oc-' + '5'.repeat(32), 'Persisted named account');
+  check(!JSON.stringify(fixture.writes).includes(fakeKey), 'No key in settings writes');
 }

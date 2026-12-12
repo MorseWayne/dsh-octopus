@@ -113,7 +113,10 @@ async function readVersion(id: LocalAgentId, command: string, signal?: AbortSign
   }
 }
 
-type ProbeOutput = Pick<LocalAgentStatus, 'models' | 'signedIn' | 'quota' | 'defaultServiceTier' | 'error'>;
+export type ProbeOutput = Pick<LocalAgentStatus, 'models' | 'signedIn' | 'quota' | 'defaultServiceTier' | 'error'> & {
+  available?: boolean;
+  unavailableReason?: LocalAgentStatus['unavailableReason'];
+};
 
 export function cliProbe(id: string, label: string, probeModels: (command: string, signal?: AbortSignal) => Promise<ProbeOutput>): AgentAdapter['probe'] {
   return async (entry: LocalAgentEntryConfig, options) => {
@@ -124,10 +127,12 @@ export function cliProbe(id: string, label: string, probeModels: (command: strin
     const versionPromise = readVersion(id, command, options?.signal);
     try {
       const [version, probe] = await Promise.all([versionPromise, probeModels(command, options?.signal)]);
-      const available = probe.signedIn !== false && probe.models.length > 0;
-      return { ...base, command, ...probe, available, ...(version ? { version } : {}),
-        ...(probe.signedIn === false ? { unavailableReason: 'signed-out' } : {}),
-        ...(!available && !probe.error ? { error: `${label} reported no available models` } : {}) };
+      const { available: explicitAvailable, unavailableReason: explicitReason, ...restProbe } = probe;
+      const available = (explicitAvailable ?? true) && probe.signedIn !== false && probe.models.length > 0;
+      const unavailableReason = explicitReason ?? (probe.signedIn === false ? 'signed-out' : undefined);
+      return { ...base, command, ...restProbe, available, ...(version ? { version } : {}),
+        ...(unavailableReason ? { unavailableReason } : {}),
+        ...(!available && !probe.error ? { error: probe.signedIn === false ? `${label} is not signed in` : `${label} reported no available models` } : {}) };
     } catch (err) {
       const version = await versionPromise;
       return { ...base, command, available: false, models: [], ...(version ? { version } : {}),

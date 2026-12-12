@@ -77,7 +77,7 @@ test('account-backed fake peer receives image-only start and resume and rejects 
   assert.equal(sent.length, 2);
 });
 
-test('overlapping steers are rejected and failed replacement retains the queued image', async () => {
+test('overlapping steers are rejected and failed replacement retains the queued image', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'dtr-steer-test-'));
   const tracker = new LocalAgentRunTracker({ storagePath: join(dir, 'runs.json') });
   try {
@@ -86,14 +86,15 @@ test('overlapping steers are rejected and failed replacement retains the queued 
     const runId = tracker.start({ background: true, category: 'debugging', description: 'steer', prompt: 'x', readOnly: true, agent: 'codex', model: 'gpt-6.2-sol' });
     let finish!: (value: boolean) => void;
     (service as any).liveControls.set(runId, { steer: () => new Promise<boolean>(resolve => { finish = resolve; }) });
+    (service as any).discovery.probeAll = async () => [{ id: 'codex', label: 'Codex', enabled: true, available: true, signedIn: true, command: '/codex', models: [{ id: 'gpt-6.2-sol', label: 'Sol', efforts: ['high'], cliModel: 'gpt-6.2-sol', imageInput: true }], probedAt: Date.now() }];
     const first = service.queueActionFromUi(runId, { action: 'steer', prompt: 'first' });
     const second = await service.queueActionFromUi(runId, { action: 'steer', prompt: 'second' });
     assert.equal(second.ok, false);
     if (!second.ok) assert.equal(second.status, 409);
+    await t.waitFor(() => assert.ok(finish));
     finish(true);
     assert.equal((await first).ok, true);
     const queued = tracker.enqueuePrompt(runId, { prompt: 'image', images: [{ mimeType: 'image/png', dataBase64: 'YWJj' }] })!;
-    (service as any).discovery.probeAll = async () => [{ id: 'codex', label: 'Codex', enabled: true, available: true, signedIn: true, command: '/codex', models: [{ id: 'gpt-6.2-sol', label: 'Sol', efforts: ['high'], cliModel: 'gpt-6.2-sol', imageInput: true }], probedAt: Date.now() }];
     tracker.setCancel(runId, () => { tracker.finish(runId, { phase: 'completed' }); });
     (service as any).resumeRunFromUi = async () => ({ ok: false, status: 409, error: 'refused' });
     const redirect = await service.queueActionFromUi(runId, { action: 'steer', prompt: queued.prompt, itemId: queued.id, model: 'gpt-6.2-sol' });

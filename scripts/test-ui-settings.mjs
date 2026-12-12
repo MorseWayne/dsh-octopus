@@ -3,7 +3,7 @@ import pkg from '../package.json' with { type: 'json' };
 // Requires the existing esbuild dependency, a local DSH Web npm installation
 // (override DSH_INSTALL_DIR), and installed Chromium (override DTR_TEST_CHROME).
 // No production server, settings files, lib build, or package installs are involved.
-// Set DTR_TEST_SCREENSHOTS=1 to retain two Chinese preview PNGs in a new temp directory.
+// Set DTR_TEST_SCREENSHOTS=1 to retain Chinese desktop and mobile preview PNGs in a new temp directory.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { constants } from 'node:fs';
@@ -37,7 +37,7 @@ const theme = (await Promise.all(['base.css', 'design-platform.css'].map(file =>
 assert(!/@import\b|\burl\s*\(|<\/style/i.test(theme), 'The offline theme must not load any external resources');
 const chrome = await executable(process.env.DTR_TEST_CHROME ? [process.env.DTR_TEST_CHROME] : ['google-chrome', 'chromium', 'chromium-browser']);
 assert(chrome, 'Use an already installed Chromium via DTR_TEST_CHROME; no browser was run');
-const chromeEnv = Object.fromEntries(['PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'TZ']
+const chromeEnv = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_RUNTIME_DIR', 'TZ']
   .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
 
 // DSH ships its browser React and ReactDOM in the shared UI React plugin, not as
@@ -76,6 +76,9 @@ const react = (await build({
 const client = (await build({
   absWorkingDir: repo, entryPoints: ['src/ui/client.tsx'], bundle: true, write: false,
   platform: 'browser', format: 'cjs', target: 'es2022',
+  // file: and srcdoc have opaque origins. Only this test bundle sees the fixture's
+  // web origin. Production URL validation and the offline CSP stay intact.
+  define: { 'document.baseURI': 'window.dtrBase', 'location.origin': 'window.dtrOrigin', 'window.location.origin': 'window.dtrOrigin' },
   external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
   banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory(require){var module={exports:{}};var exports=module.exports;` },
   footer: { js: ';return module.exports;}});' },
@@ -99,13 +102,18 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
+<script>
+  window.dtrOrigin = ${JSON.stringify(scenario === 'accounts-http' ? 'http://remote.test' : 'https://settings.test')};
+  window.dtrBase = window.dtrOrigin + '/';
+</script>
 <script>${inline(client)}</script>
 <script>dtrTestFixture.run(${JSON.stringify(scenario)});</script></body></html>`;
 // Chromium headless clamps non-emulated top-level windows to 500px. A 360px
 // srcdoc frame supplies a genuine viewport for media queries and popover layout.
-const narrowPage = `<!doctype html><meta charset="utf-8">
+const framedPage = scenario => `<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
-<iframe title="360px Settings viewport" id="preview" style="width:360px;height:690px;border:0"></iframe><pre id="result"></pre>
+<style>body { margin: 0; } #result { display: none; } iframe { display:block; margin-inline:auto; border:0; }</style>
+<iframe title="Settings viewport" id="preview" style="${scenario === 'accounts-preview' ? 'width:1080px;height:920px' : 'width:360px;height:690px'}"></iframe><pre id="result"></pre>
 <script>
   const frame = document.getElementById('preview');
   window.addEventListener('message', event => {
@@ -113,7 +121,7 @@ const narrowPage = `<!doctype html><meta charset="utf-8">
       document.getElementById('result').textContent = event.data;
     }
   });
-  frame.srcdoc = ${JSON.stringify(page('narrow')).replace(/</g, '\\u003c')};
+  frame.srcdoc = ${JSON.stringify(page(scenario)).replace(/</g, '\\u003c')};
 </script>`;
 
 const scratch = await mkdtemp(join(tmpdir(), 'dtr-ui-flow-'));
@@ -127,7 +135,14 @@ try {
     { scenario: 'paired', window: '960,900' },
     { scenario: 'availability', window: '960,850' },
     { scenario: 'legacy', window: '960,850' },
+    { scenario: 'shared', window: '1100,920' },
+    { scenario: 'guard', window: '960,850' },
+    { scenario: 'accounts', window: '1100,940' },
+    { scenario: 'accounts-http', window: '960,850' },
+    { scenario: 'accounts-narrow', window: '960,920' },
     ...(!previews ? [] : [
+      { scenario: 'accounts-preview', window: '1100,1080', png: join(previews, 'accounts-preview.png') },
+      { scenario: 'accounts-mobile-preview', window: '960,920', png: join(previews, 'accounts-mobile-preview.png') },
       { scenario: 'routing-preview', window: '1300,1220', png: join(previews, 'routing-preview.png') },
       { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
     ]),
@@ -138,12 +153,13 @@ try {
   let failed = false;
   for (const { scenario, window, png } of browsers) {
     const html = join(scratch, `${scenario}.html`);
-    await writeFile(html, scenario === 'narrow' ? narrowPage : page(scenario));
+    await writeFile(html, ['narrow', 'accounts-narrow', 'accounts-mobile-preview', 'accounts-preview'].includes(scenario) ? framedPage(scenario) : page(scenario));
     const url = pathToFileURL(html);
     const result = spawnSync(chrome, [
       '--headless', '--disable-gpu', '--disable-background-networking', '--disable-component-update',
       '--disable-sync', '--disable-extensions', '--metrics-recording-only', '--no-first-run', '--no-default-browser-check',
       '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--disable-smooth-scrolling', '--run-all-compositor-stages-before-draw',
       '--dump-dom', '--virtual-time-budget=12000', `--window-size=${window}`,
       ...(png ? [`--screenshot=${png}`] : []),
       `--user-data-dir=${join(scratch, scenario)}`, url.href,
@@ -151,6 +167,7 @@ try {
     if (result.status !== 0 || result.error) {
       console.error(`${scenario}: Chromium failed (${result.error?.message ?? result.status})\n${result.stderr}`);
       failed = true;
+      if (/Operation not permitted|No usable sandbox/i.test(result.stderr ?? '')) break;
       continue;
     }
     // Browser emits ASCII-only hex to avoid HTML escaping and avoid scraping markup as a success condition.

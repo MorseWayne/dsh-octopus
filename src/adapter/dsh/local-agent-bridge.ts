@@ -7,33 +7,30 @@ import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import { projectToolSchema } from '@deepseek-ai/dsh-tools';
+import type { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline';
+import { openMcpSocket, type OpenCodeMcpGrant } from '../engines/opencode/mcp.ts';
+import { projectToolSchema, type ToolDefinition, type ToolStep, type ToolBatchInput, type ToolBatchResult } from '@deepseek-ai/dsh-tools';
 import {
   classifyShareableHostTool,
+  getHostToolPreset,
+  isMnemonReadOnlyTool,
   isPresetHostTool,
   isUnshareableHostTool,
-  MNEMON_READ_ONLY_TOOLS,
   parseMcpToolServerName,
-  READ_ONLY_HELPER_TOOLS,
-  SKILL_BRIDGE_TOOLS,
+  resolvePermittedBridgeToolNames,
+  type BridgeHostCapabilitiesPolicy,
   type HostToolCatalogItem,
   type HostToolLocalizedText,
   type HostToolOriginHint,
 } from '../../core/host-tool-policy.ts';
+import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../engines/agy/runtime/permission-manager.ts';
-import type { AuditedRoot } from './reviewed-coverage.ts';
+import { alpha4ToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
 export { resolveStdioBridgeInvocation };
-export interface BridgeHostCapabilitiesPolicy {
-  enabled: boolean;
-  mnemonReadOnly: boolean;
-  skills: boolean;
-  readOnlyHelpers: boolean;
-  allowedTools: readonly string[];
-  allowWhitelistInReadOnly: boolean;
-}
+export type { BridgeHostCapabilitiesPolicy };
 export interface BridgeAcpStdioServerSpec {
   name: string;
   command: string;
@@ -78,15 +75,20 @@ export interface LocalAgentCapabilityBridgeOptions {
   cwd?: string;
   auditedRoot?: AuditedRoot;
   policy: BridgeHostCapabilitiesPolicy;
+  /** Undefined from the live reader means the turn has lost its authority. */
+  livePolicy?: () => BridgeHostCapabilitiesPolicy | undefined;
+  lifetime?: AbortSignal;
   readOnlyRun: boolean;
   serverName?: string;
   listTools?: () => MaybePromise<readonly BridgeToolSchema[]>;
   callTool?: (name: string, args: Fields, signal: AbortSignal) => MaybePromise<BridgeToolResult>;
+  originatingStep?: ToolStep;
+  workspaceIdentity?: { path: string; dev: bigint; ino: bigint };
   maxConcurrentCalls?: number;
+  /** Verify a scoped native definition and the owning session's live grant. */
+  openCodeAuthorized?: (definition: ToolDefinition) => boolean;
 }
 
-const mnemon: readonly string[] = MNEMON_READ_ONLY_TOOLS;
-const helpers: readonly string[] = READ_ONLY_HELPER_TOOLS;
 const GATEWAY_RESERVED = new Set(['dsh_discover_tools', 'dsh_call_tool']);
 function shareable(name: string) {
   return !GATEWAY_RESERVED.has(name) && !isUnshareableHostTool(name) && !name.startsWith('job_');
@@ -485,16 +487,18 @@ async function projectBridgeContentBlock(
   }
   return { type: 'text', text: JSON.stringify(block) };
 }
-async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal): Promise<BridgeToolResult> {
+async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal, toolStep?: ToolStep,
+  executeBatch = (input: ToolBatchInput) => ctx.tools.execute(input)): Promise<BridgeToolResult> {
   const id = ToolCallId(randomUUID());
-  const batch = await ctx.tools.execute({
+  const batch = await executeBatch({
     calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args ?? {}) }],
-    signal, ...(agent ? { agent } : {}),
+    signal, ...(agent ? { agent } : {}), ...(toolStep && { toolStep }),
   });
   const outcome = batch.results.find(item => item.callId === id)?.result;
   if (!outcome) throw new Error('Host returned no matching tool result');
   const content: BridgeContentBlock[] = [];
   for (const block of outcome.content) {
+    if (toolStep && block.type !== 'text') return textResult('Unexpected non-text DSH board query result', true);
     content.push(await projectBridgeContentBlock(ctx, block as unknown as Record<string, unknown>, signal));
   }
   return { content: content.length > 0 ? content : [{ type: 'text', text: '' }], isError: Boolean(outcome.isError) };
@@ -551,23 +555,72 @@ function withBridgeAnnotations(tool: BridgeToolSchema): BridgeToolSchema {
 }
 function schemaCost(tool: BridgeToolSchema) { return Buffer.byteLength(JSON.stringify(tool)) + 280; }
 
-function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapabilitiesPolicy, readOnlyRun: boolean) {
-  const presets = new Set([
-    ...(policy.mnemonReadOnly ? mnemon : []), ...(policy.skills ? SKILL_BRIDGE_TOOLS : []), ...(policy.readOnlyHelpers ? helpers : []),
-  ]);
-  const whitelist = new Set(readOnlyRun && !policy.allowWhitelistInReadOnly ? [] : policy.allowedTools);
+function selectTools(tools: readonly BridgeToolSchema[], policy: BridgeHostCapabilitiesPolicy, readOnlyRun: boolean, directOnly = false) {
+  const permitted = resolvePermittedBridgeToolNames(tools.map(tool => tool.name), policy, readOnlyRun);
   const eager = new Map<string, BridgeToolSchema>();
   const lazy = new Map<string, BridgeToolSchema>();
   let bytes = gateways.reduce((sum, tool) => sum + schemaCost(tool), 0);
   for (const tool of tools) {
-    if (!policy.enabled || !shareable(tool.name)) continue;
+    if (!permitted.has(tool.name) || !shareable(tool.name)) continue;
     const annotated = withBridgeAnnotations(tool);
-    if (presets.has(tool.name) && eager.size < 14 && bytes + schemaCost(annotated) <= 40 * 1024) {
+    const preset = getHostToolPreset(tool.name);
+    const direct = directOnly || (preset && policy[preset]) || (policy.mnemonReadOnly && isMnemonReadOnlyTool(tool.name));
+    if (direct && eager.size < 14 && bytes + schemaCost(annotated) <= 40 * 1024) {
       eager.set(tool.name, annotated);
       bytes += schemaCost(annotated);
-    } else if (presets.has(tool.name) || whitelist.has(tool.name)) lazy.set(tool.name, annotated);
+    } else if (!directOnly) lazy.set(tool.name, annotated);
   }
   return { eager, lazy };
+}
+
+/** A lost grant stays lost for this turn, even if the same name is selected again. */
+function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: ReturnType<typeof selectTools>,
+  definitions: ReadonlyMap<string, ToolDefinition>) {
+  const { ctx, agent, lifetime } = options;
+  const { eager, lazy } = tools;
+  const grants = new Map([...eager.keys(), ...lazy.keys()].map(name => [name, new AbortController()]));
+  const subscriptions: (() => void)[] = [];
+  const withdraw = (name: string) => {
+    const grant = grants.get(name);
+    grants.delete(name);
+    eager.delete(name);
+    lazy.delete(name);
+    grant?.abort();
+  };
+  const dispose = () => {
+    lifetime?.removeEventListener('abort', dispose);
+    for (const name of grants.keys()) withdraw(name);
+    for (const off of subscriptions.splice(0)) off();
+  };
+  const refresh = () => {
+    if (!grants.size) return;
+    try {
+      const policy = options.livePolicy ? options.livePolicy() : options.policy;
+      if (!policy || lifetime?.aborted || (agent && ctx?.agents?.get && ctx.agents.get(agent.id) !== agent))
+        return dispose();
+      const permitted = resolvePermittedBridgeToolNames(grants.keys(), policy, options.readOnlyRun);
+      for (const name of grants.keys()) {
+        if (!permitted.has(name)) { withdraw(name); continue; }
+        const original = definitions.get(name);
+        if (!original || !ctx) continue;
+        const live = ctx.tools.get ? ctx.tools.get(name, agent) : ctx.tools.getAll(agent).find(def => def.name === name);
+        if (live !== original) withdraw(name);
+      }
+    } catch { dispose(); } // A lost scope, invalid policy or ambiguous lookup cannot confer permission.
+  };
+  try {
+    if (ctx?.on) {
+      subscriptions.push(ctx.on('loader/volatile-update', refresh, { global: true }));
+      subscriptions.push(ctx.on('tools/change', refresh, { global: true }));
+      if (agent) {
+        subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) dispose(); }, { global: true }));
+        subscriptions.push(ctx.on('session/event', (_session, event) => { if (event.type === 'team/mode') refresh(); }, { global: true }));
+      }
+    }
+    lifetime?.addEventListener('abort', dispose, { once: true });
+    refresh();
+  } catch (error) { dispose(); throw error; }
+  return { refresh, dispose, signal: (name: string) => grants.get(name)?.signal };
 }
 
 function isObject(value: unknown): value is Fields {
@@ -601,28 +654,108 @@ function reply(res: ServerResponse, status: number, payload?: unknown) {
 function rpcError(id: unknown, code: number, message: string) { return { jsonrpc: '2.0', id, error: { code, message } }; }
 
 export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabilityBridgeOptions) {
-  const { ctx, agent, policy } = options;
-  if (policy.enabled && !ctx && (!options.listTools || !options.callTool)) throw new Error('Expected DSH context or tool callbacks');
-  const tools = !policy.enabled ? [] : options.listTools ? await options.listTools() : scanShareableHostToolsCatalog(ctx!, agent, options.auditedRoot);
-  const { eager, lazy } = selectTools(tools, policy, options.readOnlyRun);
-  const hasTool = (name: string) => eager.has(name) || lazy.has(name);
-  const skillInfo = hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd()) : { lines: [], readRoots: [] };
-  const skills = skillInfo.lines;
-  const skillReadRoots = skillInfo.readRoots;
-  const listed = [...eager.values(), ...(lazy.size ? gateways : [])];
-  const callTool = options.callTool ?? ((name, args, signal) => executeHost(ctx!, agent, name, args, signal));
-  const token = randomBytes(32).toString('hex');
-  const bearer = Buffer.from('Bearer ' + token);
-  const serverName = options.serverName ?? 'dsh_octopus';
-  let configuredName = serverName;
-  const active = new Set<AbortController>();
+  return startBridge(options, false);
+}
+
+/** Offline discovery exercises the same HTTP bridge without a host registry or a provider tunnel. */
+export function startOpenCodeProbeBridge() {
+  return startBridge({
+    serverName: 'octopus_probe',
+    policy: { enabled: true, mnemonReadOnly: false, skills: false, readOnlyHelpers: false,
+      allowWhitelistInReadOnly: true, allowedTools: ['probe'] },
+    readOnlyRun: true,
+    listTools: () => [{ name: 'probe', description: 'Offline transport readiness', inputSchema: { type: 'object', properties: {} } }],
+    callTool: () => textResult('Probe does not execute tools', true),
+  }, true);
+}
+
+async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: boolean) {
+  const { ctx, agent } = options;
+  const policy = { ...options.policy, allowedTools: [...options.policy.allowedTools] };
   const limit = options.maxConcurrentCalls ?? 8;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid bridge concurrency limit');
+  if (policy.enabled && !ctx && (!options.listTools || !options.callTool)) throw new Error('Expected DSH context or tool callbacks');
+  const authorize = options.openCodeAuthorized;
+  if (authorize && (!agent || !ctx || !options.readOnlyRun || options.listTools || options.callTool))
+    throw new Error('OpenCode MCP requires a scoped read-only DSH turn');
+  const isolated = probe || !!authorize;
+  const step = authorize ? options.originatingStep : undefined;
+  const host = ctx && !options.listTools && typeof ctx.tools?.get === 'function' ? alpha4ToolsModule(ctx) : undefined;
+  const pipelineApi: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = host?.('@deepseek-ai/dsh-tools/pipeline');
+  if (authorize && (!step || !pipelineApi || Object.getPrototypeOf(step) !== pipelineApi.ToolStep.prototype || step.agent !== agent))
+    throw new PreparationRefused('OpenCode MCP requires the owning session’s original native tool step.');
+  let tools: readonly BridgeToolSchema[] = [];
+  const definitions = new Map<string, ToolDefinition>();
+  if (step && authorize) {
+    tools = step.declarations.filter(def => ctx!.tools.get(def.name, agent!) === def && authorize(def)).map(def => {
+      const { name, description, parameters } = projectToolSchema(def, false);
+      return { name, description, inputSchema: parameters };
+    });
+  } else if (policy.enabled && options.listTools) {
+    tools = await options.listTools();
+  } else if (policy.enabled) {
+    // Catalog discovery may show unscoped tools. Execution must use the owner's actual root.
+    tools = ctx!.tools.getAll(agent).map(def => {
+      definitions.set(def.name, def);
+      const { name, description, parameters } = projectToolSchema(def, false);
+      return { name, description, inputSchema: parameters };
+    });
+  }
+  const selected = selectTools(tools, policy, options.readOnlyRun, isolated);
+  const { eager, lazy } = selected;
+  const shared = isolated ? undefined : watchSharedTools(options, selected, definitions);
+  const hasTool = (name: string) => eager.has(name) || lazy.has(name);
+  const skillInfo = !authorize && hasTool('skill') ? await skillCatalog(ctx, agent, options.cwd ?? process.cwd())
+    .catch(error => { shared?.dispose(); throw error; }) : { lines: [], readRoots: [] };
+  shared?.refresh();
+  const skills = skillInfo.lines;
+  const currentList = () => [...eager.values(), ...(lazy.size ? gateways : [])];
+  const listed = currentList();
+  // A turn can lose a declaration, but cannot acquire it again after withdrawal.
+  const withdrawn = new Set<string>();
+  function authorizedDefinition(name: string) {
+    if (!eager.has(name) || withdrawn.has(name)) return undefined;
+    try {
+      const live = ctx!.tools.get(name, agent!);
+      if (live && step?.declares(live) && authorize?.(live)) return live;
+    } catch { /* A lost scope or an ambiguous definition withdraws the grant. */ }
+    withdrawn.add(name);
+    return undefined;
+  }
+  const stillAuthorized = (name: string) => !authorize || !!authorizedDefinition(name);
+  if (isolated && !listed.length) throw new PreparationRefused('Required OpenCode MCP bridge has no selected and authorized read-only tools.');
+  // Use the owning ToolsService's native batch pipeline. Its lookup runs again
+  // immediately before the body, after approval, guards and async around-wrappers.
+  let scopedBatch: ((input: ToolBatchInput) => Promise<ToolBatchResult>) | undefined;
+  if (pipelineApi && (step || shared)) {
+    const source: ConstructorParameters<typeof ToolExecutionPipeline>[1] = {
+      get(name, scope, original) {
+        if (scope !== agent || original !== step) return undefined;
+        if (shared) {
+          shared.refresh();
+          return hasTool(name) ? definitions.get(name) : undefined;
+        }
+        return authorizedDefinition(name);
+      },
+    };
+    scopedBatch = input => pipelineApi.executeToolBatch(input, new pipelineApi.ToolExecutionPipeline(ctx!, source));
+  }
+  const callTool: NonNullable<typeof options.callTool> = options.callTool ?? ((name, args, signal) =>
+    stillAuthorized(name) ? executeHost(ctx!, agent, name, args, signal, step, scopedBatch) : textResult('DSH tool authorization withdrawn', true));
+  const bearer = Buffer.from('Bearer ' + randomBytes(32).toString('hex'));
+  const serverName = options.serverName ?? 'dsh_octopus';
+  let configuredName = serverName;
+  const active = new Map<string | number | symbol, AbortController>();
+  let initialized = false;
+  const listedReply = Promise.withResolvers<void>();
+  let ready = false;
+  let admitted = false;
+  let denied = false;
+  const lifetime = new AbortController();
 
-  async function call(params: Fields, res: ServerResponse) {
+  async function call(id: string | number, params: Fields, res: ServerResponse) {
     let args: unknown = params.arguments === undefined ? {} : params.arguments;
     if (!isObject(args) || typeof params.name !== 'string') return textResult('Invalid tool arguments', true);
-    if (lazy.size && params.name === 'dsh_discover_tools') return discover(lazy, args);
     let tool = eager.get(params.name);
     if (lazy.size && params.name === 'dsh_call_tool') {
       tool = typeof args.name === 'string' ? lazy.get(args.name) : undefined;
@@ -632,19 +765,27 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
     if (!isObject(args)) return textResult('Expected an arguments object', true);
     const properties = tool.inputSchema.properties;
     if (!isObject(properties) || !Object.hasOwn(properties, 'toolSummary')) delete args.toolSummary;
+    if (isolated && !admitted) return textResult('OpenCode MCP call outside the active prompt', true);
+    if (isolated && active.has(id)) return textResult('Duplicate active request id', true);
     if (active.size >= limit) return textResult('Bridge concurrency limit reached', true);
     const controller = new AbortController();
-    active.add(controller);
+    const key = isolated ? id : Symbol();
+    active.set(key, controller);
     const abort = () => controller.abort();
     res.once('close', abort);
-    try { return await callTool(tool.name, args, controller.signal); }
-    catch (error) { return textResult(error instanceof Error ? error.message : 'Tool execution failed', true); }
-    finally { res.off('close', abort); active.delete(controller); }
+    try {
+      const grant = shared?.signal(tool.name);
+      const signal = grant ? AbortSignal.any([controller.signal, grant]) : controller.signal;
+      const result = await callTool(tool.name, args, signal);
+      return signal.aborted ? textResult('DSH tool call cancelled', true) : result;
+    }
+    catch (error) { return textResult(!isolated && error instanceof Error ? error.message : 'Tool execution failed', true); }
+    finally { res.off('close', abort); active.delete(key); }
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const supplied = Buffer.from(req.headers.authorization ?? '');
-    if (supplied.length !== bearer.length || !timingSafeEqual(bearer, supplied)) return reply(res, 401);
+    if (lifetime.signal.aborted || supplied.length !== bearer.length || !timingSafeEqual(bearer, supplied)) return reply(res, 401);
     if (req.url !== '/mcp') return reply(res, 404);
     if (req.method !== 'POST') return reply(res, 405);
     if (req.headers.origin && req.headers.origin !== new URL(url).origin) return reply(res, 403);
@@ -659,12 +800,20 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
       (msg.id !== undefined && typeof msg.id !== 'string' && typeof msg.id !== 'number')) {
       return reply(res, 400, rpcError(null, -32600, 'Invalid request'));
     }
-    if (msg.id === undefined) return reply(res, 202);
+    if (lifetime.signal.aborted || res.destroyed) return reply(res, 403);
+    if (msg.id === undefined) {
+      if (isolated && msg.method === 'notifications/cancelled' && isObject(msg.params)) {
+        const id = msg.params.requestId;
+        if (typeof id === 'string' || typeof id === 'number') active.get(id)?.abort();
+      }
+      return reply(res, 202);
+    }
     const params = msg.params ?? {};
     if (!isObject(params)) return reply(res, 200, rpcError(msg.id, -32602, 'Invalid params'));
     let result;
     switch (msg.method) {
       case 'initialize': {
+        if (isolated) res.setHeader('x-octopus-mcp-handshake', 'initialize');
         const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
         const version = params.protocolVersion;
         result = { protocolVersion: typeof version === 'string' && versions.includes(version) ? version : versions[0],
@@ -672,58 +821,154 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
         break;
       }
       case 'ping': result = {}; break;
-      case 'tools/list': result = { tools: listed }; break;
-      case 'tools/call': result = await call(params, res); break;
+      case 'tools/list':
+        shared?.refresh();
+        if (isolated && !listed.every(tool => stillAuthorized(tool.name)))
+          return reply(res, 200, rpcError(msg.id, -32603, 'DSH tool authorization withdrawn'));
+        if (isolated && listed.length) res.setHeader('x-octopus-mcp-handshake', 'tools/list');
+        result = { tools: currentList() };
+        break;
+      case 'tools/call': {
+        shared?.refresh();
+        const args = params.arguments === undefined ? {} : params.arguments;
+        if (lazy.size && params.name === 'dsh_discover_tools' && isObject(args)) {
+          result = discover(lazy, args);
+          break;
+        }
+        const target = params.name === 'dsh_call_tool' && isObject(args) ? args.name : params.name;
+        result = await call(msg.id, params, res);
+        // The body (or attachment projection) may settle after withdrawal, including by throwing.
+        shared?.refresh();
+        if (shared && typeof target === 'string' && !hasTool(target))
+          result = textResult('DSH tool authorization withdrawn', true);
+        if (authorize && (lifetime.signal.aborted || typeof params.name !== 'string' || !stillAuthorized(params.name)))
+          result = textResult('DSH tool authorization withdrawn', true);
+        if (result.isError) denied = true;
+        break;
+      }
       default: return reply(res, 200, rpcError(msg.id, -32601, 'Method not found'));
     }
     reply(res, 200, { jsonrpc: '2.0', id: msg.id, result });
   }
-  const server = createServer((req, res) => { handle(req, res).catch(() => {
-    if (!res.headersSent && !res.destroyed) reply(res, 500, rpcError(null, -32603, 'Bridge request failed'));
-  }); });
+  function onRequest(req: IncomingMessage, res: ServerResponse) {
+    handle(req, res).catch(() => {
+      if (!res.headersSent && !res.destroyed) reply(res, 500, rpcError(null, -32603, 'Bridge request failed'));
+    });
+  }
+  const server = createServer(onRequest);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
-  });
+  }).catch(error => { shared?.dispose(); throw error; });
   const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('Missing bridge TCP address');
+  if (!address || typeof address === 'string') {
+    shared?.dispose();
+    server.close();
+    throw new Error('Missing bridge TCP address');
+  }
+  shared?.refresh();
   const url = `http://127.0.0.1:${address.port}/mcp`;
-  const environment = { DSH_OCTOPUS_MCP_URL: url, DSH_OCTOPUS_MCP_TOKEN: token };
+  const environment = () => ({ DSH_OCTOPUS_MCP_URL: url, DSH_OCTOPUS_MCP_TOKEN: bearer.toString().slice(7) });
   let closing: Promise<void> | undefined;
 
+  const subscriptions: (() => void)[] = [];
+  const revoke = () => {
+    shared?.dispose();
+    for (const off of subscriptions.splice(0)) off();
+    lifetime.abort();
+    bearer.fill(0);
+    for (const controller of active.values()) controller.abort();
+  };
+  let bound = false;
+  let closeSocket: (() => Promise<void>) | undefined;
+  const openCode: OpenCodeMcpGrant | undefined = !isolated ? undefined : {
+    serverName, toolNames: listed.map(tool => tool.name), revoke,
+    ...(options.workspaceIdentity && { workspaceIdentity: options.workspaceIdentity }),
+    async openSocket(directory, signal) {
+      if (bound || lifetime.signal.aborted || !listed.length) throw new Error('OpenCode MCP grant unavailable');
+      bound = true;
+      signal.addEventListener('abort', revoke, { once: true });
+      try {
+        const current = () => !lifetime.signal.aborted && listed.every(tool => stillAuthorized(tool.name));
+        if (authorize && ctx) {
+          const changed = () => { if (!current()) revoke(); };
+          subscriptions.push(ctx.on('tools/change', changed, { global: true }));
+          subscriptions.push(ctx.on('loader/volatile-update', changed, { global: true }));
+          subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) revoke(); }, { global: true }));
+          subscriptions.push(ctx.on('session/event', (_session, event) => { if (event.type === 'team/mode') changed(); }, { global: true }));
+        }
+        const close = await openMcpSocket(directory, address.port, bearer, AbortSignal.any([signal, lifetime.signal]), method => {
+          if (method === 'initialize') initialized = true;
+          if (initialized && method === 'tools/list') listedReply.resolve();
+        }, current);
+        if (lifetime.signal.aborted) { await close(); throw new Error('OpenCode MCP grant revoked'); }
+        return closeSocket = async () => {
+          revoke();
+          signal.removeEventListener('abort', revoke);
+          await close();
+        };
+      } catch (error) { revoke(); signal.removeEventListener('abort', revoke); throw error; }
+    },
+    async waitUntilReady(signal) {
+      const deadline = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(4000)]);
+      const aborted = Promise.withResolvers<void>();
+      const abort = () => aborted.reject(new Error('Required OpenCode MCP initialize/tools/list handshake failed'));
+      deadline.throwIfAborted();
+      deadline.addEventListener('abort', abort, { once: true });
+      try { await Promise.race([listedReply.promise, aborted.promise]); }
+      finally { deadline.removeEventListener('abort', abort); }
+      if (!bound || lifetime.signal.aborted || !listed.every(tool => stillAuthorized(tool.name))) throw new Error('Required OpenCode MCP initialize/tools/list handshake failed');
+      ready = true;
+    },
+    beginPrompt() {
+      if (!ready || admitted || denied || lifetime.signal.aborted || !listed.every(tool => stillAuthorized(tool.name)))
+        throw new Error('Required OpenCode MCP grant unavailable at prompt submission');
+      admitted = true;
+    },
+    assertSucceeded() {
+      if (!admitted || denied || lifetime.signal.aborted || active.size || !listed.every(tool => stillAuthorized(tool.name))) throw new Error('Required OpenCode MCP tool was denied or failed');
+    },
+  };
+
   return {
+    ...(openCode && { openCode }),
+    ...(shared && { revoke }),
     serverName,
     url,
-    toolNames: listed.map(tool => tool.name),
+    toolNames: currentList().map(tool => tool.name),
     lazyToolNames: [...lazy.keys()],
-    skillReadRoots,
-    listedToolsCount: listed.length,
+    skillReadRoots: hasTool('skill') ? skillInfo.readRoots : [],
+    listedToolsCount: currentList().length,
     eagerToolsCount: eager.size,
     lazyToolsCount: lazy.size,
     toAcpMcpServer({ preferHttp = false, name = serverName }: { preferHttp?: boolean; name?: string } = {}): BridgeAcpMcpServerSpec {
+      if (isolated) throw new Error('OpenCode MCP has no reusable server configuration');
       configuredName = name;
       if (preferHttp) return { type: 'http', name, url, headers: [{ name: 'Authorization', value: bearer.toString() }] };
-      return { name, ...resolveStdioBridgeInvocation(), env: Object.entries(environment).map(([name, value]) => ({ name, value })) };
+      return { name, ...resolveStdioBridgeInvocation(), env: Object.entries(environment()).map(([name, value]) => ({ name, value })) };
     },
     toCodexServerConfig(): Record<string, unknown> {
+      if (isolated) throw new Error('OpenCode MCP has no reusable server configuration');
       const { command, args } = resolveStdioBridgeInvocation();
-      return { command, args, env: { ...environment } };
+      return { command, args, env: environment() };
     },
     toCodexThreadConfig(takenServerNames: ReadonlySet<string> = new Set()): { serverName: string; config: Record<string, unknown> } {
+      if (isolated) throw new Error('OpenCode MCP has no reusable server configuration');
       let name = serverName;
       if (takenServerNames.has(name)) {
-        const base = name + '_' + token.slice(0, 6);
+        const base = name + '_' + bearer.toString().slice(7, 13);
         name = base;
         for (let suffix = 2; takenServerNames.has(name); suffix++) name = base + '_' + suffix;
       }
       configuredName = name;
       const prefix = 'mcp_servers.' + name;
       const { command, args } = resolveStdioBridgeInvocation();
-      return { serverName: name, config: { [prefix + '.command']: command, [prefix + '.args']: args, [prefix + '.env']: { ...environment } } };
+      return { serverName: name, config: { [prefix + '.command']: command, [prefix + '.args']: args, [prefix + '.env']: environment() } };
     },
     buildCapabilityPromptSupplement(): string {
+      if (isolated) return 'Read-only DSH tools: ' + listed.map(tool => serverName + '_' + tool.name).join(', ') + '.';
       return [
-        `DSH capabilities on ${configuredName}: ${listed.map(tool => tool.name).join(', ') || 'none'}.`,
+        `DSH capabilities on ${configuredName}: ${currentList().map(tool => tool.name).join(', ') || 'none'}.`,
         ...(hasTool('mnemon_recall') || hasTool('mnemon_document_search') ? ['Use Mnemon for read-only memory search.'] : []),
         ...(hasTool('skill') ? ['Load DSH skills on demand with skill.', ...skills] : []),
         ...(lazy.size ? [`Use dsh_discover_tools and dsh_call_tool for ${lazy.size} additional tools.`] : []),
@@ -732,11 +977,11 @@ export async function startLocalAgentCapabilityBridge(options: LocalAgentCapabil
       ].join('\n');
     },
     dispose(): Promise<void> {
-      return closing ??= new Promise<void>((resolve, reject) => {
+      revoke();
+      return closing ??= Promise.all([closeSocket?.(), new Promise<void>((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());
-        for (const controller of active) controller.abort();
         server.closeAllConnections();
-      });
+      })]).then(() => {});
     },
   };
 }

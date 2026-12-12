@@ -452,6 +452,10 @@ test('capability bridge collects safe skillReadRoots and forwards MCP image bloc
   writeFileSync(join(blockedCred, 'SKILL.md'), '# should-block\n');
 
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  const definitions = [
+    defineTool({ name: 'skill', description: 'Load skill', parameters: {}, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
+    defineTool({ name: 'read_image', description: 'Read image', parameters: { file_path: { type: 'string', required: true } }, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
+  ];
   const fakeCtx = {
     get(service: string) {
       if (service === 'skills') {
@@ -475,10 +479,7 @@ test('capability bridge collects safe skillReadRoots and forwards MCP image bloc
       return undefined;
     },
     tools: {
-      getAll: () => [
-        defineTool({ name: 'skill', description: 'Load skill', parameters: {}, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
-        defineTool({ name: 'read_image', description: 'Read image', parameters: { file_path: { type: 'string', required: true } }, output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] }, execute: async () => ({ ok: true }) }),
-      ],
+      getAll: () => definitions,
       execute: async ({ calls }: ToolBatchInput) => ({
         results: calls.map(c => ({
           callId: c.id,

@@ -667,6 +667,22 @@ export const workbenchStyles = `
   padding-block-start: 22px;
   border-block-start: 1px solid var(--oct-line);
 }
+.oct-sim-notice {
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--oct-line-strong);
+  background: var(--oct-rail-bg);
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.oct-sim-notice[data-dirty="true"] {
+  border-color: color-mix(in srgb, var(--oct-warn) 45%, var(--oct-line-strong));
+  background: color-mix(in srgb, var(--oct-warn) 8%, var(--oct-rail-bg));
+  color: var(--dsw-alias-label-primary, CanvasText);
+}
 .oct-page .oct-form fieldset {
   grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
   align-items: end;

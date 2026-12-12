@@ -12,6 +12,7 @@ import {
   createDefaultHostCapabilitiesConfig,
   MAX_ALLOWED_HOST_TOOLS,
   effectiveLocalAgentWritePolicy,
+  effectiveLocalAgentsConfig,
   parseAgyModelsOutput,
   parseCodexModelList,
   parseLocalAgentsConfig,
@@ -20,7 +21,7 @@ import {
   shouldAutoWorktree,
   type LocalAgentStatus,
 } from '../src/core/local-agents.ts';
-import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
+import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprint, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import { scenarioSchema } from '../src/core/reviewed-routing.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import {
@@ -63,7 +64,6 @@ import {
 } from '../src/ui/local-agent-runs-client.ts';
 import { localAgentStatusUrl } from '../src/ui/local-agent-status.ts';
 import { RoutingEditor, type RoutingForm, type RoutingFormSnapshot } from '../src/ui/routing-editor.ts';
-import type { ModelAuthorizationForm } from '../src/ui/model-grants.ts';
 import { fixtureAgyAdapter, NativeHarness } from './helpers.ts';
 
 const SAMPLE_AGY_MODELS = `Fetching available models...
@@ -168,7 +168,8 @@ test('localAgents config schema validates cleanly and preserves legacy fingerpri
     timeoutSeconds: 900,
   });
   assert.equal(parsed.priority, 'local-first');
-  assert.equal(parsed.allowWrite, true);
+  assert.equal(parsed.writePolicy, 'workspace-write');
+  assert.ok(!Object.hasOwn(parsed, 'allowWrite'));
   assert.equal(parsed.timeoutSeconds, 900);
   assert.equal(parsed.agents.agy.enabled, false);
   assert.equal(parsed.exceptions.length, 2);
@@ -450,7 +451,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();
-    const cfg = createDefaultRoutingConfig();
+    const cfg: ParsedRoutingConfig = createDefaultRoutingConfig();
     cfg.preference = 'balanced';
     cfg.smart = { mode: 'best-effort', reviewer: { provider: 'offline', model: 'review', allowScenarioData: true } };
     cfg.candidatePool = [];
@@ -458,7 +459,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
       priority: 'local-first',
       agents: { codex: { enabled: true }, agy: { enabled: true } },
       exceptions: [],
-      allowWrite: false,
+      writePolicy: 'read-only',
       timeoutSeconds: 120,
     };
 
@@ -558,14 +559,7 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
       return true;
     },
   };
-  let grantWrites = 0;
-  const grants: ModelAuthorizationForm = {
-    getSnapshot: () => ({ status: 'ready', value: { enabled: true, allowedModels: [] }, revision: 1, writable: true }),
-    subscribe: () => () => {},
-    mutate: async () => { grantWrites++; return true; },
-  };
-
-  const editor = new RoutingEditor(form, grants);
+  const editor = new RoutingEditor(form);
   const initial = editor.getSnapshot();
   assert.ok(initial.draft);
   editor.edit({
@@ -581,8 +575,10 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
   assert.equal(editor.getSnapshot().dirty, true);
   const ok = await editor.save({ catalogReady: false });
   assert.equal(ok, true);
-  assert.equal(grantWrites, 0);
+  assert.equal(revision, 2);
   assert.equal(savedValue.routing.localAgents?.priority, 'local-first');
+  assert.equal(savedValue.routing.localAgents?.writePolicy, 'read-only');
+  assert.ok(!Object.hasOwn(savedValue.routing.localAgents!, 'allowWrite'));
   assert.equal(savedValue.routing.localAgents?.agents.codex.fastMode, false);
   assert.deepEqual(savedValue.routing.localAgents?.hostCapabilities?.allowedTools, ['saved.unloaded']);
   assert.equal(savedValue.routing.localAgents?.exceptions.length, 1);
@@ -1178,31 +1174,38 @@ test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree ma
   // Default config is read-only.
   const def = createDefaultLocalAgentsConfig();
   assert.equal(def.writePolicy, 'read-only');
-  assert.equal(def.allowWrite, false);
   assert.equal(effectiveLocalAgentWritePolicy(def), 'read-only');
+  assert.deepEqual(parseLocalAgentsConfig({}), def);
+  assert.deepEqual(effectiveLocalAgentsConfig(undefined), def);
 
   // Legacy allowWrite: true without writePolicy maps cleanly to workspace-write.
   const legacyWrite = parseLocalAgentsConfig({ allowWrite: true });
   assert.equal(legacyWrite.writePolicy, 'workspace-write');
-  assert.equal(legacyWrite.allowWrite, true);
 
   // Legacy allowWrite: false without writePolicy maps cleanly to read-only.
   const legacyRo = parseLocalAgentsConfig({ allowWrite: false });
   assert.equal(legacyRo.writePolicy, 'read-only');
-  assert.equal(legacyRo.allowWrite, false);
 
-  // Explicit writePolicy: 'worktree' keeps allowWrite false (no direct main-tree edits).
+  // A legal policy always wins over a conflicting legacy flag.
   const wtCfg = parseLocalAgentsConfig({ writePolicy: 'worktree', allowWrite: true });
   assert.equal(wtCfg.writePolicy, 'worktree');
-  assert.equal(wtCfg.allowWrite, false);
-
-  // Explicit writePolicy: 'workspace-write' syncs allowWrite true.
   const directCfg = parseLocalAgentsConfig({ writePolicy: 'workspace-write', allowWrite: false });
   assert.equal(directCfg.writePolicy, 'workspace-write');
-  assert.equal(directCfg.allowWrite, true);
+  const roCfg = parseLocalAgentsConfig({ writePolicy: 'read-only', allowWrite: true });
+  assert.equal(roCfg.writePolicy, 'read-only');
+  for (const value of [def, legacyWrite, legacyRo, wtCfg, directCfg, roCfg]) {
+    assert.equal(Object.hasOwn(value, 'allowWrite'), false);
+    assert.deepEqual(parseLocalAgentsConfig(value), value);
+  }
+  assert.equal(routingConfigFingerprint({version:3, localAgents:{allowWrite:true}}),
+    routingConfigFingerprint({version:3, localAgents:{writePolicy:'workspace-write'}}));
 
-  // Invalid writePolicy is rejected.
-  assert.throws(() => parseLocalAgentsConfig({ writePolicy: 'yolo' }), /writePolicy/);
+  for (const writePolicy of [null, undefined, false, 1, '', 'yolo']) {
+    const invalid = { writePolicy, allowWrite: true };
+    assert.throws(() => parseLocalAgentsConfig(invalid), /writePolicy/);
+    assert.throws(() => effectiveLocalAgentWritePolicy(invalid), /writePolicy/);
+  }
+  assert.throws(() => parseLocalAgentsConfig({ writePolicy: 'worktree', allowWrite: 'false' }), /allowWrite/);
 
   // Auto-worktree decision matrix.
   assert.equal(shouldAutoWorktree('read-only', 'deep'), false);
@@ -1252,7 +1255,6 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
       ...createDefaultLocalAgentsConfig(),
       priority: 'local-first',
       writePolicy: 'worktree',
-      allowWrite: false,
     };
     const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],
       probeFn: async id => sampleStatuses().find(s => s.id === id)!,

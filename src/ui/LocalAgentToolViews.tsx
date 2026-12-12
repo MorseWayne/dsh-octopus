@@ -543,7 +543,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
     .filter(a => a.enabled !== false && a.available === true)
     .map(a => `${typeof a.label === 'string' ? a.label : String(a.id)} ✓`);
   const summary = isError
-    ? (rawResult?.split('\n')[0] ?? t('localAgentsPhaseFailed'))
+    ? t('localAgentsPhaseFailed')
     : running
       ? t('localAgentsChecking')
       : [priority, ...readyLabels].filter(Boolean).join(' · ');
@@ -572,7 +572,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
       {expanded && (
         <div className="dtr-tv-card">
           {isError ? (
-            <div className="dtr-tv-error">{rawResult}</div>
+            <div className="dtr-tv-error">{t('localAgentsDetailProbeError')}</div>
           ) : data ? (
             <>
               <div className="dtr-tv-facts">
@@ -594,7 +594,17 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                   const enabled = agent.enabled !== false;
                   const available = agent.available === true;
                   const models = Array.isArray(agent.models) ? agent.models as Record<string, unknown>[] : [];
-                  const state = !enabled ? t('localAgentsDisabled') : available ? t('localAgentsReady') : t('localAgentsUnavailable');
+                  // Unknown CLI diagnostics may contain credentials. Render only known messages.
+                  const errText = agent.error === 'Codex account status timed out before identity could be confirmed'
+                    || agent.error === 'AGY has no active account' ? agent.error
+                    : agent.error ? t('localAgentsDetailProbeError') : '';
+                  const state = !enabled
+                    ? t('localAgentsDisabled')
+                    : available
+                      ? t('localAgentsReady')
+                      : agent.signedIn === false
+                        ? t('localAgentsSignedOut')
+                        : t('localAgentsUnavailable');
                   return (
                     <div key={id}>
                       <div className="dtr-tv-agent-line">
@@ -607,6 +617,9 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                           {state}{available ? ` · ${models.length}` : ''}
                         </span>
                       </div>
+                      {!available && enabled && errText && (
+                        <div className="dtr-tv-agent-models">{errText}</div>
+                      )}
                       {models.length > 0 && (
                         <div className="dtr-tv-agent-models">
                           {models.map(m => String(m.label ?? m.id)).join(' · ')}

@@ -8,11 +8,11 @@ const policy:ReviewedPolicy={mode:'required', priority:'balanced', reviewer:{pro
 const scenario=scenarioSchema.parse({depth:'routine',workload:'repository-code'});
 const caps=(cards:readonly ModelEvidence[])=>new Map(cards.map(c=>[tupleKey(c),{image:true,contextTokens:1_000_000,efforts:[c.effort]}]));
 const rank=(cards:readonly ModelEvidence[],cat='deep',p=policy)=>rankCandidates(cards,caps(cards),p,cat,scenario);
-it('keeps V3 defaults and editor round trips; no implied consent or grant',()=>{
+it('keeps legacy source fingerprints and projects only the effective automatic default into the editor',()=>{
   const baseline=parseRoutingConfig({version:3});
   assert.equal(baseline.reviewed,undefined); const conf=parseRoutingConfig({...baseline,reviewed:policy});
   assert.notEqual(routingConfigFingerprint(conf),routingConfigFingerprint(baseline));
-  assert.deepEqual(routingDraftToConfig(routingConfigToDraft(conf)),conf);
+  assert.deepEqual(routingDraftToConfig(routingConfigToDraft(conf)),{...baseline,smart:{mode:'best-effort'}});
   assert.throws(()=>parseRoutingConfig({...baseline,reviewed:{...policy,reviewer:{provider:'a',model:'b'}}}));
 });
 it('ignores legacy budget, benchmark and priority inputs when ordering live models',()=>{

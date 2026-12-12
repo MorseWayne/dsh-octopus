@@ -1,7 +1,9 @@
 import * as React from 'react';
 import { resolveActiveRegistry } from '../core/active-registry.ts';
+import { displayAccount, namedOptions } from './account-options.ts';
+import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
-import { effectiveLocalAgentsConfig, localDiscoveryKey, type LocalAgentStatus } from '../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, findModelInAgent, localDiscoveryKey, type LocalAgentStatus } from '../core/local-agents.ts';
 import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
@@ -12,8 +14,8 @@ import {
 import { localStatusView } from './local-agent-status.ts';
 import { previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
-import { backToChat, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
-import { AgyAcpSettingsSection } from './agy/index.ts';
+import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
+import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
@@ -52,7 +54,13 @@ const launchLabels = {
 } as const;
 const filterLabels = { all: 'octopusAll', live: 'octopusLive', changes: 'octopusPending' } as const;
 const tabs = { worktrees: 'wtWorktrees', tasks: 'octopusTasks', basics: 'octopusBasics', agents: 'octopusAgents', routing: 'octopusRouting' } as const;
-type Props = { t: Translate; config: RoutingConfig; editor: React.ReactNode };
+type Props = {
+  t: Translate;
+  config: RoutingConfig;
+  editor: React.ReactNode;
+  agyGuardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined;
+  draftDirtySections?: readonly string[] | undefined;
+};
 function useAdapters(config: RoutingConfig) {
   const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(config.localAgents)));
   const state = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -99,11 +107,17 @@ export function ActiveRunsBadge({ t }: { t: Translate }) {
   ) : null;
 }
 
-export function WorkbenchLauncher({ t, config, editor }: Props) {
+export function WorkbenchLauncher({ t, config, editor, agyGuardRef, draftDirtySections }: Props) {
   const adapters = useAdapters(config);
   const runs = useLocalAgentRuns();
   const [inline, setInline] = React.useState(false);
   const ready = adapters.agents?.filter((a) => a.enabled && a.available);
+  const guardInlineAction = (proceed: () => void) => leaveAgy(agyGuardRef?.current, proceed);
+  const summary = React.useRef<HTMLElement>(null);
+  const collapse = () => guardInlineAction(() => {
+    setInline(false);
+    summary.current?.focus();
+  });
   return (
     <section className="oct-launch">
       <style>{workbenchStyles}</style>
@@ -125,13 +139,32 @@ export function WorkbenchLauncher({ t, config, editor }: Props) {
       </p>
       <nav>
         {tabOrder.map((tab, index) => (
-          <button key={tab} className={index === 0 ? 'oct-primary' : undefined} onClick={() => openWorkbench(tab)}>
+          <button key={tab} className={index === 0 ? 'oct-primary' : undefined} onClick={() => guardInlineAction(() => openWorkbench(tab))}>
             {t(launchLabels[tab])}
           </button>
         ))}
+        <button
+          type="button"
+          aria-label={t('hostLauncherSharedToolsAria')}
+          onClick={() => guardInlineAction(() => { openSharedToolsSettings(); })}
+        >
+          {t('hostLauncherSharedTools')}
+        </button>
       </nav>
-      <details onToggle={(e) => setInline(e.currentTarget.open)}>
-        <summary>{t('octopusInline')}</summary>
+      {!inline && !!draftDirtySections?.length && <p role="status">
+        {t('dirtySectionsPrefix', { sections: draftDirtySections.join(t('language') === 'zh' ? '、' : ', ') })}
+      </p>}
+      <details open={inline} onToggle={event => {
+        // Also protect programmatic collapse of the native disclosure.
+        if (event.currentTarget.open === inline) return;
+        if (inline) { event.currentTarget.open = true; collapse(); }
+        else setInline(true);
+      }}>
+        <summary ref={summary} onClick={event => {
+          event.preventDefault();
+          if (inline) collapse();
+          else setInline(true);
+        }}>{t('octopusInline')}</summary>
         {inline && editor}
       </details>
     </section>
@@ -143,8 +176,9 @@ type StartSource = { sourceRunId?: string; sessionId?: string };
 function TaskForm({
   source, sourceRun, sessionsById,
   simulator,
+  dirtySectionLabels,
   config,
-  agents,
+  agents, accountsReady = true,
   t,
   onStarted,
 }: {
@@ -152,8 +186,10 @@ function TaskForm({
   sourceRun?: LocalAgentRunSnapshot | undefined;
   sessionsById?: WorkbenchSessions | undefined;
   simulator?: boolean;
+  dirtySectionLabels?: readonly string[] | undefined;
   config: RoutingConfig;
   agents: readonly LocalAgentStatus[];
+  accountsReady?: boolean;
   t: Translate;
   onStarted?: () => void;
 }) {
@@ -165,6 +201,10 @@ function TaskForm({
   const formOwner = ownerId || (!ownerChoices.length && (source?.sessionId || sourceRun?.sessionId)) || '';
   const owner = formOwner ? sessionsById?.[formOwner] : undefined;
   const baseDir = owner?.cwd || (!formOwner && !ownerChoices.length && (sourceRun?.worktree?.repoRoot || sourceRun?.cwd));
+  const defaultCategory = categories.byId.has('deep') ? 'deep' : (categories.entries[0]?.id ?? '');
+  const [category, setCategory] = React.useState('');
+  const selectedCategory = categories.byId.has(category) ? category : defaultCategory;
+  const [model, setModel] = React.useState('');
   const [agent, setAgent] = React.useState('');
   const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -176,11 +216,32 @@ function TaskForm({
     setSelection(undefined);
     setError('');
   }, []);
-  const accounts = [
-    ...new Set(
-      agents.filter((a) => !agent || a.id === agent).flatMap((a) => a.accounts?.map((ac) => ac.accountId) ?? []),
-    ),
-  ];
+  const zh = t('language') === 'zh';
+  // Keep the executor in the selection even when two adapters publish the same ID.
+  const [pin, setPin] = React.useState<{ agent: string; id: string; label: string }>();
+  const accounts = agents.flatMap(status => {
+    if (agent && agent !== status.id) return [];
+    const modelId = model.trim() && (findModelInAgent(status, model.trim())?.entry.id ?? model.trim());
+    return namedOptions(status, zh, modelId).map(option => ({
+      agent: status.id, id: option.value, value: JSON.stringify([status.id, option.value]),
+      label: status.label + ' · ' + option.label, detail: option.detail,
+    }));
+  });
+  const selected = pin && accounts.find(a => a.agent === pin.agent && a.id === pin.id);
+  const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
+  const chooseAgain = zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
+    : 'The selected account is unavailable or belongs to another executor. Choose an account or switch back to automatic.';
+  const accountName = (executor: string, id: string) => displayAccount(id,
+    agents.find(s => s.id === executor)?.accounts, t('octopusAccount'));
+  const rule = scenarioRule(config.scenarioRoutes, selectedCategory);
+  const savedPins = [rule?.primary, rule?.fallback].flatMap(endpoint =>
+    endpoint?.channel === 'local' && endpoint.accountId && (!agent || endpoint.agent === agent) &&
+      (!model.trim() || endpoint.model === model.trim())
+      ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
+  const defaultAccount = savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
+    : agent === 'opencode' ? (zh ? '默认免密' : 'Default without a key') : t('octopusAuto');
+  const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
+    id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -189,13 +250,17 @@ function TaskForm({
     const args: LocalAgentPreviewRequest = {};
     for (const key of ['agent', 'accountId', 'model', 'effort', 'category', 'workload'] as const)
       if (value(key)) args[key] = value(key);
+    if (pin) {
+      if (unavailable || args.agent !== pin.agent) { setError(chooseAgain); return; }
+      args.accountId = pin.id;
+    }
     const depth = value('depth');
     if (depth === 'complex' || depth === 'routine') args.depth = depth;
     const writeMode = value('writeMode');
     if (writeMode === 'workspace-write' || writeMode === 'read-only' || writeMode === 'worktree')
       args.writeMode = writeMode;
     const approval = value('approvalPolicy');
-    if (approval === 'auto' || approval === 'review' || approval === 'file-only') args.approvalPolicy = approval;
+    if (args.agent === 'agy' && (approval === 'auto' || approval === 'review' || approval === 'file-only')) args.approvalPolicy = approval;
     if (fields.has('strict')) args.requiresStrictReadOnly = true;
     if (fields.has('resume')) args.requiresResume = true;
     if (ownerChoices.length && !ownerChoices.includes(ownerId)) { setError(t('octopusChooseSession')); return; }
@@ -217,13 +282,16 @@ function TaskForm({
         form.reset();
         attachments.clear();
         setAgent('');
+        setPin(undefined);
+        setCategory('');
+        setModel('');
         setResetEpoch((n) => n + 1);
         openWorkbench('tasks', result.runId);
         onStarted?.();
       }
     } catch (e) {
       if (e instanceof WorkbenchOwnerRequired) { setOwnerChoices(e.sessionIds); setOwnerId(''); setError(t(e.sessionIds.length ? 'octopusChooseSession' : 'octopusOpenOwner')); }
-      else setError(e instanceof Error ? e.message : String(e));
+      else setError(readable(agent, e instanceof Error ? e.message : String(e)));
     } finally {
       setBusy(false);
     }
@@ -244,28 +312,36 @@ function TaskForm({
           }}
           options={[
             { value: '', label: t('octopusAuto') },
-            ...agents.map((a) => ({ value: a.id, label: a.label })),
+            ...agents.map((a) => ({ value: a.id, label: a.label, disabled: !a.enabled })),
           ]}
         />
       </label>
-      <label>
+      {(accounts.length > 0 || pin || savedPins.length > 0) && <label>
         {t('octopusAccount')}
         <OctopusSelect
-          key={`${resetEpoch}:${agent}`}
-          name="accountId"
           aria-label={t('octopusAccount')}
+          aria-invalid={unavailable}
           disabled={busy}
-          defaultValue=""
-          onChange={clearFeedback}
+          value={pin ? JSON.stringify([pin.agent, pin.id]) : ''}
+          onChange={value => {
+            const choice = accounts.find(a => a.value === value);
+            if (value && !choice) return;
+            if (choice) setAgent(choice.agent);
+            setPin(choice);
+            clearFeedback();
+          }}
           options={[
-            { value: '', label: t('octopusAuto') },
-            ...accounts.map((a) => ({ value: a, label: a })),
+            { value: '', label: defaultAccount },
+            ...(pin && !selected ? [{ value: JSON.stringify([pin.agent, pin.id]), label: pin.label, disabled: true }] : []),
+            ...accounts,
           ]}
         />
-      </label>
+        {unavailable && <span role="alert">{chooseAgain}</span>}
+        {!pin && !!savedPins.length && <small>{savedPins.join(' / ')}</small>}
+        {!unavailable && selected?.detail && <small>{selected.detail}</small>}
+      </label>}
     </>
   );
-  const defaultCategory = categories.byId.has('deep') ? 'deep' : (categories.entries[0]?.id ?? '');
   return (
     <form
       className="oct-form"
@@ -273,6 +349,20 @@ function TaskForm({
       onChange={clearFeedback}
     >
       <fieldset disabled={busy}>
+        {simulator && (
+          <div className="oct-sim-notice" role="note" data-dirty={dirtySectionLabels?.length ? 'true' : undefined}>
+            <span>{t('simulatorSavedOnlyNotice')}</span>
+            {dirtySectionLabels && dirtySectionLabels.length > 0 && (
+              <div>
+                <strong>
+                  {t('simulatorDirtyWarning', {
+                    sections: dirtySectionLabels.join(t('language') === 'zh' ? '、' : ', '),
+                  })}
+                </strong>
+              </div>
+            )}
+          </div>
+        )}
         {!simulator && (
           <div>
             {ownerChoices.length > 0 && <label>{t('octopusChooseSession')}
@@ -298,13 +388,12 @@ function TaskForm({
         <label>
           {t('localAgentsFactCategory')}
           <OctopusSelect
-            key={`cat:${resetEpoch}`}
             name="category"
             aria-label={t('localAgentsFactCategory')}
             disabled={busy}
-            defaultValue={defaultCategory}
+            value={selectedCategory}
             minMenuWidth={210}
-            onChange={clearFeedback}
+            onChange={next => { setCategory(next); clearFeedback(); }}
             options={categories.entries.map((c) => ({
               value: c.id,
               label: t('language') === 'zh' ? c.nameZh : c.nameEn,
@@ -362,7 +451,7 @@ function TaskForm({
             {pins}
             <label>
               {t('localAgentsFactModel')}
-              <input name="model" placeholder={t('octopusAuto')} />
+              <input name="model" value={model} onChange={e => setModel(e.currentTarget.value)} placeholder={t('octopusAuto')} />
             </label>
             <label>
               {t('octopusEffort')}
@@ -387,7 +476,7 @@ function TaskForm({
                 ]}
               />
             </label>
-            <label>
+            {agent === 'agy' && <label>
               {t('octopusApproval')}
               <OctopusSelect
                 key={`approval:${resetEpoch}`}
@@ -405,10 +494,10 @@ function TaskForm({
                   })),
                 ]}
               />
-            </label>
+            </label>}
           </details>
         )}
-        <button className="oct-primary" disabled={busy || !categories.entries.length}>
+        <button className="oct-primary" disabled={busy || unavailable || !categories.entries.length}>
           {busy ? '…' : t(simulator ? 'octopusSimulate' : 'octopusStart')}
         </button>
       </fieldset>
@@ -416,18 +505,18 @@ function TaskForm({
       {selection && (
         <section aria-live="polite">
           <strong>
-            {[selection.agentLabel, selection.accountId, selection.model, selection.effort]
+            {[selection.agentLabel, selection.accountId && accountName(selection.agent, selection.accountId), selection.model, selection.effort]
               .filter(Boolean)
               .join(' · ')}
           </strong>
-          <p>{executionLabel(selection.explanation.summary, t)}</p>
+          <p>{readable(selection.agent, executionLabel(selection.explanation.summary, t))}</p>
           <p>
             {executionLabel(selection.writeBoundary, t)} · {executionLabel(selection.approvalPolicy, t)}
           </p>
           {selection.explanation.excluded.length > 0 && (
             <ul>
               {selection.explanation.excluded.map((e, i) => (
-                <li key={i}>{[e.agent, e.accountId, e.reason, e.detail].filter(Boolean).join(' · ')}</li>
+                <li key={i}>{[e.agent, e.accountId && accountName(e.agent, e.accountId), e.reason, e.detail && readable(e.agent, e.detail)].filter(Boolean).join(' · ')}</li>
               ))}
             </ul>
           )}
@@ -452,7 +541,7 @@ function WorkbenchIcon({ name }: { name: 'search' | 'branch' | 'trash' | 'chevro
 function WorkbenchModal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDivElement>(null);
   const closeRef = React.useRef(close);
-  closeRef.current = close;
+  React.useLayoutEffect(() => { closeRef.current = close; }, [close]);
   React.useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const modal = ref.current;
@@ -483,7 +572,10 @@ function WorkbenchModal({ title, close, children }: { title: string; close: () =
 
 type DeleteTarget = { kind: 'run'; run: LocalAgentRunSnapshot } | { kind: 'group'; group: WorkbenchSessionGroup };
 
-export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit<Props, 'editor'> & { renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode; sessionsById?: WorkbenchSessions | undefined }) {
+export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftDirtySections, agyGuardRef }: Omit<Props, 'editor'> & {
+  renderEditor: (view: OctopusTab, simulator: React.ReactNode) => React.ReactNode;
+  sessionsById?: WorkbenchSessions | undefined;
+}) {
   const { activeTab, selectedRunId, sessionId } = React.useSyncExternalStore(workbenchNavigation.subscribe, workbenchNavigation.snapshot, workbenchNavigation.snapshot);
   const list = useLocalAgentRuns();
   const unread = useLocalAgentUnread();
@@ -626,9 +718,14 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
         <h1><OctopusIcon /> {t('octopusWorkbenchTitle')}</h1>
       </div>
       <nav className="oct-tabs" aria-label={t('octopusNavLabel')}>
-        {tabOrder.map(tab => <button key={tab} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => { setFullDiffOpen(false); openWorkbench(tab); }}>{t(tabs[tab])}</button>)}
+        {tabOrder.map(tab => <button key={tab} aria-current={activeTab === tab ? 'page' : undefined} onClick={() => {
+          if (tab === activeTab) setFullDiffOpen(false);
+          else openWorkbench(tab);
+        }}>{t(tabs[tab])}</button>)}
       </nav>
-      <button className="oct-back" onClick={backToChat}>{t('octopusBack')}</button>
+      <button className="oct-back" onClick={backToChat}>
+        {t('octopusBack')}
+      </button>
     </header>
     {activeTab === 'tasks' ? <div
       className="oct-tasks"
@@ -723,8 +820,16 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById }: Omit
       )}
     </div> : null}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel t={t} sessionsById={sessionsById}/></div></div>}
-    <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'worktrees'}><div className="oct-page-inner">{renderEditor(activeTab, <TaskForm simulator config={config} agents={adapters.agents ?? []} t={t} />)}{agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}><AgyAcpSettingsSection /></div>}</div></div>
-    {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm source={startSource!} sourceRun={list.runs.find(run => run.runId === startSource?.sourceRunId)} sessionsById={sessionsById} config={config} agents={adapters.agents ?? []} t={t} onStarted={closeNew}/></WorkbenchModal>}
+    <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'worktrees'}>
+      <div className="oct-page-inner">
+        {renderEditor(activeTab, <TaskForm simulator dirtySectionLabels={draftDirtySections}
+          config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} />)}
+        {agentsVisited && <div className="oct-agy-section" hidden={activeTab !== 'agents'}>
+          <AgyAcpSettingsSection locale={t('language') === 'en' ? 'en' : 'zh'} guardRef={agyGuardRef} />
+        </div>}
+      </div>
+    </div>
+    {newTaskOpen && <WorkbenchModal title={t('octopusNew')} close={closeNew}><div className="oct-modal-head"><h2>{t('octopusNew')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} onClick={closeNew}>×</button></div><TaskForm source={startSource!} sourceRun={list.runs.find(run => run.runId === startSource?.sourceRunId)} sessionsById={sessionsById} config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} onStarted={closeNew}/></WorkbenchModal>}
     {target && <WorkbenchModal title={t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')} close={closeDelete}>
       <div className="oct-modal-head"><h2>{t(target.kind === 'run' ? 'octopusDeleteConfirm' : 'octopusClearConfirm')}</h2><button type="button" className="oct-icon-button" aria-label={t('octopusClose')} disabled={deleting} onClick={closeDelete}>×</button></div>
       {target.kind === 'run' && targetRun ? <><p>{t('octopusDeleteDescription')}</p><p className="oct-delete-title"><strong>{targetRun.description}</strong><br/><span>{[targetRun.agentLabel, targetRun.model, targetRun.effort].filter(Boolean).join(' · ')}</span></p>{isLocalAgentRunLive(targetRun.phase) && <p className="oct-delete-warning">{t('octopusDeleteLive')}</p>}{targetRun.worktree?.status === 'active' && <><code className="oct-branch-pill"><WorkbenchIcon name="branch"/>{targetRun.worktree.branch}</code><label className="oct-discard-option"><input type="checkbox" checked={discardBranch === targetRun.worktree.branch} disabled={deleting} onChange={event => setDiscardBranch(event.currentTarget.checked ? targetRun.worktree!.branch : '')}/>{t('octopusDiscardWithDelete')}</label></>}</> : target.kind === 'group' && <p>{t('octopusClearDescription', { title: target.group.title, count: target.group.settledDeletableIds.length })}</p>}

@@ -2,9 +2,12 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile, type FileHandle } from 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
-import { exchange, type OpenCodeTurn } from './acp.ts';
+import { allowedOpenCodeModel, exchange, type OpenCodeTurn } from './acp.ts';
 import { projectWorkspace } from './workspace.ts';
-import { pinOpenCodeCli } from './pinned-cli.ts';
+import { pinOpenCodeCli, snapshotOpenCodeCli } from './pinned-cli.ts';
+import { deliverZenConfig, zenConfig, zenMount, zenTools, type ZenIdentity } from './zen.ts';
+import { stageZenDatabase } from './zen-database.ts';
+import { mcpPort } from './mcp.ts';
 import { providerTunnel, proxyPort, proxyUrl } from './provider-tunnel.ts';
 
 // Paths passed to bwrap must stay under non-replaceable ancestors after validation.
@@ -32,23 +35,34 @@ export interface SandboxSession extends OpenCodeTurn {
   workspace?: FileHandle;
   dataDir?: string;
   instructions?: string;
+  identity?: ZenIdentity;
 }
 
 export async function sandboxSession(input: SandboxSession) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('OpenCode requires Linux x86-64');
+  const { identity } = input;
+  if (identity && (input.prompt === undefined || !input.workspace || !input.dataDir || !allowedOpenCodeModel(input.model)))
+    throw new Error('OpenCode accounts require an explicit supported turn');
+  if (identity) zenTools(input.mcp);
   // Trust the system installation only. PATH can supply the explicitly opted-in agent,
   // never the confinement executable or networking helper.
   const bwrap = await trustedFile('/usr/bin/bwrap');
   const tempRoot = await realpath(tmpdir());
   await assertTrustedDirectory(tempRoot, process.getuid!());
   const temp = await mkdtemp(join(tempRoot, 'octo-oc-'));
+  let closeMcp: (() => Promise<void>) | undefined;
   let closeTunnel: (() => Promise<void>) | undefined;
+  let database: Awaited<ReturnType<typeof stageZenDatabase>> | undefined;
   try {
     const workspace = join(temp, 'workspace');
     const config = join(temp, 'rules');
     await mkdir(workspace);
     await mkdir(config);
-    const data = input.dataDir ?? join(temp, 'data');
+    if (identity) {
+      database = await stageZenDatabase(input.dataDir!, input.thread !== undefined);
+      await writeFile(join(config, 'opencode.json'), '', { mode: 0o400, flag: 'wx' });
+    }
+    const data = database?.data ?? input.dataDir ?? join(temp, 'data');
     if (!input.dataDir) await mkdir(data);
     await writeFile(join(config, 'AGENTS.md'), [
       'The workspace is a read-only source snapshot at /workspace. Report missing files and inspection limits.',
@@ -61,9 +75,13 @@ export async function sandboxSession(input: SandboxSession) {
     const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
       '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
       '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home/agent', '--perms', '0700', '--dir', '/tmp/runtime',
-      '--ro-bind', '/proc/self/fd/3', '/bin/opencode', '--ro-bind', config, '/rules', '--bind', data, '/data',
+      // Copy the verified, unlinked snapshot into the private root before its
+      // read-only remount. A bind-data executable may be unlaunchable (ENOENT).
+      ...(identity ? ['--perms', '0500', '--file', '3'] : ['--ro-bind', '/proc/self/fd/3']),
+      '/bin/opencode', '--ro-bind', config, '/rules', '--bind', data, '/data',
       '--ro-bind', workspace, '/workspace', '--ro-bind', join(temp, 'hosts'), '/etc/hosts',
       '--ro-bind', join(temp, 'passwd'), '/etc/passwd'];
+    if (identity) args.push(...zenMount);
     const env = {
       HOME: '/home/agent', PATH: '/bin', SHELL: '/bin/sh', TMPDIR: '/tmp', XDG_RUNTIME_DIR: '/tmp/runtime', OPENCODE_DB: '/data/opencode.db',
       OPENCODE_CONFIG_DIR: '/rules', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1',
@@ -82,26 +100,58 @@ export async function sandboxSession(input: SandboxSession) {
         '--setenv', 'HTTPS_PROXY', proxyUrl, '--setenv', 'https_proxy', proxyUrl,
         '--setenv', 'NO_PROXY', 'localhost,127.0.0.1,::1', '--setenv', 'no_proxy', 'localhost,127.0.0.1,::1');
     }
+    if (input.mcp) {
+      closeMcp = await input.mcp.openSocket(temp, input.signal);
+      args.push('--ro-bind', join(temp, 'mcp.sock'), '/mcp.sock');
+      if (!identity) args.push('--setenv', 'OPENCODE_CONFIG_CONTENT',
+        JSON.stringify({ permissions: [
+          { action: '*', resource: '*', effect: 'deny' },
+          ...input.mcp.toolNames.map(name => ({ action: input.mcp!.serverName + '_' + name, resource: '*', effect: 'allow' })),
+        ] }));
+    }
     for (const lib of libs) args.push('--ro-bind', await trustedFile(libdir + lib), libdir + lib);
     const loader = '/lib64/ld-linux-x86-64.so.2';
     args.push('--ro-bind', await trustedFile(loader), loader,
       '--ro-bind', await trustedFile('/usr/bin/dash'), '/bin/sh',
       '--ro-bind', await trustedFile('/etc/ssl/certs/ca-certificates.crt'), '/etc/ssl/certs/ca-certificates.crt',
       '--chdir', '/workspace', '--remount-ro', '/', '--');
+    const mcpListener = input.mcp
+      ? `socat TCP4-LISTEN:${mcpPort},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/mcp.sock </dev/null >&2 & ` +
+        `socat -u STDIN TCP4:127.0.0.1:${mcpPort},retry=20,interval=0.05 </dev/null || exit 1; `
+      : '';
     if (input.prompt !== undefined) args.push('/bin/sh', '-c',
-      `exec 3<&-; socat TCP4-LISTEN:${proxyPort},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/provider.sock </dev/null >&2 & ` +
+      `exec 3<&-${identity ? ' 4<&-' : ''}; ${mcpListener}socat TCP4-LISTEN:${proxyPort},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/provider.sock </dev/null >&2 & ` +
       `socat -u STDIN TCP4:127.0.0.1:${proxyPort},retry=20,interval=0.05 </dev/null && exec /bin/opencode acp`);
-    else args.push('/bin/sh', '-c', 'exec 3<&-; socat -V >/dev/null && exec /bin/opencode acp');
+    else args.push('/bin/sh', '-c', `exec 3<&-; ${mcpListener}socat -V >/dev/null && exec /bin/opencode acp`);
     input.signal.throwIfAborted();
-    const cli = await pinOpenCodeCli(input.command);
+    const cli = identity
+      ? await snapshotOpenCodeCli(input.command, identity.digest, identity.binding, temp, input.signal)
+      : await pinOpenCodeCli(input.command);
     try {
-      const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, { useDelegation: false, pinnedFile: cli.fd });
+      const secret = await identity?.readKey();
+      const settings = identity ? zenConfig(input.model!, secret!, input.mcp) : undefined;
+      input.signal.throwIfAborted();
+      const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, {
+        useDelegation: false, pinnedFile: cli.fd, dataPipe: !!identity,
+      });
       const closed = new Promise<void>(r => child.once('close', () => r()));
-      try { return await exchange(child, input.signal, input); }
-      finally { stop(); await closed; }
+      let result;
+      try {
+        const [reply] = await Promise.all([exchange(child, input.signal, input, secret),
+          settings && deliverZenConfig(child, settings)]);
+        result = reply;
+      } finally { stop(); await closed; }
+      if (database) await database.commit(secret!, input.signal);
+      return result;
     } finally { await cli.close(); }
   } finally {
-    try { await closeTunnel?.(); }
-    finally { await rm(temp, { recursive: true, force: true }); }
+    try { await closeMcp?.(); }
+    finally {
+      try { await closeTunnel?.(); }
+      finally {
+        try { await database?.close(); }
+        finally { await rm(temp, { recursive: true, force: true }); }
+      }
+    }
   }
 }

@@ -58,6 +58,10 @@ export interface LocalAgentHostCapabilitiesConfig {
   allowWhitelistInReadOnly: boolean;
 }
 
+export type BridgeHostCapabilitiesPolicy = Omit<LocalAgentHostCapabilitiesConfig, 'allowedTools'> & {
+  allowedTools: readonly string[];
+};
+
 export function createDefaultHostCapabilitiesConfig(): LocalAgentHostCapabilitiesConfig {
   return { enabled: true, mnemonReadOnly: true, skills: true, readOnlyHelpers: true, allowedTools: [], allowWhitelistInReadOnly: true };
 }
@@ -211,9 +215,9 @@ export function classifyShareableHostTool(
 }
 
 export function resolvePermittedBridgeToolNames(
-  availableNames: Iterable<string>, config: LocalAgentHostCapabilitiesConfig | undefined, readOnlyRun: boolean,
+  availableNames: Iterable<string>, config: BridgeHostCapabilitiesPolicy | undefined, readOnlyRun: boolean,
 ): Set<string> {
-  const effective = effectiveHostCapabilitiesConfig(config);
+  const effective = config ?? createDefaultHostCapabilitiesConfig();
   const result = new Set<string>();
   if (!effective.enabled) return result;
   const allowed = new Set(!readOnlyRun || effective.allowWhitelistInReadOnly ? effective.allowedTools : []);

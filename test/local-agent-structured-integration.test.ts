@@ -171,7 +171,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     const routing = createDefaultRoutingConfig();
     routing.localAgents = {...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write'};
     const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter], probeFn:async id => ({
-      id, label:id === 'codex' ? 'Codex CLI' : 'AGY', enabled:true, available:true, signedIn:true, probedAt:1,
+      id, label:id === 'codex' ? 'Codex CLI' : 'AGY', command:id, enabled:true, available:true, signedIn:true, probedAt:1,
       models:[{id:'ready',label:'Ready',efforts:[]}],
     })});
     const tools = new LocalAgentTools(ctx, {config:() => routing, root:() => true}, {discovery});

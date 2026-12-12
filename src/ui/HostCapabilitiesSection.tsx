@@ -7,13 +7,21 @@ import {
   isPresetHostTool,
   isUnshareableHostTool,
   MAX_ALLOWED_HOST_TOOLS,
+  MNEMON_READ_ONLY_TOOLS,
   type HostToolCatalogItem,
   type HostToolLocalizedText,
   type HostToolPresetGroup,
   type LocalAgentHostCapabilitiesConfig,
 } from '../core/host-tool-policy.ts';
 import { fetchHostTools } from './host-tools-client.ts';
+import { acknowledgeFocusRequest, hasWorkbench, isPendingFocusRequest, workbenchNavigation } from './octopus-navigation.ts';
 import type { Translate } from './settings-copy.ts';
+import {
+  formatAgentSharedToolsBadge,
+  formatAgentSharedToolsDetail,
+  sharedToolsBadgeClass,
+  type AgentSharedToolsView,
+} from './shared-tools-status.ts';
 
 interface Props {
   config: LocalAgentHostCapabilitiesConfig | undefined;
@@ -22,12 +30,26 @@ interface Props {
   t: Translate;
   locale?: 'en' | 'zh';
   initialCatalog?: readonly HostToolCatalogItem[];
+  agents?: readonly AgentSharedToolsView[];
+  focusToken?: number;
+  hasUnsavedChanges?: boolean;
+  /** Listen to global workbenchNavigation shared-tools focus requests (set false for inline settings when workbench exists). */
+  listenGlobalFocus?: boolean;
 }
 
 const PRESET_CARDS = [
   { key: 'skills', titleKey: 'hostSkills', descKey: 'hostSkillsDesc' },
   { key: 'readOnlyHelpers', titleKey: 'hostReadOnlyHelpers', descKey: 'hostReadOnlyHelpersDesc' },
 ] as const;
+
+export function sharedToolsSummary(cfg: LocalAgentHostCapabilitiesConfig, t: Translate, extra = cfg.allowedTools.length) {
+  const presets = PRESET_CARDS.filter(({ key }) => cfg[key]).length;
+  return {
+    text: !cfg.enabled ? t('hostCapabilitiesStatusOff') : extra
+      ? t('hostCapabilitiesStatusPresetsAndExtra', { presets, extra }) : t('hostCapabilitiesStatusPresets', { presets }),
+    className: cfg.enabled && (presets || extra) ? 'dtr-pill dtr-pill-brand' : 'dtr-pill dtr-pill-muted',
+  };
+}
 
 interface LiveBucket {
   packageName?: string;
@@ -46,16 +68,87 @@ interface DisplayGroup {
   rows: Array<Pick<HostToolCatalogItem, 'name' | 'description'>>;
 }
 
-export function HostCapabilitiesSection({ config, onChange, disabled, t, locale, initialCatalog }: Props): React.ReactNode {
+export function HostCapabilitiesSection({
+  config,
+  onChange,
+  disabled,
+  t,
+  locale,
+  initialCatalog,
+  agents,
+  focusToken,
+  hasUnsavedChanges = false,
+  listenGlobalFocus = true,
+}: Props): React.ReactNode {
   const cfg = effectiveHostCapabilitiesConfig(config);
   const activeLocale: 'en' | 'zh' = locale ?? (t('language') === 'en' ? 'en' : 'zh');
   const titleId = React.useId();
+  const sectionRef = React.useRef<HTMLElement>(null);
+  const headingRef = React.useRef<HTMLHeadingElement>(null);
+  const lastFocusTokenRef = React.useRef(focusToken ?? 0);
+  const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [highlighted, setHighlighted] = React.useState(false);
+  const navState = React.useSyncExternalStore(
+    workbenchNavigation.subscribe,
+    workbenchNavigation.snapshot,
+    workbenchNavigation.snapshot,
+  );
   const [catalog, setCatalog] = React.useState<HostToolCatalogItem[]>(() => (initialCatalog ? [...initialCatalog] : []));
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(!initialCatalog);
   const [revision, setRevision] = React.useState(0);
   const [query, setQuery] = React.useState('');
   const [expandedMap, setExpandedMap] = React.useState<Record<string, boolean>>({});
+
+  const focusSection = React.useCallback(() => {
+    const sectionEl = sectionRef.current;
+    if (!sectionEl || sectionEl.closest('[hidden]')) return false;
+    const reducedMotion = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    sectionEl.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+    headingRef.current?.focus?.({ preventScroll: true });
+    setHighlighted(true);
+    if (highlightTimerRef.current !== undefined) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = undefined;
+      setHighlighted(false);
+    }, 1600);
+    return true;
+  }, []);
+
+  React.useEffect(() => () => {
+    if (highlightTimerRef.current !== undefined) clearTimeout(highlightTimerRef.current);
+  }, []);
+
+  React.useEffect(() => {
+    if (!focusToken || focusToken === lastFocusTokenRef.current) return;
+    lastFocusTokenRef.current = focusToken;
+    focusSection();
+  }, [focusToken, focusSection]);
+
+  React.useEffect(() => {
+    if (!listenGlobalFocus && hasWorkbench()) return;
+    const req = navState.focusRequest;
+    if (!isPendingFocusRequest(req, 'shared-tools')) return;
+    if (focusSection()) {
+      acknowledgeFocusRequest(req.seq);
+      return;
+    }
+    if (typeof requestAnimationFrame !== 'function') return;
+    let rafId = 0;
+    let attempts = 0;
+    const retry = () => {
+      if (!isPendingFocusRequest(req, 'shared-tools')) return;
+      if (focusSection()) {
+        acknowledgeFocusRequest(req.seq);
+        return;
+      }
+      if (++attempts < 8) rafId = requestAnimationFrame(retry);
+    };
+    rafId = requestAnimationFrame(retry);
+    return () => cancelAnimationFrame(rafId);
+  }, [listenGlobalFocus, navState.activeTab, navState.focusRequest, focusSection]);
 
   React.useEffect(() => {
     if (initialCatalog && revision === 0) return;
@@ -237,7 +330,40 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
     }
   }
 
-  const changeSelection = (names: string[], checked: boolean) => {
+  const mnemonPerToolLocked = cfg.mnemonReadOnly && !cfg.allowWhitelistInReadOnly;
+
+  const isRecommendedMnemonTool = (name: string): boolean => liveRecommended.has(name) || isMnemonReadOnlyTool(name);
+
+  const changeSelection = (names: string[], checked: boolean, options: { wholeMnemonGroup?: boolean } = {}) => {
+    const touchesMnemon = cfg.mnemonReadOnly && !checked && names.some(isRecommendedMnemonTool);
+
+    if (touchesMnemon) {
+      if (options.wholeMnemonGroup) {
+        // Explicit whole-group removal turns off mnemonReadOnly cleanly without migrating anything into allowedTools.
+        const nextAllowed = new Set(explicitSelected);
+        for (const name of names) nextAllowed.delete(name);
+        for (const name of MNEMON_READ_ONLY_TOOLS) nextAllowed.delete(name);
+        for (const name of liveRecommended) nextAllowed.delete(name);
+        onChange({ ...cfg, mnemonReadOnly: false, allowedTools: [...nextAllowed].sort() });
+        return;
+      }
+
+      // While allowWhitelistInReadOnly is false, converting mnemonReadOnly -> allowedTools would silently
+      // drop the remaining default Mnemon tools from read-only delegations. Refuse lossy partial edits.
+      if (!cfg.allowWhitelistInReadOnly) {
+        return;
+      }
+
+      // When allowWhitelistInReadOnly is true, materialize ALL default Mnemon read-only tools (including
+      // currently unloaded defaults) minus explicitly unchecked items so unloaded defaults are preserved.
+      const nextEffective = new Set(effectiveSelected);
+      for (const name of MNEMON_READ_ONLY_TOOLS) nextEffective.add(name);
+      for (const name of names) nextEffective.delete(name);
+      if (nextEffective.size > MAX_ALLOWED_HOST_TOOLS) return;
+      onChange({ ...cfg, mnemonReadOnly: false, allowedTools: [...nextEffective].sort() });
+      return;
+    }
+
     const nextEffective = new Set(effectiveSelected);
     for (const name of names) {
       if (checked) nextEffective.add(name);
@@ -245,18 +371,14 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
     }
     if (nextEffective.size > MAX_ALLOWED_HOST_TOOLS) return;
 
-    const touchesMnemon = cfg.mnemonReadOnly
-      && names.some(name => liveRecommended.has(name) || isMnemonReadOnlyTool(name));
-    if (touchesMnemon) {
-      onChange({ ...cfg, mnemonReadOnly: false, allowedTools: [...nextEffective].sort() });
-      return;
-    }
-
     if (cfg.mnemonReadOnly) {
       const nextExplicit = new Set(explicitSelected);
       for (const name of names) {
-        if (checked) nextExplicit.add(name);
-        else nextExplicit.delete(name);
+        if (checked) {
+          if (!isRecommendedMnemonTool(name)) nextExplicit.add(name);
+        } else {
+          nextExplicit.delete(name);
+        }
       }
       if (nextExplicit.size <= MAX_ALLOWED_HOST_TOOLS) {
         onChange({ ...cfg, allowedTools: [...nextExplicit].sort() });
@@ -289,22 +411,23 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
     });
   };
 
-  const enabledPresetCount = PRESET_CARDS.filter(({ key }) => cfg[key]).length;
-  const headerStatusText = !cfg.enabled
-    ? t('hostCapabilitiesStatusOff')
-    : effectiveSelected.size > 0
-      ? t('hostCapabilitiesStatusPresetsAndExtra', { presets: enabledPresetCount, extra: effectiveSelected.size })
-      : t('hostCapabilitiesStatusPresets', { presets: enabledPresetCount });
-  const headerStatusClass = !cfg.enabled || (enabledPresetCount === 0 && effectiveSelected.size === 0)
-    ? 'dtr-pill dtr-pill-muted'
-    : 'dtr-pill dtr-pill-brand';
+  const { text: headerStatusText, className: headerStatusClass } = sharedToolsSummary(cfg, t, effectiveSelected.size);
 
-  return <section className="dtr-section dtr-card dtr-host-card" aria-labelledby={titleId}>
+  return <section
+    ref={sectionRef}
+    data-octopus-section="shared-tools"
+    data-highlighted={highlighted ? 'true' : undefined}
+    className="dtr-section dtr-host-card"
+    aria-labelledby={titleId}
+  >
     <div className="dtr-host-header">
       <div className="dtr-host-header-copy">
         <div className="dtr-inline">
-          <h3 id={titleId}>{t('hostCapabilitiesTitle')}</h3>
+          <h3 id={titleId} ref={headingRef} tabIndex={-1} className="dtr-host-heading">{t('hostCapabilitiesTitle')}</h3>
           <span className={headerStatusClass} role="status">{headerStatusText}</span>
+          {hasUnsavedChanges && (
+            <span className="dtr-pill dtr-pill-warn" role="status">{t('hostCapabilitiesDraftBadge')}</span>
+          )}
         </div>
         <p className="dtr-muted">{t('hostCapabilitiesSubtitle')}</p>
       </div>
@@ -318,6 +441,32 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
         onClick={() => onChange({ ...cfg, enabled: !cfg.enabled })}
       />
     </div>
+
+    {agents && agents.length > 0 && (
+      <div className="dtr-host-agents" role="region" aria-label={t('hostCapabilitiesAgentsHeading')}>
+        <div className="dtr-host-sublabel">{t('hostCapabilitiesAgentsHeading')}</div>
+        <ul className="dtr-host-agents-list">
+          {agents.map(agent => (
+            <li
+              key={agent.id}
+              className="dtr-host-agent-row"
+              data-agent-id={agent.id}
+              data-shared-state={agent.state}
+            >
+              <span className="dtr-host-agent-head">
+                <strong>{agent.label}</strong>
+                <span className={sharedToolsBadgeClass(agent)}>{formatAgentSharedToolsBadge(agent, t)}</span>
+                {agent.hasDraftChange && (
+                  <span className="dtr-pill dtr-pill-warn">{t('hostCapabilitiesDraftBadge')}</span>
+                )}
+              </span>
+              <span className="dtr-host-agent-detail">{formatAgentSharedToolsDetail(agent, t)}</span>
+            </li>
+          ))}
+        </ul>
+        <p className="dtr-host-agents-note">{t('hostCapabilitiesAgentsNote')}</p>
+      </div>
+    )}
 
     <fieldset disabled={disabled || !cfg.enabled} className="dtr-host-settings">
       <div className="dtr-host-subblock">
@@ -372,6 +521,7 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
         </div>
 
         <p className="dtr-muted">{t('hostWhitelistSubtitle')}</p>
+        <p className="dtr-muted">{t('hostCapabilitiesGroupControlNote')}</p>
 
         <label className="dtr-host-readonly-toggle">
           <input
@@ -422,6 +572,12 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
               const unselectedInGroup = totalInGroup - selectedInGroup;
               const exceedsLimit = effectiveSelected.size + unselectedInGroup > MAX_ALLOWED_HOST_TOOLS;
               const expanded = isGroupExpanded(group.id);
+              const groupHasLockedMnemon = mnemonPerToolLocked && names.some(isRecommendedMnemonTool);
+              // Only an explicit, unfiltered group action can switch off the legacy default
+              // set. A single visible/matching item is not the whole set (others may be unloaded).
+              const wholeMnemonGroup = group.id !== 'saved_unloaded' && !needle && cfg.mnemonReadOnly
+                && liveRecommended.size > 0 && [...liveRecommended].every(name => names.includes(name));
+              const partialLockedRemove = groupHasLockedMnemon && !wholeMnemonGroup;
 
               return <div
                 key={group.id}
@@ -471,7 +627,9 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
                       <button
                         type="button"
                         className="dtr-host-group-btn"
-                        onClick={() => changeSelection(names, false)}
+                        disabled={partialLockedRemove}
+                        title={partialLockedRemove ? t('hostMnemonReadOnlyLockTooltip') : undefined}
+                        onClick={() => changeSelection(names, false, { wholeMnemonGroup })}
                       >
                         {t(needle ? 'hostToolsClearMatches' : 'hostGroupRemoveAll')}
                       </button>
@@ -487,15 +645,26 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
                   </div>
                 </div>
 
+                {groupHasLockedMnemon && (
+                  <p className="dtr-host-group-notice dtr-warning" role="note">
+                    {t('hostMnemonReadOnlyLockNotice')}
+                  </p>
+                )}
+
                 {expanded && (
                   <div className="dtr-host-group-tools">
-                    {group.rows.map(({ name, description }) => (
-                      <label key={name} className={'dtr-host-tool' + (group.id === 'saved_unloaded' ? ' dtr-muted' : '')}>
+                    {group.rows.map(({ name, description }) => {
+                      const lockedItem = mnemonPerToolLocked && isRecommendedMnemonTool(name);
+                      return <label
+                        key={name}
+                        className={'dtr-host-tool' + (group.id === 'saved_unloaded' || lockedItem ? ' dtr-muted' : '')}
+                        title={lockedItem ? t('hostMnemonReadOnlyLockTooltip') : undefined}
+                      >
                         <input
                           type="checkbox"
                           checked={effectiveSelected.has(name)}
                           aria-label={name}
-                          disabled={!effectiveSelected.has(name) && effectiveSelected.size >= MAX_ALLOWED_HOST_TOOLS}
+                          disabled={lockedItem || (!effectiveSelected.has(name) && effectiveSelected.size >= MAX_ALLOWED_HOST_TOOLS)}
                           onChange={e => changeSelection([name], e.currentTarget.checked)}
                         />
                         <span className="dtr-host-tool-copy">
@@ -504,8 +673,8 @@ export function HostCapabilitiesSection({ config, onChange, disabled, t, locale,
                             <span className="dtr-muted dtr-host-description" title={description}>{description}</span>
                           )}
                         </span>
-                      </label>
-                    ))}
+                      </label>;
+                    })}
                   </div>
                 )}
               </div>;

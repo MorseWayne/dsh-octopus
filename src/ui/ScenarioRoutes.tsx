@@ -1,12 +1,13 @@
 import { BenchmarkBoard, useBenchmarks } from './BenchmarkBoard.tsx';
 import * as React from 'react';
 import { BUILTIN_LIST } from '../core/categories.ts';
-import { effectiveLocalAgentsConfig, availableModelEfforts, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, availableModelEfforts, localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
 import type { ModelCatalog } from '../core/recommendations.ts';
 import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { localStatusView } from './local-agent-status.ts';
+import { displayAccount, namedOptions } from './account-options.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
-import type { RoutingDraft, RoutingEditor } from './routing-editor.ts';
+import type { RoutingDraft, RoutingEditor, ScenarioReplacePreview } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 
 export function editScenarioRule(rule:ScenarioRouteRule, key:keyof ScenarioRouteRule, value:string,
@@ -21,25 +22,37 @@ export function editScenarioRule(rule:ScenarioRouteRule, key:keyof ScenarioRoute
   return next;
 }
 
-export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, savedAgents, children }: {
+export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, savedAgents, children, catalogBusy, sourcesCurrent, headingId }: {
+  headingId?: string;
+  catalogBusy: boolean; sourcesCurrent(): boolean;
   t: Translate; draft: RoutingDraft; editor: RoutingEditor; catalog: ModelCatalog | undefined;
   grants: readonly {provider:string; model:string}[]; disabled: boolean; savedAgents: LocalAgentsConfig | undefined; children: React.ReactNode;
 }) {
   const locale = t('language') === 'zh' ? 'zh' : 'en';
   const status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
-  const {agents, busy, error} = React.useSyncExternalStore(status.subscribe,status.snapshot,status.snapshot);
+  const discovery = React.useSyncExternalStore(status.subscribe,status.snapshot,status.snapshot);
+  const { busy, error } = discovery;
   React.useEffect(() => { void status.load(false); }, [status]);
-  const local = (agents ?? []).filter(s => draft.localAgents?.agents[s.id]?.enabled !== false);
+  const config = effectiveLocalAgentsConfig(draft.localAgents);
+  function inputs(snapshot: typeof discovery) {
+    const available = (snapshot.error ? [] : snapshot.agents ?? []).filter(s => localAgentEnabled(config, s.id, s.manifest));
+    const failure = snapshot.error || (!snapshot.agents ? (locale === 'zh' ? '等待本机探测' : 'Waiting for local discovery') : undefined);
+    return [available, authorized, config, rows, draft.effortProfile, draft.scenarioRoutes, failure] as const;
+  }
+  const benchmarks = useBenchmarks();
+  const rows = [...benchmarks.snapshot.terminal.rows, ...benchmarks.snapshot.frontier.rows];
+  const authorized = catalog && {
+    ...catalog,
+    failures: catalog.failures.filter(f => grants.some(p => p.provider === f.id)),
+    groups: catalog.groups.map(g => ({ ...g, models: g.models.filter(m => grants.some(p => p.provider === g.id && p.model === m.id)) })),
+  };
+  const conditions = inputs(discovery);
+  const local = conditions[0];
+  const recommendations = scenarioPreviews(...conditions);
   const endpoints: RouteEndpoint[] = local.flatMap(s => s.models.map(m => ({channel:'local' as const, agent:s.id, model:m.id})));
   for (const group of catalog?.groups ?? []) {
     for (const m of group.models) endpoints.push({channel:'dsh',provider:group.id,model:m.id});
   }
-  const benchmarks=useBenchmarks();
-  const config=effectiveLocalAgentsConfig(draft.localAgents);
-  const rows=[...benchmarks.snapshot.terminal.rows,...benchmarks.snapshot.frontier.rows];
-  const authorized=catalog && {...catalog,failures:catalog.failures.filter(f=>grants.some(p=>p.provider===f.id)),groups:catalog.groups.map(g=>({...g,models:g.models.filter(m=>grants.some(p=>p.provider===g.id && p.model===m.id))}))};
-  const recommendations=scenarioPreviews(local,authorized,config,rows,draft.effortProfile,draft.scenarioRoutes,
-    error || (!agents && (locale==='zh'?'等待本机探测':'Waiting for local discovery')) || undefined);
   function efforts(endpoint:RouteEndpoint | undefined) {
     if (!endpoint) return [];
     if (endpoint.channel==='dsh') return catalog?.groups.find(g=>g.id===endpoint.provider)?.models.find(m=>m.id===endpoint.model)?.reasoning?.efforts.map(e=>e.id) ?? [];
@@ -48,16 +61,96 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     return model && agentStatus ? availableModelEfforts(agentStatus,model,endpoint.accountId) ?? [] : [];
   }
   const routes = draft.scenarioRoutes ?? {};
-  const [fillNotice,setFillNotice] = React.useState(false);
+  const [fillNotice, setFillNotice] = React.useState<{ tone: 'info' | 'warn'; text: string } | null>(null);
+  const [replacePreview, setReplacePreview] = React.useState<ScenarioReplacePreview | null>(null);
+  const [actionBusy, setActionBusy] = React.useState(false);
+
+  const previewValid = replacePreview && editor.isScenarioReplacePreviewValid(replacePreview);
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  const previewButton = React.useRef<HTMLButtonElement>(null);
+  const previewRegion = React.useRef<HTMLElement>(null);
+  const active = React.useRef<AbortController | null>(null);
+  React.useLayoutEffect(() => {
+    const controller = new AbortController();
+    active.current = controller;
+    return () => controller.abort();
+  }, [status, benchmarks.snapshot, sourcesCurrent]);
+  React.useLayoutEffect(() => {
+    if (!replacePreview) return;
+    previewRegion.current?.focus();
+    return () => editor.cancelScenarioReplace(replacePreview);
+  }, [editor, replacePreview]);
+
+  function closePreview() {
+    setReplacePreview(null);
+    if (previewButton.current?.disabled) heading.current?.focus();
+    else previewButton.current?.focus();
+  }
+
+  const formatEndpointLabel = (e: RouteEndpoint | undefined, showAutoAccount = false, fallbackNone = false): string => {
+    if (!e) return t(fallbackNone ? 'routeNone' : 'octopusAuto');
+    if (e.channel === 'dsh') return 'DSH · ' + e.provider + ' / ' + e.model;
+    const executor = local.find(a => a.id === e.agent);
+    const agentName = executor?.label ?? e.agent;
+    const accountSuffix = e.accountId
+      ? ' · ' + displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
+      : (showAutoAccount ? ' · ' + t('scenarioPreviewAutoAccount') : '');
+    return agentName + ' / ' + e.model + accountSuffix;
+  };
+
   for (const rule of Object.values(routes)) {
     if (rule.primary) endpoints.push(rule.primary);
     if (rule.fallback) endpoints.push(rule.fallback);
   }
-  const options = [...new Map(endpoints.map(e => [JSON.stringify(e), {
-    value:JSON.stringify(e), label:(e.channel === 'dsh' ? 'DSH · ' + e.provider : e.agent === 'agy' ? 'AGY' : e.agent === 'codex' ? 'Codex' : e.agent)
-      + ' / ' + e.model + (e.channel === 'local' && e.accountId ? ' · ' + e.accountId : ''),
+  // Models are unique per executor. Account binding is a separate optional choice.
+  function modelOnly(e: RouteEndpoint): RouteEndpoint {
+    return e.channel === 'local' ? { channel: e.channel, agent: e.agent, model: e.model }
+      : { channel: e.channel, provider: e.provider, model: e.model };
+  }
+  const options = [...new Map(endpoints.map(modelOnly).map(e => [JSON.stringify(e), {
+    value: JSON.stringify(e), label: formatEndpointLabel(e),
   }])).values()];
-  function row(id: string, name: string, toggle?: React.ReactNode) {
+
+  const groupTitle = (id: string): string => SCENARIO_GROUPS.find(g => g.id === id)?.[locale] ?? id;
+  const actionDisabled = disabled || busy || actionBusy || catalogBusy || Boolean(benchmarks.busy);
+
+  async function suggest(mode: 'fill' | 'replace') {
+    const signal = active.current!.signal;
+    let snapshot = discovery;
+    const load = async () => {
+      await status.load(true);
+      snapshot = status.snapshot();
+      return recommendScenarioRoutes(...inputs(snapshot));
+    };
+    const current = () => !signal.aborted && sourcesCurrent() && status.snapshot() === snapshot;
+    setActionBusy(true);
+    setFillNotice(null);
+    setReplacePreview(null);
+    try {
+      if (mode === 'replace') {
+        const result = await editor.prepareScenarioReplace(load, efforts, current);
+        if (result.status === 'ready') setReplacePreview(result.preview);
+        else setFillNotice({
+          tone: result.status === 'stale' ? 'warn' : 'info',
+          text: t(result.status === 'stale' ? 'previewChanged' : result.status === 'unchanged' ? 'scenarioPreviewUnchanged' : 'scenarioEmpty'),
+        });
+        return;
+      }
+      const report = await editor.fillScenarioRoutesDetailed(load, efforts, current);
+      const groups = report.skippedIncompatibleIds.map(groupTitle).join(locale === 'zh' ? '、' : ', ');
+      const summary = report.filledIds.length ? t('scenarioFillSummary', { filled: report.filledIds.length }) : '';
+      const skipped = groups ? t('scenarioFillIncompatible', { groups }) : '';
+      setFillNotice({
+        tone: skipped || report.status === 'stale' ? 'warn' : 'info',
+        text: [summary, skipped].filter(Boolean).join(' ') ||
+          t(report.status === 'stale' ? 'previewChanged' : report.status === 'noEmpty' ? 'scenarioFillNoEmpty' : 'scenarioEmpty'),
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  function row(id: string, name: string, toggle?: React.ReactNode, badge?: React.ReactNode) {
     const rule = routes[id] ?? {};
     const supported = efforts(rule.primary ?? rule.fallback);
     const savedLock = rule.effort && rule.effort!=='auto' && !supported.includes(rule.effort);
@@ -65,13 +158,47 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
       editor.setScenarioRule(id,editScenarioRule(rule,key,value,efforts));
     }
     return <div className="dtr-scenario-row" key={id}>
-      <strong>{toggle}{name}</strong>
-      {(['primary','fallback'] as const).map(key => <div key={key} className="dtr-scenario-cell">
-        <span className="dtr-scenario-label">{t(key === 'primary' ? 'routePrimary' : 'routeFallback')}</span>
-        <OctopusSelect disabled={disabled}
-        aria-label={name + ' · ' + t(key === 'primary' ? 'routePrimary' : 'routeFallback')}
-        value={rule[key] ? JSON.stringify(rule[key]) : ''} onChange={v => edit(key,v)}
-        options={[{value:'',label:t(key === 'primary' ? 'octopusAuto' : 'routeNone')},...options]}/></div>)}
+      <strong>{toggle}{name}{badge}</strong>
+      {(['primary','fallback'] as const).map(key => {
+        const endpoint = rule[key];
+        const target = endpoint?.channel === 'local' ? endpoint : undefined;
+        const executor = target && local.find(a => a.id === target.agent);
+        const choices = executor && target ? namedOptions(executor, locale === 'zh', target.model) : [];
+        const binding = target?.accountId;
+        const stale = binding && !choices.some(c => c.value === binding);
+        const title = t(key === 'primary' ? 'routePrimary' : 'routeFallback');
+        const aria = name + ' · ' + title;
+        function pickModel(value: string) {
+          if (value && binding) {
+            const next = JSON.parse(value) as RouteEndpoint;
+            if (next.channel === 'local' && next.agent === target?.agent) value = JSON.stringify({ ...next, accountId: binding });
+          }
+          edit(key, value);
+        }
+        function pickAccount(accountId: string) {
+          if (target) edit(key, JSON.stringify({ ...modelOnly(target), ...(accountId && { accountId }) }));
+        }
+        return <div key={key} className="dtr-scenario-cell">
+          <span className="dtr-scenario-label">{title}</span>
+          <OctopusSelect disabled={disabled} aria-label={aria}
+            value={endpoint ? JSON.stringify(modelOnly(endpoint)) : ''} onChange={pickModel}
+            options={[{value:'',label:t(key === 'primary' ? 'octopusAuto' : 'routeNone')},...options]}/>
+          {!!choices.length && <OctopusSelect disabled={disabled || busy} size="sm"
+            aria-label={aria + ' · ' + t('octopusAccount')} aria-invalid={!!stale}
+            value={binding ?? ''} onChange={pickAccount} options={[
+              {value:'', label: target?.agent === 'opencode' ? (locale === 'zh' ? '默认免密' : 'Default without a key') : t('scenarioPreviewAutoAccount')},
+              ...(stale ? [{value:binding, label:displayAccount(binding, executor?.accounts,t('octopusAccount')),disabled:true}] : []),
+              ...choices,
+            ]}/>}
+          {stale && <span className="dtr-text-warn" role="status">
+            {locale === 'zh' ? '绑定账号当前不可用。' : 'Pinned account unavailable.'}
+            <button type="button" className="dtr-link" disabled={disabled} onClick={() => pickAccount('')}>
+              {locale === 'zh' ? '解除绑定' : 'Clear pin'}
+            </button>
+          </span>}
+          {binding && !stale && <small>{choices.find(c => c.value === binding)?.detail}</small>}
+        </div>;
+      })}
       <div className="dtr-scenario-cell"><span className="dtr-scenario-label">{t('routeEffort')}</span>
         {!supported.length && !savedLock && (rule.primary || rule.fallback)
           ? <span className="dtr-muted">{locale==='zh'?'使用模型默认强度':'Use model default'}</span>
@@ -81,33 +208,105 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     </div>;
   }
   return <section className="dtr-section">
-    <style>{'.dtr-scenario-row{display:grid;grid-template-columns:minmax(7em,1fr) repeat(2,minmax(0,1.6fr)) minmax(7em,.9fr);align-items:center;gap:.65rem;padding:.55rem 0;border-bottom:1px solid var(--dtr-border-soft)}.dtr-scenario-row>*{min-width:0}.dtr-scenario-cell{display:grid;gap:.25rem}.dtr-scenario-label{display:none}@media(max-width:640px){.dtr-scenario-row{grid-template-columns:1fr 1fr}.dtr-scenario-head{display:none}.dtr-scenario-label{display:block}}'}</style>
-    <div className="dtr-local-cards-head"><h3>{t('scenarioRouting')}</h3>
-      <button type="button" disabled={disabled || busy} onClick={async () => {
-        setFillNotice(false);
-        const result = await editor.fillScenarioRoutes(async () => {
-          await status.load(true);
-          const current = editor.getSnapshot().draft;
-          const localAgents = current?.localAgents;
-          const available = (status.snapshot().error ? [] : status.snapshot().agents ?? []).filter(s => localAgents?.agents[s.id]?.enabled !== false);
-          return recommendScenarioRoutes(available,authorized,effectiveLocalAgentsConfig(localAgents),rows,current?.effortProfile,current?.scenarioRoutes,status.snapshot().error);
-        },efforts);
-        setFillNotice(result === 'empty');
-      }}>{t('scenarioFill')}</button></div>
+    <div className="dtr-local-cards-head"><h3 id={headingId} ref={heading} tabIndex={-1}>{t('scenarioRouting')}</h3>
+      <div className="dtr-scenario-actions" aria-busy={actionBusy}>
+        <button type="button" disabled={actionDisabled} onClick={() => void suggest('fill')}>{t('scenarioFill')}</button>
+        <button type="button" ref={previewButton} disabled={actionDisabled} onClick={() => void suggest('replace')}>{t('scenarioPreviewReplace')}</button>
+      </div>
+    </div>
     <label className="dtr-field">{locale==='zh'?'未指定模型时':'When no model is specified'}
       <OctopusSelect aria-label={locale==='zh'?'未指定模型时':'When no model is specified'} disabled={disabled} value={config.priority} options={[
         {value:'local-first',label:t('localAgentsPriorityLocal')},{value:'dsh-first',label:t('localAgentsPriorityDsh')}]}
          onChange={value=>editor.edit({...draft,localAgents:{...config,priority:value==='local-first'?'local-first':'dsh-first'}})}/></label>
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时，使用该模型，而不是此通道偏好。':'A global fallback model is configured. It takes precedence over this channel preference when no more specific rule matches.'}</p>}
-    {fillNotice && <p role="status">{t('scenarioEmpty')}</p>}
+    {fillNotice && <p role="status" className={fillNotice.tone === 'warn' ? 'dtr-warning' : 'dtr-muted'}>{fillNotice.text}</p>}
     {error && <p role="status">{t('localAgentsProbeUnavailable',{error})}</p>}
+    {replacePreview && (
+      <section ref={previewRegion} tabIndex={-1} className="dtr-replace-preview" role="region" aria-label={t('scenarioPreviewTitle')}
+        onKeyDown={event => {
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePreview(); }
+        }}>
+        <div className="dtr-stack">
+          <strong>{t('scenarioPreviewTitle')}</strong>
+          <p className="dtr-muted">{t('scenarioPreviewHint')}</p>
+        </div>
+        {!previewValid && <p role="alert" className="dtr-warning">{t('previewChanged')}</p>}
+        <ul className="dtr-replace-list">
+          {replacePreview.items.map(({ groupId, before, after, effortCleared }) => (
+            <li key={groupId} className="dtr-replace-item">
+              <strong>{groupTitle(groupId)}</strong>
+              {(['primary', 'fallback'] as const).map(key => {
+                if (!before[key] && !after[key]) return null;
+                return <div key={key} className="dtr-replace-diff-line">
+                  <span>{t(key === 'primary' ? 'routePrimary' : 'routeFallback')}</span>
+                  <span>{formatEndpointLabel(before[key], true, key === 'fallback')}</span>
+                  <span>→</span>
+                  <strong>{formatEndpointLabel(after[key], true, key === 'fallback')}</strong>
+                </div>;
+              })}
+              {before.effort && <div className="dtr-replace-diff-line">
+                <span>{t('routeEffort')}</span>
+                <span className={effortCleared ? 'dtr-warning' : undefined}>
+                  {effortCleared ? t('scenarioPreviewEffortCleared', { before: effortCleared })
+                    : t('scenarioPreviewEffortKept', { effort: before.effort === 'auto' ? t('routeAuto') : before.effort })}
+                </span>
+              </div>}
+            </li>
+          ))}
+        </ul>
+        <div className="dtr-replace-actions">
+          <button type="button" onClick={closePreview}>{t('scenarioPreviewCancel')}</button>
+          <button
+            type="button"
+            className="dtr-primary"
+            disabled={disabled || !previewValid}
+            onClick={() => {
+              const count = replacePreview.items.length;
+              if (editor.applyScenarioReplace(replacePreview)) {
+                closePreview();
+                setFillNotice({ tone: 'info', text: t('scenarioPreviewApplied', { count }) });
+              }
+            }}
+          >
+            {t('scenarioPreviewApply')}
+          </button>
+        </div>
+      </section>
+    )}
     <div className="dtr-scenario-row dtr-scenario-head"><span/><strong>{t('routePrimary')}</strong><strong>{t('routeFallback')}</strong><strong>{t('routeEffort')}</strong></div>
-    {SCENARIO_GROUPS.map(g => row(g.id,g[locale]))}
-    <BenchmarkBoard locale={locale} source={benchmarks} local={error ? [] : local} recommendations={recommendations} disabled={disabled} effortProfile={draft.effortProfile} scenarioRoutes={draft.scenarioRoutes}/>
+    {SCENARIO_GROUPS.map(g => row(
+      g.id,
+      g[locale],
+      undefined,
+      g.id === 'code-review' && !draft.builtins['code-review'].enabled
+        ? <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>
+        : undefined,
+    ))}
+    <BenchmarkBoard collapsible locale={locale} source={benchmarks} local={local} recommendations={recommendations} disabled={disabled} effortProfile={draft.effortProfile} scenarioRoutes={draft.scenarioRoutes}/>
     <details className="dtr-advanced"><summary>{t('scenarioDetail')}</summary>
       {row('*',t('routeGlobal'))}
-      {BUILTIN_LIST.map(c => row(c.id,c[locale].name,<input type="checkbox" aria-label={c[locale].name} disabled={disabled}
-        checked={draft.builtins[c.id].enabled} onChange={e => editor.setBuiltinEnabled(c.id,e.target.checked)}/>))}
+      {BUILTIN_LIST.map(c => c.id === 'code-review'
+        ? (
+          <div className="dtr-scenario-toggle-only" key={c.id} data-category-toggle="code-review">
+            <label className="dtr-check">
+              <input
+                type="checkbox"
+                aria-label={c[locale].name}
+                disabled={disabled}
+                checked={draft.builtins[c.id].enabled}
+                onChange={e => editor.setBuiltinEnabled(c.id, e.currentTarget.checked)}
+              />
+              <strong>{c[locale].name}</strong>
+              {!draft.builtins[c.id].enabled && (
+                <span className="dtr-pill dtr-pill-muted">{t('codeReviewDisabledBadge')}</span>
+              )}
+            </label>
+            <span className="dtr-muted">{t('codeReviewGroupNote')}</span>
+          </div>
+        )
+        : row(c.id,c[locale].name,<input type="checkbox" aria-label={c[locale].name} disabled={disabled}
+            checked={draft.builtins[c.id].enabled} onChange={e => editor.setBuiltinEnabled(c.id,e.target.checked)}/>)
+      )}
       {draft.custom.map(c => row(c.id,c.name || c.id))}
       {children}
     </details>

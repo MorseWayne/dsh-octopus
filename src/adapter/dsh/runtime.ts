@@ -5,7 +5,13 @@ import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
 import { createOpenCodeAdapter } from '../agents/opencode-adapter.ts';
-import { createCodexAdapter } from '../agents/codex-adapter.ts';
+import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
+import { resolveLocalAgentCommand } from '../agents/cli.ts';
+import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
+import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
+import { createOpenCodeIdentities } from '../engines/opencode/identities.ts';
+import { installOpenCodeAccounts } from './opencode-account-route.ts';
+import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 /**
  * DSH host adapter: the ONLY place that wires routing onto DSH runtime services.
@@ -31,10 +37,11 @@ import { alpha4Coverage, type ReviewedCoverage } from './reviewed-coverage.ts';
 import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-agent-discovery.ts';
 import { installLocalAgentRunRoutes } from './local-agent-tracker.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
+import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
 import { buildLocalAgentsGuidance, effectiveLocalAgentWritePolicy, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
 import type { ModelEvidence } from '../../core/model-evidence.ts';
 import type { Target } from '../../core/routing-policy.ts';
-import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
+import { Config, installConfigValidation, readRoutingConfig, readRoutingSettings } from './config.ts';
 import { resolveActiveCategory, resolveActiveRegistry } from '../../core/active-registry.ts';
 import type { ActiveCategory, ActiveRegistry } from '../../core/active-registry.ts';
 import { DIAGNOSTICS, PROMPT_LIMIT, buildCategoryPrompt, outcomeState, standaloneBrief, validateDelegateArgs } from '../../core/delegation.ts';
@@ -50,6 +57,9 @@ export { Config } from './config.ts';
 
 export const name = 'octopus';
 export const inject = ['agents', 'agentTeams', 'subagents', 'tools', 'llm'];
+
+// Official anomalyco/opencode v2.5.1, linux-x64 ELF (not the release archive).
+const OPENCODE_ELF_SHA256 = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 
 const NATIVE_SUBAGENT_TOOL = 'subagent';
 const READ_WINDOW_GUIDANCE = 'When reading a file for context, omit `limit` by default; `read` returns up to 2000 lines. For larger files, read 250–500 lines or more per call instead of paging in 30–80-line slices. Use a smaller range for a known, specific target.';
@@ -117,6 +127,7 @@ export class TeamRouter {
   private stopped = false;
   private readonly reviewed: ReviewedDispatcher;
   readonly localAgents: LocalAgentTools;
+  readonly codexAccounts: CodexAccounts;
   private readonly ctx: Context;
   private readonly configuration: Config;
   constructor(ctx: Context, configuration: Config, dependencies?: AdapterOptions & {
@@ -149,11 +160,35 @@ export class TeamRouter {
       previewLocal: (req, signal) => this.localAgents.previewRoute(req, signal),
       checkTeamTask: (a, id, revision) => { this.caller(a, true); return this.tasks.check(a, id, revision).revision; },
     },effectiveCoverage);
+    this.codexAccounts = new CodexAccounts(stateDir, () => {
+      const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.codex;
+      return resolveLocalAgentCommand('codex', entry.command).command;
+    }, () => this.localAgents.discovery.invalidate(), undefined, {
+      checkWorkspace: () => this.checkCodexLogin(join(stateDir, 'codex-accounts')),
+      canIsolate: async signal => !this.agyEngine.active || !this.agyEngine.getConfig().enabled ||
+        this.agyEngine.pool.canIsolateCodexAccounts(signal),
+    });
+    const owner = Symbol('OpenCode account settings');
+    const identities = createOpenCodeIdentities<symbol>(ctx, {
+      trustedCliSha256: OPENCODE_ELF_SHA256,
+      isUser: caller => caller === owner && !this.stopped,
+      currentProbe: () => {
+        if (this.stopped) return;
+        const local = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents);
+        const entry = local.agents.opencode;
+        if (!entry?.enabled) return;
+        const status = this.localAgents.discovery.freshProbe(local, 'opencode');
+        if (status?.command && status.command === resolveLocalAgentCommand('opencode', entry.command).command) return status;
+      },
+    });
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
-      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([createCodexAdapter(), createEmbeddedAgyAdapter(this.agyEngine), createOpenCodeAdapter(stateDir)]),
+      adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
+        createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
+        createOpenCodeAdapter(stateDir, undefined, identities?.turns, identities?.routingAccounts),
+      ]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
       policy: configuration.localAgentExecution,
@@ -161,7 +196,39 @@ export class TeamRouter {
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
+    if (identities) installOpenCodeAccounts(ctx, {
+      manage: action => identities.manage(owner, action),
+      busy: identities.busy,
+      changed: () => this.localAgents.discovery.invalidate(),
+    });
   }
+
+  private checkCodexLogin(store: string) {
+    const wd = this.ctx.get('workingDirectory');
+    const roots = new Set<string>();
+    const add = (root?: string) => { if (root) roots.add(resolve(root)); };
+    add(wd?.defaultDirectory ?? process.cwd());
+    for (const agent of this.ctx.agents.list()) {
+      if (wd?.environment?.(agent.session)) continue;
+      add(wd?.get?.(agent.session));
+      add(agent.session.header.cwd);
+      add((agent.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: agent.session })?.workspaceRoot);
+    }
+    for (const run of this.localAgents.tracker.list()) {
+      add(run.cwd);
+      add(run.worktree?.repoRoot);
+      add(run.worktree?.path);
+      if (isLocalAgentRunLive(run.phase)) run.readPaths?.forEach(add);
+    }
+    if (this.agyEngine.active) {
+      add(this.agyEngine.getConfig().workspaceRoot);
+      if (this.agyEngine.pool.hasUnmaskedClients) throw new CodexLoginBlocked('account_isolation_busy');
+    }
+    for (const root of roots) {
+      if (isWithinRoots([store], root) || isWithinRoots([root], store)) throw new CodexLoginBlocked('unsafe_account_location');
+    }
+  }
+
   private caller(agent: Agent | undefined, leadOnly = false) {
     if (this.stopped || agent === undefined) throw new PreparationRefused('A live native Agent Teams caller is required');
     const membership = this.teams.tryMembership(agent);
@@ -409,11 +476,11 @@ export class TeamRouter {
       return invalid ? {authorizationUnavailable:true, invalidSettings:true} : {authorizationUnavailable:true};
     }
   }
-  private guidanceState(agent: Agent) {
-    let config: ReturnType<typeof readRoutingConfig>;
-    try { config = readRoutingConfig(this.configuration); }
+  private guidanceState() {
+    let settings: ReturnType<typeof readRoutingSettings>;
+    try { settings = readRoutingSettings(this.configuration); }
     catch { return undefined; }
-    if (config.behavior.guidance) return { config, authorization: this.sessionAuthorization() };
+    if (settings.config.behavior.guidance) return { ...settings, authorization: this.sessionAuthorization() };
     return undefined;
   }
   private localPromptContext(config: ReturnType<typeof readRoutingConfig>): LocalAgentsPromptContext | undefined {
@@ -428,30 +495,29 @@ export class TeamRouter {
   }
   private renderPromptGuidance(agent: Agent | undefined, modelSelection: Readonly<ModelSelection> | undefined): string {
     if (this.stopped || agent === undefined || this.ctx.agents.get(agent.id) !== agent) return '';
-    const current = readRoutingConfig(this.configuration);
+    const { config: current, smartGuidance } = readRoutingSettings(this.configuration);
     const localAgents = this.localPromptContext(current);
     const forTeamTask = (base: string, tool: string) => {
       if (!base || !current.behavior.guidance || !this.ownedTeamTools.has(agent) || !this.reviewed.liveAgentTool(agent, tool)) return base;
       return `${base}\nExisting Team task: pass taskId to ${tool} to reuse its brief. Omit prompt unless adding requirements. octopus_status shows its owner. Separate write scopes; verify the deliverable.`;
     };
-    if ((current.smart || current.scenarioRoutes || this.configuration.routing.get() === undefined) && this.isLiveRoot(agent)) {
+    if (smartGuidance && this.isLiveRoot(agent)) {
       if (typeof this.ctx.tools.guard !== 'function') return 'Managed model selection is unavailable on this host; do not substitute a fixed-model delegation.';
       return forTeamTask(buildSmartSubagentGuidance(current), SMART_TOOL);
     }
-    const state = this.guidanceState(agent);
-    if (state === undefined) return '';
+    if (!current.behavior.guidance) return '';
     const isRoot = this.isLiveRoot(agent);
     const session: SessionRouteContext = {
-      ...state.authorization,
+      ...this.sessionAuthorization(),
       parentRoute: modelSelection ?? agent.model?.current() ?? parentAgentOptionsForDelegation(agent),
       isRoot,
       ...(isRoot && localAgents ? { localAgents } : {}),
     };
     if (toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))) {
-      return forTeamTask(buildNativeSubagentGuidance(state.config, session), 'octopus_delegate');
+      return forTeamTask(buildNativeSubagentGuidance(current, session), 'octopus_delegate');
     }
     if (session.isRoot && this.teams.tryMembership(agent)?.role === 'lead') {
-      return forTeamTask(buildTeamFallbackGuidance(state.config, session), 'octopus_delegate');
+      return forTeamTask(buildTeamFallbackGuidance(current, session), 'octopus_delegate');
     }
     return '';
   }
@@ -479,8 +545,9 @@ export class TeamRouter {
         interpolate: false,
         text: ({ agent }) => {
           if (this.stopped || !agent || !this.isLiveRoot(agent)) return '';
-          let config: ReturnType<typeof readRoutingConfig>;
-          try { config = readRoutingConfig(this.configuration); } catch { return ''; }
+          let settings: ReturnType<typeof readRoutingSettings>;
+          try { settings = readRoutingSettings(this.configuration); } catch { return ''; }
+          const { config, smartGuidance } = settings;
           if (!config.behavior.guidance || config.reviewed) return '';
           const ready = this.localAgents.activeAgents().filter(id => id !== 'opencode');
           const localCfg = effectiveLocalAgentsConfig(config.localAgents);
@@ -490,7 +557,7 @@ export class TeamRouter {
               || (config.behavior.delegationMode !== 'passive'
                 && toolSupportsModelSelection(this.reviewed.liveAgentTool(agent, NATIVE_SUBAGENT_TOOL))
                 && resolveActiveRegistry(config).entries.some(entry => entry.proactive)));
-          return buildLocalAgentsGuidance(localCfg, ready, { compact: unifiedInPolicy, unified: !!config.smart || !!config.scenarioRoutes || this.configuration.routing.get() === undefined });
+          return buildLocalAgentsGuidance(localCfg, ready, { compact: unifiedInPolicy, unified: smartGuidance });
         },
       }), 'octopus.localAgentsPrompt');
       // Independent of role, grants and routing tools: this also applies to children without a route table.
@@ -506,12 +573,12 @@ export class TeamRouter {
       const decision = await next();
       if (decision.kind !== 'enter' || signal.aborted || this.stopped
         || !this.isLiveRoot(agent) || !decision.messages.some(message => message.source.kind === 'user')) return decision;
-      const state = this.guidanceState(agent);
+      const state = this.guidanceState();
       if (state === undefined || state.authorization.authorizationUnavailable || state.config.behavior.delegationMode === 'passive') return decision;
       const localAgents = this.localPromptContext(state.config);
       let text = '';
       let refreshTurns = REMINDER_REFRESH_TURNS;
-      if (state.config.smart || state.config.scenarioRoutes || this.configuration.routing.get() === undefined) {
+      if (state.smartGuidance) {
         if (typeof this.ctx.tools.guard !== 'function') return decision;
         text = buildSmartSubagentReminder(state.config);
         refreshTurns = SMART_REMINDER_REFRESH_TURNS;
@@ -571,6 +638,7 @@ export class TeamRouter {
   }
   stop(): void {
     this.stopped = true;
+    void this.codexAccounts.dispose();
     this.localAgents.stopMaintenanceTimers();
     for (const agent of [...this.registrations.keys()]) this.release(agent);
     // Already admitted activations belong to the native manager, not the settings
@@ -582,6 +650,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   readRoutingConfig(config);
   const router = new TeamRouter(ctx, config);
   installConfigValidation(ctx);
+  installCodexAccounts(ctx, router.codexAccounts);
 
   installLocalAgentStatusRoute(
     ctx,
