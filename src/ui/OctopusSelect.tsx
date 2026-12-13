@@ -26,6 +26,9 @@ export interface OctopusSelectProps {
   align?: OctopusSelectAlign | undefined;
   searchable?: boolean | 'auto' | undefined;
   searchPlaceholder?: string | undefined;
+  /** Show a group filter alongside search. */
+  allGroupsLabel?: string | undefined;
+  missingLabel?: string | undefined;
   emptyText?: string | undefined;
   minMenuWidth?: number | undefined;
   maxMenuWidth?: number | undefined;
@@ -378,7 +381,36 @@ button.oct-sel-trigger[aria-expanded="true"] .oct-sel-chevron {
 .oct-sel-search-input::placeholder {
   color: var(--dsw-alias-label-tertiary, GrayText);
 }
+.oct-sel-filters {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 5px 6px;
+  scrollbar-width: thin;
+  flex: none;
+}
+.oct-sel-filters button {
+  flex: none;
+  white-space: nowrap;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 7px;
+  cursor: pointer;
+}
+.oct-sel-filters button:is(:hover, [aria-pressed="true"]) {
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 10%, transparent));
+}
+.oct-sel-filters + .oct-sel-list .oct-sel-option-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
 .oct-sel-list {
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 4px;
@@ -403,6 +435,7 @@ button.oct-sel-trigger[aria-expanded="true"] .oct-sel-chevron {
 }
 .oct-sel-option {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -510,6 +543,8 @@ export function OctopusSelect({
   align = 'start',
   searchable = 'auto',
   searchPlaceholder,
+  allGroupsLabel,
+  missingLabel,
   emptyText,
   minMenuWidth,
   maxMenuWidth,
@@ -533,6 +568,7 @@ export function OctopusSelect({
 
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState('');
+  const [group, setGroup] = React.useState('');
   const [highlightedIndex, setHighlightedIndex] = React.useState(-1);
   const [position, setPosition] = React.useState<PopoverPosition | null>(null);
 
@@ -548,9 +584,14 @@ export function OctopusSelect({
   });
 
   const showSearch = searchable === true || (searchable === 'auto' && options.length >= 8);
+  const groups = React.useMemo(() => allGroupsLabel && open
+    ? [...new Set(options.flatMap(option => option.group ? [option.group] : []))] : [], [options, allGroupsLabel, open]);
+  const filteredGroup = group && groups.includes(group) ? group : '';
+  const groupOptions = React.useMemo(() => filteredGroup ? options.filter(o => o.group === filteredGroup) : options,
+    [options, filteredGroup]);
   const filteredOptions = React.useMemo(
-    () => (showSearch && query ? filterSelectOptions(options, query) : options),
-    [options, showSearch, query],
+    () => (showSearch && query ? filterSelectOptions(groupOptions, query) : groupOptions),
+    [groupOptions, showSearch, query],
   );
   const selectedOption = React.useMemo(
     () => options.find((opt) => opt.value === currentValue),
@@ -605,6 +646,7 @@ export function OctopusSelect({
   const closeMenu = React.useCallback((restoreFocus = false) => {
     setOpen(false);
     setQuery('');
+    setGroup('');
     setHighlightedIndex(-1);
     if (restoreFocus) {
       buttonElRef.current?.focus();
@@ -642,7 +684,7 @@ export function OctopusSelect({
 
     if (showSearch) {
       requestAnimationFrame(() => {
-        searchElRef.current?.focus();
+        searchElRef.current?.focus({preventScroll:true});
       });
     }
 
@@ -686,7 +728,13 @@ export function OctopusSelect({
     const container = listElRef.current;
     if (!container) return;
     const el = container.querySelector<HTMLElement>(`[data-option-index="${highlightedIndex}"]`);
-    el?.scrollIntoView?.({ block: 'nearest' });
+    if (!el) return;
+    // Scroll just the listbox. Moving the settings page can detach a fixed menu
+    // from its trigger when a filter or a long list changes the highlighted row.
+    const list = container.getBoundingClientRect();
+    const row = el.getBoundingClientRect();
+    if (row.top < list.top) container.scrollTop += row.top - list.top;
+    else if (row.bottom > list.bottom) container.scrollTop += row.bottom - list.bottom;
   }, [open, highlightedIndex, filteredOptions.length]);
 
   const handleTypeahead = (char: string, selectImmediately: boolean) => {
@@ -757,7 +805,7 @@ export function OctopusSelect({
       if (chosen && !chosen.disabled) {
         commitValue(chosen.value);
       }
-    } else if (event.key === 'Tab') {
+    } else if (event.key === 'Tab' && (!fromSearch || event.shiftKey || !groups.length)) {
       closeMenu(false);
     } else if (!fromSearch && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
@@ -766,7 +814,7 @@ export function OctopusSelect({
   };
 
   const isInvalid = invalid || ariaInvalid === true || ariaInvalid === 'true';
-  const displayLabel = selectedOption?.label ?? (currentValue || placeholder);
+  const displayLabel = selectedOption?.label ?? (currentValue ? missingLabel ?? currentValue : placeholder);
   const showingPlaceholder = !selectedOption && !currentValue;
   const activeOptionId = open && highlightedIndex >= 0 ? `${listboxId}-opt-${highlightedIndex}` : undefined;
   const isZh = typeof document !== 'undefined' && document.documentElement?.lang?.toLowerCase().startsWith('zh');
@@ -793,7 +841,7 @@ export function OctopusSelect({
           ...(position.top !== undefined ? { top: position.top } : {}),
           ...(position.bottom !== undefined ? { bottom: position.bottom } : {}),
           minWidth: position.minWidth,
-          maxWidth: position.maxWidth,
+          maxWidth: `min(${position.maxWidth}px, calc(100vw - ${position.left + VIEWPORT_MARGIN}px))`,
           maxHeight: position.maxHeight,
         }}
         onMouseDown={(event) => {
@@ -821,13 +869,34 @@ export function OctopusSelect({
               onChange={(event) => {
                 const nextQuery = event.currentTarget.value;
                 setQuery(nextQuery);
-                const nextList = filterSelectOptions(options, nextQuery);
+                const nextList = filterSelectOptions(groupOptions, nextQuery);
                 setHighlightedIndex(findEdgeEnabledIndex(nextList, 'first'));
               }}
               onKeyDown={(event) => handleNavigationKey(event, true)}
             />
           </div>
         )}
+        {groups.length > 0 && <div className="oct-sel-filters" role="group" aria-label={allGroupsLabel}>
+          {['', ...groups].map((name, index) => <button type="button" key={name} aria-pressed={filteredGroup === name}
+            onKeyDown={event => {
+              if (event.key === 'Tab' && !event.shiftKey && index === groups.length) {
+                event.preventDefault();
+                closeMenu(true);
+              }
+            }}
+            onClick={event => {
+              const button = event.currentTarget;
+              const bar = button.parentElement!;
+              const left = button.offsetLeft - bar.offsetLeft;
+              if (left < bar.scrollLeft) bar.scrollLeft = left;
+              else if (left + button.offsetWidth > bar.scrollLeft + bar.clientWidth)
+                bar.scrollLeft = left + button.offsetWidth - bar.clientWidth;
+              setGroup(name);
+              const next = name ? options.filter(o => o.group === name) : options;
+              setHighlightedIndex(findEdgeEnabledIndex(filterSelectOptions(next, query), 'first'));
+              searchElRef.current?.focus({preventScroll:true});
+            }}>{name || allGroupsLabel}</button>)}
+        </div>}
         <div
           ref={listElRef}
           id={listboxId}

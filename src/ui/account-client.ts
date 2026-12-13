@@ -1,12 +1,14 @@
-import { openCodeReady } from '../core/opencode.ts';
+import { publicPreview, publicProvider } from '../core/opencode-local.ts';
+import { isOpenCodeModelId, liveZenGrant, openCodeReady, paidZenCandidates } from '../core/opencode.ts';
 import {
-  CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, type AccountAction, type AccountList,
+  CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
+  type AccountAction, type OpenCodeLocalPreview, type ZenPaidGrant,
   type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
 } from '../core/local-agent-accounts.ts';
 import type { LocalAgentStatus } from '../core/local-agents.ts';
 
 export type ManagedExecutor = 'codex' | 'opencode';
-export type ManagementList = AccountList & Partial<Pick<OpenCodeAccountList, 'canSubmitApiKey'>>;
+export type ManagementList = Omit<OpenCodeAccountList, 'canSubmitApiKey'> & { canSubmitApiKey?: boolean };
 
 export function accountURL(agent: ManagedExecutor, base: string, origin: string): URL {
   const url = new URL(agent === 'codex' ? CODEX_ACCOUNTS_PATH : OPENCODE_ACCOUNTS_PATH, base);
@@ -21,7 +23,7 @@ export function trustedKeyOrigin(origin: string) {
     (url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname))));
 }
 
-interface KeyAccess {
+export interface KeyAccess {
   list: ManagementList | undefined;
   status: LocalAgentStatus | undefined;
   savedEnabled: boolean;
@@ -85,19 +87,48 @@ export function deviceRequest(action: Exclude<CodexAccountAction, AccountAction>
   return post('codex', action, signal);
 }
 
+export async function previewLocalProviders(signal: AbortSignal, access: KeyAccess): Promise<OpenCodeLocalPreview> {
+  if (!canUseOpenCodeKeys(access, location.origin)) throw new AccountRequestError(403);
+  const result: OpenCodeLocalPreview = await post('opencode', { action: 'previewLocal', authorize: true }, signal);
+  return publicPreview(result);
+}
+
 // Copy only public fields from a successful response. Never retain a request or a raw error.
-export async function manageAccounts(agent: ManagedExecutor, action: OpenCodeAccountAction, signal: AbortSignal, access?: KeyAccess): Promise<ManagementList> {
-  if (action.action === 'add' && (agent !== 'opencode' || !access || !canUseOpenCodeKeys(access, location.origin)))
+export async function manageAccounts(agent: ManagedExecutor, action: Exclude<OpenCodeAccountAction, { action: 'previewLocal' }>, signal: AbortSignal, access?: KeyAccess): Promise<ManagementList> {
+  if ((action.action === 'add' || action.action === 'bindLocal' || action.action === 'grantPaid') &&
+      (agent !== 'opencode' || !access || !canUseOpenCodeKeys(access, location.origin)))
     throw new AccountRequestError(403);
+  if (action.action === 'revokePaid' || action.action === 'grantPaid') {
+    if (agent !== 'opencode' || !isOpenCodeModelId(action.model)) throw new AccountRequestError(403);
+    if (action.action === 'grantPaid' && (action.confirmCharges !== true || !access?.status ||
+        !access.list?.accounts.some(row => row.accountId === action.accountId && row.enabled && !row.local) ||
+        !paidZenCandidates(access.status, action.accountId).includes(action.model))) throw new AccountRequestError(403);
+  }
   const result: ManagementList = await post(agent, action, signal);
   if (!Array.isArray(result?.accounts) || !Number.isSafeInteger(result.limit) || result.limit < 1 ||
       result.accounts.length > result.limit) throw new AccountRequestError(502);
   const seen = new Set<string>();
-  const accounts = result.accounts.map(({ accountId, label, enabled, busy, explicitOnly }) => {
+  const accounts = result.accounts.map(({ accountId, label, enabled, busy, explicitOnly, local, paidModels }) => {
     if (typeof accountId !== 'string' || !accountId.trim() || seen.has(accountId) || typeof label !== 'string'
         || !label.trim() || typeof enabled !== 'boolean' || typeof busy !== 'boolean') throw new AccountRequestError(502);
     seen.add(accountId);
-    return { accountId, label, enabled, busy, ...(explicitOnly === true && { explicitOnly: true as const }) };
+    const grants: ZenPaidGrant[] = [];
+    if (agent === 'opencode' && paidModels !== undefined) {
+      if (local || !Array.isArray(paidModels) || paidModels.length > OPENCODE_PAID_MODEL_LIMIT) throw new AccountRequestError(502);
+      for (const grant of paidModels) {
+        if (!grant || !isOpenCodeModelId(grant.model) || !Number.isSafeInteger(grant.expiresAt) ||
+            grants.some(g => g.model === grant.model)) throw new AccountRequestError(502);
+        if (liveZenGrant(grant)) grants.push({ model: grant.model, expiresAt: grant.expiresAt });
+      }
+    }
+    return { accountId, label, enabled, busy, ...(explicitOnly === true && { explicitOnly: true as const }),
+      ...(agent === 'opencode' && local && { local: publicProvider(local) }),
+      ...(grants.length && { paidModels: grants }) };
   });
+  if (action.action === 'grantPaid' || action.action === 'revokePaid') {
+    const row = accounts.find(a => a.accountId === action.accountId);
+    if (!row || !!row.paidModels?.some(g => g.model === action.model) !== (action.action === 'grantPaid'))
+      throw new AccountRequestError(502);
+  }
   return { accounts, limit: result.limit, canSubmitApiKey: result.canSubmitApiKey === true };
 }

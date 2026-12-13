@@ -6,12 +6,12 @@ import {
   observeLocalAgentRunsList, openLocalAgentRunInSidebar, reconcileWorktrees,
 } from './local-agent-runs-client.ts';
 import {
-  hasPendingWorktree, SessionSmartMergeButton, SessionSmartMergeHistory, SessionSmartMergeHistoryButton, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
+  hasPendingWorktree, OpenCodeSmartMergeEntry, SessionSmartMergeButton, SessionSmartMergeHistory, SessionSmartMergeHistoryButton, SessionSmartMergeWorkflow, sessionSmartMergeStyles,
   useSessionSmartMergeController, type PendingWorktreeRun, type SessionSmartMergeController,
 } from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
 import {
-  dockIssueId, getSessionSmartMergeUiState, updateDockDisclosure,
+  dockIssueId, getSessionSmartMergeUiState, updateDockDisclosure, needsOpenCodeSmartMerge,
   getActiveSmartMergeDecision, getActiveWorktreeAction, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
   subscribeSessionSmartMerge, subscribeWorktreeAction, tryAcquireWorktreeAction, type SharedWorktreeAction,
   type SmartMergeWorkflowView,
@@ -86,6 +86,7 @@ export const worktreeActionStyles = `
 .wt-card-status { flex-wrap: wrap; padding: 7px 12px; }
 .wt-confirm-prompt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wt-actions:has(.wt-confirm-prompt) { flex: 1 1 16em; }
+.wt-actions:has([data-smart-merge-open]) { flex-wrap: wrap; }
 .smw-row .wt-actions { flex-wrap: wrap; }
 .smw-dock-bar { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; box-sizing: border-box; min-width: 0; }
 .smw-dock-disclosure { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 4px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
@@ -167,18 +168,19 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
   const [confirm, setConfirm] = React.useState(false);
   const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean; conflict?: boolean; conflicts?: WorktreeConflictSummary }>();
   const reviewOnly = isOpenCodeEditWorktree(run.worktree);
+  const native = needsOpenCodeSmartMerge(run.worktree);
   const agentMerge = readWorktreeAgentMerge(run.worktree);
   const processingAgentMerge = agentMerge?.status === 'processing';
   const locked = disabled || !!busy || processingAgentMerge || sessionSmartMerging;
-  const view = onView ?? (() => openLocalAgentRunInSidebar(run.runId, reviewOnly ? 'diff' : undefined));
+  const view = onView ?? (() => openLocalAgentRunInSidebar(run.runId, reviewOnly || native ? 'diff' : undefined));
   const showViewDiff = !reviewOnly || run.phase === 'completed';
-  const showDiscard = discard || reviewOnly;
+  const showDiscard = discard || reviewOnly || native;
   const refreshLists = () => {
     if (run.sessionId) observeLocalAgentRunsList(run.sessionId).refresh();
     observeLocalAgentRunsList().refresh();
   };
   const act = async (action: Action) => {
-    if (locked || (reviewOnly && action !== 'discard')) return;
+    if (locked || ((reviewOnly || native) && action !== 'discard')) return;
     onActionStart?.();
     setFeedback(undefined);
     setConfirm(false);
@@ -211,8 +213,9 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
         <button type="button" className="wt-destructive" disabled={locked} onClick={() => void act('discard')}>{t('localAgentsWorktreeConfirmDiscard')}</button>
         <button type="button" onClick={() => setConfirm(false)}>{t('localAgentsWorktreeCancel')}</button>
       </> : <>
-        {showViewDiff && <button type="button" className="wt-view" disabled={!canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtViewDiff')}</button>}
-        {!reviewOnly && <button type="button" className="wt-merge" disabled={locked} onClick={() => void act('merge')}>{t(busy === 'merge' ? 'wtMerging' : mergeLabel)}</button>}
+        {showViewDiff && <button type="button" className="wt-view" disabled={!onView && !canOpenLocalAgentRunInSidebar()} onClick={view}>{t('wtViewDiff')}</button>}
+        {native ? <OpenCodeSmartMergeEntry runId={run.runId} sessionId={run.sessionId} t={t} className="wt-merge"/>
+          : !reviewOnly && <button type="button" className="wt-merge" disabled={locked} onClick={() => void act('merge')}>{t(busy === 'merge' ? 'wtMerging' : mergeLabel)}</button>}
         {showDiscard && <button type="button" disabled={locked} onClick={() => setConfirm(true)}>{t(busy === 'discard' ? 'octopusDeleting' : 'wtDiscard')}</button>}
       </>}
     </div>

@@ -3,7 +3,9 @@ import { resolveActiveRegistry } from '../core/active-registry.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
-import { effectiveLocalAgentsConfig, findModelInAgent, localDiscoveryKey, type LocalAgentStatus } from '../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
+  localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
+import { localModelOptions, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
 import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
@@ -174,7 +176,7 @@ export function WorkbenchLauncher({ t, config, editor, agyGuardRef, draftDirtySe
 
 type StartSource = { sourceRunId?: string; sessionId?: string };
 
-function TaskForm({
+export function TaskForm({
   source, sourceRun, sessionsById,
   simulator,
   dirtySectionLabels,
@@ -207,6 +209,8 @@ function TaskForm({
   const selectedCategory = categories.byId.has(category) ? category : defaultCategory;
   const [model, setModel] = React.useState('');
   const [agent, setAgent] = React.useState('');
+  const [mode, setMode] = React.useState<LocalAgentWritePolicy | ''>('');
+  const [strict, setStrict] = React.useState(false);
   const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const attachments = useImageAttachments(busy || agent === 'opencode');
@@ -229,22 +233,42 @@ function TaskForm({
     }));
   });
   const selected = pin && accounts.find(a => a.agent === pin.agent && a.id === pin.id);
+  const modelOptions = React.useMemo(() => localModelOptions(
+    agents.filter(s => s.enabled && (!agent || s.id === agent)), t), [agent, agents, t]);
+  const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
+  const ocStatus = agents.find(s => s.id === 'opencode');
+  const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model) : undefined;
+  const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
   const chooseAgain = zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
     : 'The selected account is unavailable or belongs to another executor. Choose an account or switch back to automatic.';
   const accountName = (executor: string, id: string) => displayAccount(id,
     agents.find(s => s.id === executor)?.accounts, t('octopusAccount'));
   const rule = scenarioRule(config.scenarioRoutes, selectedCategory);
+  const policy = effectiveLocalAgentsConfig(config.localAgents);
+  const boundary = mode || (strict ? 'read-only' : localTurnWriteBoundary(policy.writePolicy, selectedCategory));
+  const preferred = rule?.primary ?? rule?.fallback;
+  const ocRule = preferred?.channel === 'local' && preferred.agent === 'opencode' &&
+    (!model || model === preferred.model) ? preferred : undefined;
+  const showOpenCode = agent === 'opencode' || (!agent && !!ocRule);
+  const hintedModel = ocModel ?? ocStatus?.models.find(m => m.id === ocRule?.model);
+  const namedOpenCode = !!pin || !!ocRule?.accountId;
+  const modeHint = (choice: LocalAgentWritePolicy) => showOpenCode && !modelIssue
+    ? openCodeWriteHint(policy, choice, t, ocStatus, hintedModel, namedOpenCode) : undefined;
   const savedPins = [rule?.primary, rule?.fallback].flatMap(endpoint =>
     endpoint?.channel === 'local' && endpoint.accountId && (!agent || endpoint.agent === agent) &&
-      (!model.trim() || endpoint.model === model.trim())
+      (!model.trim() || endpoint.model === model.trim()) &&
+      (endpoint.agent !== 'opencode' || !!agents.find(s => s.id === 'opencode' &&
+        namedOptions(s, zh, endpoint.model).some(a => a.value === endpoint.accountId)))
       ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
+  const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !savedPins.length;
   const defaultAccount = savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
-    : agent === 'opencode' ? (zh ? '默认免密' : 'Default without a key') : t('octopusAuto');
+    : needsKey ? t('routeNeedsAccount') : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
   const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (modelIssue || (needsKey && !selected)) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const value = (key: string) => String(fields.get(key) ?? '').trim();
@@ -257,9 +281,10 @@ function TaskForm({
     }
     const depth = value('depth');
     if (depth === 'complex' || depth === 'routine') args.depth = depth;
-    const writeMode = value('writeMode');
-    if (writeMode === 'workspace-write' || writeMode === 'read-only' || writeMode === 'worktree')
-      args.writeMode = writeMode;
+    // Only an explicit selection overrides the saved policy. A disabled selector
+    // has no FormData entry; the controlled value also covers that case.
+    const selectedMode = fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
+    if (isLocalAgentWritePolicy(selectedMode)) args.writeMode = selectedMode;
     const approval = value('approvalPolicy');
     if (args.agent === 'agy' && (approval === 'auto' || approval === 'review' || approval === 'file-only')) args.approvalPolicy = approval;
     if (fields.has('strict')) args.requiresStrictReadOnly = true;
@@ -274,8 +299,15 @@ function TaskForm({
     try {
       if (simulator) setSelection((await previewWorkbenchRoute(args)).selection);
       else {
+        // New direct writes use the selected task's owner, never its continuation.
+        const directOwner = boundary === 'workspace-write' && policy.agents.opencode?.enabled && openCodeWriteAllowed(policy, boundary) &&
+          (showOpenCode || (!agent && !preferred && policy.agents.opencode.autoParticipate)) &&
+          sourceRun?.sessionId && sourceRun.runId === source?.sourceRunId &&
+          (!source.sessionId || source.sessionId === sourceRun.sessionId) && !isOpenCodeEditWorktree(sourceRun.worktree)
+          ? sourceRun.sessionId : undefined;
+        const sessionId = ownerId || directOwner;
         const result = await startWorkbenchRun({
-          ...args, ...(ownerId ? { sessionId: ownerId } : source),
+          ...args, ...(sessionId ? { sessionId } : source),
           prompt: value('prompt'),
           ...(attachments.images.length ? { images: attachments.images } : {}),
           ...(value('cwd') ? { cwd: value('cwd') } : {}),
@@ -286,6 +318,7 @@ function TaskForm({
         setPin(undefined);
         setCategory('');
         setModel('');
+        setMode('');
         setResetEpoch((n) => n + 1);
         openWorkbench('tasks', result.runId);
         onStarted?.();
@@ -309,6 +342,7 @@ function TaskForm({
           value={agent}
           onChange={(next) => {
             setAgent(next);
+            setModel('');
             clearFeedback();
           }}
           options={[
@@ -316,6 +350,27 @@ function TaskForm({
             ...agents.map((a) => ({ value: a.id, label: a.label, disabled: !a.enabled })),
           ]}
         />
+      </label>
+      <label>
+        {t('localAgentsFactModel')}
+        {simulator || agent === 'opencode' ? <>
+          <input type="hidden" name="model" value={model}/>
+          <OctopusSelect aria-label={t('localAgentsFactModel')} disabled={busy} value={modelValue}
+            searchable searchPlaceholder={t('searchModels')} emptyText={t('noModels')} allGroupsLabel={t('routeAllProviders')}
+            minMenuWidth={320} missingLabel={model} aria-invalid={!!modelIssue}
+            options={[{ value: '', label: t('octopusAuto') }, ...modelOptions]}
+            onChange={value => {
+              if (value) {
+                const endpoint = JSON.parse(value) as {agent:string; model:string};
+                setAgent(endpoint.agent);
+                setModel(endpoint.model);
+              } else setModel('');
+              clearFeedback();
+            }}/>
+        </> : <input name="model" value={model} onChange={e => setModel(e.currentTarget.value)} placeholder={t('octopusAuto')} />}
+        {ocModel && <small>{openCodeModelDetail(ocModel, t, namedOpenCode)}</small>}
+        {modelIssue && <span role="alert">{modelIssue}</span>}
+        {needsKey && !selected && <span role="alert">{t(accounts.length ? 'routeNeedsAccount' : 'routeNoAccount')}</span>}
       </label>
       {(accounts.length > 0 || pin || savedPins.length > 0) && <label>
         {t('octopusAccount')}
@@ -332,7 +387,7 @@ function TaskForm({
             clearFeedback();
           }}
           options={[
-            { value: '', label: defaultAccount },
+            { value: '', label: defaultAccount, disabled: needsKey },
             ...(pin && !selected ? [{ value: JSON.stringify([pin.agent, pin.id]), label: pin.label, disabled: true }] : []),
             ...accounts,
           ]}
@@ -341,6 +396,21 @@ function TaskForm({
         {!pin && !!savedPins.length && <small>{savedPins.join(' / ')}</small>}
         {!unavailable && selected?.detail && <small>{selected.detail}</small>}
       </label>}
+      <label>
+        {t('localAgentsFactMode')}
+        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict}
+          searchable={false} value={mode}
+          onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
+          options={[
+            { value: '', label: strict ? t('octopusStrict') : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
+            ...(['worktree', 'read-only', 'workspace-write'] as const).map(w => ({
+              value:w, label:executionLabel(w,t), detail:modeHint(w), disabled:w === 'workspace-write' && policy.writePolicy !== w,
+            })),
+          ]}/>
+        {showOpenCode && !modelIssue && <small>
+          OpenCode · {modeHint(boundary)}
+        </small>}
+      </label>
     </>
   );
   return (
@@ -438,7 +508,8 @@ function TaskForm({
               />
             </label>
             <label>
-              <input type="checkbox" name="strict" />
+              <input type="checkbox" name="strict" checked={strict} disabled={!!mode && mode !== 'read-only'}
+                onChange={event => setStrict(event.currentTarget.checked)}/>
               {t('octopusStrict')}
             </label>
             <label>
@@ -451,31 +522,8 @@ function TaskForm({
             <summary>{t('octopusAdvanced')}</summary>
             {pins}
             <label>
-              {t('localAgentsFactModel')}
-              <input name="model" value={model} onChange={e => setModel(e.currentTarget.value)} placeholder={t('octopusAuto')} />
-            </label>
-            <label>
               {t('octopusEffort')}
               <input name="effort" placeholder={t('octopusAuto')} />
-            </label>
-            <label>
-              {t('localAgentsFactMode')}
-              <OctopusSelect
-                key={`write:${resetEpoch}`}
-                name="writeMode"
-                aria-label={t('localAgentsFactMode')}
-                disabled={busy}
-                searchable={false}
-                defaultValue=""
-                onChange={clearFeedback}
-                options={[
-                  { value: '', label: t('octopusDefaultWrite') },
-                  ...['worktree', 'read-only', 'workspace-write'].map((w) => ({
-                    value: w,
-                    label: executionLabel(w, t),
-                  })),
-                ]}
-              />
             </label>
             {agent === 'agy' && <label>
               {t('octopusApproval')}
@@ -498,7 +546,7 @@ function TaskForm({
             </label>}
           </details>
         )}
-        <button className="oct-primary" disabled={busy || unavailable || !categories.entries.length}>
+        <button className="oct-primary" disabled={busy || unavailable || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
           {busy ? '…' : t(simulator ? 'octopusSimulate' : 'octopusStart')}
         </button>
       </fieldset>

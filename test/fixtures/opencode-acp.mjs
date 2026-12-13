@@ -6,14 +6,37 @@ const [mode, pidFile, trace] = process.argv.slice(2);
 const canary = 'sk-synthetic-PRIVATE-REPLAY';
 const error = status => ({ code: -32603, message: canary, data: { status, body: canary } });
 const thread = 'ses_test';
-const model = 'opencode/big-pickle';
-const configOptions = [{ id: 'model', type: 'select', currentValue: model, options: [
-  { value: model, name: 'OpenCode / Big Pickle' }, { value: 'paid/example', name: 'Other' },
+const dynamic = mode.startsWith('catalog-');
+const effortModes = new Set([
+  'catalog-effort-ok',
+  'catalog-effort-default',
+  'catalog-effort-no-model',
+  'catalog-effort-missing',
+  'catalog-effort-unlisted',
+  'catalog-effort-duplicate',
+  'catalog-effort-disabled',
+  'catalog-effort-drift',
+]);
+const model = dynamic ? 'opencode/new-3.5' : 'opencode/big-pickle';
+const effortOptions = [
+  { value: 'low', name: 'Low' },
+  { value: 'high', name: 'High' },
+  { value: 'default', name: 'Default' },
+];
+const configOptions = [{ id: 'model', type: 'select', currentValue: 'opencode/big-pickle', options: [
+  { value: 'opencode/big-pickle', name: 'OpenCode / Big Pickle' }, { value: 'paid/example', name: 'Other' },
+  ...(dynamic ? [{ value: 'opencode/deepseek-v4.1-flash-free' }, { value: 'opencode/expensive-free', price: 'free' },
+    { value: 'opencode/unpriced-free', cost: '0' }, { value: 'opencode/../escape' }, { value: 'opencode/' + canary }] : []),
+  ...(effortModes.has(mode) ? [{ value: 'opencode/zen-only' }] : []),
+  ...(dynamic && mode !== 'catalog-removed' ? [{ value: model, name: canary }] : []),
+  ...(mode === 'catalog-duplicate' ? [{ value: model }] : []),
 ] }];
 const send = msg => writeSync(1, JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 const update = (sessionUpdate, text, messageId, sessionId = thread) => send({ method: 'session/update',
   params: { sessionId, update: { sessionUpdate, messageId, content: { type: 'text', text } } } });
 let selected = false;
+let selectedModel = model;
+let selectedEffort = false;
 let waitingPrompt;
 for await (const line of createInterface({ input: createReadStream('', { fd: 0 }) })) {
   const { id, method, params } = JSON.parse(line);
@@ -32,11 +55,49 @@ for await (const line of createInterface({ input: createReadStream('', { fd: 0 }
       ...(mode === 'other-session' && { sessionId: 'ses_other' }),
       ...(mode === 'other-directory' && { cwd: '/wrong/' + canary }) };
   } else if (method === 'session/set_config_option') {
-    if (params.sessionId !== thread || params.value !== model || params.configId !== 'model') process.exit(13);
-    selected = true;
-    result = { configOptions: configOptions.map(o => ({ ...o, currentValue: mode === 'mismatch' ? 'wrong' : model })) };
+    if (params.sessionId !== thread) process.exit(13);
+    if (params.configId === 'model') {
+      const validModel = effortModes.has(mode) ? (params.value === model || params.value === 'opencode/zen-only') : params.value === model;
+      if (!validModel) process.exit(13);
+      selected = true;
+      selectedModel = params.value;
+      if (dynamic && trace) appendFileSync(trace, params.value + '\n');
+      if (mode === 'catalog-drift') send({ method: 'session/update', params: { sessionId: thread,
+        update: { sessionUpdate: 'config_option_update', configOptions } } });
+      const base = configOptions.map(o => ({ ...o, currentValue: mode.endsWith('mismatch') ? 'wrong' : selectedModel }));
+      if (effortModes.has(mode) && mode !== 'catalog-effort-missing') {
+        base.push({
+          id: 'effort',
+          type: 'select',
+          currentValue: 'default',
+          options: mode === 'catalog-effort-unlisted' ? effortOptions.filter(o => o.value !== 'high')
+            : mode === 'catalog-effort-duplicate' ? [...effortOptions, { value: 'high' }]
+            : mode === 'catalog-effort-disabled' ? effortOptions.map(o => ({ ...o, disabled: o.value === 'high' }))
+            : effortOptions,
+        });
+      }
+      result = { configOptions: base };
+      if (mode === 'catalog-ambiguous') result.configOptions.push(...configOptions);
+    } else if (params.configId === 'effort' && effortModes.has(mode)) {
+      selectedEffort = true;
+      if (trace) appendFileSync(trace, 'effort:' + params.value + '\n');
+      const confirmedEffort = mode === 'catalog-effort-default' ? 'default' : params.value;
+      const modelRow = configOptions.map(o => ({ ...o, currentValue: mode === 'catalog-effort-no-model' ? 'wrong' : selectedModel }));
+      const effortRow = { id: 'effort', type: 'select', currentValue: confirmedEffort, options: effortOptions };
+      result = {
+        configOptions: mode === 'catalog-effort-no-model' ? [effortRow] : [...modelRow, effortRow],
+      };
+      if (mode === 'catalog-effort-drift') {
+        send({ method: 'session/update', params: { sessionId: thread, update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [...configOptions.map(o => ({ ...o, currentValue: selectedModel })), { ...effortRow, currentValue: 'default' }],
+        } } });
+      }
+    } else {
+      process.exit(13);
+    }
   } else if (method === 'session/prompt') {
-    if (!selected || params.sessionId !== thread || params.prompt[0].type !== 'text') process.exit(14);
+    if (!selected || (effortModes.has(mode) && !selectedEffort) || params.sessionId !== thread || params.prompt[0].type !== 'text') process.exit(14);
     if (mode === 'replay' || mode === 'only-replay') {
       update('agent_message_chunk', canary, 'historical');
       if (mode === 'replay') {

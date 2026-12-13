@@ -2,7 +2,7 @@
 
 **当前生产可用的图片模型为零。** 本期交付离线可复核的派单、审批和 ACP 传输代码。生产验证记录为空，带图点名会在读图、申请外发和启动 CLI 之前返回 `[opencode_image_model]`。没有设置项、环境变量或工具参数可以添加验证记录。
 
-[历史实验](architecture/opencode-acp.md)记录过 `opencode/nemotron-3.5-super-vl-free` 在一次实验中答对随机色块。本期未复测，也未获批上线。ACP 的图片声明、会话模型列表、模型名称和历史实验都不能单独授权发图。`opencode/big-pickle` 和 `opencode/deepseek-v4.1-flash-free` 继续用于文本。Zen 账号目录、自动选路、工作台和通用附件能力均未开放 OpenCode 图片。
+[历史实验](architecture/opencode-acp.md)记录过 `opencode/nemotron-3.5-super-vl-free` 在一次实验中答对随机色块。本期未复测，也未获批上线。ACP 的图片声明、会话模型列表、模型名称和历史实验都不能单独授权发图。[动态模型目录](opencode.zh.md#启用和选模)中的免费、免密和工具能力标记均不表示已获图片批准。Zen 账号、本机兼容供应商、自动选路、工作台和通用附件入口均未开放 OpenCode 图片。
 
 ## 一次派单的边界
 

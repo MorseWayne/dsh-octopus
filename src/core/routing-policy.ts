@@ -2,6 +2,7 @@ import { SCENARIO_GROUPS, type ScenarioRouteRule, type EffortProfile, type Route
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
+import { isOpenCodeModelRef } from './opencode.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
 export * from './scenario-routing.ts';
@@ -168,14 +169,20 @@ export function parseBinding(input: unknown): Binding { return route(input, 'bin
 
 function parseEndpoint(input: unknown, path: string): RouteEndpoint {
   const row = record(input, path);
-  const model = exactId(row.model, 128, path + '.model');
+  const modelPath = path + '.model';
   if (row.channel === 'dsh') {
     onlyFields(row, ['channel', 'provider', 'model'], path);
-    return { channel: 'dsh', provider: exactId(row.provider, 128, path), model };
+    return { channel: 'dsh', provider: exactId(row.provider, 128, path), model: exactId(row.model, 128, modelPath) };
   }
   if (row.channel !== 'local') fail(path, 'invalid channel');
   onlyFields(row, ['channel', 'agent', 'model', 'accountId'], path);
-  return { channel: 'local', agent: exactId(row.agent, 64, path), model,
+  const agent = exactId(row.agent, 64, path);
+  let model: string;
+  if (agent === 'opencode') {
+    if (!isOpenCodeModelRef(row.model)) fail(modelPath, 'expected an exact OpenCode model identifier');
+    model = row.model;
+  } else model = exactId(row.model, 128, modelPath);
+  return { channel: 'local', agent, model,
     ...(row.accountId === undefined ? {} : {accountId: exactId(row.accountId, 128, path)}) };
 }
 

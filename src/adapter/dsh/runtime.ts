@@ -195,6 +195,7 @@ export class TeamRouter {
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
     if (identities) installOpenCodeAccounts(ctx, {
+      previewLocal: action => identities.previewLocal(owner, action),
       manage: action => identities.manage(owner, action),
       busy: identities.busy,
       changed: () => this.localAgents.discovery.invalidate(),

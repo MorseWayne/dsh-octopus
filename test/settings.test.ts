@@ -12,6 +12,7 @@ import { ConfigEditor } from '@deepseek-ai/dsh-config-editor';
 import { SettingsConflictError, SettingsForms } from '@deepseek-ai/dsh-settings';
 import { Config, installConfigValidation, readRoutingConfig } from '../src/adapter/dsh/config.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { createDefaultLocalAgentsConfig, selectLocalAgentTarget, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { RoutingEditor, type RoutingFormValue } from '../src/ui/routing-editor.ts';
 import { en, zh } from '../src/ui/settings-copy.ts';
 import { NativeHarness, customCategory, explicitTarget } from './helpers.ts';
@@ -262,6 +263,34 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(readRoutingConfig(h.live()).historyLimit, 50);
     await h.save(createDefaultRoutingConfig());
     assert.equal(readRoutingConfig(h.live()).smart, undefined);
+  });
+
+  it('saves full OpenCode model identifiers, reboots, and selects the reloaded scenario', async t => {
+    const h = await settingsFixture(t);
+    const editor = h.editor();
+    const localAgents = createDefaultLocalAgentsConfig();
+    localAgents.agents.opencode = { enabled: true };
+    editor.edit({ ...editor.getSnapshot().draft!, localAgents });
+    const id = `${'p'.repeat(48)}/${'a'.repeat(70)}/org/${'b'.repeat(53)}`;
+    assert.equal(id.length, 177);
+    const accountId = 'oc-' + '1'.repeat(32);
+    const primary = { channel: 'local', agent: 'opencode', model: id, accountId } as const;
+    const fallback = { channel: 'local', agent: 'opencode', model: 'opencode/' + 'm'.repeat(120) } as const;
+    editor.setScenarioRule('engineering', { primary, fallback });
+    assert.equal(await editor.save(), true, JSON.stringify(editor.getSnapshot().error));
+    editor.dispose();
+    assert.ok((await readFile(h.patchPath, 'utf8')).includes(id));
+    await h.stop(); await h.start();
+    const reopened = h.editor();
+    const scenarioRoutes = reopened.getSnapshot().draft!.scenarioRoutes!;
+    assert.deepEqual(scenarioRoutes, { engineering: { primary, fallback } });
+    const status: LocalAgentStatus = { id: 'opencode', label: 'OpenCode', enabled: true, available: true, version: '2.5.1', probedAt: Date.now(),
+      models: [{ id, label: 'Fixture', efforts: [], openCode: { origin: 'local', anonymous: false, price: 'unknown' } }],
+      accounts: [{ accountId, origin: 'local', explicitOnly: true, modelsComplete: true, models: [id] }] };
+    const result = selectLocalAgentTarget(readRoutingConfig(h.live()).localAgents!, [status], { category: 'deep', scenarioRoutes,
+      scenario: { workload: 'general', depth: 'routine', image: false, focus: 'none', minContextTokens: 0 } });
+    assert.deepEqual([result.selectionMode, result.cliModel, result.accountId], ['scenario-primary', id, accountId]);
+    reopened.dispose();
   });
 
   it('rejects stale revisions and invalid V3 before changing disk or live routing', async t => {

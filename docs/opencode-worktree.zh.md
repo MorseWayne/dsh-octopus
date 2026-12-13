@@ -1,10 +1,12 @@
 # OpenCode 单文件工作树编辑
 
-仅在项目的本地 DSH 主会话中使用。用户明确要求修改一个文件后，主助手调用原生 `local_agent_delegate`。每个新任务都要单独确认。OpenCode 只读分析仍按[已有说明](opencode.zh.md)使用，自动选模和场景规则不会得到这项写权限。
+**这里生成一份供审阅或丢弃的单文件建议。** 在本地 DSH 项目主会话明确要求修改一个文件后，主助手调用原生 `local_agent_delegate`，每个新任务单独确认。自动选模和场景规则不能代替这次确认。此入口不需要打开 `nativeWrite` 或 `directWrite`。
+
+要让 OpenCode 自己编辑多份文件、运行本地检查并交由智能合入复核，请用[原生受管工作树](architecture/opencode-native-worktree.md)，省略 `editPaths`。需要一次性写回当前项目时，另见[直接写入](architecture/opencode-direct-workspace.md)。
 
 ## 使用条件
 
-- Linux x64、Node 24、DSH 0.2.3-alpha.4，具备原有 OpenCode 2.5.1 沙箱、可用的 `/proc/self/fd` 和系统 `/usr/bin/git`。OpenCode 已启用并检测到可用的免密模型。
+- Linux x64、Node 24、DSH 0.2.3-alpha.4，具备原有 OpenCode 2.5.1 沙箱、可用的 `/proc/self/fd` 和系统 `/usr/bin/git`。OpenCode 已启用并检测到该入口支持的免密模型。仅在普通文本目录中可见不足以授权单文件建议。
 - Octopus 的 `routing.localAgents.writePolicy` 必须是 `worktree`。默认的 `read-only`、直接写入策略 `workspace-write` 均拒绝本入口。**这项全局设置也会影响其他本地执行器的默认行为。** 本功能不会替用户改设置。
 - DSH 主会话当前的 `sandboxPolicy` 必须允许写入当前项目，且会话与工作目录仍有效。父会话使用允许项目写入的模式即可，不需要增加可写根、关闭沙箱或升到完全访问。宿主审批须为 `ask`，只有当次 `allowed-once` 有效。
 - 工作目录须为普通 Git 项目根。插件状态目录须已存在、与项目分开，且由当前用户控制。拒绝非空的 `worktreeSharedDirs`、`worktreeSetupCommand`、开启的 `worktreeSyncUncommitted` 以及项目根存在的 `.worktreeinclude`。不会默认链接 `node_modules`，也不运行初始化命令。

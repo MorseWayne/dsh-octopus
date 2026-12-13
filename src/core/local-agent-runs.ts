@@ -331,6 +331,7 @@ export interface SmartMergeDecision {
 
 export interface LocalAgentWorktreeInfo {
   /** A private single-file checkout. Never eligible for generic integration or cleanup. */
+  openCodeNative?: true;
   openCodeEdit?: { project: string; head: string; file: string; seal: string };
   agentMerge?: WorktreeAgentMerge;
   /** Explicit owner acknowledgement, never proof that a checkout is safe to delete. */
@@ -544,7 +545,10 @@ export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boo
 
 export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'phase' | 'threadId' | 'agent' | 'worktree'>): boolean {
   if (isLocalAgentRunLive(snapshot.phase)) return false;
-  if (!snapshot.agent || (snapshot.agent === 'opencode' && (!snapshot.threadId || snapshot.worktree))) return false;
+  if (!snapshot.agent) return false;
+  if (snapshot.agent === 'opencode' && (!snapshot.threadId || (snapshot.worktree &&
+      (!snapshot.worktree.openCodeNative || snapshot.worktree.openCodeEdit ||
+       snapshot.worktree.status !== 'active' || snapshot.phase !== 'completed')))) return false;
   if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;
 }
@@ -567,14 +571,21 @@ export function truncateRunText(value: string, maxChars: number): string {
 
 export function summarizeRunTokens(usage?: Record<string, unknown>): string | undefined {
   if (!usage) return undefined;
-  const num = (key: string): number | undefined => {
-    const raw = usage[key];
-    return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+  const num = (...keys: string[]): number | undefined => {
+    for (const key of keys) {
+      const raw = usage[key];
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
+    }
+    return undefined;
   };
-  const total = num('total_tokens');
-  const input = num('input_tokens');
-  const output = num('output_tokens');
-  const sum = total ?? (input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined);
+  const total = num('total_tokens', 'totalTokens');
+  const input = num('input_tokens', 'inputTokens');
+  const output = num('output_tokens', 'outputTokens');
+  const cachedRead = num('cached_read_tokens', 'cachedReadTokens');
+  const cachedWrite = num('cached_write_tokens', 'cachedWriteTokens');
+  const thought = num('thought_tokens', 'thoughtTokens');
+  const detailed = [input, output, cachedRead, cachedWrite, thought].filter((v): v is number => v !== undefined);
+  const sum = total ?? (detailed.length > 0 ? detailed.reduce((acc, v) => acc + v, 0) : undefined);
   if (sum === undefined || sum <= 0) return undefined;
   if (sum >= 1_000_000) return `${(sum / 1_000_000).toFixed(1)}M tok`;
   if (sum >= 1_000) return `${(sum / 1_000).toFixed(1)}k tok`;

@@ -1,6 +1,7 @@
 // Real browser scenario, bundled and invoked by scripts/test-ui-settings.mjs.
 // Only synthetic account data and mocked transports are used.
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, projectProbeStatus } from '../src/core/local-agents.ts';
+import type { OpenCodeAccountList, OpenCodeLocalProvider } from '../src/core/local-agent-accounts.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import type { ModelAuthorizationSnapshot } from '../src/ui/model-grants.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
@@ -75,20 +76,20 @@ async function until(predicate: () => unknown, description: string) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
-function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false) {
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false, first = false) {
   document.documentElement.lang = locale;
   const selections: Array<string | null> = [];
   const panels = { selectPanel(id: string | null) { selections.push(id); } };
   const initial: ParsedRoutingConfig = createDefaultRoutingConfig();
-  initial.builtins.quick = { binding: retained };
-  if (layout) {
+  if (!first) initial.builtins.quick = { binding: retained };
+  if (layout && !first) {
     initial.effortProfile = { preset: 'custom', light: 'minimal', standard: 'medium', heavy: 'max' };
     initial.scenarioRoutes = { engineering: {
       primary: { channel: 'local', agent: 'codex', model: 'old-model', accountId: 'acct-before' },
       fallback: { channel: 'local', agent: 'agy', model: 'old-fallback' }, effort: 'max',
     } };
   }
-  if (accounts) {
+  if (accounts && !first) {
     initial.localAgents = createDefaultLocalAgentsConfig();
     initial.localAgents.agents.opencode = { enabled: true };
     if (locale === 'en') initial.localAgents.agents.agy.command = '/fixture/unused-agy';
@@ -517,7 +518,10 @@ export async function run(scenario: string) {
     snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [], reviewProviders: [],
       config: { mcpBridge: true, sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
   };
-  const accounts = scenario.startsWith('accounts') ? accountService() : undefined;
+  const openCodeCapture = scenario.startsWith('accounts-opencode-picker-') ? 'picker'
+    : scenario === 'accounts-opencode-access-mobile-preview' ? 'access' : undefined;
+  const first = scenario === 'accounts-first' || !!openCodeCapture;
+  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify') : undefined;
   const layout = scenario === 'shared' || scenario === 'guard' || !!accounts;
   let probes = 0;
   Object.assign(window, {
@@ -554,11 +558,13 @@ export async function run(scenario: string) {
     },
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
-  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '' };
+  const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '',
+    picker: undefined as undefined | {x:number; y:number; width:number; height:number} };
   const capture = scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker' : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' || capture ? 'zh' : 'en';
-    const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts);
+    const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first);
+    if (accounts && first) accounts.state.enabled = () => fixture.saved().localAgents?.agents.opencode?.enabled === true;
     try {
       if (layout) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
@@ -588,9 +594,19 @@ export async function run(scenario: string) {
         target.click();
       }
       if (layout) {
-        if (accounts) {
+        if (accounts && first) {
+          await firstOpenCodeFlow(fixture, page, accounts, openCodeCapture);
+          if (openCodeCapture === 'picker') {
+            const menu = get('.oct-sel-menu').getBoundingClientRect();
+            report.picker = {x:menu.x,y:menu.y,width:menu.width,height:menu.height};
+            steps.push('Visible model menu at ' + [menu.x,menu.y,menu.width,menu.height].map(Math.round).join(', '));
+          }
+          steps.push(openCodeCapture ? 'OpenCode ' + openCodeCapture + ' with synthetic text-only models.'
+            : 'Enabled OpenCode from empty routes, refreshed, filtered, bound and saved a new account model. Verified reload and revocation.');
+        } else if (accounts) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
+          if (scenario === 'accounts-verify') steps.push('Owner consent, local provider preview and revocation, and account-specific Zen authorization and revocation.');
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
@@ -675,16 +691,26 @@ export async function run(scenario: string) {
 const cxId = 'cx-' + '1'.repeat(32);
 const ocId = 'oc-' + '2'.repeat(32);
 const ocModel = 'opencode/big-pickle';
+const privateModel = 'opencode/review-pro';
+const editModel = 'opencode/fixture-code-free';
+const localId = 'oc-' + '8'.repeat(32);
+const secondZen = 'oc-' + '9'.repeat(32);
+const localToken = 'a'.repeat(48);
+const localScope: OpenCodeLocalProvider = {
+  provider:'studio', source:'config', baseURL:'https://models.example.test/v1', models:['studio/org/model:variant'],
+};
 const fakeKey = 'fixture-only-opaque-value';
-function accountService() {
+export function accountService(writePreview = false, verify = false) {
   const state = {
+    enabled: () => true, revoked: false,
     actions: [] as string[], authorized: true, reject: false, refreshes: 0, invalid: false,
     cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000, denyAdd: false,
     preview: undefined as undefined | { agent?: string; accountId?: string },
   };
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
-    opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false }],
+    opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false },
+      ...(verify ? [{accountId:secondZen,label:'Research',enabled:true,busy:false}] : [])] as OpenCodeAccountList['accounts'],
   };
   const operationId = '3'.repeat(32);
   function inventory() {
@@ -700,11 +726,34 @@ function accountService() {
           ...rows.codex.filter(r => r.enabled).map(r => ({ ...r, signedIn: true, quotaState: 'ok' }))] : [] },
       { id: 'agy', label: 'AGY', enabled: true, available: false, accounts: [], models: [], probedAt: now,
         manifest: BUILTIN_AGENT_MANIFESTS.agy },
-      projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
+      !state.enabled() ? {id:'opencode', label:'OpenCode', enabled:false, available:false, models:[], probedAt:now}
+      : projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
         id: 'opencode', label: 'OpenCode', command: '/fixture/opencode', version: '2.5.1', enabled: true, available: true, verifiedMcpBridge: 'http',
-        declared: { loadSession: true, resume: true, httpMcp: true, image: true, fork: true },
-        accounts: rows.opencode.filter(r => r.enabled).map(r => ({ ...r, explicitOnly: true })),
-        models: [{ id: ocModel, label: 'Big Pickle', efforts: [] }], probedAt: now }),
+        declared: { loadSession: true, resume: true, httpMcp: true, image: !writePreview, fork: true },
+        accounts: [...rows.opencode.filter(r => r.enabled && !state.revoked).map(r => {
+          const paid = verify ? r.paidModels ?? [] : [{model:privateModel,expiresAt:now+60_000}];
+          return {accountId:r.accountId,label:r.label,origin:r.local ? 'local' as const : 'zen' as const,
+            explicitOnly:true as const,modelsComplete:true,
+            models:r.local?.models ?? [ocModel,...paid.map(g=>g.model),...(writePreview ? [editModel] : [])],
+            ...(!r.local && {zenPaidUntil:Object.fromEntries(paid.map(g=>[g.model,g.expiresAt]))})};
+        }),
+          ...(verify ? [] : [{accountId:localId,label:'Studio',origin:'local' as const,explicitOnly:true as const,
+            modelsComplete:true,models:['studio/alpha','studio/second']}])],
+        models: [
+          { id: ocModel, label: 'Big Pickle', efforts: [], openCode:{anonymous:true,price:'free'} },
+          ...(writePreview ? [
+            { id:editModel, label:'代码助手', efforts:[], imageInput:false, openCode:{anonymous:true,price:'free',nativeChat:true} as const },
+            { id:'opencode/fixture-read-free', label:'代码阅读', efforts:[], imageInput:false, openCode:{anonymous:true,price:'free'} as const },
+            ...Array.from({length:8},(_,i)=>({id:'opencode/fixture-text-'+i, label:'文本 '+i, efforts:[],
+              openCode:{anonymous:true,price:'free'} as const})),
+          ] : []),
+          { id: privateModel, label: 'Review Pro', efforts: [], openCode:{anonymous:false,price:'paid',origin:'zen'} },
+          ...(verify ? rows.opencode.flatMap(r => r.local?.models.map(id=>({id,label:id,efforts:[],
+            openCode:{anonymous:false,price:'unknown',origin:'local'} as const})) ?? []) : [
+            { id: 'studio/alpha', label: 'Alpha', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
+            { id: 'studio/second', label: 'Second', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
+          ]),
+        ], probedAt: now }),
     ] });
   }
   function handle(url: string, init?: RequestInit) {
@@ -734,7 +783,23 @@ function accountService() {
       if (body.action === 'status') rows.codex.push({ accountId: 'cx-' + '4'.repeat(32), label: 'Extra', enabled: true, busy: false });
       return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded' });
     }
-    if (body.action === 'add') {
+    if (verify && agent === 'opencode' && body.action === 'previewLocal') {
+      equal(body,{action:'previewLocal',authorize:true},'Explicit read authorization');
+      return Response.json({providers:[
+        {...localScope,token:localToken},
+        {provider:'other',baseURL:'https://other.example.test/v1',source:'login',models:['other/default'],token:'b'.repeat(48)},
+      ],issues:['models']});
+    }
+    if (verify && agent === 'opencode' && body.action === 'bindLocal') {
+      equal(body,{action:'bindLocal',token:localToken,label:'studio',acceptCharges:true},'Bind only the confirmed preview');
+      rows.opencode.push({accountId:localId,label:'studio',enabled:true,busy:false,explicitOnly:true,local:localScope});
+    } else if (verify && agent === 'opencode' && (body.action === 'grantPaid' || body.action === 'revokePaid')) {
+      const grant = body.action === 'grantPaid';
+      equal(body,{action:body.action,accountId:secondZen,model:privateModel,...(grant && {confirmCharges:true})},
+        'Only the named Zen identity and exact model can change');
+      const target = rows.opencode.find(row => row.accountId === secondZen)!;
+      target.paidModels = grant ? [{model:privateModel,expiresAt:Date.now()+86_400_000}] : [];
+    } else if (body.action === 'add') {
       if (target.protocol !== 'https:' || agent !== 'opencode' || !state.authorized || body.apiKey !== fakeKey ||
           Object.keys(body).sort().join(',') !== 'action,apiKey,label') state.invalid = true;
       if (state.reject || state.denyAdd) return Response.json({ error: fakeKey }, { status: state.denyAdd ? 403 : 409 });
@@ -744,7 +809,10 @@ function accountService() {
       if (!item) state.invalid = true;
       else if (body.action === 'rename') item.label = body.label;
       else if (body.action === 'setEnabled') item.enabled = body.enabled;
-      else if (body.action === 'remove') rows[agent].splice(rows[agent].indexOf(item), 1);
+      else if (body.action === 'remove') {
+        if (verify) equal(body,{action:'remove',accountId:localId},'Revoke only the new local binding');
+        rows[agent].splice(rows[agent].findIndex(r => r.accountId === body.accountId), 1);
+      }
       else state.invalid = true;
     }
     return Response.json({ accounts: rows[agent], limit: 8, canSubmitApiKey: state.authorized });
@@ -796,6 +864,81 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   check(/须在派单或场景中点名|Name OpenCode in the task or scenario/.test(renderedText(openCode())), 'Ready does not mean automatically selected');
   const oc = await manage(openCode());
   check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
+  if (scenario === 'accounts-verify') {
+    const waitForRefresh = async (before: number) => {
+      await settled(oc);
+      await until(() => state.refreshes > before && !button(t('routeRefresh'), page).disabled, 'account catalog refreshed');
+    };
+    const local = await edit(oc, 'Bind local provider');
+    equal(state.actions, ['opencode/list'], 'Opening the panel does not authorize file access');
+    check(!local.querySelector('input'), 'No external key or provider supplied by the caller');
+    click(local, 'Authorize read and preview');
+    await until(() => local.querySelectorAll('input[type=radio]').length === 2, 'synthetic provider choices');
+    const providers = Array.from(local.querySelectorAll<HTMLInputElement>('input[type=radio]'));
+    check(!providers.some(input=>input.checked) && !local.querySelector('input[type=checkbox]'), 'No implicit provider or consent');
+    check(renderedText(local).includes(localScope.models[0]!) && renderedText(local).includes(localScope.baseURL)
+      && !renderedText(local).includes('nested paths') && !page.innerHTML.includes(localToken), 'Public scope without token');
+    providers[0]!.click();
+    await until(() => local.querySelector('input[type=checkbox]'), 'provider-specific consent');
+    const accept = () => get<HTMLInputElement>('input[type=checkbox]', local);
+    check(button('Confirm binding', local).disabled && !accept().checked, 'Binding needs cost and destination consent');
+    accept().click();
+    await until(() => !button('Confirm binding',local).disabled, 'binding consent recorded');
+    providers[1]!.click();
+    await until(() => !accept().checked && button('Confirm binding',local).disabled, 'new destination resets consent');
+    providers[0]!.click();
+    await until(() => providers[0]!.checked && !accept().checked, 'reselect original provider');
+    accept().click();
+    await until(() => !button('Confirm binding',local).disabled, 'consent renewed');
+    let before = state.refreshes;
+    click(local,'Confirm binding');
+    await waitForRefresh(before);
+    const group = (name:string) => get('[role=group][aria-label="' + name + '"]',oc);
+    check(renderedText(group('studio').parentElement!).includes(localScope.models[0]!), 'Bound nested model is visible');
+    click(group('studio'),'Revoke binding');
+    await until(() => oc.querySelector('.dtr-account-edit'), 'local revoke confirmation');
+    check(renderedText(oc).includes('Local configuration and login stay unchanged.'), 'Revocation explains local file retention');
+    before = state.refreshes;
+    click(oc,'Confirm removal');
+    await waitForRefresh(before);
+    check(!oc.querySelector('[aria-label=studio]') && !renderedText(oc).includes(localScope.models[0]!), 'Local binding removed');
+
+    click(group('Research'),'Paid models');
+    await until(() => oc.querySelector('.dtr-account-edit'), 'Zen consent editor');
+    const billing = get('.dtr-account-edit',oc);
+    const grant = () => button('Authorize for 24 hours',billing);
+    check(grant().disabled && !billing.querySelector('input[type=checkbox]'), 'No default model or grant');
+    const choice = get<HTMLElement>('[role=combobox]',billing);
+    equal(renderedText(choice),'Select a model','No preselected paid model');
+    choice.click();
+    const paidOption = () => Array.from(document.querySelectorAll<HTMLElement>('[role=option]'))
+      .find(option => visible(option) && renderedText(option) === privateModel);
+    await until(paidOption, 'matching Zen catalog option');
+    paidOption()!.click();
+    await until(() => billing.querySelector('input[type=checkbox]'), 'explicit paid model selected');
+    const consent = get<HTMLInputElement>('input[type=checkbox]',billing);
+    check(grant().disabled && !consent.checked && renderedText(billing).includes(privateModel + ' with Research')
+      && renderedText(billing).includes('without a spending cap'), 'Consent identifies account, model and scope');
+    equal(count('opencode/grantPaid'),0,'Choosing a model does not grant permission');
+    consent.click();
+    await until(() => !grant().disabled, 'grant explicitly enabled');
+    before = state.refreshes;
+    grant().click();
+    await waitForRefresh(before);
+    equal(renderedText(button('Paid models',group('Work'))),'Paid models','Other Zen account unchanged');
+    click(group('Research'),'Paid models (1)');
+    await until(() => oc.querySelector('.dtr-account-edit'), 'active Zen grant');
+    check(renderedText(oc).includes('Expires') && renderedText(oc).includes('Requests already sent may incur charges.'), 'Grant expiry and revoke warning visible');
+    before = state.refreshes;
+    click(oc,'Revoke ' + privateModel);
+    await waitForRefresh(before);
+    check(button('Paid models',group('Research')).isConnected,'Selected Zen grant revoked');
+    equal(state.actions,['list','previewLocal','bindLocal','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a),
+      'Exactly one explicit action per change');
+    check(!state.invalid && !page.innerHTML.includes(localToken) && !page.innerHTML.includes(fakeKey) && !fixture.writes.length,
+      'No credentials, tokens or implicit routing changes');
+    return;
+  }
   const narrow = scenario.includes('narrow') || scenario.includes('mobile');
   if (scenario === 'accounts-http') {
     check(renderedText(oc).includes('HTTPS') && !oc.querySelector('input'), 'Remote HTTP refuses collection');
@@ -1060,4 +1203,151 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   const pinned = fixture.saved().scenarioRoutes?.['frontend-visual']?.primary;
   check(pinned?.channel === 'local' && pinned.agent === 'opencode' && pinned.accountId === 'oc-' + '5'.repeat(32), 'Persisted named account');
   check(!JSON.stringify(fixture.writes).includes(fakeKey), 'No key in settings writes');
+}
+
+async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }: ReturnType<typeof accountService>,
+  capture?: 'picker' | 'access') {
+  const { t, saved } = fixture;
+  const save = async () => {
+    const next = fixture.writes.length + 1;
+    await until(() => !button(t('save'), page).disabled, 'valid draft');
+    button(t('save'), page).click();
+    await until(() => fixture.writes.length === next && page.querySelector('[data-status=saved]'), 'settings persisted');
+  };
+  const primary = () => get('.dtr-scenario-row:not(.dtr-scenario-head) .dtr-scenario-cell', page);
+  const model = () => get<HTMLButtonElement>('[role=combobox]', primary());
+  const options = () => Array.from(document.querySelectorAll<HTMLElement>('.oct-sel-option'));
+  const auto = () => get<HTMLInputElement>('.dtr-editor label:has(input[type=checkbox][data-opencode-auto]) input', page);
+  check(!saved().scenarioRoutes && !saved().localAgents, 'Start with no configured executors or routes');
+  get('[data-agent-tab=opencode]', page).click();
+  await until(() => page.querySelector('[data-agent-id=opencode] [role=switch][aria-checked=false]'), 'OpenCode off by default');
+  get('[data-agent-id=opencode] [role=switch]', page).click();
+  await save();
+  check(state.enabled() && !saved().scenarioRoutes && !auto().checked, 'Enable alone does not create routes or opt in');
+  await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'OpenCode discovered after enable');
+  const refresh = async () => {
+    const count = state.refreshes;
+    button(t('routeRefresh'), page).click();
+    await until(() => state.refreshes > count && !button(t('routeRefresh'), page).disabled, 'fresh status');
+  };
+  await refresh();
+  if (capture) {
+    const mobile = capture === 'access';
+    const policy = t(mobile ? 'localAgentsWritePolicyDirect' : 'localAgentsWritePolicyWorktree');
+    const radio = Array.from(page.querySelectorAll<HTMLButtonElement>('.dtr-local-write-grid [role=radio]'))
+      .find(node => get('.dtr-mode-title',node).textContent === policy);
+    check(radio, 'Write policy control available');
+    radio.click();
+    const access = get('.dtr-oc-access', page);
+    const checkbox = (label:string) => get<HTMLInputElement>('input[aria-label="' + label + '"]', access);
+    const grant = checkbox(t(mobile ? 'ocDirectGrant' : 'ocTreeGrant'));
+    await until(() => !grant.disabled, 'matching OpenCode write switch enabled');
+    grant.click();
+    const hint = t(mobile ? 'ocDirectTurn' : 'ocTreeTurn');
+    await until(() => renderedText(access).includes(hint), 'write eligibility without image support');
+    checkbox(t('routeOpenCodeAuto')).click();
+    await until(() => auto().checked, 'shared automatic routing setting');
+    await save();
+    check(saved().localAgents?.agents.opencode?.[mobile ? 'directWrite' : 'nativeWrite'], 'Write opt-in persisted');
+    if (mobile) {
+      equal(innerWidth,360,'Mobile access viewport');
+      get('[data-agent-id=opencode]', page).scrollIntoView({block:'start',behavior:'instant'});
+      if (grant.getBoundingClientRect().bottom > get('.dtr-footer',page).getBoundingClientRect().top)
+        access.scrollIntoView({block:'center',behavior:'instant'});
+      check(visible(grant) && grant.checked && page.scrollWidth <= page.clientWidth + 1,'Visible mobile write controls without overflow');
+      return;
+    }
+    const positionPicker = async () => {
+      const trigger = model();
+      page.scrollTop += trigger.getBoundingClientRect().top - Math.round(innerHeight * 0.32);
+      await until(() => hitVisible(trigger), 'model trigger positioned inside the settings viewport');
+    };
+    const hitVisible = (node:HTMLElement) => {
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth &&
+        node.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+    };
+    const editOption = () => options().find(row => renderedText(row).includes(editModel));
+    await positionPicker();
+    model().click();
+    await until(() => editOption(), 'synthetic OpenCode edit option');
+    editOption()!.click();
+    await until(() => renderedText(primary()).includes(hint) && renderedText(primary()).includes(t('routeKeylessDefault')),
+      'keyless worktree selection with separate account control');
+    await positionPicker();
+    model().click();
+    await until(() => editOption(), 'reopen selected model');
+    const filters = get('.oct-sel-filters');
+    const zen = button('OpenCode · opencode', filters);
+    if (innerWidth <= 360) {
+      check(filters.scrollWidth > filters.clientWidth, 'Provider tabs can scroll on mobile');
+      filters.scrollLeft = filters.scrollWidth;
+      check(filters.scrollLeft > 0, 'Provider bar scrolls horizontally');
+      button('OpenCode · studio',filters).click();
+      await until(() => options().length === 2 && options().every(row=>renderedText(row).includes('studio/')), 'mobile provider switch');
+    }
+    zen.click();
+    await until(() => zen.getAttribute('aria-pressed') === 'true' && hitVisible(zen) && !!editOption(), 'selected filter visible');
+    const list = get('.oct-sel-list');
+    check(list.scrollHeight > list.clientHeight, 'long model list is scrollable');
+    list.scrollTop = list.scrollHeight;
+    check(list.scrollTop > 0, 'model list scrolls independently');
+    const search = get<HTMLInputElement>('.oct-sel-search-input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(search,'代码');
+    search.dispatchEvent(new Event('input',{bubbles:true}));
+    await until(() => options().length === 2 && editOption()?.getAttribute('aria-selected') === 'true', 'filtered selected edit model');
+    check(options().some(row=>renderedText(row).includes(t('ocWriteCapable'))) &&
+      options().some(row=>renderedText(row).includes(t('localAgentsReadOnlyTag'))), 'Write and read-only model labels');
+    // Wait for React effects and popover sizing before allowing a screenshot.
+    const menu = get('.oct-sel-menu');
+    const ready = () => {
+      const r = menu.getBoundingClientRect();
+      const anchor = model().getBoundingClientRect();
+      const gap = Math.min(Math.abs(r.top-anchor.bottom),Math.abs(r.bottom-anchor.top));
+      return r.width >= 280 && r.height >= 140 && gap <= 9 && getComputedStyle(menu).opacity === '1' &&
+        [model(),menu,search,zen,...options()].every(hitVisible) && search.value === '代码' &&
+        zen.getAttribute('aria-pressed') === 'true' && editOption()?.getAttribute('aria-selected') === 'true';
+    };
+    await until(ready,'visible, anchored picker with search, provider and selected model');
+    const rect = menu.getBoundingClientRect();
+    await new Promise(resolve => setTimeout(resolve,160));
+    const final = menu.getBoundingClientRect();
+    check(ready() && Math.abs(final.y-rect.y)<1 && Math.abs(final.x-rect.x)<1,'Stable screenshot geometry');
+    return;
+  }
+  model().click();
+  await until(() => options().some(row => renderedText(row).includes(privateModel)), 'discovery supplied the new model');
+  button('OpenCode · studio', get('.oct-sel-filters')).click();
+  await until(() => options().length === 2 && options().every(row => renderedText(row).includes('studio/')), 'filter by actual provider');
+  check(options().some(row => renderedText(row).includes(t('routeUnknownPrice'))), 'Unknown price shown');
+  button('OpenCode · opencode', get('.oct-sel-filters')).click();
+  await until(() => options().some(row => renderedText(row).includes(privateModel)), 'switch to Zen models');
+  const search = get<HTMLInputElement>('.oct-sel-search-input');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'REVIEW PRO');
+  search.dispatchEvent(new Event('input', {bubbles:true}));
+  await until(() => options().length === 1 && renderedText(options()[0]!).includes(privateModel), 'case-insensitive label search');
+  check([t('routePaid'),t('routeAccountOnly')].every(text => renderedText(options()[0]!).includes(text)), 'Account and price shown');
+  options()[0]!.click();
+  await until(() => primary().querySelectorAll('[role=combobox]').length === 2, 'account picker appeared');
+  check(button(t('save'), page).disabled && renderedText(primary()).includes(t('routeNeedsAccount')), 'No implicit pin for a paid model');
+  primary().querySelectorAll<HTMLElement>('[role=combobox]')[1]!.click();
+  await until(() => options().some(row => renderedText(row).includes('Work')), 'compatible accounts');
+  options().find(row => renderedText(row).includes('Work'))!.click();
+  await until(() => renderedText(primary()).includes('Work') && !button(t('save'), page).disabled, 'account binding staged');
+  auto().click();
+  await until(() => auto().checked, 'opt-in staged');
+  await save();
+  equal(saved().scenarioRoutes, {'frontend-visual':{primary:{channel:'local', agent:'opencode', model:privateModel, accountId:ocId}}}, 'Exact persisted route');
+  check(saved().localAgents?.agents.opencode?.autoParticipate, 'Independent opt-in saved');
+  fixture.unmount('fixture');
+  fixture.mount('fixture', 'settings.section');
+  await until(() => page.querySelector('.oct-launch > details > summary'), 'reopen settings');
+  get('.oct-launch > details > summary', page).click();
+  await until(() => page.querySelector('.dtr-scenario-cell') && renderedText(primary()).includes('Work'), 'binding restored');
+  check(auto().checked && renderedText(model()).includes(privateModel), 'selection restored after remount');
+  state.revoked = true;
+  await refresh();
+  await until(() => renderedText(primary()).includes(t('routeStaleAccount')), 'Revoked binding stays visible');
+  check(!renderedText(primary()).includes(ocId), 'No opaque account ID in stale binding');
+  equal(fixture.writes.length, 2, 'Refresh never replaces a binding');
 }

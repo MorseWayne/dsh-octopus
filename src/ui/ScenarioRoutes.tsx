@@ -1,11 +1,13 @@
 import { BenchmarkBoard, useBenchmarks } from './BenchmarkBoard.tsx';
 import * as React from 'react';
 import { BUILTIN_LIST } from '../core/categories.ts';
-import { effectiveLocalAgentsConfig, availableModelEfforts, localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, hasAutomaticOpenCodeModel, availableModelEfforts, openCodeAnonymous, localTurnWriteBoundary,
+  localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
 import type { ModelCatalog } from '../core/recommendations.ts';
 import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { localStatusView } from './local-agent-status.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
+import { localModelOptions, modelOnly, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import type { RoutingDraft, RoutingEditor, ScenarioReplacePreview } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
@@ -22,14 +24,16 @@ export function editScenarioRule(rule:ScenarioRouteRule, key:keyof ScenarioRoute
   return next;
 }
 
-export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, savedAgents, children, catalogBusy, sourcesCurrent, headingId }: {
+export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, savedAgents,
+  status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents))), children, catalogBusy, sourcesCurrent, headingId }: {
   headingId?: string;
   catalogBusy: boolean; sourcesCurrent(): boolean;
   t: Translate; draft: RoutingDraft; editor: RoutingEditor; catalog: ModelCatalog | undefined;
-  grants: readonly {provider:string; model:string}[]; disabled: boolean; savedAgents: LocalAgentsConfig | undefined; children: React.ReactNode;
+  grants: readonly {provider:string; model:string}[]; disabled: boolean; children: React.ReactNode;
+  savedAgents?: LocalAgentsConfig | undefined;
+  status?: ReturnType<typeof localStatusView>;
 }) {
   const locale = t('language') === 'zh' ? 'zh' : 'en';
-  const status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
   const discovery = React.useSyncExternalStore(status.subscribe,status.snapshot,status.snapshot);
   const { busy, error } = discovery;
   React.useEffect(() => { void status.load(false); }, [status]);
@@ -49,10 +53,22 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
   const conditions = inputs(discovery);
   const local = conditions[0];
   const recommendations = scenarioPreviews(...conditions);
-  const endpoints: RouteEndpoint[] = local.flatMap(s => s.models.map(m => ({channel:'local' as const, agent:s.id, model:m.id})));
+  const options = localModelOptions(local, t);
   for (const group of catalog?.groups ?? []) {
-    for (const m of group.models) endpoints.push({channel:'dsh',provider:group.id,model:m.id});
+    for (const m of group.models) options.push({
+      value: JSON.stringify({ channel: 'dsh', provider: group.id, model: m.id }),
+      label: 'DSH · ' + group.id + ' / ' + m.id, group: 'DSH · ' + group.id, detail: m.name,
+    });
   }
+  const byValue = new Map(options.map(o => [o.value, o]));
+  const modelOptions = {
+    primary: [{ value:'', label:t('octopusAuto') }, ...byValue.values()],
+    fallback: [{ value:'', label:t('routeNone') }, ...byValue.values()],
+  };
+  const ocEntry = config.agents.opencode;
+  const ocStatus = local.find(s => s.id === 'opencode');
+  const ocIssue = ocEntry?.enabled && !busy && !error && (openCodeIssue(ocStatus, t) ||
+    (ocEntry.autoParticipate && !hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
   function efforts(endpoint:RouteEndpoint | undefined) {
     if (!endpoint) return [];
     if (endpoint.channel==='dsh') return catalog?.groups.find(g=>g.id===endpoint.provider)?.models.find(m=>m.id===endpoint.model)?.reasoning?.efforts.map(e=>e.id) ?? [];
@@ -94,22 +110,9 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     const agentName = executor?.label ?? e.agent;
     const accountSuffix = e.accountId
       ? ' · ' + displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
-      : (showAutoAccount ? ' · ' + t('scenarioPreviewAutoAccount') : '');
+      : (showAutoAccount ? ' · ' + t(e.agent === 'opencode' ? 'routeKeylessDefault' : 'scenarioPreviewAutoAccount') : '');
     return agentName + ' / ' + e.model + accountSuffix;
   };
-
-  for (const rule of Object.values(routes)) {
-    if (rule.primary) endpoints.push(rule.primary);
-    if (rule.fallback) endpoints.push(rule.fallback);
-  }
-  // Models are unique per executor. Account binding is a separate optional choice.
-  function modelOnly(e: RouteEndpoint): RouteEndpoint {
-    return e.channel === 'local' ? { channel: e.channel, agent: e.agent, model: e.model }
-      : { channel: e.channel, provider: e.provider, model: e.model };
-  }
-  const options = [...new Map(endpoints.map(modelOnly).map(e => [JSON.stringify(e), {
-    value: JSON.stringify(e), label: formatEndpointLabel(e),
-  }])).values()];
 
   const groupTitle = (id: string): string => SCENARIO_GROUPS.find(g => g.id === id)?.[locale] ?? id;
   const actionDisabled = disabled || busy || actionBusy || catalogBusy || Boolean(benchmarks.busy);
@@ -164,6 +167,13 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
         const target = endpoint?.channel === 'local' ? endpoint : undefined;
         const executor = target && local.find(a => a.id === target.agent);
         const choices = executor && target ? namedOptions(executor, locale === 'zh', target.model) : [];
+        const value = endpoint ? JSON.stringify(modelOnly(endpoint)) : '';
+        const option = byValue.get(value);
+        const ocModel = target?.agent === 'opencode' && executor?.models.find(m => m.id === target.model);
+        const needsKey = !!ocModel && !openCodeAnonymous(ocModel);
+        const missing = !!endpoint && !option && !busy;
+        const mixed = id === '*' || id === 'scout-quick';
+        const boundary = localTurnWriteBoundary(config.writePolicy, id);
         const binding = target?.accountId;
         const stale = binding && !choices.some(c => c.value === binding);
         const title = t(key === 'primary' ? 'routePrimary' : 'routeFallback');
@@ -181,19 +191,29 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
         return <div key={key} className="dtr-scenario-cell">
           <span className="dtr-scenario-label">{title}</span>
           <OctopusSelect disabled={disabled} aria-label={aria}
-            value={endpoint ? JSON.stringify(modelOnly(endpoint)) : ''} onChange={pickModel}
-            options={[{value:'',label:t(key === 'primary' ? 'octopusAuto' : 'routeNone')},...options]}/>
+            value={value} onChange={pickModel} missingLabel={endpoint && formatEndpointLabel(modelOnly(endpoint))}
+            searchable searchPlaceholder={t('searchModels')} emptyText={t('noModels')} allGroupsLabel={t('routeAllProviders')}
+            minMenuWidth={320} aria-invalid={missing || !!option?.disabled}
+            options={modelOptions[key]}/>
+          {missing && <small className="dtr-text-warn">{t('routeStaleModel')}</small>}
+          {ocModel && <small className={option?.disabled ? 'dtr-text-warn' : 'dtr-muted'}>
+            {option?.disabled ? option.detail : openCodeModelDetail(ocModel, t, !!binding)}
+          </small>}
+          {ocModel && !option?.disabled && !stale && <small className="dtr-muted">
+            {openCodeWriteHint(config, boundary, t, executor, ocModel, !!binding)}
+            {mixed && boundary !== 'read-only' && ' ' + t('ocReadCategories')}
+          </small>}
           {!!choices.length && <OctopusSelect disabled={disabled || busy} size="sm"
-            aria-label={aria + ' · ' + t('octopusAccount')} aria-invalid={!!stale}
+            aria-label={aria + ' · ' + t('octopusAccount')} aria-invalid={!!stale || (needsKey && !binding)}
             value={binding ?? ''} onChange={pickAccount} options={[
-              {value:'', label: target?.agent === 'opencode' ? (locale === 'zh' ? '默认免密' : 'Default without a key') : t('scenarioPreviewAutoAccount')},
+              {value:'', disabled: needsKey, label: needsKey ? t('routeNeedsAccount') : t(target?.agent === 'opencode' ? 'routeKeylessDefault' : 'scenarioPreviewAutoAccount')},
               ...(stale ? [{value:binding, label:displayAccount(binding, executor?.accounts,t('octopusAccount')),disabled:true}] : []),
               ...choices,
             ]}/>}
           {stale && <span className="dtr-text-warn" role="status">
-            {locale === 'zh' ? '绑定账号当前不可用。' : 'Pinned account unavailable.'}
+            {t('routeStaleAccount')}
             <button type="button" className="dtr-link" disabled={disabled} onClick={() => pickAccount('')}>
-              {locale === 'zh' ? '解除绑定' : 'Clear pin'}
+              {t('routeClearPin')}
             </button>
           </span>}
           {binding && !stale && <small>{choices.find(c => c.value === binding)?.detail}</small>}
@@ -210,6 +230,7 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
   return <section className="dtr-section">
     <div className="dtr-local-cards-head"><h3 id={headingId} ref={heading} tabIndex={-1}>{t('scenarioRouting')}</h3>
       <div className="dtr-scenario-actions" aria-busy={actionBusy}>
+        <button type="button" disabled={busy || actionBusy} onClick={() => void status.load(true)}>{t('routeRefresh')}</button>
         <button type="button" disabled={actionDisabled} onClick={() => void suggest('fill')}>{t('scenarioFill')}</button>
         <button type="button" ref={previewButton} disabled={actionDisabled} onClick={() => void suggest('replace')}>{t('scenarioPreviewReplace')}</button>
       </div>
@@ -218,6 +239,19 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
       <OctopusSelect aria-label={locale==='zh'?'未指定模型时':'When no model is specified'} disabled={disabled} value={config.priority} options={[
         {value:'local-first',label:t('localAgentsPriorityLocal')},{value:'dsh-first',label:t('localAgentsPriorityDsh')}]}
          onChange={value=>editor.edit({...draft,localAgents:{...config,priority:value==='local-first'?'local-first':'dsh-first'}})}/></label>
+    {ocEntry?.enabled && <div className="dtr-stack">
+      <label className="dtr-check">
+        <input type="checkbox" data-opencode-auto disabled={disabled} checked={ocEntry.autoParticipate === true}
+          onChange={event => editor.edit({...draft, localAgents: {...config, agents: {...config.agents,
+            opencode: {...ocEntry, autoParticipate: event.currentTarget.checked}}}})}/>
+        {t('routeOpenCodeAuto')}
+      </label>
+      <small className="dtr-muted">{t('routeOpenCodeLimit')}</small>
+      {!ocIssue && ocEntry.autoParticipate && config.writePolicy !== 'read-only' && <small className="dtr-muted">
+        {openCodeWriteHint(config, config.writePolicy, t, ocStatus)} {t('ocReadCategories')}
+      </small>}
+      {ocIssue && <span role="status" className="dtr-text-warn">OpenCode · {ocIssue}</span>}
+    </div>}
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时，使用该模型，而不是此通道偏好。':'A global fallback model is configured. It takes precedence over this channel preference when no more specific rule matches.'}</p>}
     {fillNotice && <p role="status" className={fillNotice.tone === 'warn' ? 'dtr-warning' : 'dtr-muted'}>{fillNotice.text}</p>}
     {error && <p role="status">{t('localAgentsProbeUnavailable',{error})}</p>}

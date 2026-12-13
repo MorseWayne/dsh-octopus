@@ -16,6 +16,7 @@ import { parentAgentOptionsForDelegation } from '@deepseek-ai/dsh-subagent';
 import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { legacyScenarioTarget, resolveActiveRegistry } from '../../core/active-registry.ts';
 import { DEFAULT_LOCAL_AGENT_PRIORITY } from '../../core/local-agents.ts';
+import { openCodePairMatches } from '../../core/opencode.ts';
 import { isCandidateEffort, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, standaloneBrief, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
@@ -818,7 +819,7 @@ export class ReviewedDispatcher {
         workload:{type:'string',enum:[...workloads],required:true},depth:{type:'string',enum:['routine','complex'],required:true},
         difficulty:{type:'string',enum:['light','standard','heavy'],description:'Task difficulty for automatic effort.'},
         effort:{type:'string',description:'One-time effort override only. Omit for automatic effort.'},
-        agent:{type:'string',description:'Pin a local executor from the matched rule.'},model:{type:'string',description:'One-time model override.'},
+        agent:{type:'string',description:'Pin a local executor from the matched rule.'},model:{type:'string',description:'One-time model override. Use the full provider/model ID for OpenCode.'},
         accountId:{type:'string',description:'Pin a specific local account.'},
          requireTaskReport:{type:'boolean',description:'Require a run- and turn-bound local report for a specified deliverable. A submitted report is not acceptance.'},
         constraints:{type:'object',additionalProperties:false,properties:{
@@ -1071,6 +1072,11 @@ export class ReviewedDispatcher {
     }
     const channelPriority = initial.config.localAgents?.priority ?? DEFAULT_LOCAL_AGENT_PRIORITY;
     const hasOpenLocal = allowOpenLocal && localTool && isDeclared(localTool);
+    if (modelId && !agentId && !accountId && !requested) {
+      const owners = new Set(options.filter(o => o.model === modelId).map(o =>
+        o.channel === 'dsh' ? 'dsh:' + o.provider : 'local:' + o.agent));
+      if (owners.size > 1) throw new PreparationRefused('Ambiguous model. Specify the local agent or exact DSH target.');
+    }
     function* orderedOptions(): Generator<Option> {
       if (hasOpenLocal && channelPriority === 'local-first') yield {channel:'local'};
       if (open) {
@@ -1081,6 +1087,7 @@ export class ReviewedDispatcher {
       if (hasOpenLocal && channelPriority === 'dsh-first') yield {channel:'local'};
     }
     let dshUnconfirmed = false;
+    let localUnconfirmed = false;
     const workspaceNeeds = requiredOperations(constraints);
     const channel = team ? dshTurnInputs.team : dshTurnInputs.subagent;
     const dshRefusal = unsupportedTurnInputs(channel.label, channel, inputs);
@@ -1098,7 +1105,10 @@ export class ReviewedDispatcher {
         continue;
       }
       if (candidate.channel === 'local') {
-        if (open && dshUnconfirmed) throw new PreparationRefused('DSH readiness unconfirmed. '+excluded.join(' '));
+        if ((open || candidate.agent === 'opencode') && dshUnconfirmed)
+          throw new PreparationRefused('DSH readiness unconfirmed. '+excluded.join(' '));
+        if (candidate.agent === 'opencode' && localUnconfirmed)
+          throw new PreparationRefused('Local readiness unconfirmed. '+excluded.join(' '));
         if (taskId) {
           excluded.push('A Team taskId requires native Team dispatch and cannot be sent to a local executor.');
           continue;
@@ -1109,37 +1119,49 @@ export class ReviewedDispatcher {
         }
         if ((agentId && candidate.agent !== agentId) || (modelId && candidate.model !== modelId)) continue;
         const pinnedAccount = typeof accountId === 'string' ? accountId : candidate.accountId;
-        // Keep a caller's unqualified account unqualified until the shared selector
-        // has checked for collisions. A configured endpoint already names its agent.
-        const unqualified = !!accountId && !agentId;
+        // A saved executor/account must not break a tie for a caller's bare model or account.
+        const unqualified = !agentId && (!!accountId || !!modelId);
         const target = unqualified ? (typeof modelId === 'string' ? { model: modelId } : {})
           : candidate.agent ? { agent: candidate.agent, model: candidate.model } : {};
         let preview;
         try {
           preview = await bounded(window,this.access.previewLocal({
             category:cat.id, ...constraints, ...inputs, ...target,
-            ...(pinnedAccount && {accountId:pinnedAccount}),
+            ...(pinnedAccount && (!unqualified || !!accountId) && {accountId:pinnedAccount}),
             workload:scenario.workload,depth:scenario.depth,focus:scenario.focus,requiresImage:scenario.image,
             ...(difficulty !== undefined && {difficulty:difficulty as Difficulty}),...(effort && {effort})},window,agent));
         } catch {
           signal.throwIfAborted();
-          if (open) throw new PreparationRefused('Local readiness unconfirmed.');
+          if (open || candidate.agent === 'opencode') throw new PreparationRefused('Local readiness unconfirmed.');
+          localUnconfirmed = true;
           excluded.push(candidate.agent + (window.aborted ? ': preflight timed out' : ': local catalog unavailable'));
           continue;
         }
         if (!preview.ok) {
           if (preview.reason === 'effort-profile') throw new IncompatibleEffortProfile(preview.error);
-          if (open && preview.reason !== 'unavailable') throw new PreparationRefused(preview.error);
+          if ((open || unqualified || candidate.agent === 'opencode') && preview.reason !== 'unavailable')
+            throw new PreparationRefused(preview.error);
+          if (preview.reason !== 'unavailable') localUnconfirmed = true;
           excluded.push(preview.error);
           continue;
         }
         const choice = preview.selection;
-        if (unqualified && (choice.agent !== candidate.agent || choice.model !== candidate.model)) continue;
+        if (candidate.agent && (choice.agent !== candidate.agent || choice.model !== candidate.model)) continue;
+        if (choice.agent === 'opencode') {
+          if (choice.accountId !== pinnedAccount || (open && choice.accountId !== undefined))
+            throw new PreparationRefused('OpenCode account changed during preflight.');
+          // The child receives a complete tuple even when the caller supplied
+          // only one field. Never let that rewrite manufacture a billing pair.
+          if (pinnedAccount && !openCodePairMatches(pinnedAccount, choice.model,
+            typeof accountId === 'string' ? accountId : undefined, typeof modelId === 'string' ? modelId : undefined, rule))
+            throw new PreparationRefused('Specify both the OpenCode account and full model ID.');
+        }
         const body = JSON.stringify({category:cat.id,prompt:args.prompt,description:args.description,agent:choice.agent,model:choice.model,
           ...(requireTaskReport && {require_task_report:true}),
           ...(readPaths?.length && {read_paths:readPaths}),
           ...(imagePaths?.length && {image_paths:imagePaths}),
-          ...(pinnedAccount && {accountId:pinnedAccount}),...(choice.effort && {effort:choice.effort}),constraints:{...constraints,requiresImage:scenario.image},
+          ...(pinnedAccount && {accountId:pinnedAccount}),...(choice.effort && {effort:choice.effort}),constraints:{...constraints,requiresImage:scenario.image,
+            ...(open && choice.agent === 'opencode' && {requireFreeOpenCode:true})},
           depth:scenario.depth,workload:scenario.workload,run_in_background:true});
         const checkLocal = () => check(null,'local');
         checkLocal();

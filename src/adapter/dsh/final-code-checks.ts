@@ -1,3 +1,4 @@
+import { withNativeCheckWorkspace } from './opencode-native-worktree.ts';
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -22,12 +23,31 @@ export function finalScripts(path: string) {
 
 // Snapshot the mount plan once for the whole checkout. A bind destination may
 // remain as an empty directory after bwrap exits.
-export function finalSandboxArgs(checkout: string, repo: string) {
+export function finalSandboxArgs(checkout: string, repo: string, native = false) {
   const runtime = dirname(dirname(realpathSync(process.execPath)));
   const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
     '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp',
     '--ro-bind', '/usr', '/usr'];
   for (const path of ['/bin', '/lib', '/lib64']) if (existsSync(path)) args.push('--ro-bind', path, path);
+  if (native) {
+    args.push('--unshare-net', '--cap-drop', 'ALL', '--tmpfs', '/usr/local', '--bind', checkout, '/project');
+    // NVM and other self-contained Node installs may have no system npm. Do not
+    // mount the full prefix (which can contain the DSH installation or config).
+    const npm = join(runtime, 'lib/node_modules/npm');
+    const cli = join(npm, 'bin/npm-cli.js');
+    if (process.release.name === 'node' && !process.versions.electron && existsSync(cli) &&
+        realpathSync(cli) === cli && lstatSync(cli).isFile()) {
+      args.push('--ro-bind', realpathSync(process.execPath), '/runtime/bin/node',
+        '--ro-bind', npm, '/runtime/npm', '--symlink', '/runtime/npm/bin/npm-cli.js', '/runtime/bin/npm');
+    }
+    for (const path of ['/usr/bin/git', '/bin/git']) if (existsSync(path))
+      args.push('--ro-bind', '/dev/null', path);
+    for (const path of ['/usr/lib/git-core', '/usr/libexec/git-core']) if (existsSync(path))
+      args.push('--tmpfs', path, '--remount-ro', path);
+    return [...args, '--remount-ro', '/', '--setenv', 'PATH', '/runtime/bin:/usr/bin:/bin',
+      '--setenv', 'npm_config_offline', 'true', '--setenv', 'npm_config_update_notifier', 'false',
+      '--setenv', 'HOME', '/tmp', '--setenv', 'TMPDIR', '/tmp', '--setenv', 'CI', 'true', '--chdir', '/project'];
+  }
   args.push('--ro-bind', runtime, '/runtime', '--bind', checkout, '/project', '--ro-bind', '/dev/null', '/project/.git');
   const dependencies = join(repo, 'node_modules');
   const local = join(checkout, 'node_modules');
@@ -106,6 +126,7 @@ export type BaselineCache = Map<string, Map<string, BaselineResult>>;
 export interface FinalCheckOptions {
   run?: CheckRunner;
   cache?: BaselineCache;
+  isolatedNative?: boolean;
   budgetSeconds?: number;
   timeoutSeconds?: number;
 }
@@ -120,8 +141,13 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
   if (!Number.isInteger(perScript) || perScript < 1 || perScript > 7200) throw new Error('invalid_script_timeout');
   const deadline = performance.now() + budget * 1000;
   const run = options.run ?? runFinalScript;
-  async function runThrough(path: string, scripts: string[]) {
-    const args = finalSandboxArgs(path, repo);
+  async function runThrough(path: string, scripts: string[]): Promise<Results> {
+    if (!scripts.length) return new Map();
+    if (options.isolatedNative) return withNativeCheckWorkspace(path, signal, copy => runScripts(copy, scripts));
+    return runScripts(path, scripts);
+  }
+  async function runScripts(path: string, scripts: string[]) {
+    const args = finalSandboxArgs(path, repo, options.isolatedNative);
     const results: Results = new Map();
     for (const script of scripts) {
       signal.throwIfAborted();
@@ -137,7 +163,7 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
 
   const candidate = await runThrough(checkout, finalScripts(checkout));
   const failed = [...candidate.keys()].filter(name => candidate.get(name)!.status === 'failed');
-  const key = JSON.stringify([repo, head]);
+  const key = JSON.stringify([repo, head, !!options.isolatedNative]);
   const baseline = new Map(options.cache?.get(key));
   const missing = failed.filter(name => !baseline.has(name));
   if (missing.length && performance.now() < deadline) {

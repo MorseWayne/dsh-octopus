@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import { persistenceWarning, writePrivateJson, type TurnReference } from './local-agent-turn-history.ts';
@@ -22,6 +22,30 @@ interface Manifest {
 
 // Only the writer chooses filenames. Imported run IDs are opaque map keys.
 const shardName = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/;
+
+/** Read one legacy binding without loading the tracker or cleaning saved state. */
+export function readStoredRunSnapshot(path: string, runId: string): LocalAgentRunSnapshot | undefined {
+  function read<T>(file: string): T {
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.uid !== process.getuid?.() || st.nlink !== 1 || (st.mode & 0o077) ||
+          st.size > 32 * 1024 * 1024 || realpathSync.native('/proc/self/fd/' + fd) !== file)
+        throw new Error('Invalid saved run file');
+      return JSON.parse(readFileSync(fd, 'utf8')) as T;
+    } finally { closeSync(fd); }
+  }
+  const index = read<LegacyIndex | Manifest>(path);
+  if (index.version === 1 || index.version === 2) return index.runs.find(row => row.runId === runId);
+  if (index.version !== 3) throw new Error('Unsupported run index version');
+  const row = index.runs.find(row => row.runId === runId);
+  if (!row) return undefined;
+  if (!shardName.test(row.file)) throw new Error('Invalid saved run filename');
+  const dir = path + '.runs';
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o077)) throw new Error('Invalid saved run directory');
+  return read<StoredRun>(join(dir, row.file)).snapshot;
+}
 
 export class LocalAgentRunStore {
   private readonly path: string;

@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { build } from 'esbuild';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -97,6 +98,12 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
   html { font-size: 16px; }
   body { margin: 0; font: 14px var(--dsw-font-family); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
   #fixture { max-width: ${scenario === 'medium' ? 619 : ['wide', 'atlas-preview'].includes(scenario) ? 1080 : 780}px; margin-inline: auto; padding: 12px; }
+  ${scenario.startsWith('accounts-opencode-picker') ? `
+    /* Keep the screenshot viewport fixed. Only the settings pane scrolls. */
+    html, body { height: 100%; overflow: hidden; }
+    #fixture { box-sizing: border-box; height: 100%; overflow: auto; overflow-anchor: none; max-width: 980px; }
+    .oct-sel-menu { animation: none !important; }
+  ` : ''}
   #result { display: none; }
 </style></head><body${scenario === 'narrow' ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
@@ -124,6 +131,42 @@ const framedPage = scenario => `<!doctype html><meta charset="utf-8">
   frame.srcdoc = ${JSON.stringify(page(scenario)).replace(/</g, '\\u003c')};
 </script>`;
 
+// A DOM result alone cannot detect an empty compositor frame. Check the actual
+// menu area in Chromium's 8-bit RGB(A) PNG for text contrast along scanlines.
+function assertPaintedPicker(png, rect, framed) {
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  const stride = png[25] === 6 ? 4 : 3;
+  assert(png[24] === 8 && [2,6].includes(png[25]) && png[28] === 0, 'Unexpected screenshot format');
+  const left = Math.ceil(rect.x + (framed ? (width - 360) / 2 : 0)) + 5;
+  const right = left + Math.floor(rect.width) - 10;
+  const top = Math.ceil(rect.y) + 5, bottom = top + Math.floor(rect.height) - 10;
+  assert(left >= 0 && right <= width && top >= 0 && bottom <= height, 'Picker outside the captured frame');
+  const chunks = [];
+  for (let pos = 8; pos < png.length;) {
+    const size = png.readUInt32BE(pos);
+    if (png.toString('ascii',pos+4,pos+8) === 'IDAT') chunks.push(png.subarray(pos+8,pos+8+size));
+    pos += 12 + size;
+  }
+  const pixels = inflateSync(Buffer.concat(chunks));
+  const green = new Uint8Array(width);
+  let textLines = 0;
+  for (let y = 0; y < bottom; ++y) {
+    const start = y * (1 + width * stride), filter = pixels[start];
+    let diagonal = 0, edges = 0;
+    for (let x = 0; x < right; ++x) {
+      const a = green[x-1] ?? 0, b = green[x], c = diagonal;
+      const pa = Math.abs(b-c), pb = Math.abs(a-c), pc = Math.abs(a+b-2*c);
+      const predictor = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a+b)>>1
+        : pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      green[x] = pixels[start + 2 + x*stride] + predictor;
+      if (x >= left && Math.abs(green[x]-a) > 32) edges++;
+      diagonal = b;
+    }
+    if (y >= top && edges >= 12) textLines++;
+  }
+  assert(textLines >= 12, 'Picker screenshot is blank or missing readable model rows');
+}
+
 const scratch = await mkdtemp(join(tmpdir(), 'dtr-ui-flow-'));
 try {
   const previews = process.env.DTR_TEST_SCREENSHOTS === '1' ? await mkdtemp(join(tmpdir(), 'dtr-ui-previews-')) : undefined;
@@ -137,12 +180,17 @@ try {
     { scenario: 'legacy', window: '960,850' },
     { scenario: 'shared', window: '1100,920' },
     { scenario: 'guard', window: '960,850' },
+    { scenario: 'accounts-first', window: '1100,940' },
+    { scenario: 'accounts-verify', window: '1100,940' },
     { scenario: 'accounts', window: '1100,940' },
     { scenario: 'accounts-http', window: '960,850' },
     { scenario: 'accounts-narrow', window: '960,920' },
     ...(!previews ? [] : [
       { scenario: 'accounts-preview', window: '1100,1080', png: join(previews, 'accounts-preview.png') },
       { scenario: 'accounts-mobile-preview', window: '960,920', png: join(previews, 'accounts-mobile-preview.png') },
+      { scenario: 'accounts-opencode-picker-preview', window: '1280,1050', png: join(previews, 'opencode-picker.png') },
+      { scenario: 'accounts-opencode-picker-mobile-preview', window: '960,920', png: join(previews, 'opencode-picker-mobile.png') },
+      { scenario: 'accounts-opencode-access-mobile-preview', window: '960,920', png: join(previews, 'opencode-access-mobile.png') },
       { scenario: 'routing-preview', window: '1300,1220', png: join(previews, 'routing-preview.png') },
       { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
     ]),
@@ -153,13 +201,15 @@ try {
   let failed = false;
   for (const { scenario, window, png } of browsers) {
     const html = join(scratch, `${scenario}.html`);
-    await writeFile(html, ['narrow', 'accounts-narrow', 'accounts-mobile-preview', 'accounts-preview'].includes(scenario) ? framedPage(scenario) : page(scenario));
+    const framed = ['narrow','accounts-narrow','accounts-preview'].includes(scenario) || scenario.endsWith('-mobile-preview');
+    await writeFile(html, framed ? framedPage(scenario) : page(scenario));
     const url = pathToFileURL(html);
     const result = spawnSync(chrome, [
       '--headless', '--disable-gpu', '--disable-background-networking', '--disable-component-update',
       '--disable-sync', '--disable-extensions', '--metrics-recording-only', '--no-first-run', '--no-default-browser-check',
       '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND',
       '--disable-smooth-scrolling', '--run-all-compositor-stages-before-draw',
+      ...(scenario.startsWith('accounts-opencode-picker') ? ['--force-device-scale-factor=1'] : []),
       '--dump-dom', '--virtual-time-budget=12000', `--window-size=${window}`,
       ...(png ? [`--screenshot=${png}`] : []),
       `--user-data-dir=${join(scratch, scenario)}`, url.href,
@@ -180,11 +230,18 @@ try {
     const report = JSON.parse(Buffer.from(data, 'hex').toString());
     assert.match(report.react ?? '', /^19\.3\./, 'Expected shared React 19.3');
     assert.equal(report.renderer, report.react, 'Expected matching host ReactDOM renderer');
+    if (report.ok && png) {
+      await access(png, constants.R_OK);
+      if (scenario.startsWith('accounts-opencode-picker')) {
+        try { assertPaintedPicker(await readFile(png), report.picker, framed); }
+        catch (error) { report.ok = false; report.error = `${error.message} · ${png}`; }
+      }
+    }
     if (!report.ok) failed = true;
     console[report.ok ? 'log' : 'error'](`${scenario}: ${report.ok ? 'PASS' : 'FAIL'} (React ${report.react}, viewport ${report.viewport})`);
     for (const step of report.steps) console.log(`  ${step}`);
     if (report.error) console.error(report.error);
-    if (report.ok && png) { await access(png, constants.R_OK); console.log(`  Offline preview: ${png}`); }
+    if (report.ok && png) console.log(`  Offline preview: ${png}`);
   }
   if (failed) process.exitCode = 1;
 } finally {

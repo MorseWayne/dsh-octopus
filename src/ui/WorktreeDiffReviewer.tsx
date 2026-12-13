@@ -1,6 +1,7 @@
 import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
-import { isOpenCodeEditWorktree, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
+import { isOpenCodeEditWorktree, needsOpenCodeSmartMerge, readWorktreeAgentMerge } from './worktree-agent-merge.ts';
+import { OpenCodeSmartMergeEntry } from './SessionSmartMergeControls.tsx';
 import * as React from 'react';
 import type { DiffAnnotation, ParsedDiffFile, ParsedDiffLine } from '../core/diff-annotations.ts';
 import { tokenizeSyntaxLine, type DiffLanguage } from '../core/diff-syntax.ts';
@@ -86,6 +87,7 @@ export function FileDiffLoadNotice({ file, state, isZh, onRequest, compact = fal
 
 export interface WorktreeDiffReviewerProps {
   runId: string;
+  sessionId?: string | undefined;
   worktree: LocalAgentWorktreeInfo;
   diffData: LocalAgentDiffResponse | null;
   parsedFiles?: readonly ParsedDiffFile[];
@@ -1227,6 +1229,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     onResolveConflict,
   } = props;
   const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const native = needsOpenCodeSmartMerge(worktree);
   const agentMerge = readWorktreeAgentMerge(worktree);
   const processingAgentMerge = agentMerge?.status === 'processing';
 
@@ -1840,7 +1843,8 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
           {!live && worktree.status === 'active' && (
             <>
               <span className="oct-dv-sep" aria-hidden="true" />
-              {!reviewOnly && (
+              {native ? <OpenCodeSmartMergeEntry runId={runId} sessionId={props.sessionId} t={t} className="oct-dv-btn oct-dv-btn-primary"/>
+                : !reviewOnly && (
                 <button
                   type="button"
                   className="oct-dv-btn oct-dv-btn-primary"
@@ -1865,7 +1869,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       <WorktreeAgentMergeNotice worktree={worktree} t={t} className="oct-dv-subbar" />
 
-      {!live && !reviewOnly && worktree.status === 'active' && confirmAction === 'merge' && (
+      {!live && !reviewOnly && !native && worktree.status === 'active' && confirmAction === 'merge' && (
         <div className="oct-dv-subbar">
           <WorktreeMergeNotice preview={preflight ?? null} t={t}/>
           <label className="oct-dv-radio">
@@ -1929,7 +1933,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       {feedback && (
         <div className="oct-dv-subbar" role={feedback.tone === 'error' ? 'alert' : 'status'} data-tone={feedback.tone}>
           <div style={{ flex: '1 1 auto' }}>{feedback.conflicts ? <ConflictFiles conflicts={feedback.conflicts} t={t}/> : feedback.text}</div>
-          {feedback.conflict && !reviewOnly && canResume && !live && worktree.status === 'active' && (
+          {feedback.conflict && !reviewOnly && !native && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
               className="oct-dv-btn oct-dv-btn-primary"

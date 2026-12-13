@@ -20,6 +20,7 @@ import { projectWorkspace } from '../src/adapter/engines/opencode/workspace.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { freeMetadataCatalog } from './fixtures/opencode-catalog.ts';
 import { NativeHarness } from './helpers.ts';
 
 const model = 'opencode/big-pickle';
@@ -111,7 +112,19 @@ async function fixture(t: TestContext, options: { noSandbox?: boolean; noApprova
   };
   router = new TeamRouter(ctx, { routing: config, stateDir } as never);
   const local = router.localAgents;
-  const adapter = createOpenCodeAdapter(stateDir, peer);
+  const adapter = createOpenCodeAdapter(stateDir, async input => {
+    if (!input.catalogProbe) return peer(input);
+    const result = await peer(input);
+    return {
+      ...result,
+      models: [{ id: model, label: 'Big Pickle', efforts: ['low', 'high'], isDefault: true },
+        { id: 'opencode/new-3.5', label: 'New 3.5', efforts: ['low', 'high'], isDefault: false }],
+      keylessCatalog: freeMetadataCatalog(
+        { id: 'big-pickle', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } },
+        { id: 'new-3.5', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } },
+      ),
+    };
+  });
   const registry = local.adapterRegistry;
   for (const id of ['agy', 'codex']) t.mock.method(registry.get(id), 'probe', async () => ({ id, enabled: false, available: false, models: [] }));
   t.mock.method(registry.get('opencode'), 'probe', adapter.probe);
@@ -502,4 +515,12 @@ test('background round returns evidence on the same turn, each new edit requires
   assert.equal(f.approvals.length, 2);
   assert.equal(f.prompts.length, 1);
   assert.ok((await f.actions.discard!(first.runId)).ok);
+});
+
+test('single-file edit still works on big-pickle with catalog variants and stays denied on dynamic free models', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.dispatch({ model: 'opencode/new-3.5' }), /opencode_denied/);
+  const ok = await f.dispatch();
+  assert.equal(ok.status, 'completed');
+  assert.ok((await f.actions.discard!(ok.runId)).ok);
 });

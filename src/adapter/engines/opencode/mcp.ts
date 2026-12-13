@@ -1,6 +1,7 @@
 import { createServer, request } from 'node:http';
 import { open } from 'node:fs/promises';
 import { allowedOpenCodeModel } from '../../../core/opencode.ts';
+import { checkSelection, modelSettings, type OpenCodeSelection } from './catalog.ts';
 
 export const mcpPort = 18444;
 const sandboxOrigin = `http://127.0.0.1:${mcpPort}`;
@@ -72,19 +73,26 @@ export interface OpenCodeMcpGrant {
   assertSucceeded(answer?: string): void;
 }
 
-// Keep the anonymous Team and probe configurations unchanged. A shared
-// turn also pins the auxiliary models that may see the native history.
-export function keylessMcpConfig(grant: OpenCodeMcpGrant | undefined, model?: string) {
+// Enumeration has no model. Every actual Team or shared prompt pins its auxiliary models.
+export function keylessMcpConfig(
+  grant: OpenCodeMcpGrant | undefined,
+  model?: string,
+  selection?: OpenCodeSelection,
+  effort?: string,
+) {
   const names = grant?.toolNames.map(name => grant.serverName + '_' + name) ?? [];
   const permissions = [
     { action: '*', resource: '*', effect: 'deny' },
     ...names.map(action => ({ action, resource: '*', effect: 'allow' })),
   ];
-  if (grant && !grant.context) return { permissions };
-  if (!allowedOpenCodeModel(model)) throw new Error('Invalid OpenCode model');
+  if (grant && !grant.context && model === undefined) return { permissions };
+  if (!grant) {
+    if (!allowedOpenCodeModel(model) || effort !== undefined) throw new Error('Invalid OpenCode model');
+  } else {
+    checkSelection(model, selection, false, effort);
+  }
   return {
-    model, small_model: model, enabled_providers: ['opencode'],
-    agents: { title: { model }, summary: { model }, compaction: { model } },
+    ...modelSettings(model!),
     policies: [
       { action: 'provider.use', resource: '*', effect: 'deny' },
       { action: 'provider.use', resource: 'opencode', effect: 'allow' },

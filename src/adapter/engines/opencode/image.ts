@@ -1,5 +1,6 @@
 import { allowedOpenCodeModel, OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
 import { imageVerifications } from './image-verifications.ts';
+import { modelSettings } from './catalog.ts';
 
 export function verifiedImageModel(model: unknown): model is string {
   if (typeof model !== 'string' || !/^opencode\/[a-z0-9][a-z0-9.-]{0,99}-free$/.test(model) || allowedOpenCodeModel(model))
@@ -20,8 +21,7 @@ export interface OpenCodeImage {
 export function imageConfig(model: unknown) {
   if (!verifiedImageModel(model)) throw new OpenCodeFailure('opencode_image_model');
   return {
-    model, small_model: model, enabled_providers: ['opencode'],
-    agents: { title: { model }, summary: { model }, compaction: { model } },
+    ...modelSettings(model),
     policies: [
       { action: 'provider.use', resource: '*', effect: 'deny' },
       { action: 'provider.use', resource: 'opencode', effect: 'allow' },

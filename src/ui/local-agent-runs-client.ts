@@ -225,10 +225,17 @@ export async function deleteLocalAgentRun(runId: string, options?: { discardWork
   }
 }
 
+interface ResumeOptions {
+  accountId?: string;
+  model?: string;
+  effort?: string;
+  images?: LocalAgentImageAttachment[];
+}
+
 export async function resumeLocalAgentRun(
   runId: string,
   prompt: string,
-  options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] },
+  options?: ResumeOptions,
 ): Promise<{ ok: true; turn: number } | { ok: false; error: string }> {
   try {
     const res = await fetchRoute(LOCAL_AGENT_RESUME_PATH, {
@@ -238,6 +245,7 @@ export async function resumeLocalAgentRun(
       body: JSON.stringify({
         runId,
         prompt,
+        ...(options?.accountId ? { accountId: options.accountId } : {}),
         ...(options?.model ? { model: options.model } : {}),
         ...(options?.effort ? { effort: options.effort } : {}),
         ...(options?.images?.length ? { images: options.images } : {}),
@@ -296,16 +304,19 @@ export async function queueLocalAgentAction(
   }
 }
 
+interface HandoffOptions {
+  targetAgent: LocalAgentId;
+  accountId?: string;
+  model?: string;
+  effort?: string;
+  prompt?: string;
+  shareWorktree?: boolean;
+  approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
+}
+
 export async function handoffLocalAgentRun(
   runId: string,
-  req: {
-    targetAgent: LocalAgentId;
-    model?: string;
-    effort?: string;
-    prompt?: string;
-    shareWorktree?: boolean;
-    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
-  },
+  req: HandoffOptions,
 ): Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }> {
   try {
     const res = await fetchRoute(LOCAL_AGENT_HANDOFF_PATH, {
@@ -1043,7 +1054,7 @@ export interface LocalAgentRunDetailState {
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
   refresh: (run?: LocalAgentRunSnapshot) => void;
   cancel: () => Promise<boolean>;
-  resume: (prompt: string, options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] }) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
+  resume: (prompt: string, options?: ResumeOptions) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
   queueAction: (req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
     itemId?: string;
@@ -1052,14 +1063,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     model?: string;
     effort?: string;
   }) => Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }>;
-  handoff: (req: {
-    targetAgent: LocalAgentId;
-    model?: string;
-    effort?: string;
-    prompt?: string;
-    shareWorktree?: boolean;
-    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
-  }) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }>;
+  handoff: (req: HandoffOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }>;
 } {
   const [state, setState] = React.useState<LocalAgentRunDetailState>({
     loading: Boolean(runId),
@@ -1185,7 +1189,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     return ok;
   }, [runId, state.run]);
 
-  const resume = React.useCallback(async (prompt: string, options?: { model?: string; effort?: string; images?: LocalAgentImageAttachment[] }) => {
+  const resume = React.useCallback(async (prompt: string, options?: ResumeOptions) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await resumeLocalAgentRun(runId, prompt, options);
     if (result.ok) reconnectRef.current?.();
@@ -1206,14 +1210,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
     return result;
   }, [runId]);
 
-  const handoff = React.useCallback(async (req: {
-    targetAgent: LocalAgentId;
-    model?: string;
-    effort?: string;
-    prompt?: string;
-    shareWorktree?: boolean;
-    approvalPolicy?: import('../core/agent-adapter.ts').DelegatedApprovalPolicy;
-  }) => {
+  const handoff = React.useCallback(async (req: HandoffOptions) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await handoffLocalAgentRun(runId, req);
     if (result.ok) reconnectRef.current?.();

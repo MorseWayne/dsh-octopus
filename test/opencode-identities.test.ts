@@ -11,6 +11,10 @@ import { spawnOwnedProcess } from '../src/adapter/engines/agy/acp/process-tree.t
 import { bindOpenCodeCli, pinOpenCodeCli, snapshotOpenCodeCli } from '../src/adapter/engines/opencode/pinned-cli.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
 import { zenConfig } from '../src/adapter/engines/opencode/zen.ts';
+import { parseModelCatalog, parseModelMetadata } from '../src/adapter/engines/opencode/catalog.ts';
+import { catalogRow, freeCatalog, zero } from './fixtures/opencode-catalog.ts';
+import { openCodeExplicitTarget, openCodeModelAvailable, paidZenCandidates } from '../src/core/opencode.ts';
+import { OPENCODE_PAID_DURATION_MS, OPENCODE_PAID_MODEL_LIMIT } from '../src/core/local-agent-accounts.ts';
 
 const model = 'opencode/big-pickle';
 const marker = 'sk-synthetic-ABC123456789';
@@ -204,6 +208,63 @@ test('anonymous probes and legacy resumes stay keyless, named sessions cannot sw
   assert.equal(anonymous.mock.callCount(), 3);
 });
 
+test('static Zen discovery reads no keys and each account can select only its own confirmed free models', linux, async t => {
+  const { dir, manage, manager, probe, anonymous, request, reads } = await fixture(t);
+  const first = (await manage(add))[0]!.accountId;
+  const second = (await manage({ ...add, label: 'Other', apiKey: other }))[1]!.accountId;
+  const zenOnly = 'opencode/zen-only';
+  const shared = 'opencode/shared-free';
+  const paid = 'opencode/paid-free';
+  const unknown = 'opencode/no-price';
+  const keylessCatalog = freeCatalog('big-pickle');
+  const observed = probe.models;
+  const zenCatalog = parseModelCatalog([catalogRow('shared-free'), catalogRow('zen-only'),
+    catalogRow('paid-free', [{ ...zero, input: 1 }]), catalogRow('no-price', [])]);
+  let failed = false;
+  const adapter = createOpenCodeAdapter(dir, async input => {
+    assert.ok(input.catalogProbe);
+    assert.equal(input.prompt, undefined);
+    assert.equal(input.identity, undefined);
+    return { ...await anonymous(input), models: observed, keylessCatalog, ...(!failed && { zenCatalog }) };
+  }, manager.turns, async command => (await manager.routingAccounts(command)).map(row => ({
+    ...row, models: row.accountId === first ? [zenOnly, shared, paid, unknown] : [shared],
+  })));
+  const refresh = async () => Object.assign(probe, await adapter.probe({ enabled: true, command: request.command }));
+  reads.length = 0;
+  const status = await refresh();
+  assert.equal(status.signedIn, undefined);
+  assert.deepEqual(status.accounts, [
+    { accountId: first, label: add.label, explicitOnly: true, modelsComplete: true, quotaState: 'unknown', models: [shared, zenOnly] },
+    { accountId: second, label: 'Other', explicitOnly: true, modelsComplete: true, quotaState: 'unknown', models: [shared] },
+  ]);
+  assert.ok(reads.every(key => key === index));
+  assert.doesNotMatch(JSON.stringify(status), /sk-synthetic|keyHash|binding/);
+  const target = { ...request, cliModel: zenOnly, accountId: first };
+  reads.length = 0;
+  for (const patch of [{ accountId: undefined }, { accountId: second }, { cliModel: model }, { cliModel: paid }, { cliModel: unknown }])
+    await assert.rejects(adapter.executeTurn({ ...target, ...patch }), { code: 'opencode_model' });
+  assert.deepEqual(reads, []);
+  const firstTurn = await adapter.executeTurn(target);
+  assert.equal(firstTurn.response, digest('Bearer ' + marker));
+  const resume = { ...target, resumeThreadId: firstTurn.threadId! };
+  await assert.rejects(adapter.executeTurn({ ...resume, accountId: second, cliModel: shared }), { code: 'opencode_session_mismatch' });
+  assert.equal((await adapter.executeTurn({ ...target, runId: 'next', accountId: second, cliModel: shared })).response,
+    digest('Bearer ' + other));
+  assert.deepEqual(reads.filter(key => key !== index), [index + '-' + first, index + '-' + second]);
+  // Change the host's current inventory independently of the adapter's copy.
+  reads.length = 0;
+  status.accounts[0]!.models = [shared];
+  await assert.rejects(adapter.executeTurn(resume), { code: 'opencode_account' });
+  assert.ok(reads.every(key => key === index));
+  failed = true;
+  const next = await adapter.probe({ enabled: true, command: request.command });
+  assert.equal(next.available, true);
+  assert.equal(next.accounts, undefined);
+  assert.deepEqual(next.models.map(m => m.id), [model]);
+  await assert.rejects(adapter.executeTurn(resume), { code: 'opencode_model' });
+  assert.ok(reads.every(key => key === index));
+});
+
 test('verified CLI snapshot survives in-place writes, fresh launches reject a new inode, digest or alias before key access', linux, async t => {
   const { dir, command, request, manage, adapter, reads, probe, manager } = await fixture(t);
   const { accountId } = (await manage(add))[0]!;
@@ -308,4 +369,157 @@ test('named database promotion checkpoints WAL and rejects a marker split across
     insert.run(marker);
     await assert.rejects(checkedZenDatabase(path, marker), /Unsafe/);
   } finally { db.close(); }
+});
+
+async function billingFixture(t: TestContext) {
+  const f = await fixture(t);
+  const accountId = (await f.manage(add))[0]!.accountId;
+  const second = (await f.manage({ ...add, label: 'Other', apiKey: other }))[1]!.accountId;
+  const paid = 'opencode/premium-0';
+  const observed = f.probe.models;
+  const keylessCatalog = freeCatalog('big-pickle');
+  const zenCatalog = parseModelMetadata([catalogRow('big-pickle'), catalogRow('unknown-free', []),
+    ...Array.from({ length: 74 }, (_, i) => catalogRow('premium-' + i, [{ ...zero, output: 1, input: 1 }],
+      { capabilities: { input: ['text'], tools: true }, variants: [{ id: 'high' }] }))], 'zen');
+  const adapter = createOpenCodeAdapter(f.dir, async input => {
+    assert.equal(input.catalogProbe, true);
+    return { ...await f.anonymous(input), models: observed, keylessCatalog, zenCatalog };
+  }, f.manager.turns, f.manager.routingAccounts);
+  const refresh = async () => {
+    const next = await adapter.probe({ enabled: true, command: f.command });
+    Object.assign(f.probe, next);
+    return next;
+  };
+  const grant = { action: 'grantPaid', accountId, model: paid, confirmCharges: true };
+  const revoke = { action: 'revokePaid', accountId, model: paid };
+  const target = { ...f.request, accountId, cliModel: paid };
+  const explicit = { ...target, ...openCodeExplicitTarget(accountId, paid) };
+  return { ...f, adapter, refresh, accountId, second, paid, grant, revoke, target, explicit };
+}
+
+test('74 paid Zen entries require owner consent for exactly one account and model, plus a non-JSON explicit target', linux, async t => {
+  const { refresh, manager, create, manage, accountId, second, grant, paid, reads, target, explicit, adapter } = await billingFixture(t);
+  const before = await refresh();
+  assert.equal(paidZenCandidates(before, accountId).length, 74);
+  assert.deepEqual(before.accounts?.map(row => row.models), [[model], [model]]);
+  await assert.rejects(adapter.executeTurn(explicit), { code: 'opencode_model' });
+  await assert.rejects(manager.manage({ kind: 'tool' }, grant), /authenticated/);
+  for (const patch of [{ confirmCharges: false }, { confirmCharges: undefined }, { model: '*' }, { price: 'free' },
+    { origin: 'zen' }, { model: 'local/x' }, { model: 'opencode/../x' }, { expiresAt: Date.now() + 1 },
+    { model }, { model: 'opencode/unknown-free' }, { model: 'opencode/not-in-catalog' }])
+    await assert.rejects(manage({ ...grant, ...patch }));
+  const entry = before.models.find(m => m.id === paid)!;
+  for (const origin of [undefined, 'local', 'custom']) {
+    Object.assign((entry as any).openCode, { origin });
+    await assert.rejects(manage(grant), /operation failed/);
+  }
+  await refresh();
+  const rows = await manage(grant);
+  assert.equal(rows[0]?.paidModels?.[0]?.model, paid);
+  assert.deepEqual(await create().manage(user, { action: 'list' }), rows);
+  assert.doesNotMatch(JSON.stringify(rows), /keyHash|binding|sk-synthetic/);
+  await assert.rejects(manage(grant), /operation failed/);
+  await assert.rejects(adapter.executeTurn(explicit), { code: 'opencode_model' });
+  const after = await refresh();
+  assert.deepEqual(after.accounts?.map(row => row.models), [[model, paid], [model]]);
+  assert.equal(openCodeModelAvailable(after, paid, accountId), true);
+  assert.equal(openCodeModelAvailable(after, paid, second), false);
+  assert.equal(openCodeModelAvailable(after, paid), false);
+  assert.equal(openCodeModelAvailable(after, paid, accountId, 'high'), false);
+  await assert.rejects(adapter.executeTurn({ ...explicit, requiresMcpBridge: true,
+    capabilityBridge: { openCode: { toolNames: ['team_task_list'] } } as never }), { code: 'opencode_denied' });
+  for (const request of [target, { ...target, ...JSON.parse(JSON.stringify(openCodeExplicitTarget(accountId, paid))), confirmCharges: true },
+    { ...target, ...openCodeExplicitTarget(second, paid) }, { ...target, ...openCodeExplicitTarget(accountId, model) },
+    { ...explicit, accountId: undefined }, { ...explicit, accountId: second }, { ...explicit, allowWrite: true },
+    { ...explicit, cliModel: 'opencode/premium-1' }, { ...explicit, turnSkill: async () => assert.fail() }])
+    await assert.rejects(adapter.executeTurn(request));
+  assert.ok(reads.every(key => key === index));
+  const result = await adapter.executeTurn(explicit);
+  assert.equal(result.response, digest('Bearer ' + marker));
+  await assert.rejects(adapter.executeTurn({ ...target, resumeThreadId: result.threadId }), { code: 'opencode_denied' });
+  assert.deepEqual(reads.filter(key => key !== index), [index + '-' + accountId]);
+});
+
+test('paid grants are bounded, expire, and cannot revive on account disable or command replacement', linux, async t => {
+  const { refresh, manage, grant, revoke, accountId, command, reads } = await billingFixture(t);
+  await refresh();
+  for (let i = 0; i < OPENCODE_PAID_MODEL_LIMIT; i++) await manage({ ...grant, model: 'opencode/premium-' + i });
+  await assert.rejects(manage({ ...grant, model: 'opencode/premium-73' }));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + OPENCODE_PAID_DURATION_MS + 1);
+  assert.equal((await manage({ action: 'list' }))[0]?.paidModels, undefined);
+  assert.deepEqual((await refresh()).accounts?.[0]?.models, [model]);
+  await manage(grant);
+  for (const enabled of [false, true]) await manage({ action: 'setEnabled', accountId, enabled });
+  assert.deepEqual((await refresh()).accounts?.[0]?.models, [model]);
+  await manage(grant);
+  await writeFile(command, 'changed');
+  await assert.rejects(manage({ ...grant, model: 'opencode/premium-1' }));
+  assert.equal((await manage(revoke))[0]?.paidModels, undefined);
+  assert.ok(reads.every(key => key === index));
+});
+
+test('paid turn rechecks the ledger after ACP selection and again before any later credential read', linux, async t => {
+  const { refresh, manager, manage, create, grant, revoke, adapter, explicit, reads } = await billingFixture(t);
+  await refresh();
+  await manage(grant);
+  await refresh();
+  const real = manager.turns.run;
+  const separate = create();
+  t.mock.method(manager.turns, 'run', (accountId, input) => real(accountId, { ...input, async onSession(thread) {
+    await input.onSession?.(thread);
+    await separate.manage(user, revoke);
+  } }));
+  let submitted = false;
+  await assert.rejects(adapter.executeTurn({ ...explicit, onEvent(e) { if (e.openCodeGrant) submitted = true; } }),
+    { code: 'opencode_account' });
+  assert.equal(submitted, false);
+  assert.equal(reads.filter(key => key !== index).length, 1);
+  await assert.rejects(adapter.executeTurn({ ...explicit, runId: 'next' }), { code: 'opencode_account' });
+  assert.equal(reads.filter(key => key !== index).length, 1);
+});
+
+test('revocation cancels only the exact model on the active Zen account without failover', linux, async t => {
+  const { refresh, manage, grant, revoke, adapter, explicit, manager, accountId, reads } = await billingFixture(t);
+  await refresh();
+  await manage(grant);
+  const secondModel = 'opencode/premium-1';
+  await manage({ ...grant, model: secondModel });
+  await refresh();
+  const ready = Promise.withResolvers<void>();
+  const running = adapter.executeTurn({ ...explicit, prompt: 'hang', onEvent(e) { if (e.kind === 'message') ready.resolve(); } });
+  await Promise.race([ready.promise, running]);
+  await manage({ ...revoke, model: secondModel });
+  assert.equal(manager.busy(accountId), true);
+  await manage(revoke);
+  await assert.rejects(running, { code: 'opencode_cancelled' });
+  assert.equal(manager.busy(accountId), false);
+  assert.deepEqual((await refresh()).accounts?.[0]?.models, [model]);
+  assert.deepEqual(reads.filter(key => key !== index), [index + '-' + accountId]);
+});
+
+test('named free text requires a live effort match before opening a key and cannot inherit public sharing', linux, async t => {
+  const f = await fixture(t);
+  const [{ accountId }] = await f.manage(add);
+  const id = 'opencode/third';
+  const observed = [{ id, label: id, efforts: [] }];
+  const row = { ...catalogRow('third'), variants: [{ id: 'high' }], capabilities: { tools: true } };
+  const adapter = createOpenCodeAdapter(f.dir, async input => ({
+    ...await f.anonymous(input), models: observed, keylessCatalog: parseModelMetadata([row], 'keyless'),
+    zenCatalog: parseModelMetadata([row, catalogRow('premium', [{ ...zero, input: 1 }])], 'zen'),
+  }), f.manager.turns, f.manager.routingAccounts);
+  const status = await adapter.probe({ enabled: true, command: f.command });
+  Object.assign(f.probe, status);
+  const turn = { ...f.request, accountId, cliModel: id, cliEffort: 'high' };
+  await assert.rejects(adapter.executeTurn({ ...turn, turnSkill: async () => assert.fail() }), { code: 'opencode_denied' });
+  assert.ok(f.reads.every(key => key === index));
+  // Change just the live identity service's projection after the adapter admitted the tuple.
+  const tiers = status.accounts![0]!.modelEfforts!;
+  Object.assign(tiers, { [id]: [] });
+  await assert.rejects(adapter.executeTurn({ ...turn, runId: 'stale-tier' }), { code: 'opencode_account' });
+  assert.ok(f.reads.every(key => key === index));
+  Object.assign(tiers, { [id]: ['high'] });
+  const result = await adapter.executeTurn(turn);
+  assert.equal(result.response, digest('Bearer ' + marker));
+  assert.deepEqual(f.reads.filter(key => key !== index), [index + '-' + accountId]);
 });

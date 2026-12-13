@@ -6,6 +6,8 @@ import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { CodexAccountStore } from '../src/adapter/dsh/codex-account-store.ts';
 import { OPENCODE_ACCOUNTS_PATH } from '../src/core/local-agent-accounts.ts';
 import { LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_RESUME_PATH, LOCAL_AGENT_START_PATH } from '../src/core/local-agent-runs.ts';
@@ -16,6 +18,8 @@ import { buildDelegatedBwrapMaskArgs, maskCodexAccounts } from '../src/adapter/e
 import { isProtectedExternalReadPath, validateExplicitReadPaths, sanitizeAdditionalReadRoots } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
 import { bindOpenCodeCli, openCodeCliFingerprint, snapshotOpenCodeCli } from '../src/adapter/engines/opencode/pinned-cli.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
+import { parseModelCatalog } from '../src/adapter/engines/opencode/catalog.ts';
+import { catalogRow, freeCatalog, zero } from './fixtures/opencode-catalog.ts';
 
 const model = 'opencode/big-pickle';
 const apiKey = 'synthetic-key-123456789';
@@ -43,15 +47,18 @@ const fixtures = {
   },
   async sandboxSession(input: SandboxSession) {
     const models = [{ id: model, label: model, efforts: [], imageInput: false }];
-    if (!input.prompt) return { models, version: '2.5.1', declared: { loadSession: true, httpMcp: false } };
+    if (!input.prompt) return { models, version: '2.5.1', declared: { loadSession: true, httpMcp: false },
+      keylessCatalog: freeCatalog('big-pickle'),
+      zenCatalog: parseModelCatalog([catalogRow('big-pickle'), catalogRow('premium', [{ ...zero, input: 1 }])], 'zen') };
     if (input.identity) {
       assert.equal(input.identity.digest, trusted);
       const file = await snapshotOpenCodeCli(input.command, digest, input.identity.binding, input.dataDir!, input.signal);
       try { assert.equal(await input.identity.readKey(), apiKey); } finally { await file.close(); }
     }
     const thread = input.thread ?? 'thread-' + calls.length;
-    calls.push({ named: !!input.identity, thread });
     await input.onSession?.(thread);
+    input.checkWorkspace?.();
+    calls.push({ named: !!input.identity, thread });
     return { models, thread, answer: input.identity ? 'named' : 'anonymous' };
   },
 };
@@ -194,6 +201,135 @@ test('OpenCode owner route checks server transport, input, saved configuration a
   assert.equal(f.keyReads(), 0);
 });
 
+test('OpenCode paid authorization uses the owner-only account endpoint, invalidates detection and never reads a key', async t => {
+  const f = await fixture(t);
+  await f.probe();
+  const [{ accountId }] = (await f.fetch(add)).accounts;
+  const paid = 'opencode/premium';
+  const grant = { action: 'grantPaid', accountId, model: paid, confirmCharges: true };
+  const revoke = { action: 'revokePaid', accountId, model: paid };
+  await f.fetch(grant, 409); // The enrollment invalidated the old probe.
+  assert.deepEqual((await f.probe())[0]?.accounts?.[0]?.models, [model]);
+  await f.fetch({ ...grant, confirmCharges: false }, 400);
+  await f.fetch({ ...grant, origin: 'zen' }, 400);
+  await f.fetch(grant, 403, path, origin, { 'sec-fetch-site': 'cross-site' });
+  f.listener.host = '192.0.2.12';
+  await f.fetch(grant, 403);
+  f.listener.host = '127.0.0.1';
+  const result = await f.fetch(grant);
+  assert.equal(result.accounts[0].paidModels[0].model, paid);
+  assert.ok(result.accounts[0].paidModels[0].expiresAt > Date.now());
+  assert.equal(f.router.localAgents.discovery.freshProbe(f.local, 'opencode'), undefined);
+  assert.deepEqual((await f.probe())[0]?.accounts?.[0]?.models, [model, paid]);
+  assert.equal((await f.fetch(revoke)).accounts[0].paidModels, undefined);
+  assert.deepEqual((await f.probe())[0]?.accounts?.[0]?.models, [model]);
+  assert.equal(f.keyReads(), 0);
+});
+
+test('OpenCode owner grant reaches the registered delegate, native resume, saved scenario and HTTP start only for the exact pair', async t => {
+  const f = await fixture(t);
+  const { probe, fetch, delegate, router, lead } = f;
+  const paid = 'opencode/premium';
+  await probe();
+  const [{ accountId }] = (await fetch(add)).accounts;
+  const pair = { accountId, model: paid };
+  const target = { agent: 'opencode', ...pair, category: 'code-review' };
+  await probe();
+  await assert.rejects(delegate({ ...target, confirmCharges: true, grantPaid: true }));
+  assert.equal(f.keyReads(), 0);
+  await probe();
+  await fetch({ action: 'grantPaid', ...pair, confirmCharges: true });
+  const status = (await probe())[0]!;
+  assert.ok(status.accounts?.[0]?.zenPaidUntil?.[paid]);
+  await assert.rejects(delegate({ agent: 'opencode', model: paid }));
+  await assert.rejects(delegate({ ...target, constraints: { requireFreeOpenCode: true } }));
+  const byAccount = await router.localAgents.previewRoute({ agent: 'opencode', accountId, category: target.category });
+  assert.ok(byAccount.ok && byAccount.selection.model === model);
+  assert.equal(f.keyReads(), 0);
+  const first = await delegate(target);
+  assert.equal(first.model, paid);
+  assert.equal(first.response, 'named');
+  const resume = { resume_run_id: first.runId };
+  for (const partial of [{}, { accountId }, { model: paid }, { ...pair, accountId: 'oc-' + 'd'.repeat(32) }])
+    await assert.rejects(delegate({ ...resume, ...partial }));
+  assert.equal(f.keyReads(), 1);
+  assert.equal((await delegate({ ...resume, ...pair })).turn, 2);
+  const http = { runId: first.runId, prompt: 'continue' };
+  await fetch(http, 409, '/' + LOCAL_AGENT_RESUME_PATH);
+  await fetch({ ...http, ...pair }, 200, '/' + LOCAL_AGENT_RESUME_PATH);
+  const tracker = router.localAgents.tracker;
+  await t.waitFor(() => assert.equal(tracker.turnResult(first.runId, 3)?.status, 'completed'));
+  const started = await fetch({ ...target, prompt: 'check', sessionId: lead.id }, 200, '/' + LOCAL_AGENT_START_PATH);
+  await t.waitFor(() => assert.equal(tracker.turnResult(started.runId, 1)?.status, 'completed'));
+  assert.equal(f.keyReads(), 4);
+  const handoff = await router.localAgents.handoffRunFromUi(first.runId, { targetAgent: 'opencode', ...pair });
+  assert.ok(handoff.ok);
+  await t.waitFor(() => assert.equal(tracker.turnResult(handoff.runId, 1)?.status, 'completed'));
+  assert.equal(tracker.get(handoff.runId)?.cliModel, paid);
+  assert.equal(f.keyReads(), 5);
+  const primary = { channel: 'local' as const, agent: 'opencode', ...pair };
+  updateVolatile(f.routing, createVolatile({ ...f.config, scenarioRoutes: { 'code-review': { primary } } }));
+  assert.equal((await delegate({})).model, paid);
+  assert.equal((await delegate(resume)).turn, 4);
+  await assert.rejects(delegate({ agent: 'opencode', accountId }));
+  assert.equal(f.keyReads(), 7);
+  await fetch({ action: 'revokePaid', ...pair });
+  await assert.rejects(delegate({ ...resume, ...pair }));
+  await assert.rejects(delegate({}));
+  assert.equal(f.keyReads(), 7);
+});
+
+test('OpenCode smart dispatch reaches the paid identity through the native tool pipeline and refuses revoked pins', async t => {
+  const f = await fixture(t);
+  await f.probe();
+  const [{ accountId }] = (await f.fetch(add)).accounts;
+  const pair = { accountId, model: 'opencode/premium' };
+  await f.probe();
+  await f.fetch({ action: 'grantPaid', ...pair, confirmCharges: true });
+  const primary = { channel: 'local' as const, agent: 'opencode', ...pair };
+  updateVolatile(f.routing, createVolatile({ ...f.config, smart: { mode: 'best-effort' as const },
+    scenarioRoutes: { 'code-review': { primary } } }));
+  const { h, lead } = f;
+  const send = async (id: string, patch = {}) => {
+    const args = { category: 'code-review', description: 'Synthetic check', prompt: 'review', workload: 'general', depth: 'routine', ...patch };
+    const result = await h.ctx.tools.execute({ agent: lead, toolStep: ToolStep.capture(h.ctx.tools, lead),
+      signal: h.signals.signal, calls: [{ type: 'tool-call', name: 'smart_subagent', id: ToolCallId(id), arguments: JSON.stringify(args) }] });
+    return result.results[0]!.result;
+  };
+  assert.equal((await send('account-only', { agent: 'opencode', accountId })).isError, true);
+  const result = await send('saved-pair');
+  assert.equal(result.isError, false, JSON.stringify(result));
+  const runId = (result.value as { runId: string }).runId;
+  const tracker = f.router.localAgents.tracker;
+  await t.waitFor(() => assert.equal(tracker.turnResult(runId, 1)?.status, 'completed'));
+  assert.equal(tracker.get(runId)?.accountId, accountId);
+  assert.equal(tracker.get(runId)?.cliModel, pair.model);
+  await f.fetch({ action: 'revokePaid', ...pair });
+  assert.equal((await send('revoked')).isError, true);
+  assert.equal(f.keyReads(), 1);
+});
+
+test('OpenCode stops before sending when the scenario binding changes while the named key is being read', async t => {
+  const f = await fixture(t);
+  await f.probe();
+  const [{ accountId }] = (await f.fetch(add)).accounts;
+  const pair = { accountId, model: 'opencode/premium' };
+  await f.probe();
+  await f.fetch({ action: 'grantPaid', ...pair, confirmCharges: true });
+  const primary = { channel: 'local' as const, agent: 'opencode', ...pair };
+  updateVolatile(f.routing, createVolatile({ ...f.config, scenarioRoutes: { 'code-review': { primary } } }));
+  const read = f.store.readRecord.bind(f.store);
+  const before = calls.length;
+  t.mock.method(f.store, 'readRecord', async key => {
+    const result = await read(key);
+    if (key.endsWith(accountId)) updateVolatile(f.routing, createVolatile(f.config));
+    return result;
+  });
+  await assert.rejects(f.delegate({}), /opencode_denied/);
+  assert.equal(f.keyReads(), 1);
+  assert.equal(calls.length, before);
+});
+
 test('changing a probed symlink and a failing record service fail closed without reflecting secrets', async t => {
   const f = await fixture(t);
   const second = f.command + '-other';
@@ -274,6 +410,63 @@ test('missing credentials leaves OpenCode anonymous and mounts no management rou
   assert.equal(f.routes.has(path), false);
   assert.equal((await f.delegate({ agent: 'opencode', model })).response, 'anonymous');
   assert.equal((await f.probe())[0]?.accounts, undefined);
+});
+
+test('OpenCode local binding reaches a named task and resume without widening Zen or anonymous turns', async t => {
+  const f = await fixture(t);
+  const old = process.env.HOME;
+  process.env.HOME = join(f.h.directory, 'synthetic-home');
+  t.after(() => { if (old === undefined) delete process.env.HOME; else process.env.HOME = old; });
+  const source = join(process.env.HOME, '.config/opencode');
+  const account = join(process.env.HOME, '.local/share/opencode');
+  for (const dir of [source, account]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  const local = { provider: 'lab', baseURL: 'https://lab.example/v1', models: ['lab/alpha'], source: 'login' };
+  await writeFile(join(source, 'opencode.json'), JSON.stringify({ providers: { lab: {
+    package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: local.baseURL }, models: { alpha: {} },
+  } } }), { mode: 0o600 });
+  const auth = join(account, 'auth.json');
+  await writeFile(auth, JSON.stringify({ lab: { type: 'api', key: apiKey } }), { mode: 0o600 });
+  const { fetch, probe, delegate } = f;
+  const preview = { action: 'previewLocal', authorize: true };
+  await fetch(preview, 409);
+  await probe();
+  const zen = (await fetch(add)).accounts[0];
+  await probe();
+  const [{ token, ...details }] = (await fetch(preview)).providers;
+  assert.deepEqual(details, local);
+  const { accounts } = await fetch({ action: 'bindLocal', token, label: 'Local', acceptCharges: true });
+  const { accountId } = accounts[1];
+  assert.deepEqual(accounts[1], { accountId, label: 'Local', explicitOnly: true, busy: false, enabled: true, local });
+  const status = await f.h.tool<any>(f.lead, 'local_agent_status');
+  const oc = status.agents.find((s: any) => s.id === 'opencode');
+  assert.deepEqual(oc.models.map((m: any) => [m.id, m.openCode]), [
+    [model, { anonymous: true, price: 'free' }], ['opencode/premium', { anonymous: false, price: 'paid', origin: 'zen' }],
+    ['lab/alpha', { anonymous: false, price: 'unknown', origin: 'local' }],
+  ]);
+  assert.deepEqual(oc.accounts.map((a: any) => [a.accountId, a.models, a.modelsComplete, a.explicitOnly]),
+    [[zen.accountId, [model], true, true], [accountId, ['lab/alpha'], true, true]]);
+  assert.doesNotMatch(JSON.stringify(oc), /lab\.example|synthetic-key|sourceHash|apiKey/);
+  const route = { agent: 'opencode', model: 'lab/alpha', accountId };
+  await fetch({ action: 'grantPaid', accountId, model: 'opencode/premium', confirmCharges: true }, 409);
+  await fetch({ action: 'revokePaid', accountId, model: 'opencode/premium' }, 409);
+  await fetch({ action: 'grantPaid', accountId: zen.accountId, model: route.model, confirmCharges: true }, 400);
+  assert.equal((await probe())[0]?.accounts?.[1]?.origin, 'local');
+  await assert.rejects(delegate({ agent: 'opencode', accountId }));
+  assert.equal((await delegate({ agent: 'opencode' })).response, 'anonymous');
+  await assert.rejects(delegate({ agent: 'opencode', model: 'lab/alpha' }));
+  for (const patch of [{ model }, { accountId: zen.accountId }])
+    await assert.rejects(delegate({ ...route, ...patch }));
+  const result = await delegate(route);
+  assert.equal(result.response, 'named');
+  assert.equal((await delegate({ resume_run_id: result.runId })).response, 'named');
+  assert.equal(f.keyReads(), 0);
+  await writeFile(auth, JSON.stringify({ lab: { type: 'api', key: apiKey + 'changed' } }));
+  await assert.rejects(delegate(route), /opencode_local_changed/);
+  assert.equal((await delegate({ agent: 'opencode', model })).response, 'anonymous');
+  await fetch({ action: 'setEnabled', accountId, enabled: false });
+  await assert.rejects(delegate(route));
+  assert.deepEqual((await fetch({ action: 'remove', accountId })).accounts, [zen]);
+  assert.ok(fs.readFileSync(auth, 'utf8').includes(apiKey + 'changed'));
 });
 
 test('installed Connection authorizes only an owner and unregisters the exact route',

@@ -19,6 +19,7 @@ import { exchange } from '../src/adapter/engines/opencode/acp.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { freeMetadataCatalog } from './fixtures/opencode-catalog.ts';
 import { NativeHarness } from './helpers.ts';
 import { memoryNetwork } from './fixtures/bridge-network.ts';
 
@@ -30,7 +31,7 @@ const skill = { name, source: 'runtime', description: 'Style review', content: b
   resourceBase: { kind: 'directory', path: '/PRIVATE-ROOT' }, path: '/PRIVATE-ROOT/SKILL.md', metadata: { extra: 'PRIVATE-METADATA' } };
 const args = { category: 'code-review', agent: 'opencode', skillName: name, description: 'Review', prompt: 'Check wording.', run_in_background: false };
 
-async function fixture(t: TestContext, team = false) {
+async function fixture(t: TestContext, team = false, catalog = false) {
   const host = await NativeHarness.create({}, true, { mountRouter: false });
   const { ctx } = host;
   let router: TeamRouter | undefined;
@@ -39,6 +40,10 @@ async function fixture(t: TestContext, team = false) {
     try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
   });
   if (!source) { t.skip('Set DSH_INSTALL_DIR to exercise native alpha.4 skill registration'); return; }
+  const zenAccountId = 'oc-' + 'c'.repeat(32);
+  const keylessModel = 'opencode/new-3.5';
+  const zenModel = 'opencode/big-pickle';
+  const accountCalls: string[] = [];
   // The isolated harness owns the scope tags. Link the installed skill plugins
   // to this copy of dsh-scope, as in a single alpha.4 installation.
   const scopeUrl = import.meta.resolve('@deepseek-ai/dsh-scope');
@@ -78,12 +83,15 @@ async function fixture(t: TestContext, team = false) {
   });
   // Only the OpenCode process is synthetic. Drive the real adapter, session
   // binding and ACP exchange with a byte stream and no socket or provider.
-  const session = async (input: SandboxSession) => {
+  const session = async (input: SandboxSession, zenSecret?: string) => {
     assert.doesNotMatch(JSON.stringify(input, (_, v) => typeof v === 'bigint' ? String(v) : v), secret);
     const close = await input.mcp?.openSocket(host.directory, input.signal);
     const stdout = new PassThrough(), stderr = new PassThrough();
     const sessionId = 'synthetic-thread';
-    const configOptions = [{ id: 'model', type: 'select', currentValue: model, options: [{ value: model }] }];
+    const currentModel = input.model ?? model;
+    const modelOptions = catalog ? [{ value: model }, { value: keylessModel }, { value: zenModel }] : [{ value: model }];
+    const effortOptions = [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'default', name: 'Default' }];
+    const configOptions = [{ id: 'model', type: 'select', currentValue: model, options: modelOptions }];
     async function handle(line: string) {
       const { id, method, params } = JSON.parse(line);
       const send = (data: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
@@ -103,9 +111,21 @@ async function fixture(t: TestContext, team = false) {
           } else assert.deepEqual(params.mcpServers, []);
           return send({ id, result: { sessionId, configOptions } });
         case 'session/set_config_option':
-          assert.equal(params.value, model);
+          if (!catalog) assert.equal(params.value, model);
           await hooks.beforeSend();
           if (!hooks.confirmModel) return send({ id, result: { configOptions: [{ ...configOptions[0], currentValue: 'opencode/big-pickle' }] } });
+          if (catalog && params.configId === 'model') {
+            return send({ id, result: { configOptions: [
+              { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+              { id: 'effort', type: 'select', currentValue: 'default', options: effortOptions },
+            ] } });
+          }
+          if (catalog && params.configId === 'effort') {
+            return send({ id, result: { configOptions: [
+              { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+              { id: 'effort', type: 'select', currentValue: params.value, options: effortOptions },
+            ] } });
+          }
           return send({ id, result: { configOptions } });
         case 'session/prompt':
           assert.equal(params.prompt.length, 1);
@@ -127,11 +147,30 @@ async function fixture(t: TestContext, team = false) {
       queueMicrotask(() => { handle(String(line)).then(() => done(), done); });
     } });
     const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
-    try { return await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input); }
+    try {
+      const result = await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input, zenSecret);
+      if (!catalog || !input.catalogProbe) return result;
+      return {
+        ...result,
+        keylessCatalog: freeMetadataCatalog({ id: 'new-3.5', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } }),
+        zenCatalog: freeMetadataCatalog(
+          { id: 'new-3.5', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } },
+          { id: 'big-pickle', efforts: ['high'], capabilities: { input: ['text'], tools: true } },
+        ),
+      };
+    }
     finally { await close?.(); stdin.destroy(); stdout.destroy(); stderr.destroy(); }
   };
   router = new TeamRouter(ctx, { routing: config, stateDir: host.directory } as never);
-  const adapter = createOpenCodeAdapter(host.directory, session);
+  const adapter = catalog
+    ? createOpenCodeAdapter(host.directory, session, {
+        async run(acc, input) {
+          accountCalls.push(`${acc}:${input.model}:${input.effort}:${input.mcp?.toolNames.join(',')}`);
+          assert.equal(input.mcp?.context, undefined);
+          return await session(input, 'sk-synthetic-zen-key-12345678');
+        },
+      }, async () => [{ accountId: zenAccountId, label: 'Zen Pro', enabled: true, explicitOnly: true }])
+    : createOpenCodeAdapter(host.directory, session);
   const registry = router.localAgents.discovery.adapterRegistry;
   for (const id of ['codex', 'agy']) t.mock.method(registry.get(id), 'probe', async () => ({ id, enabled: false, available: false, models: [] }));
   t.mock.method(registry.get('opencode'), 'probe', adapter.probe);
@@ -157,7 +196,8 @@ async function fixture(t: TestContext, team = false) {
       if (/\.(?:json|jsonl|log)$/.test(file)) assert.doesNotMatch(await readFile(join(host.directory, file), 'utf8'), secret);
     }
   };
-  return { ctx, owner, host, hooks, update, router, remove, requests, prompts, sessions, dispatch, checkStorage, approval, net };
+  return { ctx, owner, host, hooks, update, router, remove, requests, prompts, sessions, dispatch, checkStorage, approval, net,
+    zenAccountId, keylessModel, zenModel, accountCalls };
 }
 
 test('the delegation card shows a skill name, never a body or path supplied as a name', () => {
@@ -449,4 +489,44 @@ test('withdrawing a skill cancels pending host approval even when its answerer d
     await assert.rejects(pending, /one-time host approval/);
     assert.deepEqual(f.sessions, []);
   } finally { reply.resolve('allowed-once'); }
+});
+
+test('dynamic keyless free and historical named Zen models allow skillName and Team queries with effort while keeping Zen keys and sharedContext locked', async t => {
+  const f = await fixture(t, true, true);
+  if (!f) return;
+  f.update({ enabled: true, skills: true, allowWhitelistInReadOnly: true, allowedTools: ['team_task_list'] });
+  const anon = await f.dispatch({ model: f.keylessModel, effort: 'high' });
+  assert.equal(anon.response, 'OK');
+  assert.match(f.requests[0]!, /keyless OpenCode Zen/);
+  assert.ok(f.prompts[0]!.includes(JSON.stringify(body)));
+
+  await assert.rejects(f.dispatch({ model: f.keylessModel, accountId: f.zenAccountId }), /opencode_denied/);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.accountCalls, []);
+  const zen = await f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, effort: 'high',
+    constraints: { requiresMcpBridge: true } });
+  assert.equal(zen.response, 'OK');
+  assert.match(f.requests[1]!, /OpenCode Zen \(Zen Pro\)/);
+  assert.deepEqual(f.accountCalls, [`${f.zenAccountId}:${f.zenModel}:high:team_task_list`]);
+
+  await assert.rejects(f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, sharedContext: true }), /opencode_denied/);
+  await assert.rejects(f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, effort: 'low' }), /does not support effort "low"/);
+  await f.checkStorage();
+});
+
+test('a newly eligible keyless model cannot deliver a skill without a live one-time grant', async t => {
+  const f = await fixture(t, false, true);
+  if (!f) return;
+  const request = { model: f.keylessModel, effort: 'high' };
+  f.hooks.decide = async () => 'rejected';
+  await assert.rejects(f.dispatch(request), /one-time host approval/);
+  assert.deepEqual(f.sessions, []);
+  f.hooks.decide = async () => 'allowed-once';
+  let selections = 0;
+  f.hooks.beforeSend = async () => { if (++selections === 2) f.remove(); };
+  await assert.rejects(f.dispatch(request), /opencode_cancelled/);
+  assert.equal(selections, 2);
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual(f.accountCalls, []);
+  await f.checkStorage();
 });

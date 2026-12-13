@@ -17,6 +17,8 @@ import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts'
 import { hostPackageSources } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
+import { summarizeRunTokens } from '../src/core/local-agent-runs.ts';
+import { freeMetadataCatalog } from './fixtures/opencode-catalog.ts';
 import { registerProjectSources } from './fixtures/opencode-context-mnemon.ts';
 import { memoryNetwork } from './fixtures/bridge-network.ts';
 
@@ -39,7 +41,7 @@ const all = [...workspace, 'skill_list', 'skill', 'team_task_list', 'team_task_g
 const privatePattern = /CANARY-|PRIVATE-|\.env|\/hidden-root/;
 type Row = Record<string, any>;
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, catalog = false) {
   const host = await NativeHarness.create({}, true, { mountRouter: false });
   const { ctx, directory } = host;
   let router: InstanceType<typeof TeamRouter> | undefined;
@@ -48,6 +50,10 @@ async function fixture(t: TestContext) {
     try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
   });
   if (!source) { t.skip('Requires DSH_INSTALL_DIR with native alpha.4 plugins'); return; }
+  const dynamicModel = 'opencode/new-3.5';
+  const noToolsModel = 'opencode/deepseek-v4.1-flash-free';
+  const zenModel = 'opencode/zen-only';
+  const zenAccountId = 'oc-' + 'b'.repeat(32);
   const scopeUrl = import.meta.resolve('@deepseek-ai/dsh-scope');
   const hook = registerHooks({ resolve(specifier, context, next) {
     return specifier === '@deepseek-ai/dsh-scope' ? { url: scopeUrl, shortCircuit: true } : next(specifier, context);
@@ -72,6 +78,8 @@ async function fixture(t: TestContext) {
   const net = memoryNetwork(t);
   const requests: string[] = [], prompts: string[] = [], sessions: string[] = [];
   const lists: string[][] = [];
+  const configSteps: string[] = [];
+  const accountRunCalls: string[] = [];
   const replies: Row[] = [];
   const errors: unknown[] = [];
   const hooks = {
@@ -104,10 +112,10 @@ async function fixture(t: TestContext) {
   // and both HTTP handlers. No CLI, network, provider or real user data.
   const session = async (input: SandboxSession) => {
     if (input.mcp?.context) {
-      const config = keylessMcpConfig(input.mcp, input.model);
-      assert.equal(config.model, model);
-      assert.equal(config.small_model, model);
-      assert.equal(config.agents?.summary.model, model);
+      const config = keylessMcpConfig(input.mcp, input.model, input.selection, input.effort);
+      assert.equal(config.model, input.model);
+      assert.equal(config.small_model, input.model);
+      assert.equal(config.agents?.summary.model, input.model);
       assert.deepEqual(config.enabled_providers, ['opencode']);
       assert.deepEqual(config.permissions, [
         { action: '*', resource: '*', effect: 'deny' },
@@ -120,7 +128,12 @@ async function fixture(t: TestContext) {
     const close = await input.mcp?.openSocket(directory, input.signal);
     const stdout = new PassThrough(), stderr = new PassThrough();
     const sessionId = 'offline-thread';
-    const configOptions = [{ id: 'model', type: 'select', currentValue: model, options: [{ value: model }] }];
+    const currentModel = input.model ?? model;
+    const modelOptions = catalog
+      ? [model, noToolsModel, dynamicModel].map(value => ({ value }))
+      : [{ value: model }];
+    const effortOptions = [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'default', name: 'Default' }];
+    const configOptions = [{ id: 'model', type: 'select', currentValue: model, options: modelOptions }];
     async function handle(line: string) {
       const { id, method, params } = JSON.parse(line);
       const send = (data: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
@@ -128,7 +141,8 @@ async function fixture(t: TestContext) {
       switch (method) {
         case 'initialize':
           return send({ id, result: { protocolVersion: 1, agentInfo: { version: '2.5.1' },
-            agentCapabilities: { loadSession: true, mcpCapabilities: { http: hooks.http } } } });
+            agentCapabilities: { loadSession: true, ...(catalog && { promptCapabilities: { image: true } }),
+              mcpCapabilities: { http: hooks.http } } } });
         case 'session/new':
         case 'session/load': {
           const names = [];
@@ -150,8 +164,22 @@ async function fixture(t: TestContext) {
           return send({ id, result: { sessionId, configOptions } });
         }
         case 'session/set_config_option':
+          if (catalog && input.prompt !== undefined) configSteps.push(`${params.configId}:${params.value}`);
           await hooks.beforeSend();
-          return send({ id, result: { configOptions: hooks.confirm ? configOptions : [] } });
+          if (!hooks.confirm) return send({ id, result: { configOptions: [] } });
+          if (catalog && params.configId === 'model') {
+            return send({ id, result: { configOptions: [
+              { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+              { id: 'effort', type: 'select', currentValue: 'default', options: effortOptions },
+            ] } });
+          }
+          if (catalog && params.configId === 'effort') {
+            return send({ id, result: { configOptions: [
+              { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+              { id: 'effort', type: 'select', currentValue: params.value, options: effortOptions },
+            ] } });
+          }
+          return send({ id, result: { configOptions } });
         case 'session/prompt':
           prompts.push(params.prompt[0].text);
           await hooks.query();
@@ -159,7 +187,8 @@ async function fixture(t: TestContext) {
             send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk',
               content: { type: 'text', text } } } });
           }
-          return send({ id, result: { stopReason: 'end_turn' } });
+          return send({ id, result: { stopReason: 'end_turn',
+            ...(catalog && { usage: { inputTokens: 1500, cachedReadTokens: 200, outputTokens: 300, totalTokens: 2000 } }) } });
         default: assert.fail(method);
       }
     }
@@ -167,12 +196,30 @@ async function fixture(t: TestContext) {
       queueMicrotask(() => { handle(String(line)).then(() => done(), error => { errors.push(error); done(error); }); });
     } });
     const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
-    try { return await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input); }
+    try {
+      const result = await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input);
+      if (!catalog || !input.catalogProbe) return result;
+      return {
+        ...result,
+        keylessCatalog: freeMetadataCatalog(
+          { id: 'big-pickle', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } },
+          { id: 'deepseek-v4.1-flash-free', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: false } },
+          { id: 'new-3.5', efforts: ['low', 'high'], capabilities: { input: ['text', 'image'], tools: true } },
+        ),
+        zenCatalog: freeMetadataCatalog(
+          { id: 'zen-only', efforts: ['high'], capabilities: { input: ['text'], tools: true } },
+        ),
+      };
+    }
     finally { await close?.(); stdin.destroy(); stdout.destroy(); stderr.destroy(); }
   };
 
   router = new TeamRouter(ctx, { routing: config, stateDir: directory } as never);
-  const adapter = createOpenCodeAdapter(directory, session);
+  const adapter = catalog
+    ? createOpenCodeAdapter(directory, session, {
+        async run(acc, input) { accountRunCalls.push(`${acc}:${input.model}`); return await session(input); },
+      }, async () => [{ accountId: zenAccountId, label: 'Zen', enabled: true, explicitOnly: true }])
+    : createOpenCodeAdapter(directory, session);
   const registry = router.localAgents.discovery.adapterRegistry;
   for (const id of ['codex', 'agy']) t.mock.method(registry.get(id), 'probe', async () => ({ id, enabled: false, available: false, models: [] }));
   t.mock.method(registry.get('opencode'), 'probe', adapter.probe);
@@ -221,7 +268,7 @@ async function fixture(t: TestContext) {
     assert.deepEqual(errors, []);
   }
   return { ctx, host, owner, router, dispatch, hooks, call, invoke, mnemon, requests, prompts, sessions, update,
-    lists, net, replies, checkStorage };
+    lists, net, replies, checkStorage, dynamicModel, noToolsModel, zenModel, zenAccountId, configSteps, accountRunCalls };
 }
 
 test('registered sharedContext drives six sources on demand, one native thread, no implicit grant or replay', async t => {
@@ -587,5 +634,114 @@ test('explicit skillName still has its own consent and can accompany sharedConte
   assert.equal(f.requests.length, 2);
   assert.match(f.requests[0]!, /review-index/);
   assert.equal(f.prompts.pop()!.split('CANARY-SKILL').length, 2);
+  await f.checkStorage();
+});
+
+test('dynamic keyless free model uses six sharedContext sources, skillName, Team queries, effort and resume while preserving edit, fork, image and auto-route boundaries', async t => {
+  const f = await fixture(t, true);
+  if (!f) return;
+  const { ctx, owner, dynamicModel, noToolsModel, zenModel, zenAccountId, configSteps, accountRunCalls } = f;
+  const statusRes = await ctx.tools.execute({ agent: owner, toolStep: ToolStep.capture(ctx.tools, owner), signal: f.host.signals.signal,
+    calls: [{ type: 'tool-call', name: 'local_agent_status', id: ToolCallId('dyn-status'), arguments: '{}' }] });
+  const ocStatus = (statusRes.results[0]!.result as { value: { agents: Array<{ id: string; models: Array<Record<string, unknown>> }> } }).value.agents.find(a => a.id === 'opencode')!;
+  const dynEntry = ocStatus.models.find(m => m.id === dynamicModel)! as { imageInput: boolean; openCode?: { declared?: { imageInput: boolean; tools?: boolean } } };
+  assert.equal(dynEntry.imageInput, false);
+  assert.deepEqual(dynEntry.openCode?.declared, { imageInput: true, tools: true });
+
+  const queries: string[] = [];
+  f.hooks.namedSkill = true;
+  f.hooks.query = async () => {
+    queries.push(await f.call('workspace_list'));
+    queries.push(await f.call('workspace_search', { query: 'CANARY-CODE' }));
+    queries.push(await f.call('workspace_excerpt', { path: 'src/index.ts' }));
+    queries.push(await f.call('skill_list'));
+    queries.push(await f.call('skill', { name: 'review-index' }));
+    const tasksText = await f.call('team_task_list');
+    queries.push(tasksText);
+    const tasks = JSON.parse(tasksText).tasks;
+    queries.push(await f.call('team_task_get', { task_id: tasks[0].id }));
+    queries.push(await f.call('mnemon_document_search', { query: 'index' }));
+    queries.push(await f.call('mnemon_recall', { query: 'index' }));
+  };
+  const first = await f.dispatch({ model: dynamicModel, effort: 'high', skillName: 'review-index',
+    constraints: { requiresMcpBridge: true } });
+  assert.equal(first.response, 'Reviewed.');
+  assert.deepEqual(configSteps, [`model:${dynamicModel}`, 'effort:high']);
+  assert.equal(summarizeRunTokens(f.router.localAgents.tracker.get(first.runId, false)?.usage), '2.0k tok');
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests.every(r => r.includes(dynamicModel)));
+  assert.equal(queries.length, 9);
+  assert.equal(f.prompts.pop()!.split('CANARY-SKILL').length, 2);
+
+  f.hooks.query = async () => {};
+  const resumed = await f.dispatch({ resume_run_id: first.runId, agent: undefined, model: undefined, effort: 'low' });
+  assert.equal(resumed.response, 'Reviewed.');
+  assert.deepEqual(configSteps.slice(-2), [`model:${dynamicModel}`, 'effort:low']);
+
+  // Automatic routing (agent omitted) never silently attaches sharedContext or selects OpenCode.
+  await assert.rejects(f.dispatch({ agent: undefined, model: undefined }), /sharedContext/);
+
+  // tools=false, Zen accountId, forged sharedContext type, editPaths, and requiresImage stay blocked cleanly.
+  await assert.rejects(f.dispatch({ model: noToolsModel, effort: 'high' }), /opencode_denied/);
+  await assert.rejects(f.dispatch({ model: zenModel, accountId: zenAccountId, effort: 'high' }), /opencode_denied/);
+  await assert.rejects(f.dispatch({ sharedContext: 'yes' }), /boolean/);
+  await assert.rejects(f.dispatch({ sharedContext: false, editPaths: ['src/index.ts'], worktree: true }), /opencode_denied|worktree/);
+  await assert.rejects(f.dispatch({ sharedContext: false, constraints: { requiresImage: true }, image_paths: ['x.png'] }), /opencode_image_model/);
+  assert.deepEqual(accountRunCalls, []);
+
+  // Revoking shared tool permission (skills off) blocks subsequent sharedContext skill load cleanly.
+  f.update({ skills: false });
+  await assert.rejects(f.dispatch({ model: dynamicModel, skillName: 'review-index' }), /skill unavailable|opencode_skill/);
+  await f.checkStorage();
+});
+
+test('dynamic sharedContext rejects denied approval and withdrawal during effort selection before any prompt', async t => {
+  const f = await fixture(t, true);
+  if (!f) return;
+  const turn = { model: f.dynamicModel, effort: 'high' };
+  f.hooks.decide = async () => 'rejected';
+  await assert.rejects(f.dispatch(turn), /one-time approval/);
+  assert.deepEqual(f.configSteps, []);
+  f.hooks.decide = async () => 'allowed-once';
+  f.hooks.beforeSend = async () => {
+    if (f.configSteps.at(-1) === 'effort:high') f.update({ enabled: false });
+  };
+  await assert.rejects(f.dispatch(turn), /opencode_denied|opencode_cancelled/);
+  assert.deepEqual(f.configSteps, ['model:' + f.dynamicModel, 'effort:high']);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual(f.accountRunCalls, []);
+  await f.checkStorage();
+});
+
+test('unmodified MCP turns leave the CLI default intact, an explicit tier survives the next native resume', async t => {
+  const f = await fixture(t, true);
+  if (!f) return;
+  const first = await f.dispatch({ model: f.dynamicModel });
+  assert.deepEqual(f.configSteps, ['model:' + f.dynamicModel]);
+  const resume = { resume_run_id: first.runId, agent: undefined, model: undefined };
+  await f.dispatch({ ...resume, effort: 'low' });
+  await f.dispatch(resume);
+  assert.deepEqual(f.configSteps.slice(1), ['model:' + f.dynamicModel, 'effort:low', 'model:' + f.dynamicModel, 'effort:low']);
+  assert.equal(f.router.localAgents.tracker.get(first.runId)?.cliEffort, 'low');
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.prompts.length, 3);
+  await f.checkStorage();
+});
+
+test('normal route effort, recorded tier and ACP selection agree without a tool grant', async t => {
+  const f = await fixture(t, true);
+  if (!f) return;
+  const args = { sharedContext: false, model: f.dynamicModel };
+  const preview = await f.router.localAgents.previewRoute({ agent: 'opencode', model: f.dynamicModel, category: 'deep' });
+  assert.ok(preview.ok);
+  assert.equal(preview.selection.cliEffort, 'high');
+  const result = await f.dispatch(args);
+  assert.deepEqual(f.configSteps, ['model:' + f.dynamicModel, 'effort:high']);
+  assert.equal(f.router.localAgents.tracker.get(result.runId)?.cliEffort, 'high');
+  await assert.rejects(f.dispatch({ ...args, effort: 'max' }), /not supported|unsupported/);
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.accountRunCalls, []);
   await f.checkStorage();
 });

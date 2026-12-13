@@ -4,6 +4,7 @@ import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../core/loca
 import {
   canOpenLocalAgentRunInSidebar,
   observeLocalAgentRunsList,
+  useLocalAgentRuns,
   openLocalAgentRunInSidebar,
   requestSessionSmartMerge,
   requestSmartMergeDecision,
@@ -24,6 +25,7 @@ import {
   invalidateSmartMergeDecisionToken,
   isPrimarySmartMergeSurface,
   isRunPendingMerge,
+  needsOpenCodeSmartMerge,
   isSessionSmartMergeBusy,
   markSmartMergeDecisionUnsupported,
   readLatestSmartMergeBatch,
@@ -65,6 +67,23 @@ export function resolveFocusIndexAfterRemoval(
 }
 
 export const sessionSmartMergeStyles = `
+.smw-review-dialog {
+  box-sizing: border-box;
+  inline-size: min(32rem, calc(100vw - 2rem));
+  max-block-size: 80dvh;
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--dsw-alias-border-l2, GrayText);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font: 13px/1.55 var(--dsw-font-family, sans-serif);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.smw-review-dialog::backdrop { background: rgb(0 0 0 / 35%); }
+.smw-review-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.smw-review-dialog > ul { max-height: 22dvh; overflow: auto; padding-inline-start: 20px; }
 .smw-head.dtr-la-header-actions {
   justify-content: flex-start;
   display: flex;
@@ -949,6 +968,58 @@ export function useSessionSmartMergeController(
     inspectRun,
     isRowManualBusy,
   };
+}
+
+/** Opening a native worktree only displays the session scope. The existing
+ * session button and decision controls own all review submissions. */
+export function OpenCodeSmartMergeEntry({ runId, sessionId, t, className }: {
+  runId: string; sessionId?: string | undefined; t: Translate; className: string;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const owner = sessionId?.trim();
+  if (!owner) return <span role="status">{t('wtSmartMergeNextOwner')}</span>;
+  return <>
+    <button type="button" className={className} aria-haspopup="dialog" title={t('wtNativeSmartRequired')}
+      data-smart-merge-open={runId} onClick={event => { event?.stopPropagation(); setOpen(true); }}>
+      {t('wtNativeSmartOpen')}
+    </button>
+    {open && <OpenCodeSmartMergeDialog key={owner} sessionId={owner} runId={runId} t={t} close={() => setOpen(false)}/>}
+  </>;
+}
+
+function OpenCodeSmartMergeDialog({ runId, sessionId, t, close }: {
+  runId: string; sessionId: string; t: Translate; close: () => void;
+}) {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const {runs, loading, error, refresh} = useLocalAgentRuns(sessionId);
+  const controller = useSessionSmartMergeController(sessionId, runs, t, {
+    variant: 'sidebar',
+    ...(canOpenLocalAgentRunInSidebar() && { onInspectRun: id => {
+      if (openLocalAgentRunInSidebar(id, 'diff')) close();
+    }}),
+  });
+  const pending = controller.pendingRuns.some(r => r.runId === runId && needsOpenCodeSmartMerge(r.worktree));
+  React.useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog ref={dialog} className="smw-review-dialog" aria-label={t('wtSmartMergeHeading')}
+    onClose={close} onKeyDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
+    <style>{sessionSmartMergeStyles}</style>
+    <header><strong>{t('wtSmartMergeHeading')}</strong>
+      <button type="button" className="smw-history-trigger" onClick={close}>{t('octopusClose')}</button>
+    </header>
+    <p>{t('wtNativeSmartRequired')}</p>
+    {loading ? <p role="status">{t('localAgentsSessionLoading')}</p>
+      : error || !pending ? <div role="status">
+        {error ? t('localAgentsSessionNotFound') : t('wtNativeSmartMissing')}{' '}
+        <button type="button" className="smw-history-trigger" onClick={() => void refresh()}>{t('localAgentsActionRefresh')}</button>
+      </div> : <>
+        <p>{t('wtNativeSmartScope', { count: controller.pendingCount })}</p>
+        <ul>{controller.pendingRuns.map(r => <li key={r.runId} aria-current={r.runId === runId}>
+          {r.description || r.runId} · <code>{r.worktree.branch}</code>
+        </li>)}</ul>
+        <SessionSmartMergeButton controller={controller} t={t}/>
+      </>}
+    <SessionSmartMergeWorkflow controller={controller} t={t} variant="sidebar"/>
+  </dialog>;
 }
 
 export function SessionSmartMergeButton({

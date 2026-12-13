@@ -1,4 +1,4 @@
-import type { AgentAccountStatus, LocalAgentStatus } from '../core/local-agents.ts';
+import { availableModelEfforts, openCodeAnonymous, type AgentAccountStatus, type LocalAgentStatus } from '../core/local-agents.ts';
 import type { ScenarioRouteRule } from '../core/scenario-routing.ts';
 
 export function isNamed(account: AgentAccountStatus) {
@@ -25,7 +25,11 @@ export function displayAccount(accountId: string, accounts: readonly AgentAccoun
 export function namedOptions(status: LocalAgentStatus, zh: boolean, modelId?: string) {
   if (!status.enabled || !status.available) return [];
   const rows = status.accounts?.filter(account => {
-    if (!isNamed(account) || (account.signedIn !== true && !(account.explicitOnly && account.signedIn === undefined))) return false;
+    if (!isNamed(account)) return false;
+    if (status.id === 'opencode') return status.models.some(model =>
+      (modelId ? model.id === modelId : model.openCode?.price === 'free' || openCodeAnonymous(model)) &&
+      availableModelEfforts(status, model, account.accountId) !== undefined);
+    if (account.signedIn !== true && !(account.explicitOnly && account.signedIn === undefined)) return false;
     if ((account.quotaState ?? account.quota?.status) === 'exhausted' && status.manifest?.quotaGranularity !== 'model-group') return false;
     if (!modelId) return true;
     return status.models.some(m => m.id === modelId) && !account.unsupportedModels?.includes(modelId) &&
@@ -35,7 +39,7 @@ export function namedOptions(status: LocalAgentStatus, zh: boolean, modelId?: st
   return rows.map((row, index) => {
     const name = labels[index]!;
     const label = labels.indexOf(name) !== labels.lastIndexOf(name) ? name + ' (' + (index + 1) + ')' : name;
-    const detail = row.explicitOnly
+    const detail = status.id === 'opencode' || row.explicitOnly
       ? (zh ? '仅点名使用，可能计费' : 'Explicit selection only. Charges may apply.')
       : undefined;
     return { value: row.accountId, label, detail };

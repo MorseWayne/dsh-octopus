@@ -144,7 +144,8 @@ async function loadStatefulUiBundle(
   };
 
   const record = (type: unknown, props: Record<string, any> | null, children?: unknown) => {
-    if ((type === 'button' || type === 'input') && props) {
+    if (typeof type === 'function' && props?.options) controls.push({tag:'picker', text:'', props});
+    if ((type === 'button' || type === 'input' || type === 'form' || type === 'select') && props) {
       controls.push({
         tag: type,
         text: flattenText(children !== undefined ? children : props.children).trim(),
@@ -259,7 +260,9 @@ async function loadStatefulUiBundle(
     const type = node.type as unknown;
     if (type === React.Fragment) {
       const children = (node.props as { children?: unknown } | undefined)?.children;
-      return React.createElement(React.Fragment, { key: node.key ?? slot }, expandTree(children, `${path}>frag:${slot}`, 0) as React.ReactNode);
+      const expanded = expandTree(children, `${path}>frag:${slot}`, 0);
+      return React.createElement(React.Fragment, { key: node.key ?? slot },
+        ...(Array.isArray(expanded) ? expanded : [expanded]) as React.ReactNode[]);
     }
     if (typeof type === 'function') {
       const prevKey = currentComponentKey;
@@ -280,7 +283,8 @@ async function loadStatefulUiBundle(
       refCursor = prevRef;
       memoCursor = prevMemo;
       effectCursor = prevEffect;
-      return expanded;
+      // Keep the component key when the synthetic renderer inlines a list item.
+      return node.key !== null && React.isValidElement(expanded) ? React.cloneElement(expanded, {key:node.key}) : expanded;
     }
     const props = node.props as { children?: unknown } | undefined;
     if (props && 'children' in props && props.children !== undefined) {
@@ -935,7 +939,11 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   });
 
   const encoder = new TextEncoder();
-  const allRuns = [ocCompleted, ocLive, ocFailed, codexDone];
+  const direct = { ...ocCompleted, readOnly:false, threadId:'legacy-thread',
+    evidence:{writeBoundary:'workspace-write' as const,approvalPolicy:'auto' as const} };
+  delete direct.worktree;
+  const allRuns = [ocCompleted, ocLive, ocFailed, codexDone,
+    {...direct,runId:'oc-direct-done'}, {...direct,runId:'oc-direct-live',phase:'running',canCancel:true}];
   const obs = h.exports.observeLocalAgentRunsList(undefined);
   const ready = Promise.withResolvers<void>();
   const unsub = obs.subscribe(() => ready.resolve());
@@ -1007,6 +1015,17 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(svCodex.html, />丢弃改动</);
   assert.match(svCodex.html, /class="dtr-sv-composer"/);
 
+  // Direct writes cannot resume or queue, even with a stale canResume flag and thread.
+  for (const runId of ['oc-direct-done','oc-direct-live']) {
+    h.resetHooks();
+    h.render(h.exports.LocalAgentSessionInner, {runId,t:tZh});
+    await flush();
+    const view=h.render(h.exports.LocalAgentSessionInner, {runId,t:tZh});
+    assert.doesNotMatch(view.html,/class="dtr-sv-composer|queued-not-supported/);
+    assert.match(view.html,/直接写入只执行一轮/);
+    if (runId==='oc-direct-live') assert.match(view.html,/>停止</);
+  }
+
   // 6. OctopusWorkbench: 'changes' ("待合并") filter counts only Codex (1), not openCodeEdit
   h.resetHooks();
   h.exports.openWorkbench('tasks', 'oc-sv-done');
@@ -1020,4 +1039,230 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(wb.html, /data-review-only="true"/);
   assert.equal(posts.length, 1);
   assert.match(posts[0]!, /\/runs\/discard$/);
+});
+
+test('Workbench preview and new tasks use saved OpenCode policy unless explicitly overridden', async t => {
+  const calls: Array<{path:string; body:Record<string,unknown>}> = [];
+  const id='opencode/fixture-code-free';
+  const h=await loadStatefulUiBundle(`
+    export { TaskForm } from './src/ui/OctopusWorkbench.tsx';
+    import { createDefaultRoutingConfig } from './src/core/routing-policy.ts';
+    import { createDefaultLocalAgentsConfig } from './src/core/local-agents.ts';
+    export const config = createDefaultRoutingConfig();
+    config.localAgents = createDefaultLocalAgentsConfig();
+    config.localAgents.agents.opencode = {enabled:true, nativeWrite:true, directWrite:true};
+  `, {
+    window:{location:new URL('https://fixture.invalid/')},
+    FormData: class extends Map<string,string> {
+      constructor() { super([['agent','opencode'],['model',id],['category','deep'],['prompt','fixture']]); }
+    },
+    fetch:async (url:string,init:RequestInit)=>{
+      calls.push({path:new URL(url).pathname,body:JSON.parse(String(init.body))});
+      return Response.json({ok:true,runId:'next',selection:{agent:'opencode',agentLabel:'OpenCode',model:id,
+        writeBoundary:'worktree',approvalPolicy:'auto',explanation:{summary:'fixture',excluded:[]}}});
+    },
+  });
+  t.after(h.resetHooks);
+  const {config}=h.exports;
+  config.localAgents.writePolicy='worktree';
+  const agents=[{id:'opencode',label:'OpenCode',version:'2.5.1',enabled:true,available:true,
+    models:[{id,label:'Code',imageInput:false,efforts:[],openCode:{anonymous:true,price:'free',nativeChat:true}}]}];
+  const render=(simulator:boolean)=>h.render(h.exports.TaskForm,{
+    t:tEn,config,agents,simulator,...(!simulator && {source:{sourceRunId:'prev'},sourceRun:{runId:'prev',sessionId:'owner'}}),
+  });
+  const choose=(label:string,value:string)=>{
+    const picker=h.controls.find(c=>c.tag==='picker' && c.props['aria-label']===label)!;
+    assert.ok(picker.props.options.some((o:{value:string;disabled?:boolean})=>o.value===value && !o.disabled));
+    picker.props.onChange(value);
+  };
+  const submit=async()=>h.controls.find(c=>c.tag==='form')!.props.onSubmit({preventDefault(){},currentTarget:{reset(){}}});
+  render(true);
+  choose(en.localAgentsFactModel,JSON.stringify({channel:'local',agent:'opencode',model:id}));
+  assert.ok(render(true).html.includes(en.ocTreeTurn));
+  await submit();
+  assert.match(calls[0]!.path,/routing\/preview$/);
+  assert.equal(calls[0]!.body.writeMode,undefined);
+  assert.equal(calls[0]!.body.requiresStrictReadOnly,undefined);
+  choose(en.localAgentsFactMode,'read-only');
+  assert.ok(render(true).html.includes(en.ocReadOnlyTurn));
+  await submit();
+  assert.equal(calls[1]!.body.writeMode,'read-only');
+  h.resetHooks();
+  config.localAgents.writePolicy='workspace-write';
+  render(false);
+  choose(en.octopusExecutor,'opencode');
+  render(false);
+  choose(en.localAgentsFactModel,JSON.stringify({channel:'local',agent:'opencode',model:id}));
+  assert.ok(render(false).html.includes(en.ocDirectTurn));
+  await submit();
+  assert.match(calls[2]!.path,/start$/);
+  assert.equal(calls[2]!.body.sessionId,'owner');
+  assert.equal(calls[2]!.body.sourceRunId,undefined);
+  assert.equal(calls[2]!.body.writeMode,undefined);
+  assert.equal(calls[2]!.body.accountId,undefined);
+});
+
+test('native OpenCode worktrees open a scoped review before any Smart merge POST across the dock, session and diff views', async t => {
+  const sessionId = 'native-owner';
+  const native = makeRun({runId:'native', sessionId, agent:'opencode', description:'Native changes',
+    worktree:makeWorktree({openCodeNative:true}), canResume:true, threadId:'test-thread'});
+  const runs = [native,
+    makeRun({runId:'other',sessionId,description:'Second pending task',agent:'codex'}),
+    makeRun({runId:'external',sessionId:'other-owner',description:'Wrong session'}),
+    makeRun({runId:'edit',sessionId,description:'Single-file proposal',worktree:makeOpenCodeEditWorktree()})];
+  const posts: {path:string; body:unknown}[] = [];
+  const reads:string[]=[];
+  const h=await loadStatefulUiBundle(`
+    export { WorktreeActions, LocalAgentWorktreeDock } from './src/ui/LocalAgentWorktreeDock.tsx';
+    export { LocalAgentSessionInner } from './src/ui/LocalAgentSessionView.tsx';
+    export { WorktreeDiffReviewer } from './src/ui/WorktreeDiffReviewer.tsx';
+    export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
+    export { clearSessionSmartMergeState, updateDockDisclosure } from './src/ui/worktree-agent-merge.ts';
+  `,{
+    window:{location:new URL('https://example.test/'),addEventListener(){},removeEventListener(){}},
+    document:{baseURI:'https://example.test/',visibilityState:'visible',addEventListener(){},removeEventListener(){}},
+    fetch:async (input:string,init:RequestInit)=>{
+      const url=new URL(input);
+      if (init.method==='POST') {
+        posts.push({path:url.pathname,body:JSON.parse(String(init.body))});
+        return Response.json({ok:true,items:[{runId:native.runId,turn:1,status:'processing',stage:'reviewing'}]});
+      }
+      reads.push(url.pathname);
+      if (url.pathname.endsWith('/stream')) {
+        const data=url.searchParams.has('runId') ? {run:native} : {runs};
+        return new Response(new ReadableStream({start(controller) {
+          controller.enqueue(new TextEncoder().encode('event: snapshot\ndata: '+JSON.stringify(data)+'\n\n'));
+          init.signal?.addEventListener('abort',()=>controller.close(),{once:true});
+        }}));
+      }
+      if (url.pathname.endsWith('/diff')) return Response.json({runId:native.runId,worktree:native.worktree,
+        mode:'summary',files:[],diff:'',hasChanges:true,truncated:false});
+      return Response.json({runs});
+    },
+  });
+  const list=h.exports.observeLocalAgentRunsList(sessionId);
+  const unsubscribe=list.subscribe(()=>{});
+  t.after(()=>{unsubscribe();h.resetHooks();h.exports.clearSessionSmartMergeState();});
+  await t.waitFor(()=>assert.equal(list.getSnapshot().loading,false));
+  const safe = (html:string) => {
+    assert.match(html,/进入智能合入/);
+    assert.doesNotMatch(html,/>合并到主分支<|>合入主分支<|>一键合入<|>交给它自己解冲突<|name="(?:dtr|dv)-merge-/);
+    assert.match(html,/>丢弃(?:改动)?</);
+  };
+  const sessionProps={runId:native.runId,t:tZh};
+  for (const workbench of [false,true]) {
+    h.resetHooks();
+    const render=()=>h.render(h.exports.LocalAgentSessionInner,{...sessionProps,workbench});
+    let view=render();
+    await t.waitFor(()=>{
+      view=render();
+      assert.match(view.html,workbench ? /全屏审阅 Diff/ : /查看 Diff/);
+    });
+    safe(view.html);
+    assert.match(view.html,/class="dtr-sv-composer"/);
+  }
+  h.resetHooks();
+  const diff=h.render(h.exports.WorktreeDiffReviewer,{
+    ...sessionProps,sessionId,worktree:native.worktree,live:false,canResume:true,diffMode:'split',focusFile:null,
+    diffData:{files:[],diff:'',hasChanges:true,truncated:false},parsedFiles:[],loadingDiff:false,
+    viewedFiles:new Set<string>(),annotations:[{id:'n',file:'a',line:1,side:'new',code:'line',note:'inspect'}],
+    confirmAction:'merge',feedback:{tone:'error',text:'conflict',conflict:true},busyAction:null,
+    onMerge:assert.fail,onResolveConflict:assert.fail,onConfirmActionChange:assert.fail,
+  });
+  safe(diff.html);
+  assert.match(diff.html,/打包发送 1 条批注/);
+  h.resetHooks();
+  h.exports.updateDockDisclosure(sessionId,{type:'toggle'});
+  const dock=h.render(h.exports.LocalAgentWorktreeDock,{sessionId,t:tZh});
+  assert.ok(dock.controls.some(c=>c.props['data-smart-merge-open']==='native'));
+  assert.equal(dock.controls.filter(c=>c.text===zh.wtMerge).length,1,'only the Codex row has a generic merge');
+  h.resetHooks();
+  const ownerless=h.render(h.exports.WorktreeActions,{run:{...native,sessionId:undefined},t:tEn});
+  assert.ok(ownerless.html.includes(en.wtSmartMergeNextOwner));
+  assert.ok(!ownerless.controls.some(c=>c.props['data-smart-merge-open'] || c.props['data-smart-merge-action']));
+  const stale=()=>h.render(h.exports.WorktreeActions,{run:{...native,runId:'gone'},t:tEn});
+  stale().controls.find(c=>c.props['data-smart-merge-open'])!.props.onClick();
+  assert.ok(stale().html.includes(en.wtNativeSmartMissing));
+  assert.ok(!stale().controls.some(c=>c.props['data-smart-merge-action']));
+  h.resetHooks();
+  const render=()=>h.render(h.exports.WorktreeActions,{run:native,t:tZh,mergeLabel:'wtQuickMerge'});
+  const quick=render();
+  safe(quick.html);
+  quick.controls.find(c=>c.props['data-smart-merge-open']==='native')!.props.onClick();
+  const scope=render();
+  assert.match(scope.html,/全部 2 个待合入工作树/);
+  assert.match(scope.html,/Second pending task/);
+  assert.doesNotMatch(scope.html,/Wrong session|Single-file proposal/);
+  assert.equal(posts.length,0,'opening only inspects the session scope');
+  assert.ok(!reads.some(path=>/preflight|conflict/.test(path)));
+  const start=scope.controls.find(c=>c.props['data-smart-merge-action']==='session')!;
+  assert.equal(start.props.disabled,false);
+  start.props.onClick();
+  start.props.onClick();
+  await t.waitFor(()=>assert.equal(posts.length,1));
+  assert.deepEqual(posts,[{path:'/api/octopus/runs/smart-merge',body:{sessionId}}]);
+  assert.ok(!posts.some(p=>/decision|prepare|preflight/.test(p.path)));
+});
+
+test('synthetic owner fixture exercises the local provider and account-scoped Zen consent controls', async t => {
+  const {accountService}=await import('./ui-flow-settings.browser.ts');
+  const mock=accountService(false,true);
+  const location=new URL('https://settings.test/');
+  const h=await loadStatefulUiBundle(`
+    export { ManagedAccounts } from './src/ui/ManagedAccounts.tsx';
+  `, {
+    AbortSignal, location, window:{location}, document:{baseURI:location.href},
+    fetch:async (url:URL,init:RequestInit)=>mock.handle(url.href,init),
+  });
+  t.after(h.resetHooks);
+  const inventory=async()=> (await mock.handle('https://settings.test/api/octopus/status')!.json()).agents[2];
+  const props={agent:'opencode',zh:false,disabled:false,savedEnabled:true,live:true,status:await inventory(),
+    expiresAt:Date.now()+60_000,bindings:()=>[],refresh:()=>{}};
+  const render=()=>h.render(h.exports.ManagedAccounts,props);
+  const button=(label:string,index=0)=>render().controls.filter(c=>c.tag==='button' && (c.props['aria-label']??c.text)===label)[index]!.props;
+  const input=(type:string)=>render().controls.find(c=>c.tag==='input' && c.props.type===type)!.props;
+  const click=(label:string,index=0)=>{
+    const b=button(label,index);
+    assert.ok(!b.disabled,label);
+    b.onClick({currentTarget:{}});
+  };
+  const ready=async (text:string)=>t.waitFor(()=>assert.ok(render().html.includes(text),text));
+  await ready('Bind local provider');
+  click('Bind local provider');
+  assert.deepEqual(mock.state.actions,['opencode/list']);
+  click('Authorize read and preview');
+  await ready('studio/org/model:variant');
+  input('radio').onChange();
+  assert.equal(button('Confirm binding').disabled,true);
+  input('checkbox').onChange({target:{checked:true}});
+  click('Confirm binding');
+  await ready('Revoke binding');
+  props.status=await inventory();
+  assert.ok(props.status.models.some((m:{id:string})=>m.id==='studio/org/model:variant'));
+  click('Revoke binding');
+  click('Confirm removal');
+  await ready('Removed. Review pinned scenarios.');
+  props.status=await inventory();
+  assert.ok(!props.status.models.some((m:{id:string})=>m.id==='studio/org/model:variant'));
+  click('Paid models',1);
+  assert.equal(button('Authorize for 24 hours').disabled,true);
+  const paid='opencode/review-pro';
+  const picker = render().controls.find(c=>c.tag==='picker' && c.props['aria-label']==='Choose a paid model')!;
+  assert.equal(picker.props.value, '');
+  assert.ok(picker.props.options.some((o:{value:string})=>o.value===paid));
+  picker.props.onChange(paid);
+  assert.equal(button('Authorize for 24 hours').disabled,true);
+  input('checkbox').onChange({currentTarget:{checked:true}});
+  click('Authorize for 24 hours');
+  await ready('Authorized for 24 hours.');
+  props.status=await inventory();
+  const holders=()=>props.status.accounts.filter((a:{models:string[]})=>a.models.includes(paid)).map((a:{label:string})=>a.label);
+  assert.deepEqual(holders(),['Research']);
+  click('Paid models (1)');
+  click('Revoke '+paid);
+  await ready('Authorization revoked.');
+  props.status=await inventory();
+  assert.deepEqual(holders(),[]);
+  assert.deepEqual(mock.state.actions,['list','previewLocal','bindLocal','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a));
+  assert.equal(mock.state.invalid,false);
 });

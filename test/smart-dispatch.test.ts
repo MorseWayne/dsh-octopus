@@ -15,6 +15,7 @@ import { it } from 'node:test';
 import * as nativeTool from '@deepseek-ai/dsh-tool-subagent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as router from '../src/index.ts';
+import { hasOpenCodeExplicitTarget } from '../src/core/opencode.ts';
 import { SMART_TOOL } from '../src/adapter/dsh/reviewed-dispatch.ts';
 import { delegationInput, smartTargetInput } from '../src/adapter/dsh/delegation-input.ts';
 import { alpha4Coverage, type VerifiedPtcRoot } from '../src/adapter/dsh/reviewed-coverage.ts';
@@ -1520,4 +1521,225 @@ it('local-first crosses to DSH only on confirmed pre-start unavailability',async
   assert.equal(native.value.selectedTarget.model,neon);
   assert.match(native.value.explanation.excluded.join(' '),/missing-executable/);
   assert.equal(h.created.length,2);
+});
+
+async function openCodeRoutes(t: import('node:test').TestContext) {
+  const state = { price:'free' as 'free'|'paid'|'unknown', probes:0, fail:false, uncertain:false, revoked:false };
+  const calls:LocalAgentExecutionRequest[]=[];
+  const free='opencode/inspect', paid='opencode/review', accountId='oc-'+'1'.repeat(32);
+  const adapter: AgentAdapter = {
+    manifest: {...BUILTIN_AGENT_MANIFESTS.opencode,multiAccount:true},
+    async probe() {
+      state.probes++;
+      if (state.uncertain) throw Error('inconclusive');
+      const paidModels = state.price === 'paid' ? [paid, free] : [paid];
+      return {id:'opencode',label:'OpenCode',enabled:true,available:true,command:process.execPath,version:'2.5.1',probedAt:Date.now(),
+        models:[
+          // A named-only option keeps the executor ready without being an automatic candidate.
+          {id:'opencode/named',label:'Named',efforts:[],openCode:{anonymous:false,price:'free'}},
+          {id:paid,label:'Review',efforts:[],openCode:{anonymous:false,price:'paid',origin:'zen'}},
+          {id:free,label:'Inspect',efforts:[],openCode:{anonymous:state.price === 'free',price:state.price,
+            ...(state.price === 'paid' && {origin:'zen' as const})}},
+        ],accounts:state.revoked ? [] : [{accountId,explicitOnly:true,modelsComplete:true,models:[...paidModels,'opencode/named'],
+          zenPaidUntil:Object.fromEntries(paidModels.map(id=>[id,Date.now()+60_000]))}]};
+    },
+    async executeTurn(req) {
+      calls.push(req);
+      if (state.fail) throw new Error('inconclusive after submission');
+      return {threadId:'thread-'+calls.length,response:'done',durationMs:1};
+    },
+  };
+  const discovery=new LocalAgentDiscovery({adapterRegistry:new AgentAdapterRegistry([adapter])});
+  const f=await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(()=>f.h.close());
+  const tools=f.runtime.localAgents;
+  const localAgents=createDefaultLocalAgentsConfig();
+  localAgents.priority='local-first';
+  localAgents.agents.opencode={enabled:true,command:process.execPath};
+  const update=(rule?:import('../src/core/scenario-routing.ts').ScenarioRouteRule) =>
+    f.h.updatePolicy({routing:{...config,localAgents,...(rule && {scenarioRoutes:{'frontend-visual':rule}})}});
+  const finish=async (runId:string) => {
+    await t.waitFor(()=>assert.ok(tools.tracker.turnResult(runId,1)));
+    await f.h.idle(f.root);
+    return tools.tracker.turnResult(runId,1)!;
+  };
+  return {...f,tools,discovery,update,finish,state,calls,free,paid,accountId,localAgents};
+}
+
+it('OpenCode declaration, status, simulator and smart admission honor the same saved identity',async t=>{
+  const {h,root,invoke,update,tools,finish,state,calls,paid,accountId} = await openCodeRoutes(t);
+  assert.equal(h.ctx.tools.get('local_agent_delegate',root),undefined);
+  update();
+  assert.ok(h.ctx.tools.get('local_agent_delegate',root));
+  assert.equal(state.probes,0);
+  const inventory=await invoke('local_agent_status',{refresh:true});
+  assert.equal(inventory.isError,false);
+  assertToolRecord(inventory.value);
+  assert.ok(Array.isArray(inventory.value.agents));
+  const status=inventory.value.agents[0];
+  assertToolRecord(status);
+  assert.ok(Array.isArray(status.models) && Array.isArray(status.accounts));
+  assert.equal(status.autoParticipate,false);
+  const entry=status.models.find(m=>{ assertToolRecord(m); return m.id===paid; });
+  assertToolRecord(entry);
+  assert.deepEqual(entry.openCode,{anonymous:false,price:'paid',origin:'zen'});
+  const key=status.accounts[0];
+  assertToolRecord(key);
+  assert.deepEqual(key.models,[paid,'opencode/named']);
+  const primary={channel:'local' as const,agent:'opencode',model:paid,accountId};
+  update({primary});
+  const preview=await tools.previewRoute({category:task.category});
+  assert.ok(preview.ok && preview.selection.accountId===accountId && preview.selection.model===paid);
+  const result=await invoke(SMART_TOOL);
+  assert.equal(result.isError,false,JSON.stringify(result));
+  assert.equal((await finish(localInputReceipt(result.value,'opencode').runId)).status,'completed');
+  assert.deepEqual(calls.map(c=>[c.cliModel,c.accountId,c.allowWrite]),[[paid,accountId,false]]);
+  assert.ok(hasOpenCodeExplicitTarget(calls[0]!,accountId,paid));
+  state.revoked=true;
+  tools.discovery.invalidate();
+  for (const args of [{},{agent:'opencode',model:paid},{accountId}]) {
+    const blocked=await invoke(SMART_TOOL,{...task,...args});
+    assert.equal(blocked.isError,true,JSON.stringify(blocked));
+  }
+  assert.equal(calls.length,1);
+  assert.equal(h.created.length,1);
+});
+
+it('OpenCode automatic smart dispatch and DSH fallback require positive preflight evidence',async t=>{
+  const {h,invoke,update,state,calls,finish,free,tools,localAgents,discovery}=await openCodeRoutes(t);
+  update();
+  const implicit=await tools.previewRoute({category:task.category});
+  assert.ok(!implicit.ok);
+  assert.equal(state.probes,0);
+  localAgents.agents.opencode!.autoParticipate=true;
+  update();
+  const live=await invoke(SMART_TOOL);
+  assert.equal(live.isError,false,JSON.stringify(live));
+  assert.equal((await finish(localInputReceipt(live.value,'opencode').runId)).status,'completed');
+  assert.deepEqual(calls.map(c=>[c.cliModel,c.accountId,c.allowWrite]),[[free,undefined,false]]);
+  for (const price of ['unknown','paid'] as const) {
+    state.price=price;
+    discovery.invalidate();
+    const preview=await tools.previewRoute({category:task.category});
+    assert.ok(!preview.ok && preview.reason==='unavailable');
+    const fallback=await invoke(SMART_TOOL,{...task,name:'fallback-'+price});
+    assert.equal(fallback.isError,false,JSON.stringify(fallback));
+    assertToolRecord(fallback.value);
+    assertToolRecord(fallback.value.selectedTarget);
+    assertToolRecord(fallback.value.explanation);
+    assert.ok(Array.isArray(fallback.value.explanation.excluded));
+    assert.equal(fallback.value.selectedTarget.model,neon);
+    assert.match(fallback.value.explanation.excluded.join(' '),/free anonymous/);
+  }
+  state.uncertain=true;
+  discovery.invalidate();
+  const before=h.created.length;
+  const blocked=await invoke(SMART_TOOL);
+  assert.ok(blocked.isError && /readiness unconfirmed/.test(blocked.error.message));
+  assert.equal(h.created.length,before);
+  assert.equal(calls.length,1);
+});
+
+for (const failure of ['denied','repriced','submitted'] as const) it('OpenCode smart dispatch stops without replay when '+failure, async t=>{
+  const {h,invoke,state,finish,calls,localAgents,update,tools}=await openCodeRoutes(t);
+  localAgents.agents.opencode!.autoParticipate=true;
+  update();
+  let attempts=0;
+  h.ctx.on('tools/pre-execute',(exec,next)=>{
+    if (exec.name==='local_agent_delegate') {
+      attempts++;
+      if (failure==='denied') return Promise.resolve({kind:'ask'});
+      if (failure==='repriced') state.price='paid';
+    }
+    return next();
+  });
+  if (failure==='denied') h.fibers.push(await h.ctx.plugin(ctx=>ctx.provide('approval',{request:async()=>'rejected'} as never)));
+  state.fail=failure==='submitted';
+  const result=await invoke(SMART_TOOL);
+  if (state.fail) {
+    assert.equal(result.isError,false,JSON.stringify(result));
+    assert.equal((await finish(localInputReceipt(result.value,'opencode').runId)).status,'failed');
+  } else {
+    assert.equal(result.isError,true,JSON.stringify(result));
+    if (failure==='denied') assert.match(result.error.message,/APPROVAL_REJECTED/);
+    assert.equal(tools.tracker.list().length,0);
+  }
+  assert.equal(attempts,1);
+  assert.equal(calls.length,state.fail ? 1 : 0);
+  assert.equal(h.created.length,1);
+});
+
+it('OpenCode manual HTTP preview and start require the same exact model and compatible key', async t=>{
+  const {workbenchRoute}=await import('../src/adapter/dsh/local-agent-run-routes.ts');
+  const {root,tools,update,calls,paid,free,accountId,finish}=await openCodeRoutes(t);
+  update();
+  const post=async (kind:'start'|'preview',args:object)=>{
+    const route=workbenchRoute(kind,tools.routeActions());
+    const body={category:task.category,agent:'opencode',model:paid,...args,
+      ...(kind==='start' && {sessionId:root.id,prompt:'inspect'})};
+    return (await route.fetch(new Request('https://offline.invalid'+route.path,{
+      method:'POST',body:JSON.stringify(body),headers:{'content-type':'application/json'},
+    }))).json();
+  };
+  for (const kind of ['preview','start'] as const) {
+    for (const args of [{},{accountId:'missing'},{accountId,model:free},{accountId,model:'review'},{accountId,writeMode:'workspace-write'}])
+      assert.equal((await post(kind,args)).ok,false);
+  }
+  assert.equal(calls.length,0);
+  const preview=await post('preview',{accountId});
+  assert.equal(preview.selection.accountId,accountId);
+  assert.equal(preview.selection.model,paid);
+  const result=await post('start',{accountId});
+  assert.ok(result.ok,JSON.stringify(result));
+  assert.equal((await finish(result.runId)).status,'completed');
+  assert.deepEqual(calls.map(c=>[c.cliModel,c.accountId,c.allowWrite]),[[paid,accountId,false]]);
+  assert.ok(hasOpenCodeExplicitTarget(calls[0]!,accountId,paid));
+});
+
+it('OpenCode configured fallback distinguishes a missing model from inconclusive discovery and ambiguous pins',async t=>{
+  const {invoke,h,update,state,discovery,calls,free}=await openCodeRoutes(t);
+  const primary = {channel:'local' as const,agent:'opencode',model:'studio/gone'};
+  const fallback = {channel:'dsh' as const,...chosen};
+  update({primary,fallback});
+  const result=await invoke(SMART_TOOL);
+  assert.equal(result.isError,false,JSON.stringify(result));
+  assertToolRecord(result.value);
+  assertToolRecord(result.value.selectedTarget);
+  assert.equal(result.value.selectedTarget.model,neon);
+  const before=h.created.length;
+  update({primary:{...primary,model:free},fallback:{...fallback,model:free}});
+  const ambiguous=await invoke(SMART_TOOL,{...task,model:free});
+  assert.ok(ambiguous.isError && /Ambiguous model/.test(ambiguous.error.message));
+  state.uncertain=true;
+  discovery.invalidate();
+  update({primary:{...primary,model:free},fallback});
+  assert.equal((await invoke(SMART_TOOL,{...task,name:'unconfirmed'})).isError,true);
+  assert.equal(calls.length,0);
+  assert.equal(h.created.length,before);
+});
+
+it('OpenCode smart preflight never upgrades an account-only pin to a paid pair', async t => {
+  const { invoke, update, calls, accountId, paid, h } = await openCodeRoutes(t);
+  for (const pin of [{}, { accountId }]) {
+    update({ primary: { channel: 'local', agent: 'opencode', model: paid, ...pin } });
+    for (const input of [{ accountId }, { agent: 'opencode', accountId }]) {
+      const result = await invoke(SMART_TOOL, { ...task, ...input });
+      assert.equal(result.isError, true, JSON.stringify(result));
+    }
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(h.created.length, 1);
+});
+
+it('OpenCode smart fallback forwards an approved pair only after confirmed unavailability and never retries a failed turn', async t => {
+  const { invoke, update, calls, accountId, paid, finish, h, state } = await openCodeRoutes(t);
+  update({ primary: { channel:'local', agent:'opencode', model:'opencode/gone' },
+    fallback: { channel:'local', agent:'opencode', model:paid, accountId } });
+  state.fail = true;
+  const result = await invoke(SMART_TOOL);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.equal((await finish(localInputReceipt(result.value, 'opencode').runId)).status, 'failed');
+  assert.equal(calls.length, 1);
+  assert.ok(hasOpenCodeExplicitTarget(calls[0]!, accountId, paid));
+  assert.equal(h.created.length, 1);
 });

@@ -1,4 +1,5 @@
 import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
+import { openCodeModelDetail } from './route-models.ts';
 import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 import * as React from 'react';
@@ -633,7 +634,15 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                       )}
                       {models.length > 0 && (
                         <div className="dtr-tv-agent-models">
-                          {models.map(m => String(m.label ?? m.id)).join(' · ')}
+                          {models.map(m => {
+                            if (id !== 'opencode' || typeof m.id !== 'string') return String(m.label ?? m.id);
+                            const meta = m.openCode;
+                            if (!meta || typeof meta !== 'object' || !('anonymous' in meta) || !('price' in meta))
+                              return m.id + ' · ' + openCodeModelDetail({id:m.id},t);
+                            const price = meta.price === 'free' || meta.price === 'paid' ? meta.price : 'unknown';
+                            return m.id + ' · ' + openCodeModelDetail({id:m.id,openCode:{anonymous:meta.anonymous === true,price,
+                              ...('nativeChat' in meta && meta.nativeChat === true && {nativeChat:true})}},t);
+                          }).join(' · ')}
                         </div>
                       )}
                     </div>

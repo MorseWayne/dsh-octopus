@@ -1,22 +1,53 @@
+import { createHash } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { allowedOpenCodeModel, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeResumeMethod,
+import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeResumeMethod,
   type OpenCodeCode, type OpenCodeDeclarations } from '../../../core/opencode.ts';
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent, TurnSkill } from '../../dsh/local-agent-executor.ts';
 
 import { sandboxMcpUrl, type OpenCodeMcpGrant } from './mcp.ts';
 import { verifiedImageModel, type OpenCodeImage } from './image.ts';
+import { checkSelection, maxOpenCodeModels, textModel, type OpenCodeSelection } from './catalog.ts';
 
 type Fields = Record<string, unknown>;
 function object(value: unknown): Fields {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
 }
 
-function modelOption(reply: Fields, requireUnique = false) {
+function selectOption(reply: Fields, configId: string) {
   if (!Array.isArray(reply.configOptions)) return;
-  const options = reply.configOptions.map(object).filter(o => o.id === 'model');
-  if (requireUnique && options.length !== 1) throw new OpenCodeFailure('opencode_model');
+  if (reply.configOptions.length > 64) throw new OpenCodeFailure('opencode_model');
+  const options = reply.configOptions.map(object).filter(o => o.id === configId);
+  if (options.length > 1) throw new OpenCodeFailure('opencode_model');
   return options.find(o => o.type === 'select');
+}
+
+function modelOption(reply: Fields) {
+  return selectOption(reply, 'model');
+}
+
+function effortOption(reply: Fields) {
+  return selectOption(reply, 'effort');
+}
+
+function offersEffort(selected: Fields, effort: string) {
+  if (!Array.isArray(selected.options) || selected.options.length > 65) return false; // 64 variants plus default.
+  let offered = false;
+  for (const option of selected.options) {
+    const { value, disabled, enabled } = object(option);
+    if (value !== effort) continue;
+    if (offered || (disabled !== undefined && disabled !== false) || (enabled !== undefined && enabled !== true))
+      return false;
+    offered = true;
+  }
+  return offered;
+}
+
+function confirmsEffort(reply: Fields, effort: string | undefined) {
+  if (!effort || !isOpenCodeEffortId(effort)) return false;
+  const selected = effortOption(reply);
+  return selected?.currentValue === effort &&
+    (selected.options === undefined || offersEffort(selected, effort));
 }
 
 /** Usage is optional. Only copy counters from this prompt's terminal response, not session-wide updates. */
@@ -30,11 +61,24 @@ function turnUsage(value: unknown) {
   return Object.keys(usage).length ? usage : undefined;
 }
 
-function sessionModels(reply: Fields): LocalAgentModelEntry[] {
+function sessionModels(reply: Fields, localModel?: string): LocalAgentModelEntry[] {
   const model = modelOption(reply);
   if (!Array.isArray(model?.options)) return [];
-  return model.options.map(object).flatMap(o => allowedOpenCodeModel(o.value)
-    ? [{ id: o.value, label: o.value, efforts: [], imageInput: false, isDefault: model.currentValue === o.value }] : []);
+  if (model.options.length > maxOpenCodeModels) throw new OpenCodeFailure('opencode_model');
+  const ids = new Set<string>();
+  for (const option of model.options) {
+    const { value } = object(option);
+    if (!isOpenCodeModelId(value) && !(localModel && value === localModel)) continue;
+    if (ids.has(value)) throw new OpenCodeFailure('opencode_model');
+    ids.add(value);
+  }
+  return [...ids].map(id => textModel(id, model.currentValue === id));
+}
+
+function confirmsModel(reply: Fields, model: string | undefined) {
+  const selected = modelOption(reply);
+  return !!model && selected?.currentValue === model &&
+    (selected.options === undefined || sessionModels(reply, model).some(m => m.id === model));
 }
 
 // Check assembled answers (including split ACP chunks) and serialized Team
@@ -48,6 +92,7 @@ function skillEcho(body: string) {
 
 export interface OpenCodeTurn {
   image?: OpenCodeImage;
+  nativeTurn?: number;
   /** Three separate sandboxes. Only the last one may send a prompt. */
   forkStage?: 'schema' | 'fork' | 'load';
   forkReplay?: { user: string; assistant: string };
@@ -56,6 +101,8 @@ export interface OpenCodeTurn {
   thread?: string;
   prompt?: string;
   model?: string;
+  effort?: string;
+  selection?: OpenCodeSelection;
   checkWorkspace?: () => void;
   onSession?: (thread: string) => Promise<void>;
   onEvent?: (e: LocalAgentStreamEvent) => void;
@@ -80,16 +127,25 @@ function isObject(value: unknown) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export async function exchange(child: ChildProcessWithoutNullStreams, signal: AbortSignal, turn: OpenCodeTurn, secret?: string): Promise<{
+export async function exchange(child: ChildProcessWithoutNullStreams, signal: AbortSignal, turn: OpenCodeTurn, secret?: string,
+  local?: { model: string; submit(): void }): Promise<{
   version: string; declared: OpenCodeDeclarations; models: LocalAgentModelEntry[]; mcpReady: boolean;
   thread: string; answer: string; resumedVia?: 'load' | 'resume' | undefined; usage?: Record<string, number>;
 }> {
   const image = turn.image;
   const model = turn.model;
+  const effort = turn.effort;
+  if (local && (local.model !== model || !secret || effort !== undefined || turn.forkStage || turn.turnSkill || turn.mcp || image || !turn.prompt))
+    throw new OpenCodeFailure('opencode_denied');
   if (image) {
     if (!verifiedImageModel(model)) throw new OpenCodeFailure('opencode_image_model');
-    if (turn.thread !== undefined || turn.forkStage || turn.mcp || turn.turnSkill || secret !== undefined || !turn.prompt || !turn.checkWorkspace)
+    if (turn.thread !== undefined || turn.forkStage || turn.mcp || turn.turnSkill || secret !== undefined ||
+        effort !== undefined || !turn.prompt || !turn.checkWorkspace)
       throw new OpenCodeFailure('opencode_image_scope');
+  }
+  if (effort !== undefined) {
+    if (turn.forkStage) throw new OpenCodeFailure('opencode_denied');
+    if (turn.prompt === undefined || !isOpenCodeEffortId(effort)) throw new OpenCodeFailure('opencode_model');
   }
   let sequence = 0;
   let pending: { id: number; method: string; resolve: (result: Fields) => void; reject: (reason: Error) => void } | undefined;
@@ -130,6 +186,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   }
 
   let thread = turn.thread;
+  let selecting = false;
+  let selectingEffort = false;
   let submitted = false;
   let messageId: string | undefined;
   let answer = '';
@@ -138,6 +196,24 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   const replay = new Set<string>();
   let replayedUser = false;
   let replayedAnswer = false;
+  const nativeTools = new Map<string, { startedAt: number; title: string; toolName: string }>();
+
+  function nativeTool(update: Fields) {
+    if (!turn.nativeTurn || typeof update.toolCallId !== 'string' || update.toolCallId.length > 256) return;
+    const id = 'opencode-t' + turn.nativeTurn + '-' + createHash('sha256').update(update.toolCallId).digest('hex').slice(0, 24);
+    const now = Date.now();
+    const prior = nativeTools.get(id);
+    if (!prior && nativeTools.size >= 256) return;
+    const toolName = typeof update.kind === 'string' && /^[a-z_]{1,32}$/.test(update.kind)
+      ? update.kind : prior?.toolName ?? 'other';
+    const title = typeof update.title === 'string' && update.title.trim()
+      ? update.title.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 160)
+      : prior?.title ?? 'OpenCode tool';
+    const details = { startedAt: prior?.startedAt ?? now, title, toolName };
+    nativeTools.set(id, details);
+    const status = update.status === 'completed' || update.status === 'failed' ? update.status : 'running';
+    turn.onEvent?.({ kind: 'tool', summary: title, transcript: { id, kind: 'tool', ...details, updatedAt: now, status } });
+  }
   function receive(msg: Fields) {
     if (msg.jsonrpc !== '2.0') throw new OpenCodeFailure('opencode_protocol');
     if (msg.method !== undefined && msg.id !== undefined) {
@@ -168,8 +244,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       const update = object(params.update);
       if (image && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update' ||
           Object.hasOwn(object(update._meta), 'opencode/child-session'))) throw new OpenCodeFailure('opencode_image_scope');
-      if ((image || (submitted && (turn.mcp?.context || turn.forkStage))) &&
-          update.sessionUpdate === 'config_option_update' && modelOption(update, true)?.currentValue !== model)
+      if ((image || selecting) && update.sessionUpdate === 'config_option_update' &&
+          (!confirmsModel(update, model) || (selectingEffort && !confirmsEffort(update, effort))))
         throw new OpenCodeFailure('opencode_model');
       if (Object.hasOwn(object(update._meta), 'opencode/child-session')) return;
       const id = update.messageId;
@@ -204,7 +280,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         turn.onEvent?.({ kind: 'message', summary: 'OpenCode is responding' });
       } else if (kind === 'tool_call' || kind === 'tool_call_update' || kind === 'agent_thought_chunk') {
         answer = '';
-        turn.onEvent?.({ kind: kind === 'agent_thought_chunk' ? 'thinking' : 'tool', summary: 'OpenCode ' + kind });
+        if (turn.nativeTurn && kind !== 'agent_thought_chunk') nativeTool(update);
+        else turn.onEvent?.({ kind: kind === 'agent_thought_chunk' ? 'thinking' : 'tool', summary: 'OpenCode ' + kind });
       }
     }
   }
@@ -303,15 +380,23 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       catch { throw new OpenCodeFailure('opencode_mcp_handshake'); }
     }
     check();
-    const models = sessionModels(session);
+    const models = sessionModels(session, local?.model);
     let usage;
     if (turn.prompt !== undefined) {
-      const options = image && modelOption(session, true)?.options;
-      const offered = image ? Array.isArray(options) && options.filter(o => object(o).value === model).length === 1
-        : models.some(m => m.id === model);
-      if (!offered) throw new OpenCodeFailure('opencode_model');
+      if (!image) checkSelection(model, turn.selection, secret !== undefined, effort);
+      if (!models.some(m => m.id === model)) throw new OpenCodeFailure('opencode_model');
+      selecting = true;
       const set = await rpc('session/set_config_option', { sessionId: thread, configId: 'model', value: model });
-      if (modelOption(set, !!image)?.currentValue !== model) throw new OpenCodeFailure('opencode_model');
+      if (!confirmsModel(set, model)) throw new OpenCodeFailure('opencode_model');
+      if (effort !== undefined) {
+        const effortSelect = effortOption(set);
+        if (!effortSelect || !offersEffort(effortSelect, effort))
+          throw new OpenCodeFailure('opencode_model');
+        selectingEffort = true;
+        const setEffort = await rpc('session/set_config_option', { sessionId: thread, configId: 'effort', value: effort });
+        if (!confirmsModel(setEffort, model) || !confirmsEffort(setEffort, effort))
+          throw new OpenCodeFailure('opencode_model');
+      }
       check();
       await turn.onSession?.(thread);
       check();
@@ -322,6 +407,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         if (turn.turnSkill && !body) throw new OpenCodeFailure('opencode_skill');
         interruptSetup = undefined;
         turn.checkWorkspace?.();
+        if (!image) checkSelection(model, turn.selection, secret !== undefined, effort);
         if (body) echoesSkill = skillEcho(body);
         try { turn.mcp?.beginPrompt(echoesSkill, turn.model); }
         catch { throw new OpenCodeFailure('opencode_denied'); }
@@ -336,6 +422,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           prompt.push({ type: 'image', mimeType: 'image/png', data });
         }
         submitted = true;
+        local?.submit();
         return rpc('session/prompt', { sessionId: thread, prompt });
       };
       // A withdrawn skill provider can stall before submit. Release the sandbox and

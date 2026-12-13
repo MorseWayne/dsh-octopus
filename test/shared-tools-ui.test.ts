@@ -317,9 +317,9 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   });
   assert.equal(openCodeOff.state, 'unknown');
   assert.match(formatAgentSharedToolsDetail(openCodeOff, tZh), /尚未确认 HTTP/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tZh), /默认免密只读.*写权限不放开.*不自动共享工具/);
+  assert.match(formatAgentSharedToolsDetail(openCodeOff, tZh), /共享工具仅限只读任务.*不自动共享工具/);
   assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOff, tZh), /可按权限查阅/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /Keyless and read-only by default.*do not share tools automatically/);
+  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /Shared tools are limited to read-only tasks.*do not share tools automatically/);
   assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOff, tEn), /approve shared context/);
 
   const verified = {

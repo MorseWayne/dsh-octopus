@@ -1,3 +1,4 @@
+import { assertNoDirectPublication } from './opencode-native-worktree.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
@@ -94,6 +95,7 @@ export async function assertResolverGitConfig(cwd: string) {
 }
 
 async function checkIdle(repo: string) {
+  assertNoDirectPublication(repo);
   await assertResolverGitConfig(repo);
   const dir = (await git(repo, ['rev-parse', '--absolute-git-dir'])).toString().trimEnd();
   if (['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some(p => existsSync(join(dir, p))))
@@ -227,6 +229,7 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   if (!checkout) return;
   const ensureTarget = async () => {
     authorizeCheckout?.(checkout);
+    assertNoDirectPublication(checkout);
     if (identity(checkout) !== plan.identity || (await git(checkout, ['symbolic-ref', '-q', 'HEAD'])).toString().trim() !== ref ||
         (await git(checkout, ['rev-parse', ref])).toString().trim() !== commit) throw new Error('checkout_changed');
     authorize();

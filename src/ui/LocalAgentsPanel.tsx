@@ -10,6 +10,7 @@ import {
 } from '../core/executor-diagnostics.ts';
 import {
   formatLocalAgentLabel,
+  LOCAL_AGENT_IDS,
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS,
   LOCAL_AGENT_MIN_TIMEOUT_SECONDS,
   MAX_WORKTREE_AUTO_CLEAN_DAYS, MIN_WORKTREE_AUTO_CLEAN_DAYS,
@@ -19,6 +20,7 @@ import {
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentsConfig,
   localAgentEnabled,
+  openCodeAnonymous,
   localDiscoveryKey,
   normalizeWorktreeRelativePath, type LocalAgentEntryConfig, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
@@ -29,6 +31,7 @@ import type { AgyEntryTarget, AgyUnsavedGuard } from './agy/index.ts';
 import { getSharedStatusStore } from './agy/status-store.ts';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
+import { openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
 import { Icon } from './ModelPicker.tsx';
 import { HostCapabilitiesSection, sharedToolsSummary } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
@@ -298,7 +301,7 @@ export function LocalAgentsPanel({
     [statuses],
   );
   const agentIds = React.useMemo(
-    () => orderedAgentTabIds([...new Set([...Object.keys(localCfg.agents), ...statusById.keys()])]),
+    () => orderedAgentTabIds([...new Set([...LOCAL_AGENT_IDS, ...Object.keys(localCfg.agents), ...statusById.keys()])]),
     [localCfg.agents, statusById],
   );
   const validTabIds = React.useMemo<AgentToolTabId[]>(
@@ -472,14 +475,21 @@ export function LocalAgentsPanel({
   const updateAgent = (id: LocalAgentId, entry: LocalAgentsConfig['agents'][string]) => {
     const agents = { ...localCfg.agents, [id]: entry };
     // Restore inheritance for adapters supplied only by discovery.
-    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined &&
+    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined && entry.nativeWrite === undefined && entry.directWrite === undefined &&
         entry.enabled === localAgentEnabled(savedLocalCfg, id, statusById.get(id)?.manifest)) delete agents[id];
     update({ agents });
   };
 
   const toggleAgent = (id: LocalAgentId) => {
     const entry = entryFor(id);
-    updateAgent(id, { ...entry, enabled: !entry.enabled });
+    const next = { ...entry, enabled: !entry.enabled };
+    if (!next.enabled || id === 'opencode') delete next.autoParticipate;
+    // Also discard dormant grants from older disabled configurations on re-enable.
+    if (id === 'opencode') {
+      delete next.nativeWrite;
+      delete next.directWrite;
+    }
+    updateAgent(id, next);
   };
 
   const setAgentCommand = (id: LocalAgentId, value: string) => {
@@ -688,13 +698,21 @@ export function LocalAgentsPanel({
         const agyAction = AGY_ACTIONS[summary.nextAction];
         const badgeDef = STATE_PILLS[summary.state];
         const freshBadge = freshnessPill(summary, t);
-        const hasDraftChange = summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange;
+        const hasDraftChange = summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
+          (id === 'opencode' && (writePolicy !== savedLocalCfg.writePolicy ||
+            (['nativeWrite','directWrite','autoParticipate'] as const).some(k => !!entry[k] !== !!savedLocalCfg.agents.opencode?.[k])));
         const agentLabel = formatSharedToolsAgentLabel(id, status);
         const managed = id === 'codex' || id === 'opencode';
         const namedCount = managed && status?.accounts?.filter(isNamed).length;
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
-        const accountText = readyChannel === 'local'
+        const keyless = id === 'opencode' ? summary.models.filter(openCodeAnonymous) : [];
+        const keyRequired = id === 'opencode' && summary.state === 'ready' && keyless.length === 0;
+        const editable = keyless.filter(m => m.openCode?.nativeChat === true).length;
+        const catalogSummary = zh
+          ? `目录共 ${summary.modelCount} 个模型，${keyless.length} 个免密，其中 ${editable} 个支持写入`
+          : `${summary.modelCount} models listed, ${keyless.length} keyless, ${editable} of those support editing`;
+        const accountText = keyRequired ? t('routeAccountOnly') : readyChannel === 'local'
           ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
           : readyChannel === 'managed'
             ? (zh ? '受管账号可用' : 'Managed account available')
@@ -718,7 +736,7 @@ export function LocalAgentsPanel({
           ...(checkedAt !== undefined ? { checkedAt } : {}),
           statusesLoaded: statuses !== undefined,
         });
-        const capText = id === 'opencode' && summary.state !== 'ready' ? '' : summary.manifest
+        const capText = id === 'opencode' ? '' : summary.manifest
           ? [
               summary.manifest.supportsStrictReadOnly && t('octopusStrictCapability'),
               summary.manifest.supportsWorktreeConfinement && executionLabel('worktree', t),
@@ -773,7 +791,9 @@ export function LocalAgentsPanel({
         const modelsDisclosure = expandedModels[id] && summary.modelCount > 0 && (
           <div id={`${instance}-${id}-models`} className="dtr-local-models-list">
             {capText && <div className="dtr-muted">{capText}</div>}
-            {summary.models.map(m => m.label).join(' · ')}
+            {id === 'opencode'
+              ? summary.models.map(m => <div key={m.id}>{m.id} · {openCodeModelDetail(m, t)}</div>)
+              : summary.models.map(m => m.label).join(' · ')}
           </div>
         );
 
@@ -858,7 +878,7 @@ export function LocalAgentsPanel({
               <div className="dtr-local-row-summary">
                 {accountText && <span>{accountText}</span>}
                 {!!namedCount && readyChannel !== 'managed' && <span>{id === 'opencode'
-                  ? (zh ? '仅点名使用' : 'Explicit only') : (zh ? '受管账号' : 'Managed accounts')} · {namedCount}</span>}
+                  ? (zh ? '需指定的账号' : 'Accounts requiring explicit selection') : (zh ? '受管账号' : 'Managed accounts')} · {namedCount}</span>}
                 {managed && <button type="button" className={offerLogin && !accountsOpen ? 'dtr-primary' : 'dtr-link'} aria-expanded={accountsOpen}
                   id={accountsId + '-toggle'} aria-controls={accountsOpen ? accountsId : undefined}
                   onClick={() => setManaging(accountsOpen ? undefined : id)}>
@@ -869,7 +889,7 @@ export function LocalAgentsPanel({
                   <>
                     <span>{status?.available === false
                       ? (zh ? '目录模型' : 'Catalog only') + ' · ' + summary.modelCount
-                      : t('localAgentsModelsCount', { count: summary.modelCount })}</span>
+                      : id === 'opencode' ? catalogSummary : t('localAgentsModelsCount', { count: summary.modelCount })}</span>
                     <button
                       type="button"
                       className="dtr-link"
@@ -881,12 +901,41 @@ export function LocalAgentsPanel({
                     </button>
                   </>
                 )}
-                {id === 'opencode' && summary.state === 'ready' && <span>{zh
-                  ? '默认免密只读，须在派单或场景中点名。按需查资料、分叉或单文件编辑，请在主会话单独确认。暂不支持图片。'
-                  : 'Keyless and read-only by default. Name OpenCode in the task or scenario. Approve shared context, forks or single-file edits in the main chat. Images are not enabled.'}</span>}
+                {id === 'opencode' && summary.state === 'ready' && <span>{t('ocSeparateEdit')}</span>}
                 {summary.modelCount === 0 && capText && <span>{capText}</span>}
               </div>
             )}
+
+            {id === 'opencode' && <div className="dtr-stack dtr-oc-access">
+              <label className="dtr-check">
+                <input type="checkbox" aria-label={t('routeOpenCodeAuto')} checked={entry.enabled && entry.autoParticipate === true} disabled={disabled || !entry.enabled}
+                  onChange={event => updateAgent(id, {...entry, autoParticipate:event.currentTarget.checked})}/>
+                {t('routeOpenCodeAuto')}
+              </label>
+              <small className="dtr-muted">{t(entry.enabled && entry.autoParticipate ? 'routeOpenCodeLimit' : 'ocExplicit')}</small>
+              <strong>{t('localAgentsWritePolicyLabel')}</strong>
+              {entry.enabled && <span role="status">{t(hasDraftChange ? 'ocAfterSave' : 'ocCurrent', {
+                hint: writePolicy === 'read-only' ? t('ocReadPolicy') :
+                  openCodeWriteHint(localCfg, writePolicy, t, summary.freshness === 'live' ? status : undefined),
+              })}</span>}
+              {(['nativeWrite','directWrite'] as const).map(key => {
+                const direct = key === 'directWrite';
+                const matches = writePolicy === (direct ? 'workspace-write' : 'worktree');
+                const checked = entry.enabled && entry[key] === true;
+                return <div key={key}>
+                  <label className="dtr-check">
+                    <input type="checkbox" aria-label={t(direct ? 'ocDirectGrant' : 'ocTreeGrant')}
+                      checked={checked} disabled={disabled || !entry.enabled || (!matches && !checked)}
+                      onChange={event => updateAgent(id, {...entry, [key]:event.currentTarget.checked})}/>
+                    {t(direct ? 'ocDirectGrant' : 'ocTreeGrant')}
+                  </label>
+                  {!matches && entry.enabled && writePolicy !== 'read-only' &&
+                    <small className="dtr-muted">{t(direct ? 'ocDirectPolicy' : 'ocTreePolicy')}</small>}
+                  {direct && matches && <small className="dtr-muted">{t('ocDirectHelp')}</small>}
+                </div>;
+              })}
+              <small className="dtr-muted">{t('ocWriteScope')} {t('ocReadCategories')}</small>
+            </div>}
 
             {modelsDisclosure}
 

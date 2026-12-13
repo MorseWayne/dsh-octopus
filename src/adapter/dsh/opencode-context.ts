@@ -6,7 +6,8 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { BridgeHostCapabilitiesPolicy } from '../../core/host-tool-policy.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { allowedOpenCodeModel } from '../../core/opencode.ts';
+import { openCodeSupportsMcp } from '../../core/opencode.ts';
+import type { LocalAgentStatus } from '../../core/local-agents.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { alpha4ToolsModule, isTeamBoardQuery, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
 import { captureTurnSkillCatalog } from './turn-skill.ts';
@@ -284,8 +285,14 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
   };
 
   let requested = false;
-  const approve = async (model: string, identity: ReturnType<typeof directory>, requireTeam: boolean) => {
-    if (requested || !allowedOpenCodeModel(model) || (requireTeam && !tools.some(tool => isTeamBoardQuery(tool.name)))) throw refused();
+  const approve = async (
+    model: string,
+    identity: ReturnType<typeof directory>,
+    requireTeam: boolean,
+    status: LocalAgentStatus,
+  ) => {
+    if (requested || !openCodeSupportsMcp(status, model) ||
+        (requireTeam && !tools.some(tool => isTeamBoardQuery(tool.name)))) throw refused();
     requested = true;
     workspace = identity;
     check();

@@ -3,7 +3,8 @@ import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  projectProbeStatus, localAgentEnabled, localDiscoveryKey, participatesInRoute, type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
+  projectProbeStatus, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
+  type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { resolveAdapterRegistry, AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
@@ -17,7 +18,8 @@ function commandTarget(command: string | undefined) {
 const noStore = { 'cache-control': 'no-store' };
 
 export async function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal): Promise<LocalAgentStatus> {
-  return new AgentAdapterRegistry().get(id).probe(config.agents[id] ?? { enabled: true }, signal ? { signal } : {});
+  const adapter = new AgentAdapterRegistry().get(id);
+  return adapter.probe(config.agents[id] ?? { enabled: localAgentEnabled(config, id, adapter.manifest) }, signal ? { signal } : {});
 }
 
 export type LocalAgentProbeFn = (id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal) => Promise<LocalAgentStatus>;
@@ -75,12 +77,22 @@ export class LocalAgentDiscovery {
     return this.adapterRegistry.ids().filter(id => this.isReady(id));
   }
 
+  /** An account-only catalog cannot suppress a local-first retry of other executors. */
+  automaticReady(config: LocalAgentsConfig, id: string): boolean {
+    if (this.cacheKey !== this.key(config) || !this.isReady(id) ||
+        !participatesInRoute(id, this.adapterRegistry.manifest(id), {}, config)) return false;
+    if (id !== 'opencode') return true;
+    return hasAutomaticOpenCodeModel(this.currentStatus(this.cached.get(id)!.status));
+  }
+
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
     const current = this.cacheKey === this.key(config);
     return this.adapterRegistry.ids().filter(id => {
       const adapter = this.adapterRegistry.get(id);
       if (!localAgentEnabled(config, id, adapter.manifest)) return false;
-      if (config.priority === 'local-first') return true;
+      // An enabled OpenCode must remain addressable even before its first probe or
+      // after a failed probe. Ranking checks readiness again before submission.
+      if (id === 'opencode' || config.priority === 'local-first') return true;
       const entry = current && this.cached.get(id);
       if (entry && entry.checkedAt + this.ttlMs > Date.now()) return this.isReady(id);
       return adapter.hasConfiguration ? adapter.hasConfiguration() : (!isBuiltinLocalAgentId(id) || Boolean(resolveLocalAgentCommand(id, config.agents[id]?.command).command));
@@ -132,8 +144,11 @@ export class LocalAgentDiscovery {
       route = target === 'auto' ? {} : { agent: target };
     }
     const ids = this.adapterRegistry.ids().filter(id => options?.boundAgent ? id === options.boundAgent
-      : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route));
-    const retry = target && !ids.some(id => (target === 'auto' || target === id) && this.isReady(id));
+      : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
+        options?.includeOpenCode === false ? undefined : config));
+    const automatic = target === 'auto' && !route?.rule?.primary && !route?.rule?.fallback;
+    const retry = target && !ids.some(id => automatic ? this.automaticReady(config, id)
+      : (target === 'auto' || target === id) && this.isReady(id));
     const generation = this.controller.signal;
     const run = Promise.all(ids.map(id => {
       const pending = this.inflight.get(id);

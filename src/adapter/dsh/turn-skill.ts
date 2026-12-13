@@ -149,7 +149,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
     return result.value;
   };
 
-  const prepare = async (model: string): Promise<TurnSkill> => {
+  const prepare = async (model: string, account?: { accountId: string; label?: string }): Promise<TurnSkill> => {
     const value = await load().catch(() => { throw withdrawn(); });
     let pinned: string | undefined;
     const read = async (active: AbortSignal) => {
@@ -175,10 +175,12 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
     if (!initial.valid) throw unsupported();
     check();
     const bytes = Buffer.byteLength(initial.content);
-    const reason = `Send DSH skill "${name}" (${bytes} bytes of text only) to ${model} via OpenCode Zen for this turn? No folders or tools are shared by this approval. The text may remain in history and be used in later turns. It cannot be recalled.`;
+    const via = account ? `OpenCode Zen (${account.label ?? account.accountId})` : 'keyless OpenCode Zen';
+    const viaZh = account ? `OpenCode Zen（${account.label ?? account.accountId}）` : '免密 OpenCode Zen';
+    const reason = `Send DSH skill "${name}" (${bytes} bytes of text only) to ${model} via ${via} for this turn? No folders or tools are shared by this approval. The text may remain in history and be used in later turns. It cannot be recalled.`;
     try {
       const outcome = await approval.request({ agent, toolName: delegate.name, callId: exec.callId, reason, signal,
-        displayReason: { en: reason, 'zh-CN': `本轮通过 OpenCode Zen 向 ${model} 发送技能“${name}”的正文（${bytes} 字节）？本次确认不授权目录或工具。正文可能留在历史中供续聊使用，发送后无法撤回。` } });
+        displayReason: { en: reason, 'zh-CN': `本轮通过${viaZh}向 ${model} 发送技能“${name}”的正文（${bytes} 字节）？本次确认不授权目录或工具。正文可能留在历史中供续聊使用，发送后无法撤回。` } });
       if (outcome !== 'allowed-once') throw unconfirmed();
     } catch { throw unconfirmed(); }
     check();

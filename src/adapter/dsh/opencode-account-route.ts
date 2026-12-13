@@ -1,12 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAction,
-  type OpenCodeAccountList } from '../../core/local-agent-accounts.ts';
-import { openCodeAccountAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
+  type OpenCodeAccountList, type OpenCodeLocalPreview } from '../../core/local-agent-accounts.ts';
+import { openCodeAccountAction, previewLocalAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
 import { accountReply, accountRoute } from './account-route.ts';
+import { publicPreview, publicProvider } from '../../core/opencode-local.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 
 interface Manager {
   manage(action: OpenCodeAccountAction): Promise<OpenCodeAccount[]>;
+  previewLocal?(action: Extract<OpenCodeAccountAction, { action: 'previewLocal' }>): Promise<OpenCodeLocalPreview>;
   busy(accountId: string): boolean;
   changed(): void;
 }
@@ -22,19 +24,25 @@ function matchesListener(listener: Listener, origin: URL) {
 }
 
 export function openCodeAccountRoute(manager: Manager, getListener: () => Listener | undefined) {
-  return accountRoute<OpenCodeAccountAction>('/' + OPENCODE_ACCOUNTS_PATH, openCodeAccountAction, async (action, request) => {
+  return accountRoute<OpenCodeAccountAction>('/' + OPENCODE_ACCOUNTS_PATH, openCodeAccountAction.or(previewLocalAction), async (action, request) => {
     const listener = getListener();
     const source = new URL(request.headers.get('origin')!);
     if (listener && !matchesListener(listener, source)) return accountReply({ error: 'forbidden' }, 403);
     const canSubmitApiKey = !!listener && (listener.protocol === 'https:' || (loopback(listener.host) && loopback(source.hostname)));
-    if (action.action === 'add' && !canSubmitApiKey)
+    if (['add', 'previewLocal', 'bindLocal', 'grantPaid'].includes(action.action) && !canSubmitApiKey)
       return accountReply({ error: 'secure_transport_required',
-        message: 'Use HTTPS on the DSH listener or open DSH on a local loopback listener before adding an API key.' }, 403);
+        message: 'Use HTTPS on the DSH listener or open DSH on a local loopback listener.' }, 403);
+    if (action.action === 'previewLocal') {
+      if (!manager.previewLocal) return accountReply({ error: 'account_unavailable' }, 409);
+      return publicPreview(await manager.previewLocal(action));
+    }
     try {
       const rows = await manager.manage(action);
       return {
-        accounts: rows.map(({ accountId, label, enabled }) => ({
+        accounts: rows.map(({ accountId, label, enabled, local, paidModels }) => ({
           accountId, label, enabled, explicitOnly: true, busy: manager.busy(accountId),
+          ...(local && { local: publicProvider(local) }),
+          ...(!local && paidModels?.length && { paidModels: paidModels.map(({ model, expiresAt }) => ({ model, expiresAt })) }),
         })),
         limit: OPENCODE_ACCOUNT_LIMIT, canSubmitApiKey,
       } satisfies OpenCodeAccountList;

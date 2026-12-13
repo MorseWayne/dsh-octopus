@@ -1342,6 +1342,11 @@ export function isOpenCodeEditWorktree(
     typeof edit.file === 'string' && typeof edit.seal === 'string';
 }
 
+/** Native checkouts participate in session review. Single-file proposals never do. */
+export function needsOpenCodeSmartMerge(worktree?: LocalAgentWorktreeInfo): boolean {
+  return worktree?.openCodeNative === true && !isOpenCodeEditWorktree(worktree);
+}
+
 export function readWorktreeAgentMerge(worktree?: LocalAgentWorktreeInfo): WorktreeAgentMergeInfo | undefined {
   if (!worktree || typeof worktree !== 'object' || isOpenCodeEditWorktree(worktree)) return undefined;
   if (worktree.agentMerge?.stage === 'awaiting_decision') worktree = finalWorktreeReceipt(worktree);
@@ -2408,7 +2413,9 @@ export function buildSessionSmartMergeWorkflow(params: {
       ? sanitizeSmartMergeErrorText(agentMergeReason(item.reason, t), entry.rawToken)
       : undefined;
     const nextStepText = !isActive && !waiting
-      ? exceptionNextStep(outcome, item.reason, entry.decisionKind, entry.targetBranch, t)
+      ? needsOpenCodeSmartMerge(liveWorktree) && !entry.decisionKind
+        ? t('wtNativeSmartRequired')
+        : exceptionNextStep(outcome, item.reason, entry.decisionKind, entry.targetBranch, t)
       : undefined;
 
     rows.push({

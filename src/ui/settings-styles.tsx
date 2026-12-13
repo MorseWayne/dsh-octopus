@@ -790,6 +790,16 @@ const CSS = `
 .dtr-local-fast summary { color: var(--dtr-muted); font-size: 13px; }
 .dtr-local-fast[open] summary { margin-block-end: 8px; }
 .dtr-local-fast { border-block-start: 1px solid var(--dtr-border-soft); padding-block-start: 10px; }
+.dtr-editor .dtr-oc-access {
+  border-block-start: 1px solid var(--dtr-border-soft);
+  padding-block-start: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.dtr-oc-access strong { margin-block-start: 6px; }
+.dtr-oc-access small { display: block; font: inherit; }
+.dtr-oc-access .dtr-check { display: flex; align-items: baseline; }
+.dtr-oc-access .dtr-check:has(:disabled) { color: var(--dtr-muted); cursor: default; }
 .dtr-local-shared-row {
   display: flex;
   align-items: center;

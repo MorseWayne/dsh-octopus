@@ -5,6 +5,7 @@ export interface ManagedAccount {
   enabled: boolean;
   busy: boolean;
   explicitOnly?: true;
+  local?: OpenCodeLocalProvider;
 }
 
 export type AccountAction =
@@ -21,8 +22,35 @@ export interface AccountList {
 export const OPENCODE_ACCOUNTS_PATH = 'api/octopus/accounts/opencode';
 export const OPENCODE_ACCOUNT_LIMIT = 16;
 export const OPENCODE_LABEL_LIMIT = 48;
-export type OpenCodeAccountAction = AccountAction | { action: 'add'; label: string; apiKey: string };
+/** The public, immutable scope of one local binding. No paths or credentials. */
+export interface OpenCodeLocalProvider {
+  provider: string;
+  baseURL: string;
+  models: string[];
+  source: 'config' | 'login';
+}
+export const OPEN_CODE_LOCAL_ISSUES = [
+  'config', 'unsafe', 'format', 'package', 'target', 'models', 'credential', 'disabled', 'ignored',
+] as const;
+export type OpenCodeLocalIssue = typeof OPEN_CODE_LOCAL_ISSUES[number];
+export interface OpenCodeLocalPreview {
+  providers: (OpenCodeLocalProvider & { token: string })[];
+  issues: OpenCodeLocalIssue[];
+}
+export const OPENCODE_PAID_MODEL_LIMIT = 16;
+export const OPENCODE_PAID_DURATION_MS = 24 * 60 * 60 * 1000;
+export interface ZenPaidGrant {
+  model: string;
+  expiresAt: number;
+}
+export type OpenCodeAccountAction = AccountAction
+  | { action: 'add'; label: string; apiKey: string }
+  | { action: 'previewLocal'; authorize: true }
+  | { action: 'bindLocal'; token: string; label: string; acceptCharges: true }
+  | { action: 'grantPaid'; accountId: string; model: string; confirmCharges: true }
+  | { action: 'revokePaid'; accountId: string; model: string };
 export interface OpenCodeAccountList extends AccountList {
+  accounts: (ManagedAccount & { paidModels?: ZenPaidGrant[] })[];
   /** Check before collecting a key. Never send a test key to discover transport support. */
   canSubmitApiKey: boolean;
 }

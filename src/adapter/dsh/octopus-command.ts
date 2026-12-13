@@ -1,8 +1,21 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
+import { availableModelEfforts, effectiveLocalAgentsConfig, openCodeAnonymous, openCodeWriteAllowed,
+  type LocalAgentsConfig, type LocalAgentStatus } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import type { LocalAgentTools } from './local-agent-tools.ts';
+
+function openCodeAccess(local: LocalAgentsConfig, status: LocalAgentStatus) {
+  const mode = local.writePolicy;
+  if (mode === 'read-only') return 'read-only policy';
+  if (!openCodeWriteAllowed(local, mode)) return `read-only (${mode} opt-in off)`;
+  if (mode === 'worktree' && (local.worktreeSyncUncommitted || local.worktreeSharedDirs?.length || local.worktreeSetupCommand))
+    return 'worktree edits unavailable with shared directories, setup commands or uncommitted sync';
+  if (!status.models.some(m => m.openCode?.nativeChat && openCodeAnonymous(m) && availableModelEfforts(status, m)))
+    return 'no eligible free keyless edit model';
+  return (mode === 'worktree' ? 'worktree edits' : 'single-turn direct writes') +
+    ' require a writable main session and a free keyless model with editing support';
+}
 
 export function installOctopusCommand(
   ctx: Context,
@@ -49,6 +62,7 @@ export function installOctopusCommand(
             text: result.ok
               ? [
                   result.selection.explanation.summary,
+                  ...(result.selection.agent === 'opencode' ? [result.selection.writeBoundary] : []),
                   ...result.selection.explanation.excluded.map((e) =>
                     [e.agent, e.accountId, e.detail].filter(Boolean).join(' · '),
                   ),
@@ -69,8 +83,9 @@ export function installOctopusCommand(
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
             ...(s.id === 'opencode' && s.available ? [
-              'read-only text, explicit routes only',
-              s.manifest?.supportsNativeResume ? 'native resume advertised' : 'native resume unavailable',
+              local.agents.opencode?.autoParticipate ? 'free keyless auto routing enabled' : 'explicit routes only',
+              openCodeAccess(local, s), 'named accounts are read-only',
+              s.manifest?.supportsNativeResume ? 'native resume except direct writes' : 'native resume unavailable',
               s.verifiedMcpBridge ? 'HTTP tools/list verified, authorize each turn' : 'HTTP tools/list unverified',
             ] : []),
             ...(s.accounts?.map(

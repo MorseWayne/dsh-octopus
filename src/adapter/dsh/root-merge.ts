@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isLocalAgentRunLive, type WorktreeAgentMerge, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import { advanceMain, checkMainAvailable, finishCheckoutSync } from './checkout-sync.ts';
 import { inspectRootMerge, retainCoveredWorktree, MergeDecisionRequired, verifyRootMerge, removeIntegratedWorktree, commonGitDirectory, localMainHead, isPublishedOnMain } from './local-agent-worktree.ts';
+import { assertNativePublicationSettled } from './opencode-native-worktree.ts';
 import { assertCheckoutOwner, assertWritable, eligible, type MergeHost } from './smart-merge.ts';
 
 export type MergeMember = { runId: string; turn: number; snapshot?: string };
@@ -129,6 +130,7 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
           live.queuedPrompts?.length || !host.allowed(e.run.runId)) throw new Error('decision_stale');
       if (publishing && live.worktree.agentMerge?.automatic && !host.autoMergeEnabled()) throw new Error('auto_merge_disabled');
       if (action === 'integrate' && !eligible(live)) throw new Error('run_ineligible');
+      assertNativePublicationSettled(live.worktree);
       assertCheckoutOwner(host, e.run.runId, e.wt);
     }
     if (action === 'integrate') assertWritable(host.ctx, owner, [...roots, common]);
@@ -261,6 +263,7 @@ export async function recoverPublication(host: MergeHost, run: LocalAgentRunSnap
     const live = host.tracker.get(run.runId, false);
     if (live?.worktree?.status !== 'active' || live.turns !== run.turns || live.worktree.agentMerge?.batchId !== prior.batchId ||
         live.sessionId !== run.sessionId || !host.allowed(run.runId) || isLocalAgentRunLive(live.phase)) throw new Error('decision_stale');
+    assertNativePublicationSettled(live.worktree);
   }
   check();
   const head = await localMainHead(wt.repoRoot);

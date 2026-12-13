@@ -1,4 +1,7 @@
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
+import { effectiveLocalAgentsConfig, localDiscoveryKey } from '../core/local-agents.ts';
+import { localStatusView } from './local-agent-status.ts';
+import { invalidOpenCodeChange } from './route-models.ts';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
 import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
 import type { AgentToolTabId } from './local-agent-tabs.ts';
@@ -279,6 +282,13 @@ export function apply(ctx: Context): void {
       catch { return undefined; } // Invalid settings are reported by the editor.
     }, [host.value]);
     const savedAgents = savedRouting?.localAgents;
+    const status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
+    const discovery = React.useSyncExternalStore(status.subscribe, status.snapshot, status.snapshot);
+    const openCode = draft?.localAgents?.agents.opencode;
+    const invalidBinding = invalidOpenCodeChange(savedRouting?.scenarioRoutes, draft?.scenarioRoutes,
+      !discovery.error && !discovery.busy && discovery.fresh !== false && openCode?.enabled &&
+        openCode.command === savedAgents?.agents.opencode?.command
+        ? discovery.agents?.find(s => s.id === 'opencode') : undefined);
     const grantStatus = React.useMemo(
       () => inspectModelGrants(requiredRoutes, grantSnapshot),
       [requiredRoutes, grantSnapshot],
@@ -359,7 +369,7 @@ export function apply(ctx: Context): void {
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} catalog={catalogError ? undefined : catalog} disabled={disabled}
         grants={activeModelGrants(grantSnapshot)} catalogBusy={catalogBusy}
         sourcesCurrent={sourcesCurrent}
-        savedAgents={savedAgents}>
+        status={status}>
         <CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={indexCatalog(catalog)}
           catalogReady={catalogReady} catalogStatus={catalogError} defaultSummary={undefined} disabled={disabled} issue={state.issue}
           registerField={()=>{}} onAdd={seed=>editor.addCustomCategory(seed)} onUpdate={(id,patch)=>editor.updateCustomCategory(id,patch)}
@@ -381,6 +391,7 @@ export function apply(ctx: Context): void {
       {state.issue && <p role="alert">{state.issue.section} · {fieldLabel(t,state.issue.field)} · {state.issue.detail ?? reasonLabel(t,state.issue.reason)}</p>}
       {state.error && <p role="alert">{state.error.detail || t(state.error.kind === 'previewChanged' ? 'previewChanged' : 'refused')}</p>}
       {state.stale && <p role="status" className="dtr-warning">{t('stale')}</p>}
+      {invalidBinding && <p role="alert" className="dtr-warning">{t('routeOpenCodeSave')}</p>}
       <footer className="dtr-footer">
         <div className="dtr-footer-meta">
           <span
@@ -398,7 +409,7 @@ export function apply(ctx: Context): void {
         </div>
         <div className="dtr-footer-actions">
           <button type="button" disabled={state.saving || (!state.stale && !state.dirty)} onClick={()=>editor.discard()}>{t(state.stale?'reload':'discardChanges')}</button>
-          <button className="dtr-primary" type="button" disabled={disabled || !state.dirty}
+          <button className="dtr-primary" type="button" disabled={disabled || !state.dirty || invalidBinding}
             onClick={() => {
               if (directory.getSnapshot() === directorySnapshot) void editor.save({ ...(catalog && { catalog }), catalogReady });
             }}>{t(state.saving?'saving':'save')}</button>

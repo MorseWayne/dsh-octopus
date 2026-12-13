@@ -410,7 +410,7 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     onChange: () => {},
   }));
   assert.match(enOpenCodeHtml, /data-agent-id="opencode"/);
-  assert.match(enOpenCodeHtml, /Accountless \(strict read-only sandbox\)/);
+  assert.doesNotMatch(enOpenCodeHtml, /strict read-only sandbox/);
   assert.match(enOpenCodeHtml, /isolation cannot be relaxed/);
 
   const zhReadyStatuses: LocalAgentStatus[] = [
@@ -476,9 +476,10 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
     onChange: () => {},
   }));
-  assert.match(zhOpencodeHtml, /内置免登录（仅严格只读沙箱）/);
-  assert.doesNotMatch(zhOpencodeHtml, /只读文本/);
-  assert.match(zhOpencodeHtml, /默认免密只读，须在派单或场景中点名.*查资料、分叉或单文件编辑.*主会话单独确认.*不支持图片/);
+  assert.match(zhOpencodeHtml, /免密使用/);
+  assert.doesNotMatch(zhOpencodeHtml, /仅严格只读沙箱/);
+  assert.match(zhOpencodeHtml, /单文件编辑仍需在主会话单独确认/);
+  assert.match(zhOpencodeHtml, /自动调度已关闭.*当前策略为只读/);
 
   const enReadyOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
     t: makeT('en'),
@@ -494,7 +495,8 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     onChange: () => {},
   }));
   assert.doesNotMatch(enReadyOpencodeHtml, /Read-only text/);
-  assert.match(enReadyOpencodeHtml, /Keyless and read-only by default.*Name OpenCode in the task or scenario.*Approve shared context, forks or single-file edits in the main chat.*Images are not enabled/);
+  assert.match(enReadyOpencodeHtml, /Approve shared context, forks and single-file edits separately in the main chat/);
+  assert.match(enReadyOpencodeHtml, /Automatic routing is off.*Work style is set to read-only/);
 });
 
 test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy wire entry targets and guard contract natively', async () => {
@@ -766,4 +768,66 @@ test('the delegate card recognizes the DSH error envelope and renders the host d
     assert.match(html, locale === 'zh' ? /检查额度/ : /Check quota/);
     assert.doesNotMatch(html, /sk-synthetic/);
   }
+});
+
+test('OpenCode exposes independent opt-ins, preserves nativeChat without vision and clears dormant permissions', async () => {
+  const ui = await loadNativeUiModule('src/ui/LocalAgentsPanel.tsx');
+  const card = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
+  const saved = createDefaultLocalAgentsConfig();
+  saved.writePolicy = 'worktree';
+  saved.agents.opencode = {enabled:true, command:'/fixture/opencode'};
+  let draft = structuredClone(saved);
+  const status:LocalAgentStatus = {
+    id:'opencode', label:'OpenCode', enabled:true, available:true, version:'2.5.1', probedAt:Date.now(),
+    manifest:BUILTIN_AGENT_MANIFESTS.opencode,
+    declared:{image:false, fork:false, loadSession:false, resume:false, httpMcp:false},
+    models:[{id:'opencode/fixture',label:'Fixture',efforts:[],imageInput:false,
+      openCode:{anonymous:true,price:'free',nativeChat:true}},
+      {id:'opencode/listed',label:'Catalog only',efforts:[],openCode:{anonymous:false,price:'paid',origin:'zen'}}],
+  };
+  const summary = deriveExecutorDiagnostics({id:'opencode',status,savedConfig:saved});
+  assert.equal(summary.models[0]?.openCode?.nativeChat,true);
+  const t = makeT('zh');
+  const render = () => ui.render(React.createElement(ui.exports.LocalAgentsPanel as React.ComponentType<Record<string,unknown>>, {
+    t, locale:'zh', instance:'oc-access', draft:makeDraft({localAgents:draft}), savedAgents:saved,
+    disabled:false, view:'agents', initialToolTab:'opencode', agyStatus:makeAgySnapshot(),
+    statusSnapshot:{agents:[status], checkedAt:Date.now(), fresh:true, busy:false},
+    onChange:(next:typeof saved) => { draft=next; },
+  }));
+  const control = (label:string) => ui.controls.find(c=>c.props['aria-label']===label)!.props;
+  const enable = () => (ui.controls.find(c=>c.props.role==='switch')!.props.onClick as ()=>void)();
+  const check = (label:string) => {
+    const input=control(label);
+    assert.equal(input.disabled,false);
+    (input.onChange as (event:unknown)=>void)({currentTarget:{checked:true}});
+  };
+  const first = render();
+  assert.match(first,/工作树写入未开启/);
+  assert.match(first,/目录共 2 个模型，1 个免密，其中 1 个支持写入/);
+  assert.equal(control(t('ocDirectGrant')).disabled,true);
+  check(t('ocTreeGrant'));
+  assert.match(render(),/保存后生效.*隔离工作树写入需要主会话有写权限/);
+  check(t('routeOpenCodeAuto'));
+  assert.equal(draft.agents.opencode?.autoParticipate,true);
+  draft.writePolicy='workspace-write';
+  assert.match(render(),/直接写入未开启/);
+  check(t('ocDirectGrant'));
+  assert.match(render(),/直接写入需要主会话有写权限.*不能续聊/);
+  enable();
+  assert.deepEqual({...draft.agents.opencode},{enabled:false,command:'/fixture/opencode'});
+  render();
+  for (const key of ['ocTreeGrant','ocDirectGrant','routeOpenCodeAuto'] as const) {
+    assert.equal(control(t(key)).disabled,true);
+    assert.equal(control(t(key)).checked,false);
+  }
+  // Old disabled configurations may still have hidden flags.
+  draft.agents.opencode = {...draft.agents.opencode!,nativeWrite:true,directWrite:true,autoParticipate:true};
+  render();
+  enable();
+  assert.deepEqual({...draft.agents.opencode},{enabled:true,command:'/fixture/opencode'});
+  const html=card.render(React.createElement(card.exports.LocalAgentStatusToolView as React.ComponentType<Record<string,unknown>>, {
+    t,phase:'result',block:{isError:false,content:[{type:'text',text:JSON.stringify({agents:[status]})}]},
+    useDisclosure:()=>({expanded:true,toggle:()=>{}}),
+  }));
+  assert.match(html,/opencode\/fixture.*免密.*免费.*支持写入/);
 });

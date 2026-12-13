@@ -1,15 +1,23 @@
+import { nativeDatabaseBytes } from '../engines/opencode/native-state.ts';
+import { withDirectWorkspace } from '../dsh/opencode-direct-workspace.ts';
+import { PreparationRefused } from '../../core/dispatch-receipt.ts';
+import { assertNativePublicationSettled, nativeJournalPath, withNativeWorkspace } from '../dsh/opencode-native-worktree.ts';
 import { BUILTIN_AGENT_MANIFESTS, projectProbeStatus } from '../../core/agent-adapter.ts';
 import { sessionDirectory, sessionLease } from '../engines/opencode/session-state.ts';
 import { forkSession } from '../engines/opencode/fork.ts';
-import { constants, realpathSync, statSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, lstatSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { lstat, mkdtemp, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { resolveLocalAgentCommand } from './cli.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest } from './types.ts';
 import { isProtectedExternalReadPath } from '../engines/agy/runtime/permission-manager.ts';
 import { startOpenCodeProbeBridge } from '../dsh/local-agent-bridge.ts';
 import { assertTrustedDirectory, sandboxSession, type SandboxSession } from '../engines/opencode/sandbox.ts';
-import { allowedOpenCodeModel, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeMessage, type OpenCodeCode } from '../../core/opencode.ts';
+import { allowedOpenCodeModel, isOpenCodeModelId, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeMessage,
+  hasOpenCodeExplicitTarget, isPaidZenModel, openCodeExplicitTarget, openCodeModelAvailable, openCodeReady, openCodeSupportsMcp,
+  type OpenCodeCode } from '../../core/opencode.ts';
+import { LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus } from '../../core/local-agents.ts';
+import { openCodeInventory, type OpenCodeSelection } from '../engines/opencode/catalog.ts';
 import type { OpenCodeAccount, OpenCodeIdentityService } from '../engines/opencode/identities.ts';
 import { verifiedImageModel } from '../engines/opencode/image.ts';
 
@@ -19,19 +27,38 @@ async function privateDirectory(path: string, create: boolean) {
   if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) throw new OpenCodeFailure('opencode_sandbox');
 }
 
-async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal: AbortSignal, session: typeof sandboxSession, identities?: OpenCodeIdentityService) {
+async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal: AbortSignal, session: typeof sandboxSession,
+  selection: OpenCodeSelection, identities?: OpenCodeIdentityService) {
   const accountId = run.accountId;
   if (run.agent !== 'opencode') throw new OpenCodeFailure('opencode_session_mismatch');
   if (accountId !== undefined && (!identities || typeof accountId !== 'string' || !/^oc-[a-f0-9]{32}$/.test(accountId))) throw new OpenCodeFailure('opencode_account');
   const image = run.openCodeImage;
+  const native = run.openCodeNative;
+  const direct = run.openCodeDirect;
+  if (direct && (native || !run.allowWrite || run.inWorktree || !run.checkOpenCodeTurn || accountId !== undefined ||
+      image || run.openCodeProposal || run.openCodeFork || run.turnSkill || run.requiresStrictReadOnly || run.requiresImage ||
+      run.requiresMcpBridge || run.capabilityBridge || run.fallbackHistoryContext || run.fallbackHistoryPrompt ||
+      run.resumeThreadId || run.requireOriginalThread || run.turnIndex !== 1))
+    throw new OpenCodeFailure('opencode_denied');
+  if (native && (!native.openCodeNative || native.path !== run.cwd || native.status !== 'active' ||
+      native.openCodeEdit || !run.allowWrite || !run.inWorktree || !run.checkOpenCodeTurn || accountId !== undefined ||
+      image || run.openCodeProposal || run.openCodeFork || run.turnSkill || run.requiresStrictReadOnly ||
+      run.requiresMcpBridge || run.capabilityBridge || run.fallbackHistoryContext || run.fallbackHistoryPrompt))
+    throw new OpenCodeFailure('opencode_denied');
   if (image || run.requiresImage) {
     if (!verifiedImageModel(run.cliModel)) throw new OpenCodeFailure('opencode_image_model');
     if (!image || !run.requiresImage || !run.checkOpenCodeTurn || run.turnIndex !== 1 || run.allowWrite !== false ||
-        accountId !== undefined || run.turnSkill || run.capabilityBridge || run.requiresMcpBridge ||
+        accountId !== undefined || run.cliEffort !== undefined || run.turnSkill || run.capabilityBridge || run.requiresMcpBridge ||
         run.resumeThreadId !== undefined || run.requireOriginalThread) throw new OpenCodeFailure('opencode_image_scope');
-  } else if (!allowedOpenCodeModel(run.cliModel)) throw new OpenCodeFailure('opencode_model');
-  if (run.allowWrite || run.inWorktree || run.images?.length ||
-      run.cliEffort || run.fastMode !== undefined || run.additionalReadRoots?.length || (run.approvalPolicy && run.approvalPolicy !== 'auto'))
+  } else {
+    selection.check();
+    if (!isOpenCodeModelId(run.cliModel) && (!accountId || !await identities?.localModel?.(accountId, run.cliModel)))
+      throw new OpenCodeFailure('opencode_model');
+    if ((run.openCodeProposal || run.openCodeFork) && (!allowedOpenCodeModel(run.cliModel) || accountId !== undefined || run.cliEffort !== undefined))
+      throw new OpenCodeFailure('opencode_denied');
+  }
+  if ((!native && !direct && (run.allowWrite || run.inWorktree)) || run.images?.length ||
+      run.fastMode !== undefined || run.additionalReadRoots?.length || (run.approvalPolicy && run.approvalPolicy !== 'auto'))
     throw new OpenCodeFailure('opencode_denied');
   if (run.openCodeProposal && (run.openCodeFork || !run.checkOpenCodeTurn || !run.requiresStrictReadOnly || accountId !== undefined ||
       run.resumeThreadId !== undefined || run.turnSkill || run.capabilityBridge || run.requiresImage))
@@ -76,7 +103,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
     if (mcp && (mcp.workspaceIdentity?.path !== cwd || mcp.workspaceIdentity.dev !== stat.dev || mcp.workspaceIdentity?.ino !== stat.ino))
       workspaceError();
     const binding = { run: run.runId, owner: run.ownerSessionId, cwd, dev: String(stat.dev), ino: String(stat.ino),
-      ...(accountId !== undefined && { accountId }) };
+      ...(accountId !== undefined && { accountId }), ...(native && { native: true as const }) };
     if (fork && (fork.source.cwd !== cwd || fork.source.dev !== binding.dev || fork.source.ino !== binding.ino)) workspaceError();
     if (fresh) await mkdir(stateDir, { recursive: true, mode: 0o700 });
     const root = join(await realpath(stateDir), 'opencode');
@@ -89,7 +116,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
         if (error.code === 'EEXIST') throw new OpenCodeFailure('opencode_session_mismatch');
         throw error;
       });
-      if (fork) unpublished = directory;
+      if (fork || native || direct) unpublished = directory;
     } else if (!(await lstat(directory).catch(() => undefined))) throw new OpenCodeFailure('opencode_session_mismatch');
     await privateDirectory(directory, false);
     // An OS-backed exclusive lease releases on process death. The CLI only sees db/.
@@ -98,6 +125,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
     try {
       const metadata = join(directory, 'session.json');
       const dataDir = join(directory, accountId === undefined ? 'db' : 'db-' + accountId);
+      if (native) assertNativePublicationSettled(native, undefined, directory);
       let stored: typeof binding & { thread: string } | undefined;
       try { stored = JSON.parse(await readFile(metadata, 'utf8')); }
       catch (error) {
@@ -106,7 +134,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
       if (!fresh && !stored) throw new OpenCodeFailure('opencode_session_missing');
       if (stored) {
         if (!run.resumeThreadId || stored.thread !== run.resumeThreadId ||
-            stored.run !== binding.run || stored.owner !== binding.owner || stored.accountId !== accountId)
+            stored.run !== binding.run || stored.owner !== binding.owner || stored.accountId !== accountId || stored.native !== binding.native)
           throw new OpenCodeFailure('opencode_session_mismatch');
         if (stored.cwd !== cwd || stored.dev !== binding.dev || stored.ino !== binding.ino) workspaceError();
       }
@@ -123,7 +151,8 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
         if (fork) signal.throwIfAborted();
         run.onEvent?.({ kind: 'phase', summary: 'OpenCode session ready', threadId: thread });
       };
-      const input: SandboxSession = { command: run.command, workspace, dataDir, signal, prompt: run.prompt, model: run.cliModel,
+      const input: SandboxSession = { command: run.command, workspace, dataDir, signal, prompt: run.prompt, model: run.cliModel, selection,
+        ...(run.cliEffort !== undefined && { effort: run.cliEffort }),
         ...(run.openCodeProposal && { proposal: run.openCodeProposal }),
         ...(run.turnSkill && { turnSkill: run.turnSkill }),
         ...(mcp && { mcp }),
@@ -142,9 +171,63 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
           if (boundThread || (stored && thread !== stored.thread)) throw new OpenCodeFailure('opencode_session_mismatch');
           boundThread = thread;
           // A new Zen database exists only after the sandbox commits the checked copy.
-          if (!fork && (!fresh || !accountId)) await publish(thread);
+          if (!fork && !native && !direct && (!fresh || !accountId)) await publish(thread);
         },
       };
+      selection.check();
+      const executeWritable = async (path: string, candidateDir = dataDir) => {
+        const output = await session({ ...input, dataDir: candidateDir, nativeWorkspace: path, nativeTurn: run.turnIndex ?? 1 });
+        if (!boundThread || output.thread !== boundThread) throw new OpenCodeFailure('opencode_session_mismatch');
+        return output;
+      };
+      if (direct) {
+        const { result, changed } = await withDirectWorkspace(cwd, directory, dirname(root), signal,
+          input.checkWorkspace!, executeWritable, changedFiles => run.onEvent?.({
+            kind: 'phase', summary: 'OpenCode direct publication complete', changedFiles,
+          }));
+        return { changedFiles: changed, response: result.answer, durationMs: Date.now() - start,
+          ...(result.usage && { usage: result.usage }) };
+      }
+      if (native) {
+        // Pass the sandbox a disposable DB directory so it cannot commit over
+        // the prior native session before file revalidation and publication.
+        const candidate = await mkdtemp(join(directory, 'native-db-'));
+        const next = join(candidate, 'opencode.db');
+        const previous = join(dataDir, 'opencode.db');
+        const nextMetadata = join(candidate, 'session.json');
+        try {
+          if (!fresh) await writeFile(next, await nativeDatabaseBytes(previous), { flag: 'wx', mode: 0o600 });
+          const result = await withNativeWorkspace(native, directory, signal, input.checkWorkspace!,
+            async path => {
+              const output = await executeWritable(path, candidate);
+              await nativeDatabaseBytes(next); // Reject a missing or unsafe candidate before writing files.
+              if (fresh) await writeFile(nextMetadata, JSON.stringify({ ...binding, thread: output.thread }), { flag: 'wx', mode: 0o600 });
+              return output;
+            }, {
+              candidate,
+              commit() {
+                signal.throwIfAborted();
+                input.checkWorkspace!();
+                renameSync(next, previous);
+                if (fresh) renameSync(nextMetadata, metadata);
+              },
+            });
+          unpublished = undefined;
+          run.onEvent?.({ kind: 'phase', summary: 'OpenCode session ready', threadId: result.thread });
+          return { threadId: result.thread, response: result.answer, durationMs: Date.now() - start,
+            ...(result.usage && { usage: result.usage }),
+            continuationMode: stored ? 'resumed_thread' as const : 'new_thread' as const,
+            ...(result.resumedVia && { resumedVia: result.resumedVia }),
+            ...(run.systemInstructions && { systemDelivery: 'agents_md' as const }) };
+        } finally {
+          // An interrupted publication references the staged session, even on turn one.
+          // Preserve it on an inconclusive journal check as well.
+          let journalPresent = true;
+          try { journalPresent = !!lstatSync(nativeJournalPath(native.path), { throwIfNoEntry: false }); }
+          finally { if (journalPresent) unpublished = undefined; }
+          if (!journalPresent) await rm(candidate, { recursive: true, force: true });
+        }
+      }
       const result = fork ? await forkSession(root, fork, input, session)
         : accountId === undefined ? await session(input) : await identities!.run(accountId, input);
       signal.throwIfAborted();
@@ -166,12 +249,47 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
 export function createOpenCodeAdapter(stateDir: string, session = sandboxSession, identities?: OpenCodeIdentityService,
   routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>): AgentAdapter {
   const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: !!identities && !!routingAccounts };
+  // Never authorize from a mutable public status or a caller's model metadata.
+  // A failed or superseded refresh must not leave a previous selection live.
+  let generation = 0;
+  let latest: LocalAgentStatus | undefined;
+  function select(request: LocalAgentExecutionRequest): OpenCodeSelection {
+    const { command, cliModel: model, accountId, cliEffort: effort, allowWrite } = request;
+    const sharing = !!(request.turnSkill || request.requiresMcpBridge || request.capabilityBridge);
+    const paid = latest?.models.some(row => row.id === model && isPaidZenModel(row)) === true;
+    const explicit = paid && accountId !== undefined && hasOpenCodeExplicitTarget(request, accountId, model);
+    return { model, ...(accountId !== undefined && { accountId }),
+      ...(effort !== undefined && { effort }), ...(explicit && openCodeExplicitTarget(accountId, model)), check() {
+      // Old direct callers had no account inventory. The identity service still checks the live binding.
+      const legacy = !routingAccounts && allowedOpenCodeModel(model) &&
+        (!latest || latest.models.some(row => row.id === model && !('openCode' in row)));
+      if (!generation && legacy && !allowWrite && effort === undefined) return;
+      if (!latest || latest.command !== command) throw new OpenCodeFailure('opencode_model');
+      if (allowWrite && (accountId !== undefined || !latest.models.some(row => row.id === model && row.openCode?.nativeChat)))
+        throw new OpenCodeFailure('opencode_denied');
+      const age = Date.now() - latest.probedAt;
+      if (age < 0 || age >= LOCAL_AGENT_STATUS_TTL_MS ||
+          !openCodeModelAvailable(latest, model, legacy ? undefined : accountId, effort))
+        throw new OpenCodeFailure('opencode_model');
+      if (paid !== latest.models.some(row => row.id === model && isPaidZenModel(row))) throw new OpenCodeFailure('opencode_model');
+      if (paid &&
+          (!explicit || !hasOpenCodeExplicitTarget(request, accountId, model) ||
+            request.allowWrite !== false || request.turnSkill || request.capabilityBridge ||
+            request.requiresImage || request.openCodeProposal || request.openCodeFork))
+        throw new OpenCodeFailure('opencode_denied');
+      if (sharing && !openCodeSupportsMcp(latest, model, accountId, effort))
+        throw new OpenCodeFailure('opencode_denied');
+    } };
+  }
   return { manifest, requiresExecutable: true, requiresParent: true,
     async hasRoutingAccount(id, model) {
-      if (!identities?.ownsAccount || (model && !allowedOpenCodeModel(model))) return false;
+      if (!identities?.ownsAccount) return false;
+      if (model && !isOpenCodeModelId(model)) return identities.localModel?.(id, model) ?? false;
       return identities.ownsAccount(id);
     },
     async probe(entry, options) {
+      const current = ++generation;
+      latest = undefined;
       const base = { manifest, id: manifest.id, label: manifest.label, enabled: entry.enabled, models: [], probedAt: Date.now(), available: false };
       if (!entry.enabled) return projectProbeStatus(manifest, base);
       const unavailable = (code: OpenCodeCode) => ({ ...base, code, error: openCodeMessage(code) });
@@ -180,30 +298,30 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       const signal = AbortSignal.timeout(20000);
       try {
         const probeSignal = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
-        const { version, declared, models: observed } = await session({ command, signal: probeSignal });
+        const inventory = await session({ command, signal: probeSignal, catalogProbe: true });
+        const { version, declared } = inventory;
         probeSignal.throwIfAborted();
         if (version !== OPEN_CODE_VERSION) throw new OpenCodeFailure('opencode_handshake');
-        const models = observed.filter(m => allowedOpenCodeModel(m.id));
-        if (!models.length) return projectProbeStatus(manifest, { ...unavailable('opencode_model'), command, version, declared });
-        // Named identities inherit only the anonymous catalog and its observed capabilities.
         const rows = identities && routingAccounts ? await routingAccounts(command) : [];
         probeSignal.throwIfAborted();
-        const catalog = models.map(m => m.id);
-        const accounts = rows.filter(a => a.enabled).map(({ accountId, label }) => ({
-          accountId, label, explicitOnly: true as const, models: catalog, modelsComplete: true, quotaState: 'unknown' as const,
-        }));
-        const probeStatus = { ...base, command, version, declared, models, available: true,
+        const { models, accounts } = openCodeInventory(inventory, rows, verifiedImageModel);
+        const probeStatus: LocalAgentStatus = { ...base, command, version, declared, models, available: true,
           ...(accounts.length && { accounts }) };
+        if (!openCodeReady(probeStatus))
+          return projectProbeStatus(manifest, { ...probeStatus, available: false, code: 'opencode_model', error: openCodeMessage('opencode_model') });
         if (declared.httpMcp) {
           try {
             const probe = await startOpenCodeProbeBridge();
             try {
               const result = await session({ command, signal: probeSignal, mcp: probe.openCode! });
               if (result.version !== OPEN_CODE_VERSION || !result.mcpReady || probeSignal.aborted) throw new Error('OpenCode MCP probe did not complete discovery');
-              return projectProbeStatus(manifest, { ...probeStatus, verifiedMcpBridge: 'http' });
+              probeStatus.verifiedMcpBridge = 'http';
             } finally { await probe.dispose(); }
           } catch { options?.signal?.throwIfAborted(); } // Text execution is independently usable.
         }
+        options?.signal?.throwIfAborted();
+        if (current !== generation) throw new OpenCodeFailure('opencode_model');
+        latest = structuredClone(probeStatus);
         return projectProbeStatus(manifest, probeStatus);
       } catch (err) {
         options?.signal?.throwIfAborted();
@@ -212,20 +330,32 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       }
     },
     async executeTurn(run) {
-      const signal = AbortSignal.any([run.signal, AbortSignal.timeout(run.timeoutMs), ...(run.openCodeFork ? [run.openCodeFork.signal] : [])]);
+      const revocation = new AbortController();
+      const signal = AbortSignal.any([run.signal, revocation.signal, AbortSignal.timeout(run.timeoutMs),
+        ...(run.openCodeFork ? [run.openCodeFork.signal] : [])]);
+      const check = () => {
+        if (signal.aborted) return;
+        try { run.checkOpenCodeTurn?.(); }
+        catch (error) { revocation.abort(error); }
+      };
+      const watcher = run.openCodeNative || run.openCodeDirect ? setInterval(check, 100) : undefined;
+      watcher?.unref();
       try {
-        const result = await execute(stateDir, run, signal, session, identities);
+        if (watcher) check();
+        signal.throwIfAborted();
+        const result = await execute(stateDir, run, signal, session, select(run), identities);
         signal.throwIfAborted();
         return result;
       } catch (error) {
+        if (revocation.signal.aborted && signal.reason === revocation.signal.reason) throw revocation.signal.reason;
         if (signal.aborted) throw openCodeAbort(signal);
-        if (error instanceof OpenCodeFailure) throw error;
+        if (error instanceof OpenCodeFailure || ((run.openCodeNative || run.openCodeDirect) && error instanceof PreparationRefused)) throw error;
         if (run.openCodeFork && (error instanceof SyntaxError || (error as NodeJS.ErrnoException)?.code === 'ERR_SQLITE_ERROR'))
           throw new OpenCodeFailure('opencode_session_mismatch');
         if (run.resumeThreadId && (error as NodeJS.ErrnoException)?.code === 'ENOENT')
           throw new OpenCodeFailure('opencode_session_missing');
         throw new OpenCodeFailure('opencode_sandbox');
-      }
+      } finally { clearInterval(watcher); }
     },
   };
 }

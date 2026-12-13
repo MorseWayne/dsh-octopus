@@ -573,7 +573,7 @@ if (process.argv.includes('--offline-cli')) test('offline 2.5.1 CLI carries pare
   const command = process.env.OPENCODE_FORK_OFFLINE_BIN!;
   assert.ok(command?.startsWith('/'), 'Set OPENCODE_FORK_OFFLINE_BIN to the absolute path of the official binary');
   await bindOpenCodeCli(command, OPENCODE_ELF_SHA256);
-  const { offlineAcpLaunch, offlineModel } = await import('../scripts/fixtures/opencode-offline.mjs');
+  const { offlineAcpLaunch, offlineForkModel: offlineModel, offlineCatalog } = await import('../scripts/fixtures/opencode-offline.mjs');
   const root = await mkdtemp(join(tmpdir(), 'fork-cli-'));
   const folder = await open(root);
   const phases: string[] = [];
@@ -615,7 +615,7 @@ if (process.argv.includes('--offline-cli')) test('offline 2.5.1 CLI carries pare
   });
   const session = async (input: SandboxSession) => {
     assert.equal(input.identity ?? input.mcp ?? input.turnSkill, undefined);
-    const { args } = offlineAcpLaunch('probe', root);
+    const { args } = offlineAcpLaunch('probe', root, offlineModel);
     assert.ok(args.includes('--unshare-net'));
     if (input.forkStage) phases.push(input.forkStage);
     if (input.prompt) {
@@ -632,7 +632,7 @@ if (process.argv.includes('--offline-cli')) test('offline 2.5.1 CLI carries pare
       const result = await exchange(child as ChildProcessWithoutNullStreams, input.signal, input);
       // This witness does not exercise MCP discovery.
       result.declared.httpMcp = false;
-      return result;
+      return input.catalogProbe ? { ...result, keylessCatalog: offlineCatalog(offlineModel) } : result;
     } finally {
       child.kill('SIGKILL');
       await closed;

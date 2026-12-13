@@ -17,6 +17,9 @@ if (JSON.stringify([process.argv, process.env]).includes(key)) process.exit(12);
 const send = msg => fs.writeSync(1, JSON.stringify({jsonrpc:'2.0', ...msg})+'\\n');
 const currentValue = config.model;
 const configOptions = [{ id:'model', type:'select', currentValue, options:[{value:currentValue},{value:'opencode/paid'}] }];
+const withEffort = value => [...configOptions, { id:'effort', type:'select', currentValue:value,
+  options:[{value:'high'},{value:'default'}] }];
+let selected = false;
 const thread = 'ses_named';
 const chunk = text => send({method:'session/update',params:{sessionId:thread, update:{
   sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
@@ -24,7 +27,16 @@ require('node:readline').createInterface({input:fs.createReadStream('',{fd:0})})
   const {id, method, params} = JSON.parse(line);
   if(method==='initialize') return send({id,result:{protocolVersion:1, agentInfo:{version:'2.5.1'}, agentCapabilities:{loadSession:true}}});
   if(method==='session/new'||method==='session/load') return send({id,result:{sessionId:thread,configOptions}});
-  if(method==='session/set_config_option') return send({id,result:{configOptions}});
+  if(method==='session/set_config_option') {
+    if (params.configId==='effort') {
+      if (!selected || params.value!=='high') process.exit(15);
+      return send({id,result:{configOptions:withEffort(params.value)}});
+    }
+    if (params.value!==currentValue || config.small_model!==currentValue ||
+        Object.values(config.agents).some(agent=>agent.model!==currentValue)) process.exit(14);
+    selected=true;
+    return send({id,result:{configOptions:withEffort('default')}});
+  }
   if(method!=='session/prompt') return;
   switch(params.prompt[0].text) {
     case 'leak': chunk(key.slice(0, 3)); chunk(key.slice(3)); break;
@@ -44,7 +56,7 @@ export async function sandboxSession(input: SandboxSession) {
   const cli = await snapshotOpenCodeCli(input.command, identity.digest, identity.binding, input.dataDir!, signal);
   try {
     const key = await identity.readKey();
-    const config = zenConfig(input.model!, key, input.mcp);
+    const config = zenConfig(input.model!, key, input.mcp, input.selection, input.effort);
     const { child, stop } = spawnOwnedProcess(process.execPath, ['-e', peer], input.dataDir!, {}, {
       useDelegation: false, pinnedFile: cli.fd, dataPipe: true,
     });

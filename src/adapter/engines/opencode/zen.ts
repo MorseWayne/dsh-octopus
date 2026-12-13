@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Writable } from 'node:stream';
-import { allowedOpenCodeModel } from '../../../core/opencode.ts';
+import { checkSelection, modelSettings, type OpenCodeSelection } from './catalog.ts';
+import { isOpenCodeModelId } from '../../../core/opencode.ts';
 import type { OpenCodeMcpGrant } from './mcp.ts';
 
 export interface ZenIdentity {
@@ -14,21 +15,21 @@ export function validZenKey(key: unknown): key is string {
   return typeof key === 'string' && key.length >= 16 && key.length <= 512 && /^[a-zA-Z0-9._~+/-]+=*$/.test(key);
 }
 
-type Grant = Pick<OpenCodeMcpGrant, 'serverName' | 'toolNames'>;
+type Grant = Pick<OpenCodeMcpGrant, 'serverName' | 'toolNames'> & { context?: unknown };
 
 export function zenTools(mcp?: Grant) {
-  if (mcp && (mcp.serverName !== 'dsh_octopus' || !mcp.toolNames.length || mcp.toolNames.length > 2 ||
+  if (mcp && (mcp.context || mcp.serverName !== 'dsh_octopus' || !mcp.toolNames.length || mcp.toolNames.length > 2 ||
       mcp.toolNames.some(name => name !== 'team_task_get' && name !== 'team_task_list')))
     throw new Error('Invalid OpenCode MCP grant');
   return mcp?.toolNames.map(name => 'dsh_octopus_' + name) ?? [];
 }
 
-export function zenConfig(model: string, apiKey: string, mcp?: Grant) {
-  if (!allowedOpenCodeModel(model) || !validZenKey(apiKey)) throw new Error('Invalid OpenCode model or credential');
+export function zenConfig(model: string, apiKey: string, mcp?: Grant, selection?: OpenCodeSelection, effort?: string) {
+  checkSelection(model, selection, true, effort);
+  if (!isOpenCodeModelId(model) || !validZenKey(apiKey)) throw new Error('Invalid OpenCode model or credential');
   const tools = zenTools(mcp);
   return {
-    model, small_model: model, enabled_providers: ['opencode'],
-    agents: { title: { model }, summary: { model }, compaction: { model } },
+    ...modelSettings(model),
     providers: { opencode: { settings: { apiKey } } },
     policies: [
       { action: 'provider.use', resource: '*', effect: 'deny' },
@@ -48,7 +49,8 @@ export function zenConfig(model: string, apiKey: string, mcp?: Grant) {
 // The caller creates an empty mount point under the read-only /rules directory.
 export const zenMount = ['--perms', '0400', '--ro-bind-data', '4', '/rules/opencode.json'] as const;
 
-export function deliverZenConfig(child: ChildProcessWithoutNullStreams, config: ReturnType<typeof zenConfig>): Promise<void> {
+export function deliverZenConfig(child: ChildProcessWithoutNullStreams,
+  config: ReturnType<typeof zenConfig | typeof import('./local-provider.ts').localProviderConfig>): Promise<void> {
   const pipe = child.stdio[4] as Writable | null;
   if (!pipe?.writable) throw new Error('Missing OpenCode configuration pipe');
   const bytes = Buffer.from(JSON.stringify(config));

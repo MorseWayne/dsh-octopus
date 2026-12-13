@@ -1,9 +1,11 @@
-import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
+import { isOpenCodeCode, isPaidZenModel, openCodeMessage } from '../core/opencode.ts';
 import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
+import { OpenCodeSmartMergeEntry } from './SessionSmartMergeControls.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import {
   getActiveWorktreeAction,
   isOpenCodeEditWorktree,
+  needsOpenCodeSmartMerge,
   isSessionSmartMergeBusy,
   readWorktreeAgentMerge,
   releaseWorktreeAction,
@@ -62,7 +64,9 @@ import {
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
-import { participatesInRoute } from '../core/local-agents.ts';
+import { availableModelEfforts, openCodeAnonymous, participatesInRoute } from '../core/local-agents.ts';
+import { displayAccount, namedOptions } from './account-options.ts';
+import { openCodeModelDetail } from './route-models.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -845,6 +849,7 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
 }
 
 interface SharedWorktreeReview {
+  sessionId: string | undefined;
   diffData: LocalAgentDiffResponse | null;
   parsedFiles: ParsedDiffFile[];
   fileDiffStates: Record<string, WorktreeFileDiffState>;
@@ -907,19 +912,20 @@ function useWorktreeReview({
   const [diffData, setDiffData] = React.useState<LocalAgentDiffResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = React.useState(false);
   const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const manualMerge = !reviewOnly && !needsOpenCodeSmartMerge(worktree);
   const [confirmAction, setConfirmAction] = React.useState<'merge' | 'discard' | null>(null);
   const [mergeStrategy, setMergeStrategy] = React.useState<LocalAgentWorktreeMergeStrategy>('merge');
   const [preflight, setPreflight] = React.useState<WorktreeMergePreflight | null>(null);
   React.useEffect(() => {
     let current = true;
     setPreflight(null);
-    if (confirmAction === 'merge' && !live && worktree?.status === 'active' && !reviewOnly) {
+    if (confirmAction === 'merge' && !live && worktree?.status === 'active' && manualMerge) {
       void preflightLocalAgentWorktreeMerge(runId, mergeStrategy).then(result => {
         if (current) setPreflight(result.ok ? result.preflight : { status: 'error', message: result.error, filesChanged: 0, mainDirty: false });
       });
     }
     return () => { current = false; };
-  }, [confirmAction, live, mergeStrategy, reviewOnly, runId, worktree?.baselineCommit, worktree?.status]);
+  }, [confirmAction, live, mergeStrategy, manualMerge, runId, worktree?.baselineCommit, worktree?.status]);
   const [commitMessage, setCommitMessage] = React.useState('');
   const [localBusyAction, setLocalBusyAction] = React.useState<'merge' | 'discard' | 'resolve' | 'notes' | null>(null);
   const sharedBusy = React.useSyncExternalStore(
@@ -1063,7 +1069,7 @@ function useWorktreeReview({
   }, []);
 
   const handleMerge = React.useCallback(async () => {
-    if (!worktree || reviewOnly || live || worktree.status !== 'active' || readWorktreeAgentMerge(worktree)?.status === 'processing' || isSessionSmartMergeBusy(sessionId)) return;
+    if (!worktree || !manualMerge || live || worktree.status !== 'active' || readWorktreeAgentMerge(worktree)?.status === 'processing' || isSessionSmartMergeBusy(sessionId)) return;
     if (!tryAcquireWorktreeAction(runId, 'merge')) {
       setFeedback({ tone: 'info', text: t('wtBusy') });
       return;
@@ -1090,7 +1096,7 @@ function useWorktreeReview({
       setLocalBusyAction(null);
       releaseWorktreeAction(runId);
     }
-  }, [commitMessage, live, mergeStrategy, onCloseViews, onMutated, reviewOnly, runId, sessionId, t, worktree]);
+  }, [commitMessage, live, mergeStrategy, onCloseViews, onMutated, manualMerge, runId, sessionId, t, worktree]);
 
   const handleDiscard = React.useCallback(async () => {
     if (!worktree || live || worktree.status !== 'active' || readWorktreeAgentMerge(worktree)?.status === 'processing' || isSessionSmartMergeBusy(sessionId)) return;
@@ -1120,7 +1126,7 @@ function useWorktreeReview({
   }, [live, onCloseViews, onMutated, runId, sessionId, t, worktree]);
 
   const handleResolveConflict = React.useCallback(async () => {
-    if (!worktree || reviewOnly || !canResume || busyAction) return;
+    if (!worktree || !manualMerge || !canResume || busyAction) return;
     setLocalBusyAction('resolve');
     const prepared = await prepareLocalAgentWorktreeConflict(runId);
     if (!prepared.ok) {
@@ -1145,7 +1151,7 @@ function useWorktreeReview({
     } else {
       setFeedback({ tone: 'error', text: res.error, conflict: true });
     }
-  }, [busyAction, canResume, onMutated, onCloseViews, onSendFollowUp, reviewOnly, runId, t, worktree]);
+  }, [busyAction, canResume, onMutated, onCloseViews, onSendFollowUp, manualMerge, runId, t, worktree]);
 
   const handleSendAnnotations = React.useCallback(async () => {
     if (!worktree || reviewOnly || !canResume || annotations.length === 0 || busyAction) return;
@@ -1163,13 +1169,14 @@ function useWorktreeReview({
   }, [annotations, busyAction, canResume, onCloseViews, onSendFollowUp, reviewOnly, worktree]);
 
   return {
+    sessionId,
     diffData,
     parsedFiles,
     fileDiffStates,
     loadFileDiff,
     loadingDiff,
     loadDiff,
-    confirmAction,
+    confirmAction: !manualMerge && confirmAction === 'merge' ? null : confirmAction,
     preflight,
     setConfirmAction,
     mergeStrategy,
@@ -1249,6 +1256,7 @@ function WorktreeInspectorOverview({
   onOpenFullDiff: (file?: string | null) => void;
 }) {
   const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const native = needsOpenCodeSmartMerge(worktree);
   const showDiffAction = canViewDiff && worktree.status === 'active';
   const [fileQuery, setFileQuery] = React.useState('');
   const [flatFiles, setFlatFiles] = React.useState(false);
@@ -1389,7 +1397,8 @@ function WorktreeInspectorOverview({
         )}
         {!live && worktree.status === 'active' && review.confirmAction === null && (
           <div className="oct-ins-actions">
-            {!reviewOnly && (
+            {native ? <OpenCodeSmartMergeEntry runId={runId} sessionId={review.sessionId} t={t} className="dtr-sv-btn"/>
+              : !reviewOnly && (
               <button
                 type="button"
                 className="dtr-sv-btn"
@@ -1437,7 +1446,7 @@ function WorktreeInspectorOverview({
         </div>
       )}
 
-      {!live && !reviewOnly && worktree.status === 'active' && review.confirmAction === 'merge' && (
+      {!live && !reviewOnly && !native && worktree.status === 'active' && review.confirmAction === 'merge' && (
         <div className="dtr-sv-merge-panel">
           <WorktreeMergeNotice preview={review.preflight} t={t}/>
           <div className="dtr-sv-merge-row">
@@ -1524,7 +1533,7 @@ function WorktreeInspectorOverview({
       {review.feedback && (
         <div className="dtr-sv-merge-panel">
           <div className="dtr-sv-wt-msg" role={review.feedback.tone === 'error' ? 'alert' : 'status'} data-tone={review.feedback.tone}>{review.feedback.conflicts ? <ConflictFiles conflicts={review.feedback.conflicts} t={t}/> : review.feedback.text}</div>
-          {review.feedback.conflict && !reviewOnly && canResume && !live && worktree.status === 'active' && (
+          {review.feedback.conflict && !reviewOnly && !native && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
@@ -1623,6 +1632,7 @@ function WorktreePanel({
   onSelectedFileChange: (file: string | null) => void;
 }) {
   const reviewOnly = isOpenCodeEditWorktree(worktree);
+  const native = needsOpenCodeSmartMerge(worktree);
   const showDiffAction = canViewDiff && worktree.status === 'active';
   const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
   const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
@@ -1731,7 +1741,8 @@ function WorktreePanel({
               </>
             ) : !live && (reviewOnly || review.confirmAction !== 'merge') ? (
               <>
-                {!reviewOnly && (
+                {native ? <OpenCodeSmartMergeEntry runId={runId} sessionId={review.sessionId} t={t} className="dtr-sv-btn dtr-sv-btn-primary"/>
+                  : !reviewOnly && (
                   <button
                     type="button"
                     className="dtr-sv-btn dtr-sv-btn-primary"
@@ -1757,7 +1768,7 @@ function WorktreePanel({
 
       <WorktreeAgentMergeNotice worktree={worktree} t={t} />
 
-      {!live && !reviewOnly && worktree.status === 'active' && review.confirmAction === 'merge' && (
+      {!live && !reviewOnly && !native && worktree.status === 'active' && review.confirmAction === 'merge' && (
         <div className="dtr-sv-merge-panel">
           <WorktreeMergeNotice preview={review.preflight} t={t}/>
           <div className="dtr-sv-merge-row">
@@ -1814,7 +1825,7 @@ function WorktreePanel({
           <div className="dtr-sv-wt-msg" role={review.feedback.tone === 'error' ? 'alert' : 'status'} data-tone={review.feedback.tone} style={{ flex: '1 1 auto' }}>
             {review.feedback.conflicts ? <ConflictFiles conflicts={review.feedback.conflicts} t={t}/> : review.feedback.text}
           </div>
-          {review.feedback.conflict && !reviewOnly && canResume && !live && worktree.status === 'active' && (
+          {review.feedback.conflict && !reviewOnly && !native && canResume && !live && worktree.status === 'active' && (
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
@@ -2057,10 +2068,12 @@ export function LocalAgentSessionInner({
   const [resumeError, setResumeError] = React.useState<string | null>(null);
   const [agentStatuses, setAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
   const [selectedModel, setSelectedModel] = React.useState('');
+  const [paidResume, setPaidResume] = React.useState<{ runId: string; accountId: string; model: string; turn: number }>();
   const [selectedEffort, setSelectedEffort] = React.useState('');
   const [handoffOpen, setHandoffOpen] = React.useState(false);
   const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('codex');
   const [handoffModel, setHandoffModel] = React.useState('');
+  const [handoffAccount, setHandoffAccount] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
   const [handoffApproval, setHandoffApproval] = React.useState<DelegatedApprovalPolicy | ''>('');
   const [handoffShareWorktree, setHandoffShareWorktree] = React.useState(false);
@@ -2077,7 +2090,9 @@ export function LocalAgentSessionInner({
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
   const reviewOnlyWorktree = isOpenCodeEditWorktree(run?.worktree);
-  const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree;
+  const directOpenCode = openCode && !run?.worktree &&
+    (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
+  const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode;
   const canViewWorktreeDiff = !reviewOnlyWorktree || run?.phase === 'completed';
 
   const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
@@ -2140,6 +2155,7 @@ export function LocalAgentSessionInner({
     setHandoffApproval('');
     setHandoffShareWorktree(false);
     setHandoffModel('');
+    setHandoffAccount('');
     setHandoffEffort('');
   }, [run?.agent, run?.runId, run?.turns, agentStatuses]);
 
@@ -2176,13 +2192,20 @@ export function LocalAgentSessionInner({
   });
 
   const handleSendFollowUp = async () => {
-    if (isOpenCodeEditWorktree(run?.worktree)) return;
+    if (directOpenCode || isOpenCodeEditWorktree(run?.worktree)) return;
     const text = draft.trim();
     if ((!text && !images.length) || sending || steering || readingImages) return;
     if (!live && !run?.canResume) return;
     setResumeError(null);
     if (!live) pinnedRef.current = true;
-    const options = { ...overrideOptions(), ...(images.length ? { images } : {}) };
+    // Only the explicit paid option names the original account. The default
+    // "keep" option and queued prompts must not synthesize a billing request.
+    const paid = openCode && paidResume && paidResume.runId === run?.runId && paidResume.turn === (run.turns ?? 1) &&
+      paidResume.accountId === run.accountId && paidResume.model === selectedModel &&
+      currentAgentModels.some(m => m.id === selectedModel && isPaidZenModel(m));
+    const options = { ...overrideOptions(), ...(images.length ? { images } : {}),
+      ...(paid && !live && { accountId: paidResume.accountId }) };
+    if (paidResume) { setPaidResume(undefined); setSelectedModel(''); }
     const res = await sendDraft('send', () => live
       ? queueAction({ action: 'enqueue', prompt: text, ...options })
       : resume(text, options));
@@ -2218,13 +2241,19 @@ export function LocalAgentSessionInner({
   };
 
   const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
-  const canTransferWorktree = run?.worktree?.status === 'active' && handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
+  const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
+  const handoffKeys = handoffOpenCode && handoffModel ? namedOptions(handoffOpenCode, t('language') === 'zh', handoffModel) : [];
+  const requiresKey = !!handoffOpenCode?.models.some(m => m.id === handoffModel && !openCodeAnonymous(m));
+  const invalidKey = handoffAccount ? !handoffKeys.some(k => k.value === handoffAccount) : requiresKey;
+  const canTransferWorktree = run?.worktree?.status === 'active' && !needsOpenCodeSmartMerge(run.worktree) &&
+    handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
   const handleConfirmHandoff = async () => {
-    if (!run || live || handoffBusy || isOpenCodeEditWorktree(run.worktree)) return;
+    if (!run || live || handoffBusy || invalidKey || isOpenCodeEditWorktree(run.worktree)) return;
     setHandoffBusy(true);
     setHandoffError(null);
     const res = await handoff({
       targetAgent: handoffTarget,
+      ...(handoffAccount && {accountId: handoffAccount}),
       ...(handoffModel ? { model: handoffModel } : {}),
       ...(handoffEffort ? { effort: handoffEffort } : {}),
       ...(handoffNote.trim() ? { prompt: handoffNote.trim() } : {}),
@@ -2278,17 +2307,20 @@ export function LocalAgentSessionInner({
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
   const currentAgentStatus = run.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
-  const currentAgentModels = currentAgentStatus?.models ?? [];
+  const currentAgentModels = currentAgentStatus?.models.filter(m => !openCode ||
+    ((!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
+      availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
   const activeModelId = selectedModel || run.model || '';
   const activeModelEntry = currentAgentModels.find(m => m.id === activeModelId);
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
   const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffModels = handoffTargetStatus?.models ?? [];
+  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode ||
+    availableModelEfforts(handoffOpenCode, m) || namedOptions(handoffOpenCode, false, m.id).length) ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];
-  const showComposer = !reviewOnlyWorktree && Boolean(run.canResume || live);
+  const showComposer = !directOpenCode && !reviewOnlyWorktree && (effectiveCanResume || live);
   const worktreeDiff = review.diffData;
 
   const inspector = run.worktree ? (
@@ -2367,7 +2399,7 @@ export function LocalAgentSessionInner({
             <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray oct-session-meta">
               <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? (reviewOnlyWorktree ? t('wtReviewOnlyLabel') : t('localAgentsWorktreeTag')) : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
               {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
-              {run.accountId && <p>{t('octopusAccount')}: {run.accountId}</p>}
+              {run.accountId && <p>{t('octopusAccount')}: {displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
               {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
@@ -2409,6 +2441,7 @@ export function LocalAgentSessionInner({
                 setHandoffShareWorktree(false);
                 setHandoffApproval('');
                 setHandoffModel('');
+                setHandoffAccount('');
                 setHandoffEffort('');
               }}
               options={agentStatuses.map(({ id, label, enabled }) => ({
@@ -2423,6 +2456,8 @@ export function LocalAgentSessionInner({
               variant="inline"
               size="sm"
               minMenuWidth={240}
+              searchable={handoffOpenCode ? true : 'auto'}
+              allGroupsLabel={handoffOpenCode && t('routeAllProviders')}
               searchPlaceholder={t('searchModels')}
               emptyText={t('noModels')}
               aria-label={t('localAgentsModelLabel')}
@@ -2435,12 +2470,21 @@ export function LocalAgentSessionInner({
                 { value: '', label: t('localAgentsHandoffModelAuto') },
                 ...handoffModels.map(m => ({
                   value: m.id,
-                  label: m.label,
-                  detail: m.label === m.id ? undefined : m.id,
+                  label: handoffOpenCode ? m.id : m.label,
+                  group: handoffOpenCode && m.id.split('/')[0],
+                  detail: handoffOpenCode ? openCodeModelDetail(m,t) : m.label === m.id ? undefined : m.id,
                 })),
               ]}
             />
 
+            {(handoffKeys.length > 0 || invalidKey) && <OctopusSelect
+              variant="inline" size="sm" aria-label={t('octopusAccount')} aria-invalid={invalidKey}
+              value={handoffAccount} onChange={setHandoffAccount} disabled={handoffBusy}
+              missingLabel={t('routeStaleAccount')}
+              options={[
+                {value:'', disabled:requiresKey, label:requiresKey ? t(handoffKeys.length ? 'routeNeedsAccount' : 'routeNoAccount') : t('octopusAuto')},
+                ...handoffKeys,
+              ]}/>}
             {handoffModel && handoffEfforts.length > 0 && (
               <OctopusSelect
                 className="dtr-sv-select"
@@ -2493,7 +2537,7 @@ export function LocalAgentSessionInner({
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={handoffBusy}
+              disabled={handoffBusy || invalidKey}
               onClick={() => { void handleConfirmHandoff(); }}
             >
               {handoffBusy ? t('localAgentsHandoffBusy') : t('localAgentsHandoffConfirm')}
@@ -2709,12 +2753,16 @@ export function LocalAgentSessionInner({
                   variant="compact"
                   size="sm"
                   minMenuWidth={250}
+                  searchable={openCode ? true : 'auto'}
+                  allGroupsLabel={openCode ? t('routeAllProviders') : undefined}
                   searchPlaceholder={t('searchModels')}
                   emptyText={t('noModels')}
                   aria-label={t('localAgentsModelLabel')}
                   value={selectedModel}
                   onChange={next => {
                     setSelectedModel(next);
+                    setPaidResume(openCode && run.accountId && currentAgentModels.some(m => m.id === next && isPaidZenModel(m))
+                      ? { runId: run.runId, accountId: run.accountId, model: next, turn: run.turns ?? 1 } : undefined);
                     setSelectedEffort('');
                   }}
                   options={[
@@ -2725,8 +2773,11 @@ export function LocalAgentSessionInner({
                     },
                     ...currentAgentModels.map(m => ({
                       value: m.id,
-                      label: m.label,
-                      detail: m.label === m.id ? undefined : m.id,
+                      label: openCode ? m.id : m.label,
+                      group: openCode ? m.id.split('/')[0] : undefined,
+                      detail: openCode ? [openCodeModelDetail(m,t,!!run.accountId), isPaidZenModel(m) && run.accountId &&
+                        displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))].filter(Boolean).join(' · ')
+                        : m.label === m.id ? undefined : m.id,
                     })),
                   ]}
                 />
@@ -2797,6 +2848,7 @@ export function LocalAgentSessionInner({
                 : run.phase === 'killed'
                   ? t('localAgentsFooterKilled')
                   : t('localAgentsFooterFailed')}
+            {directOpenCode && ' · ' + t('ocDirectEnd')}
           </span>
           {run.threadId && (
             <span className="dtr-sv-status-detail" title={run.threadId}>
@@ -2827,6 +2879,7 @@ export function LocalAgentSessionInner({
       {showingFullDiff && run.worktree && (
         <WorktreeDiffReviewer
           runId={run.runId}
+          sessionId={run.sessionId}
           worktree={run.worktree}
           diffData={review.diffData}
           parsedFiles={review.parsedFiles}

@@ -103,7 +103,7 @@ export interface AgentCapabilityManifest extends TurnInputCapabilities {
   readonly quotaGranularity: 'model-group' | 'account' | 'none';
   /** Defaults for adapters registered without a saved settings entry. */
   readonly defaultEnabled?: boolean;
-  /** Explicit adapters enter a route only through a named agent or matching scenario endpoint. */
+  /** Default participation. OpenCode also supports a saved, free-only opt-in. */
   readonly routingParticipation?: 'automatic' | 'explicit';
   /** HTTP support needs a successful adapter handshake and tools/list probe. */
   readonly mcpBridgeVerification?: 'http-handshake';
@@ -151,6 +151,9 @@ export function builtinManifest(id: string): AgentCapabilityManifest | undefined
 export type AgentQuotaHealth = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
 export interface AgentAccountStatus {
+  /** OpenCode projections contain no local source paths or credential material. */
+  origin?: 'zen' | 'local';
+  zenPaidUntil?: Readonly<Record<string, number>>;
   /** Peer handshake for this account. No observation is distinct from a negative one. */
   supportsImageAttachments?: boolean;
   /** Positively observed on this account. Absence is conclusive only for a complete inventory. */
@@ -180,6 +183,8 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
 }
 
 export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
+  /** Preserve the automatic dispatch restrictions when smart routing submits an exact tuple. */
+  requireFreeOpenCode?: boolean;
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;
@@ -209,12 +214,17 @@ export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentC
   return manifest.supportsMcpBridge.length ? 'shared' : 'none';
 }
 
+export function openCodeNativeManifest(manifest: AgentCapabilityManifest | undefined): AgentCapabilityManifest | undefined {
+  return manifest && { ...manifest, supportsWorktreeConfinement: true,
+    workspaceOperations: { readOnly: [], writable: shellWorkspaceOperations } };
+}
+
 /** Shared by ranking and admission. A live executor can lose confinement after discovery. */
 export function executorRefusal(id: string, manifest: AgentCapabilityManifest | undefined,
-  boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements) {
+  boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements, nativeOpenCode = false) {
   const label = manifest?.label ?? id;
   const policy = builtinManifest(id)?.executionBoundary ?? manifest?.executionBoundary;
-  if (policy === 'read-only' && boundary !== 'read-only') return `${label} requires read-only execution.`;
+  if (policy === 'read-only' && boundary !== 'read-only' && !(id === 'opencode' && nativeOpenCode)) return `${label} requires read-only execution.`;
   if (policy === 'confined' && !(boundary === 'read-only' ? manifest?.supportsStrictReadOnly : manifest?.supportsWorktreeConfinement))
     return `${label} requires a live confined child session for ${boundary} execution. Restore confinement before retrying.`;
   return executorInputRefusal(id, manifest, needs);

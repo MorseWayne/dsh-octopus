@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { createOfflineSession, mountOfflineRouter, offlineAcpLaunch, offlineCommand, offlineModel, offlinePhase,
+import { createOfflineSession, mountOfflineRouter, offlineAcpLaunch, offlineCommand, offlineModel, offlinePhase, offlineCatalog,
   pinOfflineAsset, relayOfflineAcp, scriptModelReply, verifyOfflineNamespace } from '../scripts/fixtures/opencode-offline.mjs';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { openCodeInventory } from '../src/adapter/engines/opencode/catalog.ts';
 import { NativeHarness, safeRouting } from './helpers.ts';
 
 const model = offlineModel.split('/')[1];
@@ -15,6 +16,14 @@ const tool = 'dsh_octopus_team_task_get';
 const tools = [{ type: 'function', function: { name: tool } }];
 const prompt = { role: 'user', content: [{ type: 'text', text: 'Call the tool with task_id "task-1".' }] };
 const challenge = 'WITNESS-7f6e6f32-f31a-4ca7-98da-594cbfeb88cf';
+
+test('the synthetic catalog grants no other observed model a price or anonymous eligibility', () => {
+  const rows = [offlineModel, 'opencode/unverified-free'].map(id => ({ id, label: id, efforts: [] }));
+  const inventory = openCodeInventory({ models: rows, keylessCatalog: offlineCatalog() }, []);
+  assert.deepEqual(inventory.models.filter(row => row.openCode?.anonymous).map(row => row.id), [offlineModel]);
+  assert.equal(inventory.models.find(row => row.id === rows[1]!.id)?.openCode?.price, 'unknown');
+  assert.deepEqual(inventory.accounts, []);
+});
 
 test('the offline model asks for the seeded task and echoes only its correlated tool result', () => {
   const first = scriptModelReply({ model, tools, messages: [prompt] });

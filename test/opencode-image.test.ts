@@ -13,6 +13,7 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
 import { imageVerifications } from '../src/adapter/engines/opencode/image-verifications.ts';
+import { freeCatalog, freeMetadataCatalog } from './fixtures/opencode-catalog.ts';
 
 // Only this test graph has a verification record. All real model IDs stay denied.
 const model = 'opencode/synthetic-pixels-free';
@@ -32,6 +33,7 @@ const hook = registerHooks({ resolve(specifier, context, next) {
 const { verifiedImageModel, imageConfig } = await import('../src/adapter/engines/opencode/image.ts');
 hook.deregister();
 const { createOpenCodeAdapter } = await import('../src/adapter/agents/opencode-adapter.ts');
+const { openCodeInventory } = await import('../src/adapter/engines/opencode/catalog.ts');
 const { exchange } = await import('../src/adapter/engines/opencode/acp.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
 const { hostPackageSources } = await import('../src/adapter/dsh/reviewed-coverage.ts');
@@ -160,7 +162,11 @@ async function fixture(t: TestContext, installApproval = true) {
       queueMicrotask(() => { handle(String(line)).then(() => done(), done); });
     } });
     const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
-    try { return await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input); }
+    try {
+      const result = await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input);
+      return input.catalogProbe ? { ...result, keylessCatalog: freeCatalog('big-pickle', 'deepseek-v4.1-flash-free', 'synthetic-pixels-free'),
+        zenCatalog: freeCatalog('big-pickle', 'deepseek-v4.1-flash-free') } : result;
+    }
     finally { stdin.destroy(); stdout.destroy(); stderr.destroy(); }
   };
   const routing = createDefaultRoutingConfig();
@@ -217,7 +223,7 @@ test('no production record, historical model, stale evidence, text catalog, Zen 
   assert.deepEqual(f.requests, []);
   const status = await f.adapter.probe({ enabled: true, command: process.execPath });
   assert.equal(status.declared?.image, true);
-  assert.deepEqual(status.models.map(m => [m.id, m.imageInput]), [[textModel, false], ['opencode/deepseek-v4.1-flash-free', false]]);
+  assert.deepEqual(status.models.map(m => [m.id, m.imageInput]), [[textModel, false], ['opencode/deepseek-v4.1-flash-free', false], [model, false]]);
   assert.deepEqual(status.accounts?.[0]?.models, [textModel, 'opencode/deepseek-v4.1-flash-free']);
   assert.equal(status.manifest?.supportsImageAttachments, false);
   assert.equal((await f.tools.previewRoute({ agent: 'opencode', model, requiresImageAttachment: true })).ok, false);
@@ -429,4 +435,39 @@ test('image-only sandbox policy fixes the model and disables tools and auxiliary
   assert.deepEqual(config.enabled_providers, ['opencode']);
   assert.deepEqual(config.permissions, [{ action: '*', resource: '*', effect: 'deny' }]);
   assert.deepEqual(config.policies.filter(p => p.effect === 'allow'), [{ action: 'provider.use', resource: 'opencode', effect: 'allow' }]);
+});
+
+test('dynamic catalog vision declaration stays separate from approved availability across keyless, ACP, and Zen', () => {
+  const keylessCatalog = freeMetadataCatalog(
+    { id: 'unverified-vl-free', efforts: ['high'], capabilities: { input: ['text', 'image'], tools: true } },
+    { id: 'synthetic-pixels-free', efforts: ['low'], capabilities: { input: ['text', 'image'], tools: true } },
+  );
+  const zenCatalog = freeMetadataCatalog(
+    { id: 'unverified-vl-free', efforts: ['high'], capabilities: { input: ['text', 'image'], tools: true } },
+    { id: 'synthetic-pixels-free', efforts: ['low'], capabilities: { input: ['text', 'image'], tools: true } },
+  );
+  const observed = [
+    { id: 'opencode/unverified-vl-free', label: 'untrusted', efforts: [], imageInput: true, isDefault: false },
+    { id: model, label: 'untrusted', efforts: [], imageInput: false, isDefault: false },
+  ];
+  const account = { accountId: 'oc-' + 'a'.repeat(32), enabled: true, explicitOnly: true as const, label: 'Zen' };
+  const withAcpImage = openCodeInventory(
+    { models: observed, keylessCatalog, zenCatalog, declared: { loadSession: true, resume: true, fork: true, httpMcp: true, image: true } },
+    [account],
+    verifiedImageModel,
+  );
+  const unverified = withAcpImage.models.find(m => m.id === 'opencode/unverified-vl-free')!;
+  assert.equal(unverified.imageInput, false);
+  assert.deepEqual(unverified.openCode.declared, { imageInput: true, tools: true });
+  const approved = withAcpImage.models.find(m => m.id === model)!;
+  assert.equal(approved.imageInput, true);
+  assert.deepEqual(approved.openCode.declared, { imageInput: true, tools: true });
+  assert.deepEqual(withAcpImage.accounts[0]?.modelCapabilities?.[model], { imageInput: false });
+
+  const withoutAcpImage = openCodeInventory(
+    { models: observed, keylessCatalog, zenCatalog, declared: { loadSession: true, resume: true, fork: true, httpMcp: true, image: false } },
+    [account],
+    verifiedImageModel,
+  );
+  assert.equal(withoutAcpImage.models.find(m => m.id === model)?.imageInput, false);
 });

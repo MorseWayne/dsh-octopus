@@ -1,6 +1,7 @@
 import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
 import type { AgyTimingPhase, DelegatedApprovalPolicy, LocalAgentContinuationMode, LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -17,6 +18,7 @@ import { envForLocalAgent } from '../agents/cli.ts';
 export interface LocalAgentStreamEvent {
   openCodeGrant?: LocalAgentRunEvidence['openCodeGrant'];
   promptAccepted?: true;
+  changedFiles?: string[];
   kind: LocalAgentRunEventKind;
   /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
   agyTerminalRequested?: true;
@@ -45,12 +47,14 @@ export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 /** Single-use delivery at the user-message write boundary. Never serialize a body into a run. */
 export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
 
-export interface LocalAgentExecutionRequest {
+export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget {
   runId?: string;
   ownerSessionId?: string;
   /** Last synchronous ownership check before writing an OpenCode prompt. */
   checkOpenCodeTurn?: () => void;
   /** Further narrow the anonymous read-only projection for a host edit proposal. */
+  openCodeDirect?: true;
+  openCodeNative?: import('../../core/local-agent-runs.ts').LocalAgentWorktreeInfo;
   openCodeProposal?: { path: string; sha256: string };
   onAgyPhase?: (phase: AgyTimingPhase) => void;
   requireTaskReport?: boolean;
@@ -108,6 +112,8 @@ export interface LocalAgentExecutionRequest {
 }
 
 export interface LocalAgentExecutionResult {
+  /** Paths actually published by an isolated direct-write turn. */
+  changedFiles?: string[];
   policyDenials?: number;
   response: string;
   durationMs: number;

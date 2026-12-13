@@ -22,6 +22,8 @@ import { alpha4Coverage, alpha4ToolsModule, hostPackageSources } from '../src/ad
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
 import { exchange } from '../src/adapter/engines/opencode/acp.ts';
 import { sandboxMcpUrl } from '../src/adapter/engines/opencode/mcp.ts';
+import { zenConfig } from '../src/adapter/engines/opencode/zen.ts';
+import { freeMetadataCatalog } from './fixtures/opencode-catalog.ts';
 import { NativeHarness } from './helpers.ts';
 import { memoryNetwork } from './fixtures/bridge-network.ts';
 
@@ -610,4 +612,143 @@ test('existing AGY HTTP and Codex stdio configurations retain their shared white
       params: { name: 'dsh_call_tool', arguments: { name: 'unverified' } } }, options);
     assert.deepEqual(called.value.result, { content: [{ type: 'text', text: 'unverified' }], isError: false });
   } finally { await bridge.dispose(); }
+});
+
+test('dynamic keyless and historical named Zen free models use Team queries with effort while blocking tools=false and keeping Zen keys isolated', async t => {
+  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  t.after(() => host.close());
+  let pkg;
+  for (const req of hostPackageSources(host.ctx)) {
+    try { pkg = req('@deepseek-ai/dsh-tool-agent-team'); break; } catch { /* optional peer */ }
+  }
+  if (!pkg) return t.skip('Set DSH_INSTALL_DIR to exercise the real alpha.4 Team tools');
+  const fiber = await host.ctx.plugin(pkg);
+  t.after(() => fiber.dispose());
+  const routing = createDefaultRoutingConfig();
+  const cfg = routing.localAgents = createDefaultLocalAgentsConfig();
+  cfg.hostCapabilities = { ...testPolicy, allowedTools: ['team_task_list', 'team_task_get'] };
+  cfg.agents.opencode = { enabled: true, command: process.execPath };
+  const net = memoryNetwork(t);
+  const keylessModel = 'opencode/new-3.5';
+  const noToolsModel = 'opencode/deepseek-v4.1-flash-free';
+  const zenModel = 'opencode/big-pickle';
+  const zenAccountId = 'oc-' + 'd'.repeat(32);
+  const syntheticZenKey = 'sk-synthetic-zen-secret-123456';
+  const modelOptions = [keylessModel, noToolsModel, zenModel].map(value => ({ value }));
+  const effortOptions = [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'default', name: 'Default' }];
+  const accountConfigs: unknown[] = [];
+  const session = async (input: SandboxSession, zenSecret?: string) => {
+    if (zenSecret && input.mcp) {
+      const cfgOut = zenConfig(input.model!, zenSecret, input.mcp, input.selection, input.effort);
+      accountConfigs.push(cfgOut);
+      assert.deepEqual(cfgOut.policies.filter(p => p.action === 'tool.use'), [
+        { action: 'tool.use', resource: '*', effect: 'deny' },
+        { action: 'tool.use', resource: 'dsh_octopus_team_task_get:*', effect: 'allow' },
+      ]);
+      assert.deepEqual(cfgOut.permissions, [
+        { action: '*', resource: '*', effect: 'deny' },
+        { action: 'dsh_octopus_team_task_get', resource: '*', effect: 'allow' },
+      ]);
+    }
+    const close = await input.mcp?.openSocket(host.directory, input.signal);
+    const stdout = new PassThrough(), stderr = new PassThrough();
+    const sessionId = 'dyn-mcp-thread';
+    const currentModel = input.model ?? keylessModel;
+    async function handle(line: string) {
+      const { id, method, params } = JSON.parse(line);
+      const send = (data: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
+      if (method === 'initialize') {
+        return send({ id, result: { protocolVersion: 1, agentInfo: { version: '2.5.1' },
+          agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
+      }
+      if (method === 'session/new') {
+        if (input.mcp) {
+          assert.equal((await net.rpc('initialize', 1)).status, 200);
+          await net.rpc('tools/list', 2);
+        }
+        return send({ id, result: { sessionId, configOptions: [{ id: 'model', type: 'select', currentValue: keylessModel, options: modelOptions }] } });
+      }
+      if (method === 'session/set_config_option') {
+        if (params.configId === 'model') {
+          return send({ id, result: { configOptions: [
+            { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+            { id: 'effort', type: 'select', currentValue: 'default', options: effortOptions },
+          ] } });
+        }
+        return send({ id, result: { configOptions: [
+          { id: 'model', type: 'select', currentValue: currentModel, options: modelOptions },
+          { id: 'effort', type: 'select', currentValue: params.value, options: effortOptions },
+        ] } });
+      }
+      if (method === 'session/prompt') {
+        let answer = 'plain';
+        if (input.mcp) {
+          const toolName = input.mcp.toolNames[0]!;
+          const reply = await net.rpc('tools/call', 3, {
+            name: toolName,
+            arguments: toolName === 'team_task_get' ? { task_id: 'task-1' } : {},
+          });
+          assert.equal(reply.value.result.isError, false);
+          answer = reply.value.result.content[0].text;
+        }
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer } } } }) + '\n');
+        return send({ id, result: { stopReason: 'end_turn' } });
+      }
+      assert.fail(method);
+    }
+    const stdin = new Writable({ write(line, _encoding, done) {
+      queueMicrotask(() => { handle(String(line)).then(() => done(), done); });
+    } });
+    const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
+    try {
+      const result = await exchange(child as unknown as ChildProcessWithoutNullStreams, input.signal, input, zenSecret);
+      if (!input.catalogProbe) return result;
+      return {
+        ...result,
+        keylessCatalog: freeMetadataCatalog(
+          { id: 'new-3.5', efforts: ['low', 'high'], capabilities: { input: ['text'], tools: true } },
+          { id: 'deepseek-v4.1-flash-free', efforts: ['high'], capabilities: { input: ['text'], tools: false } },
+        ),
+        zenCatalog: freeMetadataCatalog(
+          { id: 'big-pickle', efforts: ['high'], capabilities: { input: ['text'], tools: true } },
+          { id: 'zen-only', efforts: ['high'], capabilities: { input: ['text'], tools: true } },
+        ),
+      };
+    } finally { await close?.(); stdin.destroy(); stdout.destroy(); stderr.destroy(); }
+  };
+  const router = new TeamRouter(host.ctx, { routing: createVolatile(routing), stateDir: host.directory } as never);
+  const adapter = createOpenCodeAdapter(host.directory, session, {
+    async run(_acc, input) { return await session(input, syntheticZenKey); },
+  }, async () => [{ accountId: zenAccountId, label: 'Zen Team', enabled: true, explicitOnly: true }]);
+  const registry = router.localAgents.discovery.adapterRegistry;
+  for (const id of ['codex', 'agy']) t.mock.method(registry.get(id), 'probe', async () => ({ id, enabled: false, available: false, models: [] }));
+  t.mock.method(registry.get('opencode'), 'probe', adapter.probe);
+  t.mock.method(registry.get('opencode'), 'executeTurn', adapter.executeTurn);
+  await router.start();
+  t.after(() => router.stop());
+  const owner = await host.lead();
+  await host.ctx.agentTeams.createTask(owner, { subject: 'Dynamic board task', description: 'Dynamic Zen board' }, host.signals.signal);
+  const dispatch = async (extra: object, step: ToolStep) => {
+    const batch = await host.ctx.tools.execute({ agent: owner, toolStep: step, signal: host.signals.signal,
+      calls: [{ type: 'tool-call', name: 'local_agent_delegate', id: ToolCallId('dyn-mcp-' + Math.random()),
+        arguments: JSON.stringify({ agent: 'opencode', category: 'code-review', description: 'Team check',
+          prompt: 'Inspect board', run_in_background: false, constraints: { requiresMcpBridge: true }, ...extra }) }] });
+    const res = batch.results[0]!.result;
+    if (res.isError) throw new Error(res.error.message);
+    return res.value as { response: string };
+  };
+  const listOnly = ToolStep.capture({ getAll: () => host.ctx.tools.getAll(owner).filter(d => d.name !== 'team_task_get') }, owner);
+  const getOnly = ToolStep.capture({ getAll: () => host.ctx.tools.getAll(owner).filter(d => d.name !== 'team_task_list') }, owner);
+
+  const anon = await dispatch({ model: keylessModel, effort: 'high' }, listOnly);
+  assert.match(anon.response, /Dynamic board task/);
+
+  await assert.rejects(dispatch({ model: 'opencode/zen-only', accountId: zenAccountId }, getOnly), /opencode_denied/);
+  assert.deepEqual(accountConfigs, []);
+  const zen = await dispatch({ model: zenModel, accountId: zenAccountId, effort: 'high' }, getOnly);
+  assert.match(zen.response, /Dynamic Zen board/);
+  assert.equal(accountConfigs.length, 1);
+
+  await assert.rejects(dispatch({ model: noToolsModel, effort: 'high' }, listOnly), /opencode_denied/);
 });

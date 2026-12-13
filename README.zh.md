@@ -15,7 +15,7 @@
 
 <p>
   <strong>一个大脑，多条触手 —— DeepSeek Harness（DSH）的多 Agent 智能调度中心与工作台。</strong><br />
-  把 DSH 原生子助手、Codex CLI 与 Antigravity（AGY）统一编排在同一个工作台里，让每个 Agent 发挥自己的特长协同干活。
+  在同一个工作台编排 DSH 原生子助手、Codex CLI、Antigravity（AGY）和 OpenCode。
 </p>
 
 <p>
@@ -37,14 +37,15 @@
 
 - **Codex CLI** 擅长深度工程改造、复杂调试、代码审查与高速并行执行；
 - **Antigravity（AGY）** 擅长前沿多模型协同（Gemini / Claude）、界面视觉与广度探索，且支持多账号灵活调度；
+- **OpenCode** 可以先用免费免密模型，按需绑定本机 OpenAI 兼容供应商、设置场景路由或开启隔离编辑。
 - **DSH 原生子助手与 Agent Teams** 擅长直接复用宿主配置好的 API 渠道、团队任务拆解与持久上下文。
 
 **DSH Octopus 的核心理念不是把本地 Agent 当“备胎”，而是让各家 Agent 发挥各自最擅长的能力，在同一个大脑下高效协同。**
 
 你只需要在 DSH 里提需求，**DSH Octopus** 负责：
 1. 根据任务需要和能查到的账号、额度信息，选择执行器、模型和推理强度。
-2. 自动把你在 DSH 配好的规则、记忆、Skills 和 MCP 工具按需桥接过去；
-3. 在隔离环境（只读沙盒或独立 Git Worktree）里并行执行；
+2. 按本轮权限和执行器能力共享 DSH 资料、技能与工具。
+3. 按已保存的写入策略和主会话权限执行任务。
 4. 完成后回到 **调度中心** 看逐行 Diff、写批注打回续改、一键安全合并。
 
 ---
@@ -52,7 +53,7 @@
 ## ✨ 为什么用 DSH Octopus？
 
 ### 1. 充分发挥各家 Agent 特长，而不是单打独斗
-不同任务交给不同“专家”协同完成：调研探索、前端视觉、后端架构、深度排障、独立代码审查各走最合适的通道（Codex CLI、内置 AGY 引擎、DSH 原生子助手）。而且**直接内置了完整的 AGY 引擎与多账号控制台**，装一个插件就能同时管好 Codex 和 AGY，无需重复折腾。
+在同一个调度中心使用 Codex CLI、内置 AGY 引擎、OpenCode 和 DSH 原生子助手。可以为一项任务选模型，为一类场景设首选和备选，也可以让系统从符合条件的代理中选择。
 
 ### 2. 向 Codex 和 AGY 共享 DSH 工具
 用多家本地 CLI 最头疼的事，就是要在每个工具里重复配一遍提示词规则、Skills、联网读图工具和 MCP 服务。  
@@ -66,7 +67,7 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 
 ### 4. 安全隔离到内核，脏工作区也能干净跑并行任务
 - **只读任务进内核沙盒**：代码勘察（`scout`）、审查（`code-review`）默认只读执行，AGY 受限委派默认运行在只读沙盒中，严防越界读取 `.env` 密钥或意外改文件；
-- **改代码自动进隔离分支（Git Worktree）**：就算你当前工作区里还有一堆没提交的修改，Octopus 也能无损同步基线再开隔离分支，跑完后 Diff 只显示 Agent 自己改的净增量；
+- **工作树基线**默认从已提交的 HEAD 开始。支持同步的执行器可按设置复制未提交改动。OpenCode 原生工作树要求关闭这项同步。
 - **人机闭环审查**：在网页工作台实时看思维链与工具调用流，逐行给 Diff 写批注直接打回原会话无损续跑，满意后一键合并或丢弃。
 
 ### 5. 轻量原生 Web 插件，不装重型桌面端、不绑编辑器
@@ -82,7 +83,7 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 | :--- | :--- | :--- | :--- | :--- |
 | **一句话定位** | **DSH 原生多 Agent 智能调度工作台**（插件形态） | 独立开源 Agent 桌面 IDE | 跨设备 Coding Agent 遥控控制平面 | 面向 Agent 的升级版 `tmux` 终端运行时 |
 | **使用形态** | 嵌在 DSH Web 左侧边栏，无需额外客户端 | 独立桌面端（Electron）+ 手机 App | 桌面端 / Web / 手机 App + 远控中继 | Rust 后台守护进程 + 终端多窗格 |
-| **协作与分工方式** | **强项**是主助手自动派单，按场景在 Codex / AGY / DSH 中选路 | 手动或由主 Agent 拆分子任务到并行 Worktree | 统一界面手动选择并驱动本机多个 CLI（Claude / Codex / AGY 等） | 通过终端窗格与 Socket API 编排多个 CLI 进程 |
+| **协作与分工方式** | **强项**是主助手自动派单，按场景在 Codex / AGY / OpenCode / DSH 中选路 | 手动或由主 Agent 拆分子任务到并行 Worktree | 统一界面手动选择并驱动本机多个 CLI（Claude / Codex / AGY 等） | 通过终端窗格与 Socket API 编排多个 CLI 进程 |
 | **多账号与额度调度** | **强项**：内置 AGY 多账号 OAuth、5h/7d 额度监测与自动选号；支持 Codex Fast 2x 切换 | 沿用各 CLI 自身账号 | 自带各 CLI 订阅（BYO Subscription） | 沿用终端环境变量与 CLI 自身登录态 |
 | **规则 / 记忆 / 工具共享** | **强项**：在 DSH 统一配置，派单时跨进程按需桥接 Skills、记忆与 MCP 给本地 Agent | 各自使用本机 CLI 原有配置 | 各自使用本机 CLI 原有配置 | 各自使用本机 CLI 原有配置 |
 | **隔离与代码审查** | 只读沙盒 + **脏工作区 Worktree 隔离** + 网页实时流、逐行 Diff 批注续跑与双态合并 | 并行 Worktree + 行级 Diff 批注 + Git / PR 深度集成 | 自动 Git Checkpoint 快照与 Diff 回滚 | 配合社区 Worktree 插件，偏纯终端体验 |
@@ -118,9 +119,9 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 ### 3. 主会话无缝协同工具
 主助手在对话中会按你设定的委派策略自动调用对应能力：
 - **`local_agent_delegate`** 按任务选择本地 Agent、模型、推理档位与账号。勘察和审查默认只读，开发任务遵循写入设置。用 `resume_run_id` 续聊时，上一轮通过 `read_paths` 指定的额外文件需重新申请。交接默认只读，要把改动交给另一个 Agent 继续编辑，请明确勾选转交工作树。
-- **OpenCode** 默认只读。启用并保存后，还要在本次请求或场景规则中点名 `"agent": "opencode"`。在项目主会话里说「请让 OpenCode 按需查项目资料，核对实现和设计」，主助手可用 `sharedContext: true` 申请[本轮按需共享](docs/opencode-context.zh.md)。免密任务经确认后可组合查询代码、仓库文档、Mnemon 项目文档和长期记忆、纯文本技能及 Team 看板，以实际获准的来源为限。单独要求 `requiresMcpBridge` 仍只申请看板查询。
+- **OpenCode** 支持单次指定、场景绑定和[可选的自动调度](#使用-opencode)。在项目主会话里说「请让 OpenCode 按需查项目资料，核对实现和设计」，主助手可用 `sharedContext: true` 申请[本轮按需共享](docs/opencode-context.zh.md)。免密只读任务经确认后可组合查询代码、仓库文档、Mnemon 项目文档和长期记忆、纯文本技能及 Team 看板，以实际获准的来源为限。单独要求 `requiresMcpBridge` 仍只申请看板查询。
 - **独立授权**：[分叉](docs/opencode-fork.zh.md)会重发原对话历史；[单文件编辑](docs/opencode-worktree.zh.md)由宿主把修改建议写入专用工作树，只供审阅或丢弃，不直接改项目。两者都不能与按需共享混用。[图片通道](docs/opencode-image.zh.md)尚无获准生产模型。
-- **给 OpenCode 一项 DSH 技能**。只在 DSH 维护技能。开启共享总开关和 **DSH 技能**后，在主会话明确指定 OpenCode 和本轮的 `skillName`。只支持当前模型可见、无需附件的纯文本技能，最多 16 KiB。核对技能名和模型后，单次确认发往 OpenCode Zen。拒绝则停止派单。续聊省略名称就不再注入，已进入历史的正文仍可能被使用，无法撤回。见[使用示例](docs/opencode.zh.md#本轮发送一项-dsh-技能)。
+- **给 OpenCode 一项 DSH 技能**。只在 DSH 维护技能。开启共享总开关和 **DSH 技能库**后，在主会话明确指定 OpenCode 和本轮的 `skillName`。只支持当前模型可见、无需附件的纯文本技能，最多 16 KiB。核对技能名和模型后，单次确认发往 OpenCode Zen。拒绝则停止派单。续聊省略名称就不再注入，已进入历史的正文仍可能被使用，无法撤回。见[使用示例](docs/opencode.zh.md#本轮发送一项-dsh-技能)。
 - 团队负责人使用 `octopus_delegate`、`octopus_status` 和 `octopus_cancel` 发起、查看和取消路由任务。
 - **`smart_subagent`**：按场景规则、当前授权和任务需求，在符合条件的本机 Agent 和 DSH 子助手中选路。
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**：查询实时目录与额度、读取结果或终止运行中的后台任务。
@@ -150,15 +151,33 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 - **找不到程序？** 先确认程序装在运行 DSH 的那台机器上。路径留空会自动查找。只有找错或找不到时才需要改 Codex、OpenCode 的通用命令路径。AGY 只认自己的引擎设置 `agyBin`，旧的通用路径对它无效。
 - **哪些改动需要保存？** 代理开关、通用命令路径、共享工具和路由共用一份草稿。预演用已保存的设置，刷新页面会清空未保存的改动。AGY 引擎设置单独保存。**账号操作成功后立即生效**，撤销草稿不会撤销账号操作。
 
+#### 使用 OpenCode
+
+OpenCode 默认关闭。以下步骤对应当前源码，旧版安装可能没有部分开关。
+
+1. 在 DSH 主机上准备[官方 OpenCode 2.5.1 Linux x64 程序](https://github.com/anomalyco/opencode/releases/tag/v2.5.1)、bwrap 和 socat。打开 **代理与账号 → OpenCode**，启用并保存，点 **刷新检测 → 展开模型**。通常命令路径留空即可。有免费免密模型就能先试，不用添加账号。
+2. 在主会话问「请刷新本机模型，列出 OpenCode 免费免密模型，标出哪些能改代码」。主助手可用 `local_agent_status` 查询。指定模型时用完整的 `供应商/模型`。要固定某类任务，在 **场景路由** 搜索供应商或模型，选为首选或备选，按需绑定匹配账号并保存。
+3. 想让系统自动选它，在 **场景路由** 勾选 **允许 OpenCode 参与自动调度**，保存后运行 `/octo preview code-review` 预演。只纳入已确认免费且可用的免密模型。旧配置不会自动开启，已有主备规则仍优先。
+
+**要改代码**，请在有 Git 项目写权限的本地主会话操作。当前目录须确认模型免费、免密，支持 Chat Completions 和工具调用（`openCode.nativeChat`）。Responses 模型不适用。两个写入开关默认关闭，在 **工作方式** 选择全局策略，再到 **代理与账号 → OpenCode** 打开对应开关并保存。
+
+| 需求 | 全局策略与 OpenCode 开关 | 如何验收 |
+| --- | --- | --- |
+| [先审后合](docs/architecture/opencode-native-worktree.md) | **安全隔离改代码** + **允许在受管工作树中原生编辑和运行本地检查** | 查看差异，可在原工作树续改，再用 **智能合入** 复核并独立检查。 |
+| [一次性写回](docs/architecture/opencode-direct-workspace.md) | **直接修改当前目录** + **允许向当前检出区发布经过校验的修改** | 宿主从临时副本发布合规改动，核对当前项目的未暂存差异。每次需新建任务。 |
+
+项目内容可能发送给所选模型。明确要求只读的任务仍保持只读。详细步骤见 [OpenCode 使用说明](docs/opencode.zh.md)。
+
 <details>
 <summary>需要多个账号或想换号时再看</summary>
 
 - **Codex** 在条件相同时优先用本机 CLI。要加另一个 ChatGPT 账号，只在 OpenAI 登录页输入设备码。Codex 单独保存这次登录，本机登录不变。启用的账号会自动参与新任务选号。请等账号空闲再改动，删除会清除该账号的本地登录凭据和 Codex 会话。
 - **无法添加 Codex 账号？** 受管目录不能放在项目内。内置 AGY 启用时，须能用系统的 Linux `bwrap` 隔离该目录；如有尚未隔离的 AGY 会话，请在工作结束并关闭会话后重试。使用本机 Codex 无需添加账号。
-- **OpenCode** 未在任务或场景中指定 Zen 账号时继续免密使用。Zen 只支持通过核验的[官方 2.5.1 Linux x64 程序](https://github.com/anomalyco/opencode/releases/tag/v2.5.1)。先保存 OpenCode 设置并刷新检测，再新建一把个人专用的 Zen API 密钥，交给 DSH 凭据服务保管。添加时，DSH 自身须监听 HTTPS，或仅监听回环地址并从本机访问。停用或删除会取消该账号正在执行的任务。
-- **想换号**可在工作台新建任务时选账号，或在「场景路由」选好模型后绑定账号。聊天派单只需指定代理和 `/octo doctor` 列出的 `accountId`，切勿把密钥发到聊天里。原来用本机 CLI 或免密模式的任务照旧，绑定了账号的任务只能用原账号续聊。改名不影响绑定，停用期间不能续聊，删除后原绑定无法恢复。
+- **OpenCode Zen** 使用专用 API 密钥，由 DSH 凭据服务保存。请从「管理账号」添加，DSH 自身须监听 HTTPS，或仅监听回环地址并从本机访问。默认不授权付费。若账号页提供逐模型授权，每个账号最多可选 16 个付费模型，有效期 24 小时，可随时撤回。派单时明确指定账号和模型，或在场景中精确绑定两者。Zen 价格未知时不放行。
+- **本机 OpenAI 兼容供应商**可复用已有静态配置和 API 密钥登录。在「管理账号」选 **绑定本机供应商 → 授权读取并预览**，核对目标地址、模型及潜在费用后再确认，无需复制密钥。来源文件变更后需重新确认。使用已绑定账号和完整 ID，保留多级名称，例如 `studio/org/alpha`。
+- **想换号**可在工作台新建任务时选账号，或在「场景路由」选好模型后绑定账号。聊天派单时指定代理、完整模型 ID 和 `/octo doctor` 列出的 `accountId`，切勿把密钥发到聊天里。续聊保留原身份，改名不影响绑定。停用或删除 OpenCode 账号会取消在途任务，删除后原绑定无法恢复。
 
-Zen 仍只允许 `opencode/big-pickle` 和 `opencode/deepseek-v4.1-flash-free`，不增加供应商或联网地址。看到模型不代表密钥有效、有额度或始终免费。派单前请核对服务商的计费和用量限制。
+一次 2.5.1 隔离检测列出 13 个免密模型，合成身份下的 Zen 静态目录共 87 项，含 74 个付费模型。数量仅供参考，目录不能证明登录有效、有额度或始终免费。OpenCode 不会自动切换到具名账号。撤销本机绑定会保留原配置和登录。
 
 </details>
 
@@ -228,6 +247,7 @@ npm run check       # 一键执行 typecheck + test + build
 ```
 
 ### 架构与参考文档
+- [OpenCode 启用、选模、路由与写入](docs/opencode.zh.md)
 - [架构总览（docs/ARCHITECTURE.md）](docs/ARCHITECTURE.md)
 - [DSH Octopus 工作台架构设计（docs/architecture/dsh-octopus.md）](docs/architecture/dsh-octopus.md)
 - [Cordis 插件注册示例（cordis.patch.yml）](cordis.patch.yml)

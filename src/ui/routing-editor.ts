@@ -147,6 +147,10 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
     if (baseline?.[key] === undefined && local[key] === WORKTREE_CHECK_DEFAULTS[key]) delete local[key];
   }
   if (baseline?.agyPermissionReview === undefined && local.agyPermissionReview === false) delete local.agyPermissionReview;
+  for (const key of ['autoParticipate', 'nativeWrite', 'directWrite'] as const) {
+    if (baseline?.agents.opencode?.[key] === undefined && local.agents.opencode?.[key] === false)
+      delete local.agents.opencode[key];
+  }
   if (!baseline?.worktreeSharedDirs && !local.worktreeSharedDirs?.length) delete local.worktreeSharedDirs;
   if (!baseline) {
     try {
@@ -162,11 +166,16 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
     priority, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
     worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds, ...agents
   } = effectiveLocalAgentsConfig(localAgents);
+  const openCode = agents.agents.opencode;
+  if (openCode) {
+    const { autoParticipate: _participation, ...executor } = openCode;
+    agents.agents = { ...agents.agents, opencode: executor };
+  }
   return {
     basics: [delegationMode, effortProfile, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
       worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
     agents,
-    routing: [priority, routingBehavior, routes, [...custom].sort(compareCategoryIds)],
+    routing: [priority, openCode?.autoParticipate === true, routingBehavior, routes, [...custom].sort(compareCategoryIds)],
   };
 }
 
