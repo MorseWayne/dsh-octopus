@@ -20,6 +20,8 @@ import { LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus } from '../../core/loc
 import { openCodeInventory, type OpenCodeSelection } from '../engines/opencode/catalog.ts';
 import type { OpenCodeAccount, OpenCodeIdentityService } from '../engines/opencode/identities.ts';
 import { verifiedImageModel } from '../engines/opencode/image.ts';
+import { loginSession } from '../engines/opencode/login-session.ts';
+import { loginTurn, type NativeLogin } from '../engines/opencode/native-login.ts';
 
 async function privateDirectory(path: string, create: boolean) {
   if (create) await mkdir(path, { recursive: true, mode: 0o700 });
@@ -247,7 +249,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
 }
 
 export function createOpenCodeAdapter(stateDir: string, session = sandboxSession, identities?: OpenCodeIdentityService,
-  routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>): AgentAdapter {
+  routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>, login?: NativeLogin): AgentAdapter {
   const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: !!identities && !!routingAccounts };
   // Never authorize from a mutable public status or a caller's model metadata.
   // A failed or superseded refresh must not leave a previous selection live.
@@ -281,7 +283,57 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         throw new OpenCodeFailure('opencode_denied');
     } };
   }
+  async function executeLogin(run: LocalAgentExecutionRequest, caller: AbortSignal) {
+    const turn = loginTurn(run);
+    if (!login || !turn || run.agent !== 'opencode' || !run.runId || !run.ownerSessionId || !run.checkOpenCodeTurn ||
+        run.allowWrite !== false || run.inWorktree || run.accountId !== undefined ||
+        run.cliEffort !== undefined || run.fastMode !== undefined || run.openCodeNative || run.openCodeDirect ||
+        run.openCodeFork || run.openCodeImage || run.images?.length || run.requiresImage ||
+        run.additionalReadRoots?.length || run.requiresMcpBridge || run.capabilityBridge || !!run.turnSkill !== !!turn.skill ||
+        turn.proposal !== run.openCodeProposal?.path || (run.openCodeProposal &&
+          (!turn.proposal || !run.requiresStrictReadOnly || turn.previous || run.turnSkill || run.turnIndex !== 1)) ||
+        !!run.requireOriginalThread !== !!turn.previous || run.fallbackHistoryContext || run.fallbackHistoryPrompt ||
+        (run.approvalPolicy && run.approvalPolicy !== 'auto')) throw new OpenCodeFailure('opencode_denied');
+    const start = Date.now();
+    const { path, dev, ino } = turn.workspace;
+    const checkWorkspace = (completed = false) => {
+      if (!run.openCodeProposal) run.checkOpenCodeTurn!();
+      // Probe freshness gates submission. It is not a deadline for a billed turn.
+      if (!completed) {
+        const age = Date.now() - (latest?.probedAt ?? 0);
+        if (!latest || latest.command !== run.command || age < 0 || age >= LOCAL_AGENT_STATUS_TTL_MS ||
+            latest.models.some(row => row.id === run.cliModel)) throw new OpenCodeFailure('opencode_model');
+      }
+      const current = statSync(run.cwd, { bigint: true });
+      if (current.dev !== dev || current.ino !== ino || realpathSync.native(run.cwd) !== path)
+        throw new OpenCodeFailure('opencode_workspace');
+    };
+    checkWorkspace();
+    if (isProtectedExternalReadPath(path, stateDir)) throw new OpenCodeFailure('opencode_workspace');
+    const workspace = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const st = await workspace.stat({ bigint: true });
+      if (st.dev !== dev || st.ino !== ino) throw new OpenCodeFailure('opencode_workspace');
+      const selection = login.select(run);
+      try {
+        const signal = AbortSignal.any([caller, selection.signal]);
+        const result = await loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
+          ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
+          ...(run.turnSkill && { turnSkill: run.turnSkill }), ...(turn.requireLoad && { requireLoad: true }),
+          prompt: run.prompt, ...(run.onEvent && { onEvent: run.onEvent }) });
+        signal.throwIfAborted();
+        return { response: result.answer, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
+          ...(result.bound && { threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
+            ...(result.resumedVia && { resumedVia: result.resumedVia }) }) };
+      } catch (error) {
+        if (error instanceof OpenCodeFailure && (error.code === 'opencode_model' || error.code === 'opencode_auth'))
+          selection.invalidate();
+        throw error;
+      } finally { selection.release(); }
+    } finally { await workspace.close(); }
+  }
   return { manifest, requiresExecutable: true, requiresParent: true,
+    ...(login && { nativeLogin: { project: login.project, automatic: login.automatic } }),
     async hasRoutingAccount(id, model) {
       if (!identities?.ownsAccount) return false;
       if (model && !isOpenCodeModelId(model)) return identities.localModel?.(id, model) ?? false;
@@ -307,8 +359,10 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         const { models, accounts } = openCodeInventory(inventory, rows, verifiedImageModel);
         const probeStatus: LocalAgentStatus = { ...base, command, version, declared, models, available: true,
           ...(accounts.length && { accounts }) };
-        if (!openCodeReady(probeStatus))
+        if (!openCodeReady(probeStatus)) {
+          if (current === generation) latest = structuredClone(probeStatus);
           return projectProbeStatus(manifest, { ...probeStatus, available: false, code: 'opencode_model', error: openCodeMessage('opencode_model') });
+        }
         if (declared.httpMcp) {
           try {
             const probe = await startOpenCodeProbeBridge();
@@ -343,6 +397,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       try {
         if (watcher) check();
         signal.throwIfAborted();
+        if (loginTurn(run)) return await executeLogin(run, signal);
         const result = await execute(stateDir, run, signal, session, select(run), identities);
         signal.throwIfAborted();
         return result;

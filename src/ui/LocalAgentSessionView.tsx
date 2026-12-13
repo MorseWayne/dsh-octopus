@@ -65,9 +65,11 @@ import {
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
 import { availableModelEfforts, openCodeAnonymous } from '../core/local-agents.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { openCodeAccess, openCodeModelDetail, suggestedHandoffTarget, useZenGrantExpiry } from './route-models.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
+import { useMergedLocalStatuses, useNativeContinuation } from './opencode-login-client.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
@@ -2066,7 +2068,10 @@ export function LocalAgentSessionInner({
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
-  const [agentStatuses, setAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
+  const [rawAgentStatuses, setRawAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
+  const savedOpenCodeEnabled = rawAgentStatuses.find(s => s.id === 'opencode')?.enabled;
+  const { agents: mergedStatuses, loginState, secure } = useMergedLocalStatuses(rawAgentStatuses, savedOpenCodeEnabled);
+  const agentStatuses = mergedStatuses ?? rawAgentStatuses;
   const [selectedModel, setSelectedModel] = React.useState('');
   const [paidResume, setPaidResume] = React.useState<{ runId: string; accountId: string; model: string; turn: number }>();
   const [selectedEffort, setSelectedEffort] = React.useState('');
@@ -2092,7 +2097,12 @@ export function LocalAgentSessionInner({
   const reviewOnlyWorktree = isOpenCodeEditWorktree(run?.worktree);
   const directOpenCode = openCode && !run?.worktree &&
     (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
-  const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode;
+  const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
+  const nativeAllowed = secure && !!run?.model && !!loginState.status?.models.includes(run.model);
+  const nativeBound = useNativeContinuation(nativeOpenCodeRun && nativeAllowed && run?.canResume && !live
+    ? loginState.status : undefined, runId, run?.turns);
+  const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode &&
+    (!nativeOpenCodeRun || (nativeBound && run?.phase === 'completed' && !!run.threadId && run.threadId === run.evidence?.threadId));
   const canViewWorktreeDiff = !reviewOnlyWorktree || run?.phase === 'completed';
 
   const sendReviewFollowUp = React.useCallback(async (promptText: string): Promise<{ ok: true } | { ok: false; error: string }> => {
@@ -2142,7 +2152,7 @@ export function LocalAgentSessionInner({
     const controller = new AbortController();
     void fetchLocalAgentStatuses({ refresh: false, signal: controller.signal }).then(res => {
       if (!controller.signal.aborted && res.ok) {
-        setAgentStatuses(res.agents);
+        setRawAgentStatuses(res.agents);
       }
     });
     return () => controller.abort();
@@ -2191,10 +2201,10 @@ export function LocalAgentSessionInner({
   });
 
   const handleSendFollowUp = async () => {
-    if (directOpenCode || isOpenCodeEditWorktree(run?.worktree)) return;
+    if (directOpenCode || (nativeOpenCodeRun && !nativeAllowed) || isOpenCodeEditWorktree(run?.worktree)) return;
     const text = draft.trim();
     if ((!text && !images.length) || sending || steering || readingImages) return;
-    if (!live && !run?.canResume) return;
+    if (!live && !effectiveCanResume) return;
     setResumeError(null);
     if (!live) pinnedRef.current = true;
     // Only the explicit paid option names the original account. The default
@@ -2202,7 +2212,7 @@ export function LocalAgentSessionInner({
     const paid = openCode && paidResume && paidResume.runId === run?.runId && paidResume.turn === (run.turns ?? 1) &&
       paidResume.accountId === run.accountId && paidResume.model === selectedModel &&
       currentAgentModels.some(m => m.id === selectedModel && isPaidZenModel(m));
-    const options = { ...overrideOptions(), ...(images.length ? { images } : {}),
+    const options = { ...(!nativeOpenCodeRun && overrideOptions()), ...(images.length ? { images } : {}),
       ...(paid && !live && { accountId: paidResume.accountId }) };
     if (paidResume) { setPaidResume(undefined); setSelectedModel(''); }
     const res = await sendDraft('send', () => live
@@ -2240,7 +2250,8 @@ export function LocalAgentSessionInner({
   };
 
   const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
-  const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
+  // Handoff cannot carry a native sign-in grant into another task.
+  const handoffTargetStatus = rawAgentStatuses.find(s => s.id === handoffTarget);
   const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
   useZenGrantExpiry(openCode ? currentAgentStatus : handoffOpen ? handoffOpenCode : undefined);
   const handoffKeys = handoffOpenCode && handoffModel ? namedOptions(handoffOpenCode, t('language') === 'zh', handoffModel) : [];
@@ -2307,19 +2318,19 @@ export function LocalAgentSessionInner({
     : undefined;
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
-  const currentAgentModels = currentAgentStatus?.models.filter(m => !openCode ||
-    ((!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
+  const currentAgentModels = nativeOpenCodeRun ? [] : currentAgentStatus?.models.filter(m => !openCode ||
+    (!nativeLoginModel(m) && (!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
       availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
   const activeModelId = selectedModel || run.model || '';
   const activeModelEntry = currentAgentModels.find(m => m.id === activeModelId);
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
-  const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || openCodeAccess(handoffOpenCode, m)) ?? [];
+  const readyHandoffAgents = rawAgentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
+  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || (!nativeLoginModel(m) && openCodeAccess(handoffOpenCode, m))) ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];
-  const showComposer = !directOpenCode && !reviewOnlyWorktree && (effectiveCanResume || live);
+  const showComposer = !directOpenCode && !reviewOnlyWorktree && (effectiveCanResume || (live && (!nativeOpenCodeRun || nativeAllowed)));
   const worktreeDiff = review.diffData;
 
   const inspector = run.worktree ? (
@@ -2849,6 +2860,7 @@ export function LocalAgentSessionInner({
                   ? t('localAgentsFooterKilled')
                   : t('localAgentsFooterFailed')}
             {directOpenCode && ' · ' + t('ocDirectEnd')}
+            {nativeOpenCodeRun && !reviewOnlyWorktree && !live && !effectiveCanResume && ' · ' + t('ocNativeNoResume')}
           </span>
           {run.threadId && (
             <span className="dtr-sv-status-detail" title={run.threadId}>

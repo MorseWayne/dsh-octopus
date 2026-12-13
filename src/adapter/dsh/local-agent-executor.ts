@@ -2,6 +2,7 @@ import { isAgyProviderFailureNotice } from '../../core/agy-provider-notice.ts';
 import type { AgyTimingPhase, DelegatedApprovalPolicy, LocalAgentContinuationMode, LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { OpenCodeExecutionTarget } from '../../core/opencode.ts';
+import type { LoginIntent } from '../engines/opencode/native-login.ts';
 import { AgentAdapterRegistry } from '../agents/registry.ts';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -47,7 +48,7 @@ export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 /** Single-use delivery at the user-message write boundary. Never serialize a body into a run. */
 export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
 
-export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget {
+export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, LoginIntent {
   runId?: string;
   ownerSessionId?: string;
   /** Last synchronous ownership check before writing an OpenCode prompt. */

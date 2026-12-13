@@ -50,6 +50,7 @@ export interface WorktreeConflictPreparation {
 }
 
 export interface LocalAgentPreviewRequest extends WorkspaceRequirements, TurnInputRequirements {
+  requireFreeOpenCode?: boolean;
   category?: string;
   agent?: string;
   accountId?: string;
@@ -135,6 +136,7 @@ export interface LocalAgentStartRequest extends LocalAgentPreviewRequest {
 }
 
 export interface LocalAgentPreviewSelection {
+  nativeLogin?: 'explicit' | 'automatic';
   workspaceOperations?: readonly WorkspaceRequirement[];
   agent: string;
   agentLabel: string;

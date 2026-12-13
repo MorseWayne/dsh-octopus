@@ -1,9 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
+import { statSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { LocalAgentRunEvidence, LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
-import type { LocalAgentsConfig } from '../../core/local-agents.ts';
+import type { LocalAgentModelEntry, LocalAgentsConfig } from '../../core/local-agents.ts';
+import { loginIntent, loginSignal } from '../engines/opencode/native-login.ts';
+import { nativeLoginModel } from '../../core/opencode-login.ts';
+import { resemblesNativeSecret } from '../../core/opencode-native-text.ts';
 import { allowedOpenCodeModel, OpenCodeFailure } from '../../core/opencode.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type { LocalAgentRunner } from './local-agent-tools.ts';
@@ -47,8 +51,11 @@ export function captureEdit(ctx: Context, coverage: ReviewedCoverage | undefined
   const binding = JSON.stringify(policy);
   const revoked = new AbortController();
   const signal = AbortSignal.any([lifetime, exec.signal, revoked.signal]);
+  let login: LocalAgentModelEntry | undefined;
+  let approved: string | undefined;
   const check = () => {
     try {
+      if (login) loginSignal(login);
       signal.throwIfAborted();
       checkParent(project);
       if (agent.session === session && ctx.agents.get(agent.id) === agent && session.id === agent.id &&
@@ -74,24 +81,37 @@ export function captureEdit(ctx: Context, coverage: ReviewedCoverage | undefined
     ctx.on('tools/change', refresh, { global: true }),
   ];
   const dispose = () => { for (const remove of off.splice(0)) remove(); revoked.abort(); };
-  const approve = async (model: string) => {
+  const approve = async (model: string, row?: LocalAgentModelEntry) => {
+    if (row && (row.id !== model || !nativeLoginModel(row) || resemblesNativeSecret(source.content))) throw denied();
+    login = row;
     check();
-    if (!allowedOpenCodeModel(model)) throw denied();
+    if (!login && !allowedOpenCodeModel(model)) throw denied();
     checkEditSource(source);
-    const reason = `Send ${project}/${path} at ${source.head} (${Buffer.byteLength(source.content)} bytes) and the task to anonymous ${model} via OpenCode Zen? Allow the host to replace only this file once in a private Git worktree for review. No merge or project write.`;
-    const outcome = await approval.request({ agent, toolName: definition.name, callId: exec.callId, signal, reason,
-      displayReason: { en: reason, 'zh-CN': `本轮通过 OpenCode Zen 免密向 ${model} 发送任务和 ${project}/${path}（${source.head}，${Buffer.byteLength(source.content)} 字节），并允许宿主仅在专用 Git 工作树替换此文件一次，留待审阅？不会合并或写回项目。` } });
+    const recipient = login ? `${model} via the current native OpenCode login (retained in OpenCode history)` : `anonymous ${model} via OpenCode Zen`;
+    const via = login ? 'OpenCode 当前原生登录（会写入 OpenCode 历史）' : 'OpenCode Zen 免密';
+    const reason = `Send ${project}/${path} at ${source.head} (${Buffer.byteLength(source.content)} bytes) and the task to ${recipient}? Allow the host to replace only this file once in a private Git worktree for review. No merge or project write.`;
+    const outcome = await approval.request({ agent, toolName: definition.name, callId: exec.callId,
+      signal: login ? AbortSignal.any([signal, loginSignal(login)]) : signal, reason,
+      displayReason: { en: reason, 'zh-CN': `本轮通过 ${via}向 ${model} 发送任务和 ${project}/${path}（${source.head}，${Buffer.byteLength(source.content)} 字节），并允许宿主仅在专用 Git 工作树替换此文件一次，留待审阅？不会合并或写回项目。` } });
     if (outcome !== 'allowed-once') throw denied();
     check();
     checkEditSource(source);
+    approved = model;
   };
-  return { agent, source, signal, check, approve, dispose };
+  const claim = (model: string) => {
+    check();
+    if (approved !== model) throw denied();
+    approved = undefined;
+    return login;
+  };
+  return { agent, source, signal, check, approve, claim, dispose };
 }
 
 export async function executeEdit(grant: ReturnType<typeof captureEdit>, tracker: LocalAgentRunTracker,
   runner: LocalAgentRunner, runId: string, model: string, command: string, prompt: string, timeoutMs: number,
   runSignal: AbortSignal): Promise<CompletedLocalTurn> {
   const { agent, source } = grant;
+  const login = grant.claim(model);
   const end = performance.now() + timeoutMs;
   const timer = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([runSignal, grant.signal, timer]);
@@ -115,11 +135,15 @@ export async function executeEdit(grant: ReturnType<typeof captureEdit>, tracker
   tracker.setPhase(runId, 'running', 'OpenCode · read-only single-file proposal');
   check();
   let submitted = false;
+  const identity = statSync(wt.path, { bigint: true });
+  const intent = login && loginIntent(login, false, { path: wt.path, dev: identity.dev, ino: identity.ino },
+    check, { proposal: source.path });
   const instructions = 'Read-only. Return only JSON {"path":"' + source.path + '","content":"complete replacement text"} in that order. ' +
     'No markdown fences, tools, commands, or patches. UTF-8, at most 16 KiB. The host alone reviews and applies proposals.';
   // Do not publish native thread handles or raw proposal events as worker
   // output. Only a verified replacement below can produce a completion.
   const result = await runner({
+    ...intent,
     agent: 'opencode', runId, ownerSessionId: agent.id, command, cliModel: model, turnIndex: 1,
     openCodeProposal: { path: source.path, sha256: source.sha256 },
     cwd: wt.path, inWorktree: false, allowWrite: false, requiresStrictReadOnly: true, signal, timeoutMs,
@@ -134,8 +158,10 @@ export async function executeEdit(grant: ReturnType<typeof captureEdit>, tracker
     },
   });
   check();
-  if (!submitted || !result.threadId || result.policyDenials || result.continuationMode !== 'new_thread' || result.resumedVia)
+  if (!submitted || result.policyDenials || result.resumedVia || result.changedFiles ||
+      (login ? result.threadId || result.continuationMode : !result.threadId || result.continuationMode !== 'new_thread'))
     throw denied();
+  if (login) evidence.openCodeGrant = { nativeLogin: true, skillSent: false, teamQueries: [] };
   const updated = applyEdit(source, runId, wt, result.response, check);
   evidence.changedFiles = [source.path];
   tracker.updateMeta(runId, { worktree: updated, evidence, ...(result.usage && { usage: result.usage }) });

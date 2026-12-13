@@ -447,6 +447,50 @@ nativeTest('a fresh catalog invalidates both the previous review and its offer',
   assert.equal(outbound().length, 0);
 });
 
+nativeTest('same-name AI Plan and Google key require an exact offer, including after loss and recovery of the key', async () => {
+  const plan = 'google-ai-plan';
+  const oauth = {...connection, id:'private-plan-login', method:'oauth'};
+  const planIntegration = {...integration, id:plan, methods:[{type:'oauth'}], connections:[oauth]};
+  const planProvider = {...provider, id:plan, integrationID:plan};
+  const planChat = {...chat, providerID:plan};
+  const both = [info, scope([planIntegration,integration]), scope([planProvider,provider]), scope([planChat,chat])];
+  const onlyPlan = [info, scope([planIntegration]), scope([planProvider]), scope([planChat])];
+  const mixed = [info, scope([planIntegration,{...integration,connections:[connection,oauth]}]), ...both.slice(2)];
+  for (const changed of [onlyPlan, mixed]) {
+    mock = fixture();
+    const handler = route();
+    mock.state.bodies = [...both, ...changed, ...changed, ...both, ...both, success];
+    const readOffers = async () => {
+      const data = await (await handler.fetch(post())).json();
+      assert.doesNotMatch(JSON.stringify(data), /private|credential|settings|ticket/);
+      const rows = data.sources.flatMap((s:any) => s.models);
+      assert.ok(rows.some((m:any) => m.ref === plan + '/' + chat.id && !m.textOffer));
+      return rows.filter((m:any) => m.textOffer);
+    };
+    const offers = await readOffers();
+    assert.deepEqual(offers.map((m:any) => m.ref), [ref]);
+    const review = {action:'prepareText', model:ref, prompt, offer:offers[0].textOffer, review:true};
+    const {ticket} = await (await handler.fetch(post(review))).json();
+    const send = {action:'sendText', model:ref, prompt, ticket, confirmSend:true, allowRetries:true, acceptMultipleCharges:true};
+    for (const body of [review, send])
+      assert.equal((await handler.fetch(post({...body,model:plan+'/'+chat.id}))).status,400);
+    assert.equal(mock.state.connects,4);
+    const denied = await handler.fetch(post(send));
+    assert.equal(denied.status,409);
+    assert.deepEqual(await denied.json(),{error:'text_unavailable'});
+    assert.deepEqual(await readOffers(),[]);
+    const [restored] = await readOffers();
+    assert.notEqual(restored.textOffer,review.offer);
+    assert.equal((await handler.fetch(post(review))).status,409);
+    assert.equal((await handler.fetch(post(send))).status,409);
+    assert.deepEqual(outbound(),[]);
+    const fresh = await (await handler.fetch(post({...review,offer:restored.textOffer}))).json();
+    assert.equal((await handler.fetch(post({...send,ticket:fresh.ticket}))).status,200);
+    assert.equal(outbound().length,1);
+    assert.deepEqual(JSON.parse(outbound()[0]!.split('\r\n\r\n')[1]!),{model:{providerID:'google',id:chat.id},prompt});
+  }
+});
+
 nativeTest('custom, missing, disabled, needs_auth, OAuth, environment, plugin and override rows never authorize sending', async () => {
   const mutations: [number, unknown][] = [
     [1,scope([])], [1,scope([{...integration, connections:[]}])],

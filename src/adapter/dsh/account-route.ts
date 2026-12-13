@@ -1,4 +1,4 @@
-function sameOrigin(request: Request, url: URL) {
+export function sameOrigin(request: Request, url: URL) {
   const site = request.headers.get('sec-fetch-site');
   const origin = request.headers.get('origin');
   if ((site !== null && site !== 'same-origin') || !origin || !/^https?:\/\//.test(origin)) return false;

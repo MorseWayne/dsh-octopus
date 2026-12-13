@@ -17,6 +17,7 @@ import { TeamTaskId } from '@deepseek-ai/dsh-agent-team';
 import { legacyScenarioTarget, resolveActiveRegistry } from '../../core/active-registry.ts';
 import { DEFAULT_LOCAL_AGENT_PRIORITY } from '../../core/local-agents.ts';
 import { openCodePairMatches } from '../../core/opencode.ts';
+import { loginModel } from '../../core/opencode-login.ts';
 import { isCandidateEffort, type RoutingConfig, type Target } from '../../core/routing-policy.ts';
 import { buildCategoryPrompt, standaloneBrief, validateDelegateArgs, type DelegateArgs } from '../../core/delegation.ts';
 import { acceptedReceipt, DispatchReceiptError, PreparationRefused, receiptError } from '../../core/dispatch-receipt.ts';
@@ -34,7 +35,7 @@ type ManagedEntry = typeof SMART_TOOL | typeof REVIEWED_TOOL | 'octopus_delegate
 export const SMART_HINT = 'Delegate by scenario, primary then fallback. Omit unused options instead of filling in empty strings or objects.';
 type Explicit = Extract<Target, {mode:'explicit'}>;
 interface Access {
-  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal, owner: Agent): Promise<{ok:true;selection:LocalAgentPreviewSelection} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
+  previewLocal?(req: LocalAgentPreviewRequest, signal: AbortSignal, owner: Agent): Promise<{ok:true;selection:LocalAgentPreviewSelection;loginCurrent?:()=>boolean} | {ok:false;error:string;reason?:'effort-profile'|'unavailable'}>;
   config(): RoutingConfig; root(agent: Agent): boolean; teamLead(agent: Agent): boolean;
   teamTool(agent: Agent): ToolDefinition | undefined;
   checkTeamTask(agent: Agent, taskId: string, expectedRevision?: number): number;
@@ -824,7 +825,7 @@ export class ReviewedDispatcher {
          requireTaskReport:{type:'boolean',description:'Require a run- and turn-bound local report for a specified deliverable. A submitted report is not acceptance.'},
         constraints:{type:'object',additionalProperties:false,properties:{
           ...operationParameters, requiresImage:{type:'boolean'}, requiresResume:{type:'boolean'}, requiresWorktree:{type:'boolean'},
-          requiresStrictReadOnly:{type:'boolean'}, requiresMcpBridge:{type:'boolean'}}},
+          requiresStrictReadOnly:{type:'boolean'}, requiresMcpBridge:{type:'boolean'}, requireFreeOpenCode:{type:'boolean'}}},
         focus:{type:'string',enum:[...focuses],description:'Optional task focus.'}, image:{type:'boolean'}, minContextTokens:{type:'integer',description:'Required context tokens, from 0 to 10,000,000.'},
         readPaths:{type:'array',items:{type:'string'},description:'Optional extra read-only file or directory paths outside the workspace (e.g. reference rubrics or temp artifacts) for local agents to inspect. Never grants write access and always blocks sensitive paths.'},
         imagePaths:{type:'array',items:{type:'string'},description:'Optional local PNG/JPEG/WebP/GIF file paths to attach directly as multimodal images for this task (up to 5 images).'},
@@ -929,7 +930,7 @@ export class ReviewedDispatcher {
     const oneTime = requested ?? (typeof modelId === 'string' || effort !== undefined
       ? {provider:undefined, model:typeof modelId === 'string' ? modelId : undefined, reasoningEffort:effort}
       : undefined);
-    const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'>;
+    const constraints = (rawConstraints ?? {}) as WorkspaceRequirements & Pick<LocalAgentPreviewRequest,'requiresResume'|'requiresImage'|'requiresWorktree'|'requiresMcpBridge'|'requiresStrictReadOnly'|'requireFreeOpenCode'>;
     setStage('Validating scenario attributes');
     const scenario = scenarioSchema.parse({workload,depth,focus,image:constraints.requiresImage || image || !!inputs.requiresImageAttachment,minContextTokens});
     const args = fields as unknown as DelegateArgs;
@@ -974,7 +975,9 @@ export class ReviewedDispatcher {
     const open = !oneTime?.model && !agentId && !accountId && !rule?.primary && !rule?.fallback
       && saved?.mode !== 'explicit' && !(saved?.mode === 'inherit' && cat.bindingSource === 'category');
     const allowOpenLocal = open && !team && !taskId && toolName === SMART_TOOL;
-    const localTool = allowOpenLocal || rule?.primary?.channel === 'local' || rule?.fallback?.channel === 'local'
+    const namedLogin = toolName === SMART_TOOL && !team && !taskId && agentId === 'opencode' && !accountId &&
+      loginModel(modelId) && ![rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === agentId && e.model === modelId);
+    const localTool = allowOpenLocal || namedLogin || rule?.primary?.channel === 'local' || rule?.fallback?.channel === 'local'
       ? liveTool('local_agent_delegate') : undefined;
     const selectedParent = agent.model?.current()?.provider ?? parent.provider;
     if (!selectedParent) throw new PreparationRefused('Parent model is unknown');
@@ -1053,7 +1056,9 @@ export class ReviewedDispatcher {
         if (!options.some(o => o.channel === 'dsh' && o.provider === route.provider && o.model === route.model)) options.push(route);
       }
     };
-    if (oneTime?.provider && oneTime.model) {
+    if (namedLogin) {
+      options.push({ channel: 'local', agent: 'opencode', model: modelId });
+    } else if (oneTime?.provider && oneTime.model) {
       options.push({channel:'dsh', provider:oneTime.provider, model:oneTime.model});
     } else {
       if (rule?.primary) options.push(rule.primary);
@@ -1148,6 +1153,9 @@ export class ReviewedDispatcher {
         const choice = preview.selection;
         if (candidate.agent && (choice.agent !== candidate.agent || choice.model !== candidate.model)) continue;
         if (choice.agent === 'opencode') {
+          if ((namedLogin && !choice.nativeLogin) || (choice.nativeLogin &&
+              (choice.writeBoundary !== 'read-only' || choice.cliModel !== choice.model || constraints.requireFreeOpenCode)))
+            throw new PreparationRefused('OpenCode login choice changed during preflight.');
           if (choice.accountId !== pinnedAccount || (open && choice.accountId !== undefined))
             throw new PreparationRefused('OpenCode binding changed during preflight.');
           // The child receives a complete tuple even when the caller supplied
@@ -1161,9 +1169,14 @@ export class ReviewedDispatcher {
           ...(readPaths?.length && {read_paths:readPaths}),
           ...(imagePaths?.length && {image_paths:imagePaths}),
           ...(pinnedAccount && {accountId:pinnedAccount}),...(choice.effort && {effort:choice.effort}),constraints:{...constraints,requiresImage:scenario.image,
-            ...(open && choice.agent === 'opencode' && {requireFreeOpenCode:true})},
+            ...(open && choice.agent === 'opencode' && (choice.nativeLogin
+              ? { requireAutomaticNativeOpenCode: true } : { requireFreeOpenCode: true }))},
           depth:scenario.depth,workload:scenario.workload,run_in_background:true});
-        const checkLocal = () => check(null,'local');
+        const { loginCurrent } = preview;
+        const checkLocal = () => {
+          check(null,'local');
+          if (choice.nativeLogin && !loginCurrent?.()) throw new DispatchChanged('target_binding_changed');
+        };
         checkLocal();
         return this.submitDelegation(agent,exec,signal,step,initialRoot,toolName,localTool,'local_agent_delegate',body,cat.id,
           undefined,checkLocal,{...choice.explanation,...(open && {priority:channelPriority}),excluded:[...excluded,...choice.explanation.excluded]});

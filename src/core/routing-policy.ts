@@ -3,6 +3,7 @@ import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuil
 import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
 import { isOpenCodeModelRef } from './opencode.ts';
+import { loginModel } from './opencode-login.ts';
 import { fingerprintNormalized } from './routing-fingerprint.ts';
 import type { ReviewedPolicy } from './reviewed-routing.ts';
 export * from './scenario-routing.ts';
@@ -179,7 +180,8 @@ function parseEndpoint(input: unknown, path: string): RouteEndpoint {
   const agent = exactId(row.agent, 64, path);
   let model: string;
   if (agent === 'opencode') {
-    if (!isOpenCodeModelRef(row.model)) fail(modelPath, 'expected an exact OpenCode model identifier');
+    if (!isOpenCodeModelRef(row.model) && !(row.accountId === undefined && loginModel(row.model)))
+      fail(modelPath, 'expected an exact OpenCode model identifier');
     model = row.model;
   } else model = exactId(row.model, 128, modelPath);
   return { channel: 'local', agent, model,

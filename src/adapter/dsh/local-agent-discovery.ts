@@ -3,7 +3,7 @@ import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
+  projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel, hasAutomaticLogin,
   type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -45,7 +45,8 @@ export class LocalAgentDiscovery {
   }
 
   // Cache catalog evidence only. Confinement and host bindings can change within its TTL.
-  private currentStatus(status: LocalAgentStatus, config: LocalAgentsConfig) {
+  private currentStatus(status: LocalAgentStatus, config: LocalAgentsConfig, includeLogin = false) {
+    if (includeLogin && status.id === 'opencode') status = this.adapterRegistry.get(status.id).nativeLogin?.project(status) ?? status;
     const projected = projectProbeStatus(this.adapterRegistry.manifest(status.id)!, status);
     return isBuiltinLocalAgentId(status.id)
       ? { ...projected, autoParticipate: automaticParticipation(status.id, config) }
@@ -82,10 +83,13 @@ export class LocalAgentDiscovery {
 
   /** An account-only catalog cannot suppress a local-first retry of other executors. */
   automaticReady(config: LocalAgentsConfig, id: string): boolean {
-    if (this.cacheKey !== this.key(config) || !this.isReady(id) ||
-        !participatesInRoute(id, this.adapterRegistry.manifest(id), {}, config)) return false;
-    if (id !== 'opencode') return true;
-    return hasAutomaticOpenCodeModel(this.currentStatus(this.cached.get(id)!.status, config));
+    if (this.cacheKey !== this.key(config)) return false;
+    if (id !== 'opencode') return !!this.isReady(id) && participatesInRoute(id, this.adapterRegistry.manifest(id), {}, config);
+    const entry = this.cached.get(id);
+    if (!entry || entry.checkedAt + this.ttlMs <= Date.now()) return false;
+    const status = this.currentStatus(entry.status, config, true);
+    return status.available && (hasAutomaticLogin(status) ||
+      (automaticParticipation(id, config) && hasAutomaticOpenCodeModel(status)));
   }
 
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
@@ -131,6 +135,7 @@ export class LocalAgentDiscovery {
     boundAgent?: LocalAgentId;
     /** Legacy automatic-probe selector. New callers pass route. */
     includeOpenCode?: boolean;
+    includeNativeLogin?: boolean;
   }): Promise<LocalAgentStatus[]> {
     const signal = options?.signal;
     signal?.throwIfAborted();
@@ -149,7 +154,8 @@ export class LocalAgentDiscovery {
     }
     const ids = this.adapterRegistry.ids().filter(id => options?.boundAgent ? id === options.boundAgent
       : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
-        id === 'opencode' && options?.includeOpenCode === false ? undefined : config));
+        id === 'opencode' && options?.includeOpenCode === false ? undefined : config,
+        options?.includeNativeLogin && this.adapterRegistry.get(id).nativeLogin?.automatic()));
     const automatic = target === 'auto' && !route?.rule?.primary && !route?.rule?.fallback;
     const retry = target && !ids.some(id => automatic ? this.automaticReady(config, id)
       : (target === 'auto' || target === id) && this.isReady(id));
@@ -172,7 +178,7 @@ export class LocalAgentDiscovery {
     })).then(statuses => {
       if (route && (generation.aborted || key !== this.key(config)))
         throw new PreparationRefused('Local discovery changed during route preparation. Retry with the current configuration.');
-      return statuses.map(status => this.currentStatus(status, config));
+      return statuses.map(status => this.currentStatus(status, config, options?.includeNativeLogin === true));
     });
     if (!signal) return run;
     let abort!: () => void;

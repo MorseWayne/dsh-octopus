@@ -5,8 +5,10 @@ import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
 import { automaticParticipation, effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
   localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
 import { zenGrantExpiresAt } from '../core/opencode.ts';
 import { localModelOptions, openCodeAccess, openCodeIssue, openCodeModelDetail, openCodeWriteHint, useZenGrantExpiry } from './route-models.ts';
+import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
@@ -66,12 +68,14 @@ type Props = {
   draftDirtySections?: readonly string[] | undefined;
 };
 function useAdapters(config: RoutingConfig) {
-  const store = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(config.localAgents)));
+  const localCfg = effectiveLocalAgentsConfig(config.localAgents);
+  const store = localStatusView(localDiscoveryKey(localCfg));
   const state = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   React.useEffect(() => {
     void store.load(false);
   }, [store]);
-  return state;
+  const { agents } = useMergedLocalStatuses(state.agents, localCfg.agents.opencode?.enabled === true);
+  return { ...state, agents };
 }
 
 export function OctopusIcon() {
@@ -250,6 +254,7 @@ export function TaskForm({
     agents.filter(s => s.enabled && (!agent || s.id === agent)), t), [agent, agents, t, nextGrantExpiry]);
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
   const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
+  const isNativeModel = !!ocModel && nativeLoginModel(ocModel);
   const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
   const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
@@ -275,14 +280,14 @@ export function TaskForm({
     (!model || active.model === model) ? active : undefined;
   const showOpenCode = agent === 'opencode' || (!agent && !!ocRule);
   const hintedModel = ocModel ?? ocStatus?.models.find(m => m.id === ocRule?.model);
-  const namedOpenCode = !!pin || !!ocRule?.accountId;
+  const namedOpenCode = !isNativeModel && (!!pin || !!ocRule?.accountId);
   const modeHint = (choice: LocalAgentWritePolicy) => showOpenCode && !modelIssue
     ? openCodeWriteHint(policy, choice, t, ocStatus, hintedModel, namedOpenCode) : undefined;
   const savedPins = candidates.flatMap(endpoint => endpoint.accountId
     ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
-  const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !savedPins.length;
+  const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !isNativeModel && !savedPins.length;
   const defaultAccount = staleBinding ? t('routeStaleBinding') : savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
-    : needsKey ? t('routeNeedsAccount') : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
+    : needsKey ? t('routeNeedsAccount') : isNativeModel ? t('routeNativeDefault') : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
   const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -295,14 +300,15 @@ export function TaskForm({
     for (const key of ['agent', 'accountId', 'model', 'effort', 'category', 'workload'] as const)
       if (value(key)) args[key] = value(key);
     if (pin) {
-      if (unavailable || args.agent !== pin.agent) { setError(chooseAgain); return; }
+      if (unavailable || args.agent !== pin.agent || isNativeModel) { setError(chooseAgain); return; }
       args.accountId = pin.id;
     }
+    if (isNativeModel) delete args.effort;
     const depth = value('depth');
     if (depth === 'complex' || depth === 'routine') args.depth = depth;
     // Only an explicit selection overrides the saved policy. A disabled selector
     // has no FormData entry; the controlled value also covers that case.
-    const selectedMode = fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
+    const selectedMode = isNativeModel || fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
     if (isLocalAgentWritePolicy(selectedMode)) args.writeMode = selectedMode;
     const approval = value('approvalPolicy');
     if (args.agent === 'agy' && (approval === 'auto' || approval === 'review' || approval === 'file-only')) args.approvalPolicy = approval;
@@ -385,6 +391,11 @@ export function TaskForm({
                 const endpoint = JSON.parse(value) as {agent:string; model:string};
                 setAgent(endpoint.agent);
                 setModel(endpoint.model);
+                const chosen = endpoint.agent === 'opencode' ? ocStatus?.models.find(m => m.id === endpoint.model) : undefined;
+                if (chosen && nativeLoginModel(chosen)) {
+                  if (pin?.agent === 'opencode') setPin(undefined);
+                  setMode('read-only');
+                }
               } else setModel('');
               clearFeedback();
             }}/>
@@ -419,13 +430,14 @@ export function TaskForm({
       </label>}
       <label>
         {t('localAgentsFactMode')}
-        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict}
+        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict || isNativeModel}
           searchable={false} value={mode}
           onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
           options={[
             { value: '', label: strict ? t('octopusStrict') : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
             ...(['worktree', 'read-only', 'workspace-write'] as const).map(w => ({
-              value:w, label:executionLabel(w,t), detail:modeHint(w), disabled:w === 'workspace-write' && policy.writePolicy !== w,
+              value:w, label:executionLabel(w,t), detail:modeHint(w),
+              disabled: (w === 'workspace-write' && policy.writePolicy !== w) || (isNativeModel && w !== 'read-only'),
             })),
           ]}/>
         {showOpenCode && !modelIssue && <small>
@@ -534,7 +546,8 @@ export function TaskForm({
               {t('octopusStrict')}
             </label>
             <label>
-              <input type="checkbox" name="resume" />
+              <input key={`resume:${resetEpoch}:${isNativeModel ? 'no' : 'yes'}`} type="checkbox" name="resume"
+                disabled={busy || (isNativeModel && !ocStatus?.declared?.loadSession)} />
               {t('octopusResume')}
             </label>
           </>
@@ -544,7 +557,9 @@ export function TaskForm({
             {pins}
             <label>
               {t('octopusEffort')}
-              <input name="effort" placeholder={t('octopusAuto')} />
+              {isNativeModel
+                ? <input key={`effort-native:${resetEpoch}`} disabled value="" placeholder={t('routeDefaultEffort')} />
+                : <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />}
             </label>
             {agent === 'agy' && <label>
               {t('octopusApproval')}

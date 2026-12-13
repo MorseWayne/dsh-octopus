@@ -1456,7 +1456,7 @@ test('provider view is one-shot, handles stale responses, empty results and retr
   const calls: RequestInit[] = [];
   const pending = Promise.withResolvers<Response>();
   const aborted = Promise.withResolvers<Response>();
-  const answer = () => Response.json({ partial:false, sources:[
+  const answer = () => Response.json({ partial:false, textEnabled:true, sources:[
     {integration:'google', providers:['google'], oauth:1, keys:2, env:1, settings:'private', models:[
       {ref:'google/alpha',enabled:true,text:true,image:true,tools:true,reasoning:true,token:'private'}]},
     {integration:'google-ai-plan',providers:['google-ai-plan'],oauth:0,keys:0,env:0,models:[
@@ -1502,7 +1502,9 @@ test('provider view is one-shot, handles stale responses, empty results and retr
   const result=render();
   assert.deepEqual(result.controls.map(c=>c.tag),['button', 'input']);
   assert.equal(result.controls[1]?.props.type, 'search');
+  assert.equal(result.controls.some(c=>c.props.type==='checkbox'),false,'Mixed environment credentials cannot be authorized');
   assert.match(result.html,/Connected.*OAuth × 1.*API Key × 2.*Environment × 1/);
+  assert.match(result.html,/No one-time text.*Mixed connections.*authorize another read/);
   assert.match(result.html,/google\/alpha.*Image input.*Tools.*Discovered.*google-ai-plan\/alpha.*Disabled/);
   assert.doesNotMatch(result.html,/private|Save|Add account|type="password"/);
   assert.match(render(true).html,/已连接.*已发现/);
@@ -1725,6 +1727,63 @@ test('manual native text reviews exact input, requires both consents, clears on 
   assert.equal(calls.filter(c=>c.action==='sendText').length,7);
 });
 
+test('Google AI Plan stays view-only through search and draft recovery alongside the same API key model', async t => {
+  const location = new URL('https://settings.test/');
+  const model = 'google/gemini-4-neon', prompt = '  original text\n';
+  const row = {ref:model,enabled:true,text:true,image:false,tools:true,reasoning:true};
+  const first = '1'.repeat(48), next = '2'.repeat(48);
+  const plan = {integration:'google-ai-plan',providers:['google-ai-plan'],keys:0,oauth:1,env:0,
+    models:[{...row,ref:'google-ai-plan/gemini-4-neon',textOffer:next}]}; // forged offer
+  const key = (textOffer:string, oauth=0) => ({integration:'google',providers:['google'],keys:1,oauth,env:0,
+    models:[{...row,textOffer},{...row,ref:'google/gemini-unverified'}]});
+  const catalogs = [[plan,key(first)], [plan], [key(next,1),plan], [key(next),plan]];
+  const calls:unknown[] = [];
+  const h = await loadStatefulUiBundle("export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';", {
+    AbortSignal, location, document:{baseURI:location.href},
+    fetch:async (_url:URL, init:RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      calls.push(body);
+      if (body.action === 'readProviders') return Response.json({partial:false,textEnabled:true,sources:catalogs.shift()});
+      return body.offer === first ? Response.json({error:'review_required'},{status:409})
+        : Response.json({model,ticket:'a'.repeat(48),expiresAt:Date.now()+60_000});
+    },
+  });
+  t.after(h.resetHooks);
+  const render = (zh=false) => h.render(h.exports.OpenCodeProviders,{zh,disabled:false});
+  const button = (label:string) => render().controls.find(c=>c.tag==='button' && c.text===label)!.props;
+  const search = (value:string) => render().controls.find(c=>c.props.type==='search')!.props.onChange({currentTarget:{value}});
+  const textarea = () => render().controls.find(c=>c.tag==='textarea')!.props;
+  await button('Allow one read').onClick();
+  assert.match(render(true).html,/google-ai-plan.*OAuth × 1.*不支持单次文本.*Ultra.*套餐额度/);
+  assert.match(render().html,/API Key × 1.*One-time text 1.*current Google API key.*gemini-unverified.*View only/);
+  search('Ultra');
+  assert.match(render().html,/No one-time text.*Google AI Plan.*google-ai-plan\/gemini-4-neon/);
+  assert.doesNotMatch(render().html,/google\/gemini|<button[^>]+One-time text/);
+  search('gemini-unverified');
+  assert.match(render(true).html,/当前搜索结果仅可查看/);
+  assert.match(render().html,/Clear the search/);
+  assert.doesNotMatch(render().html,/Check the built-in Google API key|<button[^>]+One-time text/);
+  search('gemini-4-neon');
+  assert.match(render().html,/Matching models · 2/);
+  assert.deepEqual(render().controls.filter(c=>c.text==='One-time text').map(c=>c.props['aria-label']),['One-time text · '+model]);
+  button('One-time text').onClick();
+  textarea().onChange({currentTarget:{value:prompt}});
+  await button('Review text').onClick();
+  for (let i=0; i<3; i++) {
+    assert.match(render(true).html,/原文已保留.*Google API Key.*AI Plan/);
+    assert.equal(textarea().readOnly,true);
+    assert.equal(textarea().value,prompt);
+    await button('Authorize a fresh read').onClick();
+  }
+  assert.equal(textarea().readOnly,false);
+  assert.equal(textarea().value,prompt);
+  await button('Review text').onClick();
+  const read = {action:'readProviders',authorize:true};
+  const review = (offer:string) => ({action:'prepareText',model,prompt,offer,review:true});
+  assert.deepEqual(calls,[read,review(first),read,read,read,review(next)]);
+  assert.equal(button('Confirm and send this task').disabled,true);
+});
+
 test('saved-off native text stays read-only and an expired review cannot send', async t => {
   const location = new URL('https://settings.test/');
   const model = 'deepseek/deepseek-flash';
@@ -1844,4 +1903,378 @@ test('failed or cancelled review keeps the draft and requires a new offer for th
   button('Close and clear').onClick();
   assert.doesNotMatch(render().html,/保留原文和换行|gpt-oss-120b/);
   assert.equal(calls.length,10);
+});
+
+test('opencode-login-client enforces origin checks, sanitizes responses, prevents races, clears stale selections on failure, and protects existing routes', async t => {
+  const location = { origin: 'https://settings.test' };
+  const document = { baseURI: 'https://settings.test/' };
+  const calls: Array<{ url: string; body: Record<string, unknown>; signal?: AbortSignal | null }> = [];
+  const pending = Promise.withResolvers<Response>();
+  let mode: 'ok' | 'pending' | 'forged' | 'fail' = 'ok';
+  const h = await loadStatefulUiBundle(`
+    export {
+      createNativeLoginStore,
+      mergeOpenCodeLoginStatus,
+      postNativeLogin,
+      publicNativeLoginStatus,
+    } from './src/ui/opencode-login-client.ts';
+    export { AccountRequestError } from './src/ui/account-client.ts';
+  `, {
+    AbortSignal,
+    location,
+    document,
+    fetch: async (url: URL, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      calls.push({ url: url.href, body, signal: init.signal ?? null });
+      if (mode === 'pending') return pending.promise;
+      if (mode === 'fail') return Response.json({ error: 'private-detail' }, { status: 502 });
+      if (mode === 'forged') {
+        return Response.json({
+          enabled: true,
+          providers: ['google'],
+          models: ['evil/spoofed-model'],
+          secret: 'should-drop',
+        });
+      }
+      if (body.action === 'revoke') return Response.json({ enabled: false, providers: [], models: [] });
+      return Response.json({
+        enabled: true,
+        providers: ['google-ai-plan', 'anthropic'],
+        ...(body.automaticProvider ? { automaticProvider: body.automaticProvider } : {}),
+        models: ['google-ai-plan/gemini-4-neon', 'anthropic/claude-sonnet'],
+        secret: 'private-token',
+      });
+    },
+  });
+  t.after(h.resetHooks);
+  const { createNativeLoginStore, mergeOpenCodeLoginStatus, postNativeLogin, publicNativeLoginStatus } = h.exports;
+
+  // Client boundary sanitization
+  assert.deepEqual(
+    structuredClone(publicNativeLoginStatus({ enabled: true, providers: ['google'], automaticProvider: 'google', models: ['google/a'], secret: 'x' })),
+    { enabled: true, providers: ['google'], automaticProvider: 'google', models: ['google/a'] },
+  );
+  assert.throws(() => publicNativeLoginStatus({ enabled: true, providers: ['opencode'], models: ['opencode/a'] }));
+  assert.throws(() => publicNativeLoginStatus({ enabled: true, providers: ['google'], automaticProvider: 'other', models: [] }));
+  assert.throws(() => publicNativeLoginStatus({ enabled: true, providers: ['google'], models: ['other/a'] }));
+  assert.throws(() => publicNativeLoginStatus({ enabled: false, providers: ['google'], models: [] }));
+
+  // Outgoing request validation & insecure origin rejection
+  const signal = new AbortController().signal;
+  await assert.rejects(postNativeLogin({ action: 'enable', providers: ['opencode'], acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: true }, signal));
+  await assert.rejects(postNativeLogin({ action: 'enable', providers: ['google'], acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: false }, signal));
+  await assert.rejects(postNativeLogin({ action: 'enable', providers: ['google'], automaticProvider: 'anthropic', acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: true }, signal));
+  location.origin = 'http://192.168.1.50:8080';
+  await assert.rejects(postNativeLogin({ action: 'status' }, signal), { status: 403 });
+  assert.equal(calls.length, 0);
+  location.origin = 'https://settings.test';
+
+  // Race protection & clearing stale state on failure
+  const store = createNativeLoginStore(postNativeLogin);
+  mode = 'pending';
+  const staleStatus = store.ensureStatus();
+  assert.equal(calls.length, 1);
+  mode = 'ok';
+  const enabledOk = await store.enable({
+    action: 'enable',
+    providers: ['google-ai-plan', 'anthropic'],
+    acceptNativeHistory: true,
+    acceptNativeConfig: true,
+    acceptChargesAndRetries: true,
+    automaticProvider: 'anthropic',
+  });
+  assert.equal(enabledOk, true);
+  assert.equal(calls[0]!.signal?.aborted, true);
+  pending.resolve(Response.json({ enabled: false, providers: [], models: [] }));
+  await staleStatus;
+  assert.equal(store.snapshot().status?.enabled, true);
+  assert.equal(store.snapshot().status?.automaticProvider, 'anthropic');
+
+  mode = 'fail';
+  const refreshed = await store.refresh();
+  assert.equal(refreshed, false);
+  assert.equal(store.snapshot().status, undefined);
+  assert.equal(store.snapshot().error, 'failed');
+
+  mode = 'forged';
+  await assert.rejects(postNativeLogin({ action: 'status' }, signal), { status: 502 });
+
+  // Merge guards: trusted & ready v2.5.1 only, never overwrite existing legacy/zen models
+  const baseOpenCode = {
+    id: 'opencode',
+    label: 'OpenCode',
+    enabled: true,
+    available: true,
+    version: '2.5.1',
+    probedAt: 1,
+    models: [
+      { id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [], openCode: { anonymous: true, price: 'free' } },
+      { id: 'google-ai-plan/gemini-4-neon', label: 'Legacy local', efforts: [], openCode: { origin: 'local', anonymous: false, price: 'unknown' } },
+    ],
+  };
+  const merged = mergeOpenCodeLoginStatus([baseOpenCode], {
+    enabled: true,
+    providers: ['google-ai-plan', 'anthropic'],
+    automaticProvider: 'anthropic',
+    models: ['google-ai-plan/gemini-4-neon', 'anthropic/claude-sonnet'],
+  }, { savedEnabled: true, baseURI: document.baseURI, origin: location.origin })!;
+  assert.equal(merged[0]!.models.length, 3);
+  assert.equal(merged[0]!.models[1]!.openCode.origin, 'local');
+  assert.deepEqual(structuredClone(merged[0]!.models[2]), {
+    id: 'anthropic/claude-sonnet',
+    label: 'anthropic/claude-sonnet',
+    efforts: [],
+    imageInput: false,
+    isDefault: false,
+    openCode: { origin: 'native', anonymous: false, price: 'unknown', automatic: true },
+  });
+  assert.equal(
+    mergeOpenCodeLoginStatus([{ ...baseOpenCode, code: 'opencode_handshake' }], {
+      enabled: true, providers: ['anthropic'], models: ['anthropic/claude-sonnet'],
+    }, { savedEnabled: true, baseURI: document.baseURI, origin: location.origin })![0]!.models.length,
+    2,
+  );
+  assert.equal(
+    mergeOpenCodeLoginStatus([baseOpenCode], {
+      enabled: true, providers: ['anthropic'], models: ['anthropic/claude-sonnet'],
+    }, { savedEnabled: true, baseURI: 'http://192.168.1.2/', origin: 'http://192.168.1.2' })![0]!.models.length,
+    2,
+  );
+});
+
+test('OpenCodeProviders Orca native-login UI covers OAuth/Key vs env exclusion, defaults, 3 consents, refresh/revoke, and failure clearing', async t => {
+  const location = new URL('https://settings.test/');
+  const loginCalls: Array<Record<string, unknown>> = [];
+  let nextLoginMode: 'ok' | 'empty' | 'fail' = 'ok';
+  const h = await loadStatefulUiBundle(`
+    export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';
+    export { resetNativeLoginStoreForTests } from './src/ui/opencode-login-client.ts';
+  `, {
+    AbortSignal,
+    location,
+    document: { baseURI: location.href },
+    fetch: async (url: URL, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      if (url.pathname === '/api/octopus/opencode/providers') {
+        return Response.json({
+          partial: false,
+          textEnabled: true,
+          sources: [
+            {
+              integration: 'google-ai-plan', providers: ['google-ai-plan'], oauth: 1, keys: 0, env: 0,
+              models: [{ ref: 'google-ai-plan/gemini-4-neon', enabled: true, text: true, image: false, tools: true, reasoning: true }],
+            },
+            {
+              integration: 'google', providers: ['google'], oauth: 0, keys: 1, env: 0,
+              models: [{ ref: 'google/gemini-4-neon', enabled: true, text: true, image: false, tools: true, reasoning: true, textOffer: 'a'.repeat(48) }],
+            },
+            {
+              integration: 'envonly', providers: ['envonly'], oauth: 0, keys: 0, env: 2,
+              models: [{ ref: 'envonly/m1', enabled: true, text: true, image: false, tools: false, reasoning: false }],
+            },
+            {
+              integration: 'disconnected', providers: ['disconnected'], oauth: 0, keys: 0, env: 0,
+              models: [{ ref: 'disconnected/m1', enabled: true, text: true, image: false, tools: false, reasoning: false }],
+            },
+            {
+              integration: 'opencode', providers: ['opencode'], oauth: 0, keys: 1, env: 0,
+              models: [{ ref: 'opencode/big-pickle', enabled: true, text: true, image: false, tools: false, reasoning: false }],
+            },
+          ],
+        });
+      }
+      assert.equal(url.pathname, '/api/octopus/opencode/native-login');
+      loginCalls.push(body);
+      if (nextLoginMode === 'fail') return Response.json({ error: 'private-secret' }, { status: 500 });
+      if (body.action === 'status' || body.action === 'revoke') {
+        return Response.json({ enabled: false, providers: [], models: [] });
+      }
+      if (nextLoginMode === 'empty') {
+        return Response.json({
+          enabled: true,
+          providers: Array.isArray(body.providers) ? body.providers : ['google-ai-plan'],
+          models: [],
+        });
+      }
+      const providers = Array.isArray(body.providers) ? body.providers as string[] : ['google-ai-plan'];
+      return Response.json({
+        enabled: true,
+        providers,
+        ...(body.automaticProvider ? { automaticProvider: body.automaticProvider } : {}),
+        models: providers.map(p => `${p}/gemini-4-neon`),
+      });
+    },
+  });
+  t.after(() => {
+    h.exports.resetNativeLoginStoreForTests();
+    h.resetHooks();
+  });
+  h.exports.resetNativeLoginStoreForTests();
+  const render = (zh = false) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false, savedEnabled: true });
+  const button = (label: string) => render().controls.find(c => c.tag === 'button' && c.text === label)?.props;
+  const checkboxes = () => render().controls.filter(c => c.tag === 'input' && c.props.type === 'checkbox');
+
+  render();
+  await t.waitFor(() => assert.deepEqual(loginCalls, [{ action: 'status' }]));
+  assert.doesNotMatch(render().html, /google-ai-plan\/gemini-4-neon|envonly/);
+  await button('Allow one read')!.onClick();
+
+  // Only connected non-opencode providers with enabled text models get selection checkboxes
+  assert.equal(checkboxes().length, 2, 'Only google-ai-plan and google get provider checkboxes');
+  assert.ok(checkboxes().every(c => !c.props.checked));
+  assert.match(render(true).html, /仅环境变量.*未连接.*内置 Zen/);
+  const search = (value: string) => render().controls.find(c => c.props.type === 'search')!.props.onChange({ currentTarget: { value } });
+  search('gemini-4-neon');
+  assert.equal(checkboxes().length, 2, 'Searching by model keeps both distinct providers selectable');
+  search('');
+  assert.equal(render().controls.filter(c => c.text === 'One-time text').length, 1, 'One-time text stays secondary on API key row only');
+  assert.equal(button('Authorize read-only dispatch'), undefined, 'No consent block until a provider is picked');
+
+  // Check google-ai-plan (Plan OAuth) and google (same-name API key)
+  checkboxes()[0]!.props.onChange({ currentTarget: { checked: true } });
+  checkboxes()[1]!.props.onChange({ currentTarget: { checked: true } });
+  const autoPicker = () => render().controls.find(c => c.tag === 'picker' && c.props['aria-label'] === 'Automatic dispatch provider')!.props;
+  assert.equal(autoPicker().value, '', 'Automatic dispatch defaults to none');
+  assert.deepEqual(Array.from(autoPicker().options, (o: { value: string }) => o.value), ['', 'google-ai-plan', 'google']);
+
+  // Choosing automatic provider then unchecking it resets automatic provider to none
+  autoPicker().onChange('google');
+  assert.equal(autoPicker().value, 'google');
+  checkboxes()[1]!.props.onChange({ currentTarget: { checked: false } });
+  assert.equal(autoPicker().value, '');
+
+  // Three unchecked consent checkboxes required before authorizing
+  const consents = () => checkboxes().slice(2);
+  assert.equal(consents().length, 3);
+  assert.ok(consents().every(c => !c.props.checked));
+  assert.equal(button('Authorize read-only dispatch')!.disabled, true);
+  consents()[0]!.props.onChange({ currentTarget: { checked: true } });
+  consents()[1]!.props.onChange({ currentTarget: { checked: true } });
+  assert.equal(button('Authorize read-only dispatch')!.disabled, true);
+  consents()[2]!.props.onChange({ currentTarget: { checked: true } });
+  assert.equal(button('Authorize read-only dispatch')!.disabled, false);
+
+  await button('Authorize read-only dispatch')!.onClick();
+  assert.deepEqual(loginCalls[1], {
+    action: 'enable',
+    providers: ['google-ai-plan'],
+    acceptNativeHistory: true,
+    acceptNativeConfig: true,
+    acceptChargesAndRetries: true,
+  });
+  const activeHtml = render().html;
+  assert.match(activeHtml, /Native sign-in authorized.*google-ai-plan.*Off \(explicit only\).*Authorized models · 1.*google-ai-plan\/gemini-4-neon/s);
+
+  // Refresh -> empty models state, then failure clears old authorization
+  nextLoginMode = 'empty';
+  await button('Refresh models')!.onClick();
+  assert.match(render().html, /No models are currently available/);
+  nextLoginMode = 'fail';
+  await button('Refresh models')!.onClick();
+  assert.match(render().html, /Authorization status is unknown/);
+  assert.doesNotMatch(render().html, /Native sign-in authorized|private-secret/);
+
+  // Re-authorize and revoke
+  nextLoginMode = 'ok';
+  await button('Allow one read')!.onClick();
+  checkboxes()[0]!.props.onChange({ currentTarget: { checked: true } });
+  consents().forEach(c => c.props.onChange({ currentTarget: { checked: true } }));
+  await button('Authorize read-only dispatch')!.onClick();
+  assert.match(render().html, /Native sign-in authorized/);
+  await button('Revoke')!.onClick();
+  assert.match(render().html, /authorization revoked/i);
+  assert.doesNotMatch(render().html, /Native sign-in authorized/);
+});
+
+test('downstream UI surfaces label native login distinctly and block accountId, effort, writes, images, and resume', async t => {
+  const location = new URL('https://settings.test/');
+  const nativeId = 'google-ai-plan/gemini-4-neon';
+  const legacyId = 'studio/alpha';
+  const legacyAccountId = 'oc-' + '6'.repeat(32);
+  const freeId = 'opencode/big-pickle';
+  const nativeRow = {
+    id: nativeId,
+    label: nativeId,
+    efforts: [],
+    imageInput: false,
+    isDefault: false,
+    openCode: { origin: 'native' as const, anonymous: false, price: 'unknown' as const, automatic: false },
+  };
+  const status = {
+    id: 'opencode',
+    label: 'OpenCode',
+    enabled: true,
+    available: true,
+    version: '2.5.1',
+    command: '/fixture/opencode',
+    probedAt: Date.now(),
+    accounts: [{ accountId: legacyAccountId, label: 'Studio', origin: 'local' as const, explicitOnly: true as const, modelsComplete: true, models: [legacyId] }],
+    models: [
+      { id: freeId, label: 'Big Pickle', efforts: [], openCode: { anonymous: true, price: 'free' as const } },
+      { id: legacyId, label: legacyId, efforts: [], openCode: { anonymous: false, price: 'unknown' as const, origin: 'local' as const } },
+      nativeRow,
+    ],
+  };
+  const config = createDefaultRoutingConfig();
+  config.localAgents = {
+    priority: 'local-first',
+    writePolicy: 'worktree',
+    timeoutSeconds: 600,
+    agents: { codex: { enabled: true }, agy: { enabled: true }, opencode: { enabled: true, nativeWrite: true } },
+    exceptions: [],
+  };
+  const h = await loadStatefulUiBundle(`
+    export { ControlledModels } from './src/ui/OpenCodeProviders.tsx';
+    export { TaskForm } from './src/ui/OctopusWorkbench.tsx';
+    export { LocalAgentStatusToolView } from './src/ui/LocalAgentToolViews.tsx';
+    export { openCodeModelDetail, openCodeWriteHint } from './src/ui/route-models.ts';
+    export { namedOptions } from './src/ui/account-options.ts';
+    export const formConfig = JSON.parse(${JSON.stringify(JSON.stringify(config))});
+  `, {
+    AbortSignal,
+    location,
+    document: { baseURI: location.href },
+    fetch: async () => Response.json({ enabled: false, providers: [], models: [] }),
+  });
+  t.after(h.resetHooks);
+
+  const controlledZh = h.render(h.exports.ControlledModels, { status, t: tZh }).html.replace(/<\/?bdi>/g, '');
+  assert.match(controlledZh, /google-ai-plan\/gemini-4-neon · 原生登录 · 价格未知 · 只读/);
+  assert.match(controlledZh, /studio\/alpha · 旧绑定 · 价格未知 · 只读/);
+  assert.doesNotMatch(controlledZh, /google-ai-plan\/gemini-4-neon.*需要旧绑定/);
+  assert.equal(h.exports.namedOptions(status, false, nativeId).length, 0);
+  assert.match(h.exports.openCodeWriteHint(config.localAgents, 'worktree', tEn, status, nativeRow, false), /Native sign-in is read-only/);
+
+  // Tool view preserves native origin label
+  const toolHtml = h.render(h.exports.LocalAgentStatusToolView, {
+    t: tZh,
+    phase: 'result',
+    useDisclosure: () => ({ expanded: true, toggle: () => {} }),
+    block: {
+      content: [{ type: 'text', text: JSON.stringify({ writePolicy: 'read-only', agents: [{ id: 'opencode', label: 'OpenCode', enabled: true, available: true, models: [nativeRow] }] }) }],
+    },
+  }).html;
+  assert.match(toolHtml, /原生登录 · 价格未知 · 只读/);
+
+  // TaskForm enforces read-only, no accountId, no effort, no images, no resume for native login
+  const renderTask = () => h.render(h.exports.TaskForm, {
+    simulator: true,
+    config: h.exports.formConfig,
+    agents: [status],
+    accountsReady: true,
+    t: tEn,
+  });
+  const modelPicker = () => renderTask().controls.find(c => c.tag === 'picker' && c.props['aria-label'] === en.localAgentsFactModel)!.props;
+  const nativeOpt = modelPicker().options.find((o: { label: string }) => o.label.includes(nativeId));
+  assert.ok(nativeOpt?.detail?.includes(en.routeNativeLogin));
+  modelPicker().onChange(nativeOpt.value);
+
+  const after = renderTask();
+  assert.doesNotMatch(after.html, /Select a compatible legacy binding|Legacy binding required/);
+  const writePicker = after.controls.find(c => c.tag === 'picker' && c.props['aria-label'] === en.localAgentsFactMode)!.props;
+  assert.equal(writePicker.options.find((o: { value: string }) => o.value === 'worktree').disabled, true);
+  assert.equal(writePicker.options.find((o: { value: string }) => o.value === 'workspace-write').disabled, true);
+  assert.equal(writePicker.options.find((o: { value: string }) => o.value === 'read-only').disabled, false);
+  const resumeInput = after.controls.find(c => c.tag === 'input' && c.props.name === 'resume')!.props;
+  assert.equal(resumeInput.disabled, true);
 });

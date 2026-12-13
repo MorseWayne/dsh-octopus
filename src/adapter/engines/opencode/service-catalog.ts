@@ -1,3 +1,4 @@
+import { loginModel } from '../../../core/opencode-login.ts';
 import { catalogId, catalogModel, connectionLimit, modelLimit, providerLimit, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
 
 type Row = Record<string, unknown>;
@@ -74,4 +75,33 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
   // integration.list also advertises hundreds of unrelated sign-in options.
   return { partial, sources: [...sources.values()].filter(s => connected(s) || s.providers.length)
     .sort((a, b) => connected(b) - connected(a) || a.integration.localeCompare(b.integration)) };
+}
+
+// Called after projectProviders has checked the response bounds and uniqueness.
+// An env connection, an unmapped custom provider or an ambiguous login method
+// cannot establish which integration the isolated CLI will use.
+export function loginCatalog(integrations: Row[], providers: Row[], models: Row[]) {
+  const saved = new Set(integrations.filter(({ connections }) => Array.isArray(connections) &&
+    connections.length && connections.every(c => record(c) && c.type === 'credential' &&
+      (c.method === 'oauth' || c.method === 'key'))).map(i => i.id));
+  const mapped = new Map<string, string>();
+  const ids = new Set<string>();
+  for (const { id, integrationID, enabled } of providers) {
+    if (!catalogId(id)) continue;
+    if (ids.has(id)) throw new Error('Ambiguous OpenCode integration');
+    ids.add(id);
+    if (!catalogId(integrationID) || !saved.has(integrationID) || (enabled !== undefined && enabled !== true)) continue;
+    mapped.set(id, integrationID);
+  }
+  const result = new Map<string, string>();
+  for (const { id, providerID, modelID, enabled, type, status, capabilities } of models) {
+    const integration = catalogId(providerID) && mapped.get(providerID);
+    if (!integration || !catalogModel(id) || typeof modelID !== 'string' || !modelID ||
+        enabled !== true || type !== 'chat' || status !== 'active' || !record(capabilities) ||
+        capabilities.tools !== true || !Array.isArray(capabilities.input) || !capabilities.input.includes('text') ||
+        !Array.isArray(capabilities.output) || !capabilities.output.includes('text')) continue;
+    const ref = providerID + '/' + id;
+    if (loginModel(ref)) result.set(ref, integration);
+  }
+  return result;
 }

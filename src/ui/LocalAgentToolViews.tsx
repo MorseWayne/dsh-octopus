@@ -642,7 +642,11 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                             if (!meta || typeof meta !== 'object' || !('anonymous' in meta) || !('price' in meta))
                               return m.id + ' · ' + openCodeModelDetail({id:m.id},t);
                             const price = meta.price === 'free' || meta.price === 'paid' ? meta.price : 'unknown';
+                            const origin = 'origin' in meta && (meta.origin === 'native' || meta.origin === 'zen' || meta.origin === 'local')
+                              ? meta.origin : undefined;
                             return m.id + ' · ' + openCodeModelDetail({id:m.id,openCode:{anonymous:meta.anonymous === true,price,
+                              ...(origin && {origin}),
+                              ...('automatic' in meta && meta.automatic === true && {automatic:true}),
                               ...('nativeChat' in meta && meta.nativeChat === true && {nativeChat:true})}},t);
                           }).join(' · ')}
                         </div>

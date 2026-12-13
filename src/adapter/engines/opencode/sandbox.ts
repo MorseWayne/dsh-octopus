@@ -28,7 +28,7 @@ export async function assertTrustedDirectory(path: string, uid: number, systemUi
   }
 }
 
-async function trustedFile(path: string, uid = 0) {
+export async function trustedFile(path: string, uid = 0) {
   const target = await realpath(path);
   const file = await lstat(target);
   if (!file.isFile() || (file.mode & 0o6022) || (file.uid !== 0 && file.uid !== uid)) throw new Error('Untrusted OpenCode runtime file: ' + path);

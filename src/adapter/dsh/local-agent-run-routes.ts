@@ -69,9 +69,10 @@ export interface LocalAgentHandoffRequest {
 }
 
 export interface LocalAgentRouteActions {
+  allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
   delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; status: number; error: string }>;
-  start?: (req: LocalAgentStartRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
-  preview?: (req: LocalAgentPreviewRequest) => Promise<{ ok: true; selection: LocalAgentPreviewSelection } | { ok: false; refused: true; error: string }>;
+  start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
+  preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<{ ok: true; selection: LocalAgentPreviewSelection } | { ok: false; refused: true; error: string }>;
   resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
   handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
@@ -364,6 +365,7 @@ function turnFields(body: Record<string, unknown>) {
 export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_RESUME_PATH}`,
+    auth: 'required' as const,
     methods: ['POST'] as const,
     requestBody: 'streaming' as const,
     async fetch(request: Request): Promise<Response> {
@@ -374,6 +376,8 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const body = await readImageRequest(request);
         const runId = textInput(body?.runId);
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        if (actions.allowFollowUp && !actions.allowFollowUp(runId, request, LOCAL_AGENT_RESUME_PATH))
+          return Response.json({ ok: false, error: 'secure_transport_required' }, { status: 403, headers: noStore });
         const { prompt, ...modelOptions } = turnFields(body);
         const images = body.images === undefined ? [] : validateLocalAgentImages(body.images);
         if (!prompt && !images.length) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
@@ -408,6 +412,7 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
 export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_QUEUE_PATH}`,
+    auth: 'required' as const,
     methods: ['POST'] as const,
     requestBody: 'streaming' as const,
     async fetch(request: Request): Promise<Response> {
@@ -419,6 +424,8 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
         const runId = textInput(body?.runId);
         const action = body?.action;
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
+        if (actions.allowFollowUp && !actions.allowFollowUp(runId, request, LOCAL_AGENT_QUEUE_PATH))
+          return Response.json({ ok: false, error: 'secure_transport_required' }, { status: 403, headers: noStore });
         if (Object.keys(body).some(key => !queueFields.has(key)))
           return Response.json({ ok: false, error: 'immutable_run_binding' }, { status: 400, headers: noStore });
         if (action !== 'enqueue' && action !== 'remove' && action !== 'clear' && action !== 'resume-queue' && action !== 'steer') {
@@ -811,6 +818,7 @@ const optionalText = z.string().trim().min(1).optional();
 const routeSchema = z.strictObject({
   ...workspaceRequirementSchema.shape,
   category: optionalText, agent: optionalText, accountId: optionalText, model: optionalText, effort: optionalText,
+  requireFreeOpenCode: z.boolean().optional(),
   approvalPolicy: z.enum(['auto', 'review', 'file-only']).optional(),
   writeMode: z.enum(['read-only', 'workspace-write', 'worktree']).optional(), worktree: z.boolean().optional(),
   difficulty: z.enum(['light', 'standard', 'heavy']).optional(),
@@ -853,8 +861,8 @@ export function workbenchRoute(kind: 'start' | 'preview', actions: LocalAgentRou
         }
       } catch (error) { return imageRequestError(error); }
       try {
-        const result = kind === 'start' ? await actions.start!(data)
-          : await actions.preview!(valid.data as LocalAgentPreviewRequest);
+        const result = kind === 'start' ? await actions.start!(data, request)
+          : await actions.preview!(valid.data as LocalAgentPreviewRequest, request);
         return Response.json(result, { status: 'status' in result ? result.status : 200, headers: noStore });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500, headers: noStore });

@@ -6,6 +6,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
+import { safeNativeText } from '../../core/opencode-native-text.ts';
 import { alpha4ToolsModule, ownsNativeSkill, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
 import type { TurnSkill } from './local-agent-executor.ts';
 
@@ -149,7 +150,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
     return result.value;
   };
 
-  const prepare = async (model: string, account?: { accountId: string; label?: string }): Promise<TurnSkill> => {
+  const prepare = async (model: string, account?: { accountId: string; label?: string }, nativeLogin = false): Promise<TurnSkill> => {
     const value = await load().catch(() => { throw withdrawn(); });
     let pinned: string | undefined;
     const read = async (active: AbortSignal) => {
@@ -168,15 +169,17 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
         const { provider, content, resourceBase } = skill;
         if (!isDeepStrictEqual(value, { name, provider, content, ...(resourceBase && { resourceBase }) })) throw withdrawn();
         pinned = key;
-        return { valid: standalone(skill), content };
+        return { valid: standalone(skill) && (!nativeLogin || safeNativeText(content, 16 * 1024)), content };
       } catch { throw withdrawn(); }
     };
     const initial = await read(signal);
     if (!initial.valid) throw unsupported();
     check();
     const bytes = Buffer.byteLength(initial.content);
-    const via = account ? `OpenCode Zen (${account.label ?? account.accountId})` : 'keyless OpenCode Zen';
-    const viaZh = account ? `OpenCode Zen（${account.label ?? account.accountId}）` : '免密 OpenCode Zen';
+    const via = nativeLogin ? 'the current native OpenCode login (saved in OpenCode history)'
+      : account ? `OpenCode Zen (${account.label ?? account.accountId})` : 'keyless OpenCode Zen';
+    const viaZh = nativeLogin ? ' OpenCode 当前原生登录（会写入 OpenCode 历史）'
+      : account ? `OpenCode Zen（${account.label ?? account.accountId}）` : '免密 OpenCode Zen';
     const reason = `Send DSH skill "${name}" (${bytes} bytes of text only) to ${model} via ${via} for this turn? No folders or tools are shared by this approval. The text may remain in history and be used in later turns. It cannot be recalled.`;
     try {
       const outcome = await approval.request({ agent, toolName: delegate.name, callId: exec.callId, reason, signal,

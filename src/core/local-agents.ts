@@ -1,6 +1,7 @@
 import { allowedOpenCodeModel, isOpenCodeModelId, isOpenCodeModelRef, openCodeMessage, openCodeModelAvailable, openCodeReady,
   openCodePairMatches, openCodeSupportsMcp, type OpenCodeCode, type OpenCodeDeclarations,
   type OpenCodeDeclaredCapabilities, type OpenCodePrice } from './opencode.ts';
+import { nativeLoginModel } from './opencode-login.ts';
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
 import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, openCodeNativeManifest, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
@@ -142,7 +143,8 @@ export interface LocalAgentModelEntry {
   openCode?: {
     anonymous: boolean;
     price: OpenCodePrice;
-    origin?: 'zen' | 'local';
+    origin?: 'zen' | 'local' | 'native';
+    automatic?: boolean;
     declared?: OpenCodeDeclaredCapabilities;
     zenDeclared?: OpenCodeDeclaredCapabilities;
     nativeChat?: true;
@@ -231,13 +233,13 @@ export function automaticParticipation(id: BuiltinLocalAgentId, config?: LocalAg
 }
 
 export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined,
-  request: LocalAgentParticipationRequest, config?: LocalAgentsConfig): boolean {
+  request: LocalAgentParticipationRequest, config?: LocalAgentsConfig, nativeAutomatic = false): boolean {
   const policy = builtinManifest(id)?.routingParticipation ?? (manifest?.id === id ? manifest.routingParticipation : undefined);
   if (request.agent === id) return true;
   // Opting out narrows the built-in executor to explicit routes, never its model or account inventory.
   if (policy !== 'explicit' && (!isBuiltinLocalAgentId(id) || automaticParticipation(id, config))) return true;
   if (request.agent) return false;
-  if (id === 'opencode' && config?.agents.opencode?.enabled && automaticParticipation(id, config) &&
+  if (id === 'opencode' && config?.agents.opencode?.enabled && (automaticParticipation(id, config) || nativeAutomatic) &&
       !request.rule?.primary && !request.rule?.fallback) return true;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
 }
@@ -959,6 +961,7 @@ export interface LocalAgentSelectionRequest {
 }
 
 export interface LocalAgentSelectionResult {
+  nativeLogin?: 'explicit' | 'automatic';
   basis?:SelectionBasis;
   comparison?:string;
   accountPinned?: boolean;
@@ -1030,6 +1033,10 @@ export function hasAutomaticOpenCodeModel(status?: LocalAgentStatus): boolean {
     status.models.some(m => automaticOpenCodeModel(m) && availableModelEfforts(status, m) !== undefined);
 }
 
+export function hasAutomaticLogin(status: LocalAgentStatus) {
+  return status.id === 'opencode' && status.models.some(m => nativeLoginModel(m) && m.openCode?.automatic === true);
+}
+
 /** Only definitive discovery failures permit crossing channels before a turn starts. */
 export function confirmedUnavailable(status: LocalAgentStatus): boolean {
   return !!status.unavailableReason || (status.id === 'opencode' &&
@@ -1054,7 +1061,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   }
   if (status.id === 'opencode') {
     if (pin === undefined) {
-      if (!openCodeAnonymous(model) || !openCodeModelAvailable(status, model.id)) {
+      if ((!openCodeAnonymous(model) && !nativeLoginModel(model)) || !openCodeModelAvailable(status, model.id)) {
         excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' is unavailable for keyless OpenCode dispatch.'});
         return;
       }
@@ -1165,7 +1172,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   }
   const declared = new Map(statuses.map(s => [s.id, manifestFor(s)]));
   const named = { agent: request.agent };
-  statuses = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), participation, config));
+  statuses = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), participation, config, hasAutomaticLogin(s)));
   const excluded: Exclusion[] = [];
   const options: LocalOption[] = [];
   const add = (endpoint: RouteEndpoint | undefined, mode: LocalAgentSelectionMode, lock?: string) => {
@@ -1186,7 +1193,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   const hasChain = !!(rule?.primary || rule?.fallback);
   // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
   if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
-    const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named, config)).flatMap(status => status.models.map(model => ({
+    const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named, config, hasAutomaticLogin(s))).flatMap(status => status.models.map(model => ({
       endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
     }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
       || Number(b.isDefault) - Number(a.isDefault));
@@ -1225,7 +1232,24 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const explicit = requestedModel ? findModelInAgent(status, requestedModel) : undefined;
     if (requestedModel && explicit?.entry.id !== match.entry.id) continue;
     const model = match.entry;
-    if (agent === 'opencode') {
+    const login = agent === 'opencode' && nativeLoginModel(model);
+    if (constraints?.requireAutomaticNativeOpenCode && !login) {
+      reject('model-mismatch', 'Native OpenCode automatic selection changed.'); continue;
+    }
+    let nativeLogin: LocalAgentSelectionResult['nativeLogin'];
+    if (login) {
+      const named = request.agent === agent && requestedModel === model.id;
+      const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
+      nativeLogin = constraints?.requireAutomaticNativeOpenCode || (!named && !configured) ? 'automatic' : 'explicit';
+      if (account !== undefined || constraints?.requireFreeOpenCode ||
+          (nativeLogin === 'automatic' && !model.openCode?.automatic) ||
+          boundary !== 'read-only' || request.openCodeUse === 'context' || (request.openCodeUse && !named) ||
+          requestedEffort || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
+          constraints?.requiresImage || constraints?.requiresImageAttachment ||
+          constraints?.requiresAdditionalReadRoots || constraints?.requiresWorktree || request.scenario.image) {
+        reject('missing-capability', openCodeMessage('opencode_denied')); continue;
+      }
+    } else if (agent === 'opencode') {
       if (request.openCodeUse === 'edit' && (!allowedOpenCodeModel(model.id) || account !== undefined || requestedEffort)) {
         reject('missing-capability', openCodeMessage('opencode_denied'));
         continue;
@@ -1301,7 +1325,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const saved = rule?.effort;
     const chosen = {agent, label: status.label, model: model.id, ...choice, ...(effort && {effort}),
       ...(!override && saved && saved !== 'auto' && effort !== saved && { unavailableEffort: saved })};
-    const result = { agent, model: model.id, ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
+    const result = { agent, model: model.id, ...(nativeLogin && { nativeLogin }), ...(account && {accountPinned:true}), ...(effort && {effort}), ...(choice.accountId && {accountId: choice.accountId}),
       ...resolveCliModelInvocation(model, effort), selectionMode,
       explanation: {selectionMode, chosen, excluded, summary: routeSummary(chosen,selectionMode)} };
     if (mode !== 'auto-ranked' && mode !== 'fallback-default' || requestedModel) return [result];

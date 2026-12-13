@@ -531,14 +531,17 @@ export async function run(scenario: string) {
     : scenario === 'accounts-opencode-access-mobile-preview' ? 'access' : undefined;
   const keyless = scenario === 'accounts-keyless';
   const nativeText = scenario.startsWith('accounts-native-text') ? nativeTextService() : undefined;
+  const nativeLogin = scenario.startsWith('accounts-native-login');
   const first = keyless || scenario === 'accounts-first' || !!openCodeCapture;
-  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify', keyless) : undefined;
+  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify' || nativeLogin, keyless, nativeLogin) : undefined;
   const layout = scenario === 'shared' || scenario === 'guard' || !!accounts;
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
       if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/providers')
         return nativeText.handle(init);
+      if (nativeText && String(url) === 'https://settings.test/api/octopus/opencode/native-login')
+        return Response.json({ enabled: false, providers: [], models: [] });
       const accountResponse = accounts?.handle(String(url), init);
       if (accountResponse) return accountResponse;
       if (String(url).endsWith('/api/octopus/benchmarks') && init?.method === 'GET')
@@ -576,7 +579,7 @@ export async function run(scenario: string) {
   const capture = scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker' : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
-      scenario === 'accounts-native-text-narrow' || capture ? 'zh' : 'en';
+      scenario === 'accounts-native-text-narrow' || scenario === 'accounts-native-login-narrow' || capture ? 'zh' : 'en';
     const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first);
     if (accounts && first) accounts.state.enabled = () => fixture.saved().localAgents?.agents.opencode?.enabled === true;
     try {
@@ -621,6 +624,10 @@ export async function run(scenario: string) {
         } else if (nativeText) {
           await nativeTextFlow(fixture, page, nativeText, !!capture);
           steps.push('Manual OpenCode text with exact model, independent consent and isolated offline transport.');
+        } else if (nativeLogin) {
+          await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
+          await nativeLoginFlow(fixture, page, accounts!, !!capture);
+          steps.push('Orca native-login provider selection, independent automatic opt-in, three consents, refresh/revoke, and route constraints.');
         } else if (accounts) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
@@ -718,12 +725,14 @@ const localScope: OpenCodeLocalProvider = {
   provider:'studio', source:'config', baseURL:'https://models.example.test/v1', models:['studio/org/model:variant'],
 };
 const fakeKey = 'fixture-only-opaque-value';
-export function accountService(writePreview = false, verify = false, keyless = false) {
+export function accountService(writePreview = false, verify = false, keyless = false, nativeLogin = false) {
   const state = {
     enabled: () => true, revoked: false,
-    actions: [] as string[], reject: false, refreshes: 0, invalid: false,
+    actions: [] as string[], loginActions: [] as string[],
+    reject: false, rejectLogin: false, refreshes: 0, invalid: false,
     cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000,
     preview: undefined as undefined | { agent?: string; accountId?: string },
+    nativeLogin: { enabled: false, providers: [] as string[], models: [] as string[], automaticProvider: undefined as string | undefined },
   };
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
@@ -794,10 +803,82 @@ export function accountService(writePreview = false, verify = false, keyless = f
       if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
           init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
       if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
+      if (nativeLogin) {
+        return Response.json({
+          partial: false,
+          textEnabled: true,
+          sources: [
+            { integration: 'google-ai-plan', oauth: 1, keys: 0, env: 0, providers: ['google-ai-plan'],
+              models: [{ ref: 'google-ai-plan/gemini-4-neon', text: true, image: true, tools: true, reasoning: true, enabled: true }] },
+            { integration: 'google', oauth: 0, keys: 1, env: 0, providers: ['google'],
+              models: [{ ref: 'google/gemini-4-neon', text: true, image: false, tools: true, reasoning: true, enabled: true, textOffer: '1'.repeat(48) }] },
+            { integration: 'anthropic', oauth: 1, keys: 0, env: 0, providers: ['anthropic'],
+              models: [{ ref: 'anthropic/claude-sonnet', text: true, image: false, tools: true, reasoning: true, enabled: true }] },
+            { integration: 'studio', oauth: 0, keys: 1, env: 0, providers: ['studio'],
+              models: [{ ref: localScope.models[0]!, text: true, image: false, tools: false, reasoning: false, enabled: true }] },
+            { integration: 'envonly', oauth: 0, keys: 0, env: 2, providers: ['envonly'],
+              models: [{ ref: 'envonly/hidden', text: true, image: false, tools: false, reasoning: false, enabled: true }] },
+            { integration: 'disconnected', oauth: 0, keys: 0, env: 0, providers: ['disconnected'],
+              models: [{ ref: 'disconnected/hidden', text: true, image: false, tools: false, reasoning: false, enabled: true }] },
+            { integration: 'opencode', oauth: 0, keys: 1, env: 0, providers: ['opencode'],
+              models: [ocModel, privateModel].map(ref => ({ ref, text: true, image: true, tools: true, reasoning: true, enabled: true })) },
+          ],
+        });
+      }
       return Response.json({partial:false, sources:[{integration:'google-ai-plan', oauth:2, keys:1, env:0, providers:['google-ai-plan'],
         models:[{ref:nativeRef, text:true, image:true, tools:true, reasoning:false, enabled:true}]},
         {integration:'opencode',oauth:0,keys:1,env:0,providers:['opencode'],models:[ocModel, privateModel].map(ref =>
           ({ref, text:true, image:true, tools:true, reasoning:true, enabled:true}))}]});
+    }
+    if (target.pathname === '/api/octopus/opencode/native-login') {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      state.loginActions.push(String(body.action));
+      if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
+          init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
+      if (state.rejectLogin) {
+        state.nativeLogin = { enabled: false, providers: [], models: [], automaticProvider: undefined };
+        return Response.json({ error: fakeKey }, { status: 500 });
+      }
+      if (!state.enabled()) {
+        state.nativeLogin = { enabled: false, providers: [], models: [], automaticProvider: undefined };
+        return body.action === 'status' || body.action === 'revoke'
+          ? Response.json({ enabled: false, providers: [], models: [] })
+          : Response.json({ error: 'disabled' }, { status: 409 });
+      }
+      const catalogByProvider: Record<string, string[]> = {
+        'google-ai-plan': ['google-ai-plan/gemini-4-neon'],
+        google: ['google/gemini-4-neon'],
+        anthropic: ['anthropic/claude-sonnet'],
+        studio: [localScope.models[0]!],
+      };
+      if (body.action === 'revoke') {
+        state.nativeLogin = { enabled: false, providers: [], models: [], automaticProvider: undefined };
+      } else if (body.action === 'enable') {
+        const providers = Array.isArray(body.providers) ? body.providers as string[] : [];
+        check(providers.length >= 1 && providers.length <= 32 && !providers.includes('opencode'), 'Valid native providers');
+        check(body.acceptNativeHistory === true && body.acceptNativeConfig === true && body.acceptChargesAndRetries === true, 'Explicit consents');
+        const automaticProvider = typeof body.automaticProvider === 'string' ? body.automaticProvider : undefined;
+        check(!automaticProvider || providers.includes(automaticProvider), 'Automatic provider inside selected providers');
+        state.nativeLogin = {
+          enabled: true,
+          providers,
+          automaticProvider,
+          models: providers.flatMap(p => catalogByProvider[p] ?? []),
+        };
+      } else if (body.action === 'refresh') {
+        if (state.nativeLogin.enabled) {
+          state.nativeLogin = {
+            ...state.nativeLogin,
+            models: state.nativeLogin.providers.flatMap(p => catalogByProvider[p] ?? []),
+          };
+        }
+      }
+      return Response.json({
+        enabled: state.nativeLogin.enabled,
+        providers: state.nativeLogin.providers,
+        ...(state.nativeLogin.automaticProvider ? { automaticProvider: state.nativeLogin.automaticProvider } : {}),
+        models: state.nativeLogin.models,
+      });
     }
     const agent = (['codex', 'opencode'] as const).find(id => target.pathname === '/api/octopus/accounts/' + id);
     if (!agent) return;
@@ -916,7 +997,8 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   click(panel, /^(授权读取一次|Allow one read)$/);
   await until(() => panel.textContent?.includes(nativeRef), 'full native model ID');
   equal(state.actions, ['opencode/hasBindings','readProviders'], 'Only explicit read');
-  check(!panel.querySelector('input:not([type=search]),select,[role=combobox]') && !fixture.writes.length, 'No controls to bind the native model');
+  equal(panel.querySelectorAll('input[type=checkbox]').length, 1, 'Only the connected eligible provider gets a checkbox');
+  check(!panel.querySelector('input:not([type=search]):not([type=checkbox]),select,[role=combobox]') && !fixture.writes.length, 'No implicit bindings');
   await searchNative(panel);
   equal(state.actions, ['opencode/hasBindings','readProviders'], 'Filtering stays local');
   get('summary', panel).click();
@@ -1465,4 +1547,135 @@ async function nativeTextFlow(fixture:Fixture, page:HTMLElement, service:ReturnT
   equal(service.actions,['readProviders','prepareText','sendText','readProviders','prepareText','sendText'],
     'Each attempt needs a new review. No retry after cancellation.');
   equal(fixture.writes.length,0,'No settings changes');
+}
+
+async function nativeLoginFlow(fixture: Fixture, page: HTMLElement, mock: ReturnType<typeof accountService>, capture: boolean) {
+  const { state } = mock;
+  const { t } = fixture;
+  const zh = t('language') === 'zh';
+  const tab = get('[data-agent-tab=opencode]', page);
+  if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+  await until(() => page.querySelector('[data-agent-id=opencode]'), 'OpenCode panel');
+  const card = get('[data-agent-id=opencode]', page);
+  const dispatch = get('.dtr-controlled-models', card);
+  check(!dispatch.textContent?.includes('google-ai-plan/gemini-4-neon'), 'No native models before explicit authorization');
+  equal(state.actions, [], 'Opening OpenCode never reads native catalog automatically');
+  button(t('agentViewProviders'), card).click();
+  await until(() => card.querySelector('.dtr-providers'), 'Providers drawer opened');
+  const panel = get('.dtr-providers', card);
+  button(zh ? '授权读取一次' : 'Allow one read', panel).click();
+  await until(() => panel.querySelectorAll('.dtr-provider-item').length === 7, 'All native sources loaded');
+
+  const itemFor = (name: string) => Array.from(panel.querySelectorAll<HTMLElement>('.dtr-provider-item'))
+    .find(el => el.querySelector('summary bdi')?.textContent === name)!;
+  check(!!itemFor('google-ai-plan').querySelector('input[type=checkbox]') && !itemFor('google-ai-plan').querySelector('button'),
+    'Google AI Plan is eligible for native dispatch and stays view-only for one-time text');
+  check(!!itemFor('google').querySelector('input[type=checkbox]') && !!itemFor('google').querySelector('button'),
+    'Google API key allows both native dispatch and secondary one-time text');
+  check(!itemFor('envonly').querySelector('input[type=checkbox]') &&
+    !itemFor('disconnected').querySelector('input[type=checkbox]') &&
+    !itemFor('opencode').querySelector('input[type=checkbox]'),
+    'Pure env, disconnected, and built-in opencode are excluded');
+
+  get<HTMLInputElement>('input[type=checkbox]', itemFor('google-ai-plan')).click();
+  const anthropicCheck = get<HTMLInputElement>('input[type=checkbox]', itemFor('anthropic'));
+  anthropicCheck.click();
+  check(!itemFor('studio').querySelector('input[type=checkbox]'), 'A text-only model cannot receive code tasks');
+  await until(() => panel.querySelector('.dtr-native-consent'), 'Consent form shown after selecting providers');
+  const consent = get('.dtr-native-consent', panel);
+  const autoTrigger = get<HTMLButtonElement>('[role=combobox]', consent);
+  check(/None|不自动派单/.test(renderedText(autoTrigger)), 'Automatic provider defaults to none');
+  autoTrigger.click();
+  await until(() => document.querySelector('[role=option]'), 'Automatic provider options');
+  const autoOptions = Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).map(el => renderedText(el));
+  check(autoOptions.includes('anthropic') && autoOptions.includes('google-ai-plan') && !autoOptions.includes('google') && !autoOptions.includes('envonly'),
+    'Automatic provider choices match only checked providers');
+  Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(el => renderedText(el) === 'anthropic')!.click();
+  await until(() => renderedText(autoTrigger) === 'anthropic', 'Selected anthropic automatic provider');
+  anthropicCheck.click();
+  await until(() => /None|不自动派单/.test(renderedText(autoTrigger)), 'Unchecking selected automatic provider resets to none');
+  anthropicCheck.click();
+
+  const authBtn = button(zh ? '授权只读派单' : 'Authorize read-only dispatch', consent);
+  const checks = Array.from(consent.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
+  equal(checks.length, 3, 'Three explicit consents');
+  check(checks.every(c => !c.checked) && authBtn.disabled, 'Consents default unchecked and submit disabled');
+  for (const box of checks) {
+    box.click();
+  }
+  await until(() => !authBtn.disabled, 'Submit enabled after all three consents');
+  authBtn.click();
+  await until(() => panel.querySelector('.dtr-native-login-active') && dispatch.textContent?.includes('anthropic/claude-sonnet'),
+    'Authorized sources and models appear in OpenCodeProviders and ControlledModels');
+  const planEntry = Array.from(dispatch.querySelectorAll('bdi')).find(el => el.textContent === 'google-ai-plan/gemini-4-neon');
+  check(planEntry?.parentElement?.textContent?.includes(t('routeNativeLogin')) && !planEntry.parentElement.textContent.includes(t('routeNeedsAccount')),
+    'Native login label replaces legacy binding prompt');
+  check(page.scrollWidth <= page.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1, 'Native login panel fits viewport without overflow');
+  if (capture) {
+    panel.scrollIntoView({ block: 'center', behavior: 'instant' });
+    return;
+  }
+
+  // ScenarioRoutes & TaskForm simulator checks
+  const scenarioRow = get('.dtr-scenario-row:not(.dtr-scenario-head)', page);
+  const primaryCell = get('.dtr-scenario-cell', scenarioRow);
+  const modelTrigger = get<HTMLButtonElement>('[role=combobox]', primaryCell);
+  modelTrigger.click();
+  await until(() => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).some(o => renderedText(o).includes('google-ai-plan/gemini-4-neon')),
+    'Native login model appears in ScenarioRoutes');
+  Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(o => renderedText(o).includes('google-ai-plan/gemini-4-neon'))!.click();
+  await until(() => renderedText(primaryCell).includes(t('routeNativeLogin')) && !renderedText(primaryCell).includes(t('routeNeedsAccount')),
+    'Selected native route does not require legacy binding');
+  equal(primaryCell.querySelectorAll('[role=combobox]').length, 1, 'No accountId selector for native route');
+  button(t('save'), page).click();
+  await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'Native route saved');
+  equal(fixture.saved().scenarioRoutes?.['frontend-visual']?.primary,
+    { channel: 'local', agent: 'opencode', model: 'google-ai-plan/gemini-4-neon' }, 'Saved route omits accountId');
+  equal(fixture.saved().scenarioRoutes?.['*']?.primary,
+    { channel: 'local', agent: 'opencode', model: ocModel, accountId: ocId }, 'Existing saved route untouched');
+
+  // The simulated 2.5.1 service declares session/load; require a usable thread.
+  button(t('octopusLaunchRouting'), page).click();
+  const main = fixture.mount('native-workbench', 'main');
+  await until(() => main.querySelector('.oct-sim-notice'), 'Workbench route simulator mounted');
+  const simDetails = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(.oct-sim-notice)', main);
+  simDetails.open = true;
+  const simForm = get<HTMLFormElement>('.oct-form', simDetails);
+  const simModel = button(t('localAgentsFactModel'), simForm);
+  simModel.click();
+  await until(() => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).some(o => renderedText(o).includes('anthropic/claude-sonnet')),
+    'Native model in TaskForm simulator');
+  Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(o => renderedText(o).includes('anthropic/claude-sonnet'))!.click();
+  await until(() => renderedText(simForm).includes(t('routeNativeLogin')) && !get<HTMLInputElement>('input[name=resume]', simForm).disabled,
+    'TaskForm offers verified continuation and labels native login');
+  check(button(t('localAgentsFactMode'), simForm).disabled, 'Native workbench tasks cannot select a write mode');
+
+  // Refresh failure clears stale selection; revoke clears models and marks saved native route stale
+  if (innerWidth > 400) {
+    state.rejectLogin = true;
+    button(zh ? '刷新模型' : 'Refresh models', panel).click();
+    await until(() => panel.querySelector('[role=alert]') && !panel.querySelector('.dtr-native-login-active'),
+      'Failed refresh clears stale authorization');
+    check(!dispatch.textContent?.includes('anthropic/claude-sonnet'), 'ControlledModels drops cleared native models');
+    state.rejectLogin = false;
+
+    button(zh ? '授权读取一次' : 'Allow one read', panel).click();
+    await until(() => panel.querySelectorAll('.dtr-provider-item').length === 7, 'Reload catalog after failed refresh');
+    get<HTMLInputElement>('input[type=checkbox]', itemFor('google-ai-plan')).click();
+    await until(() => panel.querySelector('.dtr-native-consent'), 'Reopen consent');
+    const reAuto = get<HTMLButtonElement>('[role=combobox]', get('.dtr-native-consent', panel));
+    reAuto.click();
+    await until(() => document.querySelector('[role=option]'), 'Auto options');
+    Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(el => renderedText(el) === 'google-ai-plan')!.click();
+    for (const box of Array.from(get('.dtr-native-consent', panel).querySelectorAll<HTMLInputElement>('input[type=checkbox]'))) {
+      box.click();
+    }
+    button(zh ? '授权只读派单' : 'Authorize read-only dispatch', panel).click();
+    await until(() => panel.querySelector('.dtr-native-login-active') && renderedText(page).includes('google-ai-plan'), 'Re-authorized with automaticProvider');
+    check(renderedText(page).includes(t('routeNativeAutoActive', { provider: 'google-ai-plan' })), 'Independent automatic hint shown in ScenarioRoutes');
+    button(zh ? '撤销授权' : 'Revoke', panel).click();
+    await until(() => !panel.querySelector('.dtr-native-login-active') && renderedText(primaryCell).includes(t('routeStaleModel')),
+      'Revoke clears native authorization and flags stale native route');
+  }
+  check(!state.invalid && !page.innerHTML.includes(fakeKey), 'Valid transport and no secret leakage');
 }

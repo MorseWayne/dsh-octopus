@@ -1,4 +1,5 @@
 import { availableModelEfforts, openCodeAnonymous, type AgentAccountStatus, type LocalAgentStatus } from '../core/local-agents.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
 import type { ScenarioRouteRule } from '../core/scenario-routing.ts';
 
 export function isNamed(account: AgentAccountStatus) {
@@ -27,6 +28,7 @@ export function namedOptions(status: LocalAgentStatus, zh: boolean, modelId?: st
   const rows = status.accounts?.filter(account => {
     if (!isNamed(account)) return false;
     if (status.id === 'opencode') return status.models.some(model =>
+      !nativeLoginModel(model) &&
       (modelId ? model.id === modelId : model.openCode?.price === 'free' || openCodeAnonymous(model)) &&
       availableModelEfforts(status, model, account.accountId) !== undefined);
     if (account.signedIn !== true && !(account.explicitOnly && account.signedIn === undefined)) return false;

@@ -280,6 +280,11 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
   return {
     turns,
     busy(accountId: string) { return active.has(accountId); },
+    // Even disabled or temporarily unusable bindings reserve their model IDs.
+    // Unlike the optional CLI inventory below, an unreadable index is not empty.
+    async reservedLocalModels() {
+      return new Set((await read()).flatMap(row => row.origin?.local.models ?? []));
+    },
     async routingAccounts(probedCommand?: string) {
       try {
         const rows = (await read()).filter(a => a.state === 'enabled');

@@ -22,7 +22,7 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
   const review = React.useRef<Review | undefined>(undefined);
   const active = React.useRef<AbortController | undefined>(undefined);
   const focus = React.useRef<HTMLDivElement>(null);
-  const provider = nativeTextModel(model)?.provider.name;
+  const provider = nativeTextModel(model)?.provider;
   const valid = !!provider && safeNativeText(prompt, nativePromptLimit);
   const busy = phase === 'preparing' || phase === 'refreshing' || phase === 'sending';
 
@@ -129,8 +129,8 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
     }}>
     <div tabIndex={-1} ref={focus}><strong>{text('单次文本', 'One-time text')} · <bdi>{model}</bdi></strong></div>
     {(phase === 'edit' || phase === 'review' || phase === 'renew') && <>
-      <span>{text(`确认后仅发送下方文字到 ${provider}。OpenCode 选择当前 API Key。不附带文件、工具、项目指令或历史。请勿填写密钥。`,
-        `Only this text goes to ${provider} after confirmation. OpenCode selects the current API key. No files, tools, project instructions or history. Omit secrets.`)}</span>
+      <span>{text(`确认后仅发送下方文字到 ${provider?.name}。OpenCode 选择当前 API Key。不附带文件、工具、项目指令或历史。请勿填写密钥。`,
+        `Only this text goes to ${provider?.name} after confirmation. OpenCode selects the current API key. No files, tools, project instructions or history. Omit secrets.`)}</span>
       {phase === 'edit' && <span>{text('目录授权自读取起 5 分钟内有效，过期后可保留原文重新授权。',
         'Catalog access lasts 5 minutes from the read. You can renew it without losing your text.')}</span>}
       <label className="dtr-field">{phase === 'review' ? text('核对将发送的原文', 'Review the exact text to send') : text('任务内容', 'Task text')}
@@ -150,8 +150,11 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
           {text('我接受本次请求及重试可能产生多次费用。', 'I accept possible multiple charges for this request and its retries.')}</label>
       </>}
     </>}
-    {phase === 'renew' && <span role="alert">{text('核对未完成，原文已保留。请重新授权读取目录，确认原模型仍可用后再核对。',
-      'Review incomplete. Your text is preserved. Authorize a fresh read to check the same model, then review again.')}</span>}
+    {phase === 'renew' && <span role="alert">{provider?.id === 'google'
+      ? text('核对未完成，原文已保留。请在 OpenCode 确认该模型仍可使用 Google API Key，再授权读取。不会改用同名的 AI Plan 模型。',
+        'Review incomplete. Your text is preserved. Check that this model still uses a Google API key in OpenCode, then authorize a fresh read. A matching AI Plan model cannot replace it.')
+      : text('核对未完成，原文已保留。请重新授权读取目录，确认原模型仍可用后再核对。',
+        'Review incomplete. Your text is preserved. Authorize a fresh read to check the same model, then review again.')}</span>}
     {busy && <span role="status">{phase === 'refreshing' ? text('正在重新读取目录…', 'Reading the catalog again…')
       : phase === 'preparing' ? text('正在准备确认…', 'Preparing review…')
       : text('正在复核并发送。中止后已发请求仍可能计费。', 'Checking and sending. Sent requests may still incur charges if stopped.')}</span>}

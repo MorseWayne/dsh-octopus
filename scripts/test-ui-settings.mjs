@@ -105,7 +105,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
     .oct-sel-menu { animation: none !important; }
   ` : ''}
   #result { display: none; }
-</style></head><body${['narrow', 'accounts-providers-preview', 'accounts-native-text-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+</style></head><body${['narrow', 'accounts-providers-preview', 'accounts-native-text-preview', 'accounts-native-login-narrow', 'accounts-native-login-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
@@ -117,7 +117,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 <script>dtrTestFixture.run(${JSON.stringify(scenario)});</script></body></html>`;
 // Chromium headless clamps non-emulated top-level windows to 500px. A 360px
 // srcdoc frame supplies a genuine viewport for media queries and popover layout.
-const wideFrames = new Set(['accounts-preview','accounts-providers-preview','accounts-native-text-preview']);
+const wideFrames = new Set(['accounts-preview','accounts-providers-preview','accounts-native-text-preview','accounts-native-login-preview']);
 const framedPage = scenario => `<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
 <style>body { margin: 0; } #result { display: none; } iframe { display:block; margin-inline:auto; border:0; }</style>
@@ -184,6 +184,8 @@ try {
     { scenario: 'accounts-keyless', window: '1100,940' },
     { scenario: 'accounts-native-text', window: '1100,940' },
     { scenario: 'accounts-native-text-narrow', window: '960,920' },
+    { scenario: 'accounts-native-login', window: '1100,940' },
+    { scenario: 'accounts-native-login-narrow', window: '960,920' },
     { scenario: 'accounts-first', window: '1100,940' },
     { scenario: 'accounts-verify', window: '1100,940' },
     { scenario: 'accounts', window: '1100,940' },
@@ -194,6 +196,8 @@ try {
       { scenario: 'accounts-providers-preview', window: '1100,1080', png: join(previews, 'accounts-providers.png') },
       { scenario: 'accounts-native-text-preview', window: '1100,1080', png: join(previews, 'native-text.png') },
       { scenario: 'accounts-native-text-mobile-preview', window: '960,920', png: join(previews, 'native-text-mobile.png') },
+      { scenario: 'accounts-native-login-preview', window: '1100,1080', png: join(previews, 'native-login.png') },
+      { scenario: 'accounts-native-login-mobile-preview', window: '960,920', png: join(previews, 'native-login-mobile.png') },
       { scenario: 'accounts-mobile-preview', window: '960,920', png: join(previews, 'accounts-mobile-preview.png') },
       { scenario: 'accounts-opencode-picker-preview', window: '1280,1050', png: join(previews, 'opencode-picker.png') },
       { scenario: 'accounts-opencode-picker-mobile-preview', window: '960,920', png: join(previews, 'opencode-picker-mobile.png') },
@@ -208,7 +212,7 @@ try {
   let failed = false;
   for (const { scenario, window, png } of browsers) {
     const html = join(scratch, `${scenario}.html`);
-    const framed = wideFrames.has(scenario) || ['narrow','accounts-narrow','accounts-native-text-narrow'].includes(scenario) || scenario.endsWith('-mobile-preview');
+    const framed = wideFrames.has(scenario) || ['narrow','accounts-narrow','accounts-native-text-narrow','accounts-native-login-narrow'].includes(scenario) || scenario.endsWith('-mobile-preview');
     await writeFile(html, framed ? framedPage(scenario) : page(scenario));
     const url = pathToFileURL(html);
     const result = spawnSync(chrome, [

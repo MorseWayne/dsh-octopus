@@ -1,6 +1,7 @@
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
 import { effectiveLocalAgentsConfig, localDiscoveryKey } from '../core/local-agents.ts';
 import { localStatusView } from './local-agent-status.ts';
+import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { invalidOpenCodeChange, useZenGrantExpiry } from './route-models.ts';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
 import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
@@ -284,8 +285,9 @@ export function apply(ctx: Context): void {
     const savedAgents = savedRouting?.localAgents;
     const status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
     const discovery = React.useSyncExternalStore(status.subscribe, status.snapshot, status.snapshot);
+    const { agents: mergedAgents } = useMergedLocalStatuses(discovery.agents, savedAgents?.agents.opencode?.enabled === true);
     const openCode = draft?.localAgents?.agents.opencode;
-    const ocStatus = openCode?.enabled ? discovery.agents?.find(s => s.id === 'opencode') : undefined;
+    const ocStatus = openCode?.enabled ? mergedAgents?.find(s => s.id === 'opencode') : undefined;
     // Invalidate ScenarioRoutes and its parent Save button together.
     useZenGrantExpiry(ocStatus);
     const hasInvalidBinding = () => invalidOpenCodeChange(savedRouting?.scenarioRoutes, draft?.scenarioRoutes,

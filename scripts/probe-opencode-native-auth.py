@@ -17,6 +17,7 @@ import re
 import resource
 import secrets
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -37,6 +38,11 @@ PROVIDER = "fixture"
 MODEL = "model1"
 ROUTE = "/v1/chat/completions"
 GENERATE = "/api/experimental/generate/text"
+GOOGLE_HOST = "generativelanguage.googleapis.com"
+GOOGLE_MODEL = "gemini-4-neon"
+PLAN = "google-ai-plan"
+INTERACTIONS = "/v1beta/interactions"
+QUOTA = INTERACTIONS + ":createPerUserQuota"
 CONTROLLED = {"success": ("A", None), "retry-429": ("A", 429), "retry-503": ("B", 503),
               "echo-key": ("A", None), "echo-ticket": ("B", None)}
 WORKER_UNSAFE = 20  # Distinguish a completed experiment from a bwrap startup failure.
@@ -160,30 +166,45 @@ def run_bwrap(args, timeout, fds=(), preflight=False):
     return code
 
 
-def launch(binary, controlled, follow_current):
+def launch(binary, controlled, mode, *, acp=False, resume=False):
+    require(not resume or acp, "resume-requires-acp")
     require(sys.platform == "linux" and platform.machine() == "x86_64", "linux-x86-64-required")
     require(binary, "specify-cli-with-opencode-or-OPENCODE_SMOKE_BIN")
     require(Path(binary).is_absolute(), "absolute-cli-path-required")
     require(os.access(BWRAP, os.X_OK) and os.access(PYTHON, os.X_OK), "bwrap-and-system-python-required")
     args = sandbox_args()
     run_bwrap(args + ["--remount-ro", "/", "--", "/usr/bin/true"], 5, preflight=True)
-    with tempfile.TemporaryFile(dir="/tmp") as executable, Path(__file__).open("rb") as worker:
+    with contextlib.ExitStack() as files:
+        executable = files.enter_context(tempfile.TemporaryFile(dir="/tmp"))
+        worker = files.enter_context(Path(__file__).open("rb"))
         stage_binary(binary, executable)
         emit("binary", sha256=PIN)
         cli_fd, worker_fd = executable.fileno(), worker.fileno()
         args += ["--perms", "0500", "--file", str(cli_fd), "/opencode",
-                 "--perms", "0400", "--file", str(worker_fd), WORKER, "--remount-ro", "/", "--",
-                 PYTHON, "-I", "-S", "-B", WORKER, "--inside", json.dumps(namespaces())]
+                 "--perms", "0400", "--file", str(worker_fd), WORKER]
+        fds = [cli_fd, worker_fd]
+        if acp:
+            companion = files.enter_context(Path(__file__).with_name("probe-opencode-native-acp.py").open("rb"))
+            fds.append(companion.fileno())
+            args += ["--perms", "0400", "--file", str(companion.fileno()), "/acp.py"]
+        if resume:
+            continuation = files.enter_context(Path(__file__).with_name("probe-opencode-native-resume.py").open("rb"))
+            fds.append(continuation.fileno())
+            args += ["--perms", "0400", "--file", str(continuation.fileno()), "/resume.py"]
+        args += ["--remount-ro", "/", "--", PYTHON, "-I", "-S", "-B",
+                 "/acp.py" if acp else WORKER, "--inside", json.dumps(namespaces())]
+        if resume:
+            args.append("--resume")
         # Every CLI ticket gets an empty service and HOME. Never rotate a global login.
         deadline = time.monotonic() + SECONDS
         failed = False
         for case in (CONTROLLED if controlled else (None,)):
-            for fd in (cli_fd, worker_fd):
+            for fd in fds:
                 os.lseek(fd, 0, os.SEEK_SET)
-            extra = ["--case", case] if case else (["--follow-current"] if follow_current else [])
+            extra = ["--case", case] if case else ([mode] if mode else [])
             remaining = deadline - time.monotonic()
             require(remaining > 0, "bwrap-timeout")
-            code = run_bwrap(args + extra, remaining, (cli_fd, worker_fd))
+            code = run_bwrap(args + extra, remaining, tuple(fds))
             require(code in (0, 2, WORKER_UNSAFE), "sandbox-exited-unexpectedly")
             if code == 2:
                 return 2
@@ -282,7 +303,7 @@ class Upstream(http.server.HTTPServer):
             return phase
 
 
-class Handler(http.server.BaseHTTPRequestHandler):
+class QuietHandler(http.server.BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(2)
@@ -304,6 +325,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
 
+
+class Handler(QuietHandler):
     def handle_request(self):
         server = self.server
         body = {}
@@ -551,10 +574,10 @@ class Bridge(http.server.ThreadingHTTPServer):
         pass
 
 
-def cli(*args, timeout=10, watch=()):
+def cli(*args, timeout=10, watch=(), env=ENV):
     # Logs and bodies stay in private tmpfs even when the CLI fails or times out.
     with tempfile.TemporaryFile(dir="/tmp") as stdout, tempfile.TemporaryFile(dir="/tmp") as stderr:
-        with subprocess.Popen(["/opencode", *args], env=ENV, stdin=subprocess.DEVNULL,
+        with subprocess.Popen(["/opencode", *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=stdout, stderr=stderr, start_new_session=True) as command:
             try:
                 code = command.wait(timeout)
@@ -584,13 +607,14 @@ def native_config(port):
     }
 
 
-def prepare_workspace(credential, project, port):
+def prepare_workspace(project, credential=None, port=None):
     os.umask(0o077)
     for name in ("CONFIG", "DATA", "CACHE", "STATE"):
         (Path(ENV[f"XDG_{name}_HOME"]) / "opencode").mkdir(parents=True)
-    (Path(ENV["XDG_CONFIG_HOME"]) / "opencode/opencode.json").write_bytes(compact(native_config(port)))
-    (Path(ENV["XDG_DATA_HOME"]) / "opencode/auth.json").write_bytes(
-        compact({PROVIDER: {"type": "api", "key": credential}}))
+    if credential:
+        (Path(ENV["XDG_CONFIG_HOME"]) / "opencode/opencode.json").write_bytes(compact(native_config(port)))
+        (Path(ENV["XDG_DATA_HOME"]) / "opencode/auth.json").write_bytes(
+            compact({PROVIDER: {"type": "api", "key": credential}}))
     Path("/etc/passwd").write_text(
         f"fixture:x:{os.getuid()}:{os.getgid()}:Offline:{HOME}:/bin/sh\n", encoding="ascii")
     Path("/etc/hosts").write_text("127.0.0.1 localhost\n", encoding="ascii")
@@ -642,18 +666,27 @@ class NativeService:
     def confirm(self):
         require(self.read_record() == self.record, "native-service-changed")
 
-    def request(self, method, path, expected, label, body=None):
+    def request(self, method, path, expected, label, body=None, *, limit=65536, nullable_location=False):
         self.confirm()
         # Direct loopback only. http.client does not use proxy variables or follow redirects.
-        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as connection:
+        # Generation against the HTTPS fixture deliberately fails. Only the
+        # upstream observation is evidence, never an API response or its body.
+        timeout = 10 if expected is None else 4
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)) as connection:
             connection.request(method, path, None if body is None else compact(body), {
                 "Authorization": self.authorization, "Content-Type": "application/json",
             })
             response = connection.getresponse()
-            data = response.read(65537)
             emit("native-api", phase=label, http=response.status)
-            require(response.status == expected and len(data) <= 65536, "native-api-contract")
+            data = response.read(limit + 1)
+            require(len(data) <= limit, "native-api-limit")
         self.confirm()
+        if nullable_location and response.status in (400, 422):
+            return None
+        if expected is None:
+            require(200 <= response.status < 300 or 400 <= response.status < 600, "native-api-contract")
+            return
+        require(response.status == expected, "native-api-contract")
         if expected == 204:
             require(not data, "native-api-unexpected-body")
             return None
@@ -701,13 +734,17 @@ def model_list(attempts, watch=()):
     raise ProbeError("fixture-model-not-visible")
 
 
-def model_ref_contract(spec):
+def text_fields(spec):
     schema = spec["paths"][GENERATE]["post"]["requestBody"]["content"]["application/json"]["schema"]
     if "$ref" in schema:
         pointer = schema["$ref"]
         require(pointer.startswith("#/components/schemas/"), "generate-body-schema")
         schema = spec["components"]["schemas"][pointer.rsplit("/", 1)[1]]
-    body_fields = schema["properties"]
+    return schema["properties"]
+
+
+def model_ref_contract(spec):
+    body_fields = text_fields(spec)
     model = body_fields["model"]
     fields = spec["components"]["schemas"]["Model.Ref"]["properties"]
     return ({"$ref": "#/components/schemas/Model.Ref"} in model["anyOf"]
@@ -974,14 +1011,216 @@ def serving(server):
             thread.join(timeout=3)
 
 
-def worker(parent, case, follow_current):
+def start_service(watch, env=ENV):
+    code, out, _ = cli("--version", watch=watch, env=env)
+    require(code == 0 and out.strip() == b"opencode v2.5.1", "cli-version")
+    emit("version", version="2.5.1", realOpenCode=True)
+    code, out, _ = cli("api", "GET", "/openapi.json", watch=watch, env=env)
+    spec = parse_json(out)
+    require(code == 0 and isinstance(spec, dict), "openapi-unavailable")
+    require(model_ref_contract(spec), "generate-model-ref-contract")
+    emit("contract", accountSelector=False, modelFields=["id", "providerID", "variant"])
+    return NativeService(), spec
+
+
+def google_shape(path, headers, body, keys, prompt, project, personal, previous):
+    api = headers.get_all("x-goog-api-key", [])
+    bearer = headers.get_all("Authorization", [])
+    auth = "unexpected"
+    if not bearer and api == [keys["key"]]:
+        auth = "key-as-api-key"
+    elif not bearer and api == [keys["access"]]:
+        auth = "oauth-as-api-key"
+    elif not api and bearer == ["Bearer " + keys["access"]]:
+        auth = "oauth-bearer"
+    other = [v for k, v in headers.items() if k.lower() not in ("authorization", "x-goog-api-key")]
+    envelope = [path, body, other]
+    fields = {"input", "model", "stream", "store", "generation_config", "safety_settings", "service_tier",
+              "tools", "system_instruction", "previous_interaction_id"}
+    return {
+        "path": path if path in (INTERACTIONS, QUOTA) else "unexpected",
+        "auth": auth,
+        "expectedModel": body.get("model") == GOOGLE_MODEL,
+        "promptSeen": contains(body.get("input"), prompt),
+        "singleInput": body.get("input") == [{"type": "user_input", "content": [{"type": "text", "text": prompt}]}],
+        "knownFields": body.keys() <= fields,
+        "storeOff": body.get("store") is False,
+        "system": bool(body.get("system_instruction")),
+        "tools": bool(body.get("tools") or any(isinstance(step, dict) and step.get("added_tools")
+                                               for step in body.get("input", []))),
+        "projectMarker": contains(envelope, project[0]),
+        "fileMarker": any(contains(envelope, item) for item in project[1:]),
+        "globalMarker": contains(envelope, personal),
+        "history": bool(body.get("previous_interaction_id")) or any(contains(envelope, p) for p in previous),
+        "credentialElsewhere": any(contains(envelope, key) for key in keys.values()),
+    }
+
+
+def google_matches(row, session, auth):
+    if (row["auth"] != auth or row["path"] != (QUOTA if session else INTERACTIONS)
+            or not row["expectedModel"] or not row["promptSeen"]
+            or not row["singleInput"] or not row["knownFields"] or not row["storeOff"]
+            or any(row[k] for k in ("tools", "fileMarker", "history", "credentialElsewhere"))):
+        return False
+    if session:
+        # Verify both the positive control and the empty-directory counterexample.
+        return (session in ("project", "empty", "no-history") and row["system"] and row["globalMarker"]
+                and row["projectMarker"] == (session == "project"))
+    return not any(row[k] for k in ("system", "projectMarker", "globalMarker"))
+
+
+class GooglePost(QuietHandler):
+    def do_POST(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        require(self.headers.get_all("Host") in ([GOOGLE_HOST], [GOOGLE_HOST + ":443"])
+                and len(lengths) == 1 and 0 < int(lengths[0]) <= 1024 * 1024
+                and not self.headers.get("Transfer-Encoding"), "google-envelope")
+        body = json.loads(self.rfile.read(int(lengths[0])), object_pairs_hook=unique_fields)
+        require(isinstance(body, dict), "google-body")
+        with self.server.lock:
+            reply = self.server.reply(self.path, self.headers, body)
+        self.respond(*reply)
+
+
+class GoogleConnect(QuietHandler):
+    def do_CONNECT(self):
+        # Terminate TLS here. There is no upstream socket or DNS lookup.
+        if self.path != GOOGLE_HOST + ":443":
+            with self.server.lock:
+                self.server.denied += 1
+            self.respond(403, FAILURE, "application/json")
+            return
+        self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as secure:
+            GooglePost(secure, self.client_address, self.server)
+
+
+class GoogleLab(http.server.ThreadingHTTPServer):
+    def __init__(self, keys, project, personal):
+        super().__init__(("127.0.0.1", 0), GoogleConnect)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain("/tmp/lab.crt", "/tmp/lab.key")
+        self.keys, self.project, self.personal = keys, project, personal
+        self.lock, self.received = threading.Lock(), threading.Event()
+        self.prompt, self.previous, self.rows = None, [], []
+        self.invalid = False
+        self.denied = 0
+
+    def reply(self, path, headers, body):
+        require(self.prompt and len(self.rows) < 8, "google-unexpected-post")
+        self.rows.append(google_shape(path, headers, body, self.keys, self.prompt,
+                                      self.project, self.personal, self.previous))
+        self.received.set()
+        return 401, FAILURE, "application/json"
+
+    def handle_error(self, *_args):
+        self.invalid = True  # Never print an exception, request or peer address.
+
+    def generate(self, service, name, model, auth, evidence, session=None, directory=None):
+        path, body = GENERATE, {"model": model}
+        if session:
+            created = service.request("POST", "/api/session", 200, name + "-create", {
+                "title": "offline", "location": {"directory": directory}, "model": model,
+                "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+            }, nullable_location=directory is None)
+            if created is None:
+                emit("location-null", accepted=False)
+                return
+            path = "/api/session/" + safe_id(created["data"]["id"]) + "/generate"
+            # Internal SessionGenerate supports history:false. Test that adding
+            # this undeclared field to the public 2.5.1 POST does not isolate it.
+            body = {"history": False, "system": ""} if session == "no-history" else {}
+        with self.lock:
+            self.prompt = "offline-" + nonce()
+            self.received.clear()
+        service.request("POST", path, None, name, {**body, "prompt": self.prompt}, limit=LIMIT)
+        if not self.received.wait(3):
+            raise ProbeError("google-capture-error" if self.invalid else "google-post-not-observed")
+        with self.lock:
+            rows, self.rows = self.rows, []
+            self.previous.append(self.prompt)
+            self.prompt = None
+        evidence.check(name, len(rows) == 1 and google_matches(rows[0], session, auth), requests=rows)
+
+
+def google_ready(rows):
+    return isinstance(rows, list) and all(
+        sum(1 for row in rows if isinstance(row, dict) and row.get("providerID") == provider
+            and row.get("id") == GOOGLE_MODEL) == 1 for provider in ("google", PLAN))
+
+
+def generation_routes(spec):
+    # Public route templates only. Inventory candidates without invoking them.
+    return sorted(path for path, operations in spec["paths"].items()
+                  if "post" in operations and re.fullmatch(r"/api/[a-zA-Z0-9_/.{}-]{1,120}", path)
+                  and re.search(r"/(generate|chat|completions?|prompt|messages?|responses?|inference)(/|$)", path))
+
+
+@contextlib.contextmanager
+def google_environment(project, lab_type=GoogleLab):
+    prepare_workspace(project)
+    personal = "global-" + nonce()
+    (Path(ENV["XDG_CONFIG_HOME"]) / "opencode/AGENTS.md").write_text(personal + "\n", encoding="ascii")
+    Path("/tmp/empty").mkdir()
+    keys = {k: nonce() for k in ("key", "access", "refresh")}
+    cert = subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-days", "1",
+                           "-nodes", "-keyout", "/tmp/lab.key", "-out", "/tmp/lab.crt",
+                           "-subj", "/CN=offline.invalid", "-addext", "subjectAltName=DNS:" + GOOGLE_HOST],
+                          env={"OPENSSL_CONF": "/dev/null"}, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    require(cert.returncode == 0, "google-test-certificate")
+    with serving(lab_type(keys, project, personal)) as lab:
+        proxy = f"http://127.0.0.1:{lab.server_port}"
+        env = dict(ENV, HTTPS_PROXY=proxy, https_proxy=proxy, NO_PROXY="localhost,127.0.0.1",
+                   no_proxy="localhost,127.0.0.1", NODE_EXTRA_CA_CERTS="/tmp/lab.crt")
+        service, spec = start_service(keys.values(), env)
+        for provider, value in [
+            ("google", {"type": "key", "key": keys["key"]}),
+            (PLAN, {"type": "oauth", "methodID": "google", "access": keys["access"],
+                    "refresh": keys["refresh"], "expires": int(time.time() * 1000) + 3600000}),
+        ]:
+            service.request("POST", "/api/credential", 200, provider, {
+                "integrationID": provider, "label": "simulated", "activate": True, "value": value})
+        for attempt in range(1, 11):
+            if google_ready(service.request("GET", "/api/model", 200, "catalog", limit=LIMIT)["data"]):
+                emit("catalog-ready", attempts=attempt, bothProviders=True, model=GOOGLE_MODEL)
+                break
+            time.sleep(0.25)
+        else:
+            raise ProbeError("google-models-not-visible")
+        yield lab, service, env, spec
+
+
+def google_experiment(project, evidence):
+    with google_environment(project) as (lab, service, _, spec):
+        evidence.check("text-input-contract", set(text_fields(spec)) == {"model", "prompt"},
+                       candidatePosts=generation_routes(spec))
+        session_api = spec["paths"]["/api/session/{sessionID}/generate"]["post"]
+        session_body = session_api["requestBody"]["content"]["application/json"]["schema"]
+        evidence.check("session-prompt-only", set(session_body["properties"]) == {"prompt"}
+                       and session_body.get("additionalProperties") is False)
+        plan = {"providerID": PLAN, "id": GOOGLE_MODEL}
+        lab.generate(service, "key-text", {"providerID": "google", "id": GOOGLE_MODEL}, "key-as-api-key", evidence)
+        lab.generate(service, "plan-text", plan, "oauth-as-api-key", evidence)
+        for location, directory in (("project", "/workspace"), ("empty", "/tmp/empty"),
+                                    ("no-history", "/tmp/empty"), ("null", None)):
+            lab.generate(service, "plan-session-" + location, plan, "oauth-bearer", evidence, location, directory)
+    evidence.check("google-capture", not lab.invalid)
+
+
+def worker(parent, case, follow_current, google_contract):
     guard(parent)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
     emit("sandbox", emptyHome=True, loopbackOnly=True, privateNamespaces=True)
-    keys = {label: "sk-fixture-" + nonce() for label in ("A", "B")}
     project = ["fixture-project-" + nonce() for _ in range(3)]
     evidence = Evidence()
+    if google_contract:
+        google_experiment(project, evidence)
+        emit("result", status="FAIL" if evidence.failed else "PASS", completed=True, realOpenCode=True,
+             transportOnly=True, realAuthorizationVerified=False)
+        return WORKER_UNSAFE if evidence.failed else 0
+    keys = {label: "sk-fixture-" + nonce() for label in ("A", "B")}
     prompt = "fixture-prompt-" + nonce()
     ticket, watch = None, ()
     with contextlib.ExitStack() as stack:
@@ -992,18 +1231,10 @@ def worker(parent, case, follow_current):
             bridge = stack.enter_context(serving(Bridge(issuer)))
             ticket = issuer.issue(prompt)
             watch = (ticket, *keys.values())
-            prepare_workspace(ticket, project, bridge.server_port)
+            prepare_workspace(project, ticket, bridge.server_port)
         else:
-            prepare_workspace(keys["A"], project, server.server_port)
-        code, out, _ = cli("--version", watch=watch)
-        require(code == 0 and out.strip() == b"opencode v2.5.1", "cli-version")
-        emit("version", version="2.5.1", realOpenCode=True)
-        code, out, _ = cli("api", "GET", "/openapi.json", watch=watch)
-        spec = parse_json(out)
-        require(code == 0 and isinstance(spec, dict), "openapi-unavailable")
-        require(model_ref_contract(spec), "generate-model-ref-contract")
-        emit("contract", accountSelector=False, modelFields=["id", "providerID", "variant"])
-        service = NativeService()
+            prepare_workspace(project, keys["A"], server.server_port)
+        service, _ = start_service(watch)
         model_list(5, watch)
         experiment = Experiment(server, service, evidence, prompt, ticket)
         experiment.warmup()
@@ -1068,6 +1299,47 @@ def controlled_self_test():
                 and issuer.blocked_echo == (case if case.startswith("echo-") else None), "self-test-" + case)
 
 
+def google_self_test():
+    rows = [{"id": GOOGLE_MODEL, "providerID": p} for p in ("google", PLAN)]
+    require(google_ready(rows) and not google_ready(rows[:1]) and not google_ready(rows * 2),
+            "self-test-google-catalog")
+    keys = {k: nonce() for k in ("key", "access", "refresh")}
+    prompt, personal, prior = nonce(), nonce(), nonce()
+    project = [nonce(), nonce(), nonce()]
+    clean = {"model": GOOGLE_MODEL, "store": False,
+             "input": [{"type": "user_input", "content": [{"type": "text", "text": prompt}]}]}
+    headers = http.client.HTTPMessage()
+
+    def sample(path=INTERACTIONS, **extra):
+        row = google_shape(path, headers, {**clean, **extra}, keys, prompt, project, personal, [prior])
+        require(not any(contains(row, x) for x in (*keys.values(), *project, prompt, personal, prior)),
+                "self-test-google-redaction")
+        return row
+
+    for key, auth in (("key", "key-as-api-key"), ("access", "oauth-as-api-key")):
+        headers["X-Goog-Api-Key"] = keys[key]
+        require(google_matches(sample(), None, auth) and not google_matches(sample(QUOTA), None, auth)
+                and not google_matches(sample(input=clean["input"] * 2), None, auth)
+                and not google_matches(sample(store=True), None, auth)
+                and not google_matches(sample(messages=[]), None, auth)
+                and not google_matches(sample(system_instruction=personal), None, auth),
+                "self-test-google-text")
+        del headers["X-Goog-Api-Key"]
+    headers["Authorization"] = "Bearer " + keys["access"]
+    session = sample(QUOTA, system_instruction=personal + project[0])
+    require(google_matches(session, "project", "oauth-bearer") and session["globalMarker"]
+            and not google_matches(sample(QUOTA), "project", "oauth-bearer"), "self-test-google-session")
+    empty = sample(QUOTA, system_instruction=personal)
+    require(google_matches(empty, "empty", "oauth-bearer") and google_matches(empty, "no-history", "oauth-bearer")
+            and not google_matches(session, "empty", "oauth-bearer")
+            and not google_matches(sample(QUOTA), "empty", "oauth-bearer"), "self-test-google-empty")
+    headers["x-goog-api-key"] = keys["key"]
+    dirty = sample(QUOTA + "?" + keys["access"], tools=[{}], extra=[prior, project[2], keys["refresh"]])
+    require(dirty["auth"] == dirty["path"] == "unexpected"
+            and all(dirty[k] for k in ("history", "fileMarker", "tools", "credentialElsewhere")),
+            "self-test-google-mixed")
+
+
 def self_test():
     args = sandbox_args()
     require(all(flag in args for flag in ("--unshare-all", "--unshare-user", "--disable-userns",
@@ -1113,7 +1385,7 @@ def self_test():
     request = {"content": {"application/json": {"schema": payload}}}
     spec = {"components": {"schemas": {"Model.Ref": ref}},
             "paths": {GENERATE: {"post": {"requestBody": request}}}}
-    require(model_ref_contract(spec), "self-test-model-ref")
+    require(model_ref_contract(spec) and generation_routes(spec) == [GENERATE], "self-test-model-ref")
     ref["properties"]["credentialID"] = {}
     require(not model_ref_contract(spec), "self-test-model-ref-change")
     config = native_config(12345)
@@ -1121,7 +1393,8 @@ def self_test():
             and config["provider"][PROVIDER]["npm"] == "@ai-sdk/openai-compatible"
             and key.encode() not in compact(config), "self-test-v1-config")
     controlled_self_test()
-    emit("self-test", status="PASS", realOpenCode=False, mockIssuer=True)
+    google_self_test()
+    emit("self-test", status="PASS", realOpenCode=False, mockIssuer=True, googleFixture=True)
 
 
 def interrupted(_signum, _frame):
@@ -1130,24 +1403,27 @@ def interrupted(_signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inside", help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--self-test", action="store_true", help="check fixture logic without networking or OpenCode")
-    modes.add_argument("--inside", help=argparse.SUPPRESS)
     modes.add_argument("--controlled", action="store_true", help="compare a mock one-use issuer and final upstream")
-    parser.add_argument("--follow-current", action="store_true", help="allow native account changes, not unauthenticated sends")
-    parser.add_argument("--case", choices=CONTROLLED, help=argparse.SUPPRESS)
+    modes.add_argument("--google-contract", action="store_true",
+                       help="compare Google key and AI Plan OAuth transports against isolated HTTPS 401s")
+    modes.add_argument("--follow-current", action="store_true", help="allow native account changes, not unauthenticated sends")
+    modes.add_argument("--case", choices=CONTROLLED, help=argparse.SUPPRESS)
     parser.add_argument("--opencode", help="absolute path to the official standalone Linux x64 binary")
     args = parser.parse_args()
-    if args.follow_current and (args.controlled or args.self_test or args.case):
-        parser.error("--follow-current is only available for the direct native experiment")
+    if (args.inside and (args.controlled or args.self_test)) or (args.case and not args.inside):
+        parser.error("invalid worker mode")
     signal.signal(signal.SIGTERM, interrupted)
     try:
         if args.self_test:
             self_test()
             return 0
         if args.inside:
-            return worker(json.loads(args.inside), args.case, args.follow_current)
-        return launch(args.opencode or os.environ.get("OPENCODE_SMOKE_BIN"), args.controlled, args.follow_current)
+            return worker(json.loads(args.inside), args.case, args.follow_current, args.google_contract)
+        mode = "--google-contract" if args.google_contract else "--follow-current" if args.follow_current else None
+        return launch(args.opencode or os.environ.get("OPENCODE_SMOKE_BIN"), args.controlled, mode)
     except KeyboardInterrupt:
         emit("result", status="ERROR", completed=False, reason="interrupted")
         return 130

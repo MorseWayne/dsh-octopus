@@ -7,8 +7,9 @@ import { modelLimit, providerLimit, publicSnapshot, type ProviderSnapshot } from
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
 import { lockService } from './service-peer.ts';
-import { projectProviders, serviceRows } from './service-catalog.ts';
+import { loginCatalog, projectProviders, serviceRows } from './service-catalog.ts';
 import { nativeTextTargets } from './native-text-targets.ts';
+import { loginHeader, loginHistory, type LoginHistory, type LoginResult } from './login-history.ts';
 
 const limits = { info: 64 * 1024, integration: 1024 * 1024, provider: 2 * 1024 * 1024, model: 16 * 1024 * 1024 };
 type Service = Awaited<ReturnType<typeof lockService>>;
@@ -18,9 +19,17 @@ const nonce = () => randomBytes(24).toString('hex');
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const viewMs = 5 * 60_000;
 
+type SessionRead = { thread: string; part: 'info' | 'messages' | 'inbox' | 'instructions' };
+function sessionPath({ thread, part }: SessionRead) {
+  if (!/^[a-zA-Z0-9_-]{1,160}$/.test(thread)) throw new Error();
+  const path = '/session/' + thread;
+  if (part === 'instructions') return '/api/experimental' + path + '/instructions/entries';
+  return '/api' + path + (part === 'messages' ? '/message?limit=200&order=asc' : part === 'inbox' ? '/inbox' : '');
+}
+
 // One direct, verified socket per request. No pooling, proxy resolution,
 // redirects, fallback dial or automatic resend after an ambiguous failure.
-async function exchange(service: Service, resource: keyof typeof limits | Send, signal: AbortSignal) {
+async function exchange(service: Service, resource: keyof typeof limits | Send | SessionRead, signal: AbortSignal) {
   signal.throwIfAborted();
   const host = '127.0.0.1';
   const socket = connect({ host, port: service.port, family: 4, signal });
@@ -30,9 +39,10 @@ async function exchange(service: Service, resource: keyof typeof limits | Send, 
     const authorization = await service.authorize(socket);
     signal.throwIfAborted();
     if (socket.destroyed || !socket.writable) throw new Error();
-    const send = typeof resource !== 'string';
-    const limit = send ? 192 * 1024 : limits[resource];
-    const path = send ? '/api/experimental/generate/text' : '/api/' + resource;
+    const send = typeof resource !== 'string' && 'prompt' in resource;
+    const limit = send ? 192 * 1024 : typeof resource === 'string' ? limits[resource]
+      : resource.part === 'messages' ? 8 * 1024 * 1024 : limits.info;
+    const path = send ? '/api/experimental/generate/text' : typeof resource === 'string' ? '/api/' + resource : sessionPath(resource);
     const payload = send ? JSON.stringify({ model: resource.model, prompt: resource.prompt }) : undefined;
     if (send) {
       service.checkOutput(resource.prompt.replace(/[\s\u200b-\u200f\ufeff]/g, ''));
@@ -66,7 +76,7 @@ async function exchange(service: Service, resource: keyof typeof limits | Send, 
   } finally { socket.destroy(); }
 }
 
-async function inspect(service: Service, signal: AbortSignal) {
+async function catalog(service: Service, signal: AbortSignal) {
   const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
   if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
   const rows = async (name: 'integration' | 'provider' | 'model', limit: number) =>
@@ -76,9 +86,45 @@ async function inspect(service: Service, signal: AbortSignal) {
   const models = await rows('model', modelLimit);
   const snapshot = projectProviders(integrations, providers, models);
   service.checkOutput(JSON.stringify(snapshot));
+  signal.throwIfAborted();
+  return { integrations, providers, models, snapshot };
+}
+
+async function inspect(service: Service, signal: AbortSignal) {
+  const { integrations, providers, models, snapshot } = await catalog(service, signal);
   const targets = nativeTextTargets(service.instance, integrations, providers, models);
   signal.throwIfAborted();
   return { snapshot, targets, integrations };
+}
+
+/** Dispatch consumes only exact provider/model -> integration relationships.
+ * The service never receives a project, a prompt or a credential query. */
+export async function readLoginCatalog(caller: AbortSignal) {
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
+  try {
+    const service = await lockService(signal);
+    try {
+      const { integrations, providers, models } = await catalog(service, signal);
+      return loginCatalog(integrations, providers, models);
+    } finally { await service.close(); }
+  } catch { throw new Error('OpenCode service unavailable'); }
+}
+
+// Only a thread created by this grant's pinned ACP process may reach this
+// reader. Never list sessions, fetch a different thread or return native rows.
+export async function readLoginHistory(caller: AbortSignal, thread: string, mode: string, model: string,
+  previous?: LoginHistory, result?: LoginResult) {
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
+  const service = await lockService(signal);
+  try {
+    const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
+    if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
+    const get = (part: SessionRead['part']) => exchange(service, { thread, part }, signal);
+    const identity = loginHeader(thread, mode, model, await get('info'));
+    const [messages, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
+    signal.throwIfAborted();
+    return loginHistory(identity, mode, model, messages, inbox, instructions, previous, result);
+  } finally { await service.close(); }
 }
 
 export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void): Promise<ProviderSnapshot> {

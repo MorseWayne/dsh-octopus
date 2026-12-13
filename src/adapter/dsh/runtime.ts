@@ -10,6 +10,7 @@ import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
 import { createOpenCodeIdentities } from '../engines/opencode/identities.ts';
+import { createNativeLogin } from '../engines/opencode/native-login.ts';
 import { OPENCODE_ELF_SHA256 } from '../engines/opencode/pinned-cli.ts';
 import { installOpenCodeAccounts, installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
@@ -180,13 +181,18 @@ export class TeamRouter {
         if (status?.command && status.command === resolveLocalAgentCommand('opencode', entry.command).command) return status;
       },
     });
+    const login = createNativeLogin(() => {
+      const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
+      if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
+    }, () => this.localAgents.discovery.invalidate(), identities?.reservedLocalModels);
+    ctx.on('loader/volatile-update', login.checkSettings);
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
     }, {
       adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
         createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
-        createOpenCodeAdapter(stateDir, undefined, identities?.turns, identities?.routingAccounts),
+        createOpenCodeAdapter(stateDir, undefined, identities?.turns, identities?.routingAccounts, login),
       ]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
@@ -201,7 +207,7 @@ export class TeamRouter {
       if (this.stopped || !effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.enabled)
         return undefined;
       return configuration.routing.get();
-    });
+    }, login);
     if (identities) installOpenCodeAccounts(ctx, {
       manage: action => identities.manage(owner, action),
       busy: identities.busy,

@@ -3,6 +3,7 @@ import type { ScenarioRouteRule } from './scenario-routing.ts';
 import { OPENCODE_PAID_DURATION_MS, type ZenPaidGrant } from './local-agent-accounts.ts';
 import { LocalTurnFailure } from './local-turn-failure.ts';
 import { localModelRef } from './opencode-local.ts';
+import { nativeLoginModel } from './opencode-login.ts';
 
 export const OPEN_CODE_VERSION = '2.5.1';
 
@@ -105,6 +106,8 @@ export function hasOpenCodeExplicitTarget(request: object, accountId: string, mo
 /** Check one exact identity. Neither a syntactically valid ID nor a catalog match grants billing. */
 function selectable(status: LocalAgentStatus, row: CatalogEntry, accountId?: string) {
   const { id: model, openCode } = row;
+  if (openCode?.origin === 'native') return status.id === 'opencode' && accountId === undefined && nativeLoginModel(row) &&
+    !status.accounts?.some(a => a.models?.includes(model));
   const local = localModelRef(model);
   if ((!local && !isOpenCodeModelId(model)) || row.cliModelByEffort ||
       (row.cliModel !== undefined && row.cliModel !== model)) return false;
@@ -194,8 +197,8 @@ const failures = {
     'OpenCode 旧绑定不可用或程序已更换。请检查原绑定和已保存的程序。'],
   opencode_local_changed: ['host', 'The bound OpenCode configuration or login changed or became unreadable. Check the existing binding and update affected routes.',
     '已绑定的 OpenCode 配置或登录已变化或无法读取。请检查原绑定并更新受影响的路由。'],
-  opencode_auth: ['upstream', 'OpenCode authentication failed. Check Zen access for the selected identity without sharing a key in chat.',
-    'OpenCode 认证失败。请检查当前身份的 Zen 访问资格，勿在聊天中粘贴密钥。'],
+  opencode_auth: ['upstream', 'OpenCode authentication failed. Check the selected provider login without sharing a key in chat.',
+    'OpenCode 认证失败。请检查所选供应商的登录状态，勿在聊天中粘贴密钥。'],
   opencode_forbidden: ['upstream', 'OpenCode provider denied access. Check model permissions for this identity.',
     '服务商拒绝访问。请检查当前身份能否使用此模型。'],
   opencode_rate_limit: ['upstream', 'OpenCode rate limited (HTTP 429). Check quota and wait for the limit to reset before deciding whether to retry.',

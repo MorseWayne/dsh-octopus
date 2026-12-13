@@ -1,0 +1,160 @@
+import { randomBytes } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readlink, realpath, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { catalogId } from '../../../core/opencode-providers.ts';
+import { loginModel } from '../../../core/opencode-login.ts';
+import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
+import { exchange, type OpenCodeTurn } from './acp.ts';
+import { modelSettings } from './catalog.ts';
+import type { LoginSelection } from './native-login.ts';
+import type { LoginResult } from './login-history.ts';
+import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, snapshotOpenCodeCli } from './pinned-cli.ts';
+import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
+import { projectWorkspace } from './workspace.ts';
+
+// 2.5.1 file-access authorizes internal reads relative to the session cwd.
+// External reads also require external_directory, denied at both layers.
+// No other file trees are mounted below the read-only /workspace.
+const readable = ['.', 'README*.md', 'LICENSE', 'package.json', 'tsconfig.json',
+  ...['src', 'test', 'tests', 'docs'].flatMap(dir => [dir, dir + '/*'])];
+
+export function loginConfig(model: string, integration: string, mode: string, proposal = false) {
+  if (!loginModel(model) || !catalogId(integration)) throw new OpenCodeFailure('opencode_model');
+  const provider = model.slice(0, model.indexOf('/'));
+  const paths = proposal ? [] : readable;
+  const permissions = [{ action: '*', resource: '*', effect: 'deny' },
+    ...paths.map(resource => ({ action: 'read', resource, effect: 'allow' }))];
+  const settings = modelSettings(model);
+  return {
+    ...settings, enabled_providers: [provider], default_agent: mode,
+    agents: { ...settings.agents, [mode]: { mode: 'primary', model, permissions,
+      system: proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
+        : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.' } },
+    update: 'disable', share: 'disabled', snapshots: false, automations: false, warming: false,
+    permissions,
+    policies: [
+      ...['provider.use', 'integration.use', 'integration.connect', 'mcp.use', 'plugin.use', 'skill.use',
+        'websearch.use', 'tool.use', 'experimental.permission.save', 'experimental.server.pair']
+        .map(action => ({ action, resource: '*', effect: 'deny' })),
+      { action: 'provider.use', resource: provider, effect: 'allow' },
+      { action: 'integration.use', resource: integration, effect: 'allow' },
+      { action: 'integration.use', resource: integration + '#*', effect: 'allow' },
+      ...paths.map(path => ({ action: 'tool.use', resource: 'read:' + path, effect: 'allow' })),
+    ],
+  };
+}
+
+type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill'> & {
+  prompt: string;
+  command: string; signal: AbortSignal; workspace: FileHandle; login: LoginSelection;
+  checkWorkspace(completed?: boolean): void;
+  submitProposal?: () => void;
+  requireLoad?: boolean;
+};
+
+// systemd-resolved owns its generated stub. Never bind that service-writable
+// file or accept an arbitrary symlink target. This sandbox shares the host's
+// network namespace, so the fixed local stub works without any search domains.
+export async function loginResolver(temp: string) {
+  const path = '/etc/resolv.conf';
+  const entry = await lstat(path);
+  if (entry.isSymbolicLink() && entry.uid === 0 &&
+      resolve('/etc', await readlink(path)) === '/run/systemd/resolve/stub-resolv.conf') {
+    await assertTrustedDirectory('/etc', 0);
+    const stub = join(temp, 'resolv.conf');
+    await writeFile(stub, 'nameserver 127.0.0.53\n', { flag: 'wx', mode: 0o400 });
+    return stub;
+  }
+  return trustedFile(path);
+}
+
+// The standalone ACP server owns its login and session history. It alone gets
+// the OpenCode data directory and network. There is no shell, helper binary,
+// user home/config, host socket or shared tool bridge.
+export async function loginSession(input: Input) {
+  const { command, signal, login } = input;
+  const uid = process.getuid?.();
+  if (process.platform !== 'linux' || process.arch !== 'x64' || uid === undefined || uid !== process.geteuid?.() ||
+      process.env.OPENCODE_DB || process.env.OPENCODE_TEST_HOME) throw new OpenCodeFailure('opencode_sandbox');
+  const check = (finished = false) => {
+    signal.throwIfAborted();
+    login.check();
+    input.checkWorkspace(finished);
+  };
+  check();
+  const root = process.env.XDG_DATA_HOME || join(homedir(), '.local/share');
+  const data = join(root, 'opencode');
+  const source = await realpath('/proc/self/fd/' + input.workspace.fd);
+  if ((source + '/').startsWith(data + '/') || (data + '/').startsWith(source + '/'))
+    throw new OpenCodeFailure('opencode_workspace');
+  const storage = await lstat(data, { bigint: true });
+  if (!isAbsolute(root) || await realpath(data) !== data || storage.uid !== BigInt(uid))
+    throw new OpenCodeFailure('opencode_sandbox');
+  await assertTrustedDirectory(data, uid);
+  const identity = [data, storage.dev, storage.ino].join('/');
+  const { previous } = login;
+  if (previous && previous.data !== identity) throw new OpenCodeFailure('opencode_session_mismatch');
+  await login.preflight(signal);
+  const bwrap = await trustedFile('/usr/bin/bwrap');
+  const tempRoot = await realpath(tmpdir());
+  await assertTrustedDirectory(tempRoot, uid);
+  const temp = await mkdtemp(join(tempRoot, 'octo-login-'));
+  try {
+    const workspace = join(temp, 'workspace');
+    const config = join(temp, 'opencode.json');
+    const passwd = join(temp, 'passwd');
+    const mode = previous?.mode ?? 'octopus-read-' + randomBytes(12).toString('hex');
+    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal);
+    await writeFile(config, JSON.stringify(settings), { flag: 'wx', mode: 0o400 });
+    await writeFile(passwd, 'root:x:0:0:Octopus:/home/agent:/bin/false\n', { flag: 'wx', mode: 0o400 });
+    await mkdir(workspace);
+    // For a proposal the approved bytes are already in the prompt. No
+    // checkout, repository metadata or sibling file enters the sandbox.
+    if (!input.submitProposal)
+      await projectWorkspace(input.workspace, workspace, signal).catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
+    const args = ['--unshare-all', '--share-net', '--unshare-user', '--disable-userns', '--die-with-parent',
+      '--new-session', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
+      '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home/agent',
+      '--perms', '0700', '--dir', '/tmp/runtime', '--perms', '0500', '--file', '3', '/bin/opencode',
+      '--ro-bind', passwd, '/etc/passwd', '--ro-bind', config, '/etc/opencode/opencode.json', '--bind', data, '/native/opencode',
+      '--ro-bind', workspace, '/workspace'];
+    const env = {
+      HOME: '/home/agent', PATH: '/bin', TMPDIR: '/tmp', PWD: '/workspace', XDG_RUNTIME_DIR: '/tmp/runtime',
+      XDG_DATA_HOME: '/native', OPENCODE_CONFIG_CONTENT: JSON.stringify(settings),
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_LSP: '1',
+      OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
+    };
+    for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);
+    const libs = ['libc.so.6', 'libpthread.so.0', 'libdl.so.2', 'libm.so.6', 'libssl.so.3', 'libcrypto.so.3'];
+    for (const file of ['/lib64/ld-linux-x86-64.so.2', ...libs.map(lib => '/lib/x86_64-linux-gnu/' + lib),
+      '/etc/ssl/certs/ca-certificates.crt', '/etc/hosts'])
+      args.push('--ro-bind', await trustedFile(file), file);
+    args.push('--ro-bind', await loginResolver(temp), '/etc/resolv.conf');
+    args.push('--chdir', '/workspace', '--remount-ro', '/', '--', '/bin/opencode', 'acp');
+    const cli = await snapshotOpenCodeCli(command, OPENCODE_ELF_SHA256,
+      await openCodeCliFingerprint(command, OPENCODE_ELF_SHA256), temp, signal);
+    try {
+      check();
+      const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, { useDelegation: false, pinnedFile: cli.fd });
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      try {
+        let completed: LoginResult | undefined;
+        const result = await exchange(child, signal, {
+          model: login.model, prompt: input.prompt, checkWorkspace() { check(); input.submitProposal?.(); },
+          ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
+          ...(input.onEvent && { onEvent: input.onEvent }),
+        }, undefined, undefined, { mode, model: login.model, revalidate: login.revalidate,
+          ...(previous && { previous }), ...(input.submitProposal && { proposal: true }),
+          ...(input.requireLoad && { requireLoad: true }), completed(value) { completed = value; } });
+        check(true);
+        const bound = !input.submitProposal && result.declared.loadSession && !!completed &&
+          await login.bind(signal, result.thread, mode, identity, completed);
+        check(true);
+        if (!bound && (previous || input.requireLoad)) throw new OpenCodeFailure('opencode_session_mismatch');
+        return { ...result, bound };
+      } finally { stop(); await closed; }
+    } finally { await cli.close(); }
+  } finally { await rm(temp, { recursive: true, force: true }); }
+}

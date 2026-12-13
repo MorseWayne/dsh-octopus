@@ -1,0 +1,792 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { registerHooks } from 'node:module';
+import { join } from 'node:path';
+import { Duplex, PassThrough } from 'node:stream';
+import { test, type TestContext } from 'node:test';
+import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { createDefaultRoutingConfig, parseRoutingConfig } from '../src/core/routing-policy.ts';
+import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
+import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH } from '../src/core/local-agent-runs.ts';
+import { loginCatalog, projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
+
+const provider = 'studio-new';
+const model = provider + '/lab/org/types/v1:chat';
+const target = { agent: 'opencode', model };
+const primary = { channel: 'local', ...target };
+const enable = { action: 'enable', providers: [provider], acceptNativeHistory: true,
+  acceptNativeConfig: true, acceptChargesAndRetries: true };
+const path = '/' + OPENCODE_LOGIN_PATH;
+const origin = 'http://127.0.0.1:3080';
+const marker = 'SOURCE_WITNESS';
+const modelRef = { providerID: provider, id: model.slice(provider.length + 1) };
+const skillText = 'SKILL-WITNESS Use concise sentences.';
+const pin = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
+
+function reset() {
+  return {
+    models: new Map([[model, 'studio-auth']]), probes: 0, reads: 0, starts: 0, prompts: 0,
+    resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
+    sent: [] as string[], loads: 0, proposals: 0, afterPrompt: undefined as (() => void) | undefined,
+    failure: '', duringRead: undefined as (() => Promise<void>) | undefined, projected: '',
+    afterSubmit: undefined as (() => void) | undefined,
+  };
+}
+let peer = reset();
+
+// No agent subprocess or socket. Exercise the real projection, sandbox argv, ACP
+// exchange and tool pipeline with only the external boundaries substituted.
+const stubs = {
+  async lockService() {
+    return {
+      pid: 4100, port: 8192, async close() {},
+      async authorize() { return 'Basic synthetic'; },
+    };
+  },
+  connect({ host, port }: { host: string; port: number }) {
+    assert.deepEqual([host, port], ['127.0.0.1', 8192]);
+    const socket = new Duplex({ read() {}, write(chunk, _, done) {
+      const request = String(chunk);
+      assert.match(request, /^GET /);
+      assert.match(request, /Authorization: Basic synthetic/i);
+      const path = request.split(' ')[1]!;
+      const match = /^\/api\/(?:experimental\/)?session\/(session-\d+)(.*)$/.exec(path);
+      const thread = match?.[1] ?? '';
+      const record = peer.sessions.get(thread);
+      if (path !== '/api/info') assert.ok(record, path);
+      let body: unknown;
+      if (path === '/api/info') body = { pid: 4100, version: '2.5.1' };
+      else if (path === '/api/session/' + thread) body = { data: {
+        id: thread, agent: peer.failure === 'foreign-mode' ? 'different-owner' : record!.mode, model: modelRef, location: { directory: '/workspace' },
+        permissions: peer.failure === 'extra-grant' ? [{ action: 'shell', effect: 'allow' }] : [],
+        outcome: 'succeeded', time: { created: 10 },
+      } };
+      else if (path === '/api/session/' + thread + '/message?limit=200&order=asc') body = { data: record!.messages };
+      else if (path === '/api/session/' + thread + '/inbox') body = { data: peer.failure === 'inbox' ? [{ text: 'foreign' }] : [] };
+      else if (path === '/api/experimental/session/' + thread + '/instructions/entries')
+        body = { data: peer.failure === 'instructions' ? [{ key: 'outside' }] : [] };
+      else assert.fail(path);
+      done();
+      queueMicrotask(() => {
+        socket.push('HTTP/1.1 200 fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n' + JSON.stringify(body));
+        socket.push(null);
+      });
+    } });
+    queueMicrotask(() => socket.emit('connect'));
+    return socket;
+  },
+  async readLoginCatalog(signal: AbortSignal) {
+    peer.reads++;
+    await peer.duringRead?.();
+    signal.throwIfAborted();
+    if (peer.failure === 'service') throw new Error('private-service-body');
+    return new Map(peer.models);
+  },
+  async sandboxSession(input: { catalogProbe?: boolean }) {
+    assert.equal(input.catalogProbe, true);
+    peer.probes++;
+    return { models: [], version: '2.5.1', declared: { httpMcp: false, loadSession: peer.resumable } };
+  },
+  async trustedFile(path: string) { return path; },
+  async openCodeCliFingerprint(_command: string, digest: string) { assert.equal(digest, pin); return 'binding'; },
+  async snapshotOpenCodeCli(_command: string, digest: string, binding: string) {
+    assert.deepEqual([digest, binding], [pin, 'binding']);
+    return { fd: 27, async close() {} };
+  },
+  spawnOwnedProcess(bin: string, args: string[], cwd: string, env: object, options: object) {
+    peer.starts++;
+    assert.deepEqual([bin, cwd, env, options], ['/usr/bin/bwrap', '/', {}, { useDelegation: false, pinnedFile: 27 }]);
+    assert.deepEqual(args.slice(-3), ['--', '/bin/opencode', 'acp']);
+    assert.ok(args.includes('--clearenv'));
+    assert.ok(!args.includes('/bin/sh') && !args.includes('/bin/bash'));
+    assert.deepEqual(args.slice(args.indexOf('--bind'), args.indexOf('--bind') + 3),
+      ['--bind', join(process.env.XDG_DATA_HOME!, 'opencode'), '/native/opencode']);
+    const projection = args.indexOf('/workspace');
+    assert.equal(args[projection-2], '--ro-bind');
+    const root = peer.projected = args[projection-1]!;
+    for (const p of ['.env', 'AGENTS.md', 'src/link.ts', '.opencode', 'sessions']) assert.equal(existsSync(join(root,p)), false);
+    const config = JSON.parse(args[args.indexOf('OPENCODE_CONFIG_CONTENT') + 1]!);
+    const mode = config.default_agent;
+    assert.match(mode, /^octopus-read-[a-f0-9]+$/);
+    assert.deepEqual(config.enabled_providers, [provider]);
+    assert.ok(Object.values(config.agents).every((a: any) => a.model === model));
+    assert.equal(config.small_model, model);
+    assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || p.action === 'read'));
+    assert.ok(config.policies.some((p: any) => p.action === 'tool.use' && p.effect === 'deny' && p.resource === '*'));
+    assert.deepEqual(config.policies.filter((p: any) => p.action === 'provider.use' && p.effect === 'allow')
+      .map((p: any) => p.resource), [provider]);
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    const send = (data: object) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
+    let sessionId = 'session-' + peer.starts;
+    const update = (update: object, session = sessionId) => send({ method: 'session/update', params: { sessionId: session, update } });
+    const optionsFor = (selected: string) => [
+      { id: 'model', type: 'select', currentValue: selected, options: peer.failure === 'missing' ? [] : [
+        { value: model }, ...(peer.failure === 'conflict' ? [{ value: model }] : []),
+        ...(peer.failure === 'other-provider' ? [{ value: 'other/free' }] : [])] },
+      { id: 'mode', type: 'select', currentValue: peer.failure === 'mode' ? 'build' : mode, options: [{ value: mode }] },
+    ];
+    child.stdin.on('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk.toString());
+      if (!method || method === 'session/cancel') return;
+      const reply = (result: object) => send({ id, result });
+      if (method === 'initialize') return reply({ protocolVersion: 1, agentInfo: { name: 'OpenCode', version: '2.5.1' },
+        agentCapabilities: { loadSession: peer.resumable && peer.failure !== 'no-load', sessionCapabilities: { resume: {} } } });
+      if (method === 'session/new') {
+        assert.deepEqual(params, { cwd: '/workspace', mcpServers: [] });
+        peer.sessions.set(sessionId, { mode, messages: [] });
+        return reply({ sessionId, configOptions: optionsFor(model) });
+      }
+      if (method === 'session/load') {
+        sessionId = params.sessionId;
+        assert.deepEqual(params, { sessionId, cwd: '/workspace', mcpServers: [] });
+        peer.loads++;
+        const record = peer.sessions.get(sessionId)!;
+        assert.equal(record.mode, mode);
+        if (peer.failure === 'missing-thread') return send({ id, error: { code: -32602 } });
+        for (const msg of record.messages) {
+          if (['idle', 'agent-switched', 'model-switched'].includes(msg.type)) continue;
+          if (msg.type === 'user') {
+            update({ sessionUpdate: 'user_message_chunk', messageId: msg.id,
+              content: { type: 'text', text: peer.failure === 'changed-replay' ? 'altered' : msg.text } });
+            continue;
+          }
+          for (const part of msg.content) {
+            if (part.type === 'tool') {
+              update({ sessionUpdate: 'tool_call', kind: 'read', name: 'read', toolCallId: part.id,
+                status: 'pending', rawInput: part.state.input });
+              update({ sessionUpdate: 'tool_call_update', toolCallId: part.id, status: 'completed',
+                locations: [{ path: part.state.input.path }], ...(peer.failure === 'changed-tool' && { content: ['foreign'] }) });
+            } else update({ sessionUpdate: 'agent_message_chunk', messageId: msg.id, content: part });
+          }
+        }
+        return reply({ configOptions: optionsFor(peer.failure === 'wrong-model' ? provider + '/wrong' : model),
+          ...(peer.failure === 'foreign-thread' && { sessionId: 'foreign' }) });
+      }
+      assert.equal(params.sessionId, sessionId);
+      if (method === 'session/set_config_option') {
+        if (params.configId === 'mode') {
+          assert.equal(params.value, mode);
+          peer.sessions.get(sessionId)!.messages.push({ type: 'agent-switched', agent: mode, id: 'switch' });
+          return reply({ configOptions: optionsFor(model) });
+        }
+        assert.deepEqual(params, { sessionId, configId: 'model', value: model });
+        if (peer.failure === 'permission') return send({ method: 'session/request_permission', id: 99, params: { sessionId } });
+        if (peer.failure === 'replay') update({ sessionUpdate: 'agent_message_chunk', messageId: 'old', content: { type: 'text', text: 'private-history' } });
+        if (peer.failure === 'directories') return reply({ configOptions: optionsFor(model), additionalDirectories: ['/native'] });
+        return reply({ configOptions: optionsFor(peer.failure === 'model' ? 'studio-new/changed' : model) });
+      }
+      assert.equal(method, 'session/prompt');
+      peer.prompts++;
+      peer.afterSubmit?.();
+      peer.sent.push(params.prompt[0].text);
+      assert.match(params.prompt[0].text, /Inspect src\/sample.ts/);
+      const messageId = 'msg' + peer.prompts;
+      const message = (text: string) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+      if (!config.permissions.some((p: any) => p.effect === 'allow')) {
+        peer.proposals++;
+        assert.deepEqual(readdirSync(root), []);
+        assert.doesNotMatch(peer.sent.at(-1)!, /UNAPPROVED|PRIVATE-CONFIG/);
+        assert.match(peer.sent.at(-1)!, /SOURCE_WITNESS/);
+        assert.ok(!config.policies.some((p: any) => p.action === 'tool.use' && p.effect === 'allow'));
+        if (peer.failure === 'proposal-tool') update({ sessionUpdate: 'tool_call', kind: 'read', toolCallId: 't' });
+        update(message(JSON.stringify({ path: peer.failure === 'proposal-path' ? 'src/other.ts' : 'src/sample.ts', content: 'REPLACED\n' })));
+        peer.afterPrompt?.();
+        return reply({ stopReason: 'end_turn' });
+      }
+      if (!peer.resumable) update(message('private-history'), 'other-session');
+      const toolCallId = 'tool' + peer.prompts;
+      update({ sessionUpdate: 'tool_call', name: 'read', kind: peer.failure === 'shell' ? 'execute' : 'read', toolCallId, status: 'pending' });
+      const path = peer.failure === 'escape' ? '/workspace/../native/opencode' : '/workspace/src/sample.ts';
+      update({ sessionUpdate: 'tool_call_update', toolCallId, kind: 'read', rawInput: { path }, status: 'in_progress' });
+      update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', locations: [{ path }] });
+      const answer = peer.failure === 'secret' ? 'sk-synthetic-credential' : peer.failure === 'skill-echo'
+        ? skillText : readFileSync(join(root, 'src/sample.ts'), 'utf8');
+      update(message(answer));
+      peer.sessions.get(sessionId)!.messages.push({ type: 'user', id: 'user' + peer.prompts, text: params.prompt[0].text },
+        { type: 'assistant', id: messageId, agent: mode, model: modelRef, content: [
+          { type: 'tool', id: toolCallId, name: 'read', state: { input: { path }, status: 'completed' } },
+          { type: 'text', text: answer }] }, { type: 'idle', outcome: 'succeeded', id: 'idle' + peer.prompts });
+      peer.afterPrompt?.();
+      return reply({ stopReason: 'end_turn', usage: { totalTokens: 20 } });
+    });
+    return { child, stop() { child.emit('close'); } };
+  },
+};
+
+const key = Symbol.for('octopus.login-fixture');
+Reflect.set(globalThis, key, stubs);
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    const caller = context.parentURL ?? '';
+    const mock = (names: string, other = '') => ({ shortCircuit: true,
+      url: 'data:text/javascript,' + encodeURIComponent(other + 'export const {' + names + '}=globalThis[Symbol.for("octopus.login-fixture")]') });
+    if (caller.endsWith('/opencode/native-service.ts') && specifier === './service-peer.ts') return mock('lockService');
+    if (caller.endsWith('/opencode/native-service.ts') && specifier === 'node:net') return mock('connect');
+    if (caller.endsWith('/opencode/native-login.ts') && specifier === './native-service.ts')
+      return mock('readLoginCatalog', 'export {readLoginHistory} from "' + new URL(specifier, caller) + '";');
+    if (caller.endsWith('/agents/opencode-adapter.ts') && specifier.endsWith('/sandbox.ts'))
+      return mock('sandboxSession', 'export {assertTrustedDirectory} from "' + new URL(specifier, caller) + '";');
+    if (caller.endsWith('/opencode/login-session.ts')) {
+      if (specifier === './sandbox.ts') return mock('trustedFile', 'import {assertTrustedDirectory as verify} from "' + new URL(specifier, caller) +
+        '"; import {statSync} from "node:fs"; export const assertTrustedDirectory=(dir,uid)=>verify(dir,uid,statSync("/").uid);');
+      if (specifier.endsWith('/process-tree.ts')) return mock('spawnOwnedProcess');
+      if (specifier === './pinned-cli.ts') return mock('openCodeCliFingerprint,snapshotOpenCodeCli', 'export const OPENCODE_ELF_SHA256="' + pin + '";');
+    }
+    return next(specifier, context);
+  },
+});
+const { NativeHarness } = await import('./helpers.ts');
+const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
+const { workbenchRoute, localAgentResumeRoute, localAgentQueueRoute } = await import('../src/adapter/dsh/local-agent-run-routes.ts');
+const { hostPackageSources } = await import('../src/adapter/dsh/reviewed-coverage.ts');
+hooks.deregister();
+Reflect.deleteProperty(globalThis, key);
+
+async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
+  peer = reset();
+  const h = await NativeHarness.create({}, false, { mountRouter: false });
+  const approvals: string[] = [];
+  const hooks = { decide: () => 'allowed-once' };
+  if (capability) {
+    const source = hostPackageSources(h.ctx).find(req => {
+      try { return req('@deepseek-ai/dsh-' + (capability === 'edit' ? 'sandbox-policy' : 'tool-skill') + '/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+    });
+    assert.ok(source, 'Provide the offline alpha.4 DSH_INSTALL_DIR for approval tests');
+    if (capability === 'skill') {
+      const url = import.meta.resolve('@deepseek-ai/dsh-scope');
+      const link = registerHooks({ resolve(specifier, context, next) {
+        return specifier === '@deepseek-ai/dsh-scope' ? { url, shortCircuit: true } : next(specifier, context);
+      } });
+      t.after(() => link.deregister());
+      h.fibers.push(await h.ctx.plugin(source('@deepseek-ai/dsh-skill').default));
+      h.fibers.push(await h.ctx.plugin(source('@deepseek-ai/dsh-tool-skill'), { excludedSkills: [] }));
+    } else {
+      h.fibers.push(await h.ctx.plugin(source('@deepseek-ai/dsh-sandbox-policy').default, { mode: 'workspace-write' }));
+    }
+    h.fibers.push(await h.ctx.plugin(source('@deepseek-ai/dsh-user-approval').default, { policy: 'ask' }));
+    h.ctx.on('approval/request', async req => {
+      approvals.push(JSON.stringify([req.reason, req.displayReason]));
+      return hooks.decide() as 'allowed-once';
+    });
+  }
+  const data = await mkdtemp(join(tmpdir(), 'fake-data-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  await mkdir(join(data, 'opencode'), { recursive: true, mode: 0o700 });
+  const prior = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = data;
+  t.after(() => { if (prior === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = prior; });
+  await mkdir(join(h.directory,'src'));
+  await writeFile(join(h.directory,'src/sample.ts'), marker);
+  await writeFile(join(h.directory,'.env'), 'private');
+  await symlink('../.env', join(h.directory,'src/link.ts'));
+  const routes = new Map<string, { path: string; auth: string; fetch(r: Request): Promise<Response> }>();
+  const listener = { protocol: 'http:', host: '127.0.0.1', port: 3080 };
+  h.ctx.provide('webServer', listener);
+  h.ctx.provide('credentials', {
+    async readRecord(key: string) {
+      assert.equal(key, 'octopus/opencode-zen');
+      if (peer.failure === 'index') throw new Error('private-index-error');
+      return undefined;
+    },
+    async modifyRecord() { assert.fail('no binding write'); },
+    async deleteRecord() { assert.fail('no binding deletion'); },
+  });
+  h.ctx.provide('connection', { fetch: { register(route: any) { routes.set(route.path, route); return () => routes.delete(route.path); } } });
+  const config = createDefaultRoutingConfig();
+  const local = config.localAgents = createDefaultLocalAgentsConfig();
+  if (capability === 'edit') local.writePolicy = 'worktree';
+  if (capability === 'skill') local.hostCapabilities = { enabled: true, skills: false, allowedTools: [], allowWhitelistInReadOnly: false, mnemonReadOnly: false, readOnlyHelpers: false };
+  local.priority = 'local-first';
+  local.agents.opencode = { enabled: true, command: process.execPath };
+  local.agents.codex.enabled = local.agents.agy.enabled = false;
+  local.agents.codex.command = join(h.directory, 'missing-codex');
+  local.agents.agy.command = join(h.directory, 'missing-agy');
+  const routing = createVolatile({ ...config, smart: { mode: 'best-effort' } });
+  const router = new TeamRouter(h.ctx, { routing, stateDir: join(h.directory, 'state') } as never);
+  await router.start();
+  t.after(async () => { router.stop(); await h.close(); });
+  const owner = await h.lead();
+  if (capability === 'skill') {
+    owner.ctx.get('skills').register({ name: 'offline-style', source: 'runtime', description: 'Style', content: skillText });
+  }
+  const project = join(h.directory, 'project');
+  if (capability === 'edit') {
+    await mkdir(join(h.directory, 'state'), { mode: 0o700, recursive: true });
+    await mkdir(join(project, 'src'), { recursive: true });
+    await writeFile(join(project, 'src/sample.ts'), marker + '\n');
+    await writeFile(join(project, 'src/other.ts'), 'UNAPPROVED');
+    await writeFile(join(project, 'opencode.json'), 'PRIVATE-CONFIG');
+    const git = (...args: string[]) => execFileSync('/usr/bin/git', args, { cwd: project, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' } });
+    git('init', '--template=', '-b', 'main');
+    git('add', 'src');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@localhost', 'commit', '-m', 'baseline');
+    owner.session.append('workspace-root/change', { cwd: project });
+  }
+  if (capability) owner.session.append('turn/start', { turn: 1 });
+  assert.equal(routes.get(path)?.auth, 'required');
+  const post = async (action: object, status = 200, extra = {}) => {
+    const response = await routes.get(path)!.fetch(new Request('http://dsh.internal' + path, { method: 'POST',
+      headers: { origin, host: '127.0.0.1:3080', 'content-type': 'application/json', ...extra }, body: JSON.stringify(action) }));
+    const body = await response.text();
+    assert.equal(response.status, status, body);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.doesNotMatch(body, /private|studio-auth|credential|fake-data/);
+    return JSON.parse(body);
+  };
+  const update = (rule?: object) => updateVolatile(routing, createVolatile({ ...config, smart: { mode: 'best-effort' },
+    ...(rule && { scenarioRoutes: { 'code-review': rule } }) }));
+  const task = { category: 'code-review', description: 'Offline review', prompt: 'Inspect src/sample.ts' };
+  const delegate = (options: object) => h.tool<any>(owner, 'local_agent_delegate', { ...task, run_in_background: false, ...options });
+  let serial = 0;
+  async function dispatch(options: object) {
+    const batch = await h.ctx.tools.execute({ agent: owner, toolStep: ToolStep.capture(h.ctx.tools, owner),
+      signal: h.signals.signal, calls: [{ type: 'tool-call', id: ToolCallId('approval-' + ++serial), name: 'local_agent_delegate',
+        arguments: JSON.stringify({ ...task, run_in_background: false, ...options }) }] });
+    const result = batch.results[0]!.result;
+    assert.doesNotMatch(JSON.stringify(result), /SKILL-WITNESS|UNAPPROVED|PRIVATE-CONFIG/);
+    if (result.isError) throw new Error(result.error.message);
+    return result.value as any;
+  }
+  async function smart(options: object) {
+    const result = await h.ctx.tools.execute({ agent: owner, toolStep: ToolStep.capture(h.ctx.tools, owner),
+      signal: h.signals.signal, calls: [{ type: 'tool-call', id: ToolCallId('smart-' + ++serial), name: 'smart_subagent',
+        arguments: JSON.stringify({ ...task, workload: 'general', depth: 'routine', ...options }) }] });
+    const out = result.results[0]!.result;
+    assert.equal(out.isError, false, JSON.stringify(out));
+    const runId = (out.value as any).runId;
+    const tracker = router.localAgents.tracker;
+    await t.waitFor(() => assert.equal(tracker.turnResult(runId, 1)?.status, 'completed'));
+    assert.equal(tracker.get(runId)?.cliModel, model);
+  }
+  return { router, local, update, listener, post, delegate, smart, directory: h.directory, dispatch,
+    approvals, hooks, project, owner, h, agents: h.ctx.agents,
+    settingsChanged: () => h.ctx.emit('loader/volatile-update', [['routing']]),
+    status: () => h.tool<any>(owner, 'local_agent_status', {}) };
+}
+
+test('workbench preview and start require a secure owner request and a live native grant', async t => {
+  const f = await fixture(t);
+  const request = async (path: string, extra = {}, fields = {}) => {
+    const route = workbenchRoute(path === LOCAL_AGENT_START_PATH ? 'start' : 'preview', f.router.localAgents.routeActions());
+    assert.equal(route.auth, 'required');
+    const response = await route.fetch(new Request('http://dsh.internal/' + path, { method: 'POST',
+      headers: { origin, host: '127.0.0.1:3080', 'content-type': 'application/json', ...extra },
+      body: JSON.stringify({ ...target, category: 'code-review', ...fields, ...(path === LOCAL_AGENT_START_PATH && { prompt: 'Inspect src/sample.ts' }) }),
+    }));
+    assert.notEqual(response.status, 400);
+    return await response.json();
+  };
+  assert.equal((await request(LOCAL_AGENT_PREVIEW_PATH)).ok, false);
+  await f.post(enable);
+  for (const path of [LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_START_PATH]) {
+    assert.equal((await request(path, { 'sec-fetch-site': 'cross-site' })).ok, false);
+    assert.equal((await request(path, { origin: 'http://other.test:3080' })).ok, false);
+    assert.equal((await request(path, {}, { requireFreeOpenCode: true })).ok, false);
+  }
+  const roots = t.mock.method(f.agents, 'list', () => []);
+  try { assert.equal((await request(LOCAL_AGENT_PREVIEW_PATH)).ok, false); }
+  finally { roots.mock.restore(); }
+  assert.equal(peer.starts, 0);
+  const preview = await request(LOCAL_AGENT_PREVIEW_PATH);
+  assert.equal(preview.selection?.nativeLogin, 'explicit', JSON.stringify(preview));
+  assert.equal(peer.starts, 0);
+  const started = await request(LOCAL_AGENT_START_PATH);
+  assert.equal(started.ok, true, JSON.stringify(started));
+  await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(started.runId, 1)?.status, 'completed'));
+  await f.post({ action: 'revoke' });
+  assert.equal((await request(LOCAL_AGENT_START_PATH)).ok, false);
+  assert.equal(peer.prompts, 1);
+});
+
+test('an unreadable binding index blocks grants and revalidation, and a reissued grant cannot revive a preview', async t => {
+  const f = await fixture(t);
+  peer.failure = 'index';
+  await f.post(enable, 409);
+  peer.failure = '';
+  await f.post(enable);
+  const preview = await f.router.localAgents.previewRoute({ ...target, category: 'code-review' }, undefined, f.owner);
+  assert.ok(preview.ok && preview.loginCurrent?.());
+  await f.post({ action: 'revoke' });
+  await f.post(enable);
+  assert.equal(preview.loginCurrent?.(), false);
+  peer.failure = 'index';
+  await f.delegate(target).catch(() => {});
+  assert.equal(peer.prompts, 0);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+});
+
+test('an expired probe cannot discard an answer already submitted under a live grant', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  const now = Date.now;
+  peer.afterSubmit = () => { t.mock.method(Date, 'now', () => now() + 6 * 60_000); };
+  assert.equal((await f.delegate(target)).response, marker);
+  assert.equal((await f.post({ action: 'status' })).enabled, true);
+  assert.equal(peer.prompts, 1);
+});
+
+test('native login joins saved connections by explicit foreign key and preserves nested model IDs', () => {
+  const connection = { type: 'credential', method: 'oauth', label: 'private-account' };
+  const integration = { id: 'studio-auth', connections: [connection] };
+  const p = { id: provider, integrationID: integration.id };
+  const m = { id: model.slice(provider.length + 1), modelID: 'upstream', providerID: provider, type: 'chat',
+    status: 'active', enabled: true, capabilities: { tools: true, input: ['text'], output: ['text'] } };
+  assert.deepEqual([...loginCatalog([integration], [p], [m])], [[model, integration.id]]);
+  assert.throws(() => projectProviders([integration], [p], [m, m]));
+  for (const connections of [[], [{ type: 'env' }], [connection, { type: 'env' }], [{ type: 'credential', method: 'unknown' }]])
+    assert.equal(loginCatalog([{ ...integration, connections }], [p], [m]).size, 0);
+  for (const patch of [{ enabled: false }, { capabilities: {} }, { id: 'sk-synthetic' }, { providerID: 'other' }])
+    assert.equal(loginCatalog([integration], [p], [{ ...m, ...patch }]).size, 0);
+  assert.equal(loginCatalog([integration], [{ id: provider }], [m]).size, 0);
+  assert.deepEqual(parseRoutingConfig({ version: 3, scenarioRoutes: { engineering: { primary } } }).scenarioRoutes?.engineering?.primary, primary);
+});
+
+test('default probes and shared snapshots remain separate from an explicit secure owner grant', async t => {
+  const f = await fixture(t);
+  const discovery = f.router.localAgents.discovery;
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  await f.post({ action: 'refresh' }, 409);
+  await f.post({ ...enable, acceptNativeHistory: false }, 400);
+  await f.post({ ...enable, automaticProvider: 'other' }, 400);
+  await f.post(enable, 403, { 'sec-fetch-site': 'cross-site' });
+  f.listener.host = '0.0.0.0';
+  await f.post(enable, 403, { 'x-forwarded-proto': 'https' });
+  f.listener.host = '127.0.0.1';
+  await discovery.probeAll(f.local);
+  await assert.rejects(f.delegate(target));
+  assert.equal(peer.reads, 0);
+  assert.deepEqual(await f.post(enable), { enabled: true, providers: [provider], models: [model] });
+  assert.equal(discovery.snapshot(f.local), undefined);
+  assert.match(JSON.stringify(await f.status()), /studio-new/);
+  assert.doesNotMatch(JSON.stringify(discovery.snapshot(f.local)), /studio-new/);
+  f.local.agents.opencode!.autoParticipate = true;
+  f.update();
+  await assert.rejects(f.delegate({}));
+  await assert.rejects(f.delegate({ agent: 'opencode' }));
+  assert.equal(peer.starts, 0);
+  await f.post({ action: 'revoke' });
+  assert.doesNotMatch(JSON.stringify(await f.status()), /studio-new/);
+  await assert.rejects(f.delegate(target));
+  assert.equal(peer.reads, 1);
+});
+
+test('registered delegate reads only the projection in a new session, saved primary and smart fallback use the same model', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  const first = await f.delegate({ ...target, constraints: { requiresStrictReadOnly: true } });
+  assert.equal(first.response, marker, JSON.stringify(first));
+  assert.equal(first.threadId, undefined);
+  assert.equal(first.readOnly, true);
+  assert.equal(first.usage.totalTokens, 20);
+  assert.equal(first.evidence.openCodeGrant.nativeLogin, true);
+  assert.equal(existsSync(peer.projected), false);
+  await assert.rejects(f.delegate({ resume_run_id: first.runId }));
+  await f.smart(target);
+  f.update({ primary });
+  assert.equal((await f.delegate({})).response, marker);
+  await f.smart({});
+  f.update({ primary: { ...primary, model: provider + '/absent' }, fallback: primary });
+  assert.equal((await f.delegate({})).response, marker);
+  await f.smart({});
+  assert.equal(peer.prompts, 6);
+  assert.equal(peer.reads, 7);
+});
+
+test('independent automatic consent survives smart narrowing and cannot bypass free-only or capability constraints', async t => {
+  const f = await fixture(t);
+  await f.post({ ...enable, automaticProvider: provider });
+  for (const constraints of [{ requireFreeOpenCode: true }, { requiresShell: true }, { requiresWorktree: true },
+    { requiresResume: true }, { requiresMcpBridge: true }, { writeMode: 'worktree' }, { requiresImage: true }])
+    await assert.rejects(f.delegate({ ...target, constraints }));
+  for (const extra of [{ cwd: '..' }, { accountId: 'oc-' + '1'.repeat(32) }, { effort: 'high' }])
+    await assert.rejects(f.delegate({ ...target, ...extra }));
+  assert.equal(peer.starts, 0);
+  assert.equal((await f.delegate({})).response, marker);
+  await f.smart({});
+  await f.post(enable);
+  await assert.rejects(f.delegate({ ...target, constraints: { requireAutomaticNativeOpenCode: true } }));
+  assert.equal(peer.prompts, 2);
+});
+
+test('HTTPS owner, strict read-only under a worktree policy and overlap with native storage', async t => {
+  const f = await fixture(t);
+  f.listener.host = '0.0.0.0';
+  f.listener.protocol = 'https:';
+  const headers = { origin: 'https://example.test:3080', host: 'example.test:3080' };
+  await f.post(enable, 403, { ...headers, host: 'other.test:3080' });
+  await f.post(enable, 200, headers);
+  f.local.writePolicy = 'worktree';
+  f.update();
+  const strict = { ...target, category: 'deep', constraints: { requiresStrictReadOnly: true } };
+  assert.equal((await f.delegate(strict)).response, marker);
+  await f.smart(strict);
+  await assert.rejects(f.delegate({ ...target, category: 'deep', worktree: true }));
+  const data = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = join(f.directory, 'src');
+  try { await assert.rejects(f.delegate(strict), /opencode_workspace/); }
+  finally { process.env.XDG_DATA_HOME = data; }
+  assert.equal(peer.prompts, 2);
+});
+
+test('ACP refuses unconfirmed mode/model, conflicting menu, external reads, shell and secret echoes', async t => {
+  const f = await fixture(t);
+  for (const failure of ['mode', 'missing', 'model', 'conflict', 'other-provider', 'permission', 'directories', 'replay', 'shell', 'escape', 'secret']) {
+    await f.post(enable);
+    peer.failure = failure;
+    const result = await f.delegate(target).catch(e => String(e));
+    assert.doesNotMatch(JSON.stringify(result), /SOURCE_WITNESS|private-history|sk-synthetic/);
+    assert.match(JSON.stringify(result), /opencode_(model|denied|protocol|workspace)/, JSON.stringify(result));
+    if (failure === 'missing') assert.equal((await f.post({ action: 'status' })).enabled, false);
+  }
+  assert.equal(peer.prompts, 3);
+});
+
+test('refresh follows the same provider, drops missing models and rejects integration changes and service errors', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  peer.models.set('other/foo', 'other');
+  peer.models.set(provider + '/new', 'studio-auth');
+  peer.models.delete(model);
+  assert.deepEqual((await f.post({ action: 'refresh' })).models, [provider + '/new']);
+  await assert.rejects(f.delegate(target));
+  peer.models.set(provider + '/new', 'swapped');
+  await f.post({ action: 'refresh' }, 409);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  peer.failure = 'service';
+  await f.post(enable, 409);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  assert.equal(peer.starts, 0);
+});
+
+test('legacy collisions, a disable/re-enable cycle and a changed listener cannot lend authority', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  const login = f.router.localAgents.discovery.adapterRegistry.get('opencode').nativeLogin!;
+  const legacy = { id: 'opencode', enabled: true, available: true, version: '2.5.1', label: 'OpenCode',
+    probedAt: Date.now(), command: process.execPath, models: [{ id: model, label: model, efforts: [],
+      openCode: { origin: 'local' as const, price: 'unknown' as const, anonymous: false } }] };
+  assert.deepEqual(login.project(legacy), legacy);
+  f.local.agents.opencode!.enabled = false;
+  f.update();
+  f.settingsChanged();
+  f.local.agents.opencode!.enabled = true;
+  f.update();
+  f.settingsChanged();
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  await f.post(enable);
+  peer.duringRead = async () => { f.listener.host = '0.0.0.0'; };
+  await assert.rejects(f.delegate(target));
+  assert.equal(peer.starts, 1);
+  f.listener.host = '127.0.0.1';
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  assert.equal(peer.prompts, 0);
+});
+
+test('logout, revocation during ACP revalidation and a late refresh cannot submit or revive an old grant', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  peer.models.clear();
+  await f.delegate(target).catch(() => {});
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  peer.models.set(model, 'studio-auth');
+  await f.post(enable);
+  peer.duringRead = async () => { await f.post({ action: 'revoke' }); };
+  await f.delegate(target).catch(() => {});
+  assert.equal(peer.prompts, 0);
+  peer.duringRead = undefined;
+  await f.post(enable);
+  peer.duringRead = async () => { await f.post({ action: 'revoke' }); };
+  await f.post({ action: 'refresh' }, 409);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  assert.equal(peer.starts, 2);
+});
+
+test('native sidebar continuation and queue enforce the same owner transport as initial dispatch', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  await f.post(enable);
+  const { runId } = await f.delegate(target);
+  const actions = f.router.localAgents.routeActions();
+  const resume = localAgentResumeRoute(actions), queue = localAgentQueueRoute(actions);
+  const send = (route: typeof resume | typeof queue, body: object, headers = {}) => route.fetch(
+    new Request('http://dsh.internal' + route.path, { method: 'POST',
+      headers: { host: '127.0.0.1:3080', origin, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ runId, ...body }) }));
+  const prompt = 'Inspect src/sample.ts';
+  for (const [route, body] of [[resume, { prompt }], [queue, { action: 'enqueue', prompt }], [queue, { action: 'resume-queue' }]] as const) {
+    assert.equal(route.auth, 'required');
+    assert.equal((await send(route, body, { 'sec-fetch-site': 'cross-site' })).status, 403);
+    f.listener.host = '0.0.0.0';
+    assert.equal((await send(route, body, { 'x-forwarded-proto': 'https' })).status, 403);
+    f.listener.host = '127.0.0.1';
+  }
+  assert.equal(peer.prompts, 1);
+  assert.equal((await send(resume, { prompt })).status, 200);
+  await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(runId, 2)?.status, 'completed'));
+  assert.equal(peer.loads, 1);
+});
+
+test('native continuation is load-only, uses the same random mode and filters historical reads and answers', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  await f.post(enable);
+  const first = await f.delegate({ ...target, constraints: { requiresResume: true } });
+  assert.equal(first.threadId, 'session-1');
+  await assert.rejects(f.delegate({ resume_run_id: first.runId, model: 'opencode/big-pickle' }));
+  await assert.rejects(f.delegate({ resume_run_id: first.runId, accountId: 'oc-' + '1'.repeat(32) }));
+  await assert.rejects(f.delegate({ resume_run_id: first.runId, constraints: { requireFreeOpenCode: true } }));
+  const other = await f.h.lead('other');
+  await assert.rejects(f.h.tool(other, 'local_agent_delegate', { category: 'code-review', description: 'foreign',
+    prompt: 'Inspect src/sample.ts', resume_run_id: first.runId, run_in_background: false }));
+  for (let index = 2; index <= 3; index++) {
+    await writeFile(join(f.directory, 'src/sample.ts'), 'New answer ' + index);
+    const follow = await f.delegate({ resume_run_id: first.runId, constraints: { requiresStrictReadOnly: true } });
+    assert.equal(follow.threadId, first.threadId);
+    assert.equal(follow.turn, index);
+    assert.equal(follow.response, 'New answer ' + index);
+    assert.equal(follow.evidence.resumedVia, 'load');
+  }
+  assert.equal(peer.loads, 2);
+  assert.equal(peer.sessions.size, 1);
+  const binding = { action: 'canResume', runId: first.runId, turn: 3 };
+  assert.deepEqual(await f.post(binding), { available: true });
+  assert.deepEqual(await f.post({ ...binding, turn: 2 }), { available: false });
+  await f.post(binding, 403, { 'sec-fetch-site': 'cross-site' });
+  await f.post({ action: 'revoke' });
+  await f.post(enable);
+  assert.deepEqual(await f.post(binding), { available: false });
+  await assert.rejects(f.delegate({ resume_run_id: first.runId }));
+  assert.equal(peer.prompts, 3);
+});
+
+test('changed native history, foreign permissions or wrong ACP replay never cause a second prompt or replacement', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  for (const failure of ['changed-record', 'extra-grant', 'inbox', 'instructions', 'foreign-mode', 'changed-replay', 'changed-tool',
+    'foreign-thread', 'no-load', 'wrong-model', 'missing-thread']) {
+    peer.failure = '';
+    await f.post(enable);
+    const first = await f.delegate(target);
+    const prompts = peer.prompts;
+    const count = peer.sessions.size;
+    peer.failure = failure;
+    if (failure === 'changed-record') peer.sessions.get(first.threadId)!.messages[1].text = 'unrelated';
+    await assert.rejects(f.delegate({ resume_run_id: first.runId }), /opencode_/, failure);
+    assert.equal(peer.prompts, prompts, failure);
+    assert.equal(peer.sessions.size, count, failure);
+  }
+});
+
+test('native resume refuses another run, a replaced directory and a history edit after loading', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  await f.post(enable);
+  const first = await f.delegate(target);
+  const second = await f.delegate(target);
+  const tracker = f.router.localAgents.tracker;
+  tracker.updateMeta(first.runId, { threadId: second.threadId });
+  await assert.rejects(f.delegate({ resume_run_id: first.runId }));
+  const cwd = join(f.directory, 'nested');
+  await mkdir(join(cwd, 'src'), { recursive: true });
+  await writeFile(join(cwd, 'src/sample.ts'), marker);
+  const third = await f.delegate({ ...target, cwd });
+  await rename(cwd, cwd + '-old');
+  await mkdir(cwd);
+  await assert.rejects(f.delegate({ resume_run_id: third.runId }));
+  assert.equal(peer.starts, 3);
+  peer.duringRead = async () => { peer.sessions.get(second.threadId)!.messages[1].text = 'changed after load'; };
+  await assert.rejects(f.delegate({ resume_run_id: second.runId }), /opencode_session_mismatch/);
+  assert.equal(peer.loads, 1);
+  assert.equal(peer.prompts, 3);
+});
+
+test('one named native skill uses native approval on each export, including a loaded thread', async t => {
+  const f = await fixture(t, 'skill');
+  peer.resumable = true;
+  await f.post(enable);
+  const request = { ...target, skillName: 'offline-style' };
+  await assert.rejects(f.dispatch(request));
+  assert.equal(peer.starts, 0);
+  f.local.hostCapabilities = { enabled: true, skills: true, allowedTools: [], allowWhitelistInReadOnly: false,
+    mnemonReadOnly: false, readOnlyHelpers: false };
+  f.update();
+  f.settingsChanged();
+  f.hooks.decide = () => 'denied';
+  await assert.rejects(f.dispatch(request));
+  assert.equal(peer.starts, 0);
+  f.hooks.decide = () => 'allowed-once';
+  const first = await f.dispatch(request);
+  const resume = { resume_run_id: first.runId };
+  await f.dispatch(resume);
+  await f.dispatch({ ...resume, skillName: request.skillName });
+  assert.deepEqual(peer.sent.map(text => text.includes(skillText)), [true, false, true]);
+  assert.equal(f.approvals.length, 3);
+  assert.ok(f.approvals.every(text => text.includes(model) && text.includes('native OpenCode login') && text.includes('history')));
+  assert.doesNotMatch(JSON.stringify([f.approvals, f.router.localAgents.tracker.get(first.runId), f.owner.session.snapshotEvents()]), /SKILL-WITNESS/);
+  assert.deepEqual([1, 2, 3].map(i => f.router.localAgents.tracker.turnResult(first.runId, i)?.evidence?.openCodeGrant?.skillSent),
+    [true, false, true]);
+  assert.equal(peer.loads, 2);
+  peer.failure = 'skill-echo';
+  await assert.rejects(f.dispatch(resume), /opencode_protocol/);
+  assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(first.runId)), /SKILL-WITNESS/);
+});
+
+test('native edit approval sends only approved bytes, host replaces one private file and supports review and discard', async t => {
+  const f = await fixture(t, 'edit');
+  const file = 'src/sample.ts';
+  const request = { ...target, worktree: true, editPaths: [file] };
+  await f.post(enable);
+  await assert.rejects(f.delegate(request));
+  await assert.rejects(f.dispatch({ ...request, editPaths: [file, 'src/other.ts'] }));
+  await assert.rejects(f.dispatch({ ...request, editPaths: ['../outside.ts'] }));
+  await assert.rejects(f.dispatch({ ...request, skillName: 'offline-style' }));
+  f.hooks.decide = () => 'denied';
+  await assert.rejects(f.dispatch(request));
+  assert.equal(peer.prompts, 0);
+  f.hooks.decide = () => 'allowed-once';
+  const { runId, response } = await f.dispatch(request);
+  assert.match(response, /Verified host edit/);
+  const run = f.router.localAgents.tracker.get(runId)!;
+  const wt = run.worktree!;
+  assert.equal(run.threadId, undefined);
+  assert.equal(run.canResume, false);
+  assert.equal(wt.openCodeEdit?.file, file);
+  assert.equal(wt.agentMerge, undefined);
+  assert.equal(readFileSync(join(wt.path, file), 'utf8'), 'REPLACED\n');
+  assert.equal(readFileSync(join(f.project, file), 'utf8'), marker + '\n');
+  assert.equal(existsSync(join(wt.path, 'src/other.ts')), false);
+  assert.equal(f.approvals.length, 2);
+  assert.ok(f.approvals.every(a => a.includes(model) && a.includes('OpenCode history') && a.includes(file)));
+  assert.equal(peer.proposals, 1);
+  const actions = f.router.localAgents.routeActions();
+  const diff = await actions.diff!(runId);
+  assert.ok(diff.ok);
+  assert.match(diff.diff.diff, /-SOURCE_WITNESS\n\+REPLACED/);
+  assert.equal((await actions.merge!(runId)).ok, false);
+  assert.equal((await actions.resume!(runId, 'again')).ok, false);
+  assert.ok((await actions.discard!(runId)).ok);
+  assert.equal(existsSync(wt.path), false);
+});
+
+test('invalid native proposals, unexpected tool calls and revocation leave the original untouched', async t => {
+  const f = await fixture(t, 'edit');
+  const file = 'src/sample.ts';
+  await f.post(enable);
+  for (const failure of ['proposal-path', 'proposal-tool', 'revoked']) {
+    peer.failure = failure;
+    if (failure === 'revoked') peer.afterPrompt = () => { f.listener.host = '0.0.0.0'; };
+    await assert.rejects(f.dispatch({ ...target, worktree: true, editPaths: [file] }));
+    assert.equal(readFileSync(join(f.project, file), 'utf8'), marker + '\n');
+    for (const run of f.router.localAgents.tracker.list())
+      if (run.worktree) assert.equal(readFileSync(join(run.worktree.path, file), 'utf8'), marker + '\n');
+  }
+  assert.equal(peer.proposals, 3);
+});

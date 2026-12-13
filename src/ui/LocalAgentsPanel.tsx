@@ -1,4 +1,5 @@
 import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
 import * as React from 'react';
 import type { StatusSnapshot } from '../core/agy-types.ts';
 import { BUILTINS, isBuiltinId } from '../core/categories.ts';
@@ -31,6 +32,7 @@ import type { AgyEntryTarget, AgyUnsavedGuard } from './agy/index.ts';
 import { getSharedStatusStore } from './agy/status-store.ts';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
 import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
+import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
 import { openCodeWriteHint } from './route-models.ts';
 import { Icon } from './ModelPicker.tsx';
@@ -263,7 +265,8 @@ export function LocalAgentsPanel({
   const savedLocalCfg = React.useMemo(() => effectiveLocalAgentsConfig(savedAgents), [savedAgents]);
   const store = localStatusView(localDiscoveryKey(savedLocalCfg));
   const storeView = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-  const { agents: statuses, checkedAt, expiresAt, fresh, busy, error: probeError } = statusSnapshot ?? storeView;
+  const { agents: rawStatuses, checkedAt, expiresAt, fresh, busy, error: probeError } = statusSnapshot ?? storeView;
+  const { agents: statuses, loginState } = useMergedLocalStatuses(rawStatuses, savedLocalCfg.agents.opencode?.enabled === true);
   const sharedAgyStore = getSharedStatusStore();
   const subscribeAgyPassive = React.useCallback(
     (listener: () => void) => (agyStatus !== undefined ? () => {} : sharedAgyStore.subscribePassive(listener)),
@@ -770,12 +773,20 @@ export function LocalAgentsPanel({
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
         const hasAccounts = managed || (id === 'agy' && !!renderAgyConsole);
-        const keyRequired = id === 'opencode' && summary.state === 'ready' && !summary.models.some(openCodeAnonymous);
-        const accountText = keyRequired ? t('routeAccountOnly') : readyChannel === 'local'
-          ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
-          : readyChannel === 'managed'
-            ? (zh ? '受管账号可用' : 'Managed account available')
-            : formatAccountSummary(summary, t);
+        const hasAnonymous = summary.models.some(openCodeAnonymous);
+        const hasNative = summary.models.some(nativeLoginModel);
+        const keyRequired = id === 'opencode' && summary.state === 'ready' && !hasAnonymous && !hasNative;
+        const nativeProviders = loginState.status?.enabled && loginState.status.providers.length
+          ? loginState.status.providers
+          : [...new Set(summary.models.filter(nativeLoginModel).map(m => m.id.split('/', 1)[0]!).filter(Boolean))];
+        const accountText = keyRequired ? t('routeAccountOnly')
+          : id === 'opencode' && summary.state === 'ready' && hasNative
+            ? t(hasAnonymous ? 'localAgentsModeKeylessAndNative' : 'localAgentsModeNative', { providers: nativeProviders.join(zh ? '、' : ', ') })
+          : readyChannel === 'local'
+            ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
+            : readyChannel === 'managed'
+              ? (zh ? '受管账号可用' : 'Managed account available')
+              : formatAccountSummary(summary, t);
         const offerLogin = id === 'codex' && !!status?.command &&
           (summary.state === 'signed-out' || summary.state === 'identity-unknown');
         const offerAgyLogin = id === 'agy' && summary.nextAction === 'agy-add-account';
@@ -916,7 +927,7 @@ export function LocalAgentsPanel({
             )}
 
             {modelsDisclosure}
-            {id === 'opencode' && (accountsOpen || summary.state === 'ready') &&
+            {id === 'opencode' && (accountsOpen || summary.state === 'ready' || Boolean(loginState.status?.enabled)) &&
               summary.freshness !== 'checking' && summary.freshness !== 'refreshing' &&
               <ControlledModels t={t} onOpenRouting={onOpenRouting}
                 status={summary.savedEnabled && summary.freshness === 'live' && !hasDraftChange &&
@@ -928,7 +939,9 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <OpenCodeProviders zh={zh} disabled={disabled}/>}
+              {id === 'opencode' && <OpenCodeProviders zh={zh} disabled={disabled}
+                savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
+                statusModels={status?.models}/>}
               {managed ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
                 initialAdd={offerLogin}
                 status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}

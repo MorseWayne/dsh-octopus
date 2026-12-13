@@ -2,6 +2,7 @@ import * as React from 'react';
 import { availableModelEfforts, hasAutomaticOpenCodeModel, isBuiltinLocalAgentId, participatesInRoute,
   openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
   type LocalAgentsConfig, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
 import { isOpenCodeCode, liveZenGrant, openCodeMessage, openCodeReady } from '../core/opencode.ts';
 import type { RouteEndpoint, ScenarioRouteRule } from '../core/scenario-routing.ts';
 import type { OctopusSelectOption } from './OctopusSelect.tsx';
@@ -31,9 +32,17 @@ function supportsOpenCodeWrite(m: OpenCodeModelInfo) {
 
 export function openCodeModelDetail(m: OpenCodeModelInfo, t: Translate, named = false) {
   const price = m.openCode?.price;
-  return [t(named ? 'routeLegacyBinding' : openCodeAnonymous(m) ? 'routeAnonymous' : 'routeAccountOnly'),
+  const native = !named && m.openCode?.origin === 'native';
+  const originLabel = named ? t('routeLegacyBinding')
+    : native ? t('routeNativeLogin')
+    : openCodeAnonymous(m) ? t('routeAnonymous')
+    : t('routeAccountOnly');
+  return [
+    originLabel,
+    ...(native && m.openCode?.automatic ? [t('routeNativeAuto')] : []),
     t(price === 'free' ? 'routeFree' : price === 'paid' ? 'routePaid' : 'routeUnknownPrice'),
-    t(!named && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag')].join(' · ');
+    t(!named && !native && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag'),
+  ].join(' · ');
 }
 
 /** Explain catalog and policy constraints. Only the host can verify the owning session and checkout. */
@@ -41,6 +50,7 @@ export function openCodeWriteHint(config: LocalAgentsConfig, boundary: LocalAgen
   status?: LocalAgentStatus, model?: LocalAgentModelEntry, named = false) {
   if (!config.agents.opencode?.enabled) return t('localAgentsStatusDisabled');
   if (boundary === 'read-only') return t('ocReadOnlyTurn');
+  if (!named && model && nativeLoginModel(model)) return t('ocNativeReadOnly');
   if (named || (model && !openCodeAnonymous(model))) return t('ocNamedReadOnly');
   const direct = boundary === 'workspace-write';
   if (config.writePolicy !== boundary) return t(direct ? 'ocDirectPolicy' : 'ocTreePolicy');
@@ -89,10 +99,12 @@ export function useZenGrantExpiry(status: LocalAgentStatus | undefined) {
 // candidates in the legacy consent editor, out of all model pickers.
 export function openCodeAccess(status: LocalAgentStatus, model: LocalAgentModelEntry) {
   if (status.id !== 'opencode') return;
-  const keyless = availableModelEfforts(status, model) !== undefined;
+  const available = availableModelEfforts(status, model) !== undefined;
+  const native = available && nativeLoginModel(model);
+  const keyless = available && !native;
   const legacy = status.accounts?.some(a => a.explicitOnly && !!a.accountId &&
     availableModelEfforts(status, model, a.accountId) !== undefined);
-  if (keyless || legacy) return { keyless, legacy };
+  if (keyless || legacy || native) return { keyless, legacy, native };
 }
 
 /** Only live observations are choices. A saved endpoint is displayed separately if it disappears. */
@@ -121,6 +133,7 @@ export function invalidOpenCodeChange(before: Rules, after: Rules, status: Local
     if (prior?.channel === 'local' && prior.agent === endpoint.agent &&
       prior.model === endpoint.model && prior.accountId === endpoint.accountId) return false;
     const model = status?.models.find(m => m.id === endpoint.model);
-    return !model || !status || !availableModelEfforts(status, model, endpoint.accountId);
+    if (!model || !status || (nativeLoginModel(model) && endpoint.accountId !== undefined)) return true;
+    return !availableModelEfforts(status, model, endpoint.accountId);
   }));
 }

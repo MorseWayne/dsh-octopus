@@ -71,7 +71,7 @@ export type LocalAgentRunEvidence = {
   /** Approved source for this attempt. Successful forks also report forked_thread. */
   openCodeFork?: { runId: string; turn: number };
   /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
-  openCodeGrant?: { teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean; imageSent?: true; contextTools?: string[] };
+  openCodeGrant?: { nativeLogin?: true; teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean; imageSent?: true; contextTools?: string[] };
   /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
   agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
   accountId?: string;
@@ -185,6 +185,8 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
 export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
   /** Preserve the automatic dispatch restrictions when smart routing submits an exact tuple. */
   requireFreeOpenCode?: boolean;
+  /** Smart auto-selection must still have the independent native opt-in at execution. */
+  requireAutomaticNativeOpenCode?: boolean;
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;
   requiresResume?: boolean;
