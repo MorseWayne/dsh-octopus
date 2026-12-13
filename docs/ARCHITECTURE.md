@@ -105,6 +105,8 @@ src/
 `local_agent_status`、`local_agent_delegate`、`local_agent_result` 和 `local_agent_cancel` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。
 
 - [检测](../src/adapter/dsh/local-agent-discovery.ts)读取已保存的配置。[诊断](../src/core/executor-diagnostics.ts)区分草稿、实际路径、身份和额度。Codex、OpenCode 使用通用命令路径。内置 [AGY 引擎](../src/adapter/engines/agy/engine.ts)只读取自身的 `agyBin`，按模型组检查额度。
+- [场景路由](../src/ui/ScenarioRoutes.tsx)统一编辑内置代理的 `autoParticipate`。Codex、AGY 缺省为真，OpenCode 缺省为假。派单探测、自动排序、例外规则和推荐填表都按参与范围过滤。点名和场景主备仍可选已退出的代理。手动检测保留完整目录，宿主返回状态时按当前配置补充参与设置，改变参与范围无需清空模型缓存。第三方适配器仍遵循清单。
+- [工作方式](../src/ui/LocalAgentsPanel.tsx)统一编辑 `writePolicy` 和 OpenCode 的 `nativeWrite`、`directWrite`。授权仅在对应策略下生效。代理启用、账号管理和派单共享工具仍在「代理与账号」，AGY 引擎设置独立保存。
 - [公共选号](../src/core/local-agents.ts)先检查可用性和任务要求。若一个账号 ID 仍匹配多个代理，必须指定代理。原地续聊保留原绑定，原先用本机 CLI 或免密的任务不会切到新增账号。Codex 与 OpenCode 账号的变更独立于路由草稿，成功后使检测缓存失效。
 - [Codex](../src/adapter/agents/codex-account-adapter.ts) 保留本机 CLI 环境。新增 ChatGPT 账号通过[设备登录](../src/adapter/dsh/codex-accounts.ts)使用独立的 `HOME` 和 `CODEX_HOME`，由 Codex 保存凭据，不沿用本机自定义服务或 MCP 配置。启用后可参与自动选号。[账号存储](../src/adapter/dsh/codex-account-store.ts)校验命令路径，[app-server](../src/adapter/dsh/local-agent-codex-rpc.ts) 连接复核登录身份，支持原生续聊、插话、中断与可用的 Fast 档。
 - [OpenCode](../src/adapter/agents/opencode-adapter.ts) 默认关闭。启用后可直接指定或绑定场景。另行保存 `autoParticipate: true` 才能加入开放选路，自动候选只含已确认免费且可用的官方免密模型。旧配置不自动加入。[动态目录](../src/adapter/engines/opencode/catalog.ts)按完整 ID 汇总模型，具名账号只用各自明确列出的模型。目录不证明认证、额度或付费授权。

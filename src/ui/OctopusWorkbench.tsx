@@ -3,7 +3,7 @@ import { resolveActiveRegistry } from '../core/active-registry.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
-import { effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
+import { automaticParticipation, effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
   localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { localModelOptions, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
 import {
@@ -216,9 +216,11 @@ export function TaskForm({
   const attachments = useImageAttachments(busy || agent === 'opencode');
   const imagePicker = React.useRef<HTMLInputElement>(null);
   const [error, setError] = React.useState('');
-  const [selection, setSelection] = React.useState<LocalAgentPreviewSelection>();
+  // Keep a late preview from restoring results for a previous saved policy.
+  const [preview, setPreview] = React.useState<{ config: RoutingConfig; selection: LocalAgentPreviewSelection }>();
+  const selection = preview?.config === config ? preview.selection : undefined;
   const clearFeedback = React.useCallback(() => {
-    setSelection(undefined);
+    setPreview(undefined);
     setError('');
   }, []);
   const zh = t('language') === 'zh';
@@ -295,13 +297,13 @@ export function TaskForm({
     if (attachments.images.length) args.requiresImage = true;
     setBusy(true);
     setError('');
-    setSelection(undefined);
+    setPreview(undefined);
     try {
-      if (simulator) setSelection((await previewWorkbenchRoute(args)).selection);
+      if (simulator) setPreview({ config, selection: (await previewWorkbenchRoute(args)).selection });
       else {
         // New direct writes use the selected task's owner, never its continuation.
         const directOwner = boundary === 'workspace-write' && policy.agents.opencode?.enabled && openCodeWriteAllowed(policy, boundary) &&
-          (showOpenCode || (!agent && !preferred && policy.agents.opencode.autoParticipate)) &&
+          (showOpenCode || (!agent && !preferred && automaticParticipation('opencode', policy))) &&
           sourceRun?.sessionId && sourceRun.runId === source?.sourceRunId &&
           (!source.sessionId || source.sessionId === sourceRun.sessionId) && !isOpenCodeEditWorktree(sourceRun.worktree)
           ? sourceRun.sessionId : undefined;

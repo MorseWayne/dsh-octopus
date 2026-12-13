@@ -3,7 +3,7 @@ import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  projectProbeStatus, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
+  projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
   type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -45,8 +45,11 @@ export class LocalAgentDiscovery {
   }
 
   // Cache catalog evidence only. Confinement and host bindings can change within its TTL.
-  private currentStatus(status: LocalAgentStatus) {
-    return projectProbeStatus(this.adapterRegistry.manifest(status.id)!, status);
+  private currentStatus(status: LocalAgentStatus, config: LocalAgentsConfig) {
+    const projected = projectProbeStatus(this.adapterRegistry.manifest(status.id)!, status);
+    return isBuiltinLocalAgentId(status.id)
+      ? { ...projected, autoParticipate: automaticParticipation(status.id, config) }
+      : projected;
   }
 
   /** A bound turn may have refreshed just one executor. Never authorize from a stale snapshot. */
@@ -55,7 +58,7 @@ export class LocalAgentDiscovery {
     const { status, target } = this.cached.get(id)!;
     if (id === 'opencode' && (!target || target !== commandTarget(status.command))) return;
     const age = Date.now() - status.probedAt;
-    if (age >= 0 && age < this.ttlMs) return this.currentStatus(status);
+    if (age >= 0 && age < this.ttlMs) return this.currentStatus(status, config);
   }
 
   snapshot(config: LocalAgentsConfig) {
@@ -64,7 +67,7 @@ export class LocalAgentDiscovery {
     if (!entries.length || entries.some(entry => !entry)) return undefined;
     const checkedAt = Math.min(...entries.map(entry => entry!.checkedAt));
     const expiresAt = checkedAt + this.ttlMs;
-    return { agents: entries.map(entry => this.currentStatus(entry!.status)), checkedAt, expiresAt, fresh: Date.now() < expiresAt };
+    return { agents: entries.map(entry => this.currentStatus(entry!.status, config)), checkedAt, expiresAt, fresh: Date.now() < expiresAt };
   }
 
   private isReady(id: string) {
@@ -82,7 +85,7 @@ export class LocalAgentDiscovery {
     if (this.cacheKey !== this.key(config) || !this.isReady(id) ||
         !participatesInRoute(id, this.adapterRegistry.manifest(id), {}, config)) return false;
     if (id !== 'opencode') return true;
-    return hasAutomaticOpenCodeModel(this.currentStatus(this.cached.get(id)!.status));
+    return hasAutomaticOpenCodeModel(this.currentStatus(this.cached.get(id)!.status, config));
   }
 
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
@@ -90,9 +93,10 @@ export class LocalAgentDiscovery {
     return this.adapterRegistry.ids().filter(id => {
       const adapter = this.adapterRegistry.get(id);
       if (!localAgentEnabled(config, id, adapter.manifest)) return false;
-      // An enabled OpenCode must remain addressable even before its first probe or
-      // after a failed probe. Ranking checks readiness again before submission.
-      if (id === 'opencode' || config.priority === 'local-first') return true;
+      // Keep explicit built-in targets addressable even without a warm catalog.
+      // Ranking checks readiness again before submission.
+      if (id === 'opencode' || config.priority === 'local-first' ||
+          (isBuiltinLocalAgentId(id) && !automaticParticipation(id, config))) return true;
       const entry = current && this.cached.get(id);
       if (entry && entry.checkedAt + this.ttlMs > Date.now()) return this.isReady(id);
       return adapter.hasConfiguration ? adapter.hasConfiguration() : (!isBuiltinLocalAgentId(id) || Boolean(resolveLocalAgentCommand(id, config.agents[id]?.command).command));
@@ -145,7 +149,7 @@ export class LocalAgentDiscovery {
     }
     const ids = this.adapterRegistry.ids().filter(id => options?.boundAgent ? id === options.boundAgent
       : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
-        options?.includeOpenCode === false ? undefined : config));
+        id === 'opencode' && options?.includeOpenCode === false ? undefined : config));
     const automatic = target === 'auto' && !route?.rule?.primary && !route?.rule?.fallback;
     const retry = target && !ids.some(id => automatic ? this.automaticReady(config, id)
       : (target === 'auto' || target === id) && this.isReady(id));
@@ -168,7 +172,7 @@ export class LocalAgentDiscovery {
     })).then(statuses => {
       if (route && (generation.aborted || key !== this.key(config)))
         throw new PreparationRefused('Local discovery changed during route preparation. Retry with the current configuration.');
-      return statuses.map(status => this.currentStatus(status));
+      return statuses.map(status => this.currentStatus(status, config));
     });
     if (!signal) return run;
     let abort!: () => void;
@@ -199,8 +203,9 @@ export function localAgentStatusRoute(
       try {
         const config = getConfig();
         if (query.get('snapshot') !== '1') await discovery.probeAll(config, { forceRefresh, signal: request.signal });
-        if (localDiscoveryKey(config) !== localDiscoveryKey(getConfig())) return Response.json({error:'configuration_changed'}, {status:409, headers:noStore});
-        return Response.json(discovery.snapshot(config) ?? { agents: [] }, { headers: noStore });
+        const current = getConfig();
+        if (localDiscoveryKey(config) !== localDiscoveryKey(current)) return Response.json({error:'configuration_changed'}, {status:409, headers:noStore});
+        return Response.json(discovery.snapshot(current) ?? { agents: [] }, { headers: noStore });
       } catch (error) {
         return Response.json(
           { error: error instanceof Error ? error.message : 'probe_failed', agents: [] },

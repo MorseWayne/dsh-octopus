@@ -5,7 +5,7 @@ import {
 import type { BuiltinId } from '../core/categories.ts';
 import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS,
-  WORKTREE_CHECK_DEFAULTS, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
+  WORKTREE_CHECK_DEFAULTS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
@@ -147,7 +147,12 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
     if (baseline?.[key] === undefined && local[key] === WORKTREE_CHECK_DEFAULTS[key]) delete local[key];
   }
   if (baseline?.agyPermissionReview === undefined && local.agyPermissionReview === false) delete local.agyPermissionReview;
-  for (const key of ['autoParticipate', 'nativeWrite', 'directWrite'] as const) {
+  for (const id of LOCAL_AGENT_IDS) {
+    const entry = local.agents[id];
+    if (entry && baseline?.agents[id]?.autoParticipate === undefined && entry.autoParticipate === automaticParticipation(id))
+      delete entry.autoParticipate;
+  }
+  for (const key of ['nativeWrite', 'directWrite'] as const) {
     if (baseline?.agents.opencode?.[key] === undefined && local.agents.opencode?.[key] === false)
       delete local.agents.opencode[key];
   }
@@ -162,20 +167,26 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
 // Partition parsed fields once. Invalid intermediate input still belongs to its own section.
 function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes }: RoutingConfig | RoutingDraft) {
   const { delegationMode, ...routingBehavior } = behavior;
+  const config = effectiveLocalAgentsConfig(localAgents);
   const {
     priority, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
     worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds, ...agents
-  } = effectiveLocalAgentsConfig(localAgents);
-  const openCode = agents.agents.opencode;
-  if (openCode) {
-    const { autoParticipate: _participation, ...executor } = openCode;
-    agents.agents = { ...agents.agents, opencode: executor };
+  } = config;
+  agents.agents = { ...config.agents };
+  for (const id of LOCAL_AGENT_IDS) {
+    const entry = config.agents[id];
+    if (!entry) continue;
+    const { autoParticipate, nativeWrite, directWrite, ...executor } = entry;
+    agents.agents[id] = executor;
   }
+  const openCode = config.agents.opencode;
   return {
-    basics: [delegationMode, effortProfile, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
+    basics: [delegationMode, effortProfile, writePolicy, !!openCode?.nativeWrite, !!openCode?.directWrite,
+      worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
       worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
     agents,
-    routing: [priority, openCode?.autoParticipate === true, routingBehavior, routes, [...custom].sort(compareCategoryIds)],
+    routing: [priority, LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
+      routingBehavior, routes, [...custom].sort(compareCategoryIds)],
   };
 }
 

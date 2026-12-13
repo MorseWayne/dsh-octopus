@@ -64,9 +64,9 @@ import {
   parseLocalAgentRunAddress,
   useLocalAgentRunDetail,
 } from './local-agent-runs-client.ts';
-import { availableModelEfforts, openCodeAnonymous, participatesInRoute } from '../core/local-agents.ts';
+import { availableModelEfforts, openCodeAnonymous } from '../core/local-agents.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
-import { openCodeModelDetail } from './route-models.ts';
+import { openCodeModelDetail, suggestedHandoffTarget } from './route-models.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -2071,7 +2071,7 @@ export function LocalAgentSessionInner({
   const [paidResume, setPaidResume] = React.useState<{ runId: string; accountId: string; model: string; turn: number }>();
   const [selectedEffort, setSelectedEffort] = React.useState('');
   const [handoffOpen, setHandoffOpen] = React.useState(false);
-  const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('codex');
+  const [handoffTarget, setHandoffTarget] = React.useState<LocalAgentId>('');
   const [handoffModel, setHandoffModel] = React.useState('');
   const [handoffAccount, setHandoffAccount] = React.useState('');
   const [handoffEffort, setHandoffEffort] = React.useState('');
@@ -2150,8 +2150,7 @@ export function LocalAgentSessionInner({
 
   React.useEffect(() => {
     if (!run?.agent) return;
-    const other = agentStatuses.find(s => s.id !== run.agent && s.enabled && s.available && participatesInRoute(s.id, s.manifest, {}))?.id ?? run.agent;
-    setHandoffTarget(other);
+    setHandoffTarget(suggestedHandoffTarget(agentStatuses, run.agent));
     setHandoffApproval('');
     setHandoffShareWorktree(false);
     setHandoffModel('');
@@ -2248,7 +2247,7 @@ export function LocalAgentSessionInner({
   const canTransferWorktree = run?.worktree?.status === 'active' && !needsOpenCodeSmartMerge(run.worktree) &&
     handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
   const handleConfirmHandoff = async () => {
-    if (!run || live || handoffBusy || invalidKey || isOpenCodeEditWorktree(run.worktree)) return;
+    if (!run || live || handoffBusy || !handoffTarget || invalidKey || isOpenCodeEditWorktree(run.worktree)) return;
     setHandoffBusy(true);
     setHandoffError(null);
     const res = await handoff({
@@ -2434,6 +2433,7 @@ export function LocalAgentSessionInner({
               size="sm"
               searchable={false}
               aria-label={t('localAgentsHandoffTarget')}
+              placeholder={t('localAgentsHandoffTarget')}
               value={handoffTarget}
               disabled={handoffBusy}
               onChange={next => {
@@ -2537,7 +2537,7 @@ export function LocalAgentSessionInner({
             <button
               type="button"
               className="dtr-sv-btn dtr-sv-btn-primary"
-              disabled={handoffBusy || invalidKey}
+              disabled={handoffBusy || !handoffTarget || invalidKey}
               onClick={() => { void handleConfirmHandoff(); }}
             >
               {handoffBusy ? t('localAgentsHandoffBusy') : t('localAgentsHandoffConfirm')}

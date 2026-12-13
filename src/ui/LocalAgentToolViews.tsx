@@ -627,6 +627,8 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                         </span>
                         <span style={{ color: 'var(--dsw-alias-label-tertiary, #888)', fontSize: 12 }}>
                           {state}{available ? ` · ${models.length}` : ''}
+                          {enabled && typeof agent.autoParticipate === 'boolean' &&
+                            ' · ' + t(agent.autoParticipate ? 'routeAutomatic' : 'routeExplicit')}
                         </span>
                       </div>
                       {!available && enabled && errText && (

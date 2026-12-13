@@ -333,7 +333,7 @@ test('LocalAgentsPanel honors deep-link priority over stored tab, avoids off-tab
     if (pending) octopusNav.acknowledgeFocusRequest(pending.seq);
   }
 
-  // 3. Initial AGY tab mounts renderAgyConsole and gates tab switching + ArrowLeft navigation through agyGuardRef.
+  // 3. Initial AGY tab offers on-demand management and gates tab switching + ArrowLeft navigation through agyGuardRef.
   withMockLocalStorage({}, (store) => {
     let agyConsoleMounts = 0;
     let guardCalls = 0;
@@ -367,8 +367,9 @@ test('LocalAgentsPanel honors deep-link priority over stored tab, avoids off-tab
       },
       onChange: () => {},
     }));
-    assert.equal(agyConsoleMounts, 1, 'AGY console mounts once AGY tab is active');
-    assert.match(html, /data-mock-agy="true"/);
+    assert.equal(agyConsoleMounts, 0, 'Account consoles mount on demand');
+    assert.match(html, /data-account-toggle="agy"[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(html, /data-mock-agy/);
     assert.match(getTabButtonTag(html, 'agy'), /aria-selected="true"/);
     assert.match(getTabButtonTag(html, 'agy'), /tabindex="0"/);
 

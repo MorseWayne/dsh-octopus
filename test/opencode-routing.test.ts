@@ -13,7 +13,7 @@ import { createDefaultRoutingConfig, parseRoutingConfig, routingConfigFingerprin
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import { LocalAgentDiscovery, localAgentStatusRoute } from '../src/adapter/dsh/local-agent-discovery.ts';
 import { namedOptions } from '../src/ui/account-options.ts';
-import { invalidOpenCodeChange, localModelOptions } from '../src/ui/route-models.ts';
+import { invalidOpenCodeChange, localModelOptions, suggestedHandoffTarget } from '../src/ui/route-models.ts';
 import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
 import { RoutingEditor, type RoutingFormSnapshot } from '../src/ui/routing-editor.ts';
 
@@ -86,7 +86,7 @@ test('OpenCode opt-in round trips separately from enablement and the discovery c
   assert.notEqual(fingerprint(old),fingerprint(enabled));
   assert.equal(localDiscoveryKey(old),localDiscoveryKey(enabled));
   assert.notEqual(localDiscoveryKey(old),localDiscoveryKey(createDefaultLocalAgentsConfig()));
-  for (const [id,value] of [['opencode','true'],['codex',true],['agy',false]])
+  for (const [id,value] of [['opencode','true'],['codex',0],['agy',null],['external',true],['external',false]])
     assert.throws(() => parseLocalAgentsConfig({agents:{[id as string]:{enabled:true,autoParticipate:value}}}), /autoParticipate/);
 });
 
@@ -146,7 +146,10 @@ test('empty settings → enable → refreshed inventory → select and bind → 
   assert.deepEqual([...account.options.filter(o=>!o.disabled).map(a=>a.value)],[accountId]);
   account.onChange!(accountId);
   render(editor);
-  const toggle = ui.controls.find(c => c.props['data-opencode-auto'])!;
+  const toggles = ui.controls.filter(c => c.props['data-auto-agent']);
+  assert.deepEqual(toggles.map(c => [c.props['data-auto-agent'],c.props.checked,c.props.disabled]),
+    [['codex',true,false],['agy',true,false],['opencode',false,false]]);
+  const toggle = toggles[2]!;
   assert.equal(toggle.props.checked,false);
   (toggle.props.onChange as Function)({currentTarget:{checked:true}});
   assert.equal(invalidOpenCodeChange(undefined,editor.getSnapshot().draft!.scenarioRoutes,agents[0]),false);
@@ -177,6 +180,18 @@ test('empty settings → enable → refreshed inventory → select and bind → 
     scenarioRoutes: snapshot.value!.routing!.scenarioRoutes! });
   assert.deepEqual([selectedLocal.cliModel, selectedLocal.accountId], [local.id, localId]);
   reopened.dispose();
+});
+
+test('manual handoff never preselects an opted-out fallback, even when the source is opted out', () => {
+  const codex = {id:'codex',label:'Codex',enabled:true,available:true,probedAt:1,models:[{id:'test',label:'Test',efforts:[]}]};
+  const agy = {...codex,id:'agy',label:'AGY',autoParticipate:false};
+  const oc = status();
+  assert.equal(suggestedHandoffTarget([codex,agy,oc],'agy'),'codex');
+  assert.equal(suggestedHandoffTarget([codex,agy,oc],'codex'),'codex');
+  const out = {...codex,autoParticipate:false};
+  assert.equal(suggestedHandoffTarget([out,agy,oc],'codex'),'');
+  assert.equal(suggestedHandoffTarget([out,agy,{...oc,autoParticipate:true}],'codex'),'opencode');
+  assert.equal(suggestedHandoffTarget([{...oc,autoParticipate:true,models:[paid,unknown,keyed]}],'codex'),'');
 });
 
 test('automatic selection, previews and fill require opt-in and positive anonymous free evidence', () => {

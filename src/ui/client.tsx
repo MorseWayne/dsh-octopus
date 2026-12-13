@@ -367,7 +367,7 @@ export function apply(ctx: Context): void {
         {agents('basics')}
       </fieldset>}
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} catalog={catalogError ? undefined : catalog} disabled={disabled}
-        grants={activeModelGrants(grantSnapshot)} catalogBusy={catalogBusy}
+        savedAgents={savedAgents} grants={activeModelGrants(grantSnapshot)} catalogBusy={catalogBusy}
         sourcesCurrent={sourcesCurrent}
         status={status}>
         <CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={indexCatalog(catalog)}

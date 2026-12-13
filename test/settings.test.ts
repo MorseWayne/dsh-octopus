@@ -265,6 +265,54 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(readRoutingConfig(h.live()).smart, undefined);
   });
 
+  it('separates participation, write grants and enablement across native save and reload', async t => {
+    const h = await settingsFixture(t);
+    const localAgents = createDefaultLocalAgentsConfig();
+    localAgents.agents.opencode = {enabled:true,command:'/fixture/opencode'};
+    localAgents.agents.codex.fastMode = true;
+    await h.save({...createDefaultRoutingConfig(),localAgents});
+    const editor = h.editor();
+    const edit = () => editor.edit({...editor.getSnapshot().draft!,localAgents});
+    for (const id of ['codex','agy','opencode'] as const) {
+      const entry = localAgents.agents[id]!;
+      entry.autoParticipate = id === 'opencode';
+      edit();
+      assert.deepEqual(editor.getSnapshot().dirtySections,['routing']);
+      entry.autoParticipate = id !== 'opencode';
+      edit();
+      assert.equal(editor.getSnapshot().dirty,false);
+      assert.equal(editor.getSnapshot().draft!.localAgents!.agents[id]!.autoParticipate,undefined);
+    }
+    localAgents.agents.codex.autoParticipate = false;
+    localAgents.agents.agy.autoParticipate = false;
+    localAgents.agents.opencode.autoParticipate = true;
+    edit();
+    assert.equal(await editor.save(),true);
+    localAgents.writePolicy = 'worktree';
+    edit();
+    assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
+    assert.equal(await editor.save(),true);
+    assert.equal(readRoutingConfig(h.live()).localAgents!.agents.opencode?.nativeWrite,undefined);
+    localAgents.agents.opencode.nativeWrite = true;
+    edit();
+    assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
+    assert.equal(await editor.save(),true);
+    editor.dispose();
+    await h.stop(); await h.start();
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents,localAgents);
+    const reopened = h.editor();
+    const draft = reopened.getSnapshot().draft!;
+    assert.deepEqual(draft.localAgents,localAgents);
+    const next = structuredClone(draft.localAgents!);
+    next.writePolicy = 'read-only';
+    next.agents.opencode!.nativeWrite = false;
+    reopened.edit({...draft,localAgents:next});
+    assert.deepEqual(reopened.getSnapshot().dirtySections,['basics']);
+    assert.equal(await reopened.save(),true);
+    assert.equal(readRoutingConfig(h.live()).localAgents!.agents.opencode!.nativeWrite,false);
+    reopened.dispose();
+  });
+
   it('saves full OpenCode model identifiers, reboots, and selects the reloaded scenario', async t => {
     const h = await settingsFixture(t);
     const editor = h.editor();

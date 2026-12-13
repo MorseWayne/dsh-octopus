@@ -1,9 +1,21 @@
-import { availableModelEfforts, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentModelEntry,
+import { availableModelEfforts, hasAutomaticOpenCodeModel, isBuiltinLocalAgentId, participatesInRoute,
+  openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
   type LocalAgentsConfig, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { isOpenCodeCode, openCodeMessage, openCodeReady } from '../core/opencode.ts';
 import type { RouteEndpoint, ScenarioRouteRule } from '../core/scenario-routing.ts';
 import type { OctopusSelectOption } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
+
+/** Only preselect a participant. The manual picker still lists all enabled agents. */
+export function suggestedHandoffTarget(statuses: readonly LocalAgentStatus[], current: string) {
+  const eligible = statuses.filter(s => {
+    if (!s.enabled || !s.available || !s.models.length) return false;
+    if (!isBuiltinLocalAgentId(s.id)) return participatesInRoute(s.id, s.manifest, {});
+    if (s.id === 'opencode') return s.autoParticipate === true && hasAutomaticOpenCodeModel(s);
+    return s.autoParticipate !== false && participatesInRoute(s.id, s.manifest, {});
+  });
+  return (eligible.find(s => s.id !== current) ?? eligible[0])?.id ?? '';
+}
 
 export function modelOnly(e: RouteEndpoint): RouteEndpoint {
   return e.channel === 'local' ? { channel: e.channel, agent: e.agent, model: e.model }
@@ -32,7 +44,7 @@ export function openCodeWriteHint(config: LocalAgentsConfig, boundary: LocalAgen
   const direct = boundary === 'workspace-write';
   if (config.writePolicy !== boundary) return t(direct ? 'ocDirectPolicy' : 'ocTreePolicy');
   if (!openCodeWriteAllowed(config, boundary)) return t(direct ? 'ocDirectOff' : 'ocTreeOff');
-  if (!direct && (config.worktreeSyncUncommitted || config.worktreeSharedDirs?.length || config.worktreeSetupCommand))
+  if (!direct && openCodeWorktreeSetupBlocked(config))
     return t('ocTreeSetup');
   if (!status) return t('localAgentsUnconfirmed');
   const issue = openCodeIssue(status, t);

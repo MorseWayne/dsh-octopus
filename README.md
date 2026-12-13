@@ -102,9 +102,9 @@ Once enabled, open **Dispatch Center** from the DSH left sidebar:
 
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, follow live SSE transcripts (thinking, tool calls, command outputs), review Git worktree diffs, send line-level feedback to resume the same session, and merge or discard safely.
 - **Worktrees**: Inspect isolated checkouts, outstanding changes and cleanup eligibility.
-- **Work style**: Set delegation, write access and reasoning effort, manage worktree automation or jump to shared tools.
-- **Agents &amp; accounts** shows the status of Codex, AGY and OpenCode, the next step if something needs attention, and which DSH tools you can share. AGY’s main-chat tools have separate settings.
-- **Scenario routing**: Choose channel priority and primary and fallback models. Expand category overrides or benchmarks, or preview local execution using saved settings.
+- **Work style** sets delegation, file write policy, agent permissions, reasoning effort and worktree automation.
+- **Agents &amp; accounts** lets you enable Codex, AGY and OpenCode, refresh detection, inspect models, manage accounts and choose shared DSH tools. AGY’s main-chat tools have separate settings.
+- **Scenario routing** controls which agents participate in automatic routing, channel priority and primary and fallback models. You can also check benchmarks and preview routes with saved settings.
 
 ### 2. `/octo` Slash Command in Any Chat
 Check status or simulate routes without leaving your conversation:
@@ -145,11 +145,19 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 
 ### Step 2. Check your agents
 
-Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI login or custom provider and your existing AGY accounts. Once an agent is ready, start a task without opening advanced settings.
+Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI login or custom provider and your existing AGY accounts. Select an agent and use **Manage accounts** for login, quota or provider actions. Each agent has its own advanced settings.
 
 - **Status unknown or stale?** Refresh detection or run `/octo doctor`. If identity is still unknown, check the CLI login or AGY account. A model list alone cannot confirm authentication or quota.
-- **Program missing?** Check the installation on the DSH host. Leave paths blank for automatic detection. Codex and OpenCode use the general command paths. AGY ignores those paths and uses its own `agyBin` setting.
-- **What needs saving?** Agent switches, command paths, shared tools and routing share a draft. Previews use saved settings. Reloading clears unsaved edits. Save AGY engine settings separately. **Account actions take effect immediately.** Discarding a draft cannot undo them.
+- **Program missing?** Check the installation on the DSH host. Leave paths blank for automatic detection. Edit the command path in the selected agent’s advanced settings. For AGY, the path shortcut opens the engine’s existing `agyBin` setting.
+- **What needs saving?** Agent switches, command paths, routing, write permissions and shared tools share a draft. Previews use saved settings. Reloading clears unsaved edits. Save AGY engine settings separately. **Account actions take effect immediately.** Discarding a draft cannot undo them.
+
+#### Choose automatic routing and write permissions
+
+In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode requires opt-in and a verified free keyless model. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
+
+Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Channel priority and third-party adapter policies are unchanged.
+
+Under **Work style**, Codex and AGY follow the global file write policy. OpenCode requires separate permission for each write mode. Switching modes grants no new permission. A previous grant applies again when its mode is selected. Uncheck it and save to revoke it even while inactive. The main session must allow writes. Code review and scouting default to read-only.
 
 #### Using OpenCode
 
@@ -157,9 +165,9 @@ OpenCode starts disabled. These steps describe the current source tree. An older
 
 1. On the DSH host, use the [official OpenCode 2.5.1 Linux x64 executable](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) with Bubblewrap and socat. Under **Agents & accounts → OpenCode**, enable it, save, then choose **Refresh detection → Show models**. Leave the path blank if detected. You can start with a free keyless model without adding an account.
 2. Ask “List the free keyless OpenCode models and show which can edit files.” The lead can refresh `local_agent_status`. Use the full `provider/model` ID for an exact choice. In **Scenario routing**, search by provider or model, select a primary or fallback, pin a compatible account if required and save.
-3. For automatic selection, enable **Include OpenCode in automatic routing** in **Scenario routing**, save and try `/octo preview code-review`. Only available, confirmed free keyless models qualify. Existing settings keep this off. Saved routes still take precedence.
+3. For automatic selection, check **OpenCode** under **Scenario routing → Agents in automatic routing**, save and try `/octo preview code-review`. Only available, confirmed free keyless models qualify. Existing settings keep this off. Saved routes still take precedence.
 
-**To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Both write switches start off. Choose the global policy under **Work style** and its matching switch under **Agents & accounts → OpenCode**.
+**To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Both write switches start off. In **Work style**, choose the global policy, check the matching permission in the OpenCode row and save.
 
 | Goal | Policy and OpenCode switch | Result |
 | --- | --- | --- |

@@ -375,8 +375,14 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   const guardSelector = '[data-agy-unsaved-guard]';
   const bridge = (page: HTMLElement) => get<HTMLInputElement>('[data-agy-section=main-chat-mcp-bridge] input[role=switch]', page);
   async function dirty(page: HTMLElement) {
-    const agyTab = page.querySelector<HTMLElement>('[data-agent-tab=agy]');
-    if (agyTab && agyTab.getAttribute('aria-selected') !== 'true') agyTab.click();
+    // A just-mounted workbench has no tabs until React commits. Only the session dialog bypasses them.
+    if (!page.matches('[role=dialog]')) {
+      await until(() => page.querySelector('[data-agent-tab=agy]'), 'AGY tab mounted');
+      const agyTab = get('[data-agent-tab=agy]', page);
+      if (agyTab.getAttribute('aria-selected') !== 'true') agyTab.click();
+      await until(() => page.querySelector('[data-account-toggle=agy]'), 'AGY account management');
+      page.querySelector<HTMLElement>('[data-account-toggle=agy][aria-expanded=false]')?.click();
+    }
     await until(() => page.querySelector('[data-agy-section=config] > button'), 'AGY config disclosure');
     const trigger = get('[data-agy-section=config] > button', page);
     if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
@@ -434,7 +440,7 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   await until(() => get('[data-agy-section=config] > button', main).getAttribute('aria-expanded') === 'false'
     && !main.querySelector('[data-agy-section=main-chat-mcp-bridge]') && !main.querySelector(guardSelector), 'discard collapses bridge config and shows accounts');
   check(!main.querySelector('.agy-acp-tabs'), 'AGY inner horizontal tabs removed');
-  check(!main.querySelector('.dtr-local-paths-grid input[aria-label*="AGY"]'), 'AGY must not render a duplicate path input in Octopus advanced paths');
+  check(!main.querySelector('.dtr-agent-advanced input'), 'AGY must not render a duplicate path input in Octopus advanced paths');
   get('[data-agent-tab=codex]', main).click();
   await until(() => main.querySelector('[data-agent-id=codex]'), 'switch to Codex tab');
   check(Boolean(main.querySelector('.dtr-local-list')), 'unified executor status list rendered');
@@ -443,8 +449,9 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   await until(() => main.querySelector('[data-agent-id=opencode]'), 'switch to OpenCode tab');
   check(renderedText(get('[data-agent-id=opencode]', main)).includes('OpenCode 默认关闭'), 'OpenCode default-off explanation stays clear');
   get('[data-agent-tab=agy]', main).click();
-  await until(() => main.querySelector('[data-agy-section=config] > button'), 'return to AGY tab');
   await dirty(main);
+  get('[data-account-toggle=agy]',main).click();
+  await keep(main);
   get('[data-agent-tab=codex]', main).click();
   await keep(main);
   get('[data-agent-tab=codex]', main).click();
@@ -462,11 +469,13 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
   await until(() => document.activeElement === main.querySelector('[data-agent-tab=opencode]'), 'leave shared tools by keyboard');
   press(get('[data-agent-tab=opencode]', main), 'ArrowRight');
   await until(() => document.activeElement === sharedTab, 'a consumed shortcut must not steal tab focus');
-  get('details.dtr-advanced > summary', main).click();
+  get('[data-agent-tab=agy]', main).click();
+  await until(() => main.querySelector('[data-agent-id=agy] .dtr-agent-advanced'), 'AGY advanced controls');
+  get('.dtr-agent-advanced > summary', main).click();
   await until(() => main.querySelector('.dtr-local-path-readonly button'), 'AGY path action visible');
   button(t('localAgentsActionAgyPath'), get('.dtr-local-path-readonly', main)).click();
-  await until(() => get('[data-agent-tab=agy]', main).getAttribute('aria-selected') === 'true'
-    && get('[data-agy-section=config] > button', main).getAttribute('aria-expanded') === 'true'
+  await until(() => main.querySelector('[data-agent-tab=agy][aria-selected=true]')
+    && main.querySelector('[data-agy-section=config] > button[aria-expanded=true]')
     && document.activeElement?.getAttribute('aria-label') === 'agy 可执行文件路径', 'LocalAgentsPanel AGY path action opens AGY bridge config and focuses agyBin');
   const widget = mount('badge', 'conversation.session.header.actions');
   await until(() => widget.querySelector('.agy-acp-header-badge'), 'session badge');
@@ -861,7 +870,8 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     return;
   }
   await selectTab('opencode');
-  check(/须在派单或场景中点名|Name OpenCode in the task or scenario/.test(renderedText(openCode())), 'Ready does not mean automatically selected');
+  check(!openCode().querySelector('[data-auto-agent], [data-write-grant]') && openCode().querySelector('.dtr-agent-advanced'),
+    'Agents and accounts has advanced controls without duplicate permissions');
   const oc = await manage(openCode());
   check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
   if (scenario === 'accounts-verify') {
@@ -1131,7 +1141,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   state.loginBlock = '';
   click(codex(), 'Close accounts');
   await detect('missing', t('localAgentsActionFixPath'));
-  const pathInput = get<HTMLInputElement>('.dtr-local-paths-grid input', page);
+  const pathInput = get<HTMLInputElement>('.dtr-agent-advanced input', page);
   for (const step of ['closed', 'open']) {
     const fix = button(t('localAgentsActionFixPath'), codex());
     fix.scrollIntoView({ block: 'center' });
@@ -1217,7 +1227,11 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
   const primary = () => get('.dtr-scenario-row:not(.dtr-scenario-head) .dtr-scenario-cell', page);
   const model = () => get<HTMLButtonElement>('[role=combobox]', primary());
   const options = () => Array.from(document.querySelectorAll<HTMLElement>('.oct-sel-option'));
-  const auto = () => get<HTMLInputElement>('.dtr-editor label:has(input[type=checkbox][data-opencode-auto]) input', page);
+  const auto = (id = 'opencode') => get<HTMLInputElement>(`.dtr-participants input[data-auto-agent="${id}"]`, page);
+  equal([...page.querySelectorAll<HTMLInputElement>('[data-auto-agent]')].map(node => [node.dataset.autoAgent,node.checked,node.disabled]),
+    [['codex',true,false],['agy',true,false],['opencode',false,true]], 'One automatic routing list, with compatible defaults');
+  equal([...page.querySelectorAll<HTMLElement>('[data-write-agent]')].map(node=>node.dataset.writeAgent),
+    ['codex','agy','opencode'], 'All executors show policy applicability');
   check(!saved().scenarioRoutes && !saved().localAgents, 'Start with no configured executors or routes');
   get('[data-agent-tab=opencode]', page).click();
   await until(() => page.querySelector('[data-agent-id=opencode] [role=switch][aria-checked=false]'), 'OpenCode off by default');
@@ -1238,20 +1252,21 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
       .find(node => get('.dtr-mode-title',node).textContent === policy);
     check(radio, 'Write policy control available');
     radio.click();
-    const access = get('.dtr-oc-access', page);
+    const access = get('[data-write-agent=opencode]', page);
+    await until(() => access.querySelector('[data-write-grant]'), 'Matching grant in Work style');
     const checkbox = (label:string) => get<HTMLInputElement>('input[aria-label="' + label + '"]', access);
     const grant = checkbox(t(mobile ? 'ocDirectGrant' : 'ocTreeGrant'));
     await until(() => !grant.disabled, 'matching OpenCode write switch enabled');
     grant.click();
     const hint = t(mobile ? 'ocDirectTurn' : 'ocTreeTurn');
     await until(() => renderedText(access).includes(hint), 'write eligibility without image support');
-    checkbox(t('routeOpenCodeAuto')).click();
+    auto().click();
     await until(() => auto().checked, 'shared automatic routing setting');
     await save();
     check(saved().localAgents?.agents.opencode?.[mobile ? 'directWrite' : 'nativeWrite'], 'Write opt-in persisted');
     if (mobile) {
       equal(innerWidth,360,'Mobile access viewport');
-      get('[data-agent-id=opencode]', page).scrollIntoView({block:'start',behavior:'instant'});
+      get('.dtr-local-write-grid', page).scrollIntoView({block:'start',behavior:'instant'});
       if (grant.getBoundingClientRect().bottom > get('.dtr-footer',page).getBoundingClientRect().top)
         access.scrollIntoView({block:'center',behavior:'instant'});
       check(visible(grant) && grant.checked && page.scrollWidth <= page.clientWidth + 1,'Visible mobile write controls without overflow');
@@ -1315,6 +1330,33 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
     check(ready() && Math.abs(final.y-rect.y)<1 && Math.abs(final.x-rect.x)<1,'Stable screenshot geometry');
     return;
   }
+  const policy = (key: Parameters<Translate>[0]) => Array.from(page.querySelectorAll<HTMLButtonElement>('.dtr-local-write-grid [role=radio]'))
+    .find(node => get('.dtr-mode-title',node).textContent === t(key))!;
+  const grant = () => get<HTMLInputElement>('[data-write-agent=opencode] [data-write-grant=nativeWrite]',page);
+  policy('localAgentsWritePolicyWorktree').click();
+  await until(() => page.querySelector('[data-write-grant=nativeWrite]'), 'Matching worktree authorization');
+  check(!grant().checked && !page.querySelector('[data-write-grant=directWrite]'), 'Policy change never grants permission');
+  grant().click();
+  await until(() => grant().checked && renderedText(get('.dtr-status',page)).includes(t('octopusBasics')), 'Work style draft');
+  await save();
+  check(saved().localAgents?.agents.opencode?.nativeWrite, 'Worktree authorization persisted');
+  policy('localAgentsWritePolicyDirect').click();
+  await until(() => page.querySelector('[data-write-grant=directWrite]'), 'Direct policy selected');
+  check(!get<HTMLInputElement>('[data-write-grant=directWrite]',page).checked && grant().checked && !grant().disabled,
+    'Existing inactive permission is revocable');
+  grant().click();
+  await until(() => !grant().checked, 'Stored grant revoked in the draft');
+  policy('localAgentsWritePolicyReadOnly').click();
+  await until(() => policy('localAgentsWritePolicyReadOnly').getAttribute('aria-checked') === 'true', 'Read-only restored');
+  await save();
+  check(!saved().localAgents?.agents.opencode?.nativeWrite && !saved().localAgents?.agents.opencode?.directWrite, 'Revocation persisted');
+  for (const id of ['codex','agy']) {
+    const input = auto(id);
+    input.focus();
+    input.click();
+    await until(() => !auto(id).checked && document.activeElement === input, id + ' opt-out and stable focus');
+  }
+  equal(renderedText(get('.dtr-status',page)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Participation changes only routing');
   model().click();
   await until(() => options().some(row => renderedText(row).includes(privateModel)), 'discovery supplied the new model');
   button('OpenCode · studio', get('.oct-sel-filters')).click();
@@ -1345,9 +1387,12 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
   get('.oct-launch > details > summary', page).click();
   await until(() => page.querySelector('.dtr-scenario-cell') && renderedText(primary()).includes('Work'), 'binding restored');
   check(auto().checked && renderedText(model()).includes(privateModel), 'selection restored after remount');
+  for (const id of ['codex','agy']) {
+    check(!auto(id).checked && saved().localAgents?.agents[id]?.autoParticipate === false, id + ' opt-out survives remount');
+  }
   state.revoked = true;
   await refresh();
   await until(() => renderedText(primary()).includes(t('routeStaleAccount')), 'Revoked binding stays visible');
   check(!renderedText(primary()).includes(ocId), 'No opaque account ID in stale binding');
-  equal(fixture.writes.length, 2, 'Refresh never replaces a binding');
+  equal(fixture.writes.length, 4, 'Refresh never replaces a binding');
 }

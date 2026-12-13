@@ -1041,6 +1041,36 @@ test('LocalAgentSessionInner (standalone & workbench) and OctopusWorkbench enfor
   assert.match(posts[0]!, /\/runs\/discard$/);
 });
 
+test('the shared accounts disclosure respects the AGY leave guard and returns focus without editing routing', async t => {
+  let focused = '';
+  const h = await loadStatefulUiBundle(`
+    export { LocalAgentsPanel } from './src/ui/LocalAgentsPanel.tsx';
+    import { createDefaultLocalAgentsConfig } from './src/core/local-agents.ts';
+    export const localAgents = createDefaultLocalAgentsConfig();
+  `, { document:{getElementById:(id:string) => ({focus(){ focused=id; }})} });
+  t.after(h.resetHooks);
+  let leave: (() => void) | undefined;
+  const render = () => h.render(h.exports.LocalAgentsPanel,{
+    t:tEn,locale:'en',instance:'fixture',view:'agents',initialToolTab:'agy',disabled:false,
+    savedAgents:h.exports.localAgents,draft:{localAgents:h.exports.localAgents,custom:[]},
+    agyStatus:null,statusSnapshot:{agents:[],busy:false},
+    onChange:()=>assert.fail('Account actions must not write the Octopus draft'),
+    agyGuardRef:{current:{requestLeave(proceed:()=>void){ leave=proceed; }}},
+    renderAgyConsole:()=>React.createElement('div',{'data-test-agy-console':true}),
+  });
+  const toggle = () => h.controls.find(c=>c.props['data-account-toggle']==='agy')!.props.onClick();
+  assert.doesNotMatch(render().html,/data-test-agy-console/);
+  toggle();
+  assert.match(render().html,/data-test-agy-console/);
+  toggle();
+  assert.ok(leave);
+  assert.match(render().html,/data-test-agy-console/);
+  assert.equal(focused,'');
+  leave();
+  assert.doesNotMatch(render().html,/data-test-agy-console/);
+  assert.equal(focused,'fixture-agy-accounts-toggle');
+});
+
 test('Workbench preview and new tasks use saved OpenCode policy unless explicitly overridden', async t => {
   const calls: Array<{path:string; body:Record<string,unknown>}> = [];
   const id='opencode/fixture-code-free';
@@ -1051,6 +1081,11 @@ test('Workbench preview and new tasks use saved OpenCode policy unless explicitl
     export const config = createDefaultRoutingConfig();
     config.localAgents = createDefaultLocalAgentsConfig();
     config.localAgents.agents.opencode = {enabled:true, nativeWrite:true, directWrite:true};
+    export function changedConfig() {
+      const changed = JSON.parse(JSON.stringify(config));
+      changed.localAgents.agents.codex.autoParticipate = false;
+      return changed;
+    }
   `, {
     window:{location:new URL('https://fixture.invalid/')},
     FormData: class extends Map<string,string> {
@@ -1083,6 +1118,9 @@ test('Workbench preview and new tasks use saved OpenCode policy unless explicitl
   assert.match(calls[0]!.path,/routing\/preview$/);
   assert.equal(calls[0]!.body.writeMode,undefined);
   assert.equal(calls[0]!.body.requiresStrictReadOnly,undefined);
+  assert.ok(render(true).html.includes('<p>fixture</p>'));
+  const next = h.render(h.exports.TaskForm,{t:tEn,config:h.exports.changedConfig(),agents,simulator:true});
+  assert.ok(!next.html.includes('<p>fixture</p>'), 'a previous policy cannot supply the current preview');
   choose(en.localAgentsFactMode,'read-only');
   assert.ok(render(true).html.includes(en.ocReadOnlyTurn));
   await submit();

@@ -7,19 +7,19 @@ Octopus coordinates DSH subagents and Agent Teams with Codex CLI, the embedded A
 ## Where to start
 
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE reasoning and tool calls, inspect line-by-line Git worktree diffs, send inline annotations back to the same session losslessly, and safely merge or discard.
-- **Work style** controls delegation, write access, reasoning effort and worktree automation.
-- **Agents & accounts** shows what’s ready and which tools you can share. If status is unknown, refresh detection or run `/octo doctor` before changing your login.
-- **Scenario routing** lets you choose channel priority and primary and fallback models, inspect benchmarks and preview local execution with saved settings.
+- **Work style** controls delegation, reasoning effort, file writes and worktree automation. Codex and AGY follow the global write policy. Grant OpenCode access under the matching policy. Switching policies grants no new permission. Uncheck an existing grant and save to revoke it even while inactive.
+- **Agents & accounts** lets you enable agents, inspect models, manage accounts, edit advanced settings and choose shared tools. If status is unknown, refresh detection or run `/octo doctor` before changing your login.
+- **Scenario routing → Agents in automatic routing** includes Codex and AGY by default. Uncheck an agent to exclude it from automatic selection, automatic fallback and recommended fills. You can still name it, pick it manually or use it in a primary or fallback rule. Save before previewing dispatch.
 
 Workbench accepts inline images on compatible new turns, follow-ups and queue submissions. Handoffs are text-only. OpenCode has no approved production image model. Image paths and extra read grants belong to chat delegation on supported agents. Queue actions cannot set report requirements, accounts or approval policy.
 
 ## Start with OpenCode
 
 1. With the official 2.5.1 Linux x64 executable and sandbox dependencies on the DSH host, enable OpenCode in **Agents & accounts** and save. Click **Refresh detection → Show models**. Leave the command path blank if detected. Try a free keyless model for a read-only review without setting up an account.
-2. In **Scenario routing**, search for the full `provider/model` ID, choose a primary or fallback and select a compatible account if required. For automatic selection, separately enable **Include OpenCode in automatic routing**. Only available, confirmed free keyless models qualify. Save and run `/octo preview code-review`.
+2. In **Scenario routing**, search for the full `provider/model` ID, choose a primary or fallback and select a compatible account if required. For automatic selection, check **OpenCode** under **Agents in automatic routing**. Only available, confirmed free keyless models qualify. Save and run `/octo preview code-review`.
 3. For edits, ask the lead to list models with `openCode.nativeChat` via `local_agent_status`. Only verified free keyless Chat Completions models with tools qualify. Responses models do not. Use a local session with write permission for the source repository. Both OpenCode write switches default to off.
 
-Under **Work style**, choose **Isolated branch (Worktree)**. In **Agents & accounts → OpenCode**, allow native edits in managed worktrees and save. Review the diff, continue in the same worktree or use Smart merge. For a one-off edit to the current checkout, choose **Direct workspace write** and separately allow validated edits. The host publishes unstaged changes from a temporary copy. Direct tasks cannot resume. Project content may reach the selected model. See the [OpenCode guide (中文)](opencode.zh.md).
+Under **Work style**, choose **Isolated branch (Worktree)**, allow edits in the OpenCode row and save. Review the diff, continue in the same worktree or use Smart merge. For a one-off edit to the current checkout, choose **Direct workspace write** and separately allow validated edits. The host publishes unstaged changes from a temporary copy. Direct tasks cannot resume. Project content may reach the selected model. See the [OpenCode guide (中文)](opencode.zh.md).
 
 ## Core Capabilities
 
@@ -43,10 +43,10 @@ Validation uses the existing offline Linux Bubblewrap runner. Standard checks ca
 
 ### 3. Which account will a task use?
 
-Open **Dispatch Center → Agents & accounts**. Most users can leave advanced settings alone. Save agent switches and routing together. **Account actions take effect immediately.** Discarding the draft cannot undo them.
+Open **Dispatch Center → Agents & accounts**. Select the agent and open **Manage accounts**. Save agent switches, routing and write permissions together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
 
 - **Codex** keeps your CLI login. For a separate ChatGPT account, enter the device code on OpenAI’s sign-in page. Enabled accounts can take new tasks automatically. Wait until an account is idle before changing it. Removal deletes its local credentials and Codex sessions.
-- **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Codex and OpenCode use the general command paths. AGY uses its own `agyBin` setting.
+- **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Advanced settings show the command path for each agent. The AGY shortcut opens the existing `agyBin` setting.
 - **OpenCode** uses a named account only when you select it for the task or pin it in a scenario. **Manage accounts** accepts a dedicated Zen key through DSH’s HTTPS listener or local loopback access. DSH stores the key in its credentials service. Zen paid models are off by default. Where supported, approve specific models in the account panel, then name the account and model or pin both in a rule. For a local OpenAI-compatible provider, **Bind local provider** lets you preview a static configuration and API key login, then confirm the destination, models and possible charges without copying a key.
 
 To switch accounts, start a new task or hand off. Disabling or removing an OpenCode account cancels active turns. Removal permanently breaks the binding. Revoking a local provider binding preserves the original files. A model listing cannot verify authentication, remaining quota or future prices.

@@ -20,7 +20,7 @@ import {
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentsConfig,
   localAgentEnabled,
-  openCodeAnonymous,
+  openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked,
   localDiscoveryKey,
   normalizeWorktreeRelativePath, type LocalAgentEntryConfig, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
@@ -335,6 +335,8 @@ export function LocalAgentsPanel({
   const commitToolTab = React.useCallback((nextId: AgentToolTabId, focusTab = false) => {
     writeStoredAgentsToolTab(nextId);
     setSelectedTab(nextId);
+    setManaging(current => current === nextId ? current : undefined);
+    setAdvancedOpen(false);
     onToolTabChange?.(nextId);
     if (nextId !== 'agy') setAgyDirty(false);
     if (nextId !== 'shared') setSharedFocusToken(0);
@@ -371,6 +373,7 @@ export function LocalAgentsPanel({
 
   const handleOpenAgyTarget = React.useCallback((target: AgyEntryTarget) => {
     const seq = ++agyTargetSeqRef.current;
+    setManaging('agy');
     setPendingAgyTarget({ seq, target });
     if (activeToolTab !== 'agy') {
       commitToolTab('agy');
@@ -475,7 +478,7 @@ export function LocalAgentsPanel({
   const updateAgent = (id: LocalAgentId, entry: LocalAgentsConfig['agents'][string]) => {
     const agents = { ...localCfg.agents, [id]: entry };
     // Restore inheritance for adapters supplied only by discovery.
-    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined && entry.nativeWrite === undefined && entry.directWrite === undefined &&
+    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined && entry.autoParticipate === undefined && entry.nativeWrite === undefined && entry.directWrite === undefined &&
         entry.enabled === localAgentEnabled(savedLocalCfg, id, statusById.get(id)?.manifest)) delete agents[id];
     update({ agents });
   };
@@ -483,9 +486,9 @@ export function LocalAgentsPanel({
   const toggleAgent = (id: LocalAgentId) => {
     const entry = entryFor(id);
     const next = { ...entry, enabled: !entry.enabled };
-    if (!next.enabled || id === 'opencode') delete next.autoParticipate;
     // Also discard dormant grants from older disabled configurations on re-enable.
     if (id === 'opencode') {
+      delete next.autoParticipate;
       delete next.nativeWrite;
       delete next.directWrite;
     }
@@ -501,6 +504,85 @@ export function LocalAgentsPanel({
     return affectedRules(id, accountId, savedRoutes, draft.scenarioRoutes).map(key =>
       SCENARIO_GROUPS.find(g => g.id === key)?.[locale] ?? draft.custom.find(c => c.id === key)?.name ??
       (isBuiltinId(key) ? BUILTINS[key][locale].name : key === '*' ? t('routeGlobal') : key));
+  }
+
+  const summariesById = new Map<LocalAgentId, ReturnType<typeof deriveExecutorDiagnostics>>();
+  for (const id of agentIds) {
+    const status = statusById.get(id);
+    summariesById.set(id, deriveExecutorDiagnostics({
+      id,
+      savedConfig: savedLocalCfg,
+      draftConfig: localCfg,
+      ...(draft.scenarioRoutes ? { scenarioRoutes: draft.scenarioRoutes } : {}),
+      ...(status ? { status } : {}),
+      agySnapshot,
+      probeMeta: {
+        busy,
+        ...(probeError ? { error: probeError } : {}),
+        ...(checkedAt !== undefined ? { checkedAt } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(fresh !== undefined ? { fresh } : {}),
+        statusesLoaded: statuses !== undefined,
+      },
+    }));
+  }
+
+  function writePermissions() {
+    const grants = [
+      { key: 'nativeWrite', policy: 'worktree', label: 'ocTreeGrant' },
+      { key: 'directWrite', policy: 'workspace-write', label: 'ocDirectGrant' },
+    ] as const;
+    const grantsChanged = grants.some(({key}) => !!localCfg.agents.opencode?.[key] !== !!savedLocalCfg.agents.opencode?.[key]);
+    const setupChanged = writePolicy === 'worktree' && openCodeWorktreeSetupBlocked(localCfg) !== openCodeWorktreeSetupBlocked(savedLocalCfg);
+    return <div className="dtr-write-permissions" role="group" aria-label={t('writeAgents')}>
+      {LOCAL_AGENT_IDS.map(id => {
+        const entry = entryFor(id);
+        const summary = summariesById.get(id)!;
+        const status = summary.freshness === 'live' && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange
+          ? statusById.get(id) : undefined;
+        const pending = writePolicy !== savedLocalCfg.writePolicy || summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
+          (id === 'opencode' && (grantsChanged || (entry.nativeWrite && setupChanged)));
+        const mode = executionLabel(writePolicy, t);
+        const readiness = !status ? t('localAgentsUnconfirmed') : t(STATE_PILLS[summary.state].key);
+        const granted = id === 'opencode' && entry.enabled && openCodeWriteAllowed(localCfg, writePolicy);
+        const conditions = granted && openCodeWriteHint(localCfg, writePolicy, t, status);
+        const hint = !entry.enabled ? t('localAgentsStatusDisabled')
+          : id !== 'opencode' ? t('writeFollows', {mode})
+          : writePolicy === 'read-only' ? t('ocReadPolicy')
+          : t(granted ? 'writeGranted' : 'writeNotGranted', {mode});
+        return <div key={id} className="dtr-write-row" data-write-agent={id}>
+          <strong>{deriveAgentTabTitle(id, status, t)}</strong>
+          <div className="dtr-write-options">
+            <span role="status" className={pending ? 'dtr-text-warn' : 'dtr-muted'}>
+              {!entry.enabled && !pending ? hint : t(pending ? 'writeAfterSave' : 'writeCurrent', {hint})}
+            </span>
+            {entry.enabled && <span className="dtr-muted">{t('writeReadiness', {readiness})}</span>}
+            {id === 'opencode' && <>
+              {grants.map(({key, policy, label}) => {
+                const matches = entry.enabled && writePolicy === policy;
+                const checked = entry[key] === true;
+                // Dormant grants stay revocable, including those saved before the agent was disabled.
+                if (!matches && !checked && !savedLocalCfg.agents.opencode?.[key]) return null;
+                return <label key={key} className="dtr-check">
+                  <input type="checkbox" data-write-grant={key} aria-label={t(label)}
+                    checked={checked} disabled={disabled || (!matches && !checked)}
+                    onChange={event => {
+                      if (matches || !event.currentTarget.checked)
+                        updateAgent(id, {...entry, [key]:event.currentTarget.checked});
+                    }}/>
+                  <span>{t(label)}{!matches && checked && <span className="dtr-muted"> · {t('writeInactive')}</span>}</span>
+                </label>;
+              })}
+              {entry.enabled && writePolicy !== 'read-only' && <span className="dtr-muted">
+                {conditions && conditions !== readiness && <>{conditions} </>}
+                {t('ocWriteScope')} {writePolicy === 'workspace-write' && t('ocDirectHelp')}
+              </span>}
+            </>}
+          </div>
+        </div>;
+      })}
+      <div className="dtr-muted">{t('writeSessionLimit')}</div>
+    </div>;
   }
 
   return <div className="dtr-local-pane">
@@ -526,6 +608,7 @@ export function LocalAgentsPanel({
             </button>;
           })}
         </div>
+        {writePermissions()}
       </section>
 
       {effortSlot}
@@ -636,27 +719,6 @@ export function LocalAgentsPanel({
 
     {/* Local agents & shared tools tabs */}
     {hasAgentsView && (() => {
-      const summariesById = new Map<LocalAgentId, ReturnType<typeof deriveExecutorDiagnostics>>();
-      for (const id of agentIds) {
-        const status = statusById.get(id);
-        summariesById.set(id, deriveExecutorDiagnostics({
-          id,
-          savedConfig: savedLocalCfg,
-          draftConfig: localCfg,
-          ...(draft.scenarioRoutes ? { scenarioRoutes: draft.scenarioRoutes } : {}),
-          ...(status ? { status } : {}),
-          agySnapshot,
-          probeMeta: {
-            busy,
-            ...(probeError ? { error: probeError } : {}),
-            ...(checkedAt !== undefined ? { checkedAt } : {}),
-            ...(expiresAt !== undefined ? { expiresAt } : {}),
-            ...(fresh !== undefined ? { fresh } : {}),
-            statusesLoaded: statuses !== undefined,
-          },
-        }));
-      }
-
       const tabItems: AgentToolTabItem[] = [
         ...agentIds.map(id => {
           const status = statusById.get(id);
@@ -668,7 +730,7 @@ export function LocalAgentsPanel({
             title: deriveAgentTabTitle(id, status, t),
             statusText: tabMeta.statusText,
             tone: tabMeta.tone,
-            dirty: tabMeta.dirty,
+            dirty: tabMeta.dirty || entryFor(id).fastMode !== savedLocalCfg.agents[id]?.fastMode,
             summary,
           };
         }),
@@ -695,23 +757,19 @@ export function LocalAgentsPanel({
         const effectiveFast = entry.fastMode ?? (status?.defaultServiceTier === 'priority');
         const summary = summariesById.get(id);
         if (!summary) return null;
-        const agyAction = AGY_ACTIONS[summary.nextAction];
+        const diagnosticAction = AGY_ACTIONS[summary.nextAction];
+        const agyAction = renderAgyConsole && diagnosticAction?.target.section === 'accounts' ? undefined : diagnosticAction;
         const badgeDef = STATE_PILLS[summary.state];
         const freshBadge = freshnessPill(summary, t);
         const hasDraftChange = summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
-          (id === 'opencode' && (writePolicy !== savedLocalCfg.writePolicy ||
-            (['nativeWrite','directWrite','autoParticipate'] as const).some(k => !!entry[k] !== !!savedLocalCfg.agents.opencode?.[k])));
+          entry.fastMode !== savedLocalCfg.agents[id]?.fastMode;
         const agentLabel = formatSharedToolsAgentLabel(id, status);
         const managed = id === 'codex' || id === 'opencode';
         const namedCount = managed && status?.accounts?.filter(isNamed).length;
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
-        const keyless = id === 'opencode' ? summary.models.filter(openCodeAnonymous) : [];
-        const keyRequired = id === 'opencode' && summary.state === 'ready' && keyless.length === 0;
-        const editable = keyless.filter(m => m.openCode?.nativeChat === true).length;
-        const catalogSummary = zh
-          ? `目录共 ${summary.modelCount} 个模型，${keyless.length} 个免密，其中 ${editable} 个支持写入`
-          : `${summary.modelCount} models listed, ${keyless.length} keyless, ${editable} of those support editing`;
+        const hasAccounts = managed || (id === 'agy' && !!renderAgyConsole);
+        const keyRequired = id === 'opencode' && summary.state === 'ready' && !summary.models.some(openCodeAnonymous);
         const accountText = keyRequired ? t('routeAccountOnly') : readyChannel === 'local'
           ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
           : readyChannel === 'managed'
@@ -719,8 +777,18 @@ export function LocalAgentsPanel({
             : formatAccountSummary(summary, t);
         const offerLogin = id === 'codex' && !!status?.command &&
           (summary.state === 'signed-out' || summary.state === 'identity-unknown');
+        const offerAgyLogin = id === 'agy' && summary.nextAction === 'agy-add-account';
         const accountsOpen = managing === id;
         const accountsId = instance + '-' + id + '-accounts';
+        const closeAccounts = () => {
+          const close = () => {
+            setManaging(undefined);
+            if (id === 'agy') setAgyDirty(false);
+            document.getElementById(accountsId + '-toggle')?.focus();
+          };
+          if (id === 'agy' && agyGuardRef?.current) agyGuardRef.current.requestLeave(close);
+          else close();
+        };
         const detailText = isOpenCodeCode(summary.code) ? openCodeMessage(summary.code, zh)
           : formatDetailMessage(summary, t);
         const bindingText = formatAffectedBindingsText(summary, draft, locale, t);
@@ -808,88 +876,31 @@ export function LocalAgentsPanel({
           </div>
         );
 
-        if (id === 'agy' && renderAgyConsole) {
-          const showDiagnostic = detailText && summary.state !== 'checking' && summary.state !== 'no-account';
-          return <div className="dtr-agent-agy-panel" data-agent-id={id} data-agent-state={summary.state}>
-            <div className="dtr-agent-agy-head">
-              {headRow}
-              {(summary.modelCount > 0 || capText || summary.accountSummary.attention > 0) && (
-                <div className="dtr-local-row-summary">
-                  {summary.accountSummary.attention > 0 && <span>{accountText}</span>}
-                  {summary.modelCount > 0 && (
-                    <>
-                      <span>{status?.available === false
-                        ? (zh ? '目录模型' : 'Catalog only') + ' · ' + summary.modelCount
-                        : t('localAgentsModelsCount', { count: summary.modelCount })}</span>
-                      <button
-                        type="button"
-                        className="dtr-link"
-                        aria-expanded={Boolean(expandedModels[id])}
-                        aria-controls={expandedModels[id] ? `${instance}-${id}-models` : undefined}
-                        onClick={() => setExpandedModels(prev => ({ ...prev, [id]: !prev[id] }))}
-                      >
-                        {t(expandedModels[id] ? 'localAgentsHideModels' : 'localAgentsShowModels')}
-                      </button>
-                    </>
-                  )}
-                  {summary.modelCount === 0 && capText && <span>{capText}</span>}
-                </div>
-              )}
-              {modelsDisclosure}
-              {(showDiagnostic || bindingText) && (
-                <div className="dtr-local-row-detail">
-                  <div className="dtr-local-row-copy">
-                    {showDiagnostic && <span>{detailText}</span>}
-                    {bindingText && <span className="dtr-text-warn">{bindingText}</span>}
-                  </div>
-                  {agyAction && agyAction.target.section !== 'accounts' && (
-                    <button type="button" className="dtr-link" onClick={() => handleOpenAgyTarget(agyAction.target)}>
-                      {t(agyAction.key)}
-                    </button>
-                  )}
-                  {summary.nextAction === 'enable-agent' && summary.draftEnabled && (
-                    <div className="dtr-local-row-actions">
-                      <span>{t('localAgentsActionSaveDraft')}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-              {overrideAlert}
-            </div>
-            {renderAgyConsole({
-              // SettingsView already checked its draft before handing off navigation.
-              onOpenDelegationSharedTools: () => {
-                commitToolTab('shared');
-                setSharedFocusToken(value => value + 1);
-              },
-              pendingTarget: pendingAgyTarget,
-              onTargetHandled: handleAgyTargetHandled,
-              onDirtyChange: setAgyDirty,
-            })}
-            {sharedRow}
-          </div>;
-        }
-
+        const agyBin = summary.commandPath.configuredPath ?? summary.commandPath.detectedPath;
         return <div className="dtr-local-list">
           <article key={id} className={rowStatusClass(summary)} data-agent-id={id} data-agent-state={summary.state}>
             {headRow}
 
-            {(managed || accountText || summary.modelCount > 0 || capText) && (
+            {(hasAccounts || accountText || summary.modelCount > 0 || capText) && (
               <div className="dtr-local-row-summary">
                 {accountText && <span>{accountText}</span>}
                 {!!namedCount && readyChannel !== 'managed' && <span>{id === 'opencode'
                   ? (zh ? '需指定的账号' : 'Accounts requiring explicit selection') : (zh ? '受管账号' : 'Managed accounts')} · {namedCount}</span>}
-                {managed && <button type="button" className={offerLogin && !accountsOpen ? 'dtr-primary' : 'dtr-link'} aria-expanded={accountsOpen}
+                {hasAccounts && <button type="button" data-account-toggle={id} className={(offerLogin || offerAgyLogin) && !accountsOpen ? 'dtr-primary' : 'dtr-link'} aria-expanded={accountsOpen}
                   id={accountsId + '-toggle'} aria-controls={accountsOpen ? accountsId : undefined}
-                  onClick={() => setManaging(accountsOpen ? undefined : id)}>
-                  {accountsOpen ? (zh ? '关闭账号管理' : 'Close accounts')
-                    : offerLogin ? (zh ? '添加 Codex 账号' : 'Add Codex account') : (zh ? '管理账号' : 'Manage accounts')}
+                  onClick={accountsOpen ? closeAccounts : () => {
+                    if (offerAgyLogin && diagnosticAction) handleOpenAgyTarget(diagnosticAction.target);
+                    else setManaging(id);
+                  }}>
+                  {accountsOpen ? t('agentClose')
+                    : offerAgyLogin ? t('localAgentsActionAgyAddAccount')
+                    : offerLogin ? (zh ? '添加 Codex 账号' : 'Add Codex account') : t('agentManage')}
                 </button>}
                 {summary.modelCount > 0 && (
                   <>
                     <span>{status?.available === false
                       ? (zh ? '目录模型' : 'Catalog only') + ' · ' + summary.modelCount
-                      : id === 'opencode' ? catalogSummary : t('localAgentsModelsCount', { count: summary.modelCount })}</span>
+                      : t('localAgentsModelsCount', { count: summary.modelCount })}</span>
                     <button
                       type="button"
                       className="dtr-link"
@@ -901,59 +912,36 @@ export function LocalAgentsPanel({
                     </button>
                   </>
                 )}
-                {id === 'opencode' && summary.state === 'ready' && <span>{t('ocSeparateEdit')}</span>}
                 {summary.modelCount === 0 && capText && <span>{capText}</span>}
               </div>
             )}
 
-            {id === 'opencode' && <div className="dtr-stack dtr-oc-access">
-              <label className="dtr-check">
-                <input type="checkbox" aria-label={t('routeOpenCodeAuto')} checked={entry.enabled && entry.autoParticipate === true} disabled={disabled || !entry.enabled}
-                  onChange={event => updateAgent(id, {...entry, autoParticipate:event.currentTarget.checked})}/>
-                {t('routeOpenCodeAuto')}
-              </label>
-              <small className="dtr-muted">{t(entry.enabled && entry.autoParticipate ? 'routeOpenCodeLimit' : 'ocExplicit')}</small>
-              <strong>{t('localAgentsWritePolicyLabel')}</strong>
-              {entry.enabled && <span role="status">{t(hasDraftChange ? 'ocAfterSave' : 'ocCurrent', {
-                hint: writePolicy === 'read-only' ? t('ocReadPolicy') :
-                  openCodeWriteHint(localCfg, writePolicy, t, summary.freshness === 'live' ? status : undefined),
-              })}</span>}
-              {(['nativeWrite','directWrite'] as const).map(key => {
-                const direct = key === 'directWrite';
-                const matches = writePolicy === (direct ? 'workspace-write' : 'worktree');
-                const checked = entry.enabled && entry[key] === true;
-                return <div key={key}>
-                  <label className="dtr-check">
-                    <input type="checkbox" aria-label={t(direct ? 'ocDirectGrant' : 'ocTreeGrant')}
-                      checked={checked} disabled={disabled || !entry.enabled || (!matches && !checked)}
-                      onChange={event => updateAgent(id, {...entry, [key]:event.currentTarget.checked})}/>
-                    {t(direct ? 'ocDirectGrant' : 'ocTreeGrant')}
-                  </label>
-                  {!matches && entry.enabled && writePolicy !== 'read-only' &&
-                    <small className="dtr-muted">{t(direct ? 'ocDirectPolicy' : 'ocTreePolicy')}</small>}
-                  {direct && matches && <small className="dtr-muted">{t('ocDirectHelp')}</small>}
-                </div>;
-              })}
-              <small className="dtr-muted">{t('ocWriteScope')} {t('ocReadCategories')}</small>
-            </div>}
-
             {modelsDisclosure}
 
-            {managed && accountsOpen && <div id={accountsId} onKeyDown={event => {
-              if (event.key === 'Escape' && !event.defaultPrevented) {
+            {hasAccounts && accountsOpen && <div id={accountsId} className="dtr-agent-accounts" onKeyDown={event => {
+              if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing && id !== 'agy') {
                 event.stopPropagation();
-                setManaging(undefined);
-                document.getElementById(accountsId + '-toggle')?.focus();
+                closeAccounts();
               }
             }}>
-              <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
+              {managed ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
                 initialAdd={offerLogin} onOpenRouting={onOpenRouting}
                 status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
                 bindings={accountId => bindingLabels(id, accountId)}
                 refresh={() => void store.refreshAfterChange()} />
+                : renderAgyConsole?.({
+                  // The embedded console already checked its draft before handing off navigation.
+                  onOpenDelegationSharedTools: () => {
+                    commitToolTab('shared');
+                    setSharedFocusToken(value => value + 1);
+                  },
+                  pendingTarget: pendingAgyTarget,
+                  onTargetHandled: handleAgyTargetHandled,
+                  onDirtyChange: setAgyDirty,
+                })}
             </div>}
 
-            {(detailText || bindingText || summary.nextAction !== 'none') && (
+            {(detailText || bindingText || agyAction || (summary.nextAction === 'enable-agent' && summary.draftEnabled)) && (
               <div className="dtr-local-row-detail">
                 <div className="dtr-local-row-copy">
                   {detailText && <span>{detailText}</span>}
@@ -974,18 +962,8 @@ export function LocalAgentsPanel({
                       {t(agyAction.key)}
                     </button>
                   )}
-                  {summary.nextAction === 'edit-command-path' && (
+                  {(summary.nextAction === 'edit-command-path' || summary.nextAction === 'terminal-install') && (
                     <button type="button" disabled={disabled} onClick={() => focusAgentCommandInput(id)}>
-                      {t('localAgentsActionFixPath')}
-                    </button>
-                  )}
-                  {(summary.nextAction === 'codex-login' || summary.nextAction === 'refresh-detection' || summary.nextAction === 'resolve-conflict') && (
-                    <button type="button" disabled={busy} onClick={() => void store.load(true)}>
-                      {t('localAgentsActionRefresh')}
-                    </button>
-                  )}
-                  {summary.nextAction === 'terminal-install' && (
-                    <button type="button" className="dtr-link" disabled={disabled} onClick={() => focusAgentCommandInput(id)}>
                       {t('localAgentsActionFixPath')}
                     </button>
                   )}
@@ -995,24 +973,47 @@ export function LocalAgentsPanel({
 
             {overrideAlert}
             {sharedRow}
-            {id === 'codex' && <details className="dtr-local-fast"><summary id={instance + '-fast-mode'}>{t('localAgentsFastMode')}</summary>
-              <div className="dtr-local-card-head">
-                <div className="dtr-stack">
-                  <span className="dtr-muted">{t('localAgentsFastModeSpeed')}</span>
-                  {status && <span className="dtr-muted">{t('localAgentsPriorityModels', {
-                    count: status.models.filter(model => model.serviceTiers?.includes('priority')).length,
-                  })}</span>}
-                </div>
-                <button type="button" role="switch" aria-labelledby={`${instance}-fast-mode`}
-                  aria-checked={effectiveFast} disabled={disabled} className="dtr-switch dtr-switch-sm"
-                  onClick={() => {
-                    const { fastMode: _, ...inherited } = entry;
-                    const fastMode = !effectiveFast;
-                    const reset = savedLocalCfg.agents.codex.fastMode === undefined && fastMode === (status?.defaultServiceTier === 'priority');
-                    updateAgent(id, reset ? inherited : { ...entry, fastMode });
-                  }} />
+            <details className="dtr-agent-advanced" open={advancedOpen}
+              onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+              <summary>{t('agentAdvanced', {agent: deriveAgentTabTitle(id, status, t)})}</summary>
+              <div className="dtr-stack">
+                {id === 'agy' ? <div className="dtr-local-path-readonly">
+                  <div className="dtr-local-row-copy">
+                    <strong>{t('localAgentsPathOwnerAgy', { path: agyBin || t('localAgentsPathAuto') })}</strong>
+                    <span className="dtr-muted">{t('localAgentsAgyPathHint')}</span>
+                  </div>
+                  {(renderAgyConsole || onOpenAgyTarget) && <button type="button"
+                    onClick={() => handleOpenAgyTarget({ section: 'config', focus: 'agy-bin' })}>
+                    {t('localAgentsActionAgyPath')}
+                  </button>}
+                </div> : <label className="dtr-field">
+                  {t('localAgentsCommandPath', { agent: agentLabel })}
+                  <input ref={el => { pathInputRefs.current[id] = el; }} type="text" disabled={disabled}
+                    value={entry.command ?? ''}
+                    placeholder={status?.command ? t('localAgentsCommandAuto', { detected:status.command }) : t('localAgentsCommandAutoNone')}
+                    onChange={event => setAgentCommand(id, event.currentTarget.value)} />
+                </label>}
+                {id === 'codex' && (
+                  <div className="dtr-local-card-head">
+                    <div className="dtr-stack">
+                      <strong id={instance + '-fast-mode'}>{t('localAgentsFastMode')}</strong>
+                      <span className="dtr-muted">{t('localAgentsFastModeSpeed')}</span>
+                      {status && <span className="dtr-muted">{t('localAgentsPriorityModels', {
+                        count: status.models.filter(model => model.serviceTiers?.includes('priority')).length,
+                      })}</span>}
+                    </div>
+                    <button type="button" role="switch" aria-labelledby={`${instance}-fast-mode`}
+                      aria-checked={effectiveFast} disabled={disabled} className="dtr-switch dtr-switch-sm"
+                      onClick={() => {
+                        const { fastMode: _, ...inherited } = entry;
+                        const fastMode = !effectiveFast;
+                        const reset = savedLocalCfg.agents.codex.fastMode === undefined && fastMode === (status?.defaultServiceTier === 'priority');
+                        updateAgent(id, reset ? inherited : { ...entry, fastMode });
+                      }} />
+                  </div>
+                )}
               </div>
-            </details>}
+            </details>
           </article>
         </div>;
       };
@@ -1089,11 +1090,7 @@ export function LocalAgentsPanel({
 
     {hasAgentsView && <>
     {/* 4. Collapsible advanced settings */}
-    <details
-      className="dtr-section dtr-card dtr-advanced"
-      open={advancedOpen}
-      onToggle={e => setAdvancedOpen(e.currentTarget.open)}
-    >
+    <details className="dtr-section dtr-card dtr-advanced">
       <summary>
         {t('quickEnvironment')}
       </summary>
@@ -1111,35 +1108,6 @@ export function LocalAgentsPanel({
               }
             }} />
         </label>
-
-        <div className="dtr-local-paths-grid">
-          {agentIds.filter(id => id !== 'agy').map(id => {
-            const detected = statusById.get(id)?.command;
-            return <label key={id} className="dtr-field">
-              {t('localAgentsCommandPath', { agent: formatLocalAgentLabel(id, statusById.get(id)?.label) })}
-              <input
-                ref={el => { pathInputRefs.current[id] = el; }}
-                type="text"
-                disabled={disabled}
-                value={entryFor(id).command ?? ''}
-                placeholder={detected ? t('localAgentsCommandAuto', { detected }) : t('localAgentsCommandAutoNone')}
-                onChange={e => setAgentCommand(id, e.currentTarget.value)}
-              />
-            </label>;
-          })}
-          {agentIds.includes('agy') && (() => {
-            const agyBin = agySnapshot?.config?.agyBin?.trim() || agySnapshot?.environment?.agyBinPath?.trim() || statusById.get('agy')?.command;
-            return <div className="dtr-local-path-readonly">
-              <div className="dtr-local-row-copy">
-                <strong>{t('localAgentsPathOwnerAgy', { path: agyBin || t('localAgentsPathAuto') })}</strong>
-                <span className="dtr-muted">{t('localAgentsAgyPathHint')}</span>
-              </div>
-              {(renderAgyConsole || onOpenAgyTarget) && <button type="button" onClick={() => handleOpenAgyTarget({ section: 'config', focus: 'agy-bin' })}>
-                {t('localAgentsActionAgyPath')}
-              </button>}
-            </div>;
-          })()}
-        </div>
 
         <label className="dtr-field">
           {t('wtDays')}

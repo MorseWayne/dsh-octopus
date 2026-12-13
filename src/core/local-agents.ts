@@ -73,7 +73,7 @@ export const LOCAL_AGENT_ATLAS_PROVIDER: Readonly<Record<LocalAgentId, string>> 
 
 export interface LocalAgentEntryConfig {
   enabled: boolean;
-  /** OpenCode only. Enabling the executor alone never opts into automatic dispatch. */
+  /** Built-in automatic routing preference. Only OpenCode defaults to off. */
   autoParticipate?: boolean;
   fastMode?: boolean;
   /** Opt in to anonymous, confined native OpenCode worktrees. */
@@ -86,6 +86,10 @@ export interface LocalAgentEntryConfig {
 
 export function nativeOpenCodeWriteEnabled(config: LocalAgentsConfig) {
   return config.writePolicy === 'worktree' && config.agents.opencode?.nativeWrite === true;
+}
+
+export function openCodeWorktreeSetupBlocked(config: LocalAgentsConfig) {
+  return Boolean(config.worktreeSyncUncommitted || config.worktreeSharedDirs?.length || config.worktreeSetupCommand);
 }
 
 export function directOpenCodeWriteEnabled(config: LocalAgentsConfig) {
@@ -178,6 +182,8 @@ export interface LocalAgentQuotaInfo {
 }
 
 export interface LocalAgentStatus {
+  /** Saved setting projected by the host, independent of readiness and probe age. */
+  autoParticipate?: boolean;
   declared?: OpenCodeDeclarations;
   code?: OpenCodeCode;
   coInstallConflict?: { detected: true; owner: string; reason: string };
@@ -219,12 +225,19 @@ export interface LocalAgentParticipationRequest {
   model?: string | undefined;
 }
 
+export function automaticParticipation(id: BuiltinLocalAgentId, config?: LocalAgentsConfig): boolean {
+  const saved = config?.agents[id]?.autoParticipate;
+  return id === 'opencode' ? saved === true : saved !== false;
+}
+
 export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined,
   request: LocalAgentParticipationRequest, config?: LocalAgentsConfig): boolean {
   const policy = builtinManifest(id)?.routingParticipation ?? (manifest?.id === id ? manifest.routingParticipation : undefined);
-  if (policy !== 'explicit' || request.agent === id) return true;
+  if (request.agent === id) return true;
+  // Opting out narrows the built-in executor to explicit routes, never its model or account inventory.
+  if (policy !== 'explicit' && (!isBuiltinLocalAgentId(id) || automaticParticipation(id, config))) return true;
   if (request.agent) return false;
-  if (id === 'opencode' && config?.agents.opencode?.enabled && config.agents.opencode.autoParticipate === true &&
+  if (id === 'opencode' && config?.agents.opencode?.enabled && automaticParticipation(id, config) &&
       !request.rule?.primary && !request.rule?.fallback) return true;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
 }
@@ -443,8 +456,8 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
       if (typeof entry.enabled !== 'boolean') fail(`${entryPath}.enabled`, 'must be a boolean');
       const parsed: LocalAgentEntryConfig = { enabled: entry.enabled };
       if (Object.hasOwn(entry, 'autoParticipate')) {
-        if (id !== 'opencode' || typeof entry.autoParticipate !== 'boolean')
-          fail(entryPath + '.autoParticipate', 'expected an OpenCode boolean opt-in');
+        if (!isBuiltinLocalAgentId(id) || typeof entry.autoParticipate !== 'boolean')
+          fail(entryPath + '.autoParticipate', 'expected a boolean for a built-in agent');
         parsed.autoParticipate = entry.autoParticipate;
       }
       if (Object.hasOwn(entry, 'fastMode')) {
@@ -1161,8 +1174,11 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   add(rule?.primary, 'scenario-primary', rule?.effort);
   add(rule?.fallback, 'scenario-fallback', rule?.effort);
   if (!rule?.primary && !rule?.fallback) {
+    // A legacy exception cannot opt an agent back in or promote OpenCode ahead of ranked defaults.
     for (const scope of [category, '*']) {
-      for (const row of config.exceptions.filter(e => e.scope === scope && participatesInRoute(e.agent, declared.get(e.agent), named))) {
+      for (const row of config.exceptions) {
+        if (row.scope !== scope || (row.agent === 'opencode' && !request.agent) ||
+            !participatesInRoute(row.agent, declared.get(row.agent), named, config)) continue;
         add({ channel: 'local', agent: row.agent, model: row.model }, scope === '*' ? 'exception-agent' : 'exception-category', rule?.effort ?? row.effort);
       }
     }
@@ -1216,7 +1232,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       }
       const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
       const automatic = constraints?.requireFreeOpenCode || (!configured && !request.agent);
-      if (automatic && (config.agents.opencode?.autoParticipate !== true || account !== undefined || !automaticOpenCodeModel(model))) {
+      if (automatic && (!automaticParticipation(agent, config) || account !== undefined || !automaticOpenCodeModel(model))) {
         reject('model-mismatch', model.id + ' is not eligible for automatic OpenCode routing. Only confirmed free anonymous models are eligible.');
         continue;
       }

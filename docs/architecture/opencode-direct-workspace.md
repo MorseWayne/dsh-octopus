@@ -3,7 +3,7 @@
 适合范围明确、希望修改直接出现在当前检出区的新任务。每次使用一次性副本，成功发布后请检查当前项目的未暂存差异。若要先审后合或在原任务中续改，选[受管工作树](opencode-native-worktree.md)。只想看一份单文件建议时，仍用[单次审批入口](../opencode-worktree.zh.md)。
 
 1. [启用 OpenCode 并刷新模型](../opencode.zh.md#启用和选模)。选当前目录中已确认免费、免密且支持 Chat Completions 与工具调用的官方模型（`openCode.nativeChat: true`）。Responses 模型不适用。
-2. 在 **调度中心 → 工作方式** 选择「直接修改当前目录」（`writePolicy: "workspace-write"`）。在 **代理与账号 → OpenCode** 勾选「允许将校验通过的修改直接写回当前目录」（`agents.opencode.directWrite: true`）并保存。此开关默认关闭，工作树开关不能代替它。
+2. 在 **调度中心 → 工作方式** 选择「直接修改当前目录」（`writePolicy: "workspace-write"`）。在「工作方式」的 OpenCode 一行勾选「允许将校验通过的修改直接写回当前目录」（`agents.opencode.directWrite: true`）并保存。此开关默认关闭，工作树开关不能代替它。
 3. 在拥有项目写权限的本地主会话新建开发任务，例如「请让 OpenCode 直接修正当前项目中已提交的错误提示，完成后列出修改路径」。可通过点名、已保存场景或已开启的自动调度选中符合条件的模型。只读请求仍保持只读。直接写入不能在原任务续聊，也不通过智能合入发布。
 
 ## 范围

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -17,6 +17,7 @@ import {
   parseCodexModelList,
   parseLocalAgentsConfig,
   resolveCliModelInvocation,
+  recommendScenarioRoutes, scenarioPreviews, LocalCandidatesUnavailable,
   selectLocalAgentTarget,
   shouldAutoWorktree,
   type LocalAgentStatus,
@@ -241,6 +242,70 @@ test('parses AGY variant models and Codex app-server model/list accurately', () 
   const codexModels = parseCodexModelList(SAMPLE_CODEX_LIST);
   assert.deepEqual(codexModels.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra']);
   assert.deepEqual(resolveCliModelInvocation(codexModels[0]!, 'high'), { cliModel: 'gpt-6.2-sol', cliEffort: 'high' });
+});
+
+test('built-in opt-outs exclude exceptions, ranking and both recommended endpoints without hiding explicit choices', () => {
+  const statuses = sampleStatuses();
+  const scenario = scenarioSchema.parse({workload:'visual', depth:'routine'});
+  const request = {category:'visual-engineering', scenario};
+  for (const id of ['codex', 'agy'] as const) {
+    const local = createDefaultLocalAgentsConfig();
+    local.priority = 'local-first';
+    const target = statuses.find(s => s.id === id)!;
+    const other = statuses.find(s => s.id !== id)!;
+    const endpoint = {channel:'local' as const,agent:id,model:target.models[0]!.id};
+    local.exceptions = ['*', request.category].map(scope => ({agent:id,scope,model:endpoint.model}));
+    assert.equal(selectLocalAgentTarget(local,statuses,request).agent,id);
+    local.agents[id].autoParticipate = false;
+    assert.deepEqual(parseLocalAgentsConfig(local),local);
+    assert.equal(selectLocalAgentTarget(local,statuses,request).agent,other.id);
+    assert.equal(selectLocalAgentTarget(local,statuses,{...request,agent:id}).agent,id);
+    assert.throws(() => selectLocalAgentTarget(local,statuses,{...request,requestedModel:endpoint.model}),/not available/);
+    const rules = { [request.category]: {primary:endpoint} };
+    const fallback = { [request.category]: {primary:{...endpoint,agent:other.id,model:'missing'},fallback:endpoint} };
+    assert.equal(selectLocalAgentTarget(local,statuses,{...request,scenarioRoutes:rules}).selectionMode,'scenario-primary');
+    assert.equal(selectLocalAgentTarget(local,statuses,{...request,scenarioRoutes:fallback}).selectionMode,'scenario-fallback');
+    for (const rule of Object.values(recommendScenarioRoutes(statuses,undefined,local,[],undefined,rules))) {
+      assert.equal(rule.primary?.channel === 'local' && rule.primary.agent,other.id);
+      if (rule.fallback?.channel === 'local') assert.equal(rule.fallback.agent,other.id);
+    }
+    local.agents[other.id]!.autoParticipate = false;
+    assert.throws(() => selectLocalAgentTarget(local,statuses,request),LocalCandidatesUnavailable);
+    assert.deepEqual(scenarioPreviews(statuses,undefined,local).engineering,{});
+    assert.deepEqual(recommendScenarioRoutes(statuses,undefined,local).engineering,{});
+    const catalog = {groups:[{id:'offline',name:'DSH',models:[{id:'only',name:'Only'}]}],failures:[]};
+    assert.deepEqual(recommendScenarioRoutes(statuses,catalog,local).engineering,
+      {primary:{channel:'dsh',provider:'offline',model:'only'}});
+  }
+});
+
+test('automatic discovery filters opt-outs even with warm inventory and the legacy OpenCode selector', async () => {
+  const local = createDefaultLocalAgentsConfig();
+  const probes:string[] = [];
+  const discovery = new LocalAgentDiscovery({adapters:[fixtureAgyAdapter],probeFn:async id => {
+    probes.push(id);
+    return sampleStatuses().find(s => s.id === id)!;
+  }});
+  const inventory = await discovery.probeAll(local);
+  assert.deepEqual(inventory.map(s=>s.autoParticipate),[true,true]);
+  local.agents.codex.autoParticipate = false;
+  local.agents.agy.autoParticipate = false;
+  probes.length = 0;
+  const status = await localAgentStatusRoute(() => local,discovery)
+    .fetch(new Request('http://fixture.invalid/api/octopus/status?snapshot=1'));
+  assert.deepEqual((await status.json()).agents.map((s: LocalAgentStatus) => s.autoParticipate),[false,false]);
+  for (const id of ['codex','agy']) assert.equal(discovery.automaticReady(local,id),false);
+  assert.deepEqual(await discovery.probeAll(local,{dispatch:'auto'}),[]);
+  assert.deepEqual(await discovery.probeAll(local,{includeOpenCode:false,forceRefresh:true}),[]);
+  assert.deepEqual(probes,[]);
+  await discovery.probeAll(local,{dispatch:'agy',forceRefresh:true});
+  assert.deepEqual(probes,['agy']);
+  const rule = {fallback:{channel:'local' as const,agent:'codex',model:'gpt-6.2-sol'}};
+  await discovery.probeAll(local,{route:{rule},forceRefresh:true});
+  assert.deepEqual(probes,['agy','codex']);
+  local.agents.agy.autoParticipate = true;
+  assert.equal(discovery.automaticReady(local,'agy'),true);
+  assert.deepEqual((await discovery.probeAll(local,{dispatch:'auto'})).map(s=>s.id),['agy']);
 });
 
 test('4-tier local agent selection honors priority: one-time > category exception > agent exception > Plan C auto', () => {
@@ -1107,14 +1172,17 @@ test('P1: SSE stream route pushes initial snapshot, live updates, and returns 40
   await reader.cancel();
 });
 
+function git(cwd: string, args: string[]) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] });
+}
+
 test('P1: isolated Git worktree lifecycle supports diff, clean merge, conflict safety, and discard', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-la-wt-repo-'));
   const worktreeBase = join(root, '.worktrees');
   const repoDir = join(root, 'repo');
-  const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString('utf8');
 
   try {
-    execFileSync('mkdir', ['-p', repoDir]);
+    mkdirSync(repoDir);
     git(repoDir, ['init']);
     git(repoDir, ['config', 'user.name', 'Test User']);
     git(repoDir, ['config', 'user.email', 'test@example.com']);
@@ -1237,11 +1305,11 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
   const root = mkdtempSync(join(tmpdir(), 'dtr-wt-policy-'));
   const repoDir = join(root, 'repo');
   const nonGitDir = join(root, 'plain');
-  const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
   const h = await NativeHarness.create();
 
   try {
-    execFileSync('mkdir', ['-p', repoDir, nonGitDir]);
+    mkdirSync(repoDir);
+    mkdirSync(nonGitDir);
     git(repoDir, ['init']);
     git(repoDir, ['config', 'user.name', 'Test User']);
     git(repoDir, ['config', 'user.email', 'test@example.com']);

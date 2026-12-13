@@ -1,10 +1,11 @@
 import { BenchmarkBoard, useBenchmarks } from './BenchmarkBoard.tsx';
 import * as React from 'react';
 import { BUILTIN_LIST } from '../core/categories.ts';
-import { effectiveLocalAgentsConfig, hasAutomaticOpenCodeModel, availableModelEfforts, openCodeAnonymous, localTurnWriteBoundary,
+import { LOCAL_AGENT_IDS, automaticParticipation, effectiveLocalAgentsConfig, hasAutomaticOpenCodeModel, availableModelEfforts, openCodeAnonymous, localTurnWriteBoundary,
   localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
 import type { ModelCatalog } from '../core/recommendations.ts';
 import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
+import { deriveAgentTabTitle } from './local-agent-tabs.ts';
 import { localStatusView } from './local-agent-status.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
 import { localModelOptions, modelOnly, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
@@ -65,10 +66,12 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     primary: [{ value:'', label:t('octopusAuto') }, ...byValue.values()],
     fallback: [{ value:'', label:t('routeNone') }, ...byValue.values()],
   };
-  const ocEntry = config.agents.opencode;
+  const participationHint = React.useId();
+  const saved = effectiveLocalAgentsConfig(savedAgents);
+  const ocAuto = config.agents.opencode?.enabled && automaticParticipation('opencode', config);
   const ocStatus = local.find(s => s.id === 'opencode');
-  const ocIssue = ocEntry?.enabled && !busy && !error && (openCodeIssue(ocStatus, t) ||
-    (ocEntry.autoParticipate && !hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
+  const ocIssue = ocAuto && !busy && !error && (openCodeIssue(ocStatus, t) ||
+    (!hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
   function efforts(endpoint:RouteEndpoint | undefined) {
     if (!endpoint) return [];
     if (endpoint.channel==='dsh') return catalog?.groups.find(g=>g.id===endpoint.provider)?.models.find(m=>m.id===endpoint.model)?.reasoning?.efforts.map(e=>e.id) ?? [];
@@ -239,19 +242,34 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
       <OctopusSelect aria-label={locale==='zh'?'未指定模型时':'When no model is specified'} disabled={disabled} value={config.priority} options={[
         {value:'local-first',label:t('localAgentsPriorityLocal')},{value:'dsh-first',label:t('localAgentsPriorityDsh')}]}
          onChange={value=>editor.edit({...draft,localAgents:{...config,priority:value==='local-first'?'local-first':'dsh-first'}})}/></label>
-    {ocEntry?.enabled && <div className="dtr-stack">
-      <label className="dtr-check">
-        <input type="checkbox" data-opencode-auto disabled={disabled} checked={ocEntry.autoParticipate === true}
-          onChange={event => editor.edit({...draft, localAgents: {...config, agents: {...config.agents,
-            opencode: {...ocEntry, autoParticipate: event.currentTarget.checked}}}})}/>
-        {t('routeOpenCodeAuto')}
-      </label>
-      <small className="dtr-muted">{t('routeOpenCodeLimit')}</small>
-      {!ocIssue && ocEntry.autoParticipate && config.writePolicy !== 'read-only' && <small className="dtr-muted">
-        {openCodeWriteHint(config, config.writePolicy, t, ocStatus)} {t('ocReadCategories')}
-      </small>}
+    <fieldset className="dtr-participants" aria-describedby={participationHint}>
+      <legend>{t('routeParticipants')}</legend>
+      <div className="dtr-participant-options">
+        {LOCAL_AGENT_IDS.map(id => {
+          const entry = config.agents[id];
+          const label = deriveAgentTabTitle(id, undefined, t);
+          const enabled = !!entry?.enabled;
+          const selected = automaticParticipation(id, config);
+          const pending = selected !== automaticParticipation(id, saved) || enabled !== localAgentEnabled(saved, id);
+          return <label key={id} className="dtr-check">
+            <input type="checkbox" data-auto-agent={id} disabled={disabled || !enabled}
+              checked={enabled && selected} aria-label={label}
+              onChange={event => {
+                if (!entry?.enabled) return;
+                editor.edit({...draft, localAgents: {...config, agents: {...config.agents,
+                  [id]: {...entry, autoParticipate: event.currentTarget.checked}}}});
+              }}/>
+            {label}
+            {!enabled && <span className="dtr-muted">{t('localAgentsStatusDisabled')}</span>}
+            {pending && <span className="dtr-text-warn">{t('routePending')}</span>}
+          </label>;
+        })}
+      </div>
+      <div className="dtr-muted" id={participationHint}>
+        {t('routeParticipationHint')}{config.agents.opencode?.enabled && ' ' + t('routeOpenCodeLimit')}
+      </div>
       {ocIssue && <span role="status" className="dtr-text-warn">OpenCode · {ocIssue}</span>}
-    </div>}
+    </fieldset>
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时，使用该模型，而不是此通道偏好。':'A global fallback model is configured. It takes precedence over this channel preference when no more specific rule matches.'}</p>}
     {fillNotice && <p role="status" className={fillNotice.tone === 'warn' ? 'dtr-warning' : 'dtr-muted'}>{fillNotice.text}</p>}
     {error && <p role="status">{t('localAgentsProbeUnavailable',{error})}</p>}

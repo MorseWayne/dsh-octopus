@@ -1205,6 +1205,89 @@ function localInputReceipt(value: unknown, expectedAgent: string) {
   return {runId, excluded: excluded.join(' ')};
 }
 
+it('open smart dispatch skips opted-out executors, but named previews and explicit fallback still work', async t => {
+  const {calls,state,agy,codex,discovery,localAgents} = localInputsFixture();
+  const {h,invoke,runtime,root} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  const tools = runtime.localAgents;
+  localAgents.agents.agy.autoParticipate = false;
+  h.updatePolicy({routing:{...config,localAgents}});
+  assert.deepEqual(tools.activeAgents('automatic'),['codex']);
+  const automatic = await invoke(SMART_TOOL);
+  assert.equal(automatic.isError,false,JSON.stringify(automatic));
+  const {runId} = localInputReceipt(automatic.value,'codex');
+  await t.waitFor(() => assert.ok(tools.tracker.turnResult(runId,1)));
+  await h.idle(root);
+  assert.equal(state.probes,0,'AGY excluded from both open preflight and admission');
+  localAgents.agents.codex.autoParticipate = false;
+  h.updatePolicy({routing:{...config,localAgents}});
+  assert.deepEqual(tools.activeAgents('automatic'),[]);
+  const fallback = await invoke(SMART_TOOL,{...task,name:'dsh-fallback'});
+  assert.equal(fallback.isError,false,JSON.stringify(fallback));
+  assertToolRecord(fallback.value);
+  assertToolRecord(fallback.value.selectedTarget);
+  assert.equal(fallback.value.selectedTarget.model,neon);
+  assert.equal(state.probes,0);
+  const status = await invoke('local_agent_status',{refresh:true});
+  assertToolRecord(status.value);
+  assert.ok(Array.isArray(status.value.agents));
+  assert.deepEqual(status.value.agents.map(row => { assertToolRecord(row); return row.autoParticipate; }),[false,false,false]);
+  for (const endpoint of [agy,codex]) {
+    const named = await tools.previewRoute({category:task.category,agent:endpoint.agent});
+    assert.ok(named.ok && named.selection.agent === endpoint.agent);
+  }
+  h.updatePolicy({routing:{...config,localAgents,scenarioRoutes:{'frontend-visual':{
+    primary:{channel:'dsh',provider:'offline',model:'absent'},fallback:codex}}}});
+  const explicit = await invoke(SMART_TOOL,{...task,name:'explicit-fallback'});
+  assert.equal(explicit.isError,false,JSON.stringify(explicit));
+  const second = localInputReceipt(explicit.value,'codex');
+  await t.waitFor(() => assert.ok(tools.tracker.turnResult(second.runId,1)));
+  assert.deepEqual(calls.map(c=>c.agent),['codex','codex']);
+});
+
+it('manual workbench starts still use either opted-out agent, while automatic starts find neither', async t => {
+  const {calls,delegated,discovery,localAgents} = localInputsFixture();
+  const {h,runtime,root} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  localAgents.agents.codex.autoParticipate = false;
+  localAgents.agents.agy.autoParticipate = false;
+  h.updatePolicy({routing:{...config,localAgents}});
+  const tools = runtime.localAgents;
+  const start = {sessionId:String(root.id),category:task.category,prompt:task.prompt};
+  assert.equal((await tools.startRunFromUi(start)).ok,false);
+  assert.equal(tools.tracker.list().length,0);
+  for (const agent of ['codex','agy']) {
+    const result = await tools.startRunFromUi({...start,agent});
+    assert.ok(result.ok,JSON.stringify(result));
+    await t.waitFor(() => assert.ok(tools.tracker.turnResult(result.runId,1)));
+    assert.equal(tools.tracker.turnResult(result.runId,1)?.status,'completed');
+    await h.idle(root);
+  }
+  assert.deepEqual([calls.length,delegated.length],[1,1]);
+});
+
+it('DSH-first automatic fallback does not revive a non-participating local executor', async t => {
+  const {calls,delegated,state,discovery,localAgents} = localInputsFixture();
+  const {h,invoke,runtime} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
+  t.after(() => h.close());
+  localAgents.priority = 'dsh-first';
+  localAgents.agents.codex.autoParticipate = false;
+  localAgents.agents.agy.autoParticipate = false;
+  h.updatePolicy({routing:{...config,localAgents}});
+  const request = {...task,constraints:{requiresStrictReadOnly:true}};
+  const blocked = await invoke(SMART_TOOL,request);
+  assert.equal(blocked.isError,true);
+  assert.deepEqual([calls.length,delegated.length,state.probes],[0,0,0]);
+  assert.equal(runtime.localAgents.tracker.list().length,0);
+  localAgents.agents.codex.autoParticipate = true;
+  h.updatePolicy({routing:{...config,localAgents}});
+  const allowed = await invoke(SMART_TOOL,request);
+  assert.equal(allowed.isError,false,JSON.stringify(allowed));
+  const {runId} = localInputReceipt(allowed.value,'codex');
+  await t.waitFor(() => assert.ok(runtime.localAgents.tracker.turnResult(runId,1)));
+  assert.deepEqual([calls.length,delegated.length,state.probes],[1,0,0]);
+});
+
 it('rechecks embedded confinement on a warm catalog for suggestions, preview and actual open smart dispatch', async t => {
   const {calls,state,agy,codex,discovery,localAgents} = localInputsFixture();
   const {h,invoke,runtime,root} = await fixture(false,[chosen],false,{localAgentDiscovery:discovery});
