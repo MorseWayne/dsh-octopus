@@ -105,7 +105,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
     .oct-sel-menu { animation: none !important; }
   ` : ''}
   #result { display: none; }
-</style></head><body${scenario === 'narrow' ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+</style></head><body${['narrow', 'accounts-providers-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
@@ -120,7 +120,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 const framedPage = scenario => `<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
 <style>body { margin: 0; } #result { display: none; } iframe { display:block; margin-inline:auto; border:0; }</style>
-<iframe title="Settings viewport" id="preview" style="${scenario === 'accounts-preview' ? 'width:1080px;height:920px' : 'width:360px;height:690px'}"></iframe><pre id="result"></pre>
+<iframe title="Settings viewport" id="preview" style="${['accounts-preview','accounts-providers-preview'].includes(scenario) ? 'width:1080px;height:920px' : 'width:360px;height:690px'}"></iframe><pre id="result"></pre>
 <script>
   const frame = document.getElementById('preview');
   window.addEventListener('message', event => {
@@ -187,6 +187,7 @@ try {
     { scenario: 'accounts-narrow', window: '960,920' },
     ...(!previews ? [] : [
       { scenario: 'accounts-preview', window: '1100,1080', png: join(previews, 'accounts-preview.png') },
+      { scenario: 'accounts-providers-preview', window: '1100,1080', png: join(previews, 'accounts-providers.png') },
       { scenario: 'accounts-mobile-preview', window: '960,920', png: join(previews, 'accounts-mobile-preview.png') },
       { scenario: 'accounts-opencode-picker-preview', window: '1280,1050', png: join(previews, 'opencode-picker.png') },
       { scenario: 'accounts-opencode-picker-mobile-preview', window: '960,920', png: join(previews, 'opencode-picker-mobile.png') },
@@ -201,7 +202,7 @@ try {
   let failed = false;
   for (const { scenario, window, png } of browsers) {
     const html = join(scratch, `${scenario}.html`);
-    const framed = ['narrow','accounts-narrow','accounts-preview'].includes(scenario) || scenario.endsWith('-mobile-preview');
+    const framed = ['narrow','accounts-narrow','accounts-preview','accounts-providers-preview'].includes(scenario) || scenario.endsWith('-mobile-preview');
     await writeFile(html, framed ? framedPage(scenario) : page(scenario));
     const url = pathToFileURL(html);
     const result = spawnSync(chrome, [

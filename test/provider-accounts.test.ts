@@ -10,9 +10,12 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { CodexAccountStore } from '../src/adapter/dsh/codex-account-store.ts';
 import { OPENCODE_ACCOUNTS_PATH } from '../src/core/local-agent-accounts.ts';
+import { OPENCODE_PROVIDERS_PATH } from '../src/core/opencode-providers.ts';
+import { invalidOpenCodeChange, localModelOptions } from '../src/ui/route-models.ts';
+import { makeT } from './native-ui-helpers.ts';
 import { LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_RESUME_PATH, LOCAL_AGENT_START_PATH } from '../src/core/local-agent-runs.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import { createDefaultLocalAgentsConfig, selectLocalAgentTarget, LOCAL_AGENT_STATUS_TTL_MS } from '../src/core/local-agents.ts';
+import { createDefaultLocalAgentsConfig, recommendScenarioRoutes, selectLocalAgentTarget, LOCAL_AGENT_STATUS_TTL_MS } from '../src/core/local-agents.ts';
 import { AcpClient } from '../src/adapter/engines/agy/acp/client.ts';
 import { buildDelegatedBwrapMaskArgs, maskCodexAccounts } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { isProtectedExternalReadPath, validateExplicitReadPaths, sanitizeAdditionalReadRoots } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
@@ -27,15 +30,25 @@ const path = '/' + OPENCODE_ACCOUNTS_PATH;
 const origin = 'http://127.0.0.1:3080';
 const add = { action: 'add', label: '测试', apiKey };
 const list = { action: 'list' };
+const providersPath = '/' + OPENCODE_PROVIDERS_PATH;
+const readProviders = { action: 'readProviders', authorize: true };
+const onlyNative = 'opencode/native-only';
+let nativeReads = 0;
 const trusted = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 const synthetic = 'inert test executable';
 const digest = createHash('sha256').update(synthetic).digest('hex');
 const calls: { named: boolean; thread?: string }[] = [];
 let binds = 0;
 
-// Intercept only the two process boundaries for this test module graph. The
+// Intercept the external service and process boundaries for this test module graph. The
 // runtime must pass its real pin before the fixture can use the inert binary.
 const fixtures = {
+  async readNativeProviders() {
+    nativeReads++;
+    return { partial: false, sources: [{ integration: 'opencode', providers: ['opencode'], keys: 1, env: 0, oauth: 1,
+      models: [model, onlyNative, 'opencode/premium'].map(ref => ({ ref, enabled: true, text: true,
+        image: true, reasoning: true, tools: true })) }] };
+  },
   async openCodeCliFingerprint(command: string, pin: string) {
     assert.equal(pin, trusted);
     return openCodeCliFingerprint(command, digest);
@@ -67,6 +80,8 @@ Reflect.set(globalThis, slot, fixtures);
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const caller = context.parentURL ?? '';
+    if (caller.endsWith('/opencode-account-route.ts') && specifier.endsWith('/native-service.ts'))
+      return { shortCircuit: true, url: 'data:text/javascript,export const {readNativeProviders}=globalThis[Symbol.for("octopus.offline.providers")]' };
     if (caller.endsWith('/opencode/identities.ts') && specifier === './pinned-cli.ts')
       return { shortCircuit: true, url: 'data:text/javascript,export const {bindOpenCodeCli,openCodeCliFingerprint}=globalThis[Symbol.for("octopus.offline.providers")]' };
     if ((caller.endsWith('/opencode/identities.ts') || caller.endsWith('/agents/opencode-adapter.ts')) && specifier.endsWith('/sandbox.ts')) {
@@ -80,7 +95,7 @@ const hooks = registerHooks({
 const { NativeHarness } = await import('./helpers.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
 const { installLocalAgentRunRoutes } = await import('../src/adapter/dsh/local-agent-run-routes.ts');
-const { installOpenCodeAccounts } = await import('../src/adapter/dsh/opencode-account-route.ts');
+const { installOpenCodeAccounts, installOpenCodeProviders } = await import('../src/adapter/dsh/opencode-account-route.ts');
 hooks.deregister();
 Reflect.deleteProperty(globalThis, slot);
 
@@ -154,6 +169,8 @@ test('OpenCode owner route checks server transport, input, saved configuration a
   assert.equal(routes.get(path)?.auth, 'required');
   assert.equal(f.h.ctx.tools.get('opencode_accounts', f.lead), undefined);
   assert.deepEqual(await fetch(list), { accounts: [], limit: 16, canSubmitApiKey: true });
+  assert.deepEqual(await fetch({ action: 'hasBindings' }), { hasBindings: false });
+  await fetch({ action: 'hasBindings', authorize: true }, 400);
   for (const headers of [{ origin: 'null' }, { host: 'other.invalid' }, { 'sec-fetch-site': 'cross-site' }])
     await fetch(add, 403, path, origin, headers);
   for (const body of [{ ...add, command: f.command }, { ...add, trustedCliSha256: digest }, { ...add, user: true },
@@ -197,7 +214,10 @@ test('OpenCode owner route checks server transport, input, saved configuration a
   assert.equal(f.records.size, 0);
   await writeFile(f.command, synthetic);
   await probe();
-  assert.equal((await fetch(add, 200, path, https)).accounts.length, 1);
+  const [stored] = (await fetch(add, 200, path, https)).accounts;
+  assert.deepEqual(await fetch({ action: 'hasBindings' }, 200, path, https), { hasBindings: true });
+  await fetch({ action: 'setEnabled', accountId: stored.accountId, enabled: false }, 200, path, https);
+  assert.deepEqual(await fetch({ action: 'hasBindings' }, 200, path, https), { hasBindings: true });
   assert.equal(f.keyReads(), 0);
 });
 
@@ -412,6 +432,46 @@ test('missing credentials leaves OpenCode anonymous and mounts no management rou
   assert.equal((await f.probe())[0]?.accounts, undefined);
 });
 
+test('owner provider read works without credentials and cannot change discovery, drafts, automatic, named or fallback dispatch', async t => {
+  const reads = nativeReads;
+  const { local, fetch, probe, router, delegate, routes, h, lead } = await fixture(t, false);
+  assert.equal(routes.has(path), false);
+  assert.equal(routes.get(providersPath)?.auth, 'required');
+  assert.equal(h.ctx.tools.get('opencode_providers', lead), undefined);
+  const [before] = await probe();
+  const cache = () => router.localAgents.discovery.freshProbe(local, 'opencode');
+  const cached = cache();
+  assert.ok(before && cached);
+  assert.equal(nativeReads, reads);
+  const sent = calls.length;
+  await fetch(list, 400, providersPath);
+  const result = await fetch(readProviders, 200, providersPath);
+  assert.ok(result.sources[0].models.some((m: any) => m.ref === onlyNative));
+  assert.equal(nativeReads, reads + 1);
+  assert.deepEqual(cache(), cached);
+  const statuses = await probe();
+  assert.doesNotMatch(JSON.stringify(statuses), /native-only/);
+  const enabled = { ...local, agents: { ...local.agents, opencode: { enabled: true, autoParticipate: true } } };
+  assert.doesNotMatch(JSON.stringify(recommendScenarioRoutes(statuses, undefined, enabled)), /native-only/);
+  assert.ok(!localModelOptions(statuses, makeT('en')).some(option => option.value.includes(onlyNative)));
+  const request = { category: 'deep', scenario: { workload: 'general', depth: 'routine', image: false,
+    focus: 'none', minContextTokens: 0 } } as const;
+  assert.equal(selectLocalAgentTarget(enabled, statuses, request).model, model);
+  for (const ref of [onlyNative, 'opencode/premium']) {
+    const fallback = { channel: 'local', agent: 'opencode', model: ref } as const;
+    const primary = { channel: 'local', agent: 'codex', model: 'missing' } as const;
+    const scenarioRoutes = { engineering: { primary, fallback } };
+    assert.equal(invalidOpenCodeChange(undefined, { engineering: { primary: fallback } }, cached), true);
+    assert.throws(() => selectLocalAgentTarget(local, [{ id: 'codex', label: 'Codex', enabled: true,
+      available: false, unavailableReason: 'missing-executable', models: [], probedAt: Date.now() }, ...statuses],
+      { ...request, scenarioRoutes }));
+    await assert.rejects(delegate({ agent: 'opencode', model: ref }));
+  }
+  assert.equal(calls.length, sent);
+  assert.equal((await delegate({ agent: 'opencode', model })).response, 'anonymous');
+  assert.equal(nativeReads, reads + 1);
+});
+
 test('OpenCode local binding reaches a named task and resume without widening Zen or anonymous turns', async t => {
   const f = await fixture(t);
   const old = process.env.HOME;
@@ -481,15 +541,21 @@ test('installed Connection authorizes only an owner and unregisters the exact ro
     await ctx.plugin({ inject: ['connection.authentication'], apply(scope: any) { connection = new HostConnectionService(scope, []); } });
     const plugin = await ctx.plugin({ apply(scope: any) {
       installOpenCodeAccounts(scope, { async manage() { count++; return []; }, busy: () => false, changed() {} });
+      installOpenCodeProviders(scope, new AbortController().signal);
     } });
     const fetch = connection.createSharedFetchHandler('/api').fetch;
     const guest = connection.createPeer({ principal: { kind: 'guest' } });
+    const reads = nativeReads;
+    assert.equal((await fetch(post(readProviders, providersPath), guest)).status, 403);
+    assert.equal((await fetch(post(readProviders, providersPath), connection.browserPeer)).status, 403);
+    assert.equal(nativeReads, reads);
     assert.equal((await fetch(post(list), guest)).status, 403);
     assert.equal((await fetch(post(add), connection.browserPeer)).status, 403);
     assert.equal(count, 0);
     assert.equal((await fetch(post(list), connection.browserPeer)).status, 200);
     assert.equal(count, 1);
     await plugin.dispose();
+    assert.equal((await fetch(post(readProviders, providersPath), connection.browserPeer)).status, 404);
     assert.equal((await fetch(post(list), connection.browserPeer)).status, 404);
   });
 

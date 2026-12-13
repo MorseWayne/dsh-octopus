@@ -1242,7 +1242,7 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
   assert.ok(!posts.some(p=>/decision|prepare|preflight/.test(p.path)));
 });
 
-test('synthetic owner fixture exercises the local provider and account-scoped Zen consent controls', async t => {
+test('only pre-existing OpenCode bindings retain revocation and account-scoped Zen consent controls', async t => {
   const {accountService}=await import('./ui-flow-settings.browser.ts');
   const mock=accountService(false,true);
   const location=new URL('https://settings.test/');
@@ -1265,17 +1265,13 @@ test('synthetic owner fixture exercises the local provider and account-scoped Ze
     b.onClick({currentTarget:{}});
   };
   const ready=async (text:string)=>t.waitFor(()=>assert.ok(render().html.includes(text),text));
-  await ready('Bind local provider');
-  click('Bind local provider');
-  assert.deepEqual(mock.state.actions,['opencode/list']);
-  click('Authorize read and preview');
-  await ready('studio/org/model:variant');
-  input('radio').onChange();
-  assert.equal(button('Confirm binding').disabled,true);
-  input('checkbox').onChange({target:{checked:true}});
-  click('Confirm binding');
+  await ready('Manage existing bindings');
+  assert.doesNotMatch(render().html, /Add account|Bind local provider|type="password"/);
+  assert.deepEqual(mock.state.actions,['opencode/hasBindings']);
+  assert.doesNotMatch(render().html,/Research|studio/);
+  click('Manage existing bindings');
   await ready('Revoke binding');
-  props.status=await inventory();
+  assert.doesNotMatch(render().html, /Add account|Bind local provider|type="password"/);
   assert.ok(props.status.models.some((m:{id:string})=>m.id==='studio/org/model:variant'));
   click('Revoke binding');
   click('Confirm removal');
@@ -1301,6 +1297,132 @@ test('synthetic owner fixture exercises the local provider and account-scoped Ze
   await ready('Authorization revoked.');
   props.status=await inventory();
   assert.deepEqual(holders(),[]);
-  assert.deepEqual(mock.state.actions,['list','previewLocal','bindLocal','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a));
+  assert.deepEqual(mock.state.actions,['hasBindings','list','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a));
   assert.equal(mock.state.invalid,false);
+});
+
+test('provider view is one-shot, handles stale responses, empty results and retries, and never offers native choices', async t => {
+  const location = new URL('https://settings.test/');
+  const calls: RequestInit[] = [];
+  const pending = Promise.withResolvers<Response>();
+  const aborted = Promise.withResolvers<Response>();
+  const answer = () => Response.json({ partial:false, sources:[
+    {integration:'google', providers:['google'], oauth:1, keys:2, env:1, settings:'private', models:[
+      {ref:'google/alpha',enabled:true,text:true,image:true,tools:true,reasoning:true,token:'private'}]},
+    {integration:'google-ai-plan',providers:['google-ai-plan'],oauth:0,keys:0,env:0,models:[
+      {ref:'google-ai-plan/alpha',enabled:false,text:true,image:false,tools:false,reasoning:false}]},
+  ]});
+  const globals = { AbortSignal, location, document:{baseURI:location.href},
+    fetch:async (url:URL, init:RequestInit) => {
+      assert.equal(url.href, 'https://settings.test/api/octopus/opencode/providers');
+      assert.deepEqual(JSON.parse(String(init.body)),{action:'readProviders',authorize:true});
+      assert.deepEqual([init.method,init.mode,init.credentials,init.cache,init.redirect],
+        ['POST','same-origin','same-origin','no-store','error']);
+      calls.push(init);
+      if (calls.length === 1) return pending.promise;
+      if (calls.length === 2) return Response.json({partial:false,sources:[]});
+      if (calls.length === 4) return aborted.promise;
+      return answer();
+    } };
+  const h = await loadStatefulUiBundle(`
+    export { OpenCodeProviders, ControlledModels } from './src/ui/OpenCodeProviders.tsx';
+    export { ManagedAccounts } from './src/ui/ManagedAccounts.tsx';
+  `, globals);
+  t.after(h.resetHooks);
+  const render = (zh=false) => h.render(h.exports.OpenCodeProviders, {zh,disabled:false});
+  const click = (label:string) => {
+    const b=render().controls.find(c=>c.text===label)!;
+    assert.ok(b && !b.props.disabled,label);
+    return b.props.onClick();
+  };
+  assert.match(render(true).html, /授权读取一次/);
+  assert.equal(calls.length,0);
+  const read = render().controls[0]!.props.onClick;
+  const first = read();
+  await read();
+  assert.equal(calls.length,1);
+  assert.equal(render().controls[0]!.props.disabled,true);
+  pending.resolve(Response.json({error:'private'}, {status:409}));
+  await first;
+  assert.match(render().html,/unverified/);
+  assert.doesNotMatch(render().html,/private/);
+  await click('Allow and retry');
+  assert.match(render().html,/Catalog not ready/);
+  await click('Allow and retry');
+  const result=render();
+  assert.deepEqual(result.controls.map(c=>c.tag),['button']);
+  assert.match(result.html,/Connected.*OAuth × 1.*API Key × 2.*Environment × 1/);
+  assert.match(result.html,/google\/alpha.*Image input.*Tools.*Discovered.*google-ai-plan\/alpha.*Disabled/);
+  assert.doesNotMatch(result.html,/private|Save|Add account|type="password"/);
+  assert.match(render(true).html,/已连接.*已发现/);
+  const late = click('Allow another read');
+  assert.doesNotMatch(render().html,/google/);
+  h.resetHooks();
+  assert.equal(calls[3]!.signal?.aborted,true);
+  assert.match(render().html,/Allow one read/);
+  aborted.resolve(answer());
+  await late;
+  assert.doesNotMatch(render().html,/google/);
+  assert.equal(calls.length,4);
+  globals.document.baseURI='https://other.test/';
+  await click('Allow one read');
+  assert.match(render().html,/owner/);
+  location.protocol='http:';
+  assert.match(render().html,/listen only on loopback/);
+  assert.match(render(true).html,/只监听回环地址/);
+  assert.equal(render().controls.length,0);
+  assert.equal(calls.length,4);
+});
+
+test('a failed legacy binding check can recover without reading the native service or account details', async t => {
+  const location = new URL('https://settings.test/');
+  const calls: string[] = [];
+  const h = await loadStatefulUiBundle(`export { ManagedAccounts } from './src/ui/ManagedAccounts.tsx';`, {
+    AbortSignal, location, document:{baseURI:location.href}, fetch:async (url:URL,init:RequestInit) => {
+      calls.push(url.pathname+' '+String(init.body));
+      if (calls.length === 1) return Response.json({error:'private'}, {status:409});
+      if (calls.length === 2) return Response.json({});
+      return Response.json({hasBindings:true});
+    },
+  });
+  t.after(h.resetHooks);
+  const render = (status?:unknown) => h.render(h.exports.ManagedAccounts, {
+    agent:'opencode',zh:false,disabled:false,status,bindings:()=>[],refresh:assert.fail,
+  });
+  render();
+  await t.waitFor(() => assert.match(render().html,/Retry binding check/));
+  assert.doesNotMatch(render().html,/private|Manage existing bindings/);
+  assert.match(render({accounts:[{explicitOnly:true}]}).html,/Manage existing bindings/);
+  await render().controls[0]!.props.onClick();
+  assert.match(render().html,/Retry binding check/);
+  await render().controls[0]!.props.onClick();
+  assert.match(render().html,/Manage existing bindings/);
+  assert.deepEqual(calls,Array(3).fill('/api/octopus/accounts/opencode {"action":"hasBindings"}'));
+});
+
+test('no legacy management for an empty index, including when a public model has the same name', async t => {
+  const location = new URL('https://settings.test/');
+  const calls:string[] = [];
+  const h=await loadStatefulUiBundle(`
+    export { ManagedAccounts } from './src/ui/ManagedAccounts.tsx';
+    export { ControlledModels } from './src/ui/OpenCodeProviders.tsx';
+  `, { AbortSignal, location, document:{baseURI:location.href}, fetch:async (url:URL,init:RequestInit)=>{
+    calls.push(url.pathname+' '+String(init.body));
+    return Response.json({hasBindings:false});
+  }});
+  t.after(h.resetHooks);
+  const entry = (id:string,anonymous=true) => ({id,label:id,efforts:[],openCode:{price:'free',anonymous}});
+  const status={id:'opencode',enabled:true,available:true,version:'2.5.1',command:'inert',
+    models:[entry('opencode/alpha'),entry('opencode/named',false)]};
+  const props = { agent:'opencode',zh:false,disabled:false,savedEnabled:true,live:true,status,
+    bindings:()=>[],refresh:assert.fail,initialAdd:true };
+  const render=()=>h.render(h.exports.ManagedAccounts,props);
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(render().html,'');
+  const controlled=h.render(h.exports.ControlledModels,props);
+  assert.match(controlled.html,/opencode\/alpha/);
+  assert.doesNotMatch(controlled.html,/named|google/);
+  assert.match(h.render(h.exports.ControlledModels,{...props,status:undefined}).html,/No Octopus dispatch channel/);
+  assert.deepEqual(calls,['/api/octopus/accounts/opencode {"action":"hasBindings"}']);
 });

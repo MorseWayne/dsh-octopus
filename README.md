@@ -37,7 +37,7 @@ Every AI coding agent has its own sweet spot:
 
 - **Codex CLI** excels at deep engineering refactors, complex debugging, rigorous code reviews, and high-speed terminal execution;
 - **Antigravity (AGY)** shines across frontier multi-model workflows (Gemini / Claude), visual &amp; frontend tasks, broad repository discovery, and flexible multi-account scheduling;
-- **OpenCode** can start with a free keyless model. You can also bind an OpenAI-compatible provider, route tasks by scenario or enable isolated code edits.
+- **OpenCode** can start with a free keyless model. You can also view native providers, route tasks by scenario or enable isolated code edits.
 - **DSH native subagents &amp; Agent Teams** excel at direct API channel routing, structured team delegation, and persistent host context.
 
 **DSH Octopus does not treat local agents as a workaround — it brings them together so each agent contributes its native strengths under one unified DSH brain.**
@@ -145,7 +145,7 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 
 ### Step 2. Check your agents
 
-Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI login or custom provider and your existing AGY accounts. Select an agent and use **Manage accounts** for login, quota or provider actions. Each agent has its own advanced settings.
+Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI login or custom provider and your existing AGY accounts. Use **Manage accounts** for Codex or AGY. For OpenCode, use **View providers**. Each agent has its own advanced settings.
 
 - **Status unknown or stale?** Refresh detection or run `/octo doctor`. If identity is still unknown, check the CLI login or AGY account. A model list alone cannot confirm authentication or quota.
 - **Program missing?** Check the installation on the DSH host. Leave paths blank for automatic detection. Edit the command path in the selected agent’s advanced settings. For AGY, the path shortcut opens the engine’s existing `agyBin` setting.
@@ -167,6 +167,10 @@ OpenCode starts disabled. These steps describe the current source tree. An older
 2. Ask “List the free keyless OpenCode models and show which can edit files.” The lead can refresh `local_agent_status`. Use the full `provider/model` ID for an exact choice. In **Scenario routing**, search by provider or model, select a primary or fallback, pin a compatible account if required and save.
 3. For automatic selection, check **OpenCode** under **Scenario routing → Agents in automatic routing**, save and try `/octo preview code-review`. Only available, confirmed free keyless models qualify. Existing settings keep this off. Saved routes still take precedence.
 
+**To view native providers**, manage sign-in, OAuth and API keys in OpenCode. In **Agents & accounts → OpenCode → View providers**, choose **Allow one read**. This requires the DSH owner, same-origin access through a loopback listener or DSH’s own HTTPS, and an already running official 2.5.1 Linux x64 service under the same user. Octopus checks its private state file, executable digest, connected socket and home scope. It never starts the service. If the catalog is empty, wait and retry. Closing clears the result.
+
+Expand a provider for full `provider/model` IDs and declared capabilities. **Discovered** means listed. **Connected** counts reported connections by type without testing entitlements or inference. Native entries are view-only, even when names match. **Models eligible for Octopus dispatch** comes from separate checks on keyless models and existing bindings. Viewing changes no model choices, saved routes, automatic selection or fallback.
+
 **To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Both write switches start off. In **Work style**, choose the global policy, check the matching permission in the OpenCode row and save.
 
 | Goal | Policy and OpenCode switch | Result |
@@ -181,8 +185,7 @@ Project content may reach the selected provider. Read-only requests stay read-on
 
 - **Codex** prefers your CLI when accounts are equally suitable. For a separate ChatGPT login, enter the device code only on OpenAI’s sign-in page. Codex stores the credentials separately. Your CLI login stays unchanged. Enabled accounts can take new tasks automatically. Wait until an account is idle before editing it. Removing it deletes its local credentials and Codex sessions.
 - **Can’t add a Codex account?** Keep managed storage outside project folders. When embedded AGY is enabled, the system must support Linux `bwrap` to isolate that storage. If an existing AGY session is using an unisolated environment, finish your work and close it before retrying. Using your existing Codex CLI does not require adding an account.
-- **OpenCode Zen** uses a dedicated API key held by DSH’s credentials service. In **Manage accounts**, add a key using HTTPS on the DSH listener or local access to a loopback listener. Paid models are off by default. Where supported, approve up to 16 paid models per account for 24 hours and revoke access at any time. Select both account and model, or save that exact pair in a scenario. Unknown Zen prices block use.
-- **OpenAI-compatible providers** can reuse a local static OpenCode configuration and an existing API key login. Choose **Bind local provider → Authorize read and preview**. Check the destination, models and possible charges before confirming. No key needs to be pasted. Changes to the source files require a new confirmation. Use the confirmed account and complete ID, including nested names such as `studio/org/alpha`.
+- **Existing OpenCode bindings** appear under **View providers → Manage existing bindings**, including disabled bindings. Select the exact account and model for each task or scenario. Paid Zen models require explicit authorization for up to 16 models per account for 24 hours, with no spending cap. Revoke access at any time. Unknown Zen prices block use. Existing OpenAI-compatible bindings retain their original scope and complete IDs such as `studio/org/alpha`.
 - **To switch**, select an account for a new Workbench task or pin it in **Scenario routing**. In chat, specify the agent, full model ID and `accountId` from `/octo doctor`. Never paste a key into chat. A resume keeps its original identity. Renaming preserves the binding. Disabling or removing an OpenCode account cancels active turns. Removal breaks the binding permanently.
 
 One isolated 2.5.1 check found 13 keyless models. The static Zen catalog with a synthetic identity listed 87 in total, including 74 paid models. These counts are examples. A listing cannot verify login, quota or future prices. OpenCode never switches to a named account automatically. Revoking a local binding leaves your original configuration and login intact.

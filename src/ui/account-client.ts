@@ -64,7 +64,7 @@ export class AccountRequestError extends Error {
   }
 }
 
-async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCodeAccountAction, signal?: AbortSignal) {
+async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCodeAccountAction | { action: 'hasBindings' }, signal?: AbortSignal) {
   const url = accountURL(agent, document.baseURI, location.origin);
   signal?.throwIfAborted();
   const response = await fetch(url, {
@@ -81,6 +81,12 @@ async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCod
     throw new AccountRequestError(response.status);
   }
   return response.json();
+}
+
+export async function hasOpenCodeBindings(signal: AbortSignal) {
+  const result = await post('opencode', { action: 'hasBindings' }, signal);
+  if (typeof result?.hasBindings !== 'boolean') throw new AccountRequestError(502);
+  return result.hasBindings as boolean;
 }
 
 export function deviceRequest(action: Exclude<CodexAccountAction, AccountAction>, signal?: AbortSignal) {

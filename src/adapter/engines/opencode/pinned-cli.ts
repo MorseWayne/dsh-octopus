@@ -36,7 +36,7 @@ async function fingerprint(file: FileHandle, command: string, digest: string) {
     String(st.dev), String(st.ino), String(st.ctimeNs), digest])).digest('hex');
 }
 
-async function verifyDigest(file: FileHandle, expected: string, signal?: AbortSignal) {
+export async function verifyDigest(file: FileHandle, expected: string, signal?: AbortSignal) {
   const hash = createHash('sha256');
   for await (const chunk of file.createReadStream({ autoClose: false, start: 0, ...(signal && { signal }) })) hash.update(chunk);
   if (hash.digest('hex') !== expected) throw new Error('Unverified OpenCode build');

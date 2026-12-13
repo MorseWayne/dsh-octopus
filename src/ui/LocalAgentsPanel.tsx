@@ -30,6 +30,7 @@ import { SCENARIO_GROUPS } from '../core/scenario-routing.ts';
 import type { AgyEntryTarget, AgyUnsavedGuard } from './agy/index.ts';
 import { getSharedStatusStore } from './agy/status-store.ts';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
+import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
 import { openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
 import { Icon } from './ModelPicker.tsx';
@@ -892,7 +893,8 @@ export function LocalAgentsPanel({
                     if (offerAgyLogin && diagnosticAction) handleOpenAgyTarget(diagnosticAction.target);
                     else setManaging(id);
                   }}>
-                  {accountsOpen ? t('agentClose')
+                  {id === 'opencode' ? t(accountsOpen ? 'agentCloseProviders' : 'agentViewProviders')
+                    : accountsOpen ? t('agentClose')
                     : offerAgyLogin ? t('localAgentsActionAgyAddAccount')
                     : offerLogin ? (zh ? '添加 Codex 账号' : 'Add Codex account') : t('agentManage')}
                 </button>}
@@ -924,6 +926,12 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
+              {id === 'opencode' && <>
+                <OpenCodeProviders zh={zh} disabled={disabled}/>
+                <ControlledModels zh={zh} status={summary.savedEnabled && summary.freshness === 'live' &&
+                  !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange &&
+                  (expiresAt === undefined || expiresAt > Date.now()) ? status : undefined}/>
+              </>}
               {managed ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
                 initialAdd={offerLogin} onOpenRouting={onOpenRouting}
                 status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}

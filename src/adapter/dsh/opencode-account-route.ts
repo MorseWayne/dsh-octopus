@@ -1,4 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { z } from 'zod';
+import { OPENCODE_PROVIDERS_PATH, publicSnapshot } from '../../core/opencode-providers.ts';
+import { readNativeProviders } from '../engines/opencode/native-service.ts';
 import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAction,
   type OpenCodeAccountList, type OpenCodeLocalPreview } from '../../core/local-agent-accounts.ts';
 import { openCodeAccountAction, previewLocalAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
@@ -23,12 +26,57 @@ function matchesListener(listener: Listener, origin: URL) {
   return listener.protocol === origin.protocol && (listener.port === undefined || listener.port === port);
 }
 
+function secureListener(listener: Listener, source: URL) {
+  return listener.protocol === 'https:' || (loopback(listener.host) && loopback(source.hostname));
+}
+
+// A separate Connection exact route (owner peers only). No dependencies on
+// the identity store, configured CLI, probe, status cache or routing.
+export function openCodeProviderRoute(getListener: () => Listener | undefined, lifetime: AbortSignal,
+  read = readNativeProviders) {
+  const schema = z.strictObject({ action: z.literal('readProviders'), authorize: z.literal(true) });
+  let active = false;
+  return accountRoute('/' + OPENCODE_PROVIDERS_PATH, schema, async (_, request) => {
+    const listener = getListener();
+    const source = new URL(request.headers.get('origin')!);
+    if (!request.headers.get('host') || !listener?.host || !listener.port || !matchesListener(listener, source) ||
+        !secureListener(listener, source)) return accountReply({ error: 'secure_transport_required' }, 403);
+    const signal = AbortSignal.any([request.signal, lifetime]);
+    if (active || signal.aborted) return accountReply({ error: 'service_unavailable' }, 409);
+    active = true;
+    try {
+      const result = await read(signal);
+      signal.throwIfAborted();
+      return publicSnapshot(result);
+    } catch { return accountReply({ error: 'service_unavailable' }, 409); }
+    finally { active = false; }
+  });
+}
+
+export function installOpenCodeProviders(ctx: Context, lifetime: AbortSignal) {
+  ctx.inject(['connection'], child => {
+    try {
+      const registry = localAgentFetchRegistry(child);
+      if (!registry) throw new Error();
+      const scope = new AbortController();
+      child.effect(() => () => scope.abort(), 'octopus.openCodeProviders');
+      registry.register(openCodeProviderRoute(() => child.get('webServer', false) as Listener | undefined,
+        AbortSignal.any([lifetime, scope.signal])));
+    } catch { child.logger.warn('Octopus could not mount OpenCode provider viewing.'); }
+  });
+}
+
 export function openCodeAccountRoute(manager: Manager, getListener: () => Listener | undefined) {
-  return accountRoute<OpenCodeAccountAction>('/' + OPENCODE_ACCOUNTS_PATH, openCodeAccountAction.or(previewLocalAction), async (action, request) => {
+  const schema = openCodeAccountAction.or(previewLocalAction).or(z.strictObject({ action: z.literal('hasBindings') }));
+  return accountRoute('/' + OPENCODE_ACCOUNTS_PATH, schema, async (action, request) => {
     const listener = getListener();
     const source = new URL(request.headers.get('origin')!);
     if (listener && !matchesListener(listener, source)) return accountReply({ error: 'forbidden' }, 403);
-    const canSubmitApiKey = !!listener && (listener.protocol === 'https:' || (loopback(listener.host) && loopback(source.hostname)));
+    // Opening the provider view only needs to know whether to offer legacy
+    // management, including for disabled accounts absent from probe results.
+    if (action.action === 'hasBindings')
+      return { hasBindings: (await manager.manage({ action: 'list' })).length > 0 };
+    const canSubmitApiKey = !!listener && secureListener(listener, source);
     if (['add', 'previewLocal', 'bindLocal', 'grantPaid'].includes(action.action) && !canSubmitApiKey)
       return accountReply({ error: 'secure_transport_required',
         message: 'Use HTTPS on the DSH listener or open DSH on a local loopback listener.' }, 403);

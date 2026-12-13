@@ -615,7 +615,7 @@ export async function run(scenario: string) {
         } else if (accounts) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
-          if (scenario === 'accounts-verify') steps.push('Owner consent, local provider preview and revocation, and account-specific Zen authorization and revocation.');
+          if (scenario === 'accounts-verify') steps.push('Owner consent, native provider viewing, local binding revocation, and account-specific Zen authorization and revocation.');
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
@@ -704,7 +704,7 @@ const privateModel = 'opencode/review-pro';
 const editModel = 'opencode/fixture-code-free';
 const localId = 'oc-' + '8'.repeat(32);
 const secondZen = 'oc-' + '9'.repeat(32);
-const localToken = 'a'.repeat(48);
+const nativeRef = 'google-ai-plan/org/' + 'long-model-name-'.repeat(5) + 'preview';
 const localScope: OpenCodeLocalProvider = {
   provider:'studio', source:'config', baseURL:'https://models.example.test/v1', models:['studio/org/model:variant'],
 };
@@ -712,14 +712,16 @@ const fakeKey = 'fixture-only-opaque-value';
 export function accountService(writePreview = false, verify = false) {
   const state = {
     enabled: () => true, revoked: false,
-    actions: [] as string[], authorized: true, reject: false, refreshes: 0, invalid: false,
-    cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000, denyAdd: false,
+    actions: [] as string[], reject: false, refreshes: 0, invalid: false,
+    cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000,
     preview: undefined as undefined | { agent?: string; accountId?: string },
   };
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
     opencode: [{ accountId: ocId, label: 'Work', enabled: true, busy: false },
-      ...(verify ? [{accountId:secondZen,label:'Research',enabled:true,busy:false}] : [])] as OpenCodeAccountList['accounts'],
+      ...(verify ? [{accountId:secondZen,label:'Research',enabled:true,busy:false},
+        {accountId:localId,label:'studio',enabled:true,busy:false,explicitOnly:true,local:localScope}]
+        : [{accountId:'oc-' + '5'.repeat(32),label:'Extra',enabled:true,busy:false}])] as OpenCodeAccountList['accounts'],
   };
   const operationId = '3'.repeat(32);
   function inventory() {
@@ -776,15 +778,28 @@ export function accountService(writePreview = false, verify = false) {
       return Response.json({ ok: true, selection: { agent: 'codex', agentLabel: 'Codex', accountId: cxId,
         model: 'gpt-5', writeBoundary: 'read-only', approvalPolicy: 'auto', explanation: { summary: 'Selected ' + cxId, excluded: [] } } });
     }
+    if (target.pathname === '/api/octopus/opencode/providers') {
+      state.actions.push('readProviders');
+      equal(JSON.parse(String(init?.body)), {action:'readProviders',authorize:true}, 'One explicit read');
+      if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
+          init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
+      if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
+      return Response.json({partial:false, sources:[{integration:'google-ai-plan', oauth:2, keys:1, env:0, providers:['google-ai-plan'],
+        models:[{ref:nativeRef, text:true, image:true, tools:true, reasoning:false, enabled:true}]}]});
+    }
     const agent = (['codex', 'opencode'] as const).find(id => target.pathname === '/api/octopus/accounts/' + id);
     if (!agent) return;
     const body = JSON.parse(String(init?.body));
     state.actions.push(agent + '/' + body.action);
     if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.cache !== 'no-store' || init.redirect !== 'error'
-        || target.search || target.hash || body.action !== 'add' && Object.hasOwn(body, 'apiKey')) state.invalid = true;
+        || target.search || target.hash || Object.hasOwn(body, 'apiKey')) state.invalid = true;
+    if (agent === 'opencode' && body.action === 'hasBindings') {
+      equal(body, {action:'hasBindings'}, 'Only check for existing bindings');
+      return Response.json({hasBindings:rows.opencode.length > 0});
+    }
     if (body.action === 'start' && state.loginBlock)
       return Response.json({ error: state.loginBlock, message: fakeKey }, { status: 409 });
-    if (state.reject && body.action !== 'add') return Response.json({ error: fakeKey }, { status: 409 });
+    if (state.reject) return Response.json({ error: fakeKey }, { status: 409 });
     if (body.action === 'start') return Response.json({ operationId, verificationUrl: 'https://auth.openai.com/codex/device',
       userCode: 'DEMO-123', expiresAt: Date.now() + 300_000 });
     if (body.action === 'status' || body.action === 'cancel') {
@@ -792,39 +807,24 @@ export function accountService(writePreview = false, verify = false) {
       if (body.action === 'status') rows.codex.push({ accountId: 'cx-' + '4'.repeat(32), label: 'Extra', enabled: true, busy: false });
       return Response.json({ status: body.action === 'cancel' ? 'cancelled' : 'succeeded' });
     }
-    if (verify && agent === 'opencode' && body.action === 'previewLocal') {
-      equal(body,{action:'previewLocal',authorize:true},'Explicit read authorization');
-      return Response.json({providers:[
-        {...localScope,token:localToken},
-        {provider:'other',baseURL:'https://other.example.test/v1',source:'login',models:['other/default'],token:'b'.repeat(48)},
-      ],issues:['models']});
-    }
-    if (verify && agent === 'opencode' && body.action === 'bindLocal') {
-      equal(body,{action:'bindLocal',token:localToken,label:'studio',acceptCharges:true},'Bind only the confirmed preview');
-      rows.opencode.push({accountId:localId,label:'studio',enabled:true,busy:false,explicitOnly:true,local:localScope});
-    } else if (verify && agent === 'opencode' && (body.action === 'grantPaid' || body.action === 'revokePaid')) {
+    if (verify && agent === 'opencode' && (body.action === 'grantPaid' || body.action === 'revokePaid')) {
       const grant = body.action === 'grantPaid';
       equal(body,{action:body.action,accountId:secondZen,model:privateModel,...(grant && {confirmCharges:true})},
         'Only the named Zen identity and exact model can change');
       const target = rows.opencode.find(row => row.accountId === secondZen)!;
       target.paidModels = grant ? [{model:privateModel,expiresAt:Date.now()+86_400_000}] : [];
-    } else if (body.action === 'add') {
-      if (target.protocol !== 'https:' || agent !== 'opencode' || !state.authorized || body.apiKey !== fakeKey ||
-          Object.keys(body).sort().join(',') !== 'action,apiKey,label') state.invalid = true;
-      if (state.reject || state.denyAdd) return Response.json({ error: fakeKey }, { status: state.denyAdd ? 403 : 409 });
-      rows.opencode.push({ accountId: 'oc-' + '5'.repeat(32), label: body.label, enabled: true, busy: false });
     } else if (body.action !== 'list') {
       const item = rows[agent].find(r => r.accountId === body.accountId);
       if (!item) state.invalid = true;
       else if (body.action === 'rename') item.label = body.label;
       else if (body.action === 'setEnabled') item.enabled = body.enabled;
       else if (body.action === 'remove') {
-        if (verify) equal(body,{action:'remove',accountId:localId},'Revoke only the new local binding');
+        if (verify) equal(body,{action:'remove',accountId:localId},'Revoke only the existing local binding');
         rows[agent].splice(rows[agent].findIndex(r => r.accountId === body.accountId), 1);
       }
       else state.invalid = true;
     }
-    return Response.json({ accounts: rows[agent], limit: 8, canSubmitApiKey: state.authorized });
+    return Response.json({ accounts: rows[agent], limit: 8, canSubmitApiKey: true });
   }
   return { state, handle };
 }
@@ -872,37 +872,42 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   await selectTab('opencode');
   check(!openCode().querySelector('[data-auto-agent], [data-write-grant]') && openCode().querySelector('.dtr-agent-advanced'),
     'Agents and accounts has advanced controls without duplicate permissions');
-  const oc = await manage(openCode());
+  click(openCode(), t('agentViewProviders'));
+  await until(() => openCode().querySelector('[data-existing-bindings]'), 'Existing bindings');
+  let panel = get('.dtr-providers', openCode());
+  equal(state.actions, ['opencode/hasBindings'], 'Opening does not read the native service');
+  check(!openCode().querySelector('input[type=password]'), 'OpenCode owns login');
+  if (scenario === 'accounts-http') {
+    check(renderedText(panel).includes('HTTPS') && !panel.querySelector('button'), 'Remote HTTP refuses reads');
+    return;
+  }
+  click(panel, /^(授权读取一次|Allow one read)$/);
+  await until(() => panel.textContent?.includes(nativeRef), 'full native model ID');
+  get('summary', panel).click();
+  equal(state.actions, ['opencode/hasBindings','readProviders'], 'Only explicit read');
+  check(!panel.querySelector('input,select,[role=combobox]') && !fixture.writes.length, 'No controls to bind the native model');
+  if (scenario.includes('narrow') || scenario.includes('mobile') || scenario.includes('preview')) {
+    panel.scrollIntoView({block:'center'});
+    check(page.scrollWidth <= page.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1, 'Long provider name wraps');
+    return;
+  }
+  click(openCode(), t('agentCloseProviders'));
+  await until(() => !panel.isConnected, 'Close provider results');
+  click(openCode(), t('agentViewProviders'));
+  await until(() => openCode().querySelector('[data-existing-bindings]'), 'Reload existing bindings');
+  panel = get('.dtr-providers', openCode());
+  check(!panel.textContent?.includes(nativeRef) && count('readProviders') === 1, 'Reopening resets consent and results');
+  check(!openCode().querySelector('[data-accounts=opencode]'), 'No account data before opening legacy controls');
+  click(openCode(), 'Manage existing bindings');
+  await until(() => openCode().querySelector('.dtr-account-row'), 'Read the existing bindings');
+  const oc = get('[data-accounts=opencode]', openCode());
   check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
   if (scenario === 'accounts-verify') {
     const waitForRefresh = async (before: number) => {
       await settled(oc);
       await until(() => state.refreshes > before && !button(t('routeRefresh'), page).disabled, 'account catalog refreshed');
     };
-    const local = await edit(oc, 'Bind local provider');
-    equal(state.actions, ['opencode/list'], 'Opening the panel does not authorize file access');
-    check(!local.querySelector('input'), 'No external key or provider supplied by the caller');
-    click(local, 'Authorize read and preview');
-    await until(() => local.querySelectorAll('input[type=radio]').length === 2, 'synthetic provider choices');
-    const providers = Array.from(local.querySelectorAll<HTMLInputElement>('input[type=radio]'));
-    check(!providers.some(input=>input.checked) && !local.querySelector('input[type=checkbox]'), 'No implicit provider or consent');
-    check(renderedText(local).includes(localScope.models[0]!) && renderedText(local).includes(localScope.baseURL)
-      && !renderedText(local).includes('nested paths') && !page.innerHTML.includes(localToken), 'Public scope without token');
-    providers[0]!.click();
-    await until(() => local.querySelector('input[type=checkbox]'), 'provider-specific consent');
-    const accept = () => get<HTMLInputElement>('input[type=checkbox]', local);
-    check(button('Confirm binding', local).disabled && !accept().checked, 'Binding needs cost and destination consent');
-    accept().click();
-    await until(() => !button('Confirm binding',local).disabled, 'binding consent recorded');
-    providers[1]!.click();
-    await until(() => !accept().checked && button('Confirm binding',local).disabled, 'new destination resets consent');
-    providers[0]!.click();
-    await until(() => providers[0]!.checked && !accept().checked, 'reselect original provider');
-    accept().click();
-    await until(() => !button('Confirm binding',local).disabled, 'consent renewed');
     let before = state.refreshes;
-    click(local,'Confirm binding');
-    await waitForRefresh(before);
     const group = (name:string) => get('[role=group][aria-label="' + name + '"]',oc);
     check(renderedText(group('studio').parentElement!).includes(localScope.models[0]!), 'Bound nested model is visible');
     click(group('studio'),'Revoke binding');
@@ -943,79 +948,10 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     click(oc,'Revoke ' + privateModel);
     await waitForRefresh(before);
     check(button('Paid models',group('Research')).isConnected,'Selected Zen grant revoked');
-    equal(state.actions,['list','previewLocal','bindLocal','remove','grantPaid','revokePaid'].map(a=>'opencode/'+a),
+    equal(state.actions,['opencode/hasBindings','readProviders','opencode/hasBindings','opencode/list','opencode/remove','opencode/grantPaid','opencode/revokePaid'],
       'Exactly one explicit action per change');
-    check(!state.invalid && !page.innerHTML.includes(localToken) && !page.innerHTML.includes(fakeKey) && !fixture.writes.length,
+    check(!state.invalid && !page.innerHTML.includes(fakeKey) && !fixture.writes.length,
       'No credentials, tokens or implicit routing changes');
-    return;
-  }
-  const narrow = scenario.includes('narrow') || scenario.includes('mobile');
-  if (scenario === 'accounts-http') {
-    check(renderedText(oc).includes('HTTPS') && !oc.querySelector('input'), 'Remote HTTP refuses collection');
-    equal(state.actions, ['opencode/list'], 'No key sent over HTTP');
-    return;
-  }
-  if (narrow || scenario.includes('preview')) {
-    const form = await edit(oc, '添加账号');
-    await until(() => oc.querySelector('input[type=password]'), 'secure mobile key field');
-    check(get<HTMLInputElement>('input[type=password]', oc).value === '', 'Never prefill a key');
-    const clearOfFooter = (el: HTMLElement, action: string) => {
-      const rect = el.getBoundingClientRect();
-      const footer = get('.dtr-footer', page).getBoundingClientRect();
-      check(rect.height > 0 && rect.top >= 0 && rect.bottom <= Math.min(innerHeight, footer.top), action + ' visible above save bar');
-    };
-    if (narrow) {
-      equal(innerWidth, 360, 'Genuine account manager mobile viewport');
-      check(page.scrollWidth <= page.clientWidth + 1 && oc.scrollWidth <= oc.clientWidth + 1, 'Mobile account layout overflow');
-      clearOfFooter(get('input:not([type=password])', form), 'Name field');
-      clearOfFooter(button('确认', form), 'Confirm');
-    }
-    if (scenario.includes('preview')) return;
-    press(get('input[type=password]', oc), 'Escape');
-    await settled(oc);
-    await until(() => document.activeElement === button('添加账号', oc), 'Cancel returns focus to trigger');
-    clearOfFooter(button('添加账号', oc), 'Restored focus');
-    const mobileName = '手机测试账号';
-    const fill = (editor: HTMLElement) => {
-      const key = get<HTMLInputElement>('input[type=password]', editor);
-      check(!key.name && !key.value && key.autocomplete === 'new-password', 'Dedicated empty mobile key field');
-      key.value = fakeKey;
-      const submit = button('确认', editor);
-      submit.click(); submit.click();
-      check(String(key.value) === '', 'Mobile key cleared synchronously');
-    };
-    const attempt = await edit(oc, '添加账号');
-    get<HTMLInputElement>('input:not([type=password])', attempt).value = mobileName;
-    state.reject = true;
-    fill(attempt);
-    await settled(oc);
-    const failure = get('[role=alert]', oc);
-    const retry = button('重试并重新输入密钥', oc);
-    clearOfFooter(failure, 'Failure notice');
-    clearOfFooter(retry, 'Retry button');
-    check(document.activeElement === retry && renderedText(failure).includes(mobileName), 'Public name preserved with focused retry');
-    check(!oc.querySelector('input[type=password]') && !page.innerHTML.includes(fakeKey), 'No secret left on failure');
-    equal(count('opencode/add'), 1, 'Failed mobile attempt submitted once');
-    state.reject = false;
-    retry.click();
-    await until(() => oc.querySelector('input[type=password]') === document.activeElement, 'Retry focuses a fresh key input');
-    equal(count('opencode/add'), 1, 'A retry cannot replay the key');
-    equal(count('opencode/list'), 2, 'Check for an uncertain prior addition before retry');
-    const again = get('.dtr-account-edit', oc);
-    equal(get<HTMLInputElement>('input:not([type=password])', again).value, mobileName, 'Legal name restored');
-    clearOfFooter(get('input[type=password]', again), 'Fresh key field');
-    clearOfFooter(button('确认', again), 'Retry confirmation');
-    fill(again);
-    await settled(oc);
-    equal(count('opencode/add'), 2, 'Only explicit mobile submissions send a new key');
-    check(!state.invalid && !page.innerHTML.includes(fakeKey) && !oc.querySelector('input[type=password]'), 'Mobile secret isolation');
-    const next = button('前往场景路由', oc);
-    clearOfFooter(next, 'Route entry');
-    clearOfFooter(get('[role=status]', oc), 'Saved notice');
-    check(document.activeElement === next && renderedText(oc).includes('选择 OpenCode 模型'), 'Saved account explains how to bind');
-    next.click();
-    await until(() => document.activeElement === page.querySelector('h3[id$="-scenario-routing"]'), 'Jump to inline routing without leaving');
-    check(!page.querySelector('[data-status=dirty]') && !fixture.writes.length, 'Jump leaves the routing draft unchanged');
     return;
   }
   const refresh = async () => {
@@ -1024,32 +960,6 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     await until(() => count('opencode/list') > prev, 'account reload requested');
     await settled(oc);
   };
-  state.authorized = false;
-  await refresh();
-  check(!oc.querySelector('input') && renderedText(oc).includes('host does not accept keys'), 'Host denied collection');
-  state.authorized = true;
-  await refresh();
-  const add = async () => {
-    const form = await edit(oc, 'Add account');
-    get<HTMLInputElement>('input:not([type=password])', form).value = 'Extra';
-    const key = get<HTMLInputElement>('input[type=password]', form);
-    check(key.value === '' && !key.name && key.autocomplete === 'new-password', 'Key must never come from saved state');
-    key.value = fakeKey;
-    const submit = button('Confirm', form);
-    submit.click(); submit.click();
-    check(String(key.value) === '', 'Clear the password synchronously');
-    await settled(oc);
-    check(!page.innerHTML.includes(fakeKey) && !JSON.stringify(fixture.writes).includes(fakeKey), 'Secret reflected');
-  };
-  state.reject = true;
-  await add();
-  check(oc.querySelector('[role=alert]') && !oc.querySelector('input[type=password]'), 'Safe failure and cleared key');
-  state.reject = false;
-  await refresh();
-  await add();
-  equal(count('opencode/add'), 2, 'One submission per confirmation');
-  check(renderedText(oc).includes('Extra'), 'New label visible');
-  check(renderedText(oc).includes('Choose an OpenCode model in Scenario routing'), 'Explicit binding guidance');
   const first = () => get('.dtr-account-row', oc);
   const rename = await edit(oc, 'Rename');
   get<HTMLInputElement>('input', rename).value = 'Named';
@@ -1078,25 +988,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   check(openCode().dataset.agentState === 'ready' && !page.innerHTML.includes(fakeKey), 'Default still usable after management failure');
   state.reject = false;
   await refresh();
-  const denied = await edit(oc, 'Add account');
-  get<HTMLInputElement>('input:not([type=password])', denied).value = 'Denied';
-  get<HTMLInputElement>('input[type=password]', denied).value = fakeKey;
-  state.denyAdd = true;
-  click(denied, 'Confirm');
-  await settled(oc);
-  check(!oc.querySelector('input[type=password]') && renderedText(oc).includes('Reconnect') && !page.innerHTML.includes(fakeKey),
-    'Losing host permission closes collection with an actionable message');
-  state.denyAdd = false;
-  state.ttl = 800;
-  await refresh();
-  const expiring = await edit(oc, 'Add account');
-  const expiredKey = get<HTMLInputElement>('input[type=password]', expiring);
-  expiredKey.value = fakeKey;
-  await until(() => !expiredKey.isConnected && oc.querySelector('[role=alert]'), 'Expired detection closes collection');
-  check(!expiredKey.value && renderedText(oc).includes('Refresh accounts'), 'Expiry clears the field and suggests refresh');
-  equal(count('opencode/add'), 3, 'No automatic submission on permission or probe changes');
-  state.ttl = 300_000;
-  await refresh();
+  equal(count('readProviders'), 1, 'Refreshing account and detection never reads native providers');
   await selectTab('codex');
   let cx = await manage(codex());
   const start = async () => {

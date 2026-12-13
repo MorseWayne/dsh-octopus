@@ -479,7 +479,7 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   }));
   assert.match(zhOpencodeHtml, /免密使用/);
   assert.doesNotMatch(zhOpencodeHtml, /仅严格只读沙箱/);
-  assert.match(zhOpencodeHtml, /管理账号.*展开模型.*OpenCode 高级参数/);
+  assert.match(zhOpencodeHtml, /查看供应商.*展开模型.*OpenCode 高级参数/);
   assert.doesNotMatch(zhOpencodeHtml, /自动调度|写入策略|单文件编辑/);
 
   const enReadyOpencodeHtml = mod.render(React.createElement(LocalAgentsPanel, {
@@ -496,7 +496,7 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     onChange: () => {},
   }));
   assert.doesNotMatch(enReadyOpencodeHtml, /Read-only text/);
-  assert.match(enReadyOpencodeHtml, /Manage accounts.*Advanced settings for OpenCode/);
+  assert.match(enReadyOpencodeHtml, /View providers.*Advanced settings for OpenCode/);
   assert.doesNotMatch(enReadyOpencodeHtml, /Automatic routing|File write policy|single-file edits/);
 });
 

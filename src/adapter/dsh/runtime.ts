@@ -11,7 +11,7 @@ import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
 import { createOpenCodeIdentities } from '../engines/opencode/identities.ts';
 import { OPENCODE_ELF_SHA256 } from '../engines/opencode/pinned-cli.ts';
-import { installOpenCodeAccounts } from './opencode-account-route.ts';
+import { installOpenCodeAccounts, installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 /**
@@ -123,6 +123,7 @@ export class TeamRouter {
   private readonly registrations = new Map<Agent, Array<() => void>>();
   private readonly active = new Map<string, ActiveExecution>();
   private stopped = false;
+  private readonly providerLifetime = new AbortController();
   private readonly reviewed: ReviewedDispatcher;
   readonly localAgents: LocalAgentTools;
   readonly codexAccounts: CodexAccounts;
@@ -194,6 +195,7 @@ export class TeamRouter {
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
+    installOpenCodeProviders(ctx, this.providerLifetime.signal);
     if (identities) installOpenCodeAccounts(ctx, {
       previewLocal: action => identities.previewLocal(owner, action),
       manage: action => identities.manage(owner, action),
@@ -636,6 +638,7 @@ export class TeamRouter {
   }
   stop(): void {
     this.stopped = true;
+    this.providerLifetime.abort();
     void this.codexAccounts.dispose();
     this.localAgents.stopMaintenanceTimers();
     for (const agent of [...this.registrations.keys()]) this.release(agent);

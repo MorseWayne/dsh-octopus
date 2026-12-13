@@ -43,11 +43,11 @@ Validation uses the existing offline Linux Bubblewrap runner. Standard checks ca
 
 ### 3. Which account will a task use?
 
-Open **Dispatch Center → Agents & accounts**. Select the agent and open **Manage accounts**. Save agent switches, routing and write permissions together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
+Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Codex or AGY and **View providers** for OpenCode. Save agent switches, routing and write permissions together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
 
 - **Codex** keeps your CLI login. For a separate ChatGPT account, enter the device code on OpenAI’s sign-in page. Enabled accounts can take new tasks automatically. Wait until an account is idle before changing it. Removal deletes its local credentials and Codex sessions.
 - **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Advanced settings show the command path for each agent. The AGY shortcut opens the existing `agyBin` setting.
-- **OpenCode** uses a named account only when you select it for the task or pin it in a scenario. **Manage accounts** accepts a dedicated Zen key through DSH’s HTTPS listener or local loopback access. DSH stores the key in its credentials service. Zen paid models are off by default. Where supported, approve specific models in the account panel, then name the account and model or pin both in a rule. For a local OpenAI-compatible provider, **Bind local provider** lets you preview a static configuration and API key login, then confirm the destination, models and possible charges without copying a key.
+- **OpenCode** manages sign-in, OAuth and API keys. Under **View providers → Allow one read**, the DSH owner can inspect an already running official Linux x64 2.5.1 service using local loopback access or DSH’s own HTTPS. Closing clears the list. Connections do not verify access or inference. Native entries never become dispatch choices. Keyless dispatch and existing routes remain separate. **Manage existing bindings** appears only for existing Zen or local bindings. Select the exact account and model. Paid Zen models require separate authorization and can be revoked.
 
 To switch accounts, start a new task or hand off. Disabling or removing an OpenCode account cancels active turns. Removal permanently breaks the binding. Revoking a local provider binding preserves the original files. A model listing cannot verify authentication, remaining quota or future prices.
 

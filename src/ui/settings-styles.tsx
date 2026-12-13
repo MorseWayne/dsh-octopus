@@ -762,6 +762,17 @@ const CSS = `
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+[data-agent-id="opencode"] .dtr-agent-accounts { font-size: 13px; line-height: 1.5; }
+.dtr-provider-list, .dtr-controlled-models .dtr-local-models-list {
+  max-block-size: min(45vh, 26rem); overflow: auto; overscroll-behavior: contain;
+  scrollbar-color: var(--dtr-border) transparent;
+}
+[data-agent-id="opencode"] .dtr-agent-accounts summary { padding-block: 7px; cursor: pointer; color: var(--dtr-ink); }
+[data-agent-id="opencode"] .dtr-agent-accounts summary:hover { color: var(--dtr-accent); }
+.dtr-provider-list details + details { border-block-start: 1px solid var(--dtr-border-soft); }
+.dtr-provider-list details > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 12px; padding-block: 4px; }
+.dtr-provider-list bdi { min-inline-size: 0; overflow-wrap: anywhere; }
+.dtr-provider-list details > div span { color: var(--dtr-muted); }
 .dtr-account-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 .dtr-account-feedback > span { flex-basis: 100%; }
 .dtr-accounts :is(.dtr-account-feedback, .dtr-account-edit) { scroll-margin-block: 16px 8rem; }
