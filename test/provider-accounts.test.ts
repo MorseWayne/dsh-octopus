@@ -196,8 +196,11 @@ test('OpenCode owner route checks server transport, input, saved configuration a
   const accountId = await f.seedZen();
   const grant = { action: 'grantPaid', accountId, model: 'opencode/premium', confirmCharges: true };
   listener.host = '192.0.2.12';
+  const lan = 'http://192.168.31.130:3080';
+  await fetch(readProviders, 200, providersPath, lan);
+  await fetch(readProviders, 200, providersPath, 'https://settings.test:8443');
   await fetch(grant, 403, path, 'https://192.0.2.12:3080', { 'x-forwarded-proto': 'https' });
-  for (const from of ['http://192.0.2.12:3080', origin]) {
+  for (const from of [lan, 'http://192.0.2.12:3080', origin]) {
     assert.equal((await fetch(list, 200, path, from)).canGrantPaid, false);
     assert.equal((await fetch(grant, 403, path, from, { 'x-forwarded-proto': 'https' })).error, 'secure_transport_required');
   }
@@ -632,8 +635,12 @@ test('installed Connection authorizes only an owner and unregisters the exact ro
     for (const action of ['prepareText', 'sendText'])
       assert.equal((await fetch(post({ action }, providersPath), guest)).status, 403);
     assert.equal((await fetch(post(readProviders, providersPath), guest)).status, 403);
-    assert.equal((await fetch(post(readProviders, providersPath), connection.browserPeer)).status, 403);
+    const lan = 'http://192.168.31.130:3080';
+    assert.equal((await fetch(post(readProviders, providersPath, lan), guest)).status, 403);
+    assert.equal((await fetch(post(readProviders, providersPath, lan, { host: 'other.test' }), connection.browserPeer)).status, 403);
     assert.equal(nativeReads, reads);
+    assert.equal((await fetch(post(readProviders, providersPath, lan), connection.browserPeer)).status, 200);
+    assert.equal(nativeReads, reads + 1);
     assert.equal((await fetch(post(list), guest)).status, 403);
     assert.equal((await fetch(post(add), connection.browserPeer)).status, 400);
     assert.equal(count, 0);

@@ -2070,7 +2070,7 @@ export function LocalAgentSessionInner({
   const [resumeError, setResumeError] = React.useState<string | null>(null);
   const [rawAgentStatuses, setRawAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
   const savedOpenCodeEnabled = rawAgentStatuses.find(s => s.id === 'opencode')?.enabled;
-  const { agents: mergedStatuses, loginState, secure } = useMergedLocalStatuses(rawAgentStatuses, savedOpenCodeEnabled);
+  const { agents: mergedStatuses, loginState, sameOrigin } = useMergedLocalStatuses(rawAgentStatuses, savedOpenCodeEnabled);
   const agentStatuses = mergedStatuses ?? rawAgentStatuses;
   const [selectedModel, setSelectedModel] = React.useState('');
   const [paidResume, setPaidResume] = React.useState<{ runId: string; accountId: string; model: string; turn: number }>();
@@ -2098,7 +2098,7 @@ export function LocalAgentSessionInner({
   const directOpenCode = openCode && !run?.worktree &&
     (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
   const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
-  const nativeAllowed = secure && !!run?.model && !!loginState.status?.models.includes(run.model);
+  const nativeAllowed = sameOrigin && !!run?.model && !!loginState.status?.models.includes(run.model);
   const nativeBound = useNativeContinuation(nativeOpenCodeRun && nativeAllowed && run?.canResume && !live
     ? loginState.status : undefined, runId, run?.turns);
   const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode &&

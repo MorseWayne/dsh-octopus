@@ -1,16 +1,15 @@
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { open, opendir, readlink, stat, type FileHandle } from 'node:fs/promises';
+import { open, opendir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Socket } from 'node:net';
 import { OPEN_CODE_VERSION } from '../../../core/opencode.ts';
+import { openNativeDirectory, pin } from './native-directory.ts';
 import { OPENCODE_ELF_SHA256, verifyDigest } from './pinned-cli.ts';
+import { fdPath, mountId } from './workspace.ts';
 
 const loopback = '127.0.0.1';
-const fdPath = (file: FileHandle) => '/proc/self/fd/' + file.fd;
-const pin = 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW;
 
 function verify(ok: unknown): asserts ok {
   if (!ok) throw new Error('OpenCode service unavailable');
@@ -35,26 +34,11 @@ async function boundedRead(path: string, limit: number, signal: AbortSignal) {
 // Walk from / using pinned directories. Neither a parent replacement nor a
 // link in the XDG path may redirect the read. Never open a FIFO or device.
 async function serviceFile(home: string, uid: number, signal: AbortSignal) {
-  const root = (process.env.XDG_STATE_HOME || join(home, '.local/state')).replace(/\/+$/, '');
-  verify(root.startsWith('/') && root.length < 4096 && !/[\0\r\n]/.test(root));
-  const parts = root.slice(1).split('/');
-  verify(parts.length <= 64 && parts.every(p => p && p !== '.' && p !== '..'));
-  let directory = await open('/', pin | constants.O_DIRECTORY);
+  const { directory, privateMount } = await openNativeDirectory('state', home, uid, signal);
   try {
-    for (const [index, part] of [...parts, 'opencode'].entries()) {
-      signal.throwIfAborted();
-      const parent = directory;
-      directory = await open(fdPath(parent) + '/' + part, pin | constants.O_DIRECTORY);
-      await parent.close();
-      const st = await directory.stat();
-      // Match the engine's trusted-directory rule for private trees under /tmp.
-      const stickyTemp = index === 0 && part === 'tmp' && st.uid === 0 && (st.mode & 0o1000);
-      verify(st.isDirectory() && (st.uid === 0 || st.uid === uid) && (stickyTemp || !(st.mode & 0o022)));
-    }
-    const dir = await directory.stat();
-    verify(dir.uid === uid && (dir.mode & 0o7777) === 0o700);
     const file = await open(fdPath(directory) + '/service.json', pin);
     try {
+      if (privateMount) verify(await mountId(file) === privateMount);
       const st = await file.stat({ bigint: true });
       verify(st.isFile() && st.uid === BigInt(uid) && (st.mode & 0o7777n) === 0o600n &&
         st.nlink === 1n && st.size > 0n && st.size <= 4096n);

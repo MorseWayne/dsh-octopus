@@ -990,15 +990,15 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   let panel = get('.dtr-providers', openCode());
   equal(state.actions, ['opencode/hasBindings'], 'Opening does not read the native service');
   check(!openCode().querySelector('input[type=password]'), 'OpenCode owns login');
-  if (scenario === 'accounts-http') {
-    check(renderedText(panel).includes('HTTPS') && !panel.querySelector('button'), 'Remote HTTP refuses reads');
-    return;
-  }
   click(panel, /^(授权读取一次|Allow one read)$/);
   await until(() => panel.textContent?.includes(nativeRef), 'full native model ID');
   equal(state.actions, ['opencode/hasBindings','readProviders'], 'Only explicit read');
   equal(panel.querySelectorAll('input[type=checkbox]').length, 1, 'Only the connected eligible provider gets a checkbox');
   check(!panel.querySelector('input:not([type=search]):not([type=checkbox]),select,[role=combobox]') && !fixture.writes.length, 'No implicit bindings');
+  if (scenario === 'accounts-http') {
+    check(!state.invalid && !renderedText(panel).includes('HTTPS'), 'Same-origin HTTP supports explicit provider reads');
+    return;
+  }
   await searchNative(panel);
   equal(state.actions, ['opencode/hasBindings','readProviders'], 'Filtering stays local');
   get('summary', panel).click();

@@ -1,18 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readlink, realpath, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { catalogId } from '../../../core/opencode-providers.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
 import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
 import { exchange, type OpenCodeTurn } from './acp.ts';
 import { modelSettings } from './catalog.ts';
+import { openNativeDirectory } from './native-directory.ts';
 import type { LoginSelection } from './native-login.ts';
 import type { LoginResult } from './login-history.ts';
 import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, snapshotOpenCodeCli } from './pinned-cli.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
-import { projectWorkspace } from './workspace.ts';
+import { fdPath, projectWorkspace } from './workspace.ts';
 
 // 2.5.1 file-access authorizes internal reads relative to the session cwd.
 // External reads also require external_directory, denied at both layers.
@@ -84,16 +85,11 @@ export async function loginSession(input: Input) {
     input.checkWorkspace(finished);
   };
   check();
-  const root = process.env.XDG_DATA_HOME || join(homedir(), '.local/share');
-  const data = join(root, 'opencode');
-  const source = await realpath('/proc/self/fd/' + input.workspace.fd);
-  if ((source + '/').startsWith(data + '/') || (data + '/').startsWith(source + '/'))
-    throw new OpenCodeFailure('opencode_workspace');
-  const storage = await lstat(data, { bigint: true });
-  if (!isAbsolute(root) || await realpath(data) !== data || storage.uid !== BigInt(uid))
-    throw new OpenCodeFailure('opencode_sandbox');
-  await assertTrustedDirectory(data, uid);
-  const identity = [data, storage.dev, storage.ino].join('/');
+  const source = await realpath(fdPath(input.workspace));
+  const storage = await openNativeDirectory('data', homedir(), uid, signal, source);
+  await using directory = storage.directory;
+  const { path: data, st } = storage;
+  const identity = [data, st.dev, st.ino].join('/');
   const { previous } = login;
   if (previous && previous.data !== identity) throw new OpenCodeFailure('opencode_session_mismatch');
   await login.preflight(signal);
@@ -136,6 +132,12 @@ export async function loginSession(input: Input) {
     const cli = await snapshotOpenCodeCli(command, OPENCODE_ELF_SHA256,
       await openCodeCliFingerprint(command, OPENCODE_ELF_SHA256), temp, signal);
     try {
+      // bwrap resolves a path. Recheck after preflight, projection and CLI verification.
+      const current = await openNativeDirectory('data', homedir(), uid, signal, source);
+      await current.directory.close();
+      if (current.path !== data || current.st.dev !== st.dev || current.st.ino !== st.ino ||
+          await realpath(fdPath(directory)).catch(() => undefined) !== data)
+        throw new OpenCodeFailure('opencode_session_mismatch');
       check();
       const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, { useDelegation: false, pinnedFile: cli.fd });
       const closed = new Promise<void>(resolve => child.once('close', () => resolve()));

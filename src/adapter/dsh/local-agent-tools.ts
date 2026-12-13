@@ -108,7 +108,7 @@ import { queuedReview, queueRootReviews, runRootReview, recoverPublication, root
 import { eligible, decideSmartMerge, type MergeHost } from './smart-merge.ts';
 import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
 import { loginIntent, loginPreviewCurrent, loginTurn } from '../engines/opencode/native-login.ts';
-import { secureLoginWorkbench } from './opencode-account-route.ts';
+import { sameOriginLoginWorkbench } from './opencode-account-route.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH } from '../../core/local-agent-runs.ts';
 import { loginModel, nativeLoginModel } from '../../core/opencode-login.ts';
 import type { ToolStep } from '@deepseek-ai/dsh-tools';
@@ -2074,7 +2074,7 @@ export class LocalAgentTools {
     try {
       const roots = owner ? [owner] : this.ctx.agents?.list?.().filter(agent => this.access.root(agent));
       const caller = roots?.length === 1 ? roots[0] : undefined;
-      const route = this.prepareRoute(args, undefined, !!owner || (!!caller && secureLoginWorkbench(this.ctx, workbench, LOCAL_AGENT_PREVIEW_PATH)));
+      const route = this.prepareRoute(args, undefined, !!owner || (!!caller && sameOriginLoginWorkbench(workbench, LOCAL_AGENT_PREVIEW_PATH)));
       if (caller) this.checkParent(caller, route.writeBoundary, resolveWorkingDirectory(this.ctx, caller));
       const { selection, chosenStatus } = await route.prepare(AbortSignal.any([signal, this.lifetime.signal]));
       if (caller) this.checkParent(caller, route.writeBoundary, resolveWorkingDirectory(this.ctx, caller));
@@ -2124,7 +2124,7 @@ export class LocalAgentTools {
     if (!caller && (!cwd || !isAbsolute(cwd)))
       return { ok: false as const, status: 409, error: 'Open a project session or enter an absolute working directory for direct dispatch.' };
     try {
-      const login = !!caller && !source && secureLoginWorkbench(this.ctx, workbench, LOCAL_AGENT_START_PATH);
+      const login = !!caller && !source && sameOriginLoginWorkbench(workbench, LOCAL_AGENT_START_PATH);
       const receipt = await this.startPreparedTurn(cwd ? { ...req, cwd } : req, caller, undefined, true,
         this.lifetime.signal, undefined, undefined, undefined, login);
       return { ok: true as const, runId: String(receipt.runId), turn: 1 };
@@ -2471,7 +2471,7 @@ export class LocalAgentTools {
         if (run?.agent !== 'opencode' || run.accountId !== undefined) return true;
         const native = loginModel(run.cliModel ?? run.model) || run.evidence?.openCodeGrant?.nativeLogin ||
           this.tracker.turnResult(runId, 1)?.evidence?.openCodeGrant?.nativeLogin;
-        return !native || secureLoginWorkbench(this.ctx, request, path);
+        return !native || sameOriginLoginWorkbench(request, path);
       },
       start: (req, request) => this.startRunFromUi(req, request),
       preview: (req, request) => this.previewRoute(req, this.lifetime.signal, undefined, request),

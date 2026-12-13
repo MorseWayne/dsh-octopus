@@ -181,6 +181,10 @@ const failures = {
     '找不到 OpenCode。请检查已保存的命令路径，再刷新检测。'],
   opencode_sandbox: ['host', 'OpenCode sandbox unavailable. Check Linux x86-64, bwrap, socat, user namespaces and file permissions.',
     'OpenCode 沙箱不可用。请检查 Linux x86-64、bwrap、socat、用户命名空间和文件权限。'],
+  opencode_state_directory: ['host', 'Cannot verify the OpenCode state directory. Check that it exists, belongs to you and has no symlinks in its path. Use 0700 or a private 0700 parent on the same mount.',
+    '无法验证 OpenCode 状态目录。请检查目录是否存在、归你所有，且路径中没有符号链接。目录本身或同一挂载点内的上级目录应为本人私有（700）。'],
+  opencode_data_directory: ['host', 'Cannot verify the OpenCode data directory. Check ownership, symlinks and write permissions. A group-writable directory needs a private 0700 parent on the same mount.',
+    '无法验证 OpenCode 数据目录。请检查目录归属、符号链接和写入权限。如果同组用户可写，需要同一挂载点内有本人私有的上级目录（700）。'],
   opencode_handshake: ['host', 'OpenCode ACP requires version 2.5.1 and protocol 1. Check the executable and refresh detection.',
     'OpenCode 握手失败。请核对 2.5.1 程序和 ACP 协议 1，再刷新检测。'],
   opencode_model: ['host', 'OpenCode model unavailable or CLI did not confirm selection. Refresh detection and check the requested model.',
@@ -242,8 +246,12 @@ export function isOpenCodeCode(code: unknown): code is OpenCodeCode {
   return typeof code === 'string' && Object.hasOwn(failures, code);
 }
 
+export function openCodeDescription(code: OpenCodeCode, zh = false) {
+  return failures[code][zh ? 2 : 1];
+}
+
 export function openCodeMessage(code: OpenCodeCode, zh = false) {
-  return `[${code}] ${failures[code][zh ? 2 : 1]}`;
+  return `[${code}] ${openCodeDescription(code, zh)}`;
 }
 
 export class OpenCodeFailure extends LocalTurnFailure {
@@ -253,6 +261,10 @@ export class OpenCodeFailure extends LocalTurnFailure {
     super(source, openCodeMessage(code), code === 'opencode_denied' ? 1 : 0);
     this.code = code;
   }
+}
+
+export function isOpenCodeStateDirectoryError(error: unknown) {
+  return error instanceof OpenCodeFailure && error.code === 'opencode_state_directory';
 }
 
 export function openCodeAbort(signal: AbortSignal) {

@@ -72,6 +72,7 @@ test('account endpoints require a same-origin base, Zen billing approval also ne
     assert.throws(() => accountURL('opencode', url, origin));
   for (const url of [origin, 'http://[::1]:9080', 'http://127.0.0.1', 'http://localhost:9100'])
     assert.equal(canGrantZenBilling(access, url), true);
+  assert.equal(canGrantZenBilling(access, 'http://192.168.31.130:3080'), false);
   for (const url of ['null', 'http://host.test', 'http://localhost.attacker.test', 'http://127.0.0.1.invalid',
     'http://[::]', 'http://0.0.0.0', 'http://10.0.0.1', 'https://user@settings.test', 'file:///tmp'])
     assert.equal(trustedSettingsOrigin(url), false);

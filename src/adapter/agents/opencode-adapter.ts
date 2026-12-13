@@ -326,7 +326,8 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
           ...(result.bound && { threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
             ...(result.resumedVia && { resumedVia: result.resumedVia }) }) };
       } catch (error) {
-        if (error instanceof OpenCodeFailure && (error.code === 'opencode_model' || error.code === 'opencode_auth'))
+        if (error instanceof OpenCodeFailure && (error.code === 'opencode_model' || error.code === 'opencode_auth' ||
+            error.code === 'opencode_state_directory'))
           selection.invalidate();
         throw error;
       } finally { selection.release(); }

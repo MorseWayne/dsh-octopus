@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
-import { OPEN_CODE_VERSION } from '../../../core/opencode.ts';
+import { isOpenCodeStateDirectoryError, OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
 import { modelLimit, providerLimit, publicSnapshot, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
@@ -97,6 +97,12 @@ async function inspect(service: Service, signal: AbortSignal) {
   return { snapshot, targets, integrations };
 }
 
+// Only the host's fixed directory diagnostic can cross the service boundary.
+function serviceFailure(error: unknown) {
+  return isOpenCodeStateDirectoryError(error) ? new OpenCodeFailure('opencode_state_directory')
+    : new Error('OpenCode service unavailable');
+}
+
 /** Dispatch consumes only exact provider/model -> integration relationships.
  * The service never receives a project, a prompt or a credential query. */
 export async function readLoginCatalog(caller: AbortSignal) {
@@ -107,7 +113,7 @@ export async function readLoginCatalog(caller: AbortSignal) {
       const { integrations, providers, models } = await catalog(service, signal);
       return loginCatalog(integrations, providers, models);
     } finally { await service.close(); }
-  } catch { throw new Error('OpenCode service unavailable'); }
+  } catch (error) { throw serviceFailure(error); }
 }
 
 // Only a thread created by this grant's pinned ACP process may reach this
@@ -136,10 +142,7 @@ export async function readNativeProviders(caller: AbortSignal, observe?: (target
       observe?.(targets);
       return snapshot;
     } finally { await service.close(); }
-  } catch {
-    // Filesystem errors, native response bodies and parser diagnostics are private.
-    throw new Error('OpenCode service unavailable');
-  }
+  } catch (error) { throw serviceFailure(error); }
 }
 
 function answer(body: unknown, service: Service, integrations: Record<string, unknown>[]) {

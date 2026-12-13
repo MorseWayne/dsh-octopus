@@ -3,21 +3,25 @@ import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agent
 import { OPENCODE_PROVIDERS_PATH, publicSnapshot, type ProviderSnapshot } from '../core/opencode-providers.ts';
 import { openCodeAccess, openCodeModelDetail, useZenGrantExpiry } from './route-models.ts';
 import type { Translate } from './settings-copy.ts';
-import { AccountRequestError, trustedSettingsOrigin } from './account-client.ts';
+import { AccountRequestError } from './account-client.ts';
 import { nativeSendMs, nativeTextProviders, type NativeTextRequest } from '../core/opencode-native-text.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { OpenCodeTextTask } from './OpenCodeTextTask.tsx';
 import { nativeLoginModel } from '../core/opencode-login.ts';
+import { openCodeDescription } from '../core/opencode.ts';
 import {
   MAX_NATIVE_LOGIN_PROVIDERS,
   classifyNativeSource,
+  hasNativeOrigin,
+  nativeOpenCodeURL,
   nativeLoginStore,
+  nativeRequestError,
+  nativeResponse,
+  type NativeRequestError,
 } from './opencode-login-client.ts';
 
 async function post(action: NativeTextRequest | {action:'readProviders'; authorize:true}, signal: AbortSignal) {
-  const url = new URL(OPENCODE_PROVIDERS_PATH, document.baseURI);
-  if (url.origin !== location.origin || url.username || url.password || !trustedSettingsOrigin(location.origin))
-    throw new AccountRequestError(403);
+  const url = nativeOpenCodeURL(OPENCODE_PROVIDERS_PATH);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(action.action === 'sendText' ? nativeSendMs + 5000 : 15_000)]);
   const result = await fetch(url, {
     method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
@@ -31,11 +35,7 @@ async function post(action: NativeTextRequest | {action:'readProviders'; authori
     const error = json && result.status === 409 ? (await result.json())?.error : undefined;
     throw new AccountRequestError(error === 'review_required' || error === 'text_unavailable' ? 409 : 502);
   }
-  if (!result.ok || !json)
-    throw new AccountRequestError(result.status);
-  const body = await result.json();
-  deadline.throwIfAborted();
-  return body;
+  return nativeResponse(result, json, deadline);
 }
 
 // This view has no access to a routing draft, discovery store or account action.
@@ -46,7 +46,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   statusModels?: readonly LocalAgentModelEntry[] | undefined;
 }) {
   const text = (cn: string, en: string) => zh ? cn : en;
-  const [view, setView] = React.useState<'idle' | 'loading' | 'failed' | 'denied' | ProviderSnapshot>('idle');
+  const [view, setView] = React.useState<'idle' | 'loading' | NativeRequestError | ProviderSnapshot>('idle');
   const [query, setQuery] = React.useState('');
   const [task, setTask] = React.useState<{ model:string; offer:string }>();
   const [selectedProviders, setSelectedProviders] = React.useState<string[]>([]);
@@ -61,13 +61,14 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   const pendingFocus = React.useRef<'login' | 'read' | 'refresh' | null>(null);
   const store = nativeLoginStore();
   const loginState = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-  const secure = typeof location !== 'undefined' && trustedSettingsOrigin(location.origin);
+  const sameOrigin = hasNativeOrigin();
+  const blocked = disabled || !sameOrigin;
 
   React.useEffect(() => {
-    if (savedEnabled === true && secure) {
+    if (savedEnabled === true && sameOrigin) {
       void store.ensureStatus();
     }
-  }, [store, savedEnabled, secure]);
+  }, [store, savedEnabled, sameOrigin]);
 
   React.useLayoutEffect(() => {
     if (!task && restore.current) {
@@ -105,11 +106,12 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   }
 
   async function read() {
-    if (current.current || disabled || !secure) return;
+    if (current.current || blocked) return;
     const controller = new AbortController();
     current.current = controller;
     setQuery('');
     resetSelection();
+    store.clearDirectoryError();
     setView('loading');
     try {
       const result = publicSnapshot(await post({ action: 'readProviders', authorize: true }, controller.signal));
@@ -117,7 +119,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
     } catch (error) {
       if (!controller.signal.aborted) {
         resetSelection();
-        setView(error instanceof AccountRequestError && [401, 403].includes(error.status) ? 'denied' : 'failed');
+        setView(nativeRequestError(error));
       }
     } finally {
       if (current.current === controller) current.current = null;
@@ -133,7 +135,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   }
 
   async function authorizeDispatch() {
-    if (disabled || !secure || savedEnabled === false || loginState.busy) return;
+    if (blocked || savedEnabled === false || loginState.busy) return;
     if (!selectedProviders.length || selectedProviders.length > MAX_NATIVE_LOGIN_PROVIDERS) return;
     if (!acceptHistory || !acceptConfig || !acceptCharges) return;
     if (automaticProvider && !selectedProviders.includes(automaticProvider)) return;
@@ -154,20 +156,21 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   }
 
   async function refreshLogin() {
-    if (disabled || !secure || loginState.busy) return;
+    if (blocked || loginState.busy) return;
     pendingFocus.current = 'refresh';
     resetSelection();
+    if (view === 'opencode_state_directory') setView('idle');
     await store.refresh();
   }
 
   async function revokeLogin() {
-    if (disabled || !secure || loginState.busy) return;
+    if (blocked || loginState.busy) return;
     pendingFocus.current = 'read';
     resetSelection();
     await store.revoke();
   }
 
-  if (task) return <OpenCodeTextTask {...task} post={post} zh={zh} disabled={disabled || !secure}
+  if (task) return <OpenCodeTextTask {...task} post={post} zh={zh} disabled={blocked}
     close={() => { restore.current = true; setTask(undefined); setView('idle'); setQuery(''); resetSelection(); }}/>;
 
   const snapshot = typeof view === 'object' ? view : undefined;
@@ -183,8 +186,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   const count = matches.reduce((total, s) => total + s.models.length, 0);
   const googleHasOffers = snapshot?.sources.find(s => s.integration === 'google')?.models.some(m => !!m.textOffer);
   const names = nativeTextProviders.map(p => p.name).join(zh ? '、' : ', ');
-  const login = secure ? loginState.status : undefined;
-  const canAuthorize = !disabled && secure && savedEnabled !== false && !loginState.busy &&
+  const login = sameOrigin ? loginState.status : undefined;
+  const canAuthorize = !blocked && savedEnabled !== false && !loginState.busy &&
     selectedProviders.length >= 1 && selectedProviders.length <= MAX_NATIVE_LOGIN_PROVIDERS &&
     acceptHistory && acceptConfig && acceptCharges &&
     (!automaticProvider || selectedProviders.includes(automaticProvider));
@@ -195,7 +198,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
     <div className="dtr-native-login" ref={loginRegion} tabIndex={-1}>
       <div className="dtr-local-models-row">
         <strong>{text('使用 OpenCode 已登录的供应商', 'Use providers signed in to OpenCode')}</strong>
-        {secure && <button type="button" ref={readButton} className={!login?.enabled ? 'dtr-primary' : 'dtr-link'}
+        {sameOrigin && <button type="button" ref={readButton} className={!login?.enabled ? 'dtr-primary' : 'dtr-link'}
           disabled={disabled || view === 'loading' || loginState.busy} onClick={read}>
           {view === 'loading' ? text('正在读取…', 'Reading…') : login?.enabled && view === 'idle' ? text('更改供应商', 'Change providers') : view === 'idle' ? text('授权读取一次', 'Allow one read')
             : ready ? text('再次授权读取', 'Allow another read') : text('授权并重试', 'Allow and retry')}
@@ -204,9 +207,9 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
       {!login?.enabled && <span>{text('先读取列表，再选择允许接收代码任务的供应商。登录和换号都在 OpenCode 中完成。',
         'Load the list, then choose which providers can receive code tasks. Sign in and switch accounts in OpenCode.')}</span>}
 
-      {(!secure || view === 'denied' || loginState.error === 'denied') && <span role="alert" className="dtr-error">
-        {text('请以所有者身份访问 DSH 自身提供的 HTTPS。使用 HTTP 时，DSH 必须只监听回环地址，并从本机通过回环地址访问。',
-          'Open DSH as the owner over HTTPS served by DSH. For HTTP, DSH must listen only on loopback and you must connect from localhost.')}
+      {(!sameOrigin || view === 'denied' || loginState.error === 'denied') && <span role="alert" className="dtr-error">
+        {text('请以所有者身份登录 DSH，并从同源的设置页面重试。',
+          'Sign in as the DSH owner and retry from the settings page on the same origin.')}
       </span>}
 
       {loginState.busy && <span role="status">{loginState.activeAction === 'refresh'
@@ -217,10 +220,13 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
             ? text('正在授权原生登录派单…', 'Authorizing native sign-in dispatch…')
             : text('正在检查当前宿主原生登录授权…', 'Checking native sign-in authorization…')}</span>}
 
+      {(view === 'opencode_state_directory' || loginState.error === 'opencode_state_directory') &&
+        <span role="alert" className="dtr-error">{openCodeDescription('opencode_state_directory', zh)}</span>}
+
       {loginState.error === 'failed' && <span role="alert" className="dtr-error">
         {text('无法确认授权状态。请检查 OpenCode 连接后重新查询。',
           'Authorization status is unknown. Check the OpenCode connection and try again.')}
-        <button type="button" className="dtr-link" disabled={disabled || !secure || loginState.busy} onClick={store.loadStatus}>
+        <button type="button" className="dtr-link" disabled={blocked || loginState.busy} onClick={store.loadStatus}>
           {text('重新查询', 'Check status')}
         </button>
       </span>}
@@ -239,10 +245,10 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
             <span className="dtr-muted">{text('来源', 'Providers')}: <strong><bdi>{login.providers.join(zh ? '、' : ', ')}</bdi></strong></span>
           </div>
           <div className="dtr-controls">
-            <button ref={refreshButton} type="button" disabled={disabled || !secure || loginState.busy} onClick={refreshLogin}>
+            <button ref={refreshButton} type="button" disabled={blocked || loginState.busy} onClick={refreshLogin}>
               {text('刷新模型', 'Refresh models')}
             </button>
-            <button type="button" className="dtr-danger-button" disabled={disabled || !secure || loginState.busy} onClick={revokeLogin}>
+            <button type="button" className="dtr-danger-button" disabled={blocked || loginState.busy} onClick={revokeLogin}>
               {text('撤销授权', 'Revoke')}
             </button>
           </div>
@@ -316,7 +322,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         return <div key={integration + (search ? '/search' : '')} className="dtr-provider-item">
           {eligibility.kind === 'eligible' ? <label className="dtr-provider-pick">
             <input type="checkbox" checked={isChecked}
-              disabled={disabled || !secure || loginState.busy || savedEnabled === false || atLimit}
+              disabled={blocked || loginState.busy || savedEnabled === false || atLimit}
               onChange={e => toggleProviders(eligibility.providers, e.currentTarget.checked)} />
             <span>{text('授权用于只读派单', 'Authorize for read-only dispatch')} · <strong><bdi>{eligibility.providers.join(zh ? '、' : ', ')}</bdi></strong></span>
           </label> : <div className="dtr-provider-ineligible dtr-muted">
@@ -351,7 +357,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
                 m.image && text('图片输入', 'Image input'), m.tools && text('工具', 'Tools'),
                 m.reasoning && text('推理', 'Reasoning'), google && offers > 0 && !m.textOffer && viewOnly]
                 .filter(Boolean).join(' · ') || text('能力未声明', 'Capabilities unspecified')}</span>
-              {m.textOffer && <button type="button" className="dtr-link" disabled={disabled || !secure}
+              {m.textOffer && <button type="button" className="dtr-link" disabled={blocked}
                 aria-label={text('单次文本', 'One-time text') + ' · ' + m.ref}
                 onClick={() => setTask({model:m.ref, offer:m.textOffer!})}>{text('单次文本', 'One-time text')}</button>}
             </div>)}
@@ -370,7 +376,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         {text('自动派单供应商（独立于免密自动开关，默认不开启）', 'Automatic dispatch provider (separate from keyless auto-routing, off by default)')}
         <OctopusSelect
           aria-label={text('自动派单供应商', 'Automatic dispatch provider')}
-          disabled={disabled || !secure || loginState.busy || savedEnabled === false}
+          disabled={blocked || loginState.busy || savedEnabled === false}
           searchable={false}
           value={automaticProvider}
           onChange={next => {
@@ -384,19 +390,19 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         />
       </label>
       <label className="dtr-check-line">
-        <input type="checkbox" checked={acceptHistory} disabled={disabled || !secure || loginState.busy || savedEnabled === false}
+        <input type="checkbox" checked={acceptHistory} disabled={blocked || loginState.busy || savedEnabled === false}
           onChange={e => setAcceptHistory(e.currentTarget.checked)} />
         <span>{text('我理解任务将使用 OpenCode 当前本机登录，原生会话或供应商可能留存历史记录。',
           'I understand tasks use the current OpenCode local sign-in and native sessions or providers may retain history.')}</span>
       </label>
       <label className="dtr-check-line">
-        <input type="checkbox" checked={acceptConfig} disabled={disabled || !secure || loginState.busy || savedEnabled === false}
+        <input type="checkbox" checked={acceptConfig} disabled={blocked || loginState.busy || savedEnabled === false}
           onChange={e => setAcceptConfig(e.currentTarget.checked)} />
         <span>{text('我允许 OpenCode 在受限配置下读取项目副本，将所需代码发给所选供应商。此授权不包含写入或共享 DSH 工具。',
           'Allow OpenCode to read a restricted project copy and send relevant code to these providers. This does not allow writes or shared DSH tools.')}</span>
       </label>
       <label className="dtr-check-line">
-        <input type="checkbox" checked={acceptCharges} disabled={disabled || !secure || loginState.busy || savedEnabled === false}
+        <input type="checkbox" checked={acceptCharges} disabled={blocked || loginState.busy || savedEnabled === false}
           onChange={e => setAcceptCharges(e.currentTarget.checked)} />
         <span>{text('我接受所选供应商可能按其规则计费，且 OpenCode 遇限流时可能自动重试并产生多次费用。',
           'I accept provider charges may apply and OpenCode automatic retries on rate limits may incur multiple charges.')}</span>

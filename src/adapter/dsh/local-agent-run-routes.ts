@@ -377,7 +377,7 @@ export function localAgentResumeRoute(actions: LocalAgentRouteActions) {
         const runId = textInput(body?.runId);
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
         if (actions.allowFollowUp && !actions.allowFollowUp(runId, request, LOCAL_AGENT_RESUME_PATH))
-          return Response.json({ ok: false, error: 'secure_transport_required' }, { status: 403, headers: noStore });
+          return Response.json({ ok: false, error: 'forbidden' }, { status: 403, headers: noStore });
         const { prompt, ...modelOptions } = turnFields(body);
         const images = body.images === undefined ? [] : validateLocalAgentImages(body.images);
         if (!prompt && !images.length) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
@@ -425,7 +425,7 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
         const action = body?.action;
         if (!runId) return Response.json({ ok: false, error: 'missing_run_id' }, { status: 400, headers: noStore });
         if (actions.allowFollowUp && !actions.allowFollowUp(runId, request, LOCAL_AGENT_QUEUE_PATH))
-          return Response.json({ ok: false, error: 'secure_transport_required' }, { status: 403, headers: noStore });
+          return Response.json({ ok: false, error: 'forbidden' }, { status: 403, headers: noStore });
         if (Object.keys(body).some(key => !queueFields.has(key)))
           return Response.json({ ok: false, error: 'immutable_run_binding' }, { status: 400, headers: noStore });
         if (action !== 'enqueue' && action !== 'remove' && action !== 'clear' && action !== 'resume-queue' && action !== 'steer') {

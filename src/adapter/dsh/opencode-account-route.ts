@@ -8,6 +8,7 @@ import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAct
 import { openCodeAccountAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
 import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { publicProvider } from '../../core/opencode-local.ts';
+import { isOpenCodeStateDirectoryError } from '../../core/opencode.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import { loginProvider, OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
@@ -32,21 +33,17 @@ function secureListener(listener: Listener, source: URL) {
   return listener.protocol === 'https:' || (loopback(listener.host) && loopback(source.hostname));
 }
 
-function secureOwner(source: URL, getListener: () => Listener | undefined) {
-  const listener = getListener();
-  return !!listener?.host && !!listener.port &&
-    matchesListener(listener, source) && secureListener(listener, source);
-}
-
-// Workbench routes also require Connection owner authentication. Only an
-// actual same-origin POST on a trusted listener can use an existing grant.
-export function secureLoginWorkbench(ctx: Context, request: Request | undefined, path: string) {
+// Connection authenticates the owner and handles proxies and external ports.
+// The listener checks above apply only to legacy bindings.
+export function sameOriginLoginWorkbench(request: Request | undefined, path: string) {
   if (!request || request.method !== 'POST' || request.signal.aborted || !request.headers.get('host')) return false;
   const url = new URL(request.url);
   return url.href === url.origin + '/' + path && sameOrigin(request, url) &&
-    /^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers.get('content-type') ?? '') &&
-    secureOwner(new URL(request.headers.get('origin')!), () => ctx.get('webServer', false) as Listener | undefined);
+    /^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers.get('content-type') ?? '');
 }
+
+const serviceUnavailable = (error: unknown) =>
+  accountReply({ error: isOpenCodeStateDirectoryError(error) ? 'opencode_state_directory' : 'service_unavailable' }, 409);
 
 const provider = z.string().refine(loginProvider);
 const loginAction = z.discriminatedUnion('action', [
@@ -59,14 +56,12 @@ const loginAction = z.discriminatedUnion('action', [
     acceptChargesAndRetries: z.literal(true), automaticProvider: provider.optional() }),
 ]);
 
-export function openCodeLoginRoute(getListener: () => Listener | undefined, lifetime: AbortSignal, login: NativeLogin) {
+export function openCodeLoginRoute(lifetime: AbortSignal, login: NativeLogin) {
   lifetime.addEventListener('abort', login.revoke, { once: true });
+  const current = () => !lifetime.aborted;
   let pending = false;
   return accountRoute('/' + OPENCODE_LOGIN_PATH, loginAction, async (action, request) => {
-    const source = new URL(request.headers.get('origin')!);
-    const current = () => !lifetime.aborted && secureOwner(source, getListener);
-    if (!request.headers.get('host') || !current())
-      return accountReply({ error: 'secure_transport_required' }, 403);
+    if (!request.headers.get('host') || !current()) return accountReply({ error: 'forbidden' }, 403);
     if (action.action === 'canResume') return { available: login.canResume(action.runId, action.turn) };
     if (action.action === 'revoke') login.revoke();
     if (action.action === 'status' || action.action === 'revoke') return login.status();
@@ -79,7 +74,7 @@ export function openCodeLoginRoute(getListener: () => Listener | undefined, life
       if (new Set(providers).size !== providers.length || (automaticProvider && !providers.includes(automaticProvider)))
         return accountReply({ error: 'invalid_request' }, 400);
       return await login.refresh(signal, { current, providers, ...(automaticProvider && { automaticProvider }) });
-    } catch { return accountReply({ error: 'service_unavailable' }, 409); }
+    } catch (error) { return serviceUnavailable(error); }
     finally { pending = false; }
   }, { limit: 4096, allow: action => action.action === 'enable' });
 }
@@ -96,35 +91,36 @@ const providerAction = z.discriminatedUnion('action', [
 ]);
 
 // Connection admits only the Host owner to an exact route. Bind the review
-// to this registration and its physical origin, never to caller-supplied IDs.
+// to this registration and the validated browser origin, never to caller-supplied IDs.
 // textScope returns the current immutable saved revision while enabled, and
 // undefined otherwise. Omitting it leaves the endpoint read-only.
-export function openCodeProviderRoute(getListener: () => Listener | undefined, lifetime: AbortSignal,
+export function openCodeProviderRoute(lifetime: AbortSignal,
   read = readNativeProviders, textScope: () => object | undefined = () => undefined) {
   const actions = createNativeProviderActions(read, textScope);
   lifetime.addEventListener('abort', actions.clear, { once: true });
   let active = false;
   return accountRoute('/' + OPENCODE_PROVIDERS_PATH, providerAction, async (action, request) => {
-    const source = new URL(request.headers.get('origin')!);
-    const secure = () => !!request.headers.get('host') && secureOwner(source, getListener);
-    if (!secure()) return accountReply({ error: 'secure_transport_required' }, 403);
+    if (!request.headers.get('host')) return accountReply({ error: 'forbidden' }, 403);
+    const origin = request.headers.get('origin')!;
+    const sameSource = () => !!request.headers.get('host') && request.headers.get('origin') === origin &&
+      sameOrigin(request, new URL(request.url));
     const signal = AbortSignal.any([request.signal, lifetime]);
     if (active || signal.aborted) return accountReply({ error: 'service_unavailable' }, 409);
     active = true;
     try {
       if (action.action === 'readProviders') {
-        const result = await actions.discover(source.origin, signal);
+        const result = await actions.discover(origin, signal);
         signal.throwIfAborted();
         return publicSnapshot(result);
       }
       if (action.action === 'prepareText')
-        return actions.prepare(source.origin, action) ?? accountReply({ error: 'review_required' }, 409);
-      const result = await actions.send(source.origin, action, signal, secure);
+        return actions.prepare(origin, action) ?? accountReply({ error: 'review_required' }, 409);
+      const result = await actions.send(origin, action, signal, sameSource);
       if (signal.aborted || result.error === 'outcome_unknown') return accountReply({ error: 'outcome_unknown' }, 502);
       return result.error ? accountReply({ error: result.error }, 409) : result;
-    } catch {
+    } catch (error) {
       return action.action === 'sendText' ? accountReply({ error: 'outcome_unknown' }, 502)
-        : accountReply({ error: 'service_unavailable' }, 409);
+        : serviceUnavailable(error);
     }
     finally { active = false; }
   }, { limit: 16 * 1024, allow: action => action.action === 'prepareText' || action.action === 'sendText' });
@@ -137,10 +133,9 @@ export function installOpenCodeProviders(ctx: Context, lifetime: AbortSignal, te
       if (!registry) throw new Error();
       const scope = new AbortController();
       child.effect(() => () => scope.abort(), 'octopus.openCodeProviders');
-      const listener = () => child.get('webServer', false) as Listener | undefined;
       const signal = AbortSignal.any([lifetime, scope.signal]);
-      registry.register(openCodeProviderRoute(listener, signal, readNativeProviders, textScope));
-      if (login) registry.register(openCodeLoginRoute(listener, signal, login));
+      registry.register(openCodeProviderRoute(signal, readNativeProviders, textScope));
+      if (login) registry.register(openCodeLoginRoute(signal, login));
     } catch { child.logger.warn('Octopus could not mount OpenCode provider viewing.'); }
   });
 }

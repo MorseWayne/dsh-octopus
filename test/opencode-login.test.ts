@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
@@ -14,6 +14,7 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig, parseRoutingConfig } from '../src/core/routing-policy.ts';
 import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
+import { OpenCodeFailure } from '../src/core/opencode.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH } from '../src/core/local-agent-runs.ts';
 import { loginCatalog, projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
 
@@ -25,6 +26,9 @@ const enable = { action: 'enable', providers: [provider], acceptNativeHistory: t
   acceptNativeConfig: true, acceptChargesAndRetries: true };
 const path = '/' + OPENCODE_LOGIN_PATH;
 const origin = 'http://127.0.0.1:3080';
+const lan = { origin: 'http://192.168.31.130:3080', host: '192.168.31.130:3080' };
+const https = { origin: 'https://example.test:8443', host: 'example.test:8443' };
+const forged = { host: 'other.test', forwarded: 'host=' + lan.host + ';proto=https', 'x-forwarded-host': lan.host };
 const marker = 'SOURCE_WITNESS';
 const modelRef = { providerID: provider, id: model.slice(provider.length + 1) };
 const skillText = 'SKILL-WITNESS Use concise sentences.';
@@ -86,6 +90,7 @@ const stubs = {
     peer.reads++;
     await peer.duringRead?.();
     signal.throwIfAborted();
+    if (peer.failure === 'state-directory') throw new OpenCodeFailure('opencode_state_directory');
     if (peer.failure === 'service') throw new Error('private-service-body');
     return new Map(peer.models);
   },
@@ -98,6 +103,11 @@ const stubs = {
   async openCodeCliFingerprint(_command: string, digest: string) { assert.equal(digest, pin); return 'binding'; },
   async snapshotOpenCodeCli(_command: string, digest: string, binding: string) {
     assert.deepEqual([digest, binding], [pin, 'binding']);
+    if (peer.failure === 'swap-data') {
+      const data = join(process.env.XDG_DATA_HOME!, 'opencode');
+      await rename(data, data + '-old');
+      await mkdir(data, { mode: 0o700 });
+    }
     return { fd: 27, async close() {} };
   },
   spawnOwnedProcess(bin: string, args: string[], cwd: string, env: object, options: object) {
@@ -372,23 +382,25 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
     status: () => h.tool<any>(owner, 'local_agent_status', {}) };
 }
 
-test('workbench preview and start require a secure owner request and a live native grant', async t => {
+for (const page of [lan, https]) test('workbench preview and start require same-origin owner and live grant at ' + page.origin, async t => {
   const f = await fixture(t);
   const request = async (path: string, extra = {}, fields = {}) => {
     const route = workbenchRoute(path === LOCAL_AGENT_START_PATH ? 'start' : 'preview', f.router.localAgents.routeActions());
     assert.equal(route.auth, 'required');
     const response = await route.fetch(new Request('http://dsh.internal/' + path, { method: 'POST',
-      headers: { origin, host: '127.0.0.1:3080', 'content-type': 'application/json', ...extra },
+      headers: { ...page, 'content-type': 'application/json', ...extra },
       body: JSON.stringify({ ...target, category: 'code-review', ...fields, ...(path === LOCAL_AGENT_START_PATH && { prompt: 'Inspect src/sample.ts' }) }),
     }));
     assert.notEqual(response.status, 400);
     return await response.json();
   };
   assert.equal((await request(LOCAL_AGENT_PREVIEW_PATH)).ok, false);
-  await f.post(enable);
+  await f.post(enable, 200, page);
   for (const path of [LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_START_PATH]) {
     assert.equal((await request(path, { 'sec-fetch-site': 'cross-site' })).ok, false);
     assert.equal((await request(path, { origin: 'http://other.test:3080' })).ok, false);
+    assert.equal((await request(path, forged)).ok, false);
+    assert.equal((await request(path, { 'content-type': 'text/plain' })).ok, false);
     assert.equal((await request(path, {}, { requireFreeOpenCode: true })).ok, false);
   }
   const roots = t.mock.method(f.agents, 'list', () => []);
@@ -401,7 +413,7 @@ test('workbench preview and start require a secure owner request and a live nati
   const started = await request(LOCAL_AGENT_START_PATH);
   assert.equal(started.ok, true, JSON.stringify(started));
   await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(started.runId, 1)?.status, 'completed'));
-  await f.post({ action: 'revoke' });
+  await f.post({ action: 'revoke' }, 200, page);
   assert.equal((await request(LOCAL_AGENT_START_PATH)).ok, false);
   assert.equal(peer.prompts, 1);
 });
@@ -449,7 +461,26 @@ test('native login joins saved connections by explicit foreign key and preserves
   assert.deepEqual(parseRoutingConfig({ version: 3, scenarioRoutes: { engineering: { primary } } }).scenarioRoutes?.engineering?.primary, primary);
 });
 
-test('default probes and shared snapshots remain separate from an explicit secure owner grant', async t => {
+test('native login accepts same-origin LAN and proxied HTTPS without trusting forwarded headers', async t => {
+  const f = await fixture(t);
+  f.listener.host = '0.0.0.0';
+  for (const bad of [forged, { origin: '' }, { host: '' }, { origin: 'null' }, { 'sec-fetch-site': 'same-site' },
+    { origin: 'http://user:pass@' + lan.host }, { origin: lan.origin + '/' }, { origin: 'ftp://' + lan.host }])
+    await f.post(enable, 403, { ...lan, ...bad });
+  await f.post(enable, 400, { ...lan, 'content-type': 'text/plain' });
+  assert.equal(peer.reads, 0);
+  for (const page of [lan, https]) {
+    const grant = await f.post(enable, 200, page);
+    assert.deepEqual(grant, { enabled: true, providers: [provider], models: [model] });
+    await f.post({ action: 'revoke' }, 403, { ...page, ...forged });
+    assert.deepEqual(await f.post({ action: 'status' }, 200, page), grant);
+    assert.deepEqual(await f.post({ action: 'refresh' }, 200, page), grant);
+    assert.equal((await f.post({ action: 'revoke' }, 200, page)).enabled, false);
+  }
+  assert.equal(peer.prompts, 0);
+});
+
+test('default probes and shared snapshots remain separate from an explicit owner grant', async t => {
   const f = await fixture(t);
   const discovery = f.router.localAgents.discovery;
   assert.equal((await f.post({ action: 'status' })).enabled, false);
@@ -457,9 +488,6 @@ test('default probes and shared snapshots remain separate from an explicit secur
   await f.post({ ...enable, acceptNativeHistory: false }, 400);
   await f.post({ ...enable, automaticProvider: 'other' }, 400);
   await f.post(enable, 403, { 'sec-fetch-site': 'cross-site' });
-  f.listener.host = '0.0.0.0';
-  await f.post(enable, 403, { 'x-forwarded-proto': 'https' });
-  f.listener.host = '127.0.0.1';
   await discovery.probeAll(f.local);
   await assert.rejects(f.delegate(target));
   assert.equal(peer.reads, 0);
@@ -516,6 +544,44 @@ test('independent automatic consent survives smart narrowing and cannot bypass f
   assert.equal(peer.prompts, 2);
 });
 
+test('native login accepts protected 0775 data only, rechecks before launch and keeps sandbox checks strict', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  const dir = join(process.env.XDG_DATA_HOME!, 'opencode');
+  const { assertTrustedDirectory } = await import('../src/adapter/engines/opencode/sandbox.ts');
+  await chmod(dir, 0o775);
+  await assert.rejects(assertTrustedDirectory(dir, process.getuid!()), /Untrusted OpenCode directory/);
+  assert.equal((await f.delegate(target)).response, marker);
+  assert.equal((await stat(dir)).mode & 0o7777, 0o775);
+  await chmod(dir, 0o777);
+  await assert.rejects(f.delegate(target), error => {
+    assert.match(String(error), /opencode_data_directory/);
+    assert.doesNotMatch(String(error), /fake-data|EACCES|ENOENT/);
+    return true;
+  });
+  await chmod(dir, 0o755);
+  assert.equal((await f.delegate(target)).response, marker);
+  peer.failure = 'swap-data';
+  await assert.rejects(f.delegate(target), /opencode_session_mismatch/);
+  await rename(dir, dir + '-new');
+  await symlink(dir + '-new', dir);
+  await assert.rejects(f.delegate(target), /opencode_data_directory/);
+  assert.equal(peer.starts, 2);
+  assert.equal(peer.prompts, 2);
+});
+
+test('a state directory failure during revalidation revokes the grant before submitting a prompt', async t => {
+  const f = await fixture(t);
+  await f.post(enable);
+  peer.failure = 'state-directory';
+  await assert.rejects(f.delegate(target), /opencode_state_directory/);
+  assert.equal(peer.prompts, 0);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
+  assert.deepEqual(await f.post(enable, 409), { error: 'opencode_state_directory' });
+  peer.failure = 'service';
+  assert.deepEqual(await f.post(enable, 409), { error: 'service_unavailable' });
+});
+
 test('HTTPS owner, strict read-only under a worktree policy and overlap with native storage', async t => {
   const f = await fixture(t);
   f.listener.host = '0.0.0.0';
@@ -566,7 +632,7 @@ test('refresh follows the same provider, drops missing models and rejects integr
   assert.equal(peer.starts, 0);
 });
 
-test('legacy collisions, a disable/re-enable cycle and a changed listener cannot lend authority', async t => {
+test('legacy collisions, a disable/re-enable cycle and revocation during dispatch cannot lend authority', async t => {
   const f = await fixture(t);
   await f.post(enable);
   const login = f.router.localAgents.discovery.adapterRegistry.get('opencode').nativeLogin!;
@@ -582,10 +648,9 @@ test('legacy collisions, a disable/re-enable cycle and a changed listener cannot
   f.settingsChanged();
   assert.equal((await f.post({ action: 'status' })).enabled, false);
   await f.post(enable);
-  peer.duringRead = async () => { f.listener.host = '0.0.0.0'; };
+  peer.duringRead = async () => { await f.post({ action: 'revoke' }); };
   await assert.rejects(f.delegate(target));
   assert.equal(peer.starts, 1);
-  f.listener.host = '127.0.0.1';
   assert.equal((await f.post({ action: 'status' })).enabled, false);
   assert.equal(peer.prompts, 0);
 });
@@ -609,29 +674,39 @@ test('logout, revocation during ACP revalidation and a late refresh cannot submi
   assert.equal(peer.starts, 2);
 });
 
-test('native sidebar continuation and queue enforce the same owner transport as initial dispatch', async t => {
+for (const page of [lan, https]) test('native sidebar continuation and queue require same-origin owner at ' + page.origin, async t => {
   const f = await fixture(t);
   peer.resumable = true;
-  await f.post(enable);
+  await f.post(enable, 200, page);
   const { runId } = await f.delegate(target);
   const actions = f.router.localAgents.routeActions();
   const resume = localAgentResumeRoute(actions), queue = localAgentQueueRoute(actions);
   const send = (route: typeof resume | typeof queue, body: object, headers = {}) => route.fetch(
     new Request('http://dsh.internal' + route.path, { method: 'POST',
-      headers: { host: '127.0.0.1:3080', origin, 'content-type': 'application/json', ...headers },
+      headers: { ...page, 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ runId, ...body }) }));
   const prompt = 'Inspect src/sample.ts';
   for (const [route, body] of [[resume, { prompt }], [queue, { action: 'enqueue', prompt }], [queue, { action: 'resume-queue' }]] as const) {
     assert.equal(route.auth, 'required');
     assert.equal((await send(route, body, { 'sec-fetch-site': 'cross-site' })).status, 403);
-    f.listener.host = '0.0.0.0';
-    assert.equal((await send(route, body, { 'x-forwarded-proto': 'https' })).status, 403);
-    f.listener.host = '127.0.0.1';
+    assert.equal((await send(route, body, forged)).status, 403);
+    assert.equal((await send(route, body, { 'content-type': 'text/plain' })).status, 403);
   }
   assert.equal(peer.prompts, 1);
   assert.equal((await send(resume, { prompt })).status, 200);
   await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(runId, 2)?.status, 'completed'));
   assert.equal(peer.loads, 1);
+  assert.deepEqual(await f.post({ action: 'canResume', runId, turn: 2 }, 200, page), { available: true });
+  const first = f.router.localAgents.tracker.enqueuePrompt(runId, { prompt })!;
+  f.router.localAgents.tracker.setQueuePaused(runId, true);
+  const queued = await send(queue, { action: 'enqueue', prompt });
+  assert.equal((await queued.json()).queued, 2);
+  const removed = await send(queue, { action: 'remove', itemId: first.id });
+  assert.equal((await removed.json()).queued, 1);
+  const resumed = await send(queue, { action: 'resume-queue' });
+  assert.equal((await resumed.json()).turn, 3);
+  await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(runId, 3)?.status, 'completed'));
+  assert.equal(peer.loads, 2);
 });
 
 test('native continuation is load-only, uses the same random mode and filters historical reads and answers', async t => {
@@ -782,11 +857,16 @@ test('invalid native proposals, unexpected tool calls and revocation leave the o
   await f.post(enable);
   for (const failure of ['proposal-path', 'proposal-tool', 'revoked']) {
     peer.failure = failure;
-    if (failure === 'revoked') peer.afterPrompt = () => { f.listener.host = '0.0.0.0'; };
+    if (failure === 'revoked') peer.afterPrompt = () => {
+      f.local.agents.opencode!.enabled = false;
+      f.update();
+      f.settingsChanged();
+    };
     await assert.rejects(f.dispatch({ ...target, worktree: true, editPaths: [file] }));
     assert.equal(readFileSync(join(f.project, file), 'utf8'), marker + '\n');
     for (const run of f.router.localAgents.tracker.list())
       if (run.worktree) assert.equal(readFileSync(join(run.worktree.path, file), 'utf8'), marker + '\n');
   }
   assert.equal(peer.proposals, 3);
+  assert.equal((await f.post({ action: 'status' })).enabled, false);
 });

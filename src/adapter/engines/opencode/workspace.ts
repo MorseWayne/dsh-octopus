@@ -3,8 +3,8 @@ import { constants } from 'node:fs';
 import { mkdir, open, opendir, readFile, realpath, writeFile, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 
-const fdPath = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
-const mountId = async (handle: FileHandle) => {
+export const fdPath = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
+export const mountId = async (handle: FileHandle) => {
   const id = /^mnt_id:\s*(\d+)$/m.exec(await readFile('/proc/self/fdinfo/' + handle.fd, 'utf8'))?.[1];
   if (!id) throw new Error('Cannot verify OpenCode workspace mount');
   return id;

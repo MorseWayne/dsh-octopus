@@ -6,9 +6,9 @@ import {
   loginProvider,
   type NativeLoginStatus,
 } from '../core/opencode-login.ts';
-import { OPEN_CODE_VERSION } from '../core/opencode.ts';
-import type { ProviderSnapshot } from '../core/opencode-providers.ts';
-import { AccountRequestError, trustedSettingsOrigin } from './account-client.ts';
+import { isOpenCodeStateDirectoryError, OPEN_CODE_VERSION, OpenCodeFailure } from '../core/opencode.ts';
+import { OPENCODE_PROVIDERS_PATH, type ProviderSnapshot } from '../core/opencode-providers.ts';
+import { AccountRequestError } from './account-client.ts';
 
 export const MAX_NATIVE_LOGIN_PROVIDERS = 32;
 const MAX_NATIVE_LOGIN_MODELS = 8192;
@@ -27,11 +27,13 @@ export type NativeLoginAction =
       automaticProvider?: string;
     };
 
+export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory';
+
 export interface NativeLoginState {
   status?: NativeLoginStatus;
   busy: boolean;
   activeAction?: NativeLoginAction['action'];
-  error?: 'denied' | 'failed';
+  error?: NativeRequestError;
   notice?: 'revoked';
   loaded: boolean;
 }
@@ -48,13 +50,27 @@ function envOrigin(): { baseURI: string; origin: string } | undefined {
   return { baseURI: document.baseURI, origin: location.origin };
 }
 
-export function nativeLoginURL(baseURI: string, origin: string): URL {
-  if (!trustedSettingsOrigin(origin)) throw new AccountRequestError(403);
-  const url = new URL(OPENCODE_LOGIN_PATH, baseURI);
-  if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin || url.username || url.password) {
+export function nativeOpenCodeURL(path: typeof OPENCODE_LOGIN_PATH | typeof OPENCODE_PROVIDERS_PATH, env = envOrigin()): URL {
+  if (!env || !URL.canParse(path, env.baseURI)) throw new AccountRequestError(403);
+  const url = new URL(path, env.baseURI);
+  if (!['http:', 'https:'].includes(url.protocol) || url.origin !== env.origin || url.username || url.password) {
     throw new AccountRequestError(403);
   }
   return url;
+}
+
+export function nativeLoginURL(baseURI: string, origin: string) {
+  return nativeOpenCodeURL(OPENCODE_LOGIN_PATH, { baseURI, origin });
+}
+
+export function hasNativeOrigin(env = envOrigin()) {
+  if (!env) return false;
+  try {
+    nativeLoginURL(env.baseURI, env.origin);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function failInvalidStatus(): never {
@@ -149,10 +165,27 @@ function validateOutgoingAction(action: NativeLoginAction): NativeLoginAction {
   throw new AccountRequestError(400);
 }
 
+// Catalog and login share a single public filesystem error. Never display the response text.
+export async function nativeResponse(response: Response, json: boolean, deadline: AbortSignal) {
+  if (!response.ok || !json) {
+    if (json && response.status === 409) {
+      const body = await response.json().catch(() => undefined);
+      if (body?.error === 'opencode_state_directory') throw new OpenCodeFailure('opencode_state_directory');
+    }
+    throw new AccountRequestError(response.status || 502);
+  }
+  const body = await response.json();
+  deadline.throwIfAborted();
+  return body;
+}
+
+export function nativeRequestError(error: unknown): NativeRequestError {
+  if (isOpenCodeStateDirectoryError(error)) return 'opencode_state_directory';
+  return error instanceof AccountRequestError && [401, 403].includes(error.status) ? 'denied' : 'failed';
+}
+
 async function requestLogin(payload: NativeLoginAction | { action: 'canResume'; runId: string; turn: number }, signal: AbortSignal) {
-  const env = envOrigin();
-  if (!env) throw new AccountRequestError(403);
-  const url = nativeLoginURL(env.baseURI, env.origin);
+  const url = nativeOpenCodeURL(OPENCODE_LOGIN_PATH);
   signal.throwIfAborted();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(NATIVE_LOGIN_TIMEOUT_MS)]);
   const response = await fetch(url, {
@@ -167,12 +200,7 @@ async function requestLogin(payload: NativeLoginAction | { action: 'canResume'; 
     signal: deadline,
   });
   const json = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() === 'application/json';
-  if (!response.ok || !json) {
-    throw new AccountRequestError(response.status || 502);
-  }
-  const body = await response.json();
-  deadline.throwIfAborted();
-  return body;
+  return nativeResponse(response, json, deadline);
 }
 
 export async function postNativeLogin(action: NativeLoginAction, signal: AbortSignal): Promise<NativeLoginStatus> {
@@ -255,11 +283,10 @@ export function createNativeLoginStore(
       return true;
     } catch (error) {
       if (controller.signal.aborted || myEpoch !== epoch) return false;
-      const code = error instanceof AccountRequestError ? error.status : 0;
       setState({
         busy: false,
         loaded: true,
-        error: code === 401 || code === 403 ? 'denied' : 'failed',
+        error: nativeRequestError(error),
       });
       return false;
     } finally {
@@ -278,6 +305,9 @@ export function createNativeLoginStore(
       return run({ action: 'status' });
     },
     loadStatus: () => run({ action: 'status' }),
+    clearDirectoryError() {
+      if (state.error === 'opencode_state_directory') setState({ busy: false, loaded: true });
+    },
     enable: (req: Extract<NativeLoginAction, { action: 'enable' }>) => run(req),
     refresh: () => run({ action: 'refresh' }),
     revoke: () => run({ action: 'revoke' }),
@@ -316,12 +346,7 @@ export function isTrustedOpenCodeStatus(
   const env = options.baseURI !== undefined && options.origin !== undefined
     ? { baseURI: options.baseURI, origin: options.origin }
     : envOrigin();
-  if (!env || !trustedSettingsOrigin(env.origin)) return false;
-  try {
-    nativeLoginURL(env.baseURI, env.origin);
-  } catch {
-    return false;
-  }
+  if (!hasNativeOrigin(env)) return false;
   if (options.savedEnabled === false) return false;
   if (!status || status.id !== 'opencode') return false;
   return status.enabled === true &&
@@ -383,21 +408,20 @@ export function useMergedLocalStatuses(
 ) {
   const store = nativeLoginStore();
   const loginState = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-  const env = envOrigin();
-  const secure = !!env && trustedSettingsOrigin(env.origin);
+  const sameOrigin = hasNativeOrigin();
   const openCode = statuses?.find(s => s.id === 'opencode');
-  const eligibleToQuery = secure && savedOpenCodeEnabled === true &&
+  const eligibleToQuery = sameOrigin && savedOpenCodeEnabled === true &&
     (!openCode || isTrustedOpenCodeStatus(openCode, { savedEnabled: savedOpenCodeEnabled }));
 
   React.useEffect(() => {
-    if (!secure || savedOpenCodeEnabled === false) {
+    if (!sameOrigin || savedOpenCodeEnabled === false) {
       store.reset();
       return;
     }
     if (eligibleToQuery) {
       void store.ensureStatus();
     }
-  }, [store, secure, savedOpenCodeEnabled, eligibleToQuery]);
+  }, [store, sameOrigin, savedOpenCodeEnabled, eligibleToQuery]);
 
   const agents = React.useMemo(
     () => mergeOpenCodeLoginStatus(statuses, loginState.status, {
@@ -406,5 +430,5 @@ export function useMergedLocalStatuses(
     [statuses, loginState.status, savedOpenCodeEnabled],
   );
 
-  return { agents, loginState, store, secure };
+  return { agents, loginState, store, sameOrigin };
 }

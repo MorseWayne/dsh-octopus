@@ -1,6 +1,6 @@
 import { loginModel, type NativeLoginStatus } from '../../../core/opencode-login.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
-import { OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
+import { isOpenCodeStateDirectoryError, OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
 import { readLoginCatalog, readLoginHistory } from './native-service.ts';
 import type { LoginHistory, LoginResult } from './login-history.ts';
 import { textModel } from './catalog.ts';
@@ -120,8 +120,9 @@ export function createNativeLogin(command: () => string | undefined, invalidate:
       if (scope.integrations.size !== scope.providers.length) throw new Error();
       invalidate();
       return status();
-    } catch {
+    } catch (error) {
       if (active === scope) revoke();
+      if (isOpenCodeStateDirectoryError(error)) throw error;
       throw new Error('OpenCode login unavailable');
     }
   }
@@ -182,7 +183,10 @@ export function createNativeLogin(command: () => string | undefined, invalidate:
         if (!previous) return;
         if (scope.threads.get(run) !== previous) throw new OpenCodeFailure('opencode_session_mismatch');
         try { await readLoginHistory(signal, previous.thread, previous.mode, model, previous.history); }
-        catch { throw new OpenCodeFailure('opencode_session_mismatch'); }
+        catch (error) {
+          if (isOpenCodeStateDirectoryError(error)) throw error;
+          throw new OpenCodeFailure('opencode_session_mismatch');
+        }
         signal.throwIfAborted();
         check();
       };
@@ -208,7 +212,9 @@ export function createNativeLogin(command: () => string | undefined, invalidate:
         invalidate() { if (active === scope) revoke(); },
         async revalidate(signal) {
           check();
-          const current = await read(signal).catch(() => undefined);
+          const current = await read(signal).catch(error => {
+            if (isOpenCodeStateDirectoryError(error)) throw error;
+          });
           signal.throwIfAborted();
           check();
           if (current?.get(model) !== integration) throw new OpenCodeFailure('opencode_auth');

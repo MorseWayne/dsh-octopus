@@ -1529,14 +1529,37 @@ test('provider view is one-shot, handles stale responses, empty results and retr
   await late;
   assert.doesNotMatch(render().html,/google/);
   assert.equal(calls.length,4);
-  globals.document.baseURI='https://other.test/';
-  await click('Allow one read');
-  assert.match(render().html,/owner/);
-  location.protocol='http:';
-  assert.match(render().html,/listen only on loopback/);
-  assert.match(render(true).html,/只监听回环地址/);
-  assert.equal(render().controls.length,0);
+  for (const base of ['https://other.test/', 'https://user:pass@settings.test/', 'file:///settings/']) {
+    globals.document.baseURI=base;
+    await read();
+    assert.match(render().html,/DSH owner.*same origin/);
+    assert.match(render(true).html,/所有者.*同源/);
+    assert.equal(render().controls.length,0);
+  }
   assert.equal(calls.length,4);
+});
+
+test('native directory errors explain the protection requirement, hide private details and clear on retry', async t => {
+  const location = new URL('http://192.168.1.50:3080/');
+  let attempts = 0;
+  const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
+    AbortSignal, location, document: { baseURI: location.href },
+    fetch: async () => ++attempts === 1
+      ? Response.json({ error: 'opencode_state_directory', message: 'EACCES /private/secret' }, {status:409})
+      : Response.json({ partial: false, sources: [] }),
+  });
+  t.after(h.resetHooks);
+  const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false });
+  await render(true).controls[0]!.props.onClick();
+  const error = render(true);
+  assert.match(error.html, /role="alert"[^>]*>无法验证 OpenCode 状态目录.*700/);
+  assert.match(render(false).html, /Cannot verify the OpenCode state directory/);
+  assert.doesNotMatch(error.html, /EACCES|private|opencode_state_directory|服务不可用或未通过校验/);
+  assert.equal(attempts, 1);
+  await error.controls.find(c => c.text === '授权并重试')!.props.onClick();
+  assert.match(render(true).html, /目录暂未就绪/);
+  assert.doesNotMatch(render(true).html, /无法验证 OpenCode 状态目录/);
+  assert.equal(attempts, 2);
 });
 
 test('a failed legacy binding check can recover without reading the native service or account details', async t => {
@@ -1620,7 +1643,7 @@ function escapeTextTask(controls: RecordedControl[], isComposing = false) {
 }
 
 test('manual native text reviews exact input, requires both consents, clears on close and never replays after stop', async t => {
-  const location = new URL('https://settings.test/');
+  const location = new URL('http://192.168.31.130:3080/');
   const model = 'groq/openai/gpt-oss-120b', prompt = '  One request.\n原文  ';
   const offer = 'a'.repeat(48), ticket = 'b'.repeat(48);
   const calls: Array<{action:string; [key:string]:unknown}> = [];
@@ -1959,21 +1982,25 @@ test('opencode-login-client enforces origin checks, sanitizes responses, prevent
   assert.throws(() => publicNativeLoginStatus({ enabled: true, providers: ['google'], models: ['other/a'] }));
   assert.throws(() => publicNativeLoginStatus({ enabled: false, providers: ['google'], models: [] }));
 
-  // Outgoing request validation & insecure origin rejection
+  // Outgoing request validation and same-origin checks
   const signal = new AbortController().signal;
   await assert.rejects(postNativeLogin({ action: 'enable', providers: ['opencode'], acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: true }, signal));
   await assert.rejects(postNativeLogin({ action: 'enable', providers: ['google'], acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: false }, signal));
   await assert.rejects(postNativeLogin({ action: 'enable', providers: ['google'], automaticProvider: 'anthropic', acceptNativeHistory: true, acceptNativeConfig: true, acceptChargesAndRetries: true }, signal));
-  location.origin = 'http://192.168.1.50:8080';
-  await assert.rejects(postNativeLogin({ action: 'status' }, signal), { status: 403 });
+  for (const base of ['https://other.test/', 'https://user:pass@settings.test/', 'http://settings.test/', 'file:///settings/']) {
+    document.baseURI = base;
+    await assert.rejects(postNativeLogin({ action: 'status' }, signal), { status: 403 });
+  }
   assert.equal(calls.length, 0);
-  location.origin = 'https://settings.test';
+  location.origin = 'http://192.168.31.130:3080';
+  document.baseURI = location.origin + '/host/';
 
   // Race protection & clearing stale state on failure
   const store = createNativeLoginStore(postNativeLogin);
   mode = 'pending';
   const staleStatus = store.ensureStatus();
   assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, location.origin + '/host/api/octopus/opencode/native-login');
   mode = 'ok';
   const enabledOk = await store.enable({
     action: 'enable',
@@ -2037,13 +2064,13 @@ test('opencode-login-client enforces origin checks, sanitizes responses, prevent
   assert.equal(
     mergeOpenCodeLoginStatus([baseOpenCode], {
       enabled: true, providers: ['anthropic'], models: ['anthropic/claude-sonnet'],
-    }, { savedEnabled: true, baseURI: 'http://192.168.1.2/', origin: 'http://192.168.1.2' })![0]!.models.length,
+    }, { savedEnabled: true, baseURI: 'http://192.168.1.2/', origin: location.origin })![0]!.models.length,
     2,
   );
 });
 
 test('OpenCodeProviders Orca native-login UI covers OAuth/Key vs env exclusion, defaults, 3 consents, refresh/revoke, and failure clearing', async t => {
-  const location = new URL('https://settings.test/');
+  const location = new URL('http://192.168.31.130:3080/');
   const loginCalls: Array<Record<string, unknown>> = [];
   let nextLoginMode: 'ok' | 'empty' | 'fail' = 'ok';
   const h = await loadStatefulUiBundle(`

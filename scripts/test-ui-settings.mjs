@@ -110,7 +110,8 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
 <script>
-  window.dtrOrigin = ${JSON.stringify(scenario === 'accounts-http' ? 'http://remote.test' : 'https://settings.test')};
+  window.dtrOrigin = ${JSON.stringify(scenario === 'accounts-http' || scenario === 'accounts-native-login'
+    ? 'http://192.168.1.50:3080' : 'https://settings.test')};
   window.dtrBase = window.dtrOrigin + '/';
 </script>
 <script>${inline(client)}</script>
