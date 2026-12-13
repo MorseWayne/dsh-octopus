@@ -139,10 +139,10 @@ test('empty settings → enable → refreshed inventory → select and bind → 
   assert.ok(!choice.disabled);
   assert.equal(choice.group,'OpenCode · opencode');
   picker().onChange!(choice.value);
-  assert.match(render(editor),/Select a compatible account/);
+  assert.match(render(editor),/Select a compatible legacy binding/);
   const selected=JSON.parse(choice.value);
   assert.ok(invalidOpenCodeChange(undefined,{engineering:{primary:selected}},agents[0]));
-  const account=picker(' · '+en.octopusAccount);
+  const account=picker(' · '+en.routeLegacyBinding);
   assert.deepEqual([...account.options.filter(o=>!o.disabled).map(a=>a.value)],[accountId]);
   account.onChange!(accountId);
   render(editor);
@@ -157,7 +157,7 @@ test('empty settings → enable → refreshed inventory → select and bind → 
   editor.dispose();
   const reopened=new RoutingEditor(form);
   assert.match(render(reopened),/opencode\/alpha-pro/);
-  assert.equal(picker(' · '+en.octopusAccount).value,accountId);
+  assert.equal(picker(' · '+en.routeLegacyBinding).value,accountId);
   assert.equal(getConfig().agents.opencode?.autoParticipate,true);
   const routes=reopened.getSnapshot().draft!.scenarioRoutes!;
   assert.deepEqual(routes,{engineering:{primary:endpoint}});
@@ -174,12 +174,51 @@ test('empty settings → enable → refreshed inventory → select and bind → 
   assert.ok(!longOption.disabled);
   picker().onChange!(longOption.value);
   render(reopened);
-  picker(' · '+en.octopusAccount).onChange!(localId);
+  picker(' · '+en.routeLegacyBinding).onChange!(localId);
   assert.equal(await reopened.save(), true);
   const selectedLocal = selectLocalAgentTarget(getConfig(), await inventory(), { ...request,
     scenarioRoutes: snapshot.value!.routing!.scenarioRoutes! });
   assert.deepEqual([selectedLocal.cliModel, selectedLocal.accountId], [local.id, localId]);
   reopened.dispose();
+});
+
+test('a fresh user selects and saves the full keyless ID without an account or an unverified fallback', async () => {
+  const config = settings();
+  const agent = { ...status(), accounts: [], models: [free, paid, unknown, local] };
+  const view = createStatusView(async () => ({ ok: true, fresh: true, agents: [agent] }));
+  await view.load(true);
+  let snapshot: RoutingFormSnapshot = { status: 'ready', writable: true, revision: 1,
+    value: { routing: { ...createDefaultRoutingConfig(), localAgents: config } } };
+  const editor = new RoutingEditor({
+    getSnapshot: () => snapshot, subscribe: () => () => {},
+    async mutate(ops: readonly {value:unknown}[]) {
+      snapshot = { ...snapshot, revision: 2, value: { routing: parseRoutingConfig(ops[0]!.value) } };
+      return true;
+    },
+  });
+  const ui = await createNativeUiLoader()('src/ui/ScenarioRoutes.tsx');
+  const render = () => ui.render(React.createElement(ui.exports.ScenarioRoutes as React.ComponentType<Record<string,unknown>>, {
+    editor, draft: editor.getSnapshot().draft, t: makeT('en'), disabled: false, grants: [], status: view,
+  }));
+  render();
+  const label = 'Development & refactoring · Primary';
+  const picker = ui.controls.find(c => c.props['aria-label'] === label)!.props as unknown as OctopusSelectProps;
+  const choices = picker.options.filter(o => o.value);
+  assert.deepEqual(choices.map(o => o.label), ['OpenCode / ' + free.id]);
+  picker.onChange!(choices[0]!.value);
+  assert.doesNotMatch(render(), /Select a compatible|Legacy binding required/);
+  assert.equal(ui.controls.filter(c => c.props.options && String(c.props['aria-label']).startsWith(label)).length, 1);
+  const routes = editor.getSnapshot().draft!.scenarioRoutes;
+  assert.ok(routes);
+  assert.equal(invalidOpenCodeChange(undefined, routes, agent), false);
+  assert.equal(await editor.save(), true);
+  assert.deepEqual(snapshot.value!.routing!.scenarioRoutes, {
+    engineering: { primary: { channel: 'local', agent: 'opencode', model: free.id } },
+  });
+  const choice = selectLocalAgentTarget(config, [agent], { ...request, scenarioRoutes: routes });
+  assert.equal(choice.model, free.id);
+  assert.equal(choice.accountId, undefined);
+  editor.dispose();
 });
 
 test('manual handoff never preselects an opted-out fallback, even when the source is opted out', () => {
@@ -261,9 +300,9 @@ test('invalid pins cannot become anonymous or borrow another account catalog, in
     for (const dict of [zh,en]) {
       const t=((key:keyof typeof en)=>dict[key]) as Translate;
       const options=localModelOptions([row],t);
-      assert.equal(options.find(o=>o.label.includes(paid.id))!.disabled,true);
-      assert.ok(options.find(o=>o.label.includes(paid.id))!.detail!.includes(dict.routeNoAccount));
-      assert.ok(options.find(o=>o.label.includes(unknown.id))!.detail!.includes(dict.routeUnknownPrice));
+      assert.deepEqual(options.map(o=>JSON.parse(o.value).model), [free.id]);
+      assert.ok(options[0]?.detail?.includes(dict.routeAnonymous));
+      assert.ok(!options.some(o=>o.label.includes(paid.id) || o.label.includes(unknown.id)));
     }
   }
 });

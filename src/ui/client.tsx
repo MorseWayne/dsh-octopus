@@ -1,7 +1,7 @@
 import { ScenarioRoutes } from './ScenarioRoutes.tsx';
 import { effectiveLocalAgentsConfig, localDiscoveryKey } from '../core/local-agents.ts';
 import { localStatusView } from './local-agent-status.ts';
-import { invalidOpenCodeChange } from './route-models.ts';
+import { invalidOpenCodeChange, useZenGrantExpiry } from './route-models.ts';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
 import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
 import type { AgentToolTabId } from './local-agent-tabs.ts';
@@ -285,10 +285,13 @@ export function apply(ctx: Context): void {
     const status = localStatusView(localDiscoveryKey(effectiveLocalAgentsConfig(savedAgents)));
     const discovery = React.useSyncExternalStore(status.subscribe, status.snapshot, status.snapshot);
     const openCode = draft?.localAgents?.agents.opencode;
-    const invalidBinding = invalidOpenCodeChange(savedRouting?.scenarioRoutes, draft?.scenarioRoutes,
-      !discovery.error && !discovery.busy && discovery.fresh !== false && openCode?.enabled &&
-        openCode.command === savedAgents?.agents.opencode?.command
-        ? discovery.agents?.find(s => s.id === 'opencode') : undefined);
+    const ocStatus = openCode?.enabled ? discovery.agents?.find(s => s.id === 'opencode') : undefined;
+    // Invalidate ScenarioRoutes and its parent Save button together.
+    useZenGrantExpiry(ocStatus);
+    const hasInvalidBinding = () => invalidOpenCodeChange(savedRouting?.scenarioRoutes, draft?.scenarioRoutes,
+      !discovery.error && !discovery.busy && discovery.fresh !== false &&
+        openCode?.command === savedAgents?.agents.opencode?.command ? ocStatus : undefined);
+    const invalidBinding = hasInvalidBinding();
     const grantStatus = React.useMemo(
       () => inspectModelGrants(requiredRoutes, grantSnapshot),
       [requiredRoutes, grantSnapshot],
@@ -411,7 +414,8 @@ export function apply(ctx: Context): void {
           <button type="button" disabled={state.saving || (!state.stale && !state.dirty)} onClick={()=>editor.discard()}>{t(state.stale?'reload':'discardChanges')}</button>
           <button className="dtr-primary" type="button" disabled={disabled || !state.dirty || invalidBinding}
             onClick={() => {
-              if (directory.getSnapshot() === directorySnapshot) void editor.save({ ...(catalog && { catalog }), catalogReady });
+              if (directory.getSnapshot() === directorySnapshot && !hasInvalidBinding())
+                void editor.save({ ...(catalog && { catalog }), catalogReady });
             }}>{t(state.saving?'saving':'save')}</button>
         </div>
       </footer>

@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { open, opendir, readlink, stat, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -67,7 +68,7 @@ async function serviceFile(home: string, uid: number, signal: AbortSignal) {
         typeof url === 'string' && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(url));
       const port = Number(url.slice(url.lastIndexOf(':') + 1));
       verify(port <= 65535);
-      return { pid: pid as number, port, password };
+      return { id, pid: pid as number, port, password };
     } finally { await file.close(); }
   } finally { await directory.close(); }
 }
@@ -111,7 +112,7 @@ async function checkPeer(proc: string, uid: number, port: number, socket: Socket
   throw new Error('OpenCode peer unavailable');
 }
 
-// Pin the process directory across all four reads. /proc/<pid>/exe refers to
+// Pin the process directory across catalog reads and any authorized POST. /proc/<pid>/exe refers to
 // the running image, independent of PATH, user settings and a replaced binary.
 export async function lockService(signal: AbortSignal) {
   signal.throwIfAborted();
@@ -119,11 +120,12 @@ export async function lockService(signal: AbortSignal) {
   verify(process.platform === 'linux' && process.arch === 'x64' && uid !== undefined && uid === process.geteuid?.());
   const home = homedir();
   verify(home.startsWith('/') && home !== '/' && !/[\0\r\n]/.test(home));
-  const { pid, port, password } = await serviceFile(home, uid, signal);
+  const { id, pid, port, password } = await serviceFile(home, uid, signal);
   const processDir = await open('/proc/' + pid, pin | constants.O_DIRECTORY);
   const proc = fdPath(processDir);
   try {
-    verify((await processDir.stat()).uid === uid);
+    const processStat = await processDir.stat();
+    verify(processStat.uid === uid);
     const status = await boundedRead(proc + '/status', 65536, signal);
     const ids = /^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)$/m.exec(status);
     verify(ids && ids.slice(1).every(id => id === String(uid)));
@@ -135,6 +137,9 @@ export async function lockService(signal: AbortSignal) {
       await verifyDigest(exe, OPENCODE_ELF_SHA256, signal);
       return {
         home, pid, port,
+        // Compare across independent pins without retaining the service password.
+        instance: createHash('sha256').update(JSON.stringify([uid, home, id, pid, port, password,
+          processStat.dev, processStat.ino, String(image.dev), String(image.ino), String(image.ctimeNs)])).digest('hex'),
         async authorize(socket: Socket) {
           await checkPeer(proc, uid, port, socket, signal);
           const current = await stat(proc + '/exe', { bigint: true });
@@ -145,7 +150,8 @@ export async function lockService(signal: AbortSignal) {
           return 'Basic ' + Buffer.from('opencode:' + password).toString('base64');
         },
         checkOutput(json: string) {
-          verify(!json.includes(password) && !json.includes(Buffer.from('opencode:' + password).toString('base64')));
+          verify(!json.includes(password) && !json.includes(Buffer.from('opencode:' + password).toString('base64')) &&
+            !json.includes(Buffer.from(password).toString('base64').replace(/=+$/, '')));
         },
         close: () => processDir.close(),
       };

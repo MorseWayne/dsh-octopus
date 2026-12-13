@@ -5,20 +5,21 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import type { LocalAgentStatus } from '../src/core/local-agents.ts';
 import { manageAccounts } from '../src/ui/account-client.ts';
 
 const accountId = 'oc-' + 'a'.repeat(32);
 const row = { accountId, label: 'Studio', enabled: true, explicitOnly: true as const, busy: true };
 const model = 'opencode/premium';
-const candidate = { id: model, label: model, efforts: [], openCode: { origin: 'zen', anonymous: false, price: 'paid' } };
-const status = { id: 'opencode', enabled: true, available: true, command: '/fixture/opencode', version: '2.5.1', probedAt: Date.now(),
+const candidate = { id: model, label: model, efforts: [], openCode: { origin: 'zen', anonymous: false, price: 'paid' } as const };
+const status: LocalAgentStatus = { id: 'opencode', enabled: true, available: true, command: '/fixture/opencode', version: '2.5.1', probedAt: Date.now(),
   label: 'OpenCode', accounts: [{ ...row, models: ['opencode/big-pickle'], modelsComplete: true }], models: [
     { id: 'opencode/big-pickle', label: 'Keyless', efforts: [] }, candidate,
     { ...candidate, id: 'opencode/other', openCode: { ...candidate.openCode, origin: 'local' } },
     { ...candidate, id: 'opencode/unknown', openCode: { ...candidate.openCode, price: 'unknown' } },
   ] };
 const origin = 'https://settings.test';
-const list = { accounts: [row], limit: 16, canSubmitApiKey: true };
+const list = { accounts: [row], limit: 16, canGrantPaid: true };
 const access = { list, savedEnabled: true, live: true, status, expiresAt: Date.now() + 60_000 };
 const grant = { action: 'grantPaid' as const, accountId, model, confirmCharges: true as const };
 const revoke = { action: 'revokePaid' as const, accountId, model };
@@ -46,7 +47,7 @@ test('payment actions require a fresh trusted Zen choice, sanitize responses and
     return Response.json({ ...list, accounts: [{ ...row, apiKey: secret, paidModels:
       body.action === 'grantPaid' ? [{ model, expiresAt, keyHash: secret }] : [] }] });
   });
-  for (const patch of [{ live: false }, { expiresAt: 1 }, { savedEnabled: false }, { list: { ...list, canSubmitApiKey: false } }])
+  for (const patch of [{ live: false }, { expiresAt: 1 }, { savedEnabled: false }, { list: { ...list, canGrantPaid: false } }])
     await assert.rejects(manageAccounts('opencode', grant, signal, { ...access, ...patch }));
   for (const id of ['opencode/other', 'opencode/unknown', 'opencode/big-pickle', 'opencode/absent'])
     await assert.rejects(manageAccounts('opencode', { ...grant, model: id }, signal, access));

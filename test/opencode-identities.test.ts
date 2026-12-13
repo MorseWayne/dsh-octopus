@@ -12,6 +12,7 @@ import { bindOpenCodeCli, pinOpenCodeCli, snapshotOpenCodeCli } from '../src/ada
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
 import { zenConfig } from '../src/adapter/engines/opencode/zen.ts';
 import { parseModelCatalog, parseModelMetadata } from '../src/adapter/engines/opencode/catalog.ts';
+import { seedLegacyBinding } from './fixtures/opencode-legacy.ts';
 import { catalogRow, freeCatalog, zero } from './fixtures/opencode-catalog.ts';
 import { openCodeExplicitTarget, openCodeModelAvailable, paidZenCandidates } from '../src/core/opencode.ts';
 import { OPENCODE_PAID_DURATION_MS, OPENCODE_PAID_MODEL_LIMIT } from '../src/core/local-agent-accounts.ts';
@@ -70,7 +71,9 @@ async function fixture(t: TestContext) {
       declared: { loadSession: true, resume: false, image: false, httpMcp: false, fork: false }, mcpReady: false, resumedVia: undefined };
   });
   const adapter = createOpenCodeAdapter(dir, anonymous, manager.turns);
-  return { dir, command, reads, records, store, host, probe, manager, manage, create, request, anonymous, adapter };
+  const seed = (label = '测试 1', key = marker, state?: 'adding') =>
+    seedLegacyBinding(records, command, host.trustedCliSha256, { label, key, ...(state && { state }) });
+  return { seed, dir, command, reads, records, store, host, probe, manager, manage, create, request, anonymous, adapter };
 }
 
 test('OpenCode management accepts only a trusted user, bounded inputs and its own record grammar', linux, async t => {
@@ -88,11 +91,18 @@ test('OpenCode management accepts only a trusted user, bounded inputs and its ow
     await assert.rejects(manage({ ...add, ...patch }), /Invalid/);
   await assert.rejects(manage({ action: 'remove', accountId: 'other/provider' }), /Invalid/);
   assert.deepEqual(reads, []);
+  const current = t.mock.method(host, 'currentProbe');
+  for (const body of [add, { action: 'previewLocal', authorize: true },
+    { action: 'bindLocal', label: 'Studio', token: 'a'.repeat(48), acceptCharges: true }])
+    await assert.rejects(manage(body), /Invalid/);
+  assert.equal('previewLocal' in manager, false);
+  assert.equal(current.mock.callCount(), 0);
+  assert.deepEqual(reads, []);
   probe.version = '2.5.2';
-  await assert.rejects(manage(add), /operation failed/);
+  await assert.rejects(manage(add), /Invalid/);
   probe.version = '2.5.1';
   probe.available = false;
-  await assert.rejects(manage(add), /operation failed/);
+  await assert.rejects(manage(add), /Invalid/);
   assert.equal(records.size, 0);
   records.set(index, { kind: 'grant', payload: { version: 1, accounts: [{ accountId: 'other/key', apiKey: marker }] } });
   assert.deepEqual(await manager.routingAccounts(), []);
@@ -100,9 +110,10 @@ test('OpenCode management accepts only a trusted user, bounded inputs and its ow
   assert.ok(reads.every(key => key === index));
 });
 
-test('OpenCode account metadata, restart, duplicate rollback and failed removal never expose or revive keys', linux, async t => {
-  const { manager, manage, create, store, records, reads } = await fixture(t);
-  const rows = await manage(add);
+test('OpenCode account metadata, restart, rejected re-enrollment and failed removal never expose or revive keys', linux, async t => {
+  const { seed, manager, manage, create, store, records, reads } = await fixture(t);
+  await seed();
+  const rows = await manage({ action: 'list' });
   const { accountId } = rows[0]!;
   assert.match(accountId, /^oc-[a-f0-9]{32}$/);
   assert.deepEqual(rows, [{ accountId, label: add.label, enabled: true, explicitOnly: true }]);
@@ -112,6 +123,8 @@ test('OpenCode account metadata, restart, duplicate rollback and failed removal 
   const key = index + '-' + accountId;
   assert.deepEqual(records.get(key), { kind: 'api-key', key: marker });
   await assert.rejects(manage(add));
+  await assert.rejects(manage({ action: 'rename', accountId, label: 'x'.repeat(49) }), /Invalid/);
+  await assert.rejects(manage({ action: 'rename', accountId, label: 'key ' + marker }), /operation failed/);
   assert.equal(records.size, 2);
   await manage({ action: 'setEnabled', accountId, enabled: false });
   assert.deepEqual(await manager.routingAccounts(), []);
@@ -124,21 +137,13 @@ test('OpenCode account metadata, restart, duplicate rollback and failed removal 
   fail.mock.restore();
   assert.deepEqual(await manage(remove), []);
   assert.equal(records.has(key), false);
-  assert.notEqual((await manage(add))[0]!.accountId, accountId);
+  await assert.rejects(manage(add), /Invalid/);
+  assert.deepEqual(await create().routingAccounts(), []);
 });
 
-test('interrupted provisioning remains visible only for removal when the store cannot roll back', linux, async t => {
-  const { store, records, manage, create } = await fixture(t);
-  const modify = store.modifyRecord.bind(store);
-  const broken = t.mock.method(store, 'modifyRecord', async (...args: Parameters<typeof modify>) => {
-    const result = await modify(...args);
-    if (args[0] !== index) throw new Error(marker);
-    return result;
-  });
-  const failedCleanup = t.mock.method(store, 'deleteRecord', async () => { throw new Error(marker); });
-  await assert.rejects(manage(add), /^Error: OpenCode account operation failed$/);
-  broken.mock.restore();
-  failedCleanup.mock.restore();
+test('interrupted legacy provisioning remains visible only for removal', linux, async t => {
+  const { seed, records, create } = await fixture(t);
+  await seed('Interrupted', marker, 'adding');
   const restart = create();
   const rows = await restart.manage(user, { action: 'list' });
   const { accountId, enabled } = rows[0]!;
@@ -149,9 +154,9 @@ test('interrupted provisioning remains visible only for removal when the store c
   assert.equal(records.size, 1);
 });
 
-test('credential service withdrawal and the account limit block additions and execution without changing anonymous turns', linux, async t => {
-  const { store, host, manager, manage, records, adapter, request } = await fixture(t);
-  for (let i = 0; i < 16; i++) await manage({ ...add, label: 'name-' + i });
+test('credential service withdrawal and an oversized legacy index fail closed without changing anonymous turns', linux, async t => {
+  const { seed, store, host, manager, manage, records, adapter, request } = await fixture(t);
+  for (let i = 0; i < 16; i++) await seed('name-' + i);
   await assert.rejects(manage({ ...add, label: 'excess' }));
   assert.equal(records.size, 17);
   const list = await manager.routingAccounts();
@@ -160,18 +165,21 @@ test('credential service withdrawal and the account limit block additions and ex
   const live = createOpenCodeIdentities({ get: () => mounted ? store : undefined }, host)!;
   mounted = false;
   assert.deepEqual(await live.routingAccounts(), []);
-  await assert.rejects(live.manage(user, add));
+  await assert.rejects(live.manage(user, { action: 'list' }), /operation failed/);
   await assert.rejects(live.turns.run(list[0]!.accountId, {
     command: request.command, signal: request.signal, prompt: request.prompt, model,
   }));
+  await seed('excess');
+  await assert.rejects(manage({ action: 'list' }), /operation failed/);
+  assert.deepEqual(await manager.routingAccounts(), []);
   assert.equal((await adapter.executeTurn(request)).response, 'anonymous');
 });
 
 test('anonymous probes and legacy resumes stay keyless, named sessions cannot switch owner, workspace or account', linux, async t => {
-  const { adapter, dir, manage, request, reads, anonymous, create, records } = await fixture(t);
+  const { seed, adapter, dir, manage, request, reads, anonymous, create, records } = await fixture(t);
   const first = await createOpenCodeAdapter(dir, anonymous).executeTurn(request);
-  const { accountId } = (await manage(add))[0]!;
-  const second = (await manage({ ...add, label: 'Other', apiKey: other }))[1]!.accountId;
+  const accountId = await seed();
+  const second = await seed('Other', other);
   reads.length = 0;
   const status = await adapter.probe({ enabled: true, command: request.command });
   assert.equal(status.accounts, undefined);
@@ -209,9 +217,9 @@ test('anonymous probes and legacy resumes stay keyless, named sessions cannot sw
 });
 
 test('static Zen discovery reads no keys and each account can select only its own confirmed free models', linux, async t => {
-  const { dir, manage, manager, probe, anonymous, request, reads } = await fixture(t);
-  const first = (await manage(add))[0]!.accountId;
-  const second = (await manage({ ...add, label: 'Other', apiKey: other }))[1]!.accountId;
+  const { seed, dir, manager, probe, anonymous, request, reads } = await fixture(t);
+  const first = await seed();
+  const second = await seed('Other', other);
   const zenOnly = 'opencode/zen-only';
   const shared = 'opencode/shared-free';
   const paid = 'opencode/paid-free';
@@ -266,8 +274,8 @@ test('static Zen discovery reads no keys and each account can select only its ow
 });
 
 test('verified CLI snapshot survives in-place writes, fresh launches reject a new inode, digest or alias before key access', linux, async t => {
-  const { dir, command, request, manage, adapter, reads, probe, manager } = await fixture(t);
-  const { accountId } = (await manage(add))[0]!;
+  const { seed, dir, command, request, manage, adapter, reads, probe, manager } = await fixture(t);
+  const accountId = await seed();
   const binding = await bindOpenCodeCli(command, digest(executable));
   const snapshot = await snapshotOpenCodeCli(command, digest(executable), binding, dir, request.signal);
   try {
@@ -305,8 +313,8 @@ test('the original non-delegated FD 3 still refers to the removed file, without 
 });
 
 test('secret-bearing errors, stderr, invalid frames and split echoes cannot enter results or events', linux, async t => {
-  const { adapter, request, manage } = await fixture(t);
-  const { accountId } = (await manage(add))[0]!;
+  const { seed, adapter, request } = await fixture(t);
+  const accountId = await seed();
   const events: unknown[] = [];
   for (const [prompt, code] of Object.entries({ error: 'opencode_upstream', stderr: 'opencode_disconnected',
     malformed: 'opencode_protocol', leak: 'opencode_protocol', limited: 'opencode_rate_limit' }))
@@ -320,8 +328,8 @@ test('secret-bearing errors, stderr, invalid frames and split echoes cannot ente
 });
 
 test('disabling an account revokes a live prompt without retrying another identity', linux, async t => {
-  const { adapter, request, manage, anonymous } = await fixture(t);
-  const { accountId } = (await manage(add))[0]!;
+  const { seed, adapter, request, manage, anonymous } = await fixture(t);
+  const accountId = await seed();
   const ready = Promise.withResolvers<void>();
   const running = adapter.executeTurn({ ...request, accountId, prompt: 'hang', onEvent: e => {
     if (e.kind === 'message') ready.resolve();
@@ -373,8 +381,8 @@ test('named database promotion checkpoints WAL and rejects a marker split across
 
 async function billingFixture(t: TestContext) {
   const f = await fixture(t);
-  const accountId = (await f.manage(add))[0]!.accountId;
-  const second = (await f.manage({ ...add, label: 'Other', apiKey: other }))[1]!.accountId;
+  const accountId = await f.seed();
+  const second = await f.seed('Other', other);
   const paid = 'opencode/premium-0';
   const observed = f.probe.models;
   const keylessCatalog = freeCatalog('big-pickle');
@@ -500,7 +508,7 @@ test('revocation cancels only the exact model on the active Zen account without 
 
 test('named free text requires a live effort match before opening a key and cannot inherit public sharing', linux, async t => {
   const f = await fixture(t);
-  const [{ accountId }] = await f.manage(add);
+  const accountId = await f.seed();
   const id = 'opencode/third';
   const observed = [{ id, label: id, efforts: [] }];
   const row = { ...catalogRow('third'), variants: [{ id: 'high' }], capabilities: { tools: true } };

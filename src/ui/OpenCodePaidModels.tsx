@@ -44,11 +44,11 @@ export function OpenCodePaidModels({ row, status, expiresAt, zh, busy, disabled,
         {text('撤销', 'Revoke')}
       </button>
     </div>)}
-    {grants.length > 0 && <span>{text('撤销会中止该账号使用此模型的任务，已发送的请求仍可能计费。',
-      'Revoking stops active tasks for this account and model. Requests already sent may incur charges.')}</span>}
+    {grants.length > 0 && <span>{text('撤销会中止该旧绑定使用此模型的任务，已发送的请求仍可能计费。',
+      'Revoking stops active tasks for this binding and model. Requests already sent may incur charges.')}</span>}
     {atLimit ? <span>{text('已达授权上限，请先撤销一项。', 'Authorization limit reached. Revoke a model first.')}</span>
-      : !candidates.length ? <span>{text('暂无可授权的模型。请通过 HTTPS 或本机回环地址打开，启用账号并刷新检测。',
-        'No models available to authorize. Use HTTPS or localhost, enable this account and refresh detection.')}</span>
+      : !candidates.length ? <span>{text('暂无可授权的模型。请通过 HTTPS 或本机回环地址打开，启用旧绑定并刷新检测。',
+        'No models available to authorize. Use HTTPS or localhost, enable this binding and refresh detection.')}</span>
         : <>
           <div className="dtr-field">{text('选择一个付费模型', 'Choose a paid model')}
             <OctopusSelect value={model} disabled={busy || disabled} searchable
@@ -59,8 +59,8 @@ export function OpenCodePaidModels({ row, status, expiresAt, zh, busy, disabled,
               options={candidates.map(id => ({ value: id, label: id }))}
               onChange={value => { setModel(value); setConfirmed(false); }} />
           </div>
-          <span>{text('仅限明确指定此账号和模型的只读任务或绑定场景。24 小时内可多次调用，不设金额上限。',
-            'Only read-only tasks or scenarios that specify this account and model qualify. Repeated calls are allowed for 24 hours without a spending cap.')}</span>
+          <span>{text('仅限明确指定此旧绑定和模型的只读任务或绑定场景。24 小时内可多次调用，不设金额上限。',
+            'Only read-only tasks or scenarios that specify this binding and model qualify. Repeated calls are allowed for 24 hours without a spending cap.')}</span>
           {model && <label style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
             <input type="checkbox" checked={confirmed} disabled={busy || disabled}
               onChange={e => setConfirmed(e.currentTarget.checked)} />

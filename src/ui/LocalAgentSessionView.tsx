@@ -66,7 +66,7 @@ import {
 } from './local-agent-runs-client.ts';
 import { availableModelEfforts, openCodeAnonymous } from '../core/local-agents.ts';
 import { displayAccount, namedOptions } from './account-options.ts';
-import { openCodeModelDetail, suggestedHandoffTarget } from './route-models.ts';
+import { openCodeAccess, openCodeModelDetail, suggestedHandoffTarget, useZenGrantExpiry } from './route-models.ts';
 import { fetchLocalAgentStatuses } from './local-agent-status.ts';
 import { useRunDraft } from './run-drafts.ts';
 import { sharedLocalAgentUnread } from './local-agent-unread.ts';
@@ -2239,8 +2239,10 @@ export function LocalAgentSessionInner({
     }
   };
 
+  const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
   const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
   const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
+  useZenGrantExpiry(openCode ? currentAgentStatus : handoffOpen ? handoffOpenCode : undefined);
   const handoffKeys = handoffOpenCode && handoffModel ? namedOptions(handoffOpenCode, t('language') === 'zh', handoffModel) : [];
   const requiresKey = !!handoffOpenCode?.models.some(m => m.id === handoffModel && !openCodeAnonymous(m));
   const invalidKey = handoffAccount ? !handoffKeys.some(k => k.value === handoffAccount) : requiresKey;
@@ -2305,7 +2307,6 @@ export function LocalAgentSessionInner({
     : undefined;
   const hasUserItemInTranscript = transcript.some(item => item.kind === 'user');
   const hasMessageInTranscript = transcript.some(item => item.kind === 'message');
-  const currentAgentStatus = run.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
   const currentAgentModels = currentAgentStatus?.models.filter(m => !openCode ||
     ((!isPaidZenModel(m) || (!live && m.id === run.model && m.id === run.cliModel)) &&
       availableModelEfforts(currentAgentStatus, m, run.accountId))) ?? [];
@@ -2314,8 +2315,7 @@ export function LocalAgentSessionInner({
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
   const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode ||
-    availableModelEfforts(handoffOpenCode, m) || namedOptions(handoffOpenCode, false, m.id).length) ?? [];
+  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || openCodeAccess(handoffOpenCode, m)) ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];
@@ -2398,7 +2398,7 @@ export function LocalAgentSessionInner({
             <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray oct-session-meta">
               <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? (reviewOnlyWorktree ? t('wtReviewOnlyLabel') : t('localAgentsWorktreeTag')) : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
               {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
-              {run.accountId && <p>{t('octopusAccount')}: {displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))}</p>}
+              {run.accountId && <p>{t(openCode ? 'routeLegacyBinding' : 'octopusAccount')}: {displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
               {run.routeSummary && <p>{executionLabel(run.routeSummary, t)}</p>}
               {run.background && <p>{t('localAgentsBackgroundTag')}</p>}
@@ -2478,11 +2478,11 @@ export function LocalAgentSessionInner({
             />
 
             {(handoffKeys.length > 0 || invalidKey) && <OctopusSelect
-              variant="inline" size="sm" aria-label={t('octopusAccount')} aria-invalid={invalidKey}
+              variant="inline" size="sm" aria-label={t('routeLegacyBinding')} aria-invalid={invalidKey}
               value={handoffAccount} onChange={setHandoffAccount} disabled={handoffBusy}
-              missingLabel={t('routeStaleAccount')}
+              missingLabel={t('routeStaleBinding')}
               options={[
-                {value:'', disabled:requiresKey, label:requiresKey ? t(handoffKeys.length ? 'routeNeedsAccount' : 'routeNoAccount') : t('octopusAuto')},
+                {value:'', disabled:requiresKey, label:requiresKey ? t(handoffKeys.length ? 'routeNeedsAccount' : 'routeNoAccount') : t('routeKeylessDefault')},
                 ...handoffKeys,
               ]}/>}
             {handoffModel && handoffEfforts.length > 0 && (

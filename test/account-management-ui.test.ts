@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deriveExecutorDiagnostics } from '../src/core/executor-diagnostics.ts';
 import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
-import { AccountRequestError, accountURL, canUseOpenCodeKeys, codexLoginHint, deviceRequest, manageAccounts, trustedKeyOrigin } from '../src/ui/account-client.ts';
+import { AccountRequestError, accountURL, canGrantZenBilling, codexLoginHint, deviceRequest, manageAccounts, trustedSettingsOrigin } from '../src/ui/account-client.ts';
 import { affectedRules, codexReadyChannel, displayAccount, namedOptions } from '../src/ui/account-options.ts';
 import { createStatusView } from '../src/ui/local-agent-status.ts';
 
@@ -14,7 +14,7 @@ const status: LocalAgentStatus = {
   command: '/fixture/opencode', models: [{ id: model, label: 'Big Pickle', efforts: [] }], probedAt: 123,
   accounts: [{ accountId, label: 'Studio', explicitOnly: true }],
 };
-const list = { accounts: [], limit: 16, canSubmitApiKey: true };
+const list = { accounts: [], limit: 16, canGrantPaid: true };
 const access = { status, live: true, savedEnabled: true, list, expiresAt: undefined };
 
 test('Codex readiness distinguishes local and managed sign-ins, including an exhausted local identity', () => {
@@ -66,26 +66,26 @@ test('only allowlisted Codex start conflicts carry a localized action, never a s
   for (code of [secret, 'constructor', 'account_isolation_busy ']) await blocked(deviceRequest({ action: 'start' }));
 });
 
-test('account endpoints require a same-origin base, OpenCode collection also needs a trusted origin and a live saved probe', () => {
+test('account endpoints require a same-origin base, Zen billing approval also needs a trusted origin and a live saved probe', () => {
   assert.equal(accountURL('codex', origin + '/host/', origin).href, origin + '/host/api/octopus/accounts/codex');
   for (const url of ['https://settings.test.evil/', 'file:///test/', 'https://user@settings.test', 'http://settings.test'])
     assert.throws(() => accountURL('opencode', url, origin));
   for (const url of [origin, 'http://[::1]:9080', 'http://127.0.0.1', 'http://localhost:9100'])
-    assert.equal(canUseOpenCodeKeys(access, url), true);
+    assert.equal(canGrantZenBilling(access, url), true);
   for (const url of ['null', 'http://host.test', 'http://localhost.attacker.test', 'http://127.0.0.1.invalid',
     'http://[::]', 'http://0.0.0.0', 'http://10.0.0.1', 'https://user@settings.test', 'file:///tmp'])
-    assert.equal(trustedKeyOrigin(url), false);
+    assert.equal(trustedSettingsOrigin(url), false);
   for (const patch of [{ savedEnabled: false }, { live: false }, { expiresAt: 1 }, { status: undefined },
-    { list: undefined }, { list: { ...list, canSubmitApiKey: false } }]) {
-    assert.equal(canUseOpenCodeKeys({ ...access, ...patch }, origin), false);
+    { list: undefined }, { list: { ...list, canGrantPaid: false } }]) {
+    assert.equal(canGrantZenBilling({ ...access, ...patch }, origin), false);
   }
   for (const patch of [{ id: 'codex' }, { command: '' }, { enabled: false }, { available: false },
     { version: '2.5.2' }, { models: [] }, { models: [{ id: 'other', label: 'Other', efforts: [] }] }]) {
-    assert.equal(canUseOpenCodeKeys({ ...access, status: { ...status, ...patch } }, origin), false);
+    assert.equal(canGrantZenBilling({ ...access, status: { ...status, ...patch } }, origin), false);
   }
 });
 
-test('OpenCode only submits the newly entered key once to the exact POST endpoint and drops private response fields', async t => {
+test('OpenCode rejects obsolete requests before fetch and drops private maintenance response fields', async t => {
   const previous = ['document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   t.after(() => {
     for (const [name, descriptor] of previous) {
@@ -107,30 +107,25 @@ test('OpenCode only submits the newly entered key once to the exact POST endpoin
     assert.equal(init.redirect, 'error');
     assert.equal(init.cache, 'no-store');
     const body = JSON.parse(String(init.body));
-    if (body.action === 'add') assert.equal(body.apiKey, secret);
-    else assert.ok(!('apiKey' in body));
+    assert.ok(!('apiKey' in body));
     calls.push(body.action);
     if (body.action === 'remove') return Response.json({ error: secret }, { status: 409 });
     return Response.json({ ...list, accounts: [{ accountId, label: 'Work', enabled: true, busy: false, apiKey: secret }], apiKey: secret });
   });
-  await assert.rejects(manageAccounts('opencode', add, signal));
-  await assert.rejects(manageAccounts('codex', add, signal, access));
-  await assert.rejects(manageAccounts('opencode', add, signal, { ...access, live: false }));
-  await assert.rejects(manageAccounts('opencode', add, signal, { ...access, list: { ...list, canSubmitApiKey: false } }));
-  page.origin = 'http://remote.test';
-  page.baseURI = page.origin;
-  await assert.rejects(manageAccounts('opencode', add, signal, access));
-  page.origin = origin;
-  await assert.rejects(manageAccounts('opencode', add, signal, access));
+  for (const obsolete of [add, { action: 'previewLocal', authorize: true },
+    { action: 'bindLocal', label: 'Work', token: 'a'.repeat(48), acceptCharges: true },
+    { action: 'list', apiKey: secret }, { action: 'rename', accountId, label: 'Work', token: secret }]) {
+    for (const agent of ['codex', 'opencode'] as const)
+      await assert.rejects(manageAccounts(agent, obsolete as never, signal, access), { status: 400 });
+  }
   assert.equal(mock.mock.callCount(), 0);
-  page.baseURI = origin + '/host/';
-  const result = await manageAccounts('opencode', add, signal, access);
+  const result = await manageAccounts('opencode', { action: 'list' }, signal);
   assert.ok(!JSON.stringify(result).includes(secret));
   await manageAccounts('opencode', { action: 'rename', accountId, label: 'Other' }, signal);
   await manageAccounts('opencode', { action: 'setEnabled', accountId, enabled: false }, signal);
   await assert.rejects(manageAccounts('opencode', { action: 'remove', accountId }, signal),
     (e: Error) => !e.message.includes(secret));
-  assert.deepEqual(calls, ['add', 'rename', 'setEnabled', 'remove']);
+  assert.deepEqual(calls, ['list', 'rename', 'setEnabled', 'remove']);
 });
 
 test('explicit-only keys can be named without asserting login, implicit IDs and incompatible models cannot', () => {

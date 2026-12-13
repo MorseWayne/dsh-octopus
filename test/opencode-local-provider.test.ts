@@ -14,9 +14,10 @@ import { createOpenCodeIdentities } from '../src/adapter/engines/opencode/identi
 import { localProviderConfig } from '../src/adapter/engines/opencode/local-provider.ts';
 import { compatiblePackage, localBindingKey } from '../src/adapter/engines/opencode/local-source.ts';
 import { openCodeInventory } from '../src/adapter/engines/opencode/catalog.ts';
+import { legacyOrigin, seedLegacyBinding } from './fixtures/opencode-legacy.ts';
 import { freeCatalog } from './fixtures/opencode-catalog.ts';
 import { exchange } from '../src/adapter/engines/opencode/acp.ts';
-import { previewLocalProviders, manageAccounts } from '../src/ui/account-client.ts';
+import { manageAccounts } from '../src/ui/account-client.ts';
 
 const key = 'synthetic-key-0123456789';
 const baseURL = 'https://model.example/compatible-mode/v1';
@@ -62,9 +63,10 @@ async function fixture(t: TestContext) {
   const create = () => createOpenCodeIdentities({ get: () => store }, host)!;
   const manager = create();
   const change = t.mock.fn();
-  const scan = t.mock.fn((action: unknown) => manager.previewLocal(owner, action));
+  const grant = legacyOrigin(source, JSON.stringify(config));
+  const seed = () => seedLegacyBinding(records, command, host.trustedCliSha256, { label: 'Studio', key, origin: grant });
   const listener = { protocol: 'http:', host: '127.0.0.1', port: 8080 };
-  const route = openCodeAccountRoute({ previewLocal: scan, manage: a => manager.manage(owner, a), busy: manager.busy, changed: change }, () => listener);
+  const route = openCodeAccountRoute({ manage: a => manager.manage(owner, a), busy: manager.busy, changed: change }, () => listener);
   const origin = 'http://127.0.0.1:8080';
   const post = async (action: unknown, expected = 200, from = origin) => {
     const reply = await route.fetch(new Request(origin + route.path, {
@@ -76,7 +78,7 @@ async function fixture(t: TestContext) {
     assert.doesNotMatch(text, /apiKey|sourceHash|binding"|keyHash|synthetic-key|do-not-execute|file:never|synthetic-home/);
     return JSON.parse(text);
   };
-  return { dir, path, put, auth, command, manager, owner, probe, route, post, records, create, scan, change, listener };
+  return { dir, path, put, auth, command, manager, owner, probe, route, post, records, create, grant, seed, change, listener, store };
 }
 
 test('list, discovery and revocation never open local files, even for a saved identity', linux, async t => {
@@ -89,14 +91,20 @@ test('list, discovery and revocation never open local files, even for a saved id
   });
   syncBuiltinESMExports();
   try {
-    await f.post({ action: 'list' });
-    await f.manager.routingAccounts(f.command);
+    const spies = [t.mock.method(f.store, 'readRecord'), t.mock.method(f.store, 'modifyRecord'), t.mock.method(f.store, 'deleteRecord')];
+    for (const action of [preview, bind('a'.repeat(48)), { action: 'add', label: 'Zen', apiKey: key }]) {
+      assert.deepEqual(await f.post(action, 400), { error: 'invalid_request' });
+      await assert.rejects(f.manager.manage(f.owner, action), /Invalid/);
+    }
+    for (const spy of spies) {
+      assert.equal(spy.mock.callCount(), 0);
+      spy.mock.restore();
+    }
+    assert.equal(watch.mock.callCount(), 0);
+    assert.equal(f.change.mock.callCount(), 0);
+    assert.equal(f.records.size, 0);
     assert.deepEqual(reads, []);
-    const result = await f.post(preview);
-    assert.equal(reads.length, 2);
-    assert.ok(reads.at(-1)!.endsWith('/opencode.json'));
-    const { accounts: [{ accountId }] } = await f.post(bind(result.providers[0].token));
-    reads.length = 0;
+    const accountId = await f.seed();
     await f.create().routingAccounts(f.command);
     await f.post({ action: 'list' });
     await f.post({ action: 'setEnabled', accountId, enabled: false });
@@ -105,40 +113,25 @@ test('list, discovery and revocation never open local files, even for a saved id
   } finally { watch.mock.restore(); syncBuiltinESMExports(); }
 });
 
-test('only a secure owner POST previews fixed sources, with single-use consent for an unchanged binding', linux, async t => {
+test('retired requests cannot extend an existing static grant or disclose its source', linux, async t => {
   const f = await fixture(t);
-  const { route, post, scan, change, manager, listener } = f;
+  const { route, post, change, manager, listener } = f;
   assert.equal(route.auth, 'required');
-  await assert.rejects(manager.previewLocal({}, preview));
-  await assert.rejects(manager.previewLocal(f.owner, { ...preview, path: f.path }));
-  await post({ action: 'list' });
-  assert.deepEqual(await manager.routingAccounts(), []);
+  assert.equal('previewLocal' in manager, false);
+  await f.seed();
+  const before = structuredClone(f.records);
   await post(preview, 403, 'https://untrusted.example');
   listener.host = '0.0.0.0';
-  await post(preview, 403);
+  await post(preview, 400);
   listener.host = '127.0.0.1';
-  for (const action of [{ action: 'previewLocal' }, { ...preview, authorize: false }, { ...preview, path: f.path },
+  for (const action of [preview, { ...preview, authorize: false }, { ...preview, path: f.path },
     { ...preview, home: f.dir }, { ...preview, apiKey: key }, { ...preview, baseURL }]) await post(action, 400);
-  assert.equal(scan.mock.callCount(), 0);
-  const { providers: [{ token, ...details }], issues } = await post(preview);
-  assert.deepEqual(details, source);
-  assert.deepEqual(issues, ['ignored']);
-  assert.equal(change.mock.callCount(), 0);
-  assert.equal(f.records.size, 0);
-  for (const patch of [{ acceptCharges: false }, { acceptCharges: undefined }, { provider: 'studio' },
+  for (const patch of [{}, { acceptCharges: false }, { acceptCharges: undefined }, { provider: 'studio' },
     { apiKey: key }, { baseURL }, { models: source.models }, { accountId: 'oc-other' }])
-    await post({ ...bind(token), ...patch }, 400);
-  listener.host = '0.0.0.0';
-  await post(bind(token), 403);
-  listener.host = '127.0.0.1';
-  await post(bind('0'.repeat(48)), 409);
-  await f.put({ ...config, changed: true });
-  await post(bind(token), 409);
-  await f.put(config);
-  await post(bind(token), 409);
-  const next = (await post(preview)).providers[0].token;
-  const { accounts: [account] } = await post(bind(next));
-  await post(bind(next), 409);
+    await post({ ...bind('a'.repeat(48)), ...patch }, 400);
+  assert.deepEqual(f.records, before);
+  assert.equal(change.mock.callCount(), 0);
+  const { accounts: [account] } = await post({ action: 'list' });
   assert.equal(f.records.size, 1);
   assert.ok(!JSON.stringify([...f.records]).includes(key));
   const { accountId } = account;
@@ -157,71 +150,63 @@ test('only a secure owner POST previews fixed sources, with single-use consent f
   assert.deepEqual((await post({ action: 'remove', accountId })).accounts, []);
 });
 
-test('preview expires and rejects changed CLI bytes, source links, oversized files, private data and incompatible shapes', linux, async t => {
-  const { post, put, path, auth, command, records } = await fixture(t);
-  const token = (await post(preview)).providers[0].token;
-  const now = Date.now();
-  const clock = t.mock.method(Date, 'now', () => now + 300001);
-  await post(bind(token), 409);
-  clock.mock.restore();
-  const other = (await post(preview)).providers[0].token;
-  await writeFile(command, 'unapproved binary');
-  await post(bind(other), 409);
-  assert.equal(records.size, 0);
-  const rejected = async (reason: string) => {
-    const response = await post(preview);
-    assert.deepEqual(response.providers, []);
-    assert.ok(response.issues.includes(reason), JSON.stringify(response.issues));
+test('exact legacy source validation rejects links, oversized files, public data and incompatible shapes', linux, async t => {
+  const { put, path, auth, grant } = await fixture(t);
+  // Reproduce even a matching historical digest for invalid data so that
+  // the schema and filesystem checks must reject it independently.
+  const rejected = async (body?: unknown) => {
+    if (body) await put(body);
+    await assert.rejects(localBindingKey(body ? legacyOrigin(source, JSON.stringify(body)) : grant),
+      /^Error: OpenCode local source unavailable or changed$/);
   };
   await chmod(path, 0o644);
-  await rejected('unsafe');
+  await rejected();
   await chmod(path, 0o600);
   await link(path, auth);
-  await rejected('unsafe');
+  await rejected();
   await unlink(path);
   await symlink(auth, path);
-  await rejected('unsafe');
+  await rejected();
   await unlink(path);
-  await rejected('config');
+  await rejected();
   await writeFile(path, '{' + key, { mode: 0o600 });
-  await rejected('format');
+  await rejected();
   await writeFile(path, 'x'.repeat(524289));
-  await rejected('unsafe');
+  await rejected();
   for (const baseURL of ['http://model.example', 'https://localhost', 'https://127.0.0.1', 'https://2130706433',
     'https://[::1]', 'https://a.internal', 'https://user@host.example', 'https://model.example:444',
     'https://model.example/v1?key=x', 'https://model.example/a/../v1', 'https://model.example/{env:PATH}',
     'https://model.example/%2F', 'https://model.example/v1#info']) {
-    await put({ providers: { studio: { ...provider, settings: { baseURL, apiKey: key } } } });
-    await rejected('target');
+    await rejected({ providers: { studio: { ...provider, settings: { baseURL, apiKey: key } } } });
   }
-  for (const [patch, reason] of [
-    [{ package: 'user-script' }, 'package'], [{ settings: { baseURL, headers: {}, apiKey: key } }, 'format'],
-    [{ settings: { baseURL, apiKey: '{env:MY_KEY}' } }, 'credential'], [{ models: { [key]: {} } }, 'credential'],
-    [{ models: { alias: { modelID: 'other' } } }, 'models'], [{ models: { alpha: { package: 'script' } } }, 'models'],
-    [{ models: { 'other/../path': {} } }, 'models'], [{ models: {} }, 'models'], [{ plugin: 'script' }, 'format'],
-  ] as const) {
-    await put({ providers: { studio: { ...provider, ...patch } } });
-    await rejected(reason);
-  }
-  await put({ providers: { opencode: provider } });
-  await rejected('format');
-  await put({ providers: { studio: { ...provider, models: { 'org/beta:free': {} } } } });
-  assert.deepEqual((await post(preview)).providers[0].models, ['studio/org/beta:free']);
-  await put({ ...config, disabled_providers: ['studio'] });
-  await rejected('disabled');
-  await put({ providers: { other: { ...provider, package: 'other' }, studio: {
-    ...provider, settings: { baseURL, apiKey: 'other-synthetic-bearer' }, models: { [key]: {} },
-  } } });
-  await rejected('credential');
-  await put({ provider: { studio: { npm: '@ai-sdk/openai-compatible', options: { baseURL }, models: provider.models } } });
-  await writeFile(auth, JSON.stringify({ studio: { type: 'oauth', access: key, refresh: key } }));
-  await rejected('credential');
-  await writeFile(auth, JSON.stringify({ studio: { type: 'api', key } }));
-  assert.equal((await post(preview)).providers[0].source, 'login');
+  for (const patch of [
+    { package: 'user-script' }, { settings: { baseURL, headers: {}, apiKey: key } },
+    { settings: { baseURL, apiKey: '{env:MY_KEY}' } }, { models: { [key]: {} } },
+    { models: { alias: { modelID: 'other' } } }, { models: { alpha: { package: 'script' } } },
+    { models: { 'other/../path': {} } }, { models: {} }, { plugin: 'script' },
+  ]) await rejected({ providers: { studio: { ...provider, ...patch } } });
+  await rejected({ providers: { opencode: provider } });
+  await rejected({ ...config, disabled_providers: ['studio'] });
+  const nested = { providers: { studio: { ...provider, models: { 'org/beta:free': {} } } } };
+  await put(nested);
+  assert.equal(await localBindingKey(legacyOrigin({ ...source, models: ['studio/org/beta:free'] }, JSON.stringify(nested))), key);
+  const legacy = { provider: { studio: { npm: '@ai-sdk/openai-compatible', options: { baseURL }, models: provider.models } } };
+  await put(legacy);
+  const login = { ...source, source: 'login' as const };
+  const oauth = JSON.stringify({ studio: { type: 'oauth', access: key, refresh: key } });
+  await writeFile(auth, oauth, { mode: 0o600 });
+  await assert.rejects(localBindingKey(legacyOrigin(login, JSON.stringify(legacy), oauth)));
+  const saved = JSON.stringify({ studio: { type: 'api', key } });
+  await writeFile(auth, saved);
+  const existing = legacyOrigin(login, JSON.stringify(legacy), saved);
+  assert.equal(await localBindingKey(existing), key);
+  await chmod(auth, 0o644);
+  await assert.rejects(localBindingKey(existing));
 });
 
-test('UI sends no local key or paths, drops unexpected fields and rejects stale detection', linux, async t => {
-  const { post, probe } = await fixture(t);
+test('UI sends no local key or paths and drops unexpected fields from legacy bindings', linux, async t => {
+  const { post, seed } = await fixture(t);
+  await seed();
   const page = { baseURI: 'http://127.0.0.1:8080/', origin: 'http://127.0.0.1:8080' };
   const previous = ['document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   Object.assign(globalThis, { document: page, location: page });
@@ -231,28 +216,22 @@ test('UI sends no local key or paths, drops unexpected fields and rejects stale 
     }
   });
   const signal = AbortSignal.timeout(5000);
-  const access = { list: { accounts: [], limit: 16, canSubmitApiKey: true }, status: probe, savedEnabled: true, live: true, expiresAt: undefined };
   const mock = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     assert.equal(url.href, page.baseURI + 'api/octopus/accounts/opencode');
     assert.equal(init.redirect, 'error');
     assert.equal(init.credentials, 'same-origin');
     assert.doesNotMatch(String(init.body), /baseURL|path|apiKey|synthetic-key|model\.example/);
     const result = await post(JSON.parse(String(init.body)));
-    if (result.providers) {
-      result.providers[0].apiKey = key;
-      result.issues.push(key);
-    } else result.accounts[0].local.apiKey = key;
+    result.accounts[0].local.apiKey = key;
     return Response.json({ ...result, raw: key });
   });
-  await assert.rejects(previewLocalProviders(signal, { ...access, live: false }));
+  for (const action of [preview, bind('a'.repeat(48))])
+    await assert.rejects(manageAccounts('opencode', action as never, signal), { status: 400 });
   assert.equal(mock.mock.callCount(), 0);
-  const shown = await previewLocalProviders(signal, access);
-  const action = bind(shown.providers[0]!.token);
-  await assert.rejects(manageAccounts('opencode', action, signal, { ...access, expiresAt: 1 }));
-  const list = await manageAccounts('opencode', action, signal, access);
+  const list = await manageAccounts('opencode', { action: 'list' }, signal);
   assert.deepEqual(list.accounts[0]?.local, source);
-  assert.ok(!JSON.stringify([shown, list]).includes(key));
-  assert.equal(mock.mock.callCount(), 2);
+  assert.ok(!JSON.stringify(list).includes(key));
+  assert.equal(mock.mock.callCount(), 1);
 });
 
 test('isolated config and model union only include the authorized IDs, with no user options or inherited keys', () => {

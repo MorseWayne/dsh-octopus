@@ -206,7 +206,11 @@ export function openCodeInventory({ models: observed, keylessCatalog, zenCatalog
   }
   const selectable = new Set<string>();
   const paidZen = new Set<string>();
-  const ids = new Set([...keyless.keys(), ...(zenCatalog?.keys() ?? [])]);
+  const bound = rows.filter(a => !a.local && zenCatalog?.size && a.enabled && (!('origin' in a) || a.origin === 'zen'));
+  // The synthetic Zen catalog still vetoes conflicting prices on public IDs.
+  // Only an enabled legacy Zen binding needs additional IDs for billing consent.
+  const ids = new Set(keyless.keys());
+  if (bound.length && zenCatalog) for (const id of zenCatalog.keys()) ids.add(id);
   const models: LocalAgentModelEntry[] = [...ids].filter(isOpenCodeModelId).map(id => {
     // Pre-inventory probes can only retain the reviewed text pair. Never
     // derive named account access from an anonymous observation.
@@ -218,7 +222,7 @@ export function openCodeInventory({ models: observed, keylessCatalog, zenCatalog
     const price = keylessPrice && zenPrice && keylessPrice !== zenPrice ? 'unknown' : keylessPrice ?? zenPrice ?? 'unknown';
     const anonymous = keyless.has(id) && keylessPrice === 'free' && price === 'free';
     if (zenPrice === 'free' && price === 'free') selectable.add(id);
-    const paid = zenPrice === 'paid' && price === 'paid';
+    const paid = bound.length > 0 && zenPrice === 'paid' && price === 'paid';
     if (paid) paidZen.add(id);
     const capabilities = anonymous ? keylessMeta?.capabilities : zenMeta?.capabilities;
     const efforts = price !== 'free' ? [] : anonymous
@@ -228,14 +232,13 @@ export function openCodeInventory({ models: observed, keylessCatalog, zenCatalog
     return { ...textModel(id, anonymous && !!keyless.get(id)), efforts, imageInput,
       openCode: { anonymous, price, ...(paid && { origin: 'zen' as const }),
         ...(capabilities && { declared: capabilities }),
-        ...(anonymous && zenMeta?.capabilities && { zenDeclared: zenMeta.capabilities }),
+        ...(bound.length > 0 && anonymous && zenMeta?.capabilities && { zenDeclared: zenMeta.capabilities }),
         ...(anonymous && keylessMeta?.nativeChat === true && capabilities?.tools === true && { nativeChat: true }),
       } } satisfies OpenCodeModel;
   });
   // Local eligibility only. The static catalog cannot prove remote authentication,
   // entitlement, quota or consent to incur a charge.
   const byId = new Map(models.map(m => [m.id, m]));
-  const bound = rows.filter(a => !a.local && zenCatalog?.size && a.enabled && (!('origin' in a) || a.origin === 'zen'));
   const accounts: AgentAccountStatus[] = bound.map(({ accountId, label, models: restriction, paidModels }) => {
     const permitted = (id: string) => !restriction || restriction.includes(id);
     const grants = paidModels?.filter(g => liveZenGrant(g) && paidZen.has(g.model) && permitted(g.model)) ?? [];

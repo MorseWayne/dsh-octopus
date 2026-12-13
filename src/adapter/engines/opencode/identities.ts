@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { LocalAgentStatus } from '../../../core/local-agents.ts';
 import { OPENCODE_ACCOUNT_LIMIT as maxAccounts, OPENCODE_LABEL_LIMIT, OPENCODE_PAID_DURATION_MS,
@@ -10,13 +10,12 @@ import { checkSelection } from './catalog.ts';
 import { bindOpenCodeCli, openCodeCliFingerprint } from './pinned-cli.ts';
 import { sandboxSession, type SandboxSession } from './sandbox.ts';
 import { validZenKey } from './zen.ts';
-import { localBindingKey, localPreviews, localScope } from './local-source.ts';
+import { localBindingKey, localScope } from './local-source.ts';
 
 type Grant = { kind: 'grant'; payload: unknown };
-type ApiKey = { kind: 'api-key'; key: string };
 interface Records {
   readRecord(key: string): Promise<unknown>;
-  modifyRecord(key: string, mutate: (current: unknown) => Promise<Grant | ApiKey>): Promise<unknown>;
+  modifyRecord(key: string, mutate: (current: unknown) => Promise<Grant>): Promise<unknown>;
   deleteRecord(key: string): Promise<void>;
 }
 
@@ -30,15 +29,12 @@ const paidModels = z.array(z.strictObject({ model: modelId, expiresAt: z.number(
   .max(OPENCODE_PAID_MODEL_LIMIT).refine(rows => new Set(rows.map(row => row.model)).size === rows.length);
 export const openCodeAccountAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list') }),
-  z.strictObject({ action: z.literal('add'), label, apiKey }),
-  z.strictObject({ action: z.literal('bindLocal'), label, token: z.string().regex(/^[a-f0-9]{48}$/), acceptCharges: z.literal(true) }),
   z.strictObject({ action: z.literal('rename'), accountId: id, label }),
   z.strictObject({ action: z.literal('setEnabled'), accountId: id, enabled: z.boolean() }),
   z.strictObject({ action: z.literal('remove'), accountId: id }),
   z.strictObject({ action: z.literal('grantPaid'), accountId: id, model: modelId, confirmCharges: z.literal(true) }),
   z.strictObject({ action: z.literal('revokePaid'), accountId: id, model: modelId }),
 ]);
-export const previewLocalAction = z.strictObject({ action: z.literal('previewLocal'), authorize: z.literal(true) });
 const entry = z.strictObject({
   accountId: id, label, binding: hash, keyHash: hash, state: z.enum(['adding', 'enabled', 'disabled', 'removing']),
   origin: z.strictObject({ local: localScope, sourceHash: hash, acceptCharges: z.literal(true) }).optional(),
@@ -72,7 +68,7 @@ export interface OpenCodeIdentityHost<Caller> {
   trustedCliSha256: string;
 }
 
-// Only an internally minted ID or an entry read from this strict index can address a key.
+// Only entries from the strict legacy index can address a key.
 const address = (account: Pick<Entry, 'accountId'>) => 'octopus/opencode-zen-' + account.accountId;
 const keyHash = (accountId: string, key: string) => createHash('sha256').update(accountId + '\0' + key).digest('hex');
 const unavailable = () => new Error('OpenCode account unavailable or executable changed');
@@ -84,7 +80,7 @@ function accounts(record: unknown): Entry[] {
 }
 // Labels are also shown to tools. Detect a pasted key using only the index,
 // without reading a secret to rename a row. Both label and row count are bounded.
-function checkLabel(rows: Entry[], name: string, self?: Entry) {
+function checkLabel(rows: Entry[], name: string, self: Entry) {
   const minimum = 16;
   for (const row of rows) {
     if (row !== self && row.label === name) throw unavailable();
@@ -119,7 +115,6 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
   if (!hash.safeParse(digest).success) return undefined;
   try { records(); } catch { return undefined; }
   const active = new Map<string, Map<AbortController, string>>();
-  const previews = localPreviews();
   const read = async () => accounts(await records().readRecord(indexKey));
   const change = (store: Records, edit: (rows: Entry[]) => Entry[]) => store.modifyRecord(indexKey, async current => ({
     kind: 'grant', payload: { version: 1, accounts: edit(accounts(current)) },
@@ -137,56 +132,6 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
       if (!eligible(probe, model, legacy ? undefined : accountId, effort)) throw unavailable();
     }
     return probe.command;
-  }
-
-  async function bindLocal(action: Extract<OpenCodeAccountAction, { action: 'bindLocal' }>) {
-    const path = command();
-    const binding = await bindOpenCodeCli(path, digest);
-    const { key, ...origin } = await previews.take(action.token, binding);
-    if (command() !== path || action.label.includes(key)) throw unavailable();
-    const accountId = 'oc-' + randomBytes(16).toString('hex');
-    // One atomic grant, no second copy of the user's API key.
-    await change(records(), rows => {
-      if (rows.length >= maxAccounts || rows.some(a => a.accountId === accountId || a.label.includes(key))) throw unavailable();
-      checkLabel(rows, action.label);
-      return [...rows, { accountId, label: action.label, state: 'enabled', binding, keyHash: keyHash(accountId, key),
-        origin: { ...origin, acceptCharges: action.acceptCharges } }];
-    });
-  }
-
-  async function add(action: Extract<OpenCodeAccountAction, { action: 'add' }>) {
-    if (action.label.includes(action.apiKey)) throw unavailable();
-    const path = command();
-    const binding = await bindOpenCodeCli(path, digest);
-    if (path !== command()) throw unavailable();
-    const accountId = 'oc-' + randomBytes(16).toString('hex');
-    const row: Entry = { accountId, label: action.label, state: 'adding', binding, keyHash: keyHash(accountId, action.apiKey) };
-    const store = records();
-    // Reserve before storing the key. A crash between records leaves an
-    // identifiable, removable entry which cannot be used or re-enabled.
-    await change(store, rows => {
-      if (rows.length >= maxAccounts || rows.some(a => a.accountId === accountId)) throw unavailable();
-      checkLabel(rows, row.label);
-      return [...rows, row];
-    });
-    let writing = false;
-    try {
-      await store.modifyRecord(address(row), async current => {
-        if (current !== undefined) throw unavailable();
-        writing = true;
-        return { kind: 'api-key', key: action.apiKey };
-      });
-      await change(store, rows => {
-        const reserved = rows.find(a => a.accountId === accountId);
-        if (reserved?.state !== 'adding') throw unavailable();
-        reserved.state = 'enabled';
-        return rows;
-      });
-    } catch (error) {
-      if (writing) await store.deleteRecord(address(row));
-      await change(store, rows => rows.filter(a => a.accountId !== accountId));
-      throw error;
-    }
   }
 
   async function update(action: Extract<OpenCodeAccountAction, { accountId: string }>) {
@@ -334,20 +279,13 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
   };
   return {
     turns,
-    async previewLocal(caller: Caller, body: unknown) {
-      if (host.isUser(caller) !== true || !previewLocalAction.safeParse(body).success) throw unavailable();
-      const path = command();
-      const binding = await openCodeCliFingerprint(path, digest);
-      if (command() !== path) throw unavailable();
-      return previews.preview(binding);
-    },
     busy(accountId: string) { return active.has(accountId); },
     async routingAccounts(probedCommand?: string) {
       try {
         const rows = (await read()).filter(a => a.state === 'enabled');
         if (!rows.length) return [];
         // The adapter has just probed this CLI. Its new status is not cached until
-        // the probe finishes. Enrollment and execution still check the live binding.
+        // the probe finishes. Billing and execution still check the live binding.
         const binding = await openCodeCliFingerprint(probedCommand ?? command(), digest);
         return project(rows.filter(a => a.binding === binding));
       } catch { return []; }
@@ -358,9 +296,7 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
       if (!parsed.success) throw new Error('Invalid OpenCode account request');
       try {
         const action = parsed.data;
-        if (action.action === 'add') await add(action);
-        else if (action.action === 'bindLocal') await bindLocal(action);
-        else if (action.action !== 'list') await update(action);
+        if (action.action !== 'list') await update(action);
         return project(await read());
       } catch { throw new Error('OpenCode account operation failed'); }
     },

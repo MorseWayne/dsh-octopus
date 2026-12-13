@@ -6,6 +6,7 @@ import { Duplex, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { verifyDigest, OPENCODE_ELF_SHA256 } from '../src/adapter/engines/opencode/pinned-cli.ts';
 import { projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
+import { nativeSendMs } from '../src/core/opencode-native-text.ts';
 import { publicSnapshot, OPENCODE_PROVIDERS_PATH } from '../src/core/opencode-providers.ts';
 
 const home = '/fixture';
@@ -48,7 +49,7 @@ function fixture() {
     exe: 'verified', current: image, procOwner: uid, tcp, peer: 'socket:[777]', verified: 0,
     initialTcp: [] as string[],
     sent: [] as string[], connects: 0, closeCount: 0, paths: [] as string[], failAt: -1,
-    bodies: [...payloads] as unknown[], status: 200, type: 'application/json', extraHeader: '', hang: false,
+    bodies: [...payloads] as unknown[], status: 200, type: 'application/json', extraHeader: '', hang: false, hangAt: -1, postStatus: 200,
   };
   let next = 50;
   const handles = new Map<number, string>();
@@ -98,10 +99,10 @@ function fixture() {
           assert.equal(state.verified, index + 1);
           state.sent.push(String(chunk));
           callback();
-          if (state.hang) return;
+          if (state.hang || index === state.hangAt) return;
           const body = JSON.stringify(state.bodies[index]);
           queueMicrotask(() => {
-            socket.push('HTTP/1.1 ' + state.status + ' fixture\r\nContent-Type: ' + state.type +
+            socket.push('HTTP/1.1 ' + (String(chunk).startsWith('POST ') ? state.postStatus : state.status) + ' fixture\r\nContent-Type: ' + state.type +
               '\r\nConnection: close\r\n' + state.extraHeader + '\r\n' + body);
             socket.push(null);
           });
@@ -131,7 +132,9 @@ const { openCodeProviderRoute } = await import('../src/adapter/dsh/opencode-acco
 hooks.deregister();
 Reflect.deleteProperty(globalThis, slot);
 const linux = { skip: process.platform !== 'linux' || process.arch !== 'x64' };
-const route = () => openCodeProviderRoute(() => listener, lifetime);
+const saved = Object.freeze({ enabled:true });
+const enabled = () => saved;
+const route = () => openCodeProviderRoute(() => listener, lifetime, undefined, enabled);
 const nativeTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, linux, async t => {
   const old = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = home + '/.local/state';
@@ -156,7 +159,7 @@ nativeTest('explicit owner read verifies every peer before Basic auth and projec
   const text = await response.text();
   assert.doesNotMatch(text, /fixture|private|settings|token|credential|password|paths|hostname|XXX|label|apiKey/);
   const result = JSON.parse(text);
-  assert.deepEqual(result, { partial: false, sources: ['google', 'google-ai-plan'].map((id, i) => ({
+  assert.deepEqual(result, { partial: false, textEnabled: true, sources: ['google', 'google-ai-plan'].map((id, i) => ({
     integration: id, oauth: i ? 0 : 1, keys: i ? 0 : 2, env: i ? 0 : 1, providers: [id],
     models: [{ ref: id + '/org/gemini:fast', text: true, image: true, tools: true, reasoning: true, enabled: true }],
   })) });
@@ -227,7 +230,7 @@ nativeTest('cancelling a stalled read drops its socket, releases the process pin
   assert.equal(state.closeCount, 1);
   mock = fixture();
   mock.state.bodies = [info, scope([]), scope([]), scope([])];
-  assert.deepEqual(await (await handler.fetch(post())).json(), { partial: false, sources: [] });
+  assert.deepEqual(await (await handler.fetch(post())).json(), { partial: false, textEnabled: true, sources: [] });
 });
 
 nativeTest('one deadline covers all four responses and does not silently reconnect on timeout', async t => {
@@ -262,7 +265,7 @@ test('providers use an independent strict action and actual listener, never call
   assert.equal(reads, 0);
   const tls = openCodeProviderRoute(() => ({ host: '192.0.2.1', port: 443, protocol: 'https:' }), lifetime, read);
   const response = await tls.fetch(post(action, undefined, { host: 'settings.test', origin: 'https://settings.test' }));
-  assert.deepEqual(await response.json(), { partial: false, sources: [] });
+  assert.deepEqual(await response.json(), { partial: false, textEnabled: false, sources: [] });
   assert.equal(reads, 1);
 });
 
@@ -315,4 +318,356 @@ test('projection only joins explicit integration IDs, rejects ambiguity and drop
   assert.deepEqual(publicSnapshot(tainted), snapshot);
   tainted.sources[0].models[0].ref = 'other/model';
   assert.throws(() => publicSnapshot(tainted));
+});
+
+// Independent synthetic projection of the four 2.5.1 offline witnesses.
+const witnesses = [
+  { id:'google', name:'Google', pkg:'@opencode/ai/providers/google/interactions',
+    root:'https://generativelanguage.googleapis.com/v1beta', model:'gemini-4-neon', compatibility:{supportsSystemUpdates:true} },
+  { id:'deepseek', name:'DeepSeek', pkg:'@opencode/ai/providers/deepseek', root:'https://api.deepseek.com',
+    model:'deepseek-v4-pro', compatibility:{reasoningField:'reasoning_content',maxTokensField:'max_tokens'} },
+  { id:'groq', name:'Groq', pkg:'@opencode/ai/providers/groq', root:'https://api.groq.com/openai/v1', model:'openai/gpt-oss-120b' },
+  { id:'mistral', name:'Mistral', pkg:'@opencode/ai/providers/mistral', root:'https://api.mistral.ai/v1', model:'zai-glm-5-4' },
+];
+const prompt = '  Summarize the following text.\n只处理这段文字。  ';
+const connection = { type:'credential', method:'key', id:privateData, label:'fixture-private-label' };
+function catalog({id, name, pkg, root, model, compatibility}: typeof witnesses[number]) {
+  const integration = { id, name, methods:[{type:'key', ...(id === 'google' && { label:'Gemini API key' })},
+    {type:'env',names:[id.toUpperCase() + '_API_KEY']}], connections:[connection] };
+  const provider = { id, integrationID:id, name, activation:'auto', package:pkg, settings:{baseURL:root} };
+  const chat = { id:model, modelID:model, providerID:id, name:model, enabled:true, type:'chat', status:'active',
+    package:pkg, settings:{baseURL:root}, family:'text', cost:[], limit:{context:128000}, time:{},
+    capabilities:{input:['text','image'],output:['text'],tools:true}, variants:[{id:'fast',settings:{reasoningEffort:'low'}}],
+    ...(compatibility && { compatibility }) };
+  return { ref:id+'/'+model, integration, provider, chat, responses:[info, scope([integration]), scope([provider]), scope([chat])] };
+}
+const {ref,integration,provider,chat,responses:google} = catalog(witnesses[0]!);
+const success = { data:{ text:'Offline answer 一次' } };
+const outbound = () => mock.state.sent.filter(s => s.startsWith('POST '));
+
+async function prepareTask(handler = route(), text = prompt, witness = witnesses[0]!) {
+  const { ref, responses } = catalog(witness);
+  mock.state.bodies = [...responses, ...responses, success];
+  const snapshot = await (await handler.fetch(post())).json();
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-test|generativelanguage|settings|password|ticket|accountId/);
+  assert.equal(snapshot.textEnabled, true);
+  const offer = snapshot.sources[0].models[0].textOffer;
+  assert.match(offer, /^[a-f0-9]{48}$/);
+  const review = {action:'prepareText', model:ref, offer, prompt:text, review:true};
+  const reply = await handler.fetch(post(review));
+  assert.equal(reply.status, 200);
+  const {ticket, model, expiresAt} = await reply.json();
+  assert.equal(model, ref);
+  assert.match(ticket, /^[a-f0-9]{48}$/);
+  assert.notEqual(ticket, offer);
+  assert.ok(expiresAt > Date.now() && expiresAt <= Date.now() + 60_000);
+  assert.equal(mock.state.connects, 4);
+  const send = { action:'sendText', ticket, model:ref, prompt:text, confirmSend:true, allowRetries:true, acceptMultipleCharges:true };
+  return { handler, review, send };
+}
+
+nativeTest('a separate owner confirmation sends the exact text once through the reverified native service', async () => {
+  const { handler, send, review } = await prepareTask();
+  const { state, handles } = mock;
+  // Selection of the current API key belongs to OpenCode.
+  state.bodies[5] = scope([{...integration, connections:[{...connection, id:'other-key'}]}]);
+  const [first, second] = await Promise.all([handler.fetch(post(send)), handler.fetch(post(send))]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 409);
+  assert.deepEqual(await first.json(), { text:success.data.text });
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  assert.equal((await handler.fetch(post(send))).status, 409);
+  assert.equal((await handler.fetch(post(review))).status, 409);
+  assert.equal(state.verified, 9);
+  assert.equal(handles.size, 0);
+  assert.equal(outbound().length, 1);
+  const [header, body] = outbound()[0]!.split('\r\n\r\n');
+  assert.match(header!, /^POST \/api\/experimental\/generate\/text HTTP\/1.1/);
+  assert.match(header!, /Content-Type: application\/json/i);
+  assert.doesNotMatch(header!, /cookie|proxy|directory|workspace|model|key/i);
+  assert.deepEqual(JSON.parse(body!), {model:{providerID:'google',id:chat.id},prompt});
+  assert.ok(!state.sent.slice(0,8).some(s => /Summarize|ticket|private-test/.test(s)));
+  assert.ok(!state.paths.some(p => /auth\.json|opencode\.json|\.db/.test(p)));
+});
+
+nativeTest('no generation without a matching owner, fresh view, exact review and all three confirmations', async t => {
+  const { handler, review, send } = await prepareTask();
+  for (const key of ['confirmSend','allowRetries','acceptMultipleCharges']) {
+    for (const value of [false, undefined, 1, 'true'])
+      assert.equal((await handler.fetch(post({...send,[key]:value}))).status, 400);
+  }
+  for (const extra of [{accountId:'a'}, {url:origin}, {headers:{}}, {tools:[]}, {location:{}}, {variant:'x'},
+    {prompt:' '}, {prompt:'a'.repeat(4001)}, {prompt:'x\0'}, {prompt:'sk-test-privatekey'}, {prompt:{text:prompt}},
+    {model:'custom/gemini-2.5-flash'}, {model:'google-ai-plan/gemini-2.5-flash'}]) {
+    for (const body of [review, send]) assert.equal((await handler.fetch(post({...body,...extra}))).status, 400);
+  }
+  assert.equal((await handler.fetch(post({...review,review:false}))).status, 400);
+  assert.equal((await handler.fetch(post({...review,model:'google/gemini-other'}))).status, 409);
+  assert.equal((await handler.fetch(post({...send,ticket:review.offer}))).status, 409);
+  assert.equal((await route().fetch(post(send))).status, 409);
+  assert.equal((await handler.fetch(post(send,undefined,{origin:'http://localhost:3080',host:'localhost:3080'}))).status, 409);
+  assert.equal((await handler.fetch(post(send,undefined,{'sec-fetch-site':'cross-site'}))).status, 403);
+  const now = Date.now();
+  t.mock.method(Date,'now',()=>now+60_001);
+  assert.equal((await handler.fetch(post(send))).status, 409);
+  assert.equal(mock.state.connects, 4);
+  assert.deepEqual(outbound(), []);
+});
+
+nativeTest('edited prompts or models consume the ticket and cannot be repaired into a replay', async () => {
+  for (const patch of [{ prompt:prompt.trim() }, {model:'google/gemini-2.5-pro'}]) {
+    mock = fixture();
+    const {handler, send} = await prepareTask();
+    assert.equal((await handler.fetch(post({...send,...patch}))).status, 409);
+    assert.equal((await handler.fetch(post(send))).status, 409);
+    assert.equal(mock.state.connects, 4);
+  }
+});
+
+nativeTest('a new review supersedes the previous ticket and expiry is checked again at the final socket', async t => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => mock.state.connects === 9 ? now + 60_000 : now);
+  const {handler,review,send} = await prepareTask();
+  const next = await (await handler.fetch(post(review))).json();
+  assert.notEqual(next.ticket, send.ticket);
+  assert.equal((await handler.fetch(post(send))).status, 409);
+  assert.equal(mock.state.connects, 4);
+  assert.equal((await handler.fetch(post({...send, ticket:next.ticket}))).status, 409);
+  assert.equal(mock.state.verified, 9);
+  assert.equal(outbound().length, 0);
+});
+
+nativeTest('a fresh catalog invalidates both the previous review and its offer', async () => {
+  const {handler,review,send} = await prepareTask();
+  const result = await (await handler.fetch(post())).json();
+  assert.notEqual(result.sources[0].models[0].textOffer, review.offer);
+  assert.equal((await handler.fetch(post(review))).status, 409);
+  assert.equal((await handler.fetch(post(send))).status, 409);
+  assert.equal(mock.state.connects, 8);
+  assert.equal(outbound().length, 0);
+});
+
+nativeTest('custom, missing, disabled, needs_auth, OAuth, environment, plugin and override rows never authorize sending', async () => {
+  const mutations: [number, unknown][] = [
+    [1,scope([])], [1,scope([{...integration, connections:[]}])],
+    [1,scope([{...integration, methods:[{type:'external'}]}])], [1,scope([{...integration,status:{needs_auth:true}}])],
+    [1,scope([integration,integration])], [2,scope([provider,provider])], [3,scope([chat,chat])],
+    ...[[{...connection,method:'oauth'}], [{type:'env'}], [connection,{type:'env'}], [connection,connection],
+      [{...connection,type:'external'}], [{...connection,method:'unknown'}],
+      [{...connection,id:''}], [{...connection,status:'needs_auth'}], [{...connection,plugin:'extra'}]].map(connections =>
+      [1,scope([{...integration,connections}])] as [number,unknown]),
+    ...[{activation:'enabled'}, {activation:undefined}, {package:'@opencode/ai/providers/google'},
+      {integrationID:undefined}, {integrationID:'other'}, {enabled:false}, {status:'needs_auth'}, {source:'custom'},
+      {plugin:'extra'}, {settings:{headers:{}}}, {settings:{baseURL:'https://other.example'}}].map(patch =>
+      [2,scope([{...provider,...patch}])] as [number,unknown]),
+    ...[{status:undefined}, {status:'needs_auth'}, {status:'inactive'}, {enabled:false}, {modelID:'alias'},
+      {compatibility:{supportsSystemUpdates:true, headers:{}}}, {package:'@opencode/ai/providers/google'}, {type:'embedding'}, {package:'@opencode/ai/providers/openai-compatible'},
+      {settings:{}}, {settings:{baseURL:'https://other.example'}}, {settings:{...chat.settings,apiKey:privateData}},
+      {settings:{...chat.settings,headers:{}}}, {variants:[{id:'fast',settings:{headers:{}}}]}, {capabilities:{input:['image']}},
+      {capabilities:{input:['text'],output:['text','image']}}, {request:{}}].map(patch =>
+      [3,scope([{...chat,...patch}])] as [number,unknown]),
+  ];
+  for (const [index, body] of mutations) {
+    mock = fixture();
+    mock.state.bodies = [...google];
+    mock.state.bodies[index] = body;
+    const listing = await route().fetch(post());
+    assert.doesNotMatch(await listing.text(), /textOffer|private-test/);
+    mock = fixture();
+    const {handler,send} = await prepareTask();
+    mock.state.bodies[4 + index] = body;
+    assert.equal((await handler.fetch(post(send))).status, 409);
+    assert.equal(outbound().length, 0);
+    assert.equal(mock.handles.size, 0);
+  }
+});
+
+nativeTest('service replacement, project scope, lost listener trust or an unverified POST socket blocks the prompt', async () => {
+  for (const reason of ['instance','password','peer','scope','listener','echo']) {
+    mock = fixture();
+    let checks = 0;
+    const handler = openCodeProviderRoute(() => reason === 'listener' && ++checks > 3 ? undefined : listener, lifetime, undefined, enabled);
+    const {send} = await prepareTask(handler, reason === 'echo' ? secret : prompt);
+    if (reason === 'instance') mock.state.file.id = 'different';
+    if (reason === 'password') mock.state.file.password = 'Y'.repeat(43);
+    if (reason === 'peer') mock.state.failAt = 9;
+    if (reason === 'scope') mock.state.bodies[7] = {location:{directory:'/project'}, data:[chat]};
+    assert.equal((await handler.fetch(post(send))).status, 409, reason);
+    assert.equal(outbound().length, 0);
+    assert.equal(mock.handles.size, 0);
+  }
+});
+
+nativeTest('ambiguous results never return provider errors, sensitive echoes or retry a POST', async () => {
+  for (const body of [{error:privateData}, {data:{text:'safe', apiKey:privateData}}, {data:{text:['array']}},
+    ...[secret, Buffer.from('opencode:' + secret).toString('base64'), 'AIza'+'x'.repeat(35), 'Bearer fake-long-token',
+      'sk-' + 'B'.repeat(32), 'gsk_' + 'A'.repeat(48), 'hello 7aM3d2KwGVE2z5w7C8e4M1pHh6ekfAH6',
+      'credentialID: hidden', 'id ' + privateData, 'label ' + connection.label, 'f'.repeat(48), '{"settings":{"baseURL":"hidden"}}',
+      '{"refresh_token":"hidden"}', '{"key":"private"}', 'a'.repeat(32769), ''].map(text=>({data:{text}})), 307, 401, 429, 503]) {
+    mock = fixture();
+    const {handler,send} = await prepareTask();
+    if (typeof body === 'number') mock.state.postStatus = body;
+    else mock.state.bodies[8] = body;
+    const reply = await handler.fetch(post(send));
+    assert.equal(reply.status, 502);
+    assert.deepEqual(await reply.json(), {error:'outcome_unknown'});
+    assert.equal((await handler.fetch(post(send))).status, 409);
+    assert.equal(outbound().length, 1);
+    assert.equal(mock.handles.size, 0);
+  }
+});
+
+nativeTest('cancellation, unload and timeouts close the outstanding POST without replay', async t => {
+  for (const reason of ['cancel','unload','deadline']) {
+    mock = fixture();
+    const controller = new AbortController();
+    const {handler,send} = await prepareTask(openCodeProviderRoute(() => listener,
+      reason === 'unload' ? controller.signal : lifetime, undefined, enabled));
+    mock.state.hangAt = 8;
+    const signal = reason === 'cancel' ? controller.signal : lifetime;
+    const timeout = AbortSignal.timeout;
+    const timer = t.mock.method(AbortSignal,'timeout', (ms: number) => reason === 'deadline' && ms === nativeSendMs
+      ? controller.signal : timeout(ms));
+    const running = handler.fetch(new Request(post(send),{signal}));
+    await t.waitFor(() => assert.equal(outbound().length,1));
+    controller.abort(new Error(privateData));
+    const reply = await running;
+    timer.mock.restore();
+    assert.equal(reply.status, 502);
+    assert.deepEqual(await reply.json(), {error:'outcome_unknown'});
+    await t.waitFor(() => assert.equal(mock.state.closeCount,9));
+    assert.equal((await handler.fetch(post(send))).status, 409);
+    assert.equal(outbound().length,1);
+    assert.equal(mock.handles.size,0);
+  }
+});
+
+nativeTest('all four observed transports preserve exact nested IDs, with no variant or credential selection', async () => {
+  for (const witness of [...witnesses,
+    {...witnesses[1]!,model:'deepseek-flash'}, {...witnesses[2]!,model:'openai/gpt-oss-20b'},
+    {...witnesses[3]!,model:'mistral-large-latest'}]) {
+    mock = fixture();
+    const {handler,send} = await prepareTask(route(), prompt, witness);
+    const current = catalog(witness);
+    // The env method is a capability, not an active environment connection.
+    mock.state.bodies[5] = scope([{...current.integration,connections:[connection,{...connection,id:'another-key'}]}]);
+    const result = await handler.fetch(post(send));
+    assert.deepEqual(await result.json(), {text:success.data.text}, current.ref);
+    assert.equal(outbound().length, 1);
+    assert.deepEqual(JSON.parse(outbound()[0]!.split('\r\n\r\n')[1]!), {
+      model:{providerID:witness.id,id:witness.model}, prompt,
+    });
+  }
+});
+
+nativeTest('a mixed catalog exposes offers only on eligible rows and never for legacy Google or aliased models', async () => {
+  const rows = witnesses.map(catalog);
+  const {compatibility, ...noCompatibility} = chat;
+  const old = {...noCompatibility, id:'gemini-2.5-flash-lite', modelID:'gemini-2.5-flash-lite', package:'@opencode/ai/providers/google'};
+  mock.state.bodies = [info, scope(rows.map(r=>r.integration)), scope(rows.map(r=>r.provider)),
+    scope([old, noCompatibility, ...rows.slice(1).map(r=>r.chat), {...chat,id:'other-alias'}])];
+  const result = await (await route().fetch(post())).json();
+  const models = result.sources.flatMap((s:any)=>s.models);
+  const offered = models.filter((m:any)=>m.textOffer);
+  assert.deepEqual(offered.map((m:any)=>m.ref).sort(), rows.map(r=>r.ref).sort());
+  assert.equal(new Set(offered.map((m:any)=>m.textOffer)).size,4);
+  assert.equal(models.length,6);
+  assert.equal(outbound().length,0);
+});
+
+nativeTest('only the 34 clean 2.5.1 provider/model pairs get offers, even with identical custom transports', async () => {
+  const clean: Record<string, string[]> = {
+    google: ['gemini-3-flash-preview','gemini-3.1-pro-preview','gemini-3.1-pro-preview-customtools',
+      'gemini-3.5-flash-lite','gemini-3.6-flash','gemini-3.8-flash','gemini-4-carbon','gemini-4-hydrogen',
+      'gemini-4-neon','gemini-flash-latest','gemini-flash-lite-latest','gemini-pro-latest','gemma-4-26b-a4b-it','gemma-4-31b-it'],
+    deepseek: ['deepseek-flash','deepseek-v4-pro'],
+    groq: ['allam-2-7b','openai/gpt-oss-120b','openai/gpt-oss-20b'],
+    mistral: ['ministral-14b-2512','ministral-14b-latest','ministral-3b-2512','ministral-3b-latest',
+      'ministral-8b-2512','ministral-8b-latest','mistral-large-4','mistral-large-latest','mistral-small-2603',
+      'mistral-small-latest','voxtral-small-2507','voxtral-small-latest','zai-glm-5-3','zai-glm-5-3-flash','zai-glm-5-4'],
+  };
+  const rows = witnesses.map(catalog);
+  const expected = Object.entries(clean).flatMap(([provider,ids]) => ids.map(id => provider+'/'+id));
+  const models = rows.flatMap(({chat},index) => {
+    const foreign = witnesses[(index+1) % witnesses.length]!.model;
+    return [...clean[chat.providerID]!, chat.id+'-custom', foreign].map(id => ({...chat, id, modelID:id, name:id}));
+  });
+  mock.state.bodies = [info, scope(rows.map(r=>r.integration)), scope(rows.map(r=>r.provider)), scope(models)];
+  const handler = route();
+  const snapshot = await (await handler.fetch(post())).json();
+  const displayed = snapshot.sources.flatMap((s:any) => s.models);
+  assert.equal(displayed.length, 42);
+  const eligible = displayed.filter((m:any) => m.textOffer);
+  assert.equal(eligible.length, 34);
+  assert.deepEqual(eligible.map((m:any) => m.ref).sort(), expected.sort());
+  const forged = {action:'prepareText', review:true, model:ref+'-custom', prompt, offer:eligible[0].textOffer};
+  assert.equal((await handler.fetch(post(forged))).status,409);
+  assert.equal(outbound().length,0);
+});
+
+nativeTest('missing, disabled or changed saved policy cannot create or reuse an offer or ticket', async () => {
+  let current: object | undefined;
+  const handler = openCodeProviderRoute(() => listener, lifetime, undefined, () => current);
+  for (const readOnly of [handler, openCodeProviderRoute(() => listener, lifetime)]) {
+    mock = fixture();
+    mock.state.bodies = google;
+    const result = await (await readOnly.fetch(post())).json();
+    assert.equal(result.textEnabled,false);
+    assert.equal(result.sources[0].models[0].ref,ref);
+    assert.equal(result.sources[0].models[0].textOffer,undefined);
+  }
+  for (const change of ['disabled','re-enabled','before-prepare']) {
+    mock = fixture();
+    current = saved;
+    const {review,send} = await prepareTask(handler);
+    current = change === 're-enabled' ? {...saved} : undefined;
+    if (change === 'before-prepare') assert.equal((await handler.fetch(post(review))).status,409);
+    assert.equal((await handler.fetch(post(send))).status,409);
+    current = saved;
+    assert.equal((await handler.fetch(post(send))).status,409);
+    assert.equal(mock.state.connects,4);
+  }
+});
+
+nativeTest('last-moment disable, change of model definition and removal of the last key block before POST', async () => {
+  for (const change of ['disable','pricing','last-key','package','endpoint','activation','custom','sibling']) {
+    mock = fixture();
+    const current = () => change === 'disable' && mock.state.connects === 9 ? undefined : saved;
+    const handler = openCodeProviderRoute(() => listener,lifetime,undefined,current);
+    const {send} = await prepareTask(handler, prompt, witnesses[1]!);
+    const source = catalog(witnesses[1]!);
+    if (change === 'pricing') mock.state.bodies[7] = scope([{...source.chat,cost:[{input:2}]}]);
+    if (change === 'last-key') mock.state.bodies[5] = scope([{...source.integration,connections:[]}]);
+    if (change === 'package') mock.state.bodies[6] = scope([{...source.provider,package:chat.package}]);
+    if (change === 'endpoint') mock.state.bodies[7] = scope([{...source.chat,settings:{baseURL:'https://api.deepseek.com/v1'}}]);
+    if (change === 'activation') mock.state.bodies[6] = scope([{...source.provider,activation:'enabled'}]);
+    if (change === 'custom' || change === 'sibling') {
+      const id = change === 'custom' ? 'deepseek-v4-pro-custom' : 'deepseek-flash';
+      mock.state.bodies[7] = scope([{...source.chat,id,modelID:id,name:id}]);
+    }
+    assert.equal((await handler.fetch(post(send))).status,409,change);
+    assert.equal(outbound().length,0);
+  }
+});
+
+nativeTest('readProviders retains the 1 KiB cap, independent of the larger text payload limit', async () => {
+  const handler = route();
+  const padded = (length:number) => new Request(post(), {body:JSON.stringify(action).padEnd(length,' ')});
+  assert.equal((await handler.fetch(padded(1025))).status,400);
+  assert.equal(mock.state.connects,0);
+  assert.equal((await handler.fetch(padded(1024))).status,200);
+  mock = fixture();
+  const {send} = await prepareTask(handler, '文'.repeat(4000));
+  assert.equal((await handler.fetch(post(send))).status,200);
+  assert.equal(outbound().length,1);
+});
+
+nativeTest('withdrawal after submission withholds the answer and reports an unknown outcome', async () => {
+  const handler = openCodeProviderRoute(() => listener,lifetime,undefined,() => outbound().length ? undefined : saved);
+  const {send} = await prepareTask(handler);
+  const reply = await handler.fetch(post(send));
+  assert.equal(reply.status,502);
+  assert.deepEqual(await reply.json(), {error:'outcome_unknown'});
+  assert.equal((await handler.fetch(post(send))).status,409);
+  assert.equal(outbound().length,1);
 });

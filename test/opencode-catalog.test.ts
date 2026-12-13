@@ -106,6 +106,28 @@ test('keyless and Zen inventories fail independently, conflicting prices cannot 
   assert.equal(openCodeReady({ ...base, models: [{ ...models[0]!, id: old }] }), true);
 });
 
+test('synthetic Zen-only IDs require an enabled legacy Zen binding, even with a static provider', () => {
+  const free = Array.from({ length: 13 }, (_, i) => 'free-' + i);
+  const paid = Array.from({ length: 74 }, (_, i) => catalogRow('premium-' + i, [{ ...zero, input: 1 }]));
+  const models = free.map(id => ({ id: 'opencode/' + id, label: id, efforts: [] }));
+  const probe = { models, keylessCatalog: freeCatalog(...free),
+    zenCatalog: parseModelCatalog([...free.map(id => catalogRow(id)), ...paid], 'zen') };
+  const local = { provider: 'lab', models: ['lab/one'], baseURL: 'https://lab.example/v1', source: 'config' as const };
+  for (const bindings of [[], [{ ...account, enabled: false }], [{ ...account, local }]]) {
+    const inventory = openCodeInventory(probe, bindings);
+    assert.deepEqual(inventory.models.filter(m => m.id.startsWith('opencode/')).map(m => m.id), models.map(m => m.id));
+    assert.ok(!JSON.stringify(inventory).includes('premium-'));
+  }
+  const legacy = openCodeInventory(probe, [account]);
+  assert.equal(legacy.models.length, 87);
+  assert.deepEqual(legacy.accounts[0]?.models, models.map(m => m.id));
+  const conflict = openCodeInventory({ ...probe, zenCatalog: parseModelCatalog([
+    catalogRow('free-0', [{ ...zero, output: 1 }]),
+  ]) }, []);
+  assert.equal(conflict.models[0]?.openCode?.price, 'unknown');
+  assert.equal(conflict.models[0]?.openCode?.anonymous, false);
+});
+
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'oc-catalog-'));
   t.after(() => rm(dir, { force: true, recursive: true }));

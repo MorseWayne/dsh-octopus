@@ -3,7 +3,7 @@ import {
   ACCOUNT_LABEL_LIMIT, OPENCODE_LABEL_LIMIT, type ManagedAccount, type OpenCodeAccountAction,
 } from '../core/local-agent-accounts.ts';
 import type { AgentAccountStatus, LocalAgentStatus } from '../core/local-agents.ts';
-import { AccountRequestError, canUseOpenCodeKeys, codexLoginHint, hasOpenCodeBindings, manageAccounts,
+import { AccountRequestError, canGrantZenBilling, codexLoginHint, hasOpenCodeBindings, manageAccounts,
   type ManagedExecutor, type ManagementList } from './account-client.ts';
 import { CodexAccounts } from './CodexAccounts.tsx';
 import { OpenCodePaidModels } from './OpenCodePaidModels.tsx';
@@ -14,7 +14,6 @@ interface Props {
   disabled: boolean;
   savedEnabled: boolean;
   initialAdd: boolean;
-  onOpenRouting?: (() => void) | undefined;
   live: boolean;
   expiresAt: number | undefined;
   status: LocalAgentStatus | undefined;
@@ -22,7 +21,7 @@ interface Props {
   refresh(): void;
 }
 
-type Edit = { action: 'rename' | 'remove' | 'setEnabled' | 'paid'; row: ManagementList['accounts'][number] } | { action: 'add' };
+type Edit = { action: 'rename' | 'remove' | 'setEnabled' | 'paid'; row: ManagementList['accounts'][number] } | { action: 'codexLogin' };
 
 function accountState(row: ManagedAccount, probe: AgentAccountStatus | undefined, zh: boolean) {
   if (!row.enabled) return zh ? '已停用' : 'Disabled';
@@ -37,7 +36,7 @@ function accountState(row: ManagedAccount, probe: AgentAccountStatus | undefined
 }
 
 export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expiresAt, status, bindings, refresh,
-  initialAdd, onOpenRouting }: Props) {
+  initialAdd }: Props) {
   const text = (cn: string, en: string) => zh ? cn : en;
   const codex = agent === 'codex';
   const [list, setList] = React.useState<ManagementList>();
@@ -55,25 +54,25 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
   const label = React.useRef<HTMLInputElement>(null);
   const refreshButton = React.useRef<HTMLButtonElement>(null);
   const access = { list, savedEnabled, live, expiresAt, status };
-  const canGrantPaid = () => canUseOpenCodeKeys(access, location.origin);
-  const canAdd = codex && !!status?.command && savedEnabled;
-  const showAdd = edit?.action === 'add';
+  const canGrantPaid = () => canGrantZenBilling(access, location.origin);
+  const canAddCodex = codex && !!status?.command && savedEnabled;
+  const showCodexLogin = codex && edit?.action === 'codexLogin';
   const row = edit && 'row' in edit ? edit.row : undefined;
   const affected = row && (edit?.action === 'remove' || (edit?.action === 'setEnabled' && row.enabled))
     ? bindings(row.accountId) : [];
   const locked = busy || !!edit;
   const limit = codex ? ACCOUNT_LABEL_LIMIT : OPENCODE_LABEL_LIMIT;
 
-  const restoreFocus = React.useRef<'add' | 'opener' | null>(null);
+  const restoreFocus = React.useRef<'codexLogin' | 'opener' | null>(null);
   function done(message: string) {
-    restoreFocus.current = edit?.action === 'add' ? edit.action : 'opener';
+    restoreFocus.current = edit?.action === 'codexLogin' ? edit.action : 'opener';
     setEdit(undefined);
     setError('');
     setNotice(message);
   }
   React.useLayoutEffect(() => {
     if (busy || edit || !restoreFocus.current) return;
-    const trigger = restoreFocus.current === 'add' ? addButton.current : opener.current;
+    const trigger = restoreFocus.current === 'codexLogin' ? addButton.current : opener.current;
     restoreFocus.current = null;
     const target = trigger?.isConnected && !trigger.disabled ? trigger : refreshButton.current;
     target?.focus({ preventScroll: true });
@@ -91,7 +90,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
     region.current?.scrollIntoView({ block: 'center' });
   }, [edit, busy, error]);
 
-  async function run(action: Exclude<OpenCodeAccountAction, { action: 'previewLocal' | 'add' | 'bindLocal' }>, success = '', openAdd = false) {
+  async function run(action: OpenCodeAccountAction, success = '', openAdd = false) {
     if (active.current) return;
     const controller = new AbortController();
     active.current = controller;
@@ -103,7 +102,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
       if (controller.signal.aborted) return;
       setList(result);
       setHasBindings(result.accounts.length > 0);
-      if (openAdd && !disabled && canAdd && result.accounts.length < result.limit) setEdit({ action: 'add' });
+      if (openAdd && !disabled && canAddCodex && result.accounts.length < result.limit) setEdit({ action: 'codexLogin' });
       if (success) done(success);
       if (action.action !== 'list') refresh();
     } catch (cause) {
@@ -114,15 +113,15 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
         done('');
         setList(undefined);
         refresh();
-        setError(text('未确认授权变更。请刷新账号核对结果。', 'Authorization change unconfirmed. Refresh accounts to verify.'));
+        setError(text('未确认授权变更。请刷新旧绑定核对结果。', 'Authorization change unconfirmed. Refresh legacy bindings to verify.'));
         return;
       }
       setError(code === 401 || code === 403
-        ? text('请重新连接已认证的 DSH 页面，再刷新账号。', 'Reconnect to an authenticated DSH page and refresh accounts.')
+        ? text('请重新连接已认证的 DSH 页面，再刷新列表。', 'Reconnect to an authenticated DSH page and refresh the list.')
         : action.action === 'list'
-          ? text('账号管理暂不可用。请检查宿主插件并重试，默认通道不受影响。',
-            'Account management is unavailable. Check the host plugin and retry. The default channel is unaffected.')
-          : text('操作未确认。请取消编辑，等待在途任务结束后刷新账号。', 'Change unconfirmed. Cancel editing, wait for active tasks and refresh accounts.'));
+          ? text('列表暂不可用。请检查宿主插件并重试，默认通道不受影响。',
+            'The list is unavailable. Check the host plugin and retry. The default channel is unaffected.')
+          : text('操作未确认。请取消编辑，等待在途任务结束后刷新列表。', 'Change unconfirmed. Cancel editing, wait for active tasks and refresh the list.'));
     } finally {
       if (active.current === controller) { active.current = null; setBusy(false); }
     }
@@ -136,9 +135,13 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
       const found = await hasOpenCodeBindings(check.signal);
       if (check.signal.aborted) return;
       setHasBindings(found);
-      if (!found && hasBindings === 'failed') setNotice(text('未找到绑定。', 'No existing bindings.'));
-    } catch {
-      if (!check.signal.aborted) setHasBindings('failed');
+      if (!found && hasBindings === 'failed') setNotice(text('未找到绑定。', 'No legacy bindings.'));
+    } catch (cause) {
+      if (check.signal.aborted) return;
+      // A Host without a credential service only mounts the provider route.
+      const absent = cause instanceof AccountRequestError && cause.status === 404 &&
+        status?.manifest?.multiAccount === false && !status.accounts?.length;
+      setHasBindings(absent ? false : 'failed');
     } finally {
       if (active.current === check) { active.current = null; setBusy(false); }
     }
@@ -150,7 +153,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
   }, [agent]);
 
   function confirm() {
-    if (!edit || edit.action === 'add' || edit.action === 'paid' || disabled || active.current) return;
+    if (!edit || edit.action === 'codexLogin' || edit.action === 'paid' || disabled || active.current) return;
     const name = label.current?.value.trim() ?? '';
     if (edit.action === 'rename') {
       const valid = codex ? /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u : /^[\p{L}\p{N} ._()-]+$/u;
@@ -172,26 +175,31 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
   const remove = text('移除', 'Remove');
   if (!codex && hasBindings === 'failed' && !expanded && !status?.accounts?.some(a => a.explicitOnly)) {
     return <div className="dtr-local-models-row">
-      <span role="status">{busy ? text('正在检查已有绑定…', 'Checking existing bindings…')
-        : text('暂时无法检查已有绑定。', 'Could not check for existing bindings.')}</span>
+      <span role="status">{busy ? text('正在检查旧绑定…', 'Checking legacy bindings…')
+        : text('暂时无法检查旧绑定。', 'Could not check for legacy bindings.')}</span>
       <button type="button" className="dtr-link" disabled={busy} onClick={checkBindings}>
         {text('重新检查绑定', 'Retry binding check')}
       </button>
     </div>;
   }
   if (!codex && !hasBindings) return notice ? <span role="status">{notice}</span> : null;
-  const panel = <section className="dtr-accounts" data-accounts={agent} aria-label={text('账号管理', 'Manage accounts')}>
+  const panel = <section className="dtr-accounts" data-accounts={agent}
+    aria-label={codex ? text('账号管理', 'Manage accounts') : text('OpenCode 旧绑定', 'Legacy OpenCode bindings')}>
     <div className="dtr-local-models-row">
       <span>{text('确认后立即生效，丢弃设置草稿不会撤销。', 'Changes apply immediately and survive discarding settings drafts.')}</span>
       <button ref={refreshButton} type="button" className="dtr-link" disabled={locked}
-        onClick={() => { refresh(); void run({ action: 'list' }); }}>{text('刷新账号', 'Refresh accounts')}</button>
+        onClick={() => { refresh(); void run({ action: 'list' }); }}>{codex ? text('刷新账号', 'Refresh accounts') : text('刷新旧绑定', 'Refresh legacy bindings')}</button>
     </div>
     <span>{codex ? text('默认沿用本机 CLI。受管账号独立登录，无需另配模型或路由。', 'The default follows your CLI. Separate sign-ins need no new model or route.')
-      : text('默认免密。专用账号仅在任务或场景中点名时使用，可能产生费用。', 'No key is needed by default. Named accounts apply only when chosen for a task or scenario. Charges may apply.')}</span>
+      : text('仅维护旧版 Zen 和静态供应商绑定。它们独立于 OpenCode 当前登录，须在任务或场景中明确指定，可能产生费用。',
+        'Legacy Zen and static provider bindings are independent of the current OpenCode sign-in. Select them explicitly for a task or scenario. Charges may apply.')}</span>
     {list?.accounts.map(account => <div key={account.accountId} className="dtr-account-row">
-      <div><strong>{account.label}</strong><div>{accountState(account, live ? status?.accounts?.find(a => a.accountId === account.accountId) : undefined, zh)}</div>
+      <div><strong>{account.label}</strong><div>{codex
+        ? accountState(account, live ? status?.accounts?.find(a => a.accountId === account.accountId) : undefined, zh)
+        : [account.local ? text('静态供应商', 'Static provider') : 'Zen',
+          !account.enabled ? text('已停用', 'Disabled') : account.busy ? text('使用中', 'In use') : text('已启用', 'Enabled')].join(' · ')}</div>
         {account.local && <span>
-          {account.local.source === 'login' ? text('本机 API 密钥登录', 'Local API key login') : text('本机配置密钥', 'Key in local config')}
+          {account.local.source === 'login' ? text('旧版静态密钥文件', 'Legacy static key file') : text('本机配置密钥', 'Key in local config')}
           {' · '}<bdi>{account.local.baseURL}</bdi><br/>{account.local.models.join(zh ? '、' : ', ')}
         </span>}</div>
       <div className="dtr-controls" role="group" aria-label={account.label}>
@@ -210,13 +218,10 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
     {!edit && <div ref={feedback} className="dtr-account-feedback">
       {error && <span role="alert" className="dtr-text-warn">{error}</span>}
       <span role="status">{busy ? text('正在处理…', 'Working…') : notice}</span>
-      {!codex && onOpenRouting && <button type="button" className="dtr-link" onClick={onOpenRouting}>
-        {text('前往场景路由', 'Go to Scenario routing')}
-      </button>}
       {codex && list && (list.accounts.length >= list.limit
         ? <span>{text('已达账号上限。请先移除不用的账号。', 'Account limit reached. Remove an unused account first.')}</span>
-        : canAdd ? <button ref={addButton} type="button" className="dtr-link" disabled={disabled || busy}
-            onClick={e => begin(e, { action: 'add' })}>
+        : canAddCodex ? <button ref={addButton} type="button" className="dtr-link" disabled={disabled || busy}
+            onClick={e => begin(e, { action: 'codexLogin' })}>
             {text('添加账号', 'Add account')}
           </button>
           : !error && <span>{text('请先启用并保存 Codex CLI，再刷新检测。', 'Enable and save Codex CLI, then refresh detection.')}</span>)}
@@ -231,7 +236,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
         onChange={action => void run(action, action.action === 'grantPaid'
           ? text('已授权 24 小时，正在刷新模型列表。', 'Authorized for 24 hours. Refreshing models.')
           : text('已撤销授权，正在刷新模型列表。', 'Authorization revoked. Refreshing models.'))} />
-        : showAdd ? <CodexAccounts zh={zh} disabled={disabled || !canAdd} onFinish={(result, reason) => {
+        : showCodexLogin ? <CodexAccounts zh={zh} disabled={disabled || !canAddCodex} onFinish={(result, reason) => {
         done(result === 'succeeded' ? text('登录成功，已启用。', 'Signed in and enabled.') : result === 'cancelled' ? text('已取消登录。', 'Sign-in cancelled.') : '');
         if (reason) setError(codexLoginHint(reason, zh));
         else if (result === 'succeeded') {
@@ -242,24 +247,24 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
           : text('未确认登录。请刷新账号，检查 CLI 和重复身份后重试。', 'Sign-in unconfirmed. Refresh accounts, check the CLI and avoid duplicate identities.'));
       }}/> : <>
         {row && <strong>{row.label}</strong>}
-        {edit.action === 'rename' && <label className="dtr-field">{text('账号名称', 'Account name')}
+        {edit.action === 'rename' && <label className="dtr-field">{codex ? text('账号名称', 'Account name') : text('绑定名称', 'Binding name')}
           <input ref={label} maxLength={limit} defaultValue={row?.label} autoComplete="off" disabled={busy || disabled}/>
         </label>}
         {edit.action === 'rename' && <span>{text('只更改显示名，任务和场景绑定不变。', 'Only the display name changes. Task and scenario bindings stay intact.')}</span>}
-        {edit.action === 'remove' && row?.local && <span>{text('撤销后不能续聊，绑定场景需重新选择账号。本机配置和登录保持不变。',
+        {edit.action === 'remove' && row?.local && <span>{text('撤销后不能续聊，请更新受影响的场景。本机配置和登录保持不变。',
           'Revoking ends session access. Update pinned scenarios. Local configuration and login stay unchanged.')}</span>}
-        {edit.action === 'remove' && !row?.local && <span>{text('永久移除此身份和本地凭据。原会话无法续聊，绑定场景需重新选择账号。',
-          'Permanently remove this identity and local credentials. Its sessions cannot resume. Choose another account for pinned scenarios.')}</span>}
+        {edit.action === 'remove' && !row?.local && <span>{text('永久移除此身份和本地凭据。原会话无法续聊，请更新受影响的场景。',
+          'Permanently remove this identity and local credentials. Its sessions cannot resume. Update pinned scenarios.')}</span>}
         {edit.action === 'remove' && <span>{codex
           ? text('同时删除此账号的本地 Codex 会话文件，本机 CLI 不受影响。', 'This also deletes its local Codex sessions. Your default CLI stays unchanged.')
           : text('如需撤销密钥，请另行在供应商处操作。', 'Revoke the key separately with the provider if needed.')}</span>}
         {!codex && (edit.action === 'remove' || (edit.action === 'setEnabled' && edit.row.enabled)) &&
-          <span>{text('此账号正在执行的任务可能中止。', 'Active tasks on this account may stop.')}</span>}
+          <span>{text('使用此旧绑定的任务可能中止。', 'Active tasks using this binding may stop.')}</span>}
         {edit.action === 'setEnabled' && <span>{edit.row.enabled
-          ? text('绑定场景无法使用此账号，旧会话暂停续聊，重新启用后可恢复。', 'Pinned scenarios and existing sessions cannot use this account until it is enabled again.')
-          : text('恢复此账号的派单和原会话续聊。', 'Allow tasks and existing sessions to use this account again.')}</span>}
+          ? text('停用期间，依赖此身份的场景和旧会话无法继续。', 'Pinned scenarios and existing sessions cannot use this identity until it is enabled again.')
+          : text('恢复此身份的派单和原会话续聊。', 'Allow tasks and existing sessions to use this identity again.')}</span>}
         {edit.action === 'setEnabled' && edit.row.enabled && !!edit.row.paidModels?.length &&
-          <span>{text('停用会撤销所有付费授权。', 'Disabling this account revokes all paid model authorizations.')}</span>}
+          <span>{text('停用会撤销所有付费授权。', 'Disabling this binding revokes all paid model authorizations.')}</span>}
         {affected.length > 0 && <span>{text('涉及的场景（含草稿）', 'Affected scenarios including drafts')} · {affected.join(zh ? '、' : ', ')}</span>}
         {error && <span role="alert" className="dtr-text-warn">{error}</span>}
         {busy && <span role="status">{text('正在处理…', 'Working…')}</span>}
@@ -280,7 +285,7 @@ export function ManagedAccounts({ agent, zh, disabled, savedEnabled, live, expir
         else void run({ action: 'list' });
         setExpanded(!expanded);
       }}>
-      {expanded ? text('收起已有绑定', 'Hide existing bindings') : text('管理已有绑定', 'Manage existing bindings')}
+      {expanded ? text('收起旧绑定', 'Hide legacy bindings') : text('管理旧绑定', 'Manage legacy bindings')}
     </button>
     {expanded && panel}
   </>;

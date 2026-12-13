@@ -112,7 +112,8 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
     const executor = local.find(a => a.id === e.agent);
     const agentName = executor?.label ?? e.agent;
     const accountSuffix = e.accountId
-      ? ' · ' + displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
+      ? ' · ' + (e.agent === 'opencode' ? t('routeLegacyBinding') + ' · ' : '') +
+          displayAccount(e.accountId, executor?.accounts, t('octopusAccount'))
       : (showAutoAccount ? ' · ' + t(e.agent === 'opencode' ? 'routeKeylessDefault' : 'scenarioPreviewAutoAccount') : '');
     return agentName + ' / ' + e.model + accountSuffix;
   };
@@ -199,22 +200,22 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
             minMenuWidth={320} aria-invalid={missing || !!option?.disabled}
             options={modelOptions[key]}/>
           {missing && <small className="dtr-text-warn">{t('routeStaleModel')}</small>}
-          {ocModel && <small className={option?.disabled ? 'dtr-text-warn' : 'dtr-muted'}>
-            {option?.disabled ? option.detail : openCodeModelDetail(ocModel, t, !!binding)}
+          {ocModel && option && <small className="dtr-muted">
+            {openCodeModelDetail(ocModel, t, !!binding)}
           </small>}
-          {ocModel && !option?.disabled && !stale && <small className="dtr-muted">
+          {ocModel && option && !stale && <small className="dtr-muted">
             {openCodeWriteHint(config, boundary, t, executor, ocModel, !!binding)}
             {mixed && boundary !== 'read-only' && ' ' + t('ocReadCategories')}
           </small>}
           {!!choices.length && <OctopusSelect disabled={disabled || busy} size="sm"
-            aria-label={aria + ' · ' + t('octopusAccount')} aria-invalid={!!stale || (needsKey && !binding)}
+            aria-label={aria + ' · ' + t(target?.agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount')} aria-invalid={!!stale || (needsKey && !binding)}
             value={binding ?? ''} onChange={pickAccount} options={[
               {value:'', disabled: needsKey, label: needsKey ? t('routeNeedsAccount') : t(target?.agent === 'opencode' ? 'routeKeylessDefault' : 'scenarioPreviewAutoAccount')},
               ...(stale ? [{value:binding, label:displayAccount(binding, executor?.accounts,t('octopusAccount')),disabled:true}] : []),
               ...choices,
             ]}/>}
           {stale && <span className="dtr-text-warn" role="status">
-            {t('routeStaleAccount')}
+            {t(target?.agent === 'opencode' ? 'routeStaleBinding' : 'routeStaleAccount')}
             <button type="button" className="dtr-link" disabled={disabled} onClick={() => pickAccount('')}>
               {t('routeClearPin')}
             </button>

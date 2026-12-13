@@ -1,14 +1,14 @@
-import { publicPreview, publicProvider } from '../core/opencode-local.ts';
+import { publicProvider } from '../core/opencode-local.ts';
 import { isOpenCodeModelId, liveZenGrant, openCodeReady, paidZenCandidates } from '../core/opencode.ts';
 import {
   CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
-  type AccountAction, type OpenCodeLocalPreview, type ZenPaidGrant,
+  type AccountAction, type ZenPaidGrant,
   type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
 } from '../core/local-agent-accounts.ts';
 import type { LocalAgentStatus } from '../core/local-agents.ts';
 
 export type ManagedExecutor = 'codex' | 'opencode';
-export type ManagementList = Omit<OpenCodeAccountList, 'canSubmitApiKey'> & { canSubmitApiKey?: boolean };
+export type ManagementList = Omit<OpenCodeAccountList, 'canGrantPaid'> & { canGrantPaid?: boolean };
 
 export function accountURL(agent: ManagedExecutor, base: string, origin: string): URL {
   const url = new URL(agent === 'codex' ? CODEX_ACCOUNTS_PATH : OPENCODE_ACCOUNTS_PATH, base);
@@ -16,14 +16,14 @@ export function accountURL(agent: ManagedExecutor, base: string, origin: string)
   return url;
 }
 
-export function trustedKeyOrigin(origin: string) {
+export function trustedSettingsOrigin(origin: string) {
   if (!URL.canParse(origin)) return false;
   const url = new URL(origin);
   return !url.username && !url.password && (url.protocol === 'https:' || (url.protocol === 'http:' &&
     (url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname))));
 }
 
-export interface KeyAccess {
+export interface BillingAccess {
   list: ManagementList | undefined;
   status: LocalAgentStatus | undefined;
   savedEnabled: boolean;
@@ -31,10 +31,10 @@ export interface KeyAccess {
   expiresAt: number | undefined;
 }
 
-export function canUseOpenCodeKeys({ list, savedEnabled, live, expiresAt, status }: KeyAccess, origin: string) {
+export function canGrantZenBilling({ list, savedEnabled, live, expiresAt, status }: BillingAccess, origin: string) {
   return savedEnabled && live && (expiresAt === undefined || expiresAt > Date.now()) &&
     openCodeReady(status) && !!status?.command &&
-    list?.canSubmitApiKey === true && trustedKeyOrigin(origin);
+    list?.canGrantPaid === true && trustedSettingsOrigin(origin);
 }
 
 const loginBlocks = ['unsafe_account_location', 'account_isolation_busy', 'account_isolation_unavailable'] as const;
@@ -93,16 +93,22 @@ export function deviceRequest(action: Exclude<CodexAccountAction, AccountAction>
   return post('codex', action, signal);
 }
 
-export async function previewLocalProviders(signal: AbortSignal, access: KeyAccess): Promise<OpenCodeLocalPreview> {
-  if (!canUseOpenCodeKeys(access, location.origin)) throw new AccountRequestError(403);
-  const result: OpenCodeLocalPreview = await post('opencode', { action: 'previewLocal', authorize: true }, signal);
-  return publicPreview(result);
-}
+// Older callers can pass untyped requests. Reject unknown actions and extra
+// fields locally, before any credential-bearing payload can reach fetch.
+const maintenanceFields: Record<OpenCodeAccountAction['action'], string[]> = {
+  list: [], rename: ['accountId', 'label'], setEnabled: ['accountId', 'enabled'], remove: ['accountId'],
+  grantPaid: ['accountId', 'model', 'confirmCharges'], revokePaid: ['accountId', 'model'],
+};
 
 // Copy only public fields from a successful response. Never retain a request or a raw error.
-export async function manageAccounts(agent: ManagedExecutor, action: Exclude<OpenCodeAccountAction, { action: 'previewLocal' }>, signal: AbortSignal, access?: KeyAccess): Promise<ManagementList> {
-  if ((action.action === 'add' || action.action === 'bindLocal' || action.action === 'grantPaid') &&
-      (agent !== 'opencode' || !access || !canUseOpenCodeKeys(access, location.origin)))
+export async function manageAccounts(agent: ManagedExecutor, action: OpenCodeAccountAction, signal: AbortSignal, access?: BillingAccess): Promise<ManagementList> {
+  if (!action || typeof action.action !== 'string' || !Object.hasOwn(maintenanceFields, action.action) ||
+      Object.keys(action).length !== maintenanceFields[action.action].length + 1 ||
+      !maintenanceFields[action.action].every(key => Object.hasOwn(action, key)) ||
+      !Object.hasOwn(action, 'action') || 'toJSON' in action ||
+      Object.values(action).some(value => typeof value !== 'string' && typeof value !== 'boolean'))
+    throw new AccountRequestError(400);
+  if (action.action === 'grantPaid' && (!access || !canGrantZenBilling(access, location.origin)))
     throw new AccountRequestError(403);
   if (action.action === 'revokePaid' || action.action === 'grantPaid') {
     if (agent !== 'opencode' || !isOpenCodeModelId(action.model)) throw new AccountRequestError(403);
@@ -136,5 +142,5 @@ export async function manageAccounts(agent: ManagedExecutor, action: Exclude<Ope
     if (!row || !!row.paidModels?.some(g => g.model === action.model) !== (action.action === 'grantPaid'))
       throw new AccountRequestError(502);
   }
-  return { accounts, limit: result.limit, canSubmitApiKey: result.canSubmitApiKey === true };
+  return { accounts, limit: result.limit, canGrantPaid: result.canGrantPaid === true };
 }

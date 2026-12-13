@@ -195,9 +195,14 @@ export class TeamRouter {
       ...(dependencies?.localAgentDiscovery ? { discovery: dependencies.localAgentDiscovery } : {}),
       ...(dependencies?.localAgentRunner ? { runner: dependencies.localAgentRunner } : {}),
     });
-    installOpenCodeProviders(ctx, this.providerLifetime.signal);
+    installOpenCodeProviders(ctx, this.providerLifetime.signal, () => {
+      // The volatile reference returns a stable immutable snapshot until a save.
+      // A disable/re-enable cycle must not revive a previous text confirmation.
+      if (this.stopped || !effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.enabled)
+        return undefined;
+      return configuration.routing.get();
+    });
     if (identities) installOpenCodeAccounts(ctx, {
-      previewLocal: action => identities.previewLocal(owner, action),
       manage: action => identities.manage(owner, action),
       busy: identities.busy,
       changed: () => this.localAgents.discovery.invalidate(),

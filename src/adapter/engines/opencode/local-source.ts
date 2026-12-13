@@ -1,10 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import type { OpenCodeLocalIssue, OpenCodeLocalPreview, OpenCodeLocalProvider } from '../../../core/local-agent-accounts.ts';
+import type { OpenCodeLocalProvider } from '../../../core/local-agent-accounts.ts';
 import { localBaseURL, localModelId, localProviderId, validLocalProvider } from '../../../core/opencode-local.ts';
 import { validZenKey } from './zen.ts';
 
@@ -52,12 +52,6 @@ async function readSource(parts: typeof config | typeof login) {
   } finally { await file.close(); }
 }
 type Source = Awaited<ReturnType<typeof readSource>>;
-type Candidate = { local: OpenCodeLocalProvider; sourceHash: string; key: string };
-type Grant = Omit<Candidate, 'key'>;
-function issue(error: unknown): OpenCodeLocalIssue {
-  return error instanceof SyntaxError ? 'format' : (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'config' : 'unsafe';
-}
-
 function definitions(body: Fields) {
   if (Object.hasOwn(body, 'providers') === Object.hasOwn(body, 'provider')) return;
   const providers = body.providers ?? body.provider;
@@ -65,117 +59,59 @@ function definitions(body: Fields) {
   return providers;
 }
 
-// An identifier or hostname may also contain a credential from another entry.
-// These values are used only to veto a preview and never retained in a grant.
-function credentials(definitions: Fields, auth?: Source) {
-  const values: unknown[] = [];
-  for (const item of Object.values(definitions)) {
-    if (!fields(item)) continue;
-    for (const options of [item.settings, item.options]) if (fields(options)) values.push(options.apiKey);
-  }
-  const logins = Object.values(auth?.body ?? {});
-  if (logins.length > 256) return;
-  for (const login of logins) if (fields(login)) values.push(login.key, login.access, login.refresh);
-  return values.filter((value): value is string => typeof value === 'string' && value.length >= 8);
-}
-
-function candidate(file: Source, auth: Source | undefined, provider: string): Candidate | OpenCodeLocalIssue | 'needsLogin' {
+function revalidate(file: Source, auth: Source | undefined, provider: string) {
   const body = file.body;
   const item = definitions(body)?.[provider];
-  if (!localProviderId(provider) || !fields(item)) return 'format';
+  if (!localProviderId(provider) || !fields(item)) throw changed();
   for (const name of ['disabled_providers', 'enabled_providers']) {
     const list = body[name];
     if (list === undefined) continue;
-    if (!Array.isArray(list) || list.some(value => typeof value !== 'string')) return 'format';
-    if (list.includes(provider) === (name === 'disabled_providers')) return 'disabled';
+    if (!Array.isArray(list) || list.some(value => typeof value !== 'string')) throw changed();
+    if (list.includes(provider) === (name === 'disabled_providers')) throw changed();
   }
   const legacy = body.provider !== undefined;
   const pkg = legacy ? 'npm' : 'package';
   const settings = legacy ? 'options' : 'settings';
-  if (item[pkg] !== (legacy ? '@ai-sdk/openai-compatible' : compatiblePackage)) return 'package';
+  if (item[pkg] !== (legacy ? '@ai-sdk/openai-compatible' : compatiblePackage)) throw changed();
   const options = item[settings];
-  if (!only(item, [pkg, settings, 'models', 'name']) || !fields(options) || !only(options, ['baseURL', 'apiKey'])) return 'format';
+  if (!only(item, [pkg, settings, 'models', 'name']) || !fields(options) || !only(options, ['baseURL', 'apiKey'])) throw changed();
   const baseURL = typeof options.baseURL === 'string' && options.baseURL.endsWith('/')
     ? options.baseURL.slice(0, -1) : options.baseURL;
-  if (!localBaseURL(baseURL)) return 'target';
-  if (!fields(item.models) || Object.keys(item.models).length > 64) return 'models';
+  if (!localBaseURL(baseURL)) throw changed();
+  if (!fields(item.models) || Object.keys(item.models).length > 64) throw changed();
   const models: string[] = [];
   for (const [id, model] of Object.entries(item.models)) {
     if (!localModelId(id) || !fields(model) || !only(model, ['name', 'modelID', 'capabilities', 'limit', 'cost', pkg, settings]) ||
         (model[pkg] !== undefined && model[pkg] !== item[pkg]) ||
-        (model.modelID !== undefined && model.modelID !== id)) return 'models';
+        (model.modelID !== undefined && model.modelID !== id)) throw changed();
     const repeated = model[settings];
     if (repeated !== undefined && (!fields(repeated) || !only(repeated, ['baseURL']) ||
-        repeated.baseURL !== options.baseURL)) return 'models';
+        repeated.baseURL !== options.baseURL)) throw changed();
     models.push(provider + '/' + id);
   }
   const source = options.apiKey === undefined ? 'login' : 'config';
   const local: OpenCodeLocalProvider = { provider, baseURL, models, source };
-  if (!validLocalProvider(local)) return 'models';
+  if (!validLocalProvider(local)) throw changed();
   let key = options.apiKey;
   if (source === 'login') {
-    if (!auth) return 'needsLogin';
+    if (!auth) throw changed();
     const entry = auth.body[provider];
-    if (!fields(entry) || entry.type !== 'api' || !only(entry, ['type', 'key'])) return 'credential';
+    if (!fields(entry) || entry.type !== 'api' || !only(entry, ['type', 'key'])) throw changed();
     key = entry.key;
   }
-  if (!(source === 'login' ? auth : file)?.private) return 'unsafe';
-  if (!validZenKey(key) || JSON.stringify(local).includes(key)) return 'credential';
+  if (!(source === 'login' ? auth : file)?.private) throw changed();
+  if (!validZenKey(key) || JSON.stringify(local).includes(key)) throw changed();
   const sourceHash = createHash('sha256').update(file.hash + (source === 'login' ? auth!.hash : '')).digest('hex');
   return { local, key, sourceHash };
 }
 
 // A confirmed explicit turn only revalidates the exact sources of that grant.
 // Inventory, probes, rename, disable and removal never touch the user's files.
-export async function localBindingKey(grant: Grant) {
+export async function localBindingKey(grant: { local: OpenCodeLocalProvider; sourceHash: string }) {
   const file = await readSource(config).catch(() => { throw changed(); });
   const auth = grant.local.source === 'login' ? await readSource(login).catch(() => { throw changed(); }) : undefined;
-  const current = candidate(file, auth, grant.local.provider);
-  if (typeof current === 'string' || current.sourceHash !== grant.sourceHash ||
+  const current = revalidate(file, auth, grant.local.provider);
+  if (current.sourceHash !== grant.sourceHash ||
       JSON.stringify(current.local) !== JSON.stringify(grant.local)) throw changed();
   return current.key;
-}
-
-export function localPreviews() {
-  const pending = new Map<string, Grant & { binding: string; expires: number }>();
-  return {
-    async preview(binding: string): Promise<OpenCodeLocalPreview> {
-      pending.clear();
-      let file: Source;
-      try { file = await readSource(config); }
-      catch (error) { return { providers: [], issues: [issue(error)] }; }
-      const definitionsById = definitions(file.body);
-      if (!definitionsById) return { providers: [], issues: ['format'] };
-      const issues = new Set<OpenCodeLocalIssue>();
-      if (!only(file.body, ['$schema', 'model', 'small_model', 'providers', 'provider', 'enabled_providers', 'disabled_providers']))
-        issues.add('ignored');
-      let auth: Source | undefined;
-      // Read auth.json only if an otherwise eligible provider needs a login.
-      if (Object.keys(definitionsById).some(id => candidate(file, undefined, id) === 'needsLogin')) {
-        try { auth = await readSource(login); }
-        catch (error) { issues.add(issue(error) === 'config' ? 'credential' : issue(error)); }
-      }
-      const secrets = credentials(definitionsById, auth);
-      if (!secrets) return { providers: [], issues: ['credential'] };
-      pending.clear();
-      const providers: OpenCodeLocalPreview['providers'] = [];
-      for (const id of Object.keys(definitionsById)) {
-        const row = candidate(file, auth, id);
-        if (typeof row === 'string') { issues.add(row === 'needsLogin' ? 'credential' : row); continue; }
-        const { local, sourceHash } = row;
-        const display = JSON.stringify(local);
-        if (secrets.some(value => display.includes(value))) { issues.add('credential'); continue; }
-        const token = randomBytes(24).toString('hex');
-        pending.set(token, { local, sourceHash, binding, expires: Date.now() + 300_000 });
-        providers.push({ ...local, models: [...local.models], token });
-      }
-      return { providers, issues: [...issues] };
-    },
-    async take(token: string, binding: string) {
-      const grant = pending.get(token);
-      if (!grant || grant.expires <= Date.now() || grant.binding !== binding) throw changed();
-      pending.clear();
-      return { local: grant.local, sourceHash: grant.sourceHash, key: await localBindingKey(grant) };
-    },
-  };
 }

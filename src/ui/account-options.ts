@@ -39,8 +39,9 @@ export function namedOptions(status: LocalAgentStatus, zh: boolean, modelId?: st
   return rows.map((row, index) => {
     const name = labels[index]!;
     const label = labels.indexOf(name) !== labels.lastIndexOf(name) ? name + ' (' + (index + 1) + ')' : name;
-    const detail = status.id === 'opencode' || row.explicitOnly
-      ? (zh ? '仅点名使用，可能计费' : 'Explicit selection only. Charges may apply.')
+    const detail = status.id === 'opencode'
+      ? (zh ? '旧绑定，仅点名使用，可能计费' : 'Legacy binding. Explicit selection only. Charges may apply.')
+      : row.explicitOnly ? (zh ? '仅点名使用，可能计费' : 'Explicit selection only. Charges may apply.')
       : undefined;
     return { value: row.accountId, label, detail };
   });

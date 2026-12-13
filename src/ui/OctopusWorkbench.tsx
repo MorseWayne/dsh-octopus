@@ -5,7 +5,8 @@ import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
 import { automaticParticipation, effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
   localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
-import { localModelOptions, openCodeIssue, openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
+import { zenGrantExpiresAt } from '../core/opencode.ts';
+import { localModelOptions, openCodeAccess, openCodeIssue, openCodeModelDetail, openCodeWriteHint, useZenGrantExpiry } from './route-models.ts';
 import {
   isLocalAgentRunLive,
   type LocalAgentPreviewSelection,
@@ -216,14 +217,24 @@ export function TaskForm({
   const attachments = useImageAttachments(busy || agent === 'opencode');
   const imagePicker = React.useRef<HTMLInputElement>(null);
   const [error, setError] = React.useState('');
-  // Keep a late preview from restoring results for a previous saved policy.
-  const [preview, setPreview] = React.useState<{ config: RoutingConfig; selection: LocalAgentPreviewSelection }>();
-  const selection = preview?.config === config ? preview.selection : undefined;
+  const [preview, setPreview] = React.useState<{
+    config: RoutingConfig; selection: LocalAgentPreviewSelection; grantUntil: number | undefined;
+  }>();
   const clearFeedback = React.useCallback(() => {
     setPreview(undefined);
     setError('');
   }, []);
   const zh = t('language') === 'zh';
+  const ocStatus = agents.find(s => s.id === 'opencode');
+  const nextGrantExpiry = useZenGrantExpiry(!agent || agent === 'opencode' ? ocStatus : undefined);
+  const hasBinding = (model: string, id: string) =>
+    ocStatus && namedOptions(ocStatus, zh, model).some(a => a.value === id);
+  const grantUntil = (s: LocalAgentPreviewSelection) => s.agent === 'opencode' && s.accountId && ocStatus
+    ? zenGrantExpiresAt(ocStatus, s.accountId, s.model) : undefined;
+  // A late preview must still match the saved policy and the exact live grant.
+  const result = preview?.config === config ? preview.selection : undefined;
+  const selection = result?.agent === 'opencode' && result.accountId &&
+    (!hasBinding(result.model, result.accountId) || preview?.grantUntil !== grantUntil(result)) ? undefined : result;
   // Keep the executor in the selection even when two adapters publish the same ID.
   const [pin, setPin] = React.useState<{ agent: string; id: string; label: string }>();
   const accounts = agents.flatMap(status => {
@@ -236,13 +247,15 @@ export function TaskForm({
   });
   const selected = pin && accounts.find(a => a.agent === pin.agent && a.id === pin.id);
   const modelOptions = React.useMemo(() => localModelOptions(
-    agents.filter(s => s.enabled && (!agent || s.id === agent)), t), [agent, agents, t]);
+    agents.filter(s => s.enabled && (!agent || s.id === agent)), t), [agent, agents, t, nextGrantExpiry]);
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
-  const ocStatus = agents.find(s => s.id === 'opencode');
-  const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model) : undefined;
+  const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
   const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
-  const chooseAgain = zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
+  const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
+  const chooseAgain = agent === 'opencode'
+    ? (zh ? '旧绑定不可用或属于其他执行器。请明确清除或更换选择。' : 'The binding is unavailable or belongs to another executor. Clear or change the selection.')
+    : zh ? '原账号不可用或与执行器不匹配。请重新选择账号或明确改回自动。'
     : 'The selected account is unavailable or belongs to another executor. Choose an account or switch back to automatic.';
   const accountName = (executor: string, id: string) => displayAccount(id,
     agents.find(s => s.id === executor)?.accounts, t('octopusAccount'));
@@ -250,27 +263,31 @@ export function TaskForm({
   const policy = effectiveLocalAgentsConfig(config.localAgents);
   const boundary = mode || (strict ? 'read-only' : localTurnWriteBoundary(policy.writePolicy, selectedCategory));
   const preferred = rule?.primary ?? rule?.fallback;
-  const ocRule = preferred?.channel === 'local' && preferred.agent === 'opencode' &&
-    (!model || model === preferred.model) ? preferred : undefined;
+  // The Host never appends an unbound copy of a pinned provider/model. Keep
+  // stale routes visible without blocking a matching primary or fallback.
+  const matching = [rule?.primary, rule?.fallback].flatMap(e =>
+    e?.channel === 'local' && (!agent || e.agent === agent) && (!model.trim() || e.model === model.trim()) ? [e] : []);
+  const candidates = matching.filter(e => e.agent !== 'opencode' || !e.accountId || !ocStatus || hasBinding(e.model, e.accountId));
+  const staleBinding = matching.length > 0 && !candidates.length;
+  const blocked = staleBinding && !pin;
+  const active = agent === 'opencode' ? candidates[0] ?? matching[0] : preferred;
+  const ocRule = active?.channel === 'local' && active.agent === 'opencode' &&
+    (!model || active.model === model) ? active : undefined;
   const showOpenCode = agent === 'opencode' || (!agent && !!ocRule);
   const hintedModel = ocModel ?? ocStatus?.models.find(m => m.id === ocRule?.model);
   const namedOpenCode = !!pin || !!ocRule?.accountId;
   const modeHint = (choice: LocalAgentWritePolicy) => showOpenCode && !modelIssue
     ? openCodeWriteHint(policy, choice, t, ocStatus, hintedModel, namedOpenCode) : undefined;
-  const savedPins = [rule?.primary, rule?.fallback].flatMap(endpoint =>
-    endpoint?.channel === 'local' && endpoint.accountId && (!agent || endpoint.agent === agent) &&
-      (!model.trim() || endpoint.model === model.trim()) &&
-      (endpoint.agent !== 'opencode' || !!agents.find(s => s.id === 'opencode' &&
-        namedOptions(s, zh, endpoint.model).some(a => a.value === endpoint.accountId)))
-      ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
+  const savedPins = candidates.flatMap(endpoint => endpoint.accountId
+    ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
   const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !savedPins.length;
-  const defaultAccount = savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
+  const defaultAccount = staleBinding ? t('routeStaleBinding') : savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
     : needsKey ? t('routeNeedsAccount') : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
   const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (modelIssue || (needsKey && !selected)) return;
+    if (blocked || modelIssue || (needsKey && !selected)) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const value = (key: string) => String(fields.get(key) ?? '').trim();
@@ -299,8 +316,10 @@ export function TaskForm({
     setError('');
     setPreview(undefined);
     try {
-      if (simulator) setPreview({ config, selection: (await previewWorkbenchRoute(args)).selection });
-      else {
+      if (simulator) {
+        const { selection } = await previewWorkbenchRoute(args);
+        setPreview({ config, selection, grantUntil: grantUntil(selection) });
+      } else {
         // New direct writes use the selected task's owner, never its continuation.
         const directOwner = boundary === 'workspace-write' && policy.agents.opencode?.enabled && openCodeWriteAllowed(policy, boundary) &&
           (showOpenCode || (!agent && !preferred && automaticParticipation('opencode', policy))) &&
@@ -372,13 +391,13 @@ export function TaskForm({
         </> : <input name="model" value={model} onChange={e => setModel(e.currentTarget.value)} placeholder={t('octopusAuto')} />}
         {ocModel && <small>{openCodeModelDetail(ocModel, t, namedOpenCode)}</small>}
         {modelIssue && <span role="alert">{modelIssue}</span>}
-        {needsKey && !selected && <span role="alert">{t(accounts.length ? 'routeNeedsAccount' : 'routeNoAccount')}</span>}
+        {needsKey && !selected && !blocked && <span role="alert">{t(accounts.length ? 'routeNeedsAccount' : 'routeNoAccount')}</span>}
       </label>
       {(accounts.length > 0 || pin || savedPins.length > 0) && <label>
-        {t('octopusAccount')}
+        {accountLabel}
         <OctopusSelect
-          aria-label={t('octopusAccount')}
-          aria-invalid={unavailable}
+          aria-label={accountLabel}
+          aria-invalid={unavailable || blocked}
           disabled={busy}
           value={pin ? JSON.stringify([pin.agent, pin.id]) : ''}
           onChange={value => {
@@ -548,7 +567,10 @@ export function TaskForm({
             </label>}
           </details>
         )}
-        <button className="oct-primary" disabled={busy || unavailable || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
+        {blocked && <span role="alert">{zh
+          ? '此场景的 OpenCode 旧绑定不可用。请在「场景路由」解除或修复旧绑定，或为本次任务另选模型或绑定。'
+          : 'The saved OpenCode binding is unavailable. Clear or repair it in Scenario routing, or choose a different model or binding for this task.'}</span>}
+        <button className="oct-primary" disabled={busy || unavailable || blocked || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
           {busy ? '…' : t(simulator ? 'octopusSimulate' : 'octopusStart')}
         </button>
       </fieldset>

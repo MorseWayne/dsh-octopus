@@ -1149,12 +1149,12 @@ export class ReviewedDispatcher {
         if (candidate.agent && (choice.agent !== candidate.agent || choice.model !== candidate.model)) continue;
         if (choice.agent === 'opencode') {
           if (choice.accountId !== pinnedAccount || (open && choice.accountId !== undefined))
-            throw new PreparationRefused('OpenCode account changed during preflight.');
+            throw new PreparationRefused('OpenCode binding changed during preflight.');
           // The child receives a complete tuple even when the caller supplied
           // only one field. Never let that rewrite manufacture a billing pair.
           if (pinnedAccount && !openCodePairMatches(pinnedAccount, choice.model,
             typeof accountId === 'string' ? accountId : undefined, typeof modelId === 'string' ? modelId : undefined, rule))
-            throw new PreparationRefused('Specify both the OpenCode account and full model ID.');
+            throw new PreparationRefused('Specify both the legacy OpenCode binding and full model ID.');
         }
         const body = JSON.stringify({category:cat.id,prompt:args.prompt,description:args.description,agent:choice.agent,model:choice.model,
           ...(requireTaskReport && {require_task_report:true}),

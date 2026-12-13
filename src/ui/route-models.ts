@@ -1,7 +1,8 @@
+import * as React from 'react';
 import { availableModelEfforts, hasAutomaticOpenCodeModel, isBuiltinLocalAgentId, participatesInRoute,
   openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
   type LocalAgentsConfig, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
-import { isOpenCodeCode, openCodeMessage, openCodeReady } from '../core/opencode.ts';
+import { isOpenCodeCode, liveZenGrant, openCodeMessage, openCodeReady } from '../core/opencode.ts';
 import type { RouteEndpoint, ScenarioRouteRule } from '../core/scenario-routing.ts';
 import type { OctopusSelectOption } from './OctopusSelect.tsx';
 import type { Translate } from './settings-copy.ts';
@@ -30,7 +31,7 @@ function supportsOpenCodeWrite(m: OpenCodeModelInfo) {
 
 export function openCodeModelDetail(m: OpenCodeModelInfo, t: Translate, named = false) {
   const price = m.openCode?.price;
-  return [t(named ? 'octopusAccount' : openCodeAnonymous(m) ? 'routeAnonymous' : 'routeAccountOnly'),
+  return [t(named ? 'routeLegacyBinding' : openCodeAnonymous(m) ? 'routeAnonymous' : 'routeAccountOnly'),
     t(price === 'free' ? 'routeFree' : price === 'paid' ? 'routePaid' : 'routeUnknownPrice'),
     t(!named && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag')].join(' · ');
 }
@@ -65,20 +66,45 @@ export function openCodeIssue(status: LocalAgentStatus | undefined, t: Translate
   return t(status.available && !status.models.length ? 'localAgentsDetailEmptyCatalog' : 'localAgentsDetailProbeError');
 }
 
+// A grant can expire without a new probe. Wake only at the next live deadline,
+// which also serves as a cache key for memoized options.
+export function useZenGrantExpiry(status: LocalAgentStatus | undefined) {
+  const [tick, refresh] = React.useState(0);
+  const now = Date.now();
+  let next = Infinity;
+  for (const account of status?.accounts ?? []) {
+    for (const [model, expiresAt] of Object.entries(account.zenPaidUntil ?? {})) {
+      if (liveZenGrant({ model, expiresAt }, now)) next = Math.min(next, expiresAt);
+    }
+  }
+  React.useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, next - Date.now()));
+    return () => clearTimeout(timer);
+  }, [next, tick]);
+  return next;
+}
+
+// This is the isolated probe's inventory only. Keep unauthorized billing
+// candidates in the legacy consent editor, out of all model pickers.
+export function openCodeAccess(status: LocalAgentStatus, model: LocalAgentModelEntry) {
+  if (status.id !== 'opencode') return;
+  const keyless = availableModelEfforts(status, model) !== undefined;
+  const legacy = status.accounts?.some(a => a.explicitOnly && !!a.accountId &&
+    availableModelEfforts(status, model, a.accountId) !== undefined);
+  if (keyless || legacy) return { keyless, legacy };
+}
+
 /** Only live observations are choices. A saved endpoint is displayed separately if it disappears. */
 export function localModelOptions(statuses: readonly LocalAgentStatus[], t: Translate): OctopusSelectOption[] {
   return statuses.flatMap(status => {
     const openCode = status.id === 'opencode';
-    const unavailable = openCode && openCodeIssue(status, t);
-    return status.models.map(m => {
+    return status.models.filter(m => !openCode || openCodeAccess(status, m)).map(m => {
       const endpoint: RouteEndpoint = { channel: 'local', agent: status.id, model: m.id };
-      const issue = unavailable || (openCode && !availableModelEfforts(status, m) &&
-        !status.accounts?.some(a => availableModelEfforts(status, m, a.accountId)) && t('routeNoAccount'));
       return {
         value: JSON.stringify(endpoint), label: status.label + ' / ' + m.id,
         group: openCode ? status.label + ' · ' + m.id.split('/')[0] : status.label,
-        detail: [openCode && openCodeModelDetail(m, t), issue, m.label !== m.id && m.label].filter(Boolean).join(' · '),
-        disabled: !!issue,
+        detail: [openCode && openCodeModelDetail(m, t), m.label !== m.id && m.label].filter(Boolean).join(' · '),
       };
     });
   });

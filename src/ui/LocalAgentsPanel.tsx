@@ -32,7 +32,7 @@ import { getSharedStatusStore } from './agy/status-store.ts';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
 import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
-import { openCodeModelDetail, openCodeWriteHint } from './route-models.ts';
+import { openCodeWriteHint } from './route-models.ts';
 import { Icon } from './ModelPicker.tsx';
 import { HostCapabilitiesSection, sharedToolsSummary } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
@@ -766,7 +766,7 @@ export function LocalAgentsPanel({
           entry.fastMode !== savedLocalCfg.agents[id]?.fastMode;
         const agentLabel = formatSharedToolsAgentLabel(id, status);
         const managed = id === 'codex' || id === 'opencode';
-        const namedCount = managed && status?.accounts?.filter(isNamed).length;
+        const namedCount = id === 'codex' && status?.accounts?.filter(isNamed).length;
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
         const hasAccounts = managed || (id === 'agy' && !!renderAgyConsole);
@@ -857,12 +857,10 @@ export function LocalAgentsPanel({
           </div>
         );
 
-        const modelsDisclosure = expandedModels[id] && summary.modelCount > 0 && (
+        const modelsDisclosure = id !== 'opencode' && expandedModels[id] && summary.modelCount > 0 && (
           <div id={`${instance}-${id}-models`} className="dtr-local-models-list">
             {capText && <div className="dtr-muted">{capText}</div>}
-            {id === 'opencode'
-              ? summary.models.map(m => <div key={m.id}>{m.id} · {openCodeModelDetail(m, t)}</div>)
-              : summary.models.map(m => m.label).join(' · ')}
+            {summary.models.map(m => m.label).join(' · ')}
           </div>
         );
 
@@ -885,8 +883,7 @@ export function LocalAgentsPanel({
             {(hasAccounts || accountText || summary.modelCount > 0 || capText) && (
               <div className="dtr-local-row-summary">
                 {accountText && <span>{accountText}</span>}
-                {!!namedCount && readyChannel !== 'managed' && <span>{id === 'opencode'
-                  ? (zh ? '需指定的账号' : 'Accounts requiring explicit selection') : (zh ? '受管账号' : 'Managed accounts')} · {namedCount}</span>}
+                {!!namedCount && readyChannel !== 'managed' && <span>{zh ? '受管账号' : 'Managed accounts'} · {namedCount}</span>}
                 {hasAccounts && <button type="button" data-account-toggle={id} className={(offerLogin || offerAgyLogin) && !accountsOpen ? 'dtr-primary' : 'dtr-link'} aria-expanded={accountsOpen}
                   id={accountsId + '-toggle'} aria-controls={accountsOpen ? accountsId : undefined}
                   onClick={accountsOpen ? closeAccounts : () => {
@@ -898,7 +895,7 @@ export function LocalAgentsPanel({
                     : offerAgyLogin ? t('localAgentsActionAgyAddAccount')
                     : offerLogin ? (zh ? '添加 Codex 账号' : 'Add Codex account') : t('agentManage')}
                 </button>}
-                {summary.modelCount > 0 && (
+                {id !== 'opencode' && summary.modelCount > 0 && (
                   <>
                     <span>{status?.available === false
                       ? (zh ? '目录模型' : 'Catalog only') + ' · ' + summary.modelCount
@@ -919,6 +916,11 @@ export function LocalAgentsPanel({
             )}
 
             {modelsDisclosure}
+            {id === 'opencode' && (accountsOpen || summary.state === 'ready') &&
+              summary.freshness !== 'checking' && summary.freshness !== 'refreshing' &&
+              <ControlledModels t={t} onOpenRouting={onOpenRouting}
+                status={summary.savedEnabled && summary.freshness === 'live' && !hasDraftChange &&
+                  (expiresAt === undefined || expiresAt > Date.now()) ? status : undefined}/>}
 
             {hasAccounts && accountsOpen && <div id={accountsId} className="dtr-agent-accounts" onKeyDown={event => {
               if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing && id !== 'agy') {
@@ -926,14 +928,9 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <>
-                <OpenCodeProviders zh={zh} disabled={disabled}/>
-                <ControlledModels zh={zh} status={summary.savedEnabled && summary.freshness === 'live' &&
-                  !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange &&
-                  (expiresAt === undefined || expiresAt > Date.now()) ? status : undefined}/>
-              </>}
+              {id === 'opencode' && <OpenCodeProviders zh={zh} disabled={disabled}/>}
               {managed ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
-                initialAdd={offerLogin} onOpenRouting={onOpenRouting}
+                initialAdd={offerLogin}
                 status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
                 bindings={accountId => bindingLabels(id, accountId)}
                 refresh={() => void store.refreshAfterChange()} />

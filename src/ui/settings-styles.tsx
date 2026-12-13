@@ -762,13 +762,28 @@ const CSS = `
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-[data-agent-id="opencode"] .dtr-agent-accounts { font-size: 13px; line-height: 1.5; }
+[data-agent-id="opencode"] :is(.dtr-agent-accounts, .dtr-controlled-models) { font-size: 13px; line-height: 1.5; }
+.dtr-controlled-models { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.dtr-controlled-models details { min-inline-size: 0; overflow-wrap: anywhere; }
+.dtr-providers .dtr-field { color: var(--dtr-ink); font-size: inherit; }
+.dtr-providers input[type=search] { caret-color: var(--dtr-accent); }
+.dtr-native-text { scroll-margin-block: 12px 8rem; }
+.dtr-native-text .dtr-field { font: inherit; color: var(--dtr-ink); }
+.dtr-native-text textarea {
+  box-sizing: border-box; inline-size: 100%; min-inline-size: 0; padding: 8px 10px;
+  font: inherit; resize: vertical; overflow-wrap: anywhere; color: var(--dtr-ink);
+  background: var(--dtr-base); border: 1px solid var(--dtr-border); border-radius: 8px;
+  caret-color: var(--dtr-accent); scrollbar-color: var(--dtr-border) transparent;
+}
+.dtr-native-text label:has(input[type=checkbox]) { display: flex; align-items: baseline; gap: 8px; }
+.dtr-native-text input[type=checkbox] { flex-shrink: 0; accent-color: var(--dtr-accent); }
+.dtr-provider-list summary:focus-visible { outline-offset: -2px; }
 .dtr-provider-list, .dtr-controlled-models .dtr-local-models-list {
   max-block-size: min(45vh, 26rem); overflow: auto; overscroll-behavior: contain;
   scrollbar-color: var(--dtr-border) transparent;
 }
-[data-agent-id="opencode"] .dtr-agent-accounts summary { padding-block: 7px; cursor: pointer; color: var(--dtr-ink); }
-[data-agent-id="opencode"] .dtr-agent-accounts summary:hover { color: var(--dtr-accent); }
+[data-agent-id="opencode"] :is(.dtr-agent-accounts, .dtr-controlled-models) summary { padding-block: 7px; cursor: pointer; color: var(--dtr-ink); }
+[data-agent-id="opencode"] :is(.dtr-agent-accounts, .dtr-controlled-models) summary:hover { color: var(--dtr-accent); }
 .dtr-provider-list details + details { border-block-start: 1px solid var(--dtr-border-soft); }
 .dtr-provider-list details > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 12px; padding-block: 4px; }
 .dtr-provider-list bdi { min-inline-size: 0; overflow-wrap: anywhere; }

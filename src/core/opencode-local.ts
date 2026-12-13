@@ -1,4 +1,4 @@
-import { OPEN_CODE_LOCAL_ISSUES, type OpenCodeLocalPreview, type OpenCodeLocalProvider } from './local-agent-accounts.ts';
+import type { OpenCodeLocalProvider } from './local-agent-accounts.ts';
 
 const reserved = /^(?:opencode|constructor|prototype|__proto__)$/i;
 const token = /(?:^|[./:_-])(?:sk|ghp|github_pat|bearer)[-_]/i;
@@ -46,16 +46,4 @@ export function publicProvider({ provider, baseURL, models, source }: OpenCodeLo
   const scope = { provider, baseURL, models, source };
   if (!validLocalProvider(scope)) throw new Error('Invalid OpenCode provider');
   return scope;
-}
-
-export function publicPreview(result: OpenCodeLocalPreview): OpenCodeLocalPreview {
-  if (!Array.isArray(result?.providers) || result.providers.length > 32 || !Array.isArray(result.issues))
-    throw new Error('Invalid OpenCode preview');
-  return {
-    providers: result.providers.map(row => {
-      if (typeof row?.token !== 'string' || !/^[a-f0-9]{48}$/.test(row.token)) throw new Error('Invalid OpenCode preview');
-      return { ...publicProvider(row), token: row.token };
-    }),
-    issues: OPEN_CODE_LOCAL_ISSUES.filter(issue => result.issues.includes(issue)),
-  };
 }

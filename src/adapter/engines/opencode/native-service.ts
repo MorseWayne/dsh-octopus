@@ -1,17 +1,26 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { OPEN_CODE_VERSION } from '../../../core/opencode.ts';
-import { modelLimit, providerLimit, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
+import { modelLimit, providerLimit, publicSnapshot, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
+import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
+  type NativeTextRequest } from '../../../core/opencode-native-text.ts';
 import { lockService } from './service-peer.ts';
 import { projectProviders, serviceRows } from './service-catalog.ts';
+import { nativeTextTargets } from './native-text-targets.ts';
 
 const limits = { info: 64 * 1024, integration: 1024 * 1024, provider: 2 * 1024 * 1024, model: 16 * 1024 * 1024 };
 type Service = Awaited<ReturnType<typeof lockService>>;
+type Send = { model: {providerID: string; id: string}; prompt: string; beforeSend(): void };
+type Targets = ReadonlyMap<string, string>;
+const nonce = () => randomBytes(24).toString('hex');
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+const viewMs = 5 * 60_000;
 
-// One direct socket per GET. Supplying createConnection without an agent
-// prevents pooling, proxy resolution and any fallback dial after verification.
-async function read(service: Service, resource: keyof typeof limits, signal: AbortSignal) {
+// One direct, verified socket per request. No pooling, proxy resolution,
+// redirects, fallback dial or automatic resend after an ambiguous failure.
+async function exchange(service: Service, resource: keyof typeof limits | Send, signal: AbortSignal) {
   signal.throwIfAborted();
   const host = '127.0.0.1';
   const socket = connect({ host, port: service.port, family: 4, signal });
@@ -21,23 +30,35 @@ async function read(service: Service, resource: keyof typeof limits, signal: Abo
     const authorization = await service.authorize(socket);
     signal.throwIfAborted();
     if (socket.destroyed || !socket.writable) throw new Error();
-    const req = request({ host, port: service.port, method: 'GET', path: '/api/' + resource, signal,
+    const send = typeof resource !== 'string';
+    const limit = send ? 192 * 1024 : limits[resource];
+    const path = send ? '/api/experimental/generate/text' : '/api/' + resource;
+    const payload = send ? JSON.stringify({ model: resource.model, prompt: resource.prompt }) : undefined;
+    if (send) {
+      service.checkOutput(resource.prompt.replace(/[\s\u200b-\u200f\ufeff]/g, ''));
+      resource.beforeSend();
+    }
+    const req = request({ host, port: service.port, method: send ? 'POST' : 'GET', path, signal,
       maxHeaderSize: 8192, createConnection: () => socket });
     req.on('error', () => socket.destroy());
     req.setHeader('Authorization', authorization);
     req.setHeader('Accept', 'application/json');
     req.setHeader('Connection', 'close');
+    if (payload) {
+      req.setHeader('Content-Type', 'application/json');
+      req.setHeader('Content-Length', Buffer.byteLength(payload));
+    }
     const response = once(req, 'response', { signal });
-    req.end();
+    req.end(payload);
     const [res] = await response as [IncomingMessage];
     if (res.statusCode !== 200 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(res.headers['content-type'] ?? '') ||
-        res.headers['content-encoding'] || Number(res.headers['content-length']) > limits[resource]) throw new Error();
+        res.headers['content-encoding'] || Number(res.headers['content-length']) > limit) throw new Error();
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of res) {
       signal.throwIfAborted();
       bytes += chunk.length;
-      if (bytes > limits[resource]) throw new Error();
+      if (bytes > limit) throw new Error();
       chunks.push(chunk);
     }
     if (!res.complete) throw new Error();
@@ -45,23 +66,148 @@ async function read(service: Service, resource: keyof typeof limits, signal: Abo
   } finally { socket.destroy(); }
 }
 
-export async function readNativeProviders(caller: AbortSignal): Promise<ProviderSnapshot> {
+async function inspect(service: Service, signal: AbortSignal) {
+  const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
+  if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
+  const rows = async (name: 'integration' | 'provider' | 'model', limit: number) =>
+    serviceRows(await exchange(service, name, signal), service.home, limit);
+  const integrations = await rows('integration', providerLimit);
+  const providers = await rows('provider', providerLimit);
+  const models = await rows('model', modelLimit);
+  const snapshot = projectProviders(integrations, providers, models);
+  service.checkOutput(JSON.stringify(snapshot));
+  const targets = nativeTextTargets(service.instance, integrations, providers, models);
+  signal.throwIfAborted();
+  return { snapshot, targets, integrations };
+}
+
+export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void): Promise<ProviderSnapshot> {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
   try {
     const service = await lockService(signal);
     try {
-      const info = await read(service, 'info', signal) as { version?: unknown; pid?: unknown };
-      if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
-      const rows = async (name: 'integration' | 'provider' | 'model', limit: number) =>
-        serviceRows(await read(service, name, signal), service.home, limit);
-      const result = projectProviders(await rows('integration', providerLimit), await rows('provider', providerLimit),
-        await rows('model', modelLimit));
-      service.checkOutput(JSON.stringify(result));
-      signal.throwIfAborted();
-      return result;
+      const { snapshot, targets } = await inspect(service, signal);
+      observe?.(targets);
+      return snapshot;
     } finally { await service.close(); }
   } catch {
     // Filesystem errors, native response bodies and parser diagnostics are private.
     throw new Error('OpenCode service unavailable');
   }
+}
+
+function answer(body: unknown, service: Service, integrations: Record<string, unknown>[]) {
+  if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !('data' in body)) throw new Error();
+  const { data } = body;
+  if (!data || typeof data !== 'object' || Object.keys(data).length !== 1 || !('text' in data) ||
+      !safeNativeText(data.text, nativeAnswerLimit)) throw new Error();
+  service.checkOutput(data.text.replace(/[\s\u200b-\u200f\ufeff]/g, ''));
+  // Reject literal credential metadata echoed by the peer. Never store the
+  // connection rows or use their IDs for choosing an account.
+  for (const { connections } of integrations) {
+    if (!Array.isArray(connections)) continue;
+    for (const c of connections) {
+      if (c.type !== 'credential') continue;
+      for (const marker of [c.id, c.label]) {
+        if (typeof marker === 'string' && marker && (data.text === marker ||
+            (marker.length >= 8 && data.text.includes(marker)))) throw new Error();
+      }
+    }
+  }
+  return data.text;
+}
+
+const fresh = (issued: number, duration: number) => {
+  const age = Date.now() - issued;
+  return age >= 0 && age < duration;
+};
+
+// One owner route lifetime, one catalog and one pending review. No prompt,
+// answer, account identifier, connection object or credential is retained.
+export function createNativeProviderActions(read: typeof readNativeProviders, textScope: () => object | undefined) {
+  type Offer = { offer: string; target: string };
+  type Scope = { origin: string; issued: number; revision: WeakRef<object> };
+  let view: Scope & { offers: Map<string, Offer> } | undefined;
+  let review: Scope & { ticket: string; model: string; promptHash: string; target: string } | undefined;
+  function currentScope() {
+    try {
+      const saved = textScope();
+      if (saved && typeof saved === 'object') return saved;
+    } catch { /* Invalid or absent settings leave discovery read-only. */ }
+  }
+  function authorized(scope: Scope) {
+    const revision = scope.revision.deref();
+    return !!revision && currentScope() === revision;
+  }
+  let viewExpiry: NodeJS.Timeout | undefined;
+  let reviewExpiry: NodeJS.Timeout | undefined;
+  function clear() {
+    clearTimeout(viewExpiry);
+    clearTimeout(reviewExpiry);
+    view = undefined;
+    review = undefined;
+  }
+  return {
+    clear,
+    async discover(origin: string, signal: AbortSignal) {
+      clear();
+      const saved = currentScope();
+      let targets: Targets = new Map();
+      const result = publicSnapshot(await read(signal, rows => { targets = rows; }));
+      signal.throwIfAborted();
+      result.textEnabled = !!saved && currentScope() === saved;
+      const offers = new Map<string, Offer>();
+      for (const source of result.sources) for (const model of source.models) {
+        delete model.textOffer;
+        const target = targets.get(model.ref);
+        if (!target || !result.textEnabled || !model.text || !model.enabled) continue;
+        model.textOffer = nonce();
+        offers.set(model.ref, { offer: model.textOffer, target });
+      }
+      if (saved && offers.size) {
+        view = { origin, issued: Date.now(), offers, revision: new WeakRef(saved) };
+        viewExpiry = setTimeout(() => { view = undefined; }, viewMs).unref();
+      }
+      return result;
+    },
+    prepare(origin: string, action: Extract<NativeTextRequest, {action:'prepareText'}>) {
+      const row = view?.offers.get(action.model);
+      if (!view || view.origin !== origin || !authorized(view) || !fresh(view.issued, viewMs) || !row || row.offer !== action.offer ||
+          action.review !== true) return;
+      clearTimeout(reviewExpiry);
+      reviewExpiry = setTimeout(() => { review = undefined; }, nativeReviewMs).unref();
+      review = { origin, revision: view.revision, model: action.model, target: row.target, promptHash: digest(action.prompt),
+        ticket: nonce(), issued: Date.now() };
+      return { ticket: review.ticket, model: review.model, expiresAt: review.issued + nativeReviewMs };
+    },
+    async send(origin: string, action: Extract<NativeTextRequest, {action:'sendText'}>, caller: AbortSignal,
+      stillSecure: () => boolean) {
+      const pending = review;
+      if (!pending || origin !== pending.origin || action.ticket !== pending.ticket) return { error: 'review_required' };
+      clear(); // Atomic consumption, before any await, including attempts with a changed payload.
+      const model = nativeTextModel(action.model);
+      if (!model || !authorized(pending) || !fresh(pending.issued, nativeReviewMs) || pending.model !== action.model ||
+          pending.promptHash !== digest(action.prompt) || action.confirmSend !== true ||
+          action.allowRetries !== true || action.acceptMultipleCharges !== true) return { error: 'review_required' };
+      let submitted = false;
+      const signal = AbortSignal.any([caller, AbortSignal.timeout(nativeSendMs)]);
+      try {
+        const service = await lockService(signal);
+        try {
+          const { targets, integrations } = await inspect(service, signal);
+          if (targets.get(action.model) !== pending.target) throw new Error();
+          const body = await exchange(service, { model: {providerID:model.provider.id, id:model.id}, prompt: action.prompt, beforeSend() {
+            signal.throwIfAborted();
+            if (!fresh(pending.issued, nativeReviewMs) || !stillSecure() || !authorized(pending)) throw new Error();
+            submitted = true;
+          } }, signal);
+          signal.throwIfAborted();
+          if (!authorized(pending) || !stillSecure()) throw new Error();
+          return { text: answer(body, service, integrations) };
+        } finally { await service.close(); }
+      } catch {
+        return { error: submitted ? 'outcome_unknown' : 'text_unavailable' };
+      }
+    },
+  };
 }

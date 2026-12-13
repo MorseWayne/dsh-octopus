@@ -29,14 +29,6 @@ export interface OpenCodeLocalProvider {
   models: string[];
   source: 'config' | 'login';
 }
-export const OPEN_CODE_LOCAL_ISSUES = [
-  'config', 'unsafe', 'format', 'package', 'target', 'models', 'credential', 'disabled', 'ignored',
-] as const;
-export type OpenCodeLocalIssue = typeof OPEN_CODE_LOCAL_ISSUES[number];
-export interface OpenCodeLocalPreview {
-  providers: (OpenCodeLocalProvider & { token: string })[];
-  issues: OpenCodeLocalIssue[];
-}
 export const OPENCODE_PAID_MODEL_LIMIT = 16;
 export const OPENCODE_PAID_DURATION_MS = 24 * 60 * 60 * 1000;
 export interface ZenPaidGrant {
@@ -44,15 +36,12 @@ export interface ZenPaidGrant {
   expiresAt: number;
 }
 export type OpenCodeAccountAction = AccountAction
-  | { action: 'add'; label: string; apiKey: string }
-  | { action: 'previewLocal'; authorize: true }
-  | { action: 'bindLocal'; token: string; label: string; acceptCharges: true }
   | { action: 'grantPaid'; accountId: string; model: string; confirmCharges: true }
   | { action: 'revokePaid'; accountId: string; model: string };
 export interface OpenCodeAccountList extends AccountList {
   accounts: (ManagedAccount & { paidModels?: ZenPaidGrant[] })[];
-  /** Check before collecting a key. Never send a test key to discover transport support. */
-  canSubmitApiKey: boolean;
+  /** Whether the listener permits billing consent for an existing Zen binding. */
+  canGrantPaid: boolean;
 }
 
 export const CODEX_ACCOUNTS_PATH = 'api/octopus/accounts/codex';

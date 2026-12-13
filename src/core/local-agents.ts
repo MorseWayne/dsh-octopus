@@ -1055,7 +1055,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   if (status.id === 'opencode') {
     if (pin === undefined) {
       if (!openCodeAnonymous(model) || !openCodeModelAvailable(status, model.id)) {
-        excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' requires an explicitly selected OpenCode account.'});
+        excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' is unavailable for keyless OpenCode dispatch.'});
         return;
       }
       return supportsImage() ? { quotaState: quotaForModel(manifest, model, status) } : undefined;
@@ -1065,7 +1065,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
       return;
     }
   }
-  // Adding an optional key must not change how an unbound turn runs.
+  // Explicit-only bindings never affect an unbound turn.
   if ((!status.accounts && (pin === undefined || pin === manifest?.implicitAccountId)) ||
        (pin === undefined && manifest?.anonymousWithExplicitKeys))
     return supportsImage() ? { quotaState: quotaForModel(manifest, model, status) } : undefined;

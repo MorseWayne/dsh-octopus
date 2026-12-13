@@ -3285,7 +3285,7 @@ export class LocalAgentTools {
 
     this.registry.register(defineTool({
       name: LOCAL_AGENT_STATUS_TOOL,
-      description: 'Inspect local CLI agents: readiness, automatic routing preferences, live available models, channel priority (dsh-first or local-first), write policy, and model exception rules.',
+      description: 'Inspect local CLI agents: readiness, automatic routing preferences, live available models, channel priority (dsh-first or local-first), write policy, and model exception rules. OpenCode reports its isolated catalog. Native sign-ins are excluded from agent dispatch. Legacy bindings advertise their own eligible model IDs.',
       parameters: {
         refresh: { type: 'boolean', description: 'Set true to bypass cache and re-probe local CLI binaries and models.' },
       },
@@ -3372,7 +3372,7 @@ export class LocalAgentTools {
         },
         approval_policy: { type: 'string', enum: [...DELEGATED_APPROVAL_POLICIES], description: 'AGY only. Omit to inherit the policy on resume.' },
         account_id: { type: 'string', description: 'Alias of accountId. Use only one spelling.' },
-        accountId: { type: 'string', description: 'Pin an advertised account; omit to keep the current account on resume.' },
+        accountId: { type: 'string', description: 'Pin an advertised account. Omit for keyless OpenCode. Only legacy OpenCode bindings use accountId. Paid Zen turns, including resumes, require the exact binding and model or a matching saved route.' },
         // The Host checks enums before execute. The empty sentinel never enters the adapter registry.
         agent: { type: 'string', enum: [...this.adapterRegistry.ids(), ''], description: 'Omit to follow the saved scenario or auto-select from participating agents, or to keep the original agent on resume. OpenCode automatic routing requires a saved opt-in and a free keyless model. Only pin an executor on user request or to follow a scenario rule.' },
         model: { type: 'string', description: 'Optional one-time model override explicitly requested by the user. Use the full provider/model ID for OpenCode.' },

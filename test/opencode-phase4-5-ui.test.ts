@@ -145,7 +145,8 @@ async function loadStatefulUiBundle(
 
   const record = (type: unknown, props: Record<string, any> | null, children?: unknown) => {
     if (typeof type === 'function' && props?.options) controls.push({tag:'picker', text:'', props});
-    if ((type === 'button' || type === 'input' || type === 'form' || type === 'select') && props) {
+    if (type === 'section' && props?.onKeyDown) controls.push({tag:'section', text:'', props});
+    if ((type === 'button' || type === 'input' || type === 'textarea' || type === 'form' || type === 'select') && props) {
       controls.push({
         tag: type,
         text: flattenText(children !== undefined ? children : props.children).trim(),
@@ -1140,6 +1141,155 @@ test('Workbench preview and new tasks use saved OpenCode policy unless explicitl
   assert.equal(calls[2]!.body.accountId,undefined);
 });
 
+const bindingForm = `
+  export { TaskForm } from './src/ui/OctopusWorkbench.tsx';
+  import { createDefaultRoutingConfig } from './src/core/routing-policy.ts';
+  import { createDefaultLocalAgentsConfig } from './src/core/local-agents.ts';
+  export function config(rule) {
+    const localAgents = createDefaultLocalAgentsConfig();
+    localAgents.agents.opencode = { enabled:true };
+    return { ...createDefaultRoutingConfig(), localAgents, scenarioRoutes:{engineering:JSON.parse(JSON.stringify(rule))} };
+  }
+`;
+
+test('Workbench keeps a revoked same-model scenario pin distinct from keyless and respects explicit alternatives', async t => {
+  const h = await loadStatefulUiBundle(bindingForm);
+  t.after(h.resetHooks);
+  const agent = 'opencode', model = 'opencode/free', other = 'opencode/other';
+  const stale = 'oc-' + '1'.repeat(32), valid = 'oc-' + '2'.repeat(32);
+  const endpoint = { channel: 'local', agent, model };
+  const pinned = { ...endpoint, accountId: stale };
+  const alternate = { ...endpoint, accountId: valid };
+  const agents = [{ id:agent, label:'OpenCode', enabled:true, available:true, version:'2.5.1',
+    models:[model, other].map(id => ({ id, label:id, efforts:[], openCode:{ anonymous:true, price:'free' } })),
+    accounts:[{accountId:valid, label:'Backup', explicitOnly:true, modelsComplete:true, models:[model]}] },
+    ...['codex','agy'].map(id => ({id, label:id, enabled:true, available:true, models:[],
+      accounts:[{accountId:id, label:'Local', signedIn:true}]}))];
+  const render = (rule: object, translate = tEn, simulator = true) => h.render(h.exports.TaskForm, {
+    agents, t:translate, simulator, config:h.exports.config(rule),
+  }).html;
+  const picker = (label: string) => h.controls.find(c => c.tag === 'picker' && c.props['aria-label'] === label)!.props;
+  const disabled = () => h.controls.find(c => c.props.className === 'oct-primary')!.props.disabled;
+  const only = { primary:pinned };
+  const config = h.exports.config(only);
+  assert.doesNotMatch(h.render(h.exports.TaskForm, { t:tEn, config, simulator:true, agents:[], accountsReady:false }).html,
+    /Clear or repair|Default without a key/);
+  assert.match(render(only, tZh, false), /场景路由.*解除或修复/);
+  assert.ok(disabled());
+  render(only);
+  picker(en.localAgentsFactModel).onChange(JSON.stringify(endpoint));
+  const blocked = render(only);
+  assert.match(blocked, /Clear or repair it in Scenario routing/);
+  assert.ok(!blocked.includes(stale) && !blocked.includes(en.routeKeylessDefault));
+  assert.equal(picker(en.routeLegacyBinding).options[0].label, en.routeStaleBinding);
+  assert.ok(disabled());
+  await h.controls.find(c => c.tag === 'form')!.props.onSubmit({ preventDefault(){} });
+  const noBindings = [{...agents[0], accounts:[]}];
+  const removed = h.render(h.exports.TaskForm, { t:tEn, config, simulator:true, agents:noBindings }).html;
+  assert.match(removed, /Clear or repair it in Scenario routing/);
+  assert.ok(!removed.includes(en.routeKeylessDefault) && disabled());
+  const clean = h.render(h.exports.TaskForm, { t:tEn, config:h.exports.config({primary:endpoint}), simulator:true, agents:noBindings });
+  assert.ok(!disabled() && !clean.controls.some(c => c.props['aria-label'] === en.routeLegacyBinding));
+  for (const rule of [{primary:pinned, fallback:alternate}, {primary:alternate, fallback:pinned}]) {
+    assert.match(render(rule), /Use scenario bindings.*Backup/);
+    assert.ok(!disabled());
+  }
+  assert.ok(render({primary:pinned, fallback:endpoint}).includes(en.routeKeylessDefault));
+  assert.ok(!disabled());
+  assert.ok(render({primary:endpoint}).includes(en.routeKeylessDefault));
+  render(only);
+  picker(en.routeLegacyBinding).onChange(JSON.stringify([agent,valid]));
+  assert.doesNotMatch(render(only), /Clear or repair/);
+  assert.ok(!disabled());
+  picker(en.routeLegacyBinding).onChange('');
+  render(only);
+  assert.ok(disabled());
+  picker(en.localAgentsFactModel).onChange(JSON.stringify({...endpoint, model:other}));
+  assert.doesNotMatch(render(only), /Clear or repair/);
+  assert.ok(!disabled());
+  for (const id of ['codex','agy']) {
+    picker(en.octopusExecutor).onChange(id);
+    assert.doesNotMatch(render(only), /Clear or repair/);
+    assert.equal(picker(en.octopusAccount).options[0].label, en.octopusAuto);
+    assert.ok(!disabled());
+  }
+});
+
+test('Zen deadlines refresh memoized choices and invalidate only the expired binding’s preview, including late replies', async t => {
+  let now = 100_000;
+  const timers = new Map<() => void, number>();
+  const advance = (ms: number) => {
+    assert.deepEqual([...timers.values()], [ms]);
+    const fire = [...timers.keys()][0]!;
+    timers.delete(fire);
+    now += ms;
+    fire();
+  };
+  const agent = 'opencode', model = 'opencode/paid', earlier = 'opencode/earlier';
+  const accountId = 'oc-' + '1'.repeat(32), backup = 'oc-' + '2'.repeat(32);
+  const primary = { channel:'local', agent, model, accountId };
+  const agents = [{ id:agent, label:'OpenCode', enabled:true, available:true, version:'2.5.1',
+    models:[model, earlier].map(id => ({id, label:id, efforts:[], openCode:{anonymous:false,price:'paid',origin:'zen'}})),
+    accounts:[
+      {accountId, label:'First', explicitOnly:true, modelsComplete:true, models:[model,earlier],
+        zenPaidUntil:{[model]:now+300, [earlier]:now+100}},
+      {accountId:backup, label:'Backup', explicitOnly:true, modelsComplete:true, models:[model],
+        zenPaidUntil:{[model]:now+600}},
+    ] }];
+  const late = Promise.withResolvers<Response>();
+  const response = () => Response.json({ok:true, selection:{agent,agentLabel:'OpenCode',model,accountId,
+    writeBoundary:'read-only',approvalPolicy:'auto',explanation:{summary:'paid preview',excluded:[]}}});
+  const fetch = t.mock.fn(async () => response());
+  const h = await loadStatefulUiBundle(bindingForm, {
+    window:{location:new URL('https://fixture.invalid/')}, fetch,
+    Date:class extends Date { static now(){ return now; } },
+    setTimeout(fn:()=>void, ms:number) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn:()=>void) { timers.delete(fn); },
+    setInterval:assert.fail,
+    FormData:class extends Map<string,string> {
+      constructor(){ super([['agent',agent],['model',model],['category','deep']]); }
+    },
+  });
+  t.after(h.resetHooks);
+  const config = h.exports.config({primary});
+  const render = () => h.render(h.exports.TaskForm, { t:tEn, config, agents, simulator:true }).html;
+  const models = () => h.controls.find(c => c.tag === 'picker' && c.props['aria-label'] === en.localAgentsFactModel)!.props;
+  const offered = (id:string) => models().options.some((o:{value:string}) => o.value && JSON.parse(o.value).model === id);
+  const submit = () => h.controls.find(c => c.tag === 'form')!.props.onSubmit({preventDefault(){}, currentTarget:{}});
+  render();
+  models().onChange(JSON.stringify({channel:'local',agent,model}));
+  render();
+  assert.ok(offered(earlier) && offered(model));
+  await submit();
+  assert.match(render(), /paid preview/);
+  advance(100);
+  assert.match(render(), /paid preview/);
+  assert.ok(!offered(earlier) && offered(model));
+  advance(200);
+  assert.doesNotMatch(render(), /paid preview/);
+  assert.ok(offered(model), 'the backup still has a live grant');
+  assert.equal(h.controls.find(c => c.props.className === 'oct-primary')!.props.disabled, true);
+  advance(300);
+  assert.doesNotMatch(render(), /paid preview/);
+  assert.ok(!offered(model));
+  assert.equal(timers.size, 0);
+  assert.equal(fetch.mock.callCount(), 1);
+  h.resetHooks();
+  now = 100_000;
+  fetch.mock.mockImplementation(() => late.promise);
+  render();
+  const pending = submit();
+  advance(100);
+  render();
+  advance(200);
+  late.resolve(response());
+  await pending;
+  assert.doesNotMatch(render(), /paid preview/);
+  h.resetHooks();
+  assert.equal(timers.size, 0);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
 test('native OpenCode worktrees open a scoped review before any Smart merge POST across the dock, session and diff views', async t => {
   const sessionId = 'native-owner';
   const native = makeRun({runId:'native', sessionId, agent:'opencode', description:'Native changes',
@@ -1265,11 +1415,11 @@ test('only pre-existing OpenCode bindings retain revocation and account-scoped Z
     b.onClick({currentTarget:{}});
   };
   const ready=async (text:string)=>t.waitFor(()=>assert.ok(render().html.includes(text),text));
-  await ready('Manage existing bindings');
+  await ready('Manage legacy bindings');
   assert.doesNotMatch(render().html, /Add account|Bind local provider|type="password"/);
   assert.deepEqual(mock.state.actions,['opencode/hasBindings']);
   assert.doesNotMatch(render().html,/Research|studio/);
-  click('Manage existing bindings');
+  click('Manage legacy bindings');
   await ready('Revoke binding');
   assert.doesNotMatch(render().html, /Add account|Bind local provider|type="password"/);
   assert.ok(props.status.models.some((m:{id:string})=>m.id==='studio/org/model:variant'));
@@ -1301,7 +1451,7 @@ test('only pre-existing OpenCode bindings retain revocation and account-scoped Z
   assert.equal(mock.state.invalid,false);
 });
 
-test('provider view is one-shot, handles stale responses, empty results and retries, and never offers native choices', async t => {
+test('provider view is one-shot, handles stale responses, empty results and retries, and never offers mixed or OAuth sources', async t => {
   const location = new URL('https://settings.test/');
   const calls: RequestInit[] = [];
   const pending = Promise.withResolvers<Response>();
@@ -1350,11 +1500,24 @@ test('provider view is one-shot, handles stale responses, empty results and retr
   assert.match(render().html,/Catalog not ready/);
   await click('Allow and retry');
   const result=render();
-  assert.deepEqual(result.controls.map(c=>c.tag),['button']);
+  assert.deepEqual(result.controls.map(c=>c.tag),['button', 'input']);
+  assert.equal(result.controls[1]?.props.type, 'search');
   assert.match(result.html,/Connected.*OAuth × 1.*API Key × 2.*Environment × 1/);
   assert.match(result.html,/google\/alpha.*Image input.*Tools.*Discovered.*google-ai-plan\/alpha.*Disabled/);
   assert.doesNotMatch(result.html,/private|Save|Add account|type="password"/);
   assert.match(render(true).html,/已连接.*已发现/);
+  const search = (value:string) => {
+    render().controls.find(c => c.props.type === 'search')!.props.onChange({currentTarget:{value}});
+    return render().html;
+  };
+  assert.match(search(' PLAN '), /google-ai-plan\/alpha/);
+  assert.doesNotMatch(render().html, /google\/alpha/);
+  assert.match(search('GOOGLE/ALP'), /google\/alpha/);
+  assert.doesNotMatch(render().html, /google-ai-plan/);
+  assert.match(search('missing'), /No matching providers or models/);
+  assert.match(render(true).html, /未找到匹配的供应商或模型/);
+  assert.match(search('alpha'), /Matching models · 2/);
+  assert.equal(calls.length,3);
   const late = click('Allow another read');
   assert.doesNotMatch(render().html,/google/);
   h.resetHooks();
@@ -1391,12 +1554,12 @@ test('a failed legacy binding check can recover without reading the native servi
   });
   render();
   await t.waitFor(() => assert.match(render().html,/Retry binding check/));
-  assert.doesNotMatch(render().html,/private|Manage existing bindings/);
-  assert.match(render({accounts:[{explicitOnly:true}]}).html,/Manage existing bindings/);
+  assert.doesNotMatch(render().html,/private|Manage legacy bindings/);
+  assert.match(render({accounts:[{explicitOnly:true}]}).html,/Manage legacy bindings/);
   await render().controls[0]!.props.onClick();
   assert.match(render().html,/Retry binding check/);
   await render().controls[0]!.props.onClick();
-  assert.match(render().html,/Manage existing bindings/);
+  assert.match(render().html,/Manage legacy bindings/);
   assert.deepEqual(calls,Array(3).fill('/api/octopus/accounts/opencode {"action":"hasBindings"}'));
 });
 
@@ -1414,15 +1577,271 @@ test('no legacy management for an empty index, including when a public model has
   const entry = (id:string,anonymous=true) => ({id,label:id,efforts:[],openCode:{price:'free',anonymous}});
   const status={id:'opencode',enabled:true,available:true,version:'2.5.1',command:'inert',
     models:[entry('opencode/alpha'),entry('opencode/named',false)]};
-  const props = { agent:'opencode',zh:false,disabled:false,savedEnabled:true,live:true,status,
+  const props = { agent:'opencode',zh:false,t:tEn,disabled:false,savedEnabled:true,live:true,status,
     bindings:()=>[],refresh:assert.fail,initialAdd:true };
   const render=()=>h.render(h.exports.ManagedAccounts,props);
   render();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(render().html,'');
-  const controlled=h.render(h.exports.ControlledModels,props);
+  const openRouting = t.mock.fn();
+  const controlled=h.render(h.exports.ControlledModels,{...props,onOpenRouting:openRouting});
   assert.match(controlled.html,/opencode\/alpha/);
-  assert.doesNotMatch(controlled.html,/named|google/);
+  assert.doesNotMatch(controlled.html,/named|google|[Aa]ccount|[Bb]inding/);
+  assert.equal(controlled.controls.length, 1);
+  assert.equal(controlled.controls[0]!.text, 'Go to Scenario routing');
+  controlled.controls[0]!.props.onClick();
+  assert.equal(openRouting.mock.callCount(), 1);
   assert.match(h.render(h.exports.ControlledModels,{...props,status:undefined}).html,/No Octopus dispatch channel/);
   assert.deepEqual(calls,['/api/octopus/accounts/opencode {"action":"hasBindings"}']);
+});
+
+test('a keyless Host without credential storage has no legacy management prompt', async t => {
+  const location = new URL('https://settings.test/');
+  const h = await loadStatefulUiBundle(`export { ManagedAccounts } from './src/ui/ManagedAccounts.tsx';`, {
+    AbortSignal, location, document:{baseURI:location.href}, fetch: async () => Response.json({}, { status:404 }),
+  });
+  t.after(h.resetHooks);
+  const render = () => h.render(h.exports.ManagedAccounts, { agent:'opencode', zh:true, disabled:false,
+    status:{manifest:{multiAccount:false}}, bindings:()=>[], refresh:assert.fail });
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(render().html, '');
+});
+
+function escapeTextTask(controls: RecordedControl[], isComposing = false) {
+  const section = controls.find(c => c.tag === 'section' && c.props.className.includes('dtr-native-text'))!;
+  let prevented = false, stopped = false;
+  section.props.onKeyDown({ key:'Escape', nativeEvent:{isComposing},
+    preventDefault(){ prevented = true; }, stopPropagation(){ stopped = true; } });
+  assert.equal(prevented, !isComposing);
+  assert.equal(stopped, !isComposing);
+}
+
+test('manual native text reviews exact input, requires both consents, clears on close and never replays after stop', async t => {
+  const location = new URL('https://settings.test/');
+  const model = 'groq/openai/gpt-oss-120b', prompt = '  One request.\n原文  ';
+  const offer = 'a'.repeat(48), ticket = 'b'.repeat(48);
+  const calls: Array<{action:string; [key:string]:unknown}> = [];
+  const copy = t.mock.fn(async (_text:string) => {});
+  const answer = '<script>offline</script>';
+  let pending: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
+  let active: AbortSignal | undefined;
+  const h = await loadStatefulUiBundle("export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';", {
+    AbortSignal, location, document:{baseURI:location.href}, navigator:{clipboard:{writeText:copy}},
+    fetch:async (url:URL, init:RequestInit) => {
+      assert.equal(url.href, location.href + 'api/octopus/opencode/providers');
+      assert.deepEqual([init.method,init.credentials,init.mode,init.cache,init.redirect],
+        ['POST','same-origin','same-origin','no-store','error']);
+      const body = JSON.parse(String(init.body));
+      calls.push(body);
+      if (body.action === 'readProviders') return Response.json({ partial:false, textEnabled:true, sources:[
+        {integration:'groq',providers:['groq'],keys:1,env:0,oauth:0,models:[
+          {ref:model,textOffer:offer,enabled:true,text:true,image:false,tools:false,reasoning:false}]},
+        {integration:'google-ai-plan',providers:['google-ai-plan'],keys:0,env:0,oauth:1,models:[
+          {ref:'google-ai-plan/gemini-4-neon',textOffer:offer,enabled:true,text:true,image:false,tools:false,reasoning:false}]},
+      ] });
+      if (body.action === 'prepareText') {
+        assert.deepEqual(body,{action:'prepareText',review:true,model,prompt,offer});
+        return Response.json({model,ticket,expiresAt:Date.now()+60_000});
+      }
+      assert.deepEqual(body,{action:'sendText',model,prompt,ticket,confirmSend:true,allowRetries:true,acceptMultipleCharges:true});
+      active = init.signal!;
+      return pending ? pending.promise : Response.json({text:answer});
+    },
+  });
+  t.after(h.resetHooks);
+  const render = (zh=false) => h.render(h.exports.OpenCodeProviders,{zh,disabled:false});
+  const button = (name:string) => render().controls.find(c => c.tag==='button' && (c.props['aria-label'] ?? c.text)===name)!.props;
+  const textarea = () => render().controls.find(c => c.tag==='textarea')!.props;
+  const checkboxes = () => render().controls.filter(c => c.props.type==='checkbox');
+  const consent = (i:number) => checkboxes()[i]!.props.onChange({currentTarget:{checked:true}});
+  const prepare = async () => {
+    await button('Allow one read').onClick();
+    assert.equal(render().controls.filter(c => c.text==='One-time text').length, 1);
+    button('One-time text · '+model).onClick();
+    textarea().onChange({currentTarget:{value:'apiKey: private-key'}});
+    assert.equal(button('Review text').disabled,true);
+    textarea().onChange({currentTarget:{value:prompt}});
+    await button('Review text').onClick();
+    assert.equal(textarea().value,prompt);
+    assert.equal(textarea().readOnly,true);
+    assert.match(render(true).html,/Groq.*OpenCode 选择当前 API Key.*自动重试.*3 次.*多次费用/s);
+    assert.ok(render().html.includes(model));
+    assert.equal(checkboxes().length,2);
+    assert.ok(checkboxes().every(c=>!c.props.checked));
+    assert.doesNotMatch(render().html, /aaaaaaaaaaaaa|bbbbbbbbbbbb/);
+  };
+  const send = () => button('Confirm and send this task');
+  await prepare();
+  await send().onClick();
+  consent(0);
+  await send().onClick();
+  assert.deepEqual(calls.map(c=>c.action),['readProviders','prepareText']);
+  consent(1);
+  button('Edit text').onClick();
+  await button('Review text').onClick();
+  assert.ok(checkboxes().every(c=>!c.props.checked));
+  consent(1);
+  assert.ok(send().disabled);
+  consent(0);
+  const start = send().onClick;
+  await Promise.all([start(), start()]);
+  assert.equal(calls.filter(c=>c.action==='sendText').length,1);
+  assert.equal(textarea().value,answer);
+  assert.doesNotMatch(render().html, /<script>|原文/);
+  await button('Copy result').onClick();
+  assert.equal(copy.mock.calls[0]!.arguments[0],answer);
+  button('Close and clear').onClick();
+  assert.doesNotMatch(render().html,/offline|原文|gpt-oss/);
+
+  for (const reason of ['stop','escape','unmount','error','ambiguous','refused']) {
+    h.resetHooks();
+    pending = Promise.withResolvers<Response>();
+    await prepare();
+    consent(0); consent(1);
+    const started = send().onClick();
+    assert.ok(active && !active.aborted);
+    if (reason === 'escape') {
+      escapeTextTask(render().controls, true);
+      assert.ok(!active.aborted);
+      escapeTextTask(render().controls);
+      assert.match(render(true).html, /结果未知.*计费/);
+    }
+    if (reason === 'stop') button('Stop').onClick();
+    if (reason === 'unmount') h.resetHooks();
+    if (reason === 'stop' || reason === 'unmount' || reason === 'escape') assert.ok(active.aborted);
+    pending.resolve(reason === 'ambiguous' ? Response.json({error:'private upstream'}, {status:409})
+      : reason === 'refused' ? Response.json({error:'text_unavailable'}, {status:409})
+      : reason === 'error'
+      ? Response.json({error:'private upstream'}, {status:502})
+      : Response.json({text:'late answer'}));
+    await started;
+    assert.doesNotMatch(render().html,/late answer|private upstream|原文|Confirm and send/);
+    assert.deepEqual(render().controls.filter(c=>c.tag==='button').map(c=>c.text),
+      [reason === 'unmount' ? 'Allow one read' : 'Close and clear']);
+    if (reason === 'refused') assert.match(render().html,/Preflight failed/);
+    else if (reason !== 'unmount') assert.match(render().html,/Outcome unknown.*will not resend/);
+  }
+  assert.equal(calls.filter(c=>c.action==='sendText').length,7);
+});
+
+test('saved-off native text stays read-only and an expired review cannot send', async t => {
+  const location = new URL('https://settings.test/');
+  const model = 'deepseek/deepseek-flash';
+  let enabled = false;
+  let now = 1000;
+  let expire: (() => void) | undefined;
+  const actions: string[] = [];
+  const h = await loadStatefulUiBundle("export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';", {
+    AbortSignal, location, document:{baseURI:location.href},
+    Date:class extends Date { static now() { return now; } },
+    setTimeout(fn:()=>void, delay:number) { assert.equal(delay,60_000); expire = fn; return 1; },
+    clearTimeout() {},
+    fetch:async (_url:URL, init:RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      actions.push(body.action);
+      if (body.action === 'readProviders') return Response.json({partial:false, textEnabled:enabled, sources:[
+        {integration:'deepseek',providers:['deepseek'],keys:1,env:0,oauth:0,models:[
+          {ref:model,textOffer:'d'.repeat(48),enabled:true,text:true,image:false,tools:false,reasoning:true}]},
+      ]});
+      assert.equal(body.action,'prepareText');
+      return Response.json({model,ticket:'a'.repeat(48),expiresAt:now+60_000});
+    },
+  });
+  t.after(h.resetHooks);
+  const render = () => h.render(h.exports.OpenCodeProviders,{zh:false,disabled:false});
+  const button = (label:string) => render().controls.find(c => c.tag==='button' && c.text===label)!.props;
+  await button('Allow one read').onClick();
+  assert.match(render().html,/Enable and save OpenCode/);
+  assert.ok(!render().controls.some(c=>c.text==='One-time text'));
+  enabled = true;
+  await button('Allow another read').onClick();
+  button('One-time text').onClick();
+  render().controls.find(c => c.tag==='textarea')!.props.onChange({currentTarget:{value:'synthetic'}});
+  await button('Review text').onClick();
+  for (const check of render().controls.filter(c=>c.props.type==='checkbox')) check.props.onChange({currentTarget:{checked:true}});
+  const send = button('Confirm and send this task');
+  assert.equal(send.disabled,false);
+  now += 60_000;
+  expire!();
+  await send.onClick();
+  assert.match(render().html,/Confirmation expired/);
+  button('Edit text').onClick();
+  await button('Review text').onClick();
+  assert.ok(render().controls.filter(c=>c.props.type==='checkbox').every(c=>!c.props.checked));
+  assert.deepEqual(actions,['readProviders','readProviders','prepareText','prepareText']);
+});
+
+test('failed or cancelled review keeps the draft and requires a new offer for the exact same model', async t => {
+  const location = new URL('https://settings.test/');
+  const model = 'groq/openai/gpt-oss-120b';
+  const prompt = '  Begin\n' + '保留原文和换行。\n'.repeat(250) + 'End  ';
+  const first = '1'.repeat(48), second = '2'.repeat(48), third = '3'.repeat(48);
+  const catalog = (ref: string, textOffer: string, enabled = true) => {
+    const integration = ref.split('/')[0]!;
+    return Response.json({partial:false, textEnabled:true, sources:[{integration, providers:[integration],
+      keys:1, env:0, oauth:0, models:[{ref,textOffer,enabled,text:true,image:false,tools:false,reasoning:true}]}]});
+  };
+  const late = Promise.withResolvers<Response>();
+  const ticket = () => Response.json({model,ticket:'f'.repeat(48),expiresAt:Date.now()+60_000});
+  const replies = [catalog(model, first), Response.json({error:'review_required'}, {status:409}),
+    catalog('groq/openai/gpt-oss-20b',second), catalog('mistral/openai/gpt-oss-120b',second),
+    catalog(model,second,false), catalog(model,first), catalog(model,second), late.promise, catalog(model,third), ticket()];
+  const calls: unknown[] = [];
+  let signal: AbortSignal | undefined;
+  const h = await loadStatefulUiBundle("export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';", {
+    AbortSignal, location, document:{baseURI:location.href},
+    fetch:async (_url:URL, init:RequestInit) => {
+      calls.push(JSON.parse(String(init.body)));
+      signal = init.signal!;
+      return replies.shift();
+    },
+  });
+  t.after(h.resetHooks);
+  const render = (zh=false) => h.render(h.exports.OpenCodeProviders,{zh,disabled:false});
+  const button = (name:string) => render().controls.find(c => c.tag==='button' && c.text===name)!.props;
+  const textarea = () => render().controls.find(c => c.tag==='textarea')!.props;
+  const read = {action:'readProviders',authorize:true};
+  const prepare = (offer:string) => ({action:'prepareText',review:true,model,prompt,offer});
+  const renew = () => button('Authorize a fresh read').onClick();
+  await button('Allow one read').onClick();
+  button('One-time text').onClick();
+  assert.match(render().html,/5 minutes/);
+  assert.match(render(true).html,/5 分钟/);
+  textarea().onChange({currentTarget:{value:prompt}});
+  await button('Review text').onClick();
+  assert.deepEqual(calls,[read,prepare(first)]);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(textarea().value,prompt);
+    assert.equal(textarea().readOnly,true);
+    assert.deepEqual(render().controls.filter(c=>c.tag==='button').map(c=>c.text),['Close and clear','Authorize a fresh read']);
+    await renew();
+    assert.equal(calls.length,3+i);
+    assert.deepEqual(calls.at(-1),read);
+    assert.ok(render().html.includes(model));
+  }
+  assert.equal(textarea().readOnly,false);
+  assert.equal(textarea().value,prompt);
+  const pending = button('Review text').onClick();
+  assert.deepEqual(calls.at(-1),prepare(second));
+  escapeTextTask(render().controls,true);
+  assert.equal(signal?.aborted,false);
+  escapeTextTask(render().controls);
+  assert.equal(signal?.aborted,true);
+  late.resolve(ticket());
+  await pending;
+  assert.equal(textarea().value,prompt);
+  assert.match(render(true).html,/原文已保留/);
+  await renew();
+  assert.deepEqual(calls.at(-1),read);
+  assert.equal(textarea().value,prompt);
+  await button('Review text').onClick();
+  assert.deepEqual(calls.at(-1),prepare(third));
+  const checks = render().controls.filter(c=>c.props.type==='checkbox');
+  assert.equal(checks.length,2);
+  assert.ok(checks.every(c => !c.props.checked));
+  assert.ok(button('Confirm and send this task').disabled);
+  button('Close and clear').onClick();
+  assert.doesNotMatch(render().html,/保留原文和换行|gpt-oss-120b/);
+  assert.equal(calls.length,10);
 });
