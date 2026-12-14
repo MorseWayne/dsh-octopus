@@ -620,7 +620,7 @@ export class LocalAgentTools {
       dependencies?.policy ?? {}, text => this.ctx.logger.warn(text));
   }
 
-  listShareableHostTools(preferredOwner?: Agent): HostToolCatalogItem[] {
+  listShareableHostTools(preferredOwner?: Agent, options?: { resolveOrigins: boolean }): HostToolCatalogItem[] {
     if (typeof this.ctx.tools?.getAll !== 'function') return [];
     const owner = preferredOwner
       ?? (typeof this.ctx.agents?.list === 'function'
@@ -628,7 +628,7 @@ export class LocalAgentTools {
         : undefined);
     try {
       const auditedRoot = owner ? this.coverage?.auditedRoot?.(owner) : undefined;
-      return listShareableHostToolsCatalog(this.ctx, owner, auditedRoot);
+      return listShareableHostToolsCatalog(this.ctx, owner, auditedRoot, options);
     } catch {
       return [];
     }
@@ -3237,13 +3237,23 @@ export class LocalAgentTools {
     this.registry.set(agent, []);
   }
 
-  refresh(agent: Agent, recover = false): void {
+  private delegationVisible?: boolean;
+
+  refreshVisibility(reason: 'startup' | 'config' | 'registration'): void {
+    // Tool names depend only on whether any local adapter is enabled. Dispatch
+    // still reads the current policy, account and model for every turn.
+    const enabled = this.activeAgents().length > 0;
+    if (reason === 'config' && this.delegationVisible === enabled) return;
+    this.delegationVisible = enabled;
+    for (const agent of this.ctx.agents?.list?.() ?? []) this.refresh(agent, reason === 'startup', enabled);
+  }
+
+  refresh(agent: Agent, recover = false, enabled?: boolean): void {
     if (!this.access.root(agent)) {
       this.registry.set(agent, []);
       return;
     }
-    const active = this.activeAgents();
-    const tools = active.length > 0 ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
+    const tools = (enabled ?? (this.activeAgents().length > 0)) ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
     if (tools.length || this.tracker.list(String(agent.id)).length) {
       tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL, LOCAL_AGENT_WORKTREE_TOOL);
     }
@@ -3860,7 +3870,7 @@ export class LocalAgentTools {
     this.ctx.effect(() => this.adapterRegistry.onRegister(() => {
       removeDelegate();
       removeDelegate = this.registry.register(delegateTool());
-      for (const agent of this.ctx.agents?.list?.() ?? []) this.refresh(agent);
+      this.refreshVisibility('registration');
     }), 'octopus.adapterRegistrations');
 
     this.ctx.tools.include(this.registry);

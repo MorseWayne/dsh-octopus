@@ -1,11 +1,11 @@
+import { loadInteractiveUiModule } from './fixtures/ui-bundle.ts';
+import { worktreeFixtures } from './fixtures/worktree-ui.ts';
+import { makeT } from './native-ui-helpers.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
-import { build } from 'esbuild';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createDefaultLocalAgentsConfig, WORKTREE_CHECK_DEFAULTS } from '../src/core/local-agents.ts';
@@ -16,7 +16,7 @@ import {
   requestSessionSmartMerge,
 } from '../src/ui/local-agent-runs-client.ts';
 import { routingConfigToDraft, routingDraftIssue, routingDraftToConfig } from '../src/ui/routing-editor.ts';
-import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
+import { en, zh } from '../src/ui/settings-copy.ts';
 import {
   buildSessionSmartMergeHistory,
   clearSessionSmartMergeState,
@@ -29,7 +29,6 @@ import {
 } from '../src/ui/worktree-agent-merge.ts';
 
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const require = createRequire(import.meta.url);
 
 test('a fresh page recovers only actionable automatic batches, skipping terminal-only, old, or foreign results', () => {
   const row = (runId: string, sessionId: string, batchId: string, batchStartedAt: number, status: 'merged' | 'needs_attention') =>
@@ -50,127 +49,9 @@ test('a fresh page recovers only actionable automatic batches, skipping terminal
   assert.equal(recovered?.items?.find(i => i.runId === 'waiting')?.decisionToken, 'original-token');
 });
 
-const makeT = (dict: typeof en | typeof zh): Translate => ((key, params) => {
-  let text = dict[key];
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
-}) as Translate;
-
-interface RecordedButton {
-  text: string;
-  props: Record<string, any>;
-}
-
-function flattenText(node: unknown): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(flattenText).join('');
-  if (node && typeof node === 'object' && 'props' in node) {
-    return flattenText((node as { props?: { children?: unknown } }).props?.children);
-  }
-  return '';
-}
-
-async function loadInteractiveUiModule(
-  relPath: string,
-  globals: Record<string, unknown> = {},
-): Promise<{
-  exports: Record<string, any>;
-  buttons: RecordedButton[];
-  clearButtons: () => void;
-}> {
-  const result = await build({
-    entryPoints: [join(rootDir, relPath)],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'browser',
-    target: 'es2022',
-    external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  });
-  const code = result.outputFiles[0]!.text;
-  const buttons: RecordedButton[] = [];
-  const realJsxRuntime = require('react/jsx-runtime');
-  const wrapJsx = (fn: (...args: any[]) => any) => (type: any, props: any, key?: any) => {
-    if (type === 'button' && props) {
-      buttons.push({ text: flattenText(props.children).trim(), props });
-    }
-    return fn(type, props, key);
-  };
-  const customRequire = (specifier: string) => {
-    if (specifier === 'react/jsx-runtime') {
-      return {
-        ...realJsxRuntime,
-        jsx: wrapJsx(realJsxRuntime.jsx),
-        jsxs: wrapJsx(realJsxRuntime.jsxs),
-      };
-    }
-    return require(specifier);
-  };
-  const mod = { exports: {} as Record<string, any> };
-  const sandbox = {
-    URL,
-    Request,
-    Response,
-    Headers,
-    AbortController,
-    ReadableStream,
-    TextDecoder,
-    TextEncoder,
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    ...globals,
-  };
-  runInNewContext(`(function(require, module, exports){${code}\n})`, sandbox)(
-    customRequire,
-    mod,
-    mod.exports,
-  );
-  return {
-    exports: mod.exports,
-    buttons,
-    clearButtons: () => { buttons.length = 0; },
-  };
-}
-
-function makeWorktree(extra: Record<string, unknown> = {}): LocalAgentWorktreeInfo {
-  return {
-    path: '/repo/.worktrees/task-1',
-    branch: 'octopus/task-1',
-    baseBranch: 'main',
-    baseCommit: '111111111111',
-    repoRoot: '/repo',
-    status: 'active',
-    ...extra,
-  } as LocalAgentWorktreeInfo;
-}
-
-function makeRun(extra: Partial<LocalAgentRunSnapshot> = {}): LocalAgentRunSnapshot {
-  return {
-    runId: 'run-smart-merge-1',
-    sessionId: 'sess-1',
-    background: false,
-    category: 'deep',
-    description: 'Polish worktree merge controls',
-    readOnly: false,
-    phase: 'completed',
-    startedAt: 1000,
-    updatedAt: 2000,
-    finishedAt: 2000,
-    turns: 3,
-    events: [],
-    canCancel: false,
-    canResume: true,
-    worktree: makeWorktree(),
-    ...extra,
-  };
-}
+const { makeWorktree, makeRun } = worktreeFixtures({}, {
+  runId: 'run-smart-merge-1', description: 'Polish worktree merge controls', turns: 3,
+});
 
 test('requestSessionSmartMerge uses prefixed same-origin POST, validates sessionId, deduplicates in-flight per session, and parses batch items', async t => {
   const root = globalThis as unknown as { window?: unknown; document?: unknown; fetch: typeof fetch };
@@ -310,7 +191,7 @@ test('requestSessionSmartMerge uses prefixed same-origin POST, validates session
   clearSessionSmartMergeState();
 });
 
-test('the hover-only title slot keeps the badge; the section body owns the clickable toolbar', async () => {
+test('the activity badge and worktree review use distinct session panel slots', async () => {
   const clientBundle = await loadInteractiveUiModule('src/ui/client.tsx', {
     window: { location: new URL('https://example.test/dsh/') },
     document: {
@@ -344,7 +225,8 @@ test('the hover-only title slot keeps the badge; the section body owns the click
   });
   try {
     const actionsSlot = registeredSlots.get('conversation.session.panel.section.actions/local-agents') as { name?: string };
-    const sectionSlot = registeredSlots.get('conversation.session.panel.section/local-agents') as { name?: string };
+    assert.equal(registeredSlots.has('conversation.session.panel.section/local-agents'), false);
+    const sectionSlot = registeredSlots.get('conversation.session.panel.section/local-agent-review') as { name?: string };
     assert.equal(actionsSlot?.name, 'LocalAgentActivityBadge');
     assert.equal(sectionSlot?.name, 'LocalAgentActivitySection');
   } finally {
@@ -352,7 +234,7 @@ test('the hover-only title slot keeps the badge; the section body owns the click
   }
 });
 
-test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mixed session filtering, zero-pending visibility, single POST, busy/error/processing distinction, and stale session isolation', async () => {
+test('LocalAgentActivitySection end-to-end state machine: folded counts, mixed session filtering, zero-pending visibility, single POST, busy/error/processing distinction, and stale session isolation', async () => {
   const posts: Array<{ url: string; body: unknown }> = [];
   const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
   const streamReady = new Map<string, PromiseWithResolvers<ReadableStreamDefaultController<Uint8Array>>>();
@@ -372,47 +254,12 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
   // Build a single virtual bundle that shares module state between LocalAgentActivitySection,
   // observeLocalAgentRunsList, and worktree-agent-merge helpers.
   const entrySource = `
-    export { LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
+    export { LocalAgentActivitySection } from './src/ui/LocalAgentActivitySection.tsx';
     export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
     export { clearSessionSmartMergeState, isSessionSmartMergeBusy } from './src/ui/worktree-agent-merge.ts';
     export { WorktreeActions, LocalAgentWorktreeDock } from './src/ui/LocalAgentWorktreeDock.tsx';
   `;
-  const built = await build({
-    stdin: { contents: entrySource, resolveDir: rootDir, loader: 'tsx' },
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'browser',
-    target: 'es2022',
-    external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  });
-  const buttons: RecordedButton[] = [];
-  const realJsxRuntime = require('react/jsx-runtime');
-  const wrapJsx = (fn: (...args: any[]) => any) => (type: any, props: any, key?: any) => {
-    if (type === 'button' && props) buttons.push({ text: flattenText(props.children).trim(), props });
-    return fn(type, props, key);
-  };
-  const customRequire = (specifier: string) => {
-    if (specifier === 'react/jsx-runtime') {
-      return { ...realJsxRuntime, jsx: wrapJsx(realJsxRuntime.jsx), jsxs: wrapJsx(realJsxRuntime.jsxs) };
-    }
-    return require(specifier);
-  };
-  const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${built.outputFiles[0]!.text}\n})`, {
-    URL,
-    Request,
-    Response,
-    Headers,
-    AbortController,
-    ReadableStream,
-    TextDecoder,
-    TextEncoder,
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+  const { buttons, exports } = await loadInteractiveUiModule({ source: entrySource }, {
     window: { location: new URL('https://example.test/dsh/') },
     document: {
       baseURI: 'https://example.test/dsh/',
@@ -444,14 +291,13 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
       }
       return Response.json({ runs: [] });
     },
-  })(customRequire, mod, mod.exports);
+  });
 
   const {
     LocalAgentActivitySection,
-    LocalAgentSessionPanelActions,
     observeLocalAgentRunsList,
     clearSessionSmartMergeState,
-  } = mod.exports;
+  } = exports;
 
   const tZh = makeT(zh);
   const tEn = makeT(en);
@@ -497,24 +343,20 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     await publish('sess-folded', foldedRuns);
 
     buttons.length = 0;
-    const headerZh = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-folded', t: tZh }));
-    const headerEn = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-folded', t: tEn }));
+    const headerZh = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-folded', t: tZh }));
+    const headerEn = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-folded', t: tEn }));
     assert.match(headerZh, />智能合入（6）</);
     assert.match(headerEn, />Smart merge \(6\)</);
     // Exactly one smart-merge button per render (2 renders -> 2 recorded smart-merge buttons total).
     const smartButtons = buttons.filter(b => b.props['data-smart-merge-action'] === 'session');
     assert.equal(smartButtons.length, 2);
 
-    // Per-run rows in LocalAgentActivitySection preserve 查看变更 / 合入 and NEVER render agent-merge or smart-merge actions.
-    buttons.length = 0;
-    const bodyZh = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-folded', t: tZh }));
-    assert.match(bodyZh, />查看变更</);
-    assert.match(bodyZh, />合入</);
-    assert.doesNotMatch(bodyZh, /交给 Agent 合入|Hand to Agent/);
-    assert.ok(bodyZh.indexOf('data-smart-merge-action') < bodyZh.indexOf('Folded task 1'));
-    assert.doesNotMatch(bodyZh, /Foreign leak/);
-    assert.equal(bodyZh.split('>Folded task 6<').length - 1, 1);
-    assert.equal(buttons.filter(b => b.props['data-smart-merge-action'] === 'session').length, 1);
+    assert.match(headerZh, />查看变更</);
+    assert.match(headerZh, />合入</);
+    assert.doesNotMatch(headerZh, /交给 Agent 合入|Hand to Agent/);
+    assert.ok(headerZh.indexOf('data-smart-merge-action') < headerZh.indexOf('Folded task 1'));
+    assert.doesNotMatch(headerZh, /Foreign leak/);
+    assert.equal(headerZh.split('>Folded task 6<').length - 1, 1);
     assert.equal(posts.length, 0, 'Mount, render, and snapshot refresh must never POST smart-merge');
 
     // 2. Zero pending hides batch button (and missing sessionId renders nothing).
@@ -523,9 +365,9 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
       makeRun({ runId: 'z-1', sessionId: 'sess-zero', worktree: makeWorktree({ status: 'merged' }) }),
       makeRun({ runId: 'z-2', sessionId: 'sess-zero', phase: 'running' }),
     ]);
-    const zeroHeader = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-zero', t: tZh }));
+    const zeroHeader = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-zero', t: tZh }));
     assert.doesNotMatch(zeroHeader, /data-smart-merge-action/);
-    assert.equal(renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { t: tZh })), '');
+    assert.equal(renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { t: tZh })), '');
 
     // 3. Explicit click triggers single POST, busy state blocks duplicates, mixed result displays '已合入 1 项，1 项需确认',
     // and all-merged summary stays visible even after pending drops to zero.
@@ -537,7 +379,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     await publish('sess-other', [makeRun({ runId: 'o-1', sessionId: 'sess-other', description: 'Other session task' })]);
 
     buttons.length = 0;
-    renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
+    renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tZh }));
     const triggerBtn = buttons.find(b => b.text === '智能合入（2）');
     assert.ok(triggerBtn, 'Expected header button 智能合入（2）');
     assert.equal(triggerBtn.props.disabled, false);
@@ -556,7 +398,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     // While in flight: header shows busy disabled state, duplicate click does NOT POST,
     // and another session ('sess-other') is NOT affected (no stale session leakage).
     buttons.length = 0;
-    const busyHtml = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
+    const busyHtml = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tZh }));
     assert.match(busyHtml, />智能合入中…</);
     assert.match(busyHtml, /aria-busy="true"/);
     assert.match(busyHtml, /data-state="busy"/);
@@ -566,7 +408,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     triggerBtn.props.onClick();
     assert.equal(posts.length, 1);
 
-    const otherWhileBusy = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    const otherWhileBusy = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     assert.match(otherWhileBusy, />智能合入（1）</);
     assert.doesNotMatch(otherWhileBusy, /智能合入中…/);
 
@@ -591,8 +433,8 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     await new Promise(resolve => setTimeout(resolve, 20));
     await publish('sess-main', [r1Merged, r2Attention]);
 
-    const mixedZh = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
-    const mixedEn = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tEn }));
+    const mixedZh = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tZh }));
+    const mixedEn = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tEn }));
     assert.match(mixedZh, /role="status"/);
     assert.match(mixedZh, /data-smart-merge-state="needs_attention"/);
     assert.match(mixedZh, /共2项 · 已处理1项/);
@@ -605,7 +447,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     assert.match(mixedEn, />Smart merge \(1\)</);
 
     // Other session still has no stale summary from sess-main.
-    const otherAfterMixed = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    const otherAfterMixed = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     assert.doesNotMatch(otherAfterMixed, /已合入 1 项/);
     assert.match(otherAfterMixed, />智能合入（1）</);
 
@@ -619,7 +461,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     runsBySession.set('sess-main', [r1Merged, r2Merged]);
 
     buttons.length = 0;
-    renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
+    renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tZh }));
     const retryBtn = buttons.find(b => b.text === '智能合入（1）');
     assert.ok(retryBtn);
     retryBtn.props.onClick();
@@ -627,7 +469,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     await publish('sess-main', [r1Merged, r2Merged]);
     assert.equal(posts.length, 2);
 
-    const zeroPendingAfterMerge = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-main', t: tZh }));
+    const zeroPendingAfterMerge = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-main', t: tZh }));
     assert.doesNotMatch(zeroPendingAfterMerge, /data-smart-merge-action/, 'Batch button must hide when pending drops to 0');
     assert.match(zeroPendingAfterMerge, /role="status"/);
     assert.match(zeroPendingAfterMerge, /data-smart-merge-toast=""/);
@@ -638,7 +480,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     nextSmartMergeStatus = 500;
     nextSmartMergeBody = { ok: false, error: 'owner_unavailable' };
     buttons.length = 0;
-    renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     const otherBtn = buttons.find(b => b.text === '智能合入（1）');
     assert.ok(otherBtn);
     otherBtn.props.onClick();
@@ -646,7 +488,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
     assert.equal(posts.length, 3);
 
     buttons.length = 0;
-    const errorHtml = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    const errorHtml = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     assert.match(errorHtml, /role="alert"/);
     assert.match(errorHtml, /data-smart-merge-state="error"/);
     assert.match(errorHtml, /data-tone="error"/);
@@ -661,7 +503,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
       worktree: makeWorktree({ status: 'active', agentMerge: { status: 'processing', reason: 'Agent reviewing' } }),
     })]);
     buttons.length = 0;
-    const procHtml = renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    const procHtml = renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     assert.match(procHtml, />智能合入中…</);
     assert.match(procHtml, /aria-busy="true"/);
     const procBtn = buttons.find(b => b.props['data-smart-merge-action'] === 'session');
@@ -674,7 +516,7 @@ test('LocalAgentSessionPanelActions end-to-end state machine: folded counts, mix
       agentMerge: { rootReview: true, status: 'processing', stage: 'checking', reason: 'waiting_for_root', turn: 1 },
     }) })]);
     buttons.length = 0;
-    renderToStaticMarkup(React.createElement(LocalAgentSessionPanelActions, { sessionId: 'sess-other', t: tZh }));
+    renderToStaticMarkup(React.createElement(LocalAgentActivitySection, { sessionId: 'sess-other', t: tZh }));
     const wake = buttons.find(b => b.props['data-smart-merge-action'] === 'session');
     assert.equal(wake?.props.disabled, false);
     await wake!.props.onClick();
@@ -1083,7 +925,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
   let nextSmartMergeBody: Record<string, unknown> = { ok: true, items: [] };
 
   const entrySource = `
-    export { LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
+    export { LocalAgentActivitySection } from './src/ui/LocalAgentActivitySection.tsx';
     export { LocalAgentWorktreeDock, dockWorkflowIssues, dockSummary } from './src/ui/LocalAgentWorktreeDock.tsx';
     export { observeLocalAgentRunsList } from './src/ui/local-agent-runs-client.ts';
     export {
@@ -1093,43 +935,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
       dockIssueId, updateDockDisclosure, getSessionSmartMergeUiState, setSmartMergeHistoryOpen,
     } from './src/ui/worktree-agent-merge.ts';
   `;
-  const built = await build({
-    stdin: { contents: entrySource, resolveDir: rootDir, loader: 'tsx' },
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'browser',
-    target: 'es2022',
-    external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  });
-
-  const buttons: RecordedButton[] = [];
-  const realJsxRuntime = require('react/jsx-runtime');
-  const wrapJsx = (fn: (...args: any[]) => any) => (type: any, props: any, key?: any) => {
-    if (type === 'button' && props) buttons.push({ text: flattenText(props.children).trim(), props });
-    return fn(type, props, key);
-  };
-  const customRequire = (specifier: string) => {
-    if (specifier === 'react/jsx-runtime') {
-      return { ...realJsxRuntime, jsx: wrapJsx(realJsxRuntime.jsx), jsxs: wrapJsx(realJsxRuntime.jsxs) };
-    }
-    return require(specifier);
-  };
-  const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${built.outputFiles[0]!.text}\n})`, {
-    URL,
-    Request,
-    Response,
-    Headers,
-    AbortController,
-    ReadableStream,
-    TextDecoder,
-    TextEncoder,
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+  const { buttons, exports } = await loadInteractiveUiModule({ source: entrySource }, {
     window: { location: new URL('https://example.test/dsh/') },
     document: {
       baseURI: 'https://example.test/dsh/',
@@ -1170,7 +976,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
       }
       return Response.json({ runs: [] });
     },
-  })(customRequire, mod, mod.exports);
+  });
 
   const {
     LocalAgentActivitySection,
@@ -1180,7 +986,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     clearSessionSmartMergeState,
     tryAcquireWorktreeAction,
     releaseWorktreeAction,
-  } = mod.exports;
+  } = exports;
 
   const tZh = makeT(zh);
   const tEn = makeT(en);

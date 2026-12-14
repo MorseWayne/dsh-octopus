@@ -417,7 +417,9 @@ export function scanShareableHostToolsCatalog(ctx: Context, agent?: Agent, audit
   return discoverHostToolsForAgent(ctx, agent, auditedRoot).filter(tool => shareable(tool.name));
 }
 
-export function listShareableHostToolsCatalog(ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot): HostToolCatalogItem[] {
+export function listShareableHostToolsCatalog(
+  ctx: Context, agent?: Agent, auditedRoot?: AuditedRoot, { resolveOrigins = false } = {},
+): HostToolCatalogItem[] {
   const definitions = collectHostToolDefinitions(ctx, agent, auditedRoot);
   const candidates: Array<{ name: string; description: string; fn?: Function }> = [];
   const fnsToResolve: Function[] = [];
@@ -426,7 +428,8 @@ export function listShareableHostToolsCatalog(ctx: Context, agent?: Agent, audit
     const { name, description } = projectToolSchema(def, false);
     if (!shareable(name)) continue;
     let fn: Function | undefined;
-    if (!isPresetHostTool(name) && !parseMcpToolServerName(name)) {
+    // Package metadata is presentation-only. Avoid V8 inspection on the normal catalog path.
+    if (resolveOrigins && !isPresetHostTool(name) && !parseMcpToolServerName(name)) {
       const baseDef = (def as { origin?: typeof def }).origin ?? def;
       const candidateFn = (baseDef as { execute?: unknown }).execute;
       if (typeof candidateFn === 'function') {

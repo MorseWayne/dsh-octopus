@@ -6,7 +6,9 @@ DSH 0.3.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 - 聊天统一使用 `local_agent_delegate`。工作台预演与派单共用 [prepareRoute](../src/adapter/dsh/local-agent-tools.ts) 和 [本地候选排序](../src/core/local-agents.ts)。启用状态、自动参与、账号授权和写入权限分别校验。
 - [V3 读取](../src/core/routing-policy.ts)兼容原优先级，保留本地候选。仅有原生目标时用 `needsLocalTarget` 暂停自动派单，避免误中更宽的规则。原生首选下的 OpenCode 登录或账号备选须经用户确认。只有显式保存才写回，旧 Team 记录不重放。
-- 原生和 PTC 工具均由宿主管理。插件保留根会话身份、执行主机、目录、工具撤权和回执校验。Web 通过 `sessionPanelActivities` 订阅同一会话的活动。
+- 原生和 PTC 工具均由宿主管理。插件保留根会话身份、执行主机、目录、工具撤权和回执校验。配置保存时，仅当本地派单入口需要显示或隐藏才批量刷新工具。新会话和预设变更单独刷新。安装和恢复会话时才触发相应的合并恢复，定期维护继续运行。
+- 共享工具目录先按已知名称和 MCP 服务分组。选择“按来源插件分组”后，请求才携带 `origins=1` 并解析函数来源。来源信息仅影响展示。
+- Web 通过 `sessionPanelActivities` 订阅当前会话。原生 `local-agents` 活动行负责计时、折叠、详情、跳转与停止确认。`local-agent-review` 单独展示工作树验收、合并记录和仅审阅的修改。
 - [工作树验收](../src/adapter/dsh/root-merge.ts)由主会话处理。续改、取消和查收绑定原任务与轮次。
 
 ## 本机 CLI Agent 协同（Codex / AGY / OpenCode）

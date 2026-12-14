@@ -80,6 +80,16 @@ describe('phase 3: transcript step folding', () => {
 });
 
 describe('phase 3: background completion unread badge & optional chime', () => {
+  test('a different session snapshot cannot clear unread runs', () => {
+    const tracker = new LocalAgentUnreadTracker({ storage: null });
+    tracker.observeRuns([{ ...makeRun('run', 'running'), sessionId: 'one' }], 'one');
+    tracker.observeRuns([{ ...makeRun('run', 'completed'), sessionId: 'one' }], 'one');
+    tracker.observeRuns([], 'two');
+    assert.ok(tracker.getSnapshot().unreadIds.has('run'));
+    tracker.observeRuns([], 'one');
+    assert.equal(tracker.getSnapshot().unreadIds.size, 0);
+  });
+
   test('marks unread only when a live run completes while not actively viewed, and respects sound toggle', () => {
     let chimes = 0;
     const tracker = new LocalAgentUnreadTracker({

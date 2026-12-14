@@ -250,9 +250,9 @@ export function localAgentStatusRoute(
   };
 }
 
-export function localAgentHostToolsRoute(
-  listTools: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>,
-) {
+type HostToolCatalogProvider = (options: { resolveOrigins: boolean }) => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>;
+
+export function localAgentHostToolsRoute(listTools: HostToolCatalogProvider) {
   return {
     path: `/${LOCAL_AGENT_HOST_TOOLS_PATH}`,
     methods: ['GET'] as const,
@@ -262,7 +262,7 @@ export function localAgentHostToolsRoute(
         return Response.json({ error: 'invalid_request' }, { status: 400, headers: noStore });
       }
       try {
-        const tools = await listTools();
+        const tools = await listTools({ resolveOrigins: new URL(request.url).searchParams.get('origins') === '1' });
         return Response.json({ tools }, { headers: noStore });
       } catch (error) {
         return Response.json(
@@ -278,7 +278,7 @@ export function installLocalAgentStatusRoute(
   ctx: Context,
   getConfig: () => LocalAgentsConfig,
   discovery: LocalAgentDiscovery,
-  listHostTools?: () => HostToolCatalogItem[] | Promise<HostToolCatalogItem[]>,
+  listHostTools?: HostToolCatalogProvider,
   benchmarks?: BenchmarkStore,
 ): void {
   if (!ctx.get('connection', false)) {

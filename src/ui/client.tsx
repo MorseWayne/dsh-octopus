@@ -22,7 +22,7 @@ import {
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
-import { LocalAgentActivitySection, LocalAgentActivityBadge } from './LocalAgentActivitySection.tsx';
+import { LocalAgentActivitySection, LocalAgentActivityBadge, observeLocalAgentActivity } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
 import { LocalAgentWorktreeDock } from './LocalAgentWorktreeDock.tsx';
 import { LocalAgentDelegateToolView, LocalAgentStatusToolView, LocalAgentWorktreeToolView } from './LocalAgentToolViews.tsx';
@@ -35,7 +35,6 @@ import {
   parseLocalAgentRunAddress,
   registerLocalAgentSidebarOpener,
 } from './local-agent-runs-client.ts';
-import { isLocalAgentRunLive } from '../core/local-agent-runs.ts';
 import { editorStyles } from './settings-styles.tsx';
 
 const DELEGATION_COPY = {
@@ -386,9 +385,9 @@ export function apply(ctx: Context): void {
   }, hasLayout ? ({ close }: { close?: (() => void) | undefined }) => <WorkbenchSurface launcher close={close}/> : SettingsEditor))), 'octopus: settings section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section', () => client.slots.register({
     name: 'conversation.session.panel.section',
-    id: 'local-agents',
-    order: 220,
-    label: () => t('localAgentsPanelSectionTitle'),
+    id: 'local-agent-review',
+    order: 221,
+    label: () => t('localAgentsReviewSectionTitle'),
     locale: NS,
   }, LocalAgentActivitySection)), 'octopus: local agents session panel section');
   ctx.effect(() => client.slots.inject('conversation.session.panel.section.actions', () => client.slots.register({
@@ -433,40 +432,16 @@ export function apply(ctx: Context): void {
         register(source: {
           id: string;
           title: () => string;
-          observe: (sessionId: string) => {
-            getSnapshot: () => readonly { id: string; text: string; status: 'running' | 'done' | 'failed' | 'canceled' }[];
-            subscribe: (listener: () => void) => () => void;
-          };
+          order: number;
+          observe: (sessionId: string) => ReturnType<typeof observeLocalAgentActivity>;
         }): () => void;
       };
     }).sessionPanelActivities;
     scope.effect(() => activities.register({
       id: 'local-agents',
       title: () => t('localAgentsPanelSectionTitle'),
-      observe: (sessionId) => {
-        const listObs = observeLocalAgentRunsList(sessionId);
-        let cachedRuns: unknown;
-        let cachedItems: readonly { id: string; text: string; status: 'running' | 'done' | 'failed' | 'canceled' }[] = [];
-        return {
-          getSnapshot: () => {
-            const snap = listObs.getSnapshot();
-            if (snap.runs !== cachedRuns) {
-              cachedRuns = snap.runs;
-              cachedItems = snap.runs.filter(run => run.sessionId === sessionId).map(run => ({
-                id: run.runId,
-                text: run.description,
-                status: isLocalAgentRunLive(run.phase)
-                  ? 'running'
-                  : run.phase === 'killed' ? 'canceled' : run.phase === 'failed'
-                    ? 'failed'
-                    : 'done',
-              }));
-            }
-            return cachedItems;
-          },
-          subscribe: listObs.subscribe,
-        };
-      },
+      order: 220,
+      observe: sessionId => observeLocalAgentActivity(sessionId, t),
     }), 'octopus: local agents activity source');
   });
 

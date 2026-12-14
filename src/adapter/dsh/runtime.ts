@@ -179,9 +179,7 @@ export class OctopusRouter {
     });
     this.ctx.on('agent/created', ({agent}) => { this.localAgents.refresh(agent, true); return undefined; });
     this.ctx.on('agent/disposed', ({agent}) => this.localAgents.forget(agent));
-    this.ctx.on('loader/volatile-update', () => {
-      for (const agent of this.ctx.agents.list()) this.localAgents.refresh(agent);
-    });
+    this.ctx.on('loader/volatile-update', () => this.localAgents.refreshVisibility('config'));
     this.ctx.on('session/event', (session,event) => {
       if (String(event.type) === 'agent-preset/selected') {
         const agent = this.ctx.agents.get(session.id);
@@ -189,7 +187,7 @@ export class OctopusRouter {
       }
     });
     this.ctx.effect(() => () => this.stop(), 'octopus.cleanup');
-    for (const agent of this.ctx.agents.list()) this.localAgents.refresh(agent, true);
+    this.localAgents.refreshVisibility('startup');
   }
   stop(): void {
     this.stopped = true;
@@ -212,7 +210,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx,
     () => effectiveLocalAgentsConfig(readRoutingConfig(config).localAgents),
     router.localAgents.discovery,
-    () => router.localAgents.listShareableHostTools(),
+    options => router.localAgents.listShareableHostTools(undefined, options),
     router.localAgents.benchmarks,
   );
   installLocalAgentRunRoutes(ctx, router.localAgents.tracker, router.localAgents.routeActions());

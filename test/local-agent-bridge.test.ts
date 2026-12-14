@@ -348,7 +348,10 @@ export const coreTool = defineTool({
     },
   } as unknown as Context;
 
-  const catalog = listShareableHostToolsCatalog(ctx);
+  const basic = listShareableHostToolsCatalog(ctx);
+  assert.equal(basic.find(item => item.name === 'timeline_read')?.groupId, 'other_plugins');
+  const catalog = listShareableHostToolsCatalog(ctx, undefined, undefined, { resolveOrigins: true });
+  assert.deepEqual(basic.map(item => item.name).sort(), catalog.map(item => item.name).sort());
   const byName = new Map(catalog.map(item => [item.name, item]));
 
   assert.deepEqual(byName.get('timeline_read'), {

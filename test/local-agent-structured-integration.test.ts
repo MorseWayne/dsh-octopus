@@ -147,7 +147,11 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     tools.install();
     tools.refresh(rootAgent as never);
 
-    const route = localAgentHostToolsRoute(() => tools.listShareableHostTools());
+    const requested: boolean[] = [];
+    const route = localAgentHostToolsRoute(options => {
+      requested.push(options.resolveOrigins);
+      return tools.listShareableHostTools(undefined, options);
+    });
     const response = await route.fetch(new Request('http://localhost/api/octopus/host-tools'));
     assert.equal(response.status, 200);
     const body = await response.json() as { tools: Array<{ name: string; sourceKind: string; preset?: string; serverName?: string }> };
@@ -164,6 +168,9 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
     const gh = body.tools.find(t => t.name === 'mcp__github__get_issue');
     assert.equal(gh?.sourceKind, 'mcp');
     assert.equal(gh?.serverName, 'github');
+    const grouped = await route.fetch(new Request('http://localhost/api/octopus/host-tools?origins=1'));
+    assert.deepEqual(requested, [false, true]);
+    assert.deepEqual((await grouped.json()).tools.map((tool: { name: string }) => tool.name).sort(), names.sort());
   });
 
   test('AGY scout and review previews require an explicit request for direct writes', async () => {
@@ -198,7 +205,6 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
       const routing = createDefaultRoutingConfig();
       routing.localAgents = {
         ...createDefaultLocalAgentsConfig(),
-        priority: 'local-first',
         writePolicy: 'worktree',
         agents: { codex: { enabled: true, command: process.execPath }, agy: { enabled: false } },
       };
@@ -326,7 +332,6 @@ createInterface({ input: process.stdin }).on('line', async line => {
       const routing = createDefaultRoutingConfig();
       routing.localAgents = {
         ...createDefaultLocalAgentsConfig(),
-        priority: 'local-first',
         writePolicy: 'read-only',
         agents: { codex: { enabled: true, command: fakeCodex, fastMode: true }, agy: { enabled: false } },
       };

@@ -877,7 +877,7 @@ class RunsListChannel {
 
   private emit(next: LocalAgentRunsState): void {
     this.state = next;
-    sharedLocalAgentUnread.observeRuns(next.runs);
+    sharedLocalAgentUnread.observeRuns(next.runs, this.sessionId);
     if (this.sessionId) {
       observeSessionSmartMergeRuns(this.sessionId, next.runs);
     }

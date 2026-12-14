@@ -31,6 +31,7 @@ function isCatalogItem(item: unknown): item is Omit<HostToolCatalogItem, 'groupI
 
 export async function fetchHostTools(options: {
   signal?: AbortSignal;
+  resolveOrigins?: boolean;
   environment?: { baseURI: string; pageOrigin: string; fetch: typeof globalThis.fetch };
 } = {}): Promise<FetchResult> {
   try {
@@ -42,12 +43,13 @@ export async function fetchHostTools(options: {
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== source.pageOrigin || url.username || url.password) {
       return { ok: false, error: 'Invalid catalog endpoint URL' };
     }
+    if (options.resolveOrigins) url.searchParams.set('origins', '1');
     const init: RequestInit = {
       method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
       ...(options.signal ? { signal: options.signal } : {}),
     };
     let response = await source.fetch(url, init);
-    const rootUrl = new URL('/' + LOCAL_AGENT_HOST_TOOLS_PATH, url.origin);
+    const rootUrl = new URL('/' + LOCAL_AGENT_HOST_TOOLS_PATH + url.search, url.origin);
     if (response.status === 404 && url.href !== rootUrl.href) response = await source.fetch(rootUrl, init);
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     if (response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {

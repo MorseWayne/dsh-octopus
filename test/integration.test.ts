@@ -183,6 +183,28 @@ test('a saved opt-out prevents auto dispatch but permits explicit local selectio
  assert.ok((await send()).isError);assert.equal(calls.length,0);
  const r=await send({agent:'codex',model:a.model});assert.equal(r.isError,false,JSON.stringify(r));assert.equal(calls.length,1)
 });
+test('only changes in delegation visibility refresh all live assistants', async t => {
+  const {cfg,h,root,router} = await setup(t);
+  const {updateVolatile} = await import('@deepseek-ai/cosmokit');
+  const refresh = t.mock.method(router.localAgents, 'refresh');
+  const save = () => {
+    updateVolatile(router.configuration.routing,createVolatile(structuredClone(cfg)));
+    h.ctx.emit('loader/volatile-update',[['routing']]);
+  };
+  cfg.localAgents.agents.codex.autoParticipate = false;
+  save();
+  cfg.localAgents.agents.codex.enabled = false;
+  save();
+  assert.equal(refresh.mock.callCount(), 0);
+  cfg.localAgents.agents.agy.enabled = false;
+  save();
+  assert.equal(h.ctx.tools.get('local_agent_delegate', root), undefined);
+  cfg.localAgents.agents.codex.enabled = true;
+  save();
+  assert.ok(h.ctx.tools.get('local_agent_delegate', root));
+  assert.equal(refresh.mock.callCount(), 2);
+});
+
 test('temporary absence of local executors does not create a DSH task or expose alternate delegation',async t=>{
  const {cfg,h,root,router,calls}=await setup(t);
  for(const key of ['codex','agy'])cfg.localAgents.agents[key].enabled=false;

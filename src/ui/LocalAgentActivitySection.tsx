@@ -8,88 +8,31 @@ import {
 import { formatLocalAgentLabel } from '../core/local-agents.ts';
 import {
   canOpenLocalAgentRunInSidebar,
+  cancelLocalAgentRun,
+  observeLocalAgentRunsList,
   openLocalAgentRunInSidebar,
   useLocalAgentRuns,
 } from './local-agent-runs-client.ts';
-import { useLocalAgentUnread } from './local-agent-unread.ts';
-import { SessionSmartMergePanel, WorktreeActions, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
+import { hasWorkbench, openWorkbench } from './octopus-navigation.ts';
+import { sharedLocalAgentUnread, useLocalAgentUnread } from './local-agent-unread.ts';
+import { SessionSmartMergePanel, ReviewOnlyWorktrees, worktreeActionStyles } from './LocalAgentWorktreeDock.tsx';
 import {
   useSessionSmartMergeController,
 } from './SessionSmartMergeControls.tsx';
 import {
   getSessionSmartMergeVersion,
   hasReviewOnlyWorktree,
-  hasVisibleSessionSmartMergeState,
   isRunPendingMerge,
   subscribeSessionSmartMerge,
 } from './worktree-agent-merge.ts';
 import type { Translate } from './settings-copy.ts';
 import { phaseLabel, receiptLabel, runDotState } from './octopus-labels.ts';
 
-const FOLD_LIMIT = 5;
-
 const PANEL_STYLES = `
 .dtr-la-list {
   display: flex;
   flex-direction: column;
   min-width: 0;
-}
-.dtr-la-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 28px;
-  border-radius: var(--dsw-radius-sm, 6px);
-}
-.dtr-la-wt-subrow {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 0 6px 6px 30px;
-}
-.dtr-la-wt-subrow .wt-actions button {
-  padding: 1px 8px;
-  font-size: 11.5px;
-  line-height: 18px;
-  border-radius: 5px;
-}
-.dtr-la-wt-subrow .wt-feedback { font-size: 11.5px; }
-.dtr-la-row:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.1));
-}
-.dtr-la-row-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 28px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm, 6px);
-  background: transparent;
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 13px;
-  line-height: 20px;
-  text-align: left;
-  cursor: pointer;
-}
-.dtr-la-row-main:focus-visible {
-  outline: 1.5px solid var(--dsw-alias-brand-primary, #58a6ff);
-  outline-offset: -1px;
-}
-.dtr-la-wt-tag {
-  flex: none;
-  font-size: 10.5px;
-  line-height: 16px;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #58a6ff) 14%, transparent);
-  color: var(--dsw-alias-brand-primary, #58a6ff);
 }
 .dtr-la-unread-tag {
   flex: none;
@@ -100,9 +43,6 @@ const PANEL_STYLES = `
   border-radius: 999px;
   background: var(--dsw-alias-brand-primary, #58a6ff);
   color: #fff;
-}
-.dtr-la-row[data-unread="1"] .dtr-la-label {
-  font-weight: 600;
 }
 .dtr-la-dot-slot {
   display: inline-flex;
@@ -175,25 +115,6 @@ const PANEL_STYLES = `
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 12%, transparent);
 }
 .dtr-la-stop:disabled { opacity: 0.4; cursor: default; }
-.dtr-la-open {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  margin: -2px -4px -2px 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--dsw-radius-xs, 4px);
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary, #888);
-  cursor: pointer;
-  flex: none;
-}
-.dtr-la-row:hover .dtr-la-open,
-.dtr-la-open:hover {
-  color: var(--dsw-alias-label-primary, inherit);
-}
 .dtr-la-progress {
   min-width: 0;
   overflow: hidden;
@@ -202,26 +123,6 @@ const PANEL_STYLES = `
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.dtr-la-fold {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 28px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm, 6px);
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary, #888);
-  font-size: 12px;
-  line-height: 20px;
-  cursor: pointer;
-  text-align: left;
-}
-.dtr-la-fold:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.1));
-  color: var(--dsw-alias-label-primary, inherit);
 }
 .dtr-la-settings-row {
   display: flex;
@@ -242,33 +143,6 @@ const PANEL_STYLES = `
 }
 `;
 
-function buildRowTooltip(run: LocalAgentRunSnapshot, duration: string, t: Translate): string {
-  const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
-  const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
-  const tokens = summarizeRunTokens(run.usage);
-  const parts = [
-    run.description,
-    phaseLabel(run.phase, t, run.receipt),
-    [agent, model, run.category].filter(Boolean).join(' · '),
-    [
-      run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'),
-      run.background ? t('localAgentsBackgroundTag') : '',
-      tokens ?? '',
-      duration,
-    ].filter(Boolean).join(' · '),
-    run.phaseDetail ?? '',
-  ].filter(Boolean);
-  return parts.join('\n');
-}
-
-function ChevronRightIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
-      <path d="M6 4L10 8L6 12" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function StopIcon() {
   return (
     <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden>
@@ -283,170 +157,85 @@ export interface LocalAgentActivitySectionProps {
   dismissOverlay?: () => void;
 }
 
+// DSH owns timing, folding, hover details and stop confirmation. A continuation
+// gets its own item identity so a confirmation cannot carry across turns.
+function activityItem(run: LocalAgentRunSnapshot, unread: boolean, t: Translate) {
+  const { runId, turns: turn = 1 } = run;
+  const live = isLocalAgentRunLive(run.phase);
+  const status = live ? 'running' : run.phase === 'killed' ? 'canceled' : run.phase === 'failed' ? 'failed' : 'done';
+  const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
+  const model = run.model ? run.model + (run.effort ? ' (' + run.effort + ')' : '') : '';
+  const text = run.description || runId;
+  return {
+    id: runId + ':' + turn,
+    text: unread ? t('localAgentsUnreadBadge') + ' · ' + text : text,
+    status,
+    time: live ? run.startedAt : run.finishedAt ?? run.updatedAt,
+    details: {
+      statusText: phaseLabel(run.phase, t, run.receipt),
+      description: [
+        [agent, model, run.category].filter(Boolean).join(' · '),
+        [run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'),
+          run.background && t('localAgentsBackgroundTag'), summarizeRunTokens(run.usage)].filter(Boolean).join(' · '),
+        run.worktree?.status === 'active' ? run.worktree.branch : '',
+        run.phaseDetail ?? '',
+      ].filter(Boolean),
+      usage: { durationMs: run.durationMs },
+    },
+    action: { kind: 'goto', onClick() {
+      if (!openLocalAgentRunInSidebar(runId)) {
+        if (!hasWorkbench()) return;
+        openWorkbench('tasks', runId, run.sessionId);
+      }
+      sharedLocalAgentUnread.markRead(runId, run.finishedAt ?? run.updatedAt);
+    } },
+    ...(live && run.canCancel ? { onStop: () => cancelLocalAgentRun(runId, turn) } : {}),
+  } as const;
+}
+
+export function observeLocalAgentActivity(sessionId: string, t: Translate) {
+  const list = observeLocalAgentRunsList(sessionId);
+  let runs: readonly LocalAgentRunSnapshot[] | undefined;
+  let unread: ReadonlySet<string> | undefined;
+  let items: ReturnType<typeof activityItem>[] = [];
+  return {
+    getSnapshot() {
+      const next = list.getSnapshot().runs;
+      const { unreadIds } = sharedLocalAgentUnread.getSnapshot();
+      if (runs !== next || unread !== unreadIds) {
+        runs = next;
+        unread = unreadIds;
+        items = next.filter(run => run.sessionId === sessionId)
+          .map(run => activityItem(run, unreadIds.has(run.runId), t));
+      }
+      return items;
+    },
+    subscribe(listener: () => void) {
+      const stopList = list.subscribe(listener);
+      const stopUnread = sharedLocalAgentUnread.subscribe(listener);
+      return () => { stopList(); stopUnread(); };
+    },
+  };
+}
+
 export function LocalAgentActivitySection({ t, sessionId, dismissOverlay }: LocalAgentActivitySectionProps) {
-  const { runs: rawRuns, cancelRun } = useLocalAgentRuns(sessionId);
-  const runs = React.useMemo(
-    () => (sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns),
-    [rawRuns, sessionId],
-  );
-  const { unreadIds, markRead } = useLocalAgentUnread();
-  const [unfolded, setUnfolded] = React.useState(false);
-  const [stoppingIds, setStoppingIds] = React.useState<Record<string, number>>({});
-  const [now, setNow] = React.useState(() => Date.now());
-
-  const hasLive = runs.some(r => isLocalAgentRunLive(r.phase));
-  React.useEffect(() => {
-    if (!hasLive) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [hasLive]);
-
-  // Clear stopping flag only once the run is no longer live.
-  React.useEffect(() => {
-    setStoppingIds(prev => {
-      const keys = Object.keys(prev);
-      if (keys.length === 0) return prev;
-      let changed = false;
-      const next: Record<string, number> = {};
-      for (const id of keys) {
-        const match = runs.find(r => r.runId === id);
-        if (match && (match.turns ?? 1) === prev[id] && isLocalAgentRunLive(match.phase)) {
-          next[id] = match.turns ?? 1;
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [runs]);
-
-  React.useSyncExternalStore(
-    subscribeSessionSmartMerge,
-    getSessionSmartMergeVersion,
-    getSessionSmartMergeVersion,
-  );
+  const { runs } = useLocalAgentRuns(sessionId);
   const controller = useSidebarMerge(sessionId, runs, t, dismissOverlay);
-  const hasSmartMergeState = hasVisibleSessionSmartMergeState(sessionId);
-  if (runs.length === 0) {
-    if (!sessionId || !hasSmartMergeState) return null;
-    return (
-      <div className="dtr-la-list" data-local-agents-section="">
-        <style>{PANEL_STYLES}{worktreeActionStyles}</style>
-        <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>
-      </div>
-    );
-  }
-
-  const panelIds = new Set(controller.pendingRuns.map(run => run.runId));
-  if (controller.showWorkflow) for (const row of controller.workflow?.rows ?? []) panelIds.add(row.runId);
-  if (controller.historyOpen) for (const entry of controller.history) panelIds.add(entry.runId);
-  const activity = runs.filter(run => !panelIds.has(run.runId));
-  const foldable = activity.length > FOLD_LIMIT + 1;
-  const shown = foldable && !unfolded ? activity.slice(0, FOLD_LIMIT) : activity;
-
-  const openRun = (run: LocalAgentRunSnapshot) => {
-    markRead(run.runId, run.finishedAt ?? run.updatedAt);
-    if (openLocalAgentRunInSidebar(run.runId)) {
-      dismissOverlay?.();
-    }
-  };
-
-  const stopRun = (runId: string, turn: number) => {
-    setStoppingIds(prev => ({ ...prev, [runId]: turn }));
-    void cancelRun(runId, turn).then(ok => {
-      if (!ok) {
-        setStoppingIds(prev => {
-          if (prev[runId] !== turn) return prev;
-          const next = { ...prev };
-          delete next[runId];
-          return next;
-        });
-      }
-    });
-  };
-
-  return (
-    <div className="dtr-la-list" data-local-agents-section="">
-      <style>{PANEL_STYLES}{worktreeActionStyles}</style>
-      {/* The Host replaces the title's trailing slot with a drag handle on hover. */}
-      {sessionId && <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>}
-      {shown.map(run => {
-        const live = isLocalAgentRunLive(run.phase);
-        const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
-        const duration = formatRunDuration(elapsedMs);
-        const tooltip = buildRowTooltip(run, duration, t);
-        const stopping = stoppingIds[run.runId] === (run.turns ?? 1);
-        const unread = unreadIds.has(run.runId);
-        const pendingWorktree = isRunPendingMerge(run);
-        const reviewOnlyWorktree = hasReviewOnlyWorktree(run);
-
-        return (
-          <div key={run.runId}>
-            <div className="dtr-la-row" data-unread={unread ? '1' : '0'}>
-              <button
-                type="button"
-                className="dtr-la-row-main"
-                title={tooltip}
-                aria-label={`${run.description} (${duration})`}
-                onClick={() => openRun(run)}
-              >
-                <span className="dtr-la-dot-slot">
-                  <span className="dtr-la-dot" data-state={runDotState(run.phase, run.receipt)} />
-                </span>
-                <span className="dtr-la-label">{run.description}</span>
-                {unread && (
-                  <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
-                )}
-                {(live ? run.worktree?.status === 'active' : pendingWorktree || reviewOnlyWorktree) && run.worktree && (
-                  <span className="dtr-la-wt-tag" title={reviewOnlyWorktree ? t('wtReviewOnlyLabel') : run.worktree.branch}>wt</span>
-                )}
-                <span className="dtr-la-dur">{duration}</span>
-                <span className="dtr-la-open" aria-hidden>
-                  <ChevronRightIcon />
-                </span>
-              </button>
-              {live && run.canCancel && (
-                <button
-                  type="button"
-                  className="dtr-la-stop"
-                  title={t('localAgentsStop')}
-                  aria-label={t('localAgentsStop')}
-                  disabled={stopping}
-                  onClick={() => stopRun(run.runId, run.turns ?? 1)}
-                >
-                  <StopIcon />
-                </button>
-              )}
-            </div>
-            {pendingWorktree && <div className="dtr-la-wt-subrow">
-              <WorktreeActions run={run} t={t} mergeLabel="wtMergeShort" onView={() => openRun(run)} />
-            </div>}
-            {reviewOnlyWorktree && <div className="dtr-la-wt-subrow">
-              <WorktreeActions run={run} t={t} discard onView={() => openRun(run)} />
-            </div>}
-          </div>
-        );
-      })}
-      {foldable && (
-        <button
-          type="button"
-          className="dtr-la-fold"
-          onClick={() => setUnfolded(v => !v)}
-        >
-          {unfolded
-            ? t('localAgentsFoldLess')
-            : t('localAgentsFoldMore', { count: activity.length - FOLD_LIMIT })}
-        </button>
-      )}
-    </div>
-  );
+  if (!sessionId) return null;
+  const reviewOnly = runs.filter(run => run.sessionId === sessionId).filter(hasReviewOnlyWorktree);
+  const showMerge = controller.showButton || controller.showWorkflow || controller.historyOpen || controller.history.length > 0;
+  if (!showMerge && !reviewOnly.length) return null;
+  return <div data-local-agents-section="">
+    <style>{worktreeActionStyles}</style>
+    {showMerge && <SessionSmartMergePanel t={t} controller={controller} variant="sidebar"/>}
+    {reviewOnly.length > 0 && <ReviewOnlyWorktrees runs={reviewOnly} t={t} variant="sidebar" onView={controller.inspectRun}/>}
+  </div>;
 }
 
 function formatProgressText(
   runs: readonly LocalAgentRunSnapshot[],
   unreadIds: ReadonlySet<string>,
   t: Translate,
-  includePending: boolean,
 ): string {
   if (runs.length === 0) return '';
   let active = 0;
@@ -467,10 +256,8 @@ function formatProgressText(
     else failed++;
   }
   const parts: string[] = [];
-  if (includePending) {
-    const pending = runs.filter(run => isRunPendingMerge(run)).length;
-    if (pending) parts.push(t('wtPendingCount', { count: pending }));
-  }
+  const pending = runs.filter(run => isRunPendingMerge(run)).length;
+  if (pending) parts.push(t('wtPendingCount', { count: pending }));
   if (unread > 0) parts.push(t('localAgentsProgressUnread', { count: unread }));
   if (completed > 0) parts.push(t('localAgentsProgressCompleted', { count: completed }));
   for (const [label, count] of deliveryCounts) parts.push(`${label}: ${count}`);
@@ -485,7 +272,7 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
   const runs = sessionId ? rawRuns.filter(r => r.sessionId === sessionId) : rawRuns;
   const { unreadIds } = useLocalAgentUnread();
-  const text = formatProgressText(runs, unreadIds, t, true);
+  const text = formatProgressText(runs, unreadIds, t);
   if (!text) return null;
   return (
     <>
@@ -495,28 +282,15 @@ export function LocalAgentActivityBadge({ t, sessionId }: { t: Translate; sessio
   );
 }
 
-export interface LocalAgentSessionPanelActionsProps {
-  t: Translate;
-  sessionId?: string;
-  dismissOverlay?: () => void;
-}
-
-export function LocalAgentSessionPanelActions({ t, sessionId, dismissOverlay }: LocalAgentSessionPanelActionsProps) {
-  const { runs } = useLocalAgentRuns(sessionId);
-  const controller = useSidebarMerge(sessionId, runs, t, dismissOverlay);
-  return <SessionSmartMergePanel controller={controller} t={t} variant="sidebar"/>;
-}
-
 function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalAgentRunSnapshot[], t: Translate, dismissOverlay?: () => void) {
   const scopedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
-  const { markRead } = useLocalAgentUnread();
   const onInspectRun = React.useCallback((runId: string) => {
     const match = rawRuns.find(r => r.runId === runId && (!scopedSessionId || r.sessionId === scopedSessionId));
-    if (match) markRead(match.runId, match.finishedAt ?? match.updatedAt);
-    if (openLocalAgentRunInSidebar(runId, 'diff')) {
+    if (match && openLocalAgentRunInSidebar(runId, 'diff')) {
+      sharedLocalAgentUnread.markRead(match.runId, match.finishedAt ?? match.updatedAt);
       dismissOverlay?.();
     }
-  }, [dismissOverlay, markRead, rawRuns, scopedSessionId]);
+  }, [dismissOverlay, rawRuns, scopedSessionId]);
   const canInspect = canOpenLocalAgentRunInSidebar();
   return useSessionSmartMergeController(
     scopedSessionId,
@@ -524,7 +298,6 @@ function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalA
     t,
     { variant: 'sidebar', ...(canInspect ? { onInspectRun } : {}) },
   );
-
 }
 
 export function LocalAgentRunsCard({ t }: { t: Translate }) {

@@ -96,6 +96,7 @@ export function HostCapabilitiesSection({
   const [catalog, setCatalog] = React.useState<HostToolCatalogItem[]>(() => (initialCatalog ? [...initialCatalog] : []));
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(!initialCatalog);
+  const [resolveOrigins, setResolveOrigins] = React.useState(false);
   const [revision, setRevision] = React.useState(0);
   const [query, setQuery] = React.useState('');
   const [expandedMap, setExpandedMap] = React.useState<Record<string, boolean>>({});
@@ -151,18 +152,18 @@ export function HostCapabilitiesSection({
   }, [listenGlobalFocus, navState.activeTab, navState.focusRequest, focusSection]);
 
   React.useEffect(() => {
-    if (initialCatalog && revision === 0) return;
+    if (initialCatalog && revision === 0 && !resolveOrigins) return;
     const controller = new AbortController();
     setBusy(true);
     setError('');
-    void fetchHostTools({ signal: controller.signal }).then(result => {
+    void fetchHostTools({ signal: controller.signal, resolveOrigins }).then(result => {
       if (controller.signal.aborted) return;
-      setCatalog(result.ok ? result.tools : []);
+      if (result.ok) setCatalog(result.tools);
       setError(result.ok ? '' : result.error);
       setBusy(false);
     });
     return () => controller.abort();
-  }, [initialCatalog, revision]);
+  }, [initialCatalog, revision, resolveOrigins]);
 
   const trimmedQuery = query.trim();
   const needle = trimmedQuery.toLowerCase();
@@ -501,6 +502,11 @@ export function HostCapabilitiesSection({
             </span>
           </div>
           <div className="dtr-inline">
+            {otherBucket && !resolveOrigins && (
+              <button type="button" disabled={busy} onClick={() => setResolveOrigins(true)}>
+                {t('hostToolsResolveOrigins')}
+              </button>
+            )}
             {effectiveSelected.size > 0 && (
               <button
                 type="button"

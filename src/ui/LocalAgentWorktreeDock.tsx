@@ -229,8 +229,13 @@ export function LocalAgentWorktreeDock({ sessionId, t }: { sessionId: string; t:
   return scopedSessionId ? <SessionDock key={scopedSessionId} sessionId={scopedSessionId} t={t}/> : null;
 }
 
-function ReviewOnlyWorktreeDock({ runs, t }: { runs: readonly PendingRun[]; t: Translate }) {
-  return <section className="smw-card" data-variant="dock" data-review-only="true" aria-label={t('wtReviewOnlyLabel')}>
+export function ReviewOnlyWorktrees({ runs, t, variant, onView }: {
+  runs: readonly PendingRun[];
+  t: Translate;
+  variant: 'dock' | 'sidebar';
+  onView: (runId: string) => void;
+}) {
+  return <section className="smw-card" data-variant={variant} data-review-only="true" aria-label={t('wtReviewOnlyLabel')}>
     <div className="smw-head">
       <div className="smw-head-main">
         <span className="smw-heading">{t('wtReviewOnlyLabel')}</span>
@@ -241,7 +246,7 @@ function ReviewOnlyWorktreeDock({ runs, t }: { runs: readonly PendingRun[]; t: T
       <ul className="smw-list">
         {runs.map(run => <li key={run.runId} className="smw-row smw-pending-row" data-run-id={run.runId}>
           <span className="smw-title" title={run.description.trim() || run.runId}>{run.description.trim() || run.runId}</span>
-          <WorktreeActions run={run} t={t} discard reviewOnlyLabel={false} onView={() => openLocalAgentRunInSidebar(run.runId, 'diff')}/>
+          <WorktreeActions run={run} t={t} discard reviewOnlyLabel={false} onView={() => onView(run.runId)}/>
         </li>)}
       </ul>
     </div>
@@ -261,7 +266,8 @@ function SessionDock({ sessionId, t }: { sessionId: string; t: Translate }) {
   return <div className="wt-dock-shell">
     <style>{worktreeActionStyles}</style>
     {showSmartMerge && <SessionSmartMergePanel controller={controller} t={t} variant="dock"/>}
-    {reviewOnlyRuns.length > 0 && <ReviewOnlyWorktreeDock runs={reviewOnlyRuns} t={t}/>}
+    {reviewOnlyRuns.length > 0 && <ReviewOnlyWorktrees runs={reviewOnlyRuns} t={t} variant="dock"
+      onView={runId => openLocalAgentRunInSidebar(runId, 'diff')}/>}
   </div>;
 }
 

@@ -12,7 +12,7 @@ export interface LocalAgentUnreadState {
 
 export class LocalAgentUnreadTracker {
   private readonly seenLive = new Set<string>();
-  private readonly unread = new Set<string>();
+  private readonly unread = new Map<string, string | undefined>();
   private readonly acknowledged = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
   private activeRunId: string | null = null;
@@ -46,7 +46,7 @@ export class LocalAgentUnreadTracker {
 
   private rebuildSnapshot(): void {
     this.snapshot = {
-      unreadIds: new Set(this.unread),
+      unreadIds: new Set(this.unread.keys()),
       soundEnabled: this.soundEnabled,
     };
   }
@@ -103,12 +103,13 @@ export class LocalAgentUnreadTracker {
     if (hadUnread) this.emit();
   }
 
-  observeRuns(runs: readonly LocalAgentRunSnapshot[]): void {
+  observeRuns(runs: readonly LocalAgentRunSnapshot[], sessionId?: string): void {
     let changed = false;
     let shouldChime = false;
     const presentIds = new Set<string>();
 
     for (const run of runs) {
+      if (sessionId && run.sessionId !== sessionId) continue;
       presentIds.add(run.runId);
       if (isLocalAgentRunLive(run.phase)) {
         this.seenLive.add(run.runId);
@@ -128,7 +129,7 @@ export class LocalAgentUnreadTracker {
             }
           } else if (doneAt > ackAt) {
             if (!this.unread.has(run.runId)) {
-              this.unread.add(run.runId);
+              this.unread.set(run.runId, run.sessionId);
               changed = true;
               shouldChime = true;
             }
@@ -138,8 +139,8 @@ export class LocalAgentUnreadTracker {
     }
 
     // Prune unread IDs for runs no longer in the list.
-    for (const id of [...this.unread]) {
-      if (!presentIds.has(id)) {
+    for (const [id, owner] of this.unread) {
+      if ((!sessionId || sessionId === owner) && !presentIds.has(id)) {
         this.unread.delete(id);
         changed = true;
       }

@@ -1,11 +1,11 @@
+import { loadInteractiveUiModule } from './fixtures/ui-bundle.ts';
+import { worktreeFixtures } from './fixtures/worktree-ui.ts';
+import { makeT } from './native-ui-helpers.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
-import { build } from 'esbuild';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../src/core/local-agent-runs.ts';
@@ -15,7 +15,7 @@ import {
   requestSessionSmartMerge,
   requestSmartMergeDecision,
 } from '../src/ui/local-agent-runs-client.ts';
-import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
+import { en, zh } from '../src/ui/settings-copy.ts';
 import {
   SMART_MERGE_TOAST_DURATION_MS,
   buildSessionSmartMergeHistory,
@@ -34,70 +34,13 @@ import {
 import { groupWorkbenchRuns } from '../src/ui/workbench-grouping.ts';
 
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const require = createRequire(import.meta.url);
-let workflowBundle: Promise<string> | undefined;
-
-const makeT = (dict: typeof en | typeof zh): Translate => ((key, params) => {
-  let text = dict[key];
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
-}) as Translate;
-
-interface RecordedButton {
-  text: string;
-  props: Record<string, any>;
-}
-
-function flattenText(node: unknown): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(flattenText).join('');
-  if (node && typeof node === 'object' && 'props' in node) {
-    return flattenText((node as { props?: { children?: unknown } }).props?.children);
-  }
-  return '';
-}
-
-function makeWorktree(extra: Record<string, unknown> = {}): LocalAgentWorktreeInfo {
-  return {
-    path: '/private/host/worktrees/secret-dir',
-    branch: 'octopus/secret-dir',
-    baseBranch: 'main',
-    baseCommit: '111111111111',
-    repoRoot: '/private/host/repo-root',
-    status: 'active',
-    ...extra,
-  } as LocalAgentWorktreeInfo;
-}
-
-function makeRun(extra: Partial<LocalAgentRunSnapshot> = {}): LocalAgentRunSnapshot {
-  return {
-    runId: 'run-1',
-    sessionId: 'sess-1',
-    background: false,
-    category: 'deep',
-    description: 'Update auth middleware',
-    readOnly: false,
-    phase: 'completed',
-    startedAt: 1000,
-    updatedAt: 2000,
-    finishedAt: 2000,
-    turns: 1,
-    events: [],
-    canCancel: false,
-    canResume: true,
-    worktree: makeWorktree(),
-    ...extra,
-  };
-}
+const { makeWorktree, makeRun } = worktreeFixtures({
+  path: '/private/host/worktrees/secret-dir', branch: 'octopus/secret-dir', repoRoot: '/private/host/repo-root',
+}, {});
 
 async function flushAsync(): Promise<void> {
-  for (let i = 0; i < 6; i++) {
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
+  // Drain the mocked fetch and stream microtasks before the next render.
+  await new Promise<void>(resolve => setImmediate(resolve));
 }
 
 async function createWorkflowHarness(options?: {
@@ -125,7 +68,7 @@ async function createWorkflowHarness(options?: {
   };
 
   const entrySource = `
-    export { LocalAgentActivityBadge, LocalAgentActivitySection, LocalAgentSessionPanelActions } from './src/ui/LocalAgentActivitySection.tsx';
+    export { LocalAgentActivityBadge, LocalAgentActivitySection } from './src/ui/LocalAgentActivitySection.tsx';
     export { MergeTimeline } from './src/ui/WorktreeMergeNotice.tsx';
     export { LocalAgentWorktreeDock } from './src/ui/LocalAgentWorktreeDock.tsx';
     export { LocalAgentDelegateToolView } from './src/ui/LocalAgentToolViews.tsx';
@@ -144,41 +87,7 @@ async function createWorkflowHarness(options?: {
       releaseWorktreeAction,
     } from './src/ui/worktree-agent-merge.ts';
   `;
-  const code = await (workflowBundle ??= build({
-    stdin: { contents: entrySource, resolveDir: rootDir, loader: 'tsx' },
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'browser',
-    target: 'es2022',
-    external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-  }).then(result => result.outputFiles[0]!.text));
-
-  const buttons: RecordedButton[] = [];
-  const realJsxRuntime = require('react/jsx-runtime');
-  const wrapJsx = (fn: (...args: any[]) => any) => (type: any, props: any, key?: any) => {
-    if (type === 'button' && props) buttons.push({ text: flattenText(props.children).trim(), props });
-    return fn(type, props, key);
-  };
-  const customRequire = (specifier: string) => {
-    if (specifier === 'react/jsx-runtime') {
-      return { ...realJsxRuntime, jsx: wrapJsx(realJsxRuntime.jsx), jsxs: wrapJsx(realJsxRuntime.jsxs) };
-    }
-    return require(specifier);
-  };
-
-  const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${code}\n})`, {
-    URL,
-    Request,
-    Response,
-    Headers,
-    AbortController,
-    ReadableStream,
-    TextDecoder,
-    TextEncoder,
-    console,
-    queueMicrotask,
+  const { buttons, exports } = await loadInteractiveUiModule({ source: entrySource }, {
     Date: options?.now ? new Proxy(Date, { get: (target, prop) => (prop === 'now' ? options.now : Reflect.get(target, prop)) }) : Date,
     setTimeout: options?.setTimeoutFn ?? setTimeout,
     clearTimeout: options?.clearTimeoutFn ?? clearTimeout,
@@ -226,14 +135,14 @@ async function createWorkflowHarness(options?: {
       }
       return Response.json({ runs: [] });
     },
-  })(customRequire, mod, mod.exports);
+  });
 
   const unsubscribers: Array<() => void> = [];
   const waitUpdates = new Map<string, PromiseWithResolvers<void>>();
   const encoder = new TextEncoder();
 
   const subscribe = (sessionId: string) => {
-    const obs = mod.exports.observeLocalAgentRunsList(sessionId);
+    const obs = exports.observeLocalAgentRunsList(sessionId);
     unsubscribers.push(obs.subscribe(() => {
       const w = waitUpdates.get(sessionId);
       if (w) {
@@ -270,13 +179,13 @@ async function createWorkflowHarness(options?: {
   };
 
   const dispose = () => {
-    mod.exports.clearSessionSmartMergeState();
+    exports.clearSessionSmartMergeState();
     for (const unsub of unsubscribers) unsub();
     for (const ctrl of streams.values()) ctrl.close();
   };
 
   return {
-    exports: mod.exports,
+    exports,
     batchPosts,
     decisionPosts,
     runsBySession,

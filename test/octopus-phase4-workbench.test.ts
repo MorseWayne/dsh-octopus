@@ -531,10 +531,15 @@ test('shipped client registers native slots, navigates the global layout and ret
       subscribe: () => () => {},
     };
     let externallyMerged: object | undefined;
-    let observeActivity!: (sessionId: string) => { subscribe(notify: () => void): () => void };
+    const opened: string[] = [];
+    let observeActivity!: (sessionId: string) => { getSnapshot(): readonly any[]; subscribe(notify: () => void): () => void };
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const ctx = {
-      sessionPanelActivities: { register(source: { observe: typeof observeActivity }) {
+      resources: { register: () => () => {} },
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: { openResource: (address: string) => opened.push(address) },
+      sessionPanelActivities: { register(source: { id: string; observe: typeof observeActivity }) {
+        assert.equal(source.id, 'local-agents');
         observeActivity = source.observe;
         return () => {};
       } },
@@ -566,7 +571,7 @@ test('shipped client registers native slots, navigates the global layout and ret
         cleanup.push(fn());
       },
       inject(keys: string[], register: (scope: unknown) => void) {
-        if (keys.includes('sessionPanelActivities')) register(ctx);
+        if (keys.includes('sessionPanelActivities') || keys.includes('sidebarRightTabs')) register(ctx);
       },
       on() {},
       get() {},
@@ -630,7 +635,9 @@ test('shipped client registers native slots, navigates the global layout and ret
     const run = { runId: 'first', sessionId, description: 'Fix toolbar', finishedAt: 1, phase: 'completed', worktree: { status: 'active', branch: 'toolbar' } };
     const foreignRun = { ...run, runId: 'foreign', sessionId: 'other-session', description: 'Foreign leak' };
     let updated = Promise.withResolvers<void>();
-    const unsubscribe = observeActivity(sessionId).subscribe(() => updated.resolve());
+    assert.equal(slots.has('conversation.session.panel.section/local-agents'), false);
+    const activityList = observeActivity(sessionId);
+    const unsubscribe = activityList.subscribe(() => updated.resolve());
     const publish = async (...runs: object[]) => {
       updated = Promise.withResolvers<void>();
       stream.enqueue(new TextEncoder().encode('event: snapshot\ndata: ' + JSON.stringify({ runs }) + '\n\n'));
@@ -638,7 +645,23 @@ test('shipped client registers native slots, navigates the global layout and ret
     };
     const renderDock = () => renderToStaticMarkup(React.createElement(dock, { sessionId, t }));
     try {
-      await publish(run, foreignRun, { ...run, runId: 'live', phase: 'running' });
+      const live = { ...run, runId: 'live', phase: 'running', startedAt: 123, turns: 2, canCancel: true };
+      await publish(run, foreignRun, live);
+      const rows = activityList.getSnapshot();
+      assert.equal(activityList.getSnapshot(), rows);
+      assert.deepEqual(Array.from(rows, row => row.status), ['done', 'running']);
+      assert.equal(rows[0].onStop, undefined);
+      assert.equal(rows[0].time, run.finishedAt);
+      assert.equal(rows[1].time, live.startedAt);
+      assert.equal(rows[1].action.kind, 'goto');
+      rows[1].action.onClick();
+      assert.match(opened.pop()!, /local-agent\/run\/live/);
+      await publish(run, foreignRun, { ...live, turns: 3 });
+      assert.notEqual(activityList.getSnapshot()[1].id, rows[1].id);
+      assert.equal(await rows[1].onStop(), true);
+      const stop = requests.pop()!;
+      assert.match(stop.url, /runs\/cancel$/);
+      assert.deepEqual(stop.body, { runId: 'live', turn: 2 });
       const folded = renderDock();
       assert.match(folded, /class="smw-dock-disclosure"[^>]*aria-expanded="false"/);
       assert.match(folded, /class="smw-dock-details" hidden=""/);
@@ -662,7 +685,7 @@ test('shipped client registers native slots, navigates the global layout and ret
       assert.equal(renderDock(), '');
       externallyMerged = undefined;
       await publish(run, foreignRun);
-      const activity = slots.get('conversation.session.panel.section/local-agents')!;
+      const activity = slots.get('conversation.session.panel.section/local-agent-review')!;
       const sidebar = renderToStaticMarkup(React.createElement(activity, { sessionId, t }));
       assert.doesNotMatch(sidebar, /Foreign leak/);
       assert.equal(sidebar.split('>Fix toolbar<').length - 1, 1);

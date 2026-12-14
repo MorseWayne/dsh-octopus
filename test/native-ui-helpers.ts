@@ -80,8 +80,8 @@ export function createNativeUiLoader(navigation?: typeof import('../src/ui/octop
   };
 }
 
-export function makeT(locale: 'en' | 'zh'): Translate {
-  const dict = locale === 'zh' ? zh : en;
+export function makeT(locale: 'en' | 'zh' | typeof en | typeof zh): Translate {
+  const dict = typeof locale === 'string' ? (locale === 'zh' ? zh : en) : locale;
   return (key, params) => {
     let text: string = dict[key];
     if (params) {
