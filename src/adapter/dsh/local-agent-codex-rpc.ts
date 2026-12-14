@@ -170,7 +170,7 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
   return {
     failure: failure.promise, send,
     async initialize() {
-      await this.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '2.1.0' }, capabilities: {} });
+      await this.call('initialize', { clientInfo: { name: 'dsh-octopus', version: '3.0.0' }, capabilities: {} });
       send({ method: 'initialized', params: {} });
       const settings = await this.call('config/read', {});
       const config = fields(settings.config);

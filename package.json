@@ -1,8 +1,8 @@
 {
   "name": "dsh-octopus",
-  "version": "2.1.0",
-  "description": "DSH Octopus Workbench for local agent tasks, account-aware smart routing and Git worktree review.",
-  "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "model-routing", "codex", "antigravity", "agy", "acp"],
+  "version": "3.0.0",
+  "description": "DSH Octopus Dispatch Center for Codex CLI, embedded AGY, and OpenCode — on-demand DSH tool/skill/MCP sharing, benchmark-aware routing, isolated worktrees, live steering, and Smart Merge.",
+  "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "smart-merge", "model-routing", "codex", "antigravity", "agy", "opencode", "acp", "mcp"],
   "type": "module",
   "repository": {
     "type": "git",

@@ -1,65 +1,56 @@
 # DSH Octopus
 
-> Open **Dispatch Center** in the left sidebar to manage multi-agent tasks, worktree diffs, local engines/accounts, and smart routing in one place—or run `/octo` in any chat to check status or preview routes.
+> **One brain, many tentacles — the multi-agent Dispatch Center & workbench for DeepSeek Harness (DSH).**  
+> Open **Dispatch Center** in the left sidebar to coordinate **Codex CLI**, the embedded **Antigravity (AGY)** engine, and **OpenCode** in one place—or run `/octo` in any chat to check status, run diagnostics, or preview routes.
 
-Octopus coordinates Codex CLI, the embedded Antigravity (AGY) engine and optional OpenCode.
+## Key Highlights
 
-## Where to start
+### 1. Three local engines coordinated from one brain
+Stop jumping between terminals and re-explaining your repository. State the goal once in DSH and Octopus routes it to the best-fit local agent (DSH continues to manage its own subagents and Teams independently):
+- **Codex CLI**: Deep refactors, complex debugging, rigorous reviews, and fast execution—keeps your local CLI login and optionally manages extra ChatGPT accounts with automatic selection.
+- **Embedded AGY engine**: Frontier multi-model workflows (Gemini / Claude), UI & visual tasks, and broad discovery—includes a built-in multi-account OAuth console with 5-hour and 7-day quota tracking.
+- **OpenCode (native sign-in, 2.5.0 / 2.5.1)**: Dispatches to providers already signed in on your local OpenCode service, supporting read-only review, offline isolated multi-file edits, **live turn steering**, connection health & Console usage views, and reviewed one-off text requests.
 
-- **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE reasoning and tool calls, inspect line-by-line Git worktree diffs, send inline annotations back to the same session losslessly, and safely merge or discard.
-- **Work style** controls delegation, reasoning effort, file writes and worktree automation. Codex, AGY and OpenCode follow the same global write policy.
-- **Agents & accounts** lets you enable agents, inspect models, manage accounts, edit advanced settings and choose shared tools. If status is unknown, refresh detection or run `/octo doctor` before changing your login.
-- **Scenario routing → Agents in automatic routing** includes Codex and AGY by default. Uncheck an agent to exclude it from automatic selection, automatic fallback and recommended fills. You can still name it, pick it manually or use it in a primary or fallback rule. Save before previewing dispatch.
+### 2. Configure rules, skills, memory, and MCP once in DSH—share on demand
+No more duplicating prompts, Skills, and MCP servers across every CLI:
+- **Codex & AGY**: Re-authorized at the start of every turn. Narrowing the selection or turning off sharing immediately blocks new calls and withholds pending results. Large toolsets switch automatically to lazy discovery (`dsh_discover_tools` / `dsh_call_tool`) to save context while filtering recursive delegation, duplicate file/shell tools, and memory writes.
+- **OpenCode**: Supports per-turn approved `sharedContext` queries across project code, repository docs, Mnemon documents/memories, and standalone text skills; supports allowlisted DSH MCP tools with per-call approval on read-only turns, named single-turn text skill sharing (`skillName`), and approved PNG image delivery to multimodal signed-in models.
 
-Use the main chat to approve a single PNG for OpenCode. Handoffs accept text only.
+### 3. Benchmark-aware scenario routing & effort-aware account selection
+- Ships with **13 built-in engineering categories** plus custom categories, **3 delegation modes** (Passive / Specialist-first / Lead coordinator), and a cached **FrontierCode & Terminal-Bench** benchmark board.
+- Control exactly which agents participate in automatic routing (**Scenario routing → Agents in automatic routing**; Codex and AGY on by default, OpenCode opt-in so paid subscriptions are never used unexpectedly).
+- For the same model on unpinned tasks, Octopus prefers accounts that support the scenario's saved reasoning effort and explains any fallback—testable anytime for free via `/octo preview [category]`.
 
-## Start with OpenCode
+### 4. Kernel-level sandboxing, dirty-workspace worktrees & owning-chat Smart Merge
+- **Safe read-only defaults**: Scouting and code review default to read-only inside a Linux Bubblewrap sandbox that blocks out-of-workspace reads, `.env` secret leaks, and stray writes. Codex, AGY, and OpenCode all follow the single global write policy (read-only by default).
+- **Clean parallel edits even in a dirty repo**: Isolated Git worktrees start from HEAD, optionally carry uncommitted edits, share ignored dependencies like `node_modules` via fresh read-only snapshots, and run isolated setup commands. OpenCode edits execute in offline copies with credentials strictly isolated from workspace tools.
+- **Tight human-in-the-loop workflow**: Stream live SSE reasoning, tool calls, and command outputs; **Steer** live turns or **Enqueue** follow-ups; hand off tasks across agents; annotate specific diff lines to resume the exact session losslessly.
+- **Owning-chat Smart Merge**: Queue completed worktrees for review right inside the owning chat—the lead verifies requirement coverage and sends concrete gaps back to the original agent (0–3 repair rounds, default 2), then validates the combined candidate in a temporary Git object store and offline Bubblewrap sandbox against pinned `main` `typecheck` / `build` / `test` scripts without touching overlapping local edits, advancing local `main` atomically only when all checks pass (never pushes remotely).
 
-1. Sign in through the local Linux x64 OpenCode 2.5.1 service, then enable and save OpenCode in **Agents & accounts**.
-2. Choose the full signed-in model ID. Saved automatic routing still applies and may incur charges.
-3. Select the global write policy in Work style. Edits require workspace tools and a writable owning session.
+### 5. Lightweight native Web workbench built for DSH 0.3.0-rc.1
+Lives right in the DSH sidebar with zero extra desktop app and zero editor lock-in, backed by native DSH session activities, slimmed schemas, and a lazy tool registry for faster startup and leaner context usage.
 
-See the [OpenCode guide (中文)](opencode.zh.md).
+---
 
-## Core Capabilities
+## Quick Start
 
-### 1. Dirty-Workspace Isolated Git Worktrees & Pure Diffs
-Worktrees start at HEAD. OpenCode can sync uncommitted files, use read-only snapshots of shared directories and run isolated setup commands.
-- Diff review shows the agent's net changes from its baseline. Ordinary merges target the current checkout. With unrelated local edits, Merge applies the task patch and Squash commits only the affected paths. Unrelated staged and unstaged changes stay intact.
-- Both modes stop on overlapping local edits, including edits to different lines of the same file and untracked files with identical content. Commit, move or stash the affected files in the target checkout first. Handle untracked and ignored files explicitly. Copying edits into a task baseline grants no permission to overwrite them. Conflicts between committed changes can still be resolved in the original worktree and reviewed again.
+1. **Check your agents**: Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Codex or AGY. For OpenCode, sign in on the local official Linux x64 2.5.0 / 2.5.1 service, enable OpenCode, save, and use **View providers**. Run refresh or `/octo doctor` whenever status looks stale.
+2. **Set work style & scenario routing**: Choose delegation mode, global write policy, reasoning effort, and worktree automation in **Work style**; configure participating agents and primary/fallback models in **Scenario routing**, save, and preview routes locally.
+3. **Collaborate & merge**: Delegate naturally in chat or launch parallel tasks in **Workbench**; inspect pure baseline diffs, leave line-level feedback to iterate, and use **Smart merge** to verify and land changes cleanly on local `main`.
 
-**Smart merge in the owning chat.** Click Smart merge in the dock or sidebar to queue this session’s pending worktrees. The existing automatic switch queues newly completed tasks with observed changes. The Host stores the queue with the run and wakes the root chat when idle. Reopening the session resumes pending reviews. Click Smart merge again to wake an unfinished review. A manual click takes over the current batch if automatic merge has been turned off.
+> Chat shortcuts: `/octo status` · `/octo runs` · `/octo preview [category]` · `/octo doctor`
 
-The root uses `local_agent_worktree` with `pending` and `inspect` to read the request, locate the worktree and pin the source and local main. It reviews with its usual tools. It can confirm that main covers the task and keep the checkout, retain uncertain work with a reason, or send a specific finding back to the original agent in its worktree. The repair budget defaults to two rounds and accepts zero through three.
+---
 
-The root selects compatible snapshots from one repository. The host builds a single candidate commit in a temporary Git object store. It reads the root `package.json` at the reviewed commit of local `main`. Removing or changing an existing npm `typecheck`, `build` or `test` command or its `pre` or `post` hooks requires separate manual review. Newly added checks run too. Projects without these scripts show Git checks only.
+## Safety & Operational Notes
 
-Failed checks, stale snapshots and local edits on affected paths keep the worktree available. After successful checks and a fresh source comparison, the host imports only the objects needed by the final candidate and advances local `main` by compare-and-swap. There is no remote push. If `main` is checked out, the host updates its checkout and records a journal for interrupted synchronizations. Smart merge no longer combines overlapping local edits or creates separate file backups. Older merged-file backups remain restorable from history. Only Git-verified integrations qualify for cleanup. A worktree marked as covered by the root is retained.
+- **Draft vs. immediate changes**: Agent switches, command paths, routing, write policy, and shared tools share one draft and apply on Save. AGY engine settings save separately. **Account actions take effect immediately** and cannot be undone by discarding a draft.
+- **Local edit protection**: Ordinary merge targets the current checkout; Smart Merge targets local `main`. Both refuse to overwrite overlapping local edits (including different lines of the same file or identical untracked files)—commit, move, or `git stash` overlapping paths first while unrelated staged changes stay intact.
+- **OpenCode specifics**: Signed-in models only (anonymous public models and legacy bindings are retired). Edits require a model marked **Supports edits** and a writable owning session. Single-PNG chat approval and one-off text requests require explicit confirmation; handoffs accept text only. See the [OpenCode guide (中文)](opencode.zh.md).
+- **Manual check reproduction**: Run `node --experimental-strip-types scripts/check-final-code.mjs /path/to/source-snapshot /path/to/target-repository` from the plugin source directory (Smart Merge batches containing OpenCode native worktrees run in separate isolated copies without main-checkout dependencies).
 
-Validation uses the existing offline Linux Bubblewrap runner. Standard checks can read the target repository’s installed dependencies. Smart merge batches containing OpenCode native worktrees use separate copies without the main checkout’s installed dependencies. An agent’s own checks cannot replace this verification. The defaults are 600 seconds per script and 3,600 seconds per verification attempt, shared with baseline comparisons. For the standard checks, use `node --experimental-strip-types scripts/check-final-code.mjs /path/to/source-snapshot /path/to/target-repository`.
+## Compatibility & Defaults
 
-### 2. Share DSH tools with delegated agents
-- Choose tools once under **Dispatch Center → Agents & accounts**. Saved selections are an upper bound. An approved signed-in OpenCode turn can request `sharedContext` to discover code, repository documents, project Mnemon documents and memories, standalone skills. Only sources available to the initiating session are offered. Excerpts can reach the chosen model and remain in history.
-- Codex and AGY start each turn with a fresh set of permissions. Removing a tool or disabling sharing blocks new calls and pending results for the rest of that turn. Already delivered content and directory access remain available. AGY main-chat settings are separate.
-- Codex and AGY filter recursive delegation, duplicate file/shell tools and memory writes. They use `dsh_discover_tools` / `dsh_call_tool` for large selections. Forking history and requesting a single-file proposal each require a separate chat request and approval.
-- To share one standalone text skill, enable global sharing and **DSH skills**. In chat, specify `skillName` on an explicit OpenCode delegation or a bound follow-up. DSH asks once per request before sending the text to the selected provider and model. The skill grants no tools or directory access. Later turns omit the text unless named and approved again. Prior history may retain it and cannot be recalled.
-
-### 3. Which account will a task use?
-
-Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Codex or AGY and **View providers** for OpenCode. Save agent switches, routing and the write policy together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
-
-- **Codex** keeps your CLI login. For a separate ChatGPT account, enter the device code on OpenAI’s sign-in page. Enabled accounts can take new tasks automatically. Wait until an account is idle before changing it. Removal deletes its local credentials and Codex sessions.
-- **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Advanced settings show the command path for each agent. The AGY shortcut opens the existing `agyBin` setting.
-- **OpenCode** uses native sign-in. Sign in and switch providers in OpenCode.
-
-
-Public models and legacy bindings are disabled. Catalogs do not establish remaining quota.
-
-### 4. Scenario routing and `/octo` commands
-- `local_agent_delegate` checks scenario rules, current permissions and task requirements. For the same local model, an unpinned route prefers accounts that support the saved effort. If it is unavailable, the summary explains the actual choice. One-time effort requests remain strict. Only an explicit account rejection before first prompt submission allows retry on another eligible account. Pinned and resumed tasks keep their accounts.
-- Run `/octo status`, `/octo runs`, `/octo preview [category]` or `/octo doctor` in chat.
-
-## Compatibility & Safe Defaults
-- Target host: DSH **`0.3.0-rc.1`** on Node.js `>=24`.
-- The global write policy defaults to read-only. Edits require a supported model and a writable owning session. Automatic routing for OpenCode remains optional.
-- The configuration row is `octopus`. New runs are stored under `~/.dsh/storages/octopus/`, and AGY accounts use `~/.dsh/agy-acp/`.
+- **Target host**: DSH **`0.3.0-rc.1`** on Node.js `>=24`.
+- **Safe defaults**: Global write policy defaults to read-only; OpenCode automatic participation defaults to off.
+- **Storage**: Config row `octopus`; run history in `~/.dsh/storages/octopus/`; embedded AGY reuses `~/.dsh/agy-acp/` (and automatically yields without conflict if standalone `@morsewayne/dsh-agy-acp` is also enabled).

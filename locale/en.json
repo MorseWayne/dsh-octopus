@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH Octopus",
-    "description": "A multi-agent workbench with account-aware smart routing, live sessions and worktree review.",
+    "description": "DSH multi-agent Dispatch Center: drive Codex, embedded AGY and OpenCode from one setup with on-demand DSH skills/MCP sharing, benchmark-aware routing, isolated worktrees, live steering and Smart Merge.",
     "detail": "docs/DETAIL.md"
   }
 }

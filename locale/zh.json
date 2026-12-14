@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH Octopus",
-    "description": "多代理任务与变更工作台，支持多账号智能路由、实时会话与工作树审查。",
+    "description": "DSH 多 Agent 智能调度中心：一套配置驱动 Codex、内置 AGY 与 OpenCode，支持规则/技能/MCP 按需共享、跑分场景路由、脏工作区隔离、实时插话与主会话智能合入。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
