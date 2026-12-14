@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { registerHooks } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
@@ -48,7 +49,7 @@ async function loadSignedCli() {
   } finally { hooks.deregister(); }
 }
 
-async function offlineProvider(t: TestContext, command: string) {
+async function offlineProvider(t: TestContext, command: string, onCall?: (index: number, messages: unknown[]) => Promise<void>) {
   reads = 0;
   const root = await mkdtemp(join(tmpdir(),'signed-workspace-'));
   const old = process.env.XDG_DATA_HOME;
@@ -66,6 +67,7 @@ async function offlineProvider(t: TestContext, command: string) {
     const tools = data.tools?.map((item:any)=>item.function?.name) ?? [];
     const main = tools.includes('octopus_workspace');
     const useTool = main && !calls++;
+    if (main) await onCall?.(calls, data.messages);
     const output = data.messages.find((m:any)=>m.role==='tool');
     if (main && output && JSON.stringify(output).includes('CHECK-PASSED')) completed = true;
     const answer = useTool ? {role:'assistant',tool_calls:[{index:0,id:'call_fixture',type:'function',
@@ -94,6 +96,57 @@ async function offlineProvider(t: TestContext, command: string) {
 }
 
 const isolated = 'set -e; test ! -e /native; test ! -e /bin/opencode; test ! -e .git; test ! -e .env; test ! -e opencode.json';
+
+test('real signed-in steer reaches the next model call once, without a new turn or stale inbox item', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 60000,
+}, async t => {
+  const { fixture } = await loadSignedCli();
+  const correction = 'Also verify both files before finishing';
+  const command = process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode');
+  const f = await fixture(t, command);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const { root, check } = await offlineProvider(t, isolated + '; echo CHECK-PASSED', async (index, messages) => {
+    calls++;
+    const seen = messages.filter((m: any) => m.role === 'user' && JSON.stringify(m.content).includes(correction));
+    assert.equal(seen.length, index === 1 ? 0 : 1);
+    if (index === 1) {
+      started.resolve();
+      await release.promise;
+    }
+  });
+  const task = f.dispatch({agent:'opencode',model:'studio/alpha'});
+  await Promise.race([started.promise, task.then(() => assert.fail('no model request'))]);
+  const session = f.local.tracker.list().find(run => run.phase === 'running')!;
+  const steer = {action:'steer' as const, prompt:correction, expectedTurn:1};
+  const send = (overrides: object = {}) => f.local.queueActionFromUi(session.runId, {...steer,...overrides});
+  const db = new DatabaseSync(join(root,'data','opencode','opencode.db'),{readOnly:true});
+  t.after(() => db.close());
+  const inbox = () => db.prepare("SELECT delivery,wake_on_restart FROM session_inbox WHERE type='user'").all();
+  try {
+    assert.equal(session.evidence?.openCodeGrant?.liveSteer, true);
+    for (const fields of [{expectedTurn:2},{model:'studio/alpha'},{effort:'high'},{itemId:'stale'}])
+      assert.equal((await send(fields)).ok,false);
+    const receipt = send();
+    assert.equal((await send()).ok,false);
+    await t.waitFor(() => {
+      const items = inbox();
+      assert.equal(items.length,1);
+      assert.equal(items[0]?.delivery,'steer');
+      assert.equal(items[0]?.wake_on_restart,0);
+    }, {timeout:12000});
+    release.resolve();
+    assert.deepEqual(await receipt,{ok:true,runId:session.runId,steered:true,turn:1});
+  } finally { release.resolve(); }
+  const result = await task;
+  assert.equal(result.runId, session.runId);
+  assert.equal(result.turn, 1);
+  assert.equal(inbox().length, 0);
+  assert.equal(calls,2);
+  assert.equal((await send()).ok,false);
+  check();
+});
 
 test('real ACP calls only the isolated workspace tool and receives the check result', {
   skip: !process.env.OPENCODE_SMOKE_BIN, timeout: 45000,
@@ -159,3 +212,48 @@ for (const mode of ['worktree', 'workspace-write'] as const) {
     }
   });
 }
+
+test('cancelling the active turn withdraws its unconsumed live instruction', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 45000,
+}, async t => {
+  const {loginSession} = await loadSignedCli();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const {root} = await offlineProvider(t, isolated, async () => {
+    started.resolve();
+    await release.promise;
+  });
+  const checkout = join(root,'checkout');
+  await mkdir(checkout);
+  await mkdir(join(root,'source'));
+  const workspace = await open(join(root,'source'));
+  t.after(() => workspace.close());
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+  let control: import('../src/adapter/dsh/local-agent-codex-rpc.ts').CodexLiveTurnHandle | undefined;
+  const task = loginSession({
+    command: process.env.OPENCODE_SMOKE_BIN || join(homedir(),'.opencode/bin/opencode'),
+    checkout, workspace, signal, prompt:'Send only one tool call',
+    onLiveControl: next => { control=next; }, checkWorkspace(){},
+    login:{model:'studio/alpha',integration:'studio',signal,check(){},release(){},invalidate(){},
+      async preflight(){},async bind(){return false;},async revalidate(){}},
+  });
+  await Promise.race([started.promise,task.then(()=>assert.fail('missing provider request'))]);
+  const db = new DatabaseSync(join(root,'data','opencode','opencode.db'),{readOnly:true});
+  t.after(() => db.close());
+  const inbox = () => db.prepare("SELECT id FROM session_inbox WHERE type='user'").all();
+  try {
+    assert.ok(control);
+    const delivery = control.steer('This correction must not be carried into the next turn');
+    await t.waitFor(() => assert.equal(inbox().length,1),{timeout:12000});
+    controller.abort();
+    const [stopped,delivered] = await Promise.allSettled([task,delivery]);
+    assert.equal(stopped.status,'rejected');
+    assert.deepEqual(delivered,{status:'fulfilled',value:false});
+    assert.equal(inbox().length,0);
+    assert.equal(control,undefined);
+  } finally {
+    release.resolve();
+    controller.abort();
+  }
+});

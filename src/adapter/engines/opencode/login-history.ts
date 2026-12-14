@@ -10,7 +10,9 @@ function verify(ok: unknown): asserts ok {
 }
 
 export type LoginHistory = { digest: string; count: number; replay: string; output: string };
-export type LoginResult = { prompt: string; messageId: string; answer: string; output: string; visible: string };
+export type SteerReceipt = { id: string; digest: string };
+export function steerReceipt(id: string, text: string): SteerReceipt { return { id, digest: hash(text) }; }
+export type LoginResult = { prompt: string; messageId: string; answer: string; output: string; visible: string; steers?: SteerReceipt[] };
 
 function sameModel(value: unknown, model: string, effort?: string) {
   return row(value) && value.providerID === model.slice(0, model.indexOf('/')) &&
@@ -52,6 +54,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
   const ids = new Set<string>();
   const visible = new Map<string, string>();
   let user = false;
+  let steerIndex = 0;
   let last = '';
   let assistant: string | undefined;
   for (const [index, msg] of messages.entries()) {
@@ -70,7 +73,11 @@ export function loginHistory(identity: string, mode: string, model: string, page
     if (msg.type === 'user') {
       verify(index < messages.length - 1 && typeof msg.text === 'string' && empty(msg.files) && empty(msg.skills) && empty(msg.agents));
       if (current) {
-        verify(!user && hash(msg.text) === result.prompt);
+        if (!user) verify(hash(msg.text) === result.prompt);
+        else {
+          const receipt = result.steers?.[steerIndex++];
+          verify(receipt && receipt.id === msg.id && receipt.digest === hash(msg.text));
+        }
         user = true;
       }
       replay.push(hash(['user_message_chunk', msg.id, msg.text]));
@@ -100,7 +107,8 @@ export function loginHistory(identity: string, mode: string, model: string, page
     }
     if (current) assistant = msg.id;
   }
-  verify(user && assistant === result.messageId && last.trim() === result.answer.trim() && hash([...visible].sort()) === result.visible);
+  verify(user && steerIndex === (result.steers?.length ?? 0) && assistant === result.messageId &&
+    last.trim() === result.answer.trim() && hash([...visible].sort()) === result.visible);
   return { count: messages.length, digest, replay: hash(replay), output: result.output };
 }
 

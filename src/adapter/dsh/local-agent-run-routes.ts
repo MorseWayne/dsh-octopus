@@ -50,6 +50,7 @@ export interface LocalAgentResumeOptions {
 
 export interface LocalAgentQueueRequest {
   action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+  expectedTurn?: number;
   itemId?: string;
   prompt?: string;
   images?: LocalAgentImageAttachment[];
@@ -319,7 +320,7 @@ const policyAliases = {
 } as const;
 const policyFields = [...Object.keys(policyAliases), ...Object.values(policyAliases)];
 const resumeFields = new Set([...turnText, ...policyFields, 'images', ...Object.keys(workspaceRequirementSchema.shape)]);
-const queueFields = new Set([...turnText, 'action', 'itemId', 'images']);
+const queueFields = new Set([...turnText, 'action', 'itemId', 'images', 'expectedTurn']);
 const handoffFields = new Set([...turnText, ...policyFields, 'targetAgent', 'shareWorktree']);
 
 function invalidTurn(error: string) {
@@ -434,6 +435,9 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
         if (action !== 'enqueue' && action !== 'remove' && action !== 'clear' && action !== 'resume-queue' && action !== 'steer') {
           return Response.json({ ok: false, error: 'invalid_action' }, { status: 400, headers: noStore });
         }
+        const expectedTurn = body.expectedTurn;
+        if (expectedTurn !== undefined && (action !== 'steer' || typeof expectedTurn !== 'number' ||
+            !Number.isSafeInteger(expectedTurn) || expectedTurn < 1)) return invalidTurn('invalid_steer_turn');
         const { prompt, ...modelOptions } = turnFields(body);
         const images = body.images === undefined ? [] : validateLocalAgentImages(body.images);
         if ((action === 'enqueue' || action === 'steer') && !prompt && !images.length && !(action === 'steer' && body.itemId)) return Response.json({ ok: false, error: 'empty_prompt' }, { status: 400, headers: noStore });
@@ -445,6 +449,7 @@ export function localAgentQueueRoute(actions: LocalAgentRouteActions) {
           return invalidTurn('invalid_item_id');
         const result = await actions.queue(runId, {
           action,
+          ...(expectedTurn !== undefined && { expectedTurn }),
           ...(itemId ? { itemId } : {}),
           ...(prompt ? { prompt } : {}),
           ...(images.length ? { images } : {}),

@@ -267,6 +267,7 @@ export async function queueLocalAgentAction(
   runId: string,
   req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    expectedTurn?: number;
     itemId?: string;
     prompt?: string;
     images?: LocalAgentImageAttachment[];
@@ -1057,6 +1058,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
   resume: (prompt: string, options?: ResumeOptions) => Promise<{ ok: true; turn: number } | { ok: false; error: string }>;
   queueAction: (req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    expectedTurn?: number;
     itemId?: string;
     prompt?: string;
     images?: LocalAgentImageAttachment[];
@@ -1198,6 +1200,7 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
 
   const queueAction = React.useCallback(async (req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
+    expectedTurn?: number;
     itemId?: string;
     prompt?: string;
     images?: LocalAgentImageAttachment[];

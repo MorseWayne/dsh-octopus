@@ -344,6 +344,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       try {
         const signal = AbortSignal.any([caller, selection.signal]);
         const invoke = (checkout?: string) => loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
+          onLiveControl: run.onLiveControl,
           ...(run.openCodeImage && {image:run.openCodeImage}), ...(run.cliEffort && {effort:run.cliEffort}),
           ...(checkout && { checkout, direct }), ...(context && {context}), ...(turn.setup && { setup: turn.setup }), ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
           ...(run.turnSkill && { turnSkill: run.turnSkill }), ...(turn.requireLoad && { requireLoad: true }),

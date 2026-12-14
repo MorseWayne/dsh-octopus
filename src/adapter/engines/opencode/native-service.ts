@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { isOpenCodeStateDirectoryError, OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
-import { modelLimit, providerLimit, publicSnapshot, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
+import { modelLimit, providerLimit, publicSnapshot, publicUsage, type ProviderSnapshot, type ConsoleUsage } from '../../../core/opencode-providers.ts';
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
 import { lockService } from './service-peer.ts';
@@ -11,7 +11,8 @@ import { loginCatalog, projectProviders, serviceRows, type LoginCatalog } from '
 import { nativeTextTargets } from './native-text-targets.ts';
 import { loginHeader, loginHistory, type LoginHistory, type LoginResult } from './login-history.ts';
 
-const limits = { info: 64 * 1024, integration: 1024 * 1024, provider: 2 * 1024 * 1024, model: 16 * 1024 * 1024 };
+const limits = { info: 64 * 1024, integration: 1024 * 1024, provider: 2 * 1024 * 1024, model: 16 * 1024 * 1024,
+  'experimental/usage/limits': 512 * 1024 };
 type Service = Awaited<ReturnType<typeof lockService>>;
 type Send = { model: {providerID: string; id: string}; prompt: string; beforeSend(): void };
 type Targets = ReadonlyMap<string, string>;
@@ -200,6 +201,31 @@ export function createNativeProviderActions(read: typeof readNativeProviders, te
   }
   return {
     clear,
+    async usage(caller: AbortSignal) {
+      const saved = currentScope();
+      if (!saved) throw new Error();
+      const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
+      const service = await lockService(signal);
+      try {
+        const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
+        if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid || currentScope() !== saved) throw new Error();
+        const response = await exchange(service, 'experimental/usage/limits', signal) as {
+          location: { directory: string };
+          data: { budgets: { limit:number; spent:number }[]; go?: ConsoleUsage['go'] } | null;
+        };
+        signal.throwIfAborted();
+        if (currentScope() !== saved || response.location?.directory !== service.home ||
+            Object.keys(response.location).length !== 1) throw new Error();
+        if (response.data === null) return null;
+        const { budgets, go } = response.data;
+        if (!Array.isArray(budgets) || budgets.length > 1024) throw new Error();
+        const reached = budgets.filter(({ limit, spent }) => {
+          if (!Number.isFinite(limit) || !Number.isFinite(spent) || limit < 0 || spent < 0) throw new Error();
+          return spent >= limit;
+        }).length;
+        return publicUsage({ budgets: budgets.length, reached, ...(go !== undefined && { go }) });
+      } finally { await service.close(); }
+    },
     async discover(origin: string, signal: AbortSignal) {
       clear();
       const saved = currentScope();

@@ -7,6 +7,33 @@ export const providerLimit = 512;
 export const modelLimit = 8192;
 export const connectionLimit = 256;
 
+// OpenCode reports these for its own Console workspace, not for arbitrary
+// signed-in providers. Do not turn this summary into per-model eligibility.
+export const goWindows = ['rolling', 'weekly', 'monthly'] as const;
+export interface ConsoleUsage {
+  budgets: number;
+  reached: number;
+  go?: Record<typeof goWindows[number], { percent: number; limited: boolean; resetsAt: number }>;
+}
+
+export function publicUsage(value: ConsoleUsage | null): ConsoleUsage | null {
+  if (value === null) return null;
+  const { budgets, reached, go } = value;
+  check(Number.isSafeInteger(budgets) && budgets >= 0 && budgets <= 1024 &&
+    Number.isSafeInteger(reached) && reached >= 0 && reached <= budgets);
+  const result: ConsoleUsage = { budgets, reached };
+  if (go !== undefined) {
+    const meter = (key: typeof goWindows[number]) => {
+      const { percent, limited, resetsAt } = go[key];
+      check(Number.isFinite(percent) && percent >= 0 && percent <= 100 && typeof limited === 'boolean' &&
+        Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt <= 8.64e15);
+      return { percent, limited, resetsAt };
+    };
+    result.go = { rolling: meter('rolling'), weekly: meter('weekly'), monthly: meter('monthly') };
+  }
+  return result;
+}
+
 export interface ProviderSnapshot {
   partial: boolean;
   /** The saved Host switch gates text only. Discovery remains independent. */
@@ -16,6 +43,7 @@ export interface ProviderSnapshot {
     oauth: number;
     keys: number;
     env: number;
+    needsAuth?: number;
     providers: string[];
     models: {
       ref: string;
@@ -50,23 +78,24 @@ function check(ok: unknown): asserts ok {
 export function publicSnapshot(value: ProviderSnapshot): ProviderSnapshot {
   check(typeof value?.partial === 'boolean' && Array.isArray(value.sources) && value.sources.length <= providerLimit);
   const integrations = new Set<string>(), providers = new Set<string>(), models = new Set<string>();
-  const sources = value.sources.map(({ integration, oauth, keys, env, providers: ids, models: rows }) => {
+  const sources = value.sources.map(({ integration, oauth, keys, env, needsAuth = 0, providers: ids, models: rows }) => {
     check(catalogId(integration) && !integrations.has(integration));
     integrations.add(integration);
-    check([oauth, keys, env].every(n => Number.isSafeInteger(n) && n >= 0) && oauth + keys + env <= connectionLimit);
+    check([oauth, keys, env, needsAuth].every(n => Number.isSafeInteger(n) && n >= 0) &&
+      oauth + keys + env + needsAuth <= connectionLimit);
     check(Array.isArray(ids) && providers.size + ids.length <= providerLimit);
     for (const id of ids) {
       check(catalogId(id) && !providers.has(id));
       providers.add(id);
     }
     check(Array.isArray(rows) && models.size + rows.length <= modelLimit);
-    return { integration, oauth, keys, env, providers: ids.slice(), models: rows.map(({ ref, enabled, text, image, tools, reasoning, textOffer }) => {
+    return { integration, oauth, keys, env, ...(needsAuth && { needsAuth }), providers: ids.slice(), models: rows.map(({ ref, enabled, text, image, tools, reasoning, textOffer }) => {
       check(typeof ref === 'string' && !models.has(ref) && ids.includes(ref.split('/', 1)[0]!) &&
         ref.includes('/') && catalogModel(ref.slice(ref.indexOf('/') + 1)));
       check([enabled, text, image, tools, reasoning].every(flag => typeof flag === 'boolean'));
       models.add(ref);
       const reviewable = value.textEnabled === true && nativeTextModel(ref)?.provider.id === integration &&
-        keys > 0 && !oauth && !env && enabled && text && typeof textOffer === 'string' && nativeNonce.test(textOffer);
+        keys > 0 && !oauth && !env && !needsAuth && enabled && text && typeof textOffer === 'string' && nativeNonce.test(textOffer);
       return { ref, enabled, text, image, tools, reasoning, ...(reviewable && { textOffer }) };
     }) };
   });

@@ -801,6 +801,10 @@ export class LocalAgentTools {
     const clearControl = () => {
       if (control && this.liveControls.get(runId) === control) this.liveControls.delete(runId);
       control = undefined;
+      if (evidence.openCodeGrant?.liveSteer) {
+        delete evidence.openCodeGrant.liveSteer;
+        if (isCurrent()) this.tracker.updateMeta(runId, { evidence });
+      }
     };
     const cancel = () => {
       clearControl();
@@ -868,6 +872,10 @@ export class LocalAgentTools {
           onSubmission?.();
           control = handle;
           this.liveControls.set(runId, handle);
+          if (evidence.openCodeGrant?.nativeLogin) {
+            evidence.openCodeGrant.liveSteer = true;
+            this.tracker.updateMeta(runId, { evidence });
+          }
         },
         onEvent: event => {
           if (request.openCodeDirect && event.changedFiles) {
@@ -1577,8 +1585,29 @@ export class LocalAgentTools {
     if (!existing) return { ok: false, status: 404, error: 'Run not found' };
 
     if (existing.worktree?.openCodeEdit || 'editPaths' in req) return editOnly;
-    if (existing.agent === 'opencode' && req.action === 'steer')
-      return { ok: false, status: 400, error: 'OpenCode does not support live steer. Use a follow-up turn.' };
+    if (existing.agent === 'opencode' && req.action === 'steer') {
+      // Never fall through to cancel-and-resubmit: a second paid prompt could
+      // repeat an already delivered instruction.
+      const turn = existing.turns ?? 1;
+      const control = this.liveControls.get(runId);
+      const text = req.prompt?.trim();
+      if (!text || req.itemId || req.images?.length || req.model || req.effort)
+        return { ok: false, status: 400, error: 'OpenCode live steering accepts only a new text instruction.' };
+      if (req.expectedTurn !== turn || existing.phase !== 'running' || !existing.evidence?.openCodeGrant?.liveSteer ||
+          !control || this.steeringRuns.has(runId))
+        return { ok: false, status: 409, error: 'This OpenCode turn cannot accept a live instruction.' };
+      this.steeringRuns.add(runId);
+      try {
+        if (!await control.steer(text))
+          return { ok: false, status: 409, error: 'OpenCode did not receive the instruction. Use a follow-up turn.' };
+        const at = Date.now();
+        this.tracker.upsertTranscript(runId, { id: 'steer-' + at, kind: 'user', at, text, turn });
+        this.tracker.appendEvent(runId, 'phase', 'OpenCode received a live instruction');
+        return { ok: true, runId, steered: true, turn };
+      } catch {
+        return { ok: false, status: 409, error: 'OpenCode delivery unconfirmed. Check this turn before retrying.' };
+      } finally { this.steeringRuns.delete(runId); }
+    }
     if (existing.agent && req.images?.length) {
       const refusal = executorInputRefusal(existing.agent, this.adapterRegistry.manifest(existing.agent), turnInputRequirements(req.images));
       if (refusal) return { ok: false, status: 400, error: refusal };

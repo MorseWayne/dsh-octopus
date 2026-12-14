@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agents.ts';
-import { OPENCODE_PROVIDERS_PATH, publicSnapshot, type ProviderSnapshot } from '../core/opencode-providers.ts';
+import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type ProviderSnapshot } from '../core/opencode-providers.ts';
 import { openCodeAccess, openCodeModelDetail, useZenGrantExpiry } from './route-models.ts';
 import type { Translate } from './settings-copy.ts';
 import { AccountRequestError } from './account-client.ts';
@@ -17,7 +17,7 @@ import {
   type NativeRequestError,
 } from './opencode-login-client.ts';
 
-async function post(action: NativeTextRequest | {action:'readProviders'}, signal: AbortSignal) {
+async function post(action: NativeTextRequest | {action:'readProviders' | 'readUsage'}, signal: AbortSignal) {
   const url = nativeOpenCodeURL(OPENCODE_PROVIDERS_PATH);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(action.action === 'sendText' ? nativeSendMs + 5000 : 15_000)]);
   const result = await fetch(url, {
@@ -33,6 +33,45 @@ async function post(action: NativeTextRequest | {action:'readProviders'}, signal
     throw new AccountRequestError(error === 'review_required' || error === 'text_unavailable' ? 409 : 502);
   }
   return nativeResponse(result, json, deadline);
+}
+
+function Usage({zh, disabled}: {zh: boolean; disabled: boolean}) {
+  const [value, setValue] = React.useState<ConsoleUsage | null | 'loading' | 'failed'>();
+  const pending = React.useRef<AbortController | null>(null);
+  React.useEffect(() => () => pending.current?.abort(), []);
+  const read = async () => {
+    if (pending.current || disabled) return;
+    const controller = pending.current = new AbortController();
+    setValue('loading');
+    try {
+      const next = publicUsage(await post({action:'readUsage'}, controller.signal));
+      if (!controller.signal.aborted) setValue(next);
+    } catch {
+      if (!controller.signal.aborted) setValue('failed');
+    } finally { pending.current = null; }
+  };
+  const labels = zh ? {rolling:'滚动窗口', weekly:'本周', monthly:'本月'} : {rolling:'Rolling', weekly:'Weekly', monthly:'Monthly'};
+  return <div>
+    <button type="button" className="dtr-link" disabled={disabled || value === 'loading'} onClick={read}>
+      {value === 'loading' ? (zh ? '正在查询…' : 'Checking…') : zh ? '查询 OpenCode Go 和 Console 用量' : 'Check OpenCode Go and Console usage'}
+    </button>
+    <div role="status">
+      {value === 'failed' && (zh ? '暂时无法查询用量，请稍后重试。' : 'Usage unavailable. Try again later.')}
+      {value === null && (zh ? '当前没有可查询的 Console 工作区。' : 'No Console workspace available.')}
+      {value && typeof value === 'object' && <>
+        {value.go && goWindows.map(key => {
+          const meter = value.go![key];
+          return <div key={key}>Go · {labels[key]} · {meter.percent}%
+            {meter.limited && (zh ? ' · 已限流' : ' · Limited')}
+            {' · '}{zh ? '重置时间 ' : 'Resets '}{new Date(meter.resetsAt).toLocaleString(zh ? 'zh-CN' : 'en')}</div>;
+        })}
+        <div>{zh ? `Console 共 ${value.budgets} 项预算，${value.reached} 项达到上限。`
+          : `Console budgets at limit · ${value.reached} / ${value.budgets}`}</div>
+      </>}
+      {value !== undefined && <div className="dtr-muted">{zh ? '仅显示当前 OpenCode 工作区的用量，其他供应商的额度未知。'
+        : 'Only the current OpenCode workspace is covered. Other providers’ limits are unknown.'}</div>}
+    </div>
+  </div>;
 }
 
 export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: {
@@ -165,10 +204,14 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         const viewOnly = text('不支持单次文本', 'No one-time text');
         return <div key={integration + (search ? '/search' : '')} className="dtr-provider-item">
           <details open={search ? true : undefined}>
-            <summary><strong><bdi>{integration}</bdi></strong> · {methods.length
+            <summary><strong><bdi>{integration}</bdi></strong> · {source.needsAuth
+              ? text(`需重新登录 × ${source.needsAuth}`, `Sign-in required × ${source.needsAuth}`)
+              : methods.length
               ? [text('OpenCode 已连接', 'Connected in OpenCode'), ...methods].join(' · ') : text('已发现', 'Discovered')}
               {' · '}{text('模型', 'Models')} {models.length}
               {(plan || google) && <> · {offers ? text(`单次文本 ${offers}`, `One-time text ${offers}`) : text('不支持单次文本', 'No one-time text')}</>}</summary>
+            {source.needsAuth && <div>{text('请在 OpenCode 中核对连接并重新登录，再刷新供应商。核对完成前暂停此来源的派单。',
+              'Check connections and sign in again in OpenCode, then refresh providers. Dispatch is paused for this source.')}</div>}
             {plan && <div>{text('Google AI Plan（含 Ultra）使用套餐额度。请按完整模型 ID 派单，不会改用同名 Google API Key。',
               'Google AI Plan (including Ultra) uses your subscription. Dispatch by full model ID. A Google API key will not be substituted.')}</div>}
             {google && snapshot?.textEnabled && !!models.length && <div>{offers
@@ -186,7 +229,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
             {!models.length && <div>{text('模型暂未就绪', 'Models not ready')}</div>}
             {models.map(m => <div key={m.ref}>
               <bdi>{m.ref}</bdi>
-              <span>{[savedEnabled && eligible.has(m.ref) && (eligible.get(m.ref)
+              <span>{[savedEnabled && !source.needsAuth && eligible.has(m.ref) && (eligible.get(m.ref)
                 ? text('可派单 · 支持写入', 'Ready · Supports edits') : text('可派单 · 只读', 'Ready for read-only tasks')),
                 !m.enabled && text('已停用', 'Disabled'), m.text && text('文本', 'Text'),
                 m.image && text('图片输入', 'Image input'), m.tools && text('工具', 'Tools'),
@@ -206,6 +249,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         'View only. Enable and save OpenCode, then refresh to use eligible built-in API key models.')}</span>
       : snapshot && <span className="dtr-muted dtr-native-text-secondary">{text(`只发文字？${names} 的部分 API Key 模型支持单次文本，不读取项目。`,
          `For text only, eligible ${names} API key models can send one message without reading your project.`)}</span>}
+    {savedEnabled && snapshot?.sources.some(s => ['opencode', 'opencode-go'].includes(s.integration) && (s.oauth || s.keys)) &&
+      <Usage zh={zh} disabled={blocked}/>}
   </section>;
 }
 

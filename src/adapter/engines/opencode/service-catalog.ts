@@ -30,6 +30,10 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
     const source: Source = { integration: id, oauth: 0, keys: 0, env: 0, providers: [], models: [] };
     for (const connection of connections) {
       requireShape(record(connection));
+      if (connection.status !== undefined) {
+        source.needsAuth = (source.needsAuth ?? 0) + 1;
+        continue;
+      }
       if (connection.type === 'env') source.env++;
       else if (connection.type === 'credential' && connection.method === 'oauth') source.oauth++;
       else if (connection.type === 'credential' && connection.method === 'key') source.keys++;
@@ -44,7 +48,7 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
     if (!catalogId(id) || !catalogId(key)) { partial = true; continue; }
     requireShape(!byProvider.has(id));
     let source = sources.get(key);
-    if (integrationID === undefined && source && (source.oauth || source.keys || source.env || source.providers.length)) {
+    if (integrationID === undefined && source && (source.oauth || source.keys || source.env || source.needsAuth || source.providers.length)) {
       partial = true;
       continue;
     }
@@ -63,7 +67,7 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
       partial = true;
       continue;
     }
-    // Public Zen models are retired. Paid Zen choices come from the verified legacy binding inventory.
+    // The public Zen namespace is not a signed-in dispatch target.
     if (providerID === 'opencode' || source.integration === 'opencode') continue;
     // The catalog id (not the private upstream modelID) is scoped to its provider.
     const ref = providerID + '/' + id;
@@ -76,7 +80,7 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
   }
   const connected = (s: Source) => Number(s.oauth + s.keys + s.env > 0);
   // integration.list also advertises hundreds of unrelated sign-in options.
-  return { partial, sources: [...sources.values()].filter(s => connected(s) || s.providers.some(id => id !== 'opencode'))
+  return { partial, sources: [...sources.values()].filter(s => connected(s) || s.needsAuth || s.providers.some(id => id !== 'opencode'))
     .sort((a, b) => connected(b) - connected(a) || a.integration.localeCompare(b.integration)) };
 }
 
@@ -87,15 +91,16 @@ export type LoginCatalog = Map<string,string> & { capabilities?: Map<string,Logi
 
 export function loginCatalog(integrations: Row[], providers: Row[], models: Row[]) {
   const saved = new Set(integrations.filter(({ connections }) => Array.isArray(connections) &&
-    connections.length && connections.every(c => record(c) && c.type === 'credential' &&
+    connections.length && connections.every(c => record(c) && c.status === undefined && c.type === 'credential' &&
       (c.method === 'oauth' || c.method === 'key'))).map(i => i.id));
   const mapped = new Map<string, string>();
   const ids = new Set<string>();
-  for (const { id, integrationID, enabled } of providers) {
+  for (const { id, integrationID, enabled, activation } of providers) {
     if (!catalogId(id)) continue;
     if (ids.has(id)) throw new Error('Ambiguous OpenCode integration');
     ids.add(id);
-    if (!catalogId(integrationID) || !saved.has(integrationID) || (enabled !== undefined && enabled !== true)) continue;
+    if (!catalogId(integrationID) || !saved.has(integrationID) || activation === 'disabled' ||
+        (enabled !== undefined && enabled !== true)) continue;
     mapped.set(id, integrationID);
   }
   const result: LoginCatalog = new Map();

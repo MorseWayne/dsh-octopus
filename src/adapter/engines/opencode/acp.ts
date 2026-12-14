@@ -145,6 +145,7 @@ function isObject(value: unknown) {
 }
 
 interface LoginExchange {
+  onPrompt?(thread: string): void;
   bridge?: LoginWorkspace;
   mode: string;
   model: string;
@@ -213,6 +214,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           skillSent: !!turn.turnSkill, ...(login && { nativeLogin: true }), ...(image && { imageSent: true }),
           ...(turn.mcp?.context && { contextTools: [...turn.mcp.toolNames] }),
         } });
+        login?.onPrompt?.(thread!);
       }
     });
   }

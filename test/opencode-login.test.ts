@@ -41,6 +41,8 @@ function reset() {
     sent: [] as string[], loads: 0, proposals: 0, afterPrompt: undefined as (() => void) | undefined,
     failure: '', duringRead: undefined as (() => Promise<void>) | undefined, projected: '',
     afterSubmit: undefined as (() => void) | undefined,
+    hold: undefined as Promise<void> | undefined,
+    steers: [] as { type:'user'; id:string; text:string }[],
   };
 }
 let peer = reset();
@@ -48,6 +50,14 @@ let peer = reset();
 // No agent subprocess or socket. Exercise the real projection, sandbox argv, ACP
 // exchange and tool pipeline with only the external boundaries substituted.
 const stubs = {
+  async steerLogin(input: { check():void }, text: string) {
+    input.check();
+    if (peer.failure === 'late-steer') return;
+    if (peer.failure === 'ambiguous-steer') throw new Error('private diagnostics');
+    const id = 'msg_steer' + peer.steers.length;
+    peer.steers.push({ type:'user', id, text });
+    return id;
+  },
   async lockService() {
     return {
       pid: 4100, port: 8192, async close() {},
@@ -221,6 +231,7 @@ const stubs = {
       assert.equal(method, 'session/prompt');
       peer.prompts++;
       peer.afterSubmit?.();
+      if (peer.hold) await peer.hold;
       peer.sent.push(params.prompt[0].text);
       assert.match(params.prompt[0].text, /Inspect src\/sample.ts/);
       const messageId = 'msg' + peer.prompts;
@@ -281,6 +292,7 @@ const stubs = {
         ? skillText : readFileSync(join(root, 'src/sample.ts'), 'utf8');
       update(message(answer));
       peer.sessions.get(sessionId)!.messages.push({ type: 'user', id: 'user' + peer.prompts, text: params.prompt[0].text },
+        ...peer.steers.splice(0),
         { type: 'assistant', id: messageId, agent: mode, model: modelRef, content: [
           { type: 'tool', id: toolCallId, name: 'read', state: { input: { path }, status: 'completed' } },
           { type: 'text', text: answer }] }, { type: 'idle', outcome: 'succeeded', id: 'idle' + peer.prompts });
@@ -325,6 +337,7 @@ const hooks = registerHooks({
     if (caller.endsWith('/agents/opencode-adapter.ts') && specifier.endsWith('/sandbox.ts'))
       return mock('sandboxSession', 'export {assertTrustedDirectory} from "' + new URL(specifier, caller) + '";');
     if (caller.endsWith('/opencode/login-session.ts')) {
+      if (specifier === './login-steer.ts') return mock('steerLogin');
       if (specifier === 'node:fs/promises') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(
         'export * from "node:fs/promises";export const lstat=async()=>({isSymbolicLink:()=>false})') };
       if (specifier === './sandbox.ts') return mock('trustedFile', 'import {assertTrustedDirectory as verify} from "' + new URL(specifier, caller) +
@@ -547,6 +560,16 @@ test('native login joins saved connections by explicit foreign key and preserves
   const m = { id: model.slice(provider.length + 1), modelID: 'upstream', providerID: provider, type: 'chat',
     status: 'active', enabled: true, capabilities: { tools: true, input: ['text'], output: ['text'] } };
   assert.deepEqual([...loginCatalog([integration], [p], [m])], [[model, integration.id]]);
+  const expired = {...connection, status:{status:'needs_auth',message:'private failure',url:'https://private.invalid'}};
+  for (const connections of [[expired],[connection,expired]]) {
+    const input = [{...integration,connections}];
+    assert.equal(loginCatalog(input,[p],[m]).size,0);
+    const snapshot = projectProviders(input,[p],[m]);
+    assert.equal(snapshot.sources[0]?.needsAuth,1);
+    assert.equal(snapshot.sources[0]?.oauth,connections.length-1);
+    assert.doesNotMatch(JSON.stringify(snapshot), /private/);
+  }
+  assert.equal(loginCatalog([integration],[{...p,activation:'disabled'}],[m]).size,0);
   assert.throws(() => projectProviders([integration], [p], [m, m]));
   for (const connections of [[], [{ type: 'env' }], [connection, { type: 'env' }], [{ type: 'credential', method: 'unknown' }]])
     assert.equal(loginCatalog([{ ...integration, connections }], [p], [m]).size, 0);
@@ -1440,4 +1463,49 @@ test('signed-in handoff retains worktree isolation across Codex and rejects a mi
   await t.waitFor(()=>assert.equal(tools.tracker.get(last.runId)?.phase,'completed'));
   assert.equal(tools.tracker.get(last.runId)?.worktree?.path,wt.path);
   assert.equal(existsSync(join(f.project,'src/codex.ts')),false);
+});
+
+test('live steering is owner- and turn-bound, verifies history and never restarts a prompt', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  const pending = Promise.withResolvers<void>();
+  peer.hold = pending.promise;
+  const {runId} = await f.delegate({...target, run_in_background:true});
+  const tools = f.router.localAgents;
+  const endpoint = localAgentQueueRoute(tools.routeActions());
+  const send = (override = {}, headers = {}) => endpoint.fetch(new Request('http://dsh.internal' + endpoint.path, {
+    method:'POST', headers:{...lan, 'content-type':'application/json', ...headers},
+    body:JSON.stringify({runId,action:'steer',prompt:'Review the edge cases',expectedTurn:1,...override}),
+  }));
+  try {
+    await t.waitFor(() => assert.equal(tools.tracker.get(runId)?.evidence?.openCodeGrant?.liveSteer,true));
+    assert.equal((await send({},forged)).status,403);
+    assert.equal((await send({expectedTurn:2})).status,409);
+    assert.equal((await send({expectedTurn:0})).status,400);
+    assert.equal((await send({expectedTurn:undefined})).status,409);
+    assert.equal((await send({action:'enqueue'})).status,400);
+    assert.equal((await send({model})).status,400);
+    peer.failure='late-steer';
+    assert.equal((await send()).status,409);
+    peer.failure='ambiguous-steer';
+    const ambiguous=await send();
+    assert.equal(ambiguous.status,409);
+    assert.doesNotMatch(await ambiguous.text(),/private/);
+    peer.failure='';
+    assert.equal(peer.steers.length,0);
+    assert.equal((await send()).status,200);
+    const current = tools.tracker.get(runId,true)!;
+    assert.equal(current.phase,'running');
+    assert.equal(current.transcript?.filter(m=>m.kind==='user' && m.text==='Review the edge cases').length,1);
+    assert.equal(current.queuedPrompts?.length ?? 0,0);
+    assert.equal(peer.prompts,1);
+  } finally {
+    pending.resolve();
+  }
+  await t.waitFor(()=>assert.equal(tools.tracker.get(runId)?.phase,'completed'));
+  assert.equal((await send()).status,409);
+  assert.equal(peer.prompts,1);
+  assert.equal((await f.delegate({resume_run_id:runId})).turn,2);
+  assert.equal(peer.loads,1);
+  assert.equal(peer.prompts,2);
 });

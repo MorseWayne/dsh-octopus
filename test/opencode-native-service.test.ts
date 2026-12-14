@@ -950,3 +950,26 @@ nativeTest('withdrawal after submission withholds the answer and reports an unkn
   assert.equal((await handler.fetch(post(send))).status,409);
   assert.equal(outbound().length,1);
 });
+
+nativeTest('Console usage is owner-only, explicit and returns only bounded usage summaries', async () => {
+  const meter = {percent:32,limited:false,resetsAt:1800000000000};
+  const report = {location:{directory:home},data:{
+    workspace:{id:privateData,name:privateData,usageURL:'https://private.invalid'},
+    go:{rolling:{...meter,internal:privateData},weekly:meter,monthly:meter},
+    budgets:[{id:privateData,spent:10,limit:10},{id:privateData,spent:1,limit:20}],
+  }};
+  const request = {action:'readUsage'};
+  const handler = route();
+  assert.equal((await handler.fetch(post(request,undefined,{origin:'https://other.invalid'}))).status,403);
+  assert.equal((await handler.fetch(post({...request,provider:'custom'}))).status,400);
+  assert.equal((await openCodeProviderRoute(lifetime).fetch(post(request))).status,409);
+  assert.equal(mock.state.sent.length,0);
+  mock.state.bodies = [info,report,info,{...report,data:null},info,{...report,location:{directory:'/project'}},
+    info,{...report,data:{...report.data,budgets:[{spent:-1,limit:1}]}}];
+  const response = await handler.fetch(post(request));
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{budgets:2,reached:1,go:{rolling:meter,weekly:meter,monthly:meter}});
+  assert.deepEqual(mock.state.sent.map(s=>s.split('\r\n')[0]),['GET /api/info HTTP/1.1','GET /api/experimental/usage/limits HTTP/1.1']);
+  assert.equal(await (await handler.fetch(post(request))).json(),null);
+  for (let i=0;i<2;i++) assert.equal((await handler.fetch(post(request))).status,409);
+});

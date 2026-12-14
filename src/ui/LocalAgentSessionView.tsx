@@ -2100,6 +2100,8 @@ export function LocalAgentSessionInner({
     (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
   const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
   const nativeAllowed = sameOrigin && !!run?.model && !!loginState.status?.models.includes(run.model);
+  const canSteer = !openCode || (nativeOpenCodeRun && nativeAllowed && run?.phase === 'running' &&
+    run.evidence?.openCodeGrant?.liveSteer === true);
   const nativeBound = useNativeContinuation(nativeOpenCodeRun && nativeAllowed && run?.canResume && !live
     ? loginState.status : undefined, runId, run?.turns);
   const effectiveCanResume = Boolean(run?.canResume) && !reviewOnlyWorktree && !directOpenCode &&
@@ -2223,7 +2225,7 @@ export function LocalAgentSessionInner({
   };
 
   const handleSteerNow = async (overridePrompt?: string, itemId?: string, itemModel?: string, itemEffort?: string, itemImages?: LocalAgentImageAttachment[]) => {
-    if (isOpenCodeEditWorktree(run?.worktree)) return;
+    if (!canSteer || isOpenCodeEditWorktree(run?.worktree)) return;
     const text = (overridePrompt ?? draft).trim();
     const activeImages = overridePrompt !== undefined ? itemImages ?? [] : images;
     if ((!text && !activeImages.length) || sending || steering || readingImages) return;
@@ -2235,10 +2237,11 @@ export function LocalAgentSessionInner({
       : overrideOptions();
     const steer = () => queueAction({
       action: 'steer',
+      ...(openCode && { expectedTurn: run?.turns ?? 1 }),
       prompt: text,
       ...(activeImages.length && !itemId ? { images: activeImages } : {}),
       ...(itemId ? { itemId } : {}),
-      ...opts,
+      ...(!openCode && opts),
     });
     if (overridePrompt === undefined) {
       const res = await sendDraft('steer', steer);
@@ -2747,8 +2750,8 @@ export function LocalAgentSessionInner({
               onKeyDown={e => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  if (live && !openCode) {
-                    void handleSteerNow();
+                  if (live) {
+                    if (canSteer) void handleSteerNow();
                   } else {
                     void handleSendFollowUp();
                   }
@@ -2831,7 +2834,10 @@ export function LocalAgentSessionInner({
                   <button
                     type="button"
                     className="dtr-sv-btn"
-                    disabled={openCode || sending || steering || readingImages || (!draft.trim() && !images.length)}
+                    title={openCode ? (t('language') === 'zh'
+                      ? '在本轮下一次模型调用前补充文字。若本轮已结束，不会自动重发。'
+                      : 'Send text before the next model call in this turn. No automatic retry if the turn ends.') : undefined}
+                    disabled={!canSteer || sending || steering || readingImages || (!draft.trim() && !images.length)}
                     onClick={() => { void handleSteerNow(); }}
                   >
                     {steering ? t('localAgentsQueueSteering') : t('localAgentsQueueSteer')}

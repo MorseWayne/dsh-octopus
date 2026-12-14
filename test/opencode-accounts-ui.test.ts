@@ -582,3 +582,32 @@ test('failed or cancelled review keeps the draft and requires a new offer for th
   assert.equal(calls.length,11);
   assert.deepEqual(calls.at(-1), read);
 });
+
+test('the provider view distinguishes expired credentials and fetches only explicit Console usage', async t => {
+  const location = new URL('https://settings.test/');
+  const requests: string[] = [];
+  const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
+    AbortSignal, location, document:{baseURI:location.href},
+    fetch:async (_: URL, init: RequestInit) => {
+      const {action} = JSON.parse(String(init.body));
+      requests.push(action);
+      if (action==='readProviders') return Response.json({partial:false,sources:[
+        {integration:'studio',providers:['studio'],oauth:0,keys:0,env:0,needsAuth:1,models:[]},
+        {integration:'opencode-go',providers:['opencode-go'],oauth:1,keys:0,env:0,models:[]},
+      ]});
+      if (action==='readUsage') {
+        const meter = {percent:19,limited:false,resetsAt:1800000000000};
+        return Response.json({go:{weekly:meter,monthly:meter,rolling:meter},budgets:3,reached:1,private:'invalid-key'});
+      }
+      return Response.json({enabled:true,models:[],providers:[]});
+    },
+  });
+  t.after(h.resetHooks);
+  const render = () => h.render(h.exports.OpenCodeProviders,{zh:true,disabled:false,savedEnabled:true});
+  await t.waitFor(()=>assert.match(render().html,/需重新登录 × 1/));
+  assert.equal(requests.includes('readUsage'),false);
+  await render().controls.find(c=>c.text.includes('查询 OpenCode Go'))!.props.onClick();
+  assert.match(render().html,/本周.*19%.*Console 共 3 项预算，1 项达到上限/);
+  assert.doesNotMatch(render().html,/invalid-key/);
+  assert.equal(requests.filter(a=>a==='readUsage').length,1);
+});

@@ -73,6 +73,7 @@ export type LocalAgentRunEvidence = {
   /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
   openCodeGrant?: {
     nativeLogin?: true;
+    liveSteer?: true;
     /** Kept for already persisted receipts. */
     teamQueries?: string[];
     skillSent: boolean;
@@ -260,6 +261,7 @@ export function projectProbeStatus(manifest: AgentCapabilityManifest, status: Lo
       }),
       ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
       manifest: { ...manifest, supportsMcpBridge: transports,
+        supportsLiveSteer: available && status.models.some(row => row.openCode?.origin === 'native'),
         supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
   }
   return { ...status, manifest: requiresMcpHandshake(manifest)

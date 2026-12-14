@@ -12,7 +12,9 @@ import { modelSettings } from './catalog.ts';
 import { openNativeDirectory } from './native-directory.ts';
 import type { OpenCodeMcpGrant } from './mcp.ts';
 import type { LoginSelection } from './native-login.ts';
-import type { LoginResult } from './login-history.ts';
+import { steerReceipt, type SteerReceipt, type LoginResult } from './login-history.ts';
+import { steerLogin } from './login-steer.ts';
+import type { LocalAgentExecutionRequest } from '../../dsh/local-agent-executor.ts';
 import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, snapshotOpenCodeCli } from './pinned-cli.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
 import { fdPath, projectWorkspace } from './workspace.ts';
@@ -67,6 +69,7 @@ type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image'> & 
   setup?: WorkspaceSetup;
   direct?: boolean;
   requireLoad?: boolean;
+  onLiveControl?: LocalAgentExecutionRequest['onLiveControl'];
 };
 
 // systemd-resolved owns its generated stub. Never bind that service-writable
@@ -85,11 +88,13 @@ export async function loginResolver(temp: string) {
   return trustedFile(path);
 }
 
-// The standalone ACP server owns its login and session history. It alone gets
-// the OpenCode data directory and network. There is no shell, helper binary,
-// user home/config, host socket or shared tool bridge.
+// The ACP server owns its login and history. Only this sandbox has both the
+// OpenCode data directory and network. The inbox helper runs offline and the
+// separate workspace command sandbox has no access to either.
 export async function loginSession(input: Input) {
-  const { command, signal, login } = input;
+  const { command, login } = input;
+  const interrupt = new AbortController();
+  const signal = AbortSignal.any([input.signal, interrupt.signal]);
   const uid = process.getuid?.();
   if (process.platform !== 'linux' || process.arch !== 'x64' || uid === undefined || uid !== process.geteuid?.() ||
       process.env.OPENCODE_DB || process.env.OPENCODE_TEST_HOME) throw new OpenCodeFailure('opencode_sandbox');
@@ -157,22 +162,55 @@ export async function loginSession(input: Input) {
       check();
       const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, { useDelegation: false, pinnedFile: cli.fd });
       const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      const steering = new AbortController();
+      const live = AbortSignal.any([signal, steering.signal]);
+      const receipts: SteerReceipt[] = [];
+      let pending: Promise<boolean> | undefined;
+      const onPrompt = (thread: string) => {
+        if (!input.onLiveControl || input.image || input.submitProposal || input.context || input.turnSkill) return;
+        input.onLiveControl({
+          async steer(text, images) {
+            if (live.aborted || images?.length || pending || receipts.length >= 32) return false;
+            pending = (async () => {
+              check(true);
+              const target = await openNativeDirectory('data', homedir(), uid, live, source);
+              await target.directory.close();
+              if (target.path !== data || target.st.dev !== st.dev || target.st.ino !== st.ino) return false;
+              const id = await steerLogin({ bwrap, args, cli, thread, mode, model: login.model,
+                ...(input.effort && {effort:input.effort}), check: () => check(true) }, text, live);
+              if (!id) return false;
+              receipts.push(steerReceipt(id, text));
+              return true;
+            })();
+            try { return await pending; } finally { pending = undefined; }
+          },
+          async interrupt() { interrupt.abort(); },
+        });
+      };
+      const finishSteering = async () => {
+        if (steering.signal.aborted) return;
+        steering.abort();
+        input.onLiveControl?.(undefined);
+        await pending?.catch(() => {});
+      };
       try {
         let completed: LoginResult | undefined;
         const result = await exchange(child, signal, {
           model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { check(); input.submitProposal?.(); },
           ...(input.context && { mcp: input.context }), ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
           ...(input.onEvent && { onEvent: input.onEvent }),
-        }, undefined, undefined, { mode, model: login.model, revalidate: login.revalidate,
+        }, undefined, undefined, { mode, model: login.model, revalidate: login.revalidate, onPrompt,
           ...(previous && { previous }), ...(bridge && { bridge }), ...(input.submitProposal && { proposal: true }),
           ...(input.requireLoad && { requireLoad: true }), completed(value) { completed = value; } });
+        await finishSteering();
+        if (completed && receipts.length) completed.steers = receipts;
         check(true);
         const bound = !input.image && !input.submitProposal && result.declared.loadSession && !!completed &&
           await login.bind(signal, result.thread, mode, identity, completed);
         check(true);
         if (!bound && (previous || input.requireLoad)) throw new OpenCodeFailure('opencode_session_mismatch');
         return { ...result, bound };
-      } finally { stop(); await closed; }
+      } finally { stop(); await finishSteering(); await closed; }
     } finally { await cli.close(); }
   } finally {
     try { await bridge?.close(); }

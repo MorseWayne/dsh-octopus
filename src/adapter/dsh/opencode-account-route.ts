@@ -70,6 +70,7 @@ const textFields = {
 };
 const providerAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('readProviders') }),
+  z.strictObject({ action: z.literal('readUsage') }),
   z.strictObject({ action: z.literal('prepareText'), review: z.literal(true), offer: z.string().regex(nativeNonce), ...textFields }),
   z.strictObject({ action: z.literal('sendText'), ticket: z.string().regex(nativeNonce), ...textFields,
     confirmSend: z.literal(true), allowRetries: z.literal(true), acceptMultipleCharges: z.literal(true) }),
@@ -93,6 +94,7 @@ export function openCodeProviderRoute(lifetime: AbortSignal,
     if (active || signal.aborted) return accountReply({ error: 'service_unavailable' }, 409);
     active = true;
     try {
+      if (action.action === 'readUsage') return await actions.usage(signal);
       if (action.action === 'readProviders') {
         const result = await actions.discover(origin, signal);
         signal.throwIfAborted();
