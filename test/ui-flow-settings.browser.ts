@@ -560,7 +560,7 @@ export async function run(scenario: string) {
         } else if (nativeLogin) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await nativeLoginFlow(fixture, page, accounts!, !!capture);
-          steps.push('OpenCode signed-in models, automatic discovery, shared routing switch, recovery and route constraints.');
+          steps.push('OpenCode signed-in models, automatic discovery, shared routing switch, recovery, route constraints and pasted and dropped image attachments.');
         } else if (accounts) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
@@ -657,6 +657,7 @@ export function accountService(writePreview = false, verify = false, signedOnly 
     reject: false, rejectLogin: false, refreshes: 0, invalid: false,
     cli: 'managed' as 'managed' | 'local' | 'signed-out' | 'missing', loginBlock: '', ttl: 300_000,
     preview: undefined as undefined | { agent?: string; accountId?: string },
+    imageStart: undefined as undefined | { model: string; images: unknown[]; writeMode: string },
   };
   const rows = {
     codex: [{ accountId: cxId, label: 'Work', enabled: true, busy: false }],
@@ -718,6 +719,10 @@ export function accountService(writePreview = false, verify = false, signedOnly 
       if (target.searchParams.has('refresh')) state.refreshes++;
       return inventory();
     }
+    if (nativeLogin && target.pathname === '/api/octopus/runs/start') {
+      state.imageStart = JSON.parse(String(init?.body));
+      return Response.json({ ok: false, error: 'Offline fixture' }, { status: 409 });
+    }
     if (target.pathname === '/api/octopus/routing/preview') {
       state.preview = JSON.parse(String(init?.body));
       return Response.json({ ok: true, selection: { agent: 'codex', agentLabel: 'Codex', accountId: cxId,
@@ -765,6 +770,7 @@ export function accountService(writePreview = false, verify = false, signedOnly 
       if (state.rejectLogin) return Response.json({ error: fakeKey }, { status: 500 });
       const enabled = state.enabled() && (nativeLogin || signedOnly);
       return Response.json({ enabled,
+        ...(nativeLogin && enabled && { capabilities: [{ model: 'google-ai-plan/gemini-4-neon', image: true, efforts: [] }] }),
         providers: enabled ? ['google-ai-plan', 'google', 'anthropic'] : [],
         models: enabled ? ['google-ai-plan/gemini-4-neon', 'google/gemini-4-neon', 'anthropic/claude-sonnet'] : [],
       });
@@ -1419,5 +1425,37 @@ async function nativeLoginFlow(fixture: Fixture, page: HTMLElement, mock: Return
     await until(() => dispatch.textContent?.includes('anthropic/claude-sonnet') && !renderedText(primaryCell).includes(t('routeStaleModel')),
       'Refresh restores signed-in choices');
   }
+  button(t('octopusLaunchTasks'), get('.oct-tabs', main)).click();
+  await until(() => main.querySelector('.oct-new'), 'Workbench tasks');
+  get<HTMLButtonElement>('.oct-new', main).click();
+  await until(() => document.querySelector('textarea[name=prompt]'), 'New task prompt');
+  const input = get<HTMLTextAreaElement>('textarea[name=prompt]');
+  const form = input.closest('form')!;
+  get<HTMLDetailsElement>('details', form).open = true;
+  const select = async (label: string, choice: string) => {
+    button(label, form).click();
+    const option = () => Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(el => renderedText(el).includes(choice));
+    await until(option, choice);
+    option()!.click();
+    await until(() => !document.querySelector('[role=option]'), 'Selected ' + choice);
+  };
+  await select(t('octopusExecutor'), 'OpenCode');
+  const model = 'google-ai-plan/gemini-4-neon';
+  await select(t('localAgentsFactModel'), model);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC'), c => c.charCodeAt(0))], 'one.png', { type: 'image/png' }));
+  input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData }));
+  await until(() => form.querySelectorAll('.dtr-sv-image').length === 1, 'Pasted a picture');
+  const dataTransfer = new DataTransfer();
+  dataTransfer.items.add(new File([Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='), c => c.charCodeAt(0))], 'two.gif', { type: 'image/gif' }));
+  input.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer }));
+  await until(() => form.querySelectorAll('.dtr-sv-image').length === 2, 'Dropped a second picture');
+  await until(() => Array.from(form.querySelectorAll<HTMLImageElement>('.dtr-sv-image img')).every(img => img.naturalWidth > 0),
+    'Both thumbnails rendered');
+  button(t('octopusStart'), form).click();
+  await until(() => state.imageStart, 'Submit images');
+  equal(state.imageStart?.model, model, 'Exact image model');
+  equal(state.imageStart?.images.length, 2, 'Both uploads forwarded');
+  equal(state.imageStart?.writeMode, 'read-only', 'Image submission is isolated');
   check(!state.invalid && !page.innerHTML.includes(fakeKey), 'Valid transport and no secret leakage');
 }

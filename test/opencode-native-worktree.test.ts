@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { preflightLocalAgentWorktreeMerge, inspectRootMerge, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff,
   removeIntegratedWorktree, scanWorktreeStorage, verifyRootMerge } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { withDirectWorkspace } from '../src/adapter/dsh/opencode-direct-workspace.ts';
-import { nativeJournalPath, withNativeWorkspace } from '../src/adapter/dsh/opencode-native-worktree.ts';
+import { nativeInventory, nativeJournalPath, withNativeWorkspace } from '../src/adapter/dsh/opencode-native-worktree.ts';
 import { nativeCompletion } from '../src/adapter/engines/opencode/native-provider.ts';
 import { stageNativeState } from '../src/adapter/engines/opencode/native-state.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
@@ -636,4 +636,36 @@ test('native resume retains prior agent-created files and refuses an unsettled d
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: first.runId }), /unsettled publication/);
   assert.equal(f.seen.length, 3);
   assert.equal(readFileSync(join(directory, 'db', 'opencode.db'), 'utf8'), 'candidate resume DB');
+});
+
+test('dependency projection rebuilds only internal links and never changes source or admits secrets', async t => {
+  const { snapshotDependencies } = await import('../src/adapter/dsh/opencode-native-worktree.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'octo-deps-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, 'source');
+  mkdirSync(join(source, '.bin'), { recursive: true });
+  mkdirSync(join(source, '@org', 'pkg'), { recursive: true });
+  const entry = join(source, '@org/pkg/cli');
+  writeFileSync(entry, 'version1');
+  writeFileSync(join(source, '.npmrc'), 'private');
+  writeFileSync(join(source, 'settings'), 'password = "not-public"');
+  symlinkSync('../@org/pkg/cli', join(source, '.bin/cli'));
+  const project = () => {
+    const dest = mkdtempSync(join(dir, 'snapshot-'));
+    snapshotDependencies(source, dest, t.signal);
+    return dest;
+  };
+  const copy = project();
+  writeFileSync(entry, 'version2');
+  assert.equal(readFileSync(join(copy, '.bin/cli'), 'utf8'), 'version1');
+  assert.equal(readFileSync(join(project(), '.bin/cli'), 'utf8'), 'version2');
+  assert.equal(existsSync(join(copy, '.npmrc')), false);
+  assert.equal(existsSync(join(copy, 'settings')), false);
+  for (const target of ['../.npmrc', '../../outside', '/etc/passwd']) {
+    const link = join(source, '.bin/escape');
+    symlinkSync(target, link);
+    assert.throws(project, /dependency/);
+    unlinkSync(link);
+  }
+  assert.throws(() => nativeInventory(source, t.signal, true), /excluded|link|path/);
 });

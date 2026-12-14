@@ -1,3 +1,4 @@
+import { openCodeVersions } from '../core/opencode.ts';
 import * as React from 'react';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agents.ts';
 import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type ProviderSnapshot } from '../core/opencode-providers.ts';
@@ -164,8 +165,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
       {text('无法核对可派单模型。请检查 OpenCode 的连接后刷新供应商。',
         'Cannot verify models for dispatch. Check the OpenCode connection and refresh providers.')}
     </span>}
-    {view === 'failed' && <span role="alert" className="dtr-error">{text('服务不可用或未通过校验。请确认本机官方 Linux x64 OpenCode 2.5.1 服务已运行，再重试。',
-      'Service unavailable or unverified. Check that the official Linux x64 OpenCode 2.5.1 service is running locally, then retry.')}</span>}
+    {view === 'failed' && <span role="alert" className="dtr-error">{text(`服务不可用或未通过校验。请确认本机官方 Linux x64 OpenCode（${openCodeVersions}）服务已运行，且与命令行版本一致。`,
+      `Service unavailable or unverified. Use matching official Linux x64 OpenCode CLI and service builds (${openCodeVersions}).`)}</span>}
     <span role="status">{view === 'loading' ? text('正在核对本机服务。', 'Checking the local service.')
       : snapshot && !ready ? text('目录暂未就绪。请稍后重试，空列表不能说明是否已登录。',
         'Catalog not ready. Try again shortly. An empty list says nothing about sign-in.')

@@ -3,13 +3,14 @@ import { realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import type { ToolDefinition, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
-import type { BridgeHostCapabilitiesPolicy } from '../../core/host-tool-policy.ts';
+import { projectToolSchema, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { parseMcpToolServerName, resolvePermittedBridgeToolNames, type BridgeHostCapabilitiesPolicy } from '../../core/host-tool-policy.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { openCodeSupportsMcp } from '../../core/opencode.ts';
 import type { LocalAgentStatus } from '../../core/local-agents.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { verifiedToolsModule, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
+import type { BridgeToolAnnotations } from './local-agent-bridge.ts';
 import { captureTurnSkillCatalog } from './turn-skill.ts';
 import { captureOpenCodeMnemon } from './opencode-mnemon.ts';
 import { contextProjection, numberArg, queryArg, querySchema, safeText, schema, validate, workspaceTools } from './opencode-projection.ts';
@@ -70,7 +71,7 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
   const cancelled = new AbortController();
   const expires = Date.now() + lifetimeMs;
   const signal = AbortSignal.any([exec.signal, lifetime, cancelled.signal, AbortSignal.timeout(lifetimeMs)]);
-  const tools = [...workspaceTools];
+  const tools: (ReturnType<typeof schema> & { annotations?: BridgeToolAnnotations })[] = [...workspaceTools];
   const definitions = new Map<string, ToolDefinition>();
   const guards = new Set<ToolExecution>();
   const checks: (() => boolean)[] = [];
@@ -102,6 +103,27 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
     mnemon.set(name, adapter);
     tools.push(schema(name, name === 'mnemon_recall' ? 'Find relevant long-term project memories.' :
       'Find relevant Mnemon project documents.', { query: querySchema }, ['query']));
+  }
+
+  // The native registry has no trusted read-only classifier for arbitrary MCP
+  // servers. Approval covers discovery only. Each outbound call needs a separate
+  // decision on the exact arguments, before the normal DSH policy pipeline.
+  const extensions = new Map<string, ReturnType<typeof projectToolSchema>>();
+  const allowed = resolvePermittedBridgeToolNames(step.declarations.map(d => d.name), policy, true);
+  for (const def of step.declarations) {
+    if (!allowed.has(def.name) || !parseMcpToolServerName(def.name) || !visible(def)) continue;
+    const projected = projectToolSchema(def, false);
+    const json = JSON.stringify(projected);
+    if (Buffer.byteLength(json) > 12000 || !safeText(json)) continue;
+    if (offer(def, () => JSON.stringify(projectToolSchema(def, false)) === json))
+      extensions.set(def.name, projected);
+  }
+  if (extensions.size) {
+    tools.push(schema('dsh_discover_tools', 'Search approved MCP tool schemas by keyword or exact names. Use offset for more.',
+      { query: querySchema, names: { type: 'array', items: { type: 'string' }, maxItems: 16 }, offset: { type: 'integer', minimum: 0 } }),
+      { ...schema('dsh_call_tool', 'Request one approved MCP call. Each call requires human confirmation. Never send private material.',
+        { name: { type: 'string' }, arguments: { type: 'object' } }, ['name', 'arguments']),
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } });
   }
 
   let target: string | undefined;
@@ -174,6 +196,12 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
     check();
     validate(entered && !active.aborted && !result.isError && !result.concludesTurn && !result.additionalContexts?.length &&
       isDeepStrictEqual(result.content, definition.output.render(args, result.value)));
+    if (extensions.has(name)) {
+      // Only the final text the host would present. Never export hidden values,
+      // embedded resources, raw execution errors or private tool metadata.
+      validate(result.content.length > 0 && result.content.every(block => block.type === 'text'));
+      return result.content.map(block => block.type === 'text' ? block.text : '').join('\n');
+    }
     return result.value;
   };
 
@@ -234,6 +262,35 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
           return field;
         });
       } catch { /* Plain text is already covered. */ }
+    } else if (name === 'dsh_discover_tools') {
+      const query = args.query === undefined ? '' : queryArg(args.query).toLowerCase();
+      const names = args.names;
+      validate(names === undefined || (Array.isArray(names) && names.length <= 16 && names.every(n => typeof n === 'string')));
+      const matches = [...extensions.values()].filter(d => (!names || names.includes(d.name)) &&
+        (d.name + ' ' + d.description).toLowerCase().includes(query));
+      const offset = numberArg(args.offset, 0, extensions.size);
+      const items = [];
+      let bytes = 0;
+      for (const item of matches.slice(offset)) {
+        if ((bytes += Buffer.byteLength(JSON.stringify(item)) + 1) > 15000) break;
+        items.push(item);
+      }
+      const next = offset + items.length;
+      text = JSON.stringify({ items, ...(next < matches.length && { nextOffset: next }) });
+    } else if (name === 'dsh_call_tool') {
+      const toolName = queryArg(args.name);
+      const params = args.arguments;
+      validate(extensions.has(toolName) && params && typeof params === 'object' && !Array.isArray(params));
+      const details = JSON.stringify(params);
+      const reason = `Allow OpenCode (${target}) to call ${toolName} once with ${details}? The server may change external data. The model receives the text result.`;
+      const decision = await approval.request({ agent, toolName, callId: exec.callId, reason, signal: active,
+        displayReason: { en: reason, 'zh-CN': `允许 OpenCode（${target}）本次调用 ${toolName} 吗？参数为 ${details}。服务可能修改外部数据，模型会收到文本结果。` } });
+      validate(decision === 'allowed-once');
+      check();
+      const output = await executeNative(toolName, params as Fields, active);
+      validate(typeof output === 'string' && Buffer.byteLength(output) <= 16 * 1024);
+      text = output;
+      echoes.remember(text);
     } else if (name === 'skill_list' && skills) {
       const page = await skills.list(args.query === undefined ? '' : queryArg(args.query), numberArg(args.offset, 0, 30000), active);
       for (const entry of page.items) if (entry.description) echoes.remember(entry.description);
@@ -265,6 +322,8 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
     const names = tools.map(t => t.name).join(', ');
     const sources = [
       ['project code and repository documents', '项目代码和仓库文档'],
+      ...(extensions.size ? [['MCP schemas (' + [...extensions.keys()].join(', ') + '), calls confirmed separately',
+        'MCP 工具说明（' + [...extensions.keys()].join('、') + '），调用需逐次确认']] : []),
       ...(skills ? [['visible text skills', '可见的纯文本技能']] : []),
       ...(mnemon.has('mnemon_document_search') ? [['Mnemon project documents', 'Mnemon 项目文档']] : []),
       ...(mnemon.has('mnemon_recall') ? [['long-term project memories', '项目长期记忆']] : []),

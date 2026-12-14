@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, linkSync, chmodSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+  readSync, readlinkSync, symlinkSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { LocalAgentsConfig } from '../../core/local-agents.ts';
 import { sessionDirectory } from '../engines/opencode/session-state.ts';
@@ -48,6 +48,33 @@ export function nativeExcludedName(name: string) {
 }
 
 export function nativeInventory(path: string, signal: AbortSignal, result = false, exactMode = false, inventory?: Inventory): Files {
+  return scanFiles(path, signal, result, exactMode, inventory);
+}
+
+// Collect links as inert strings. Resolve only against files we actually copied,
+// after all writes, so no original link is followed and no destination can
+// redirect a subsequent write. The snapshot is private until mounted read-only.
+export function snapshotDependencies(path: string, destination: string, signal: AbortSignal) {
+  const links = new Map<string, string>();
+  scanFiles(path, signal, false, false, undefined, { destination, links });
+  for (const [rel, target] of links) {
+    signal.throwIfAborted();
+    const file = join(destination, rel);
+    const resolved = resolve(dirname(file), target);
+    if (target.startsWith('/') || resolved === dirname(file) || !resolved.startsWith(destination + '/')) reject('external dependency link: ' + rel);
+    const stat = lstatSync(resolved, { throwIfNoEntry: false });
+    if (!stat || (!stat.isFile() && !stat.isDirectory()) || realpathSync.native(resolved) !== resolved)
+      reject('unavailable dependency target: ' + rel);
+  }
+  for (const [rel, target] of links) {
+    const file = join(destination, rel);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    symlinkSync(relative(dirname(file), resolve(dirname(file), target)), file);
+  }
+}
+
+function scanFiles(path: string, signal: AbortSignal, result: boolean, exactMode: boolean, inventory?: Inventory,
+  share?: { destination: string; links: Map<string, string> }): Files {
   const root = openSync(path, directoryFlags);
   const files: Files = new Map();
   let entries = 0;
@@ -59,11 +86,17 @@ export function nativeInventory(path: string, signal: AbortSignal, result = fals
     const walk = (dir: number, parts: string[], hidden = false) => {
       for (const name of readdirSync('/proc/self/fd/' + dir)) {
         signal.throwIfAborted();
-        if (++entries > maxFiles || parts.length > 12 || !/^[\w.][\w. -]{0,158}$/.test(name))
+        if (share ? ++entries > 60000 || parts.length > 32 || !/^[\w.@+~()-][\w.@+~() -]{0,239}$/.test(name)
+          : ++entries > maxFiles || parts.length > 12 || !/^[\w.][\w. -]{0,158}$/.test(name))
           reject('path or entry limit exceeded');
         const source = '/proc/self/fd/' + dir + '/' + name;
         const rel = [...parts, name].join('/');
+        if (share && nativeExcludedName(name) && !['.bin', '.pnpm', 'node_modules', 'vendor'].includes(name)) continue;
         const stat = lstatSync(source);
+        if (share && stat.isSymbolicLink()) {
+          share.links.set(rel, readlinkSync(source));
+          continue;
+        }
         if ((!stat.isFile() && !stat.isDirectory()) || (stat.isFile() && stat.nlink !== 1))
           reject('link or special entry: ' + rel);
         const fd = openSync(source, stat.isDirectory() ? directoryFlags : fileFlags);
@@ -76,8 +109,8 @@ export function nativeInventory(path: string, signal: AbortSignal, result = fals
             if (result || parts.length || !stat.isFile()) reject('excluded entry: ' + rel);
             continue; // Git registration is verified separately.
           }
-          const excluded = hidden || nativeExcludedName(name);
-          if ((!hidden && /^(?:\.worktreeinclude|\.gitmodules|node_modules|vendor)$/i.test(name)) || (excluded && result))
+          const excluded = !share && (hidden || nativeExcludedName(name));
+          if ((!share && !hidden && /^(?:\.worktreeinclude|\.gitmodules|node_modules|vendor)$/i.test(name)) || (excluded && result))
             reject('excluded entry: ' + rel);
           const identity = fstatSync(fd, { bigint: true });
           if (inventory) inventory.set(rel, stamp(identity));
@@ -86,7 +119,7 @@ export function nativeInventory(path: string, signal: AbortSignal, result = fals
             continue;
           }
           if (excluded) continue;
-          if (stat.size > maxFileBytes || (total += stat.size) > maxBytes) reject('snapshot size exceeded');
+          if (stat.size > (share ? 32 * 1024 * 1024 : maxFileBytes) || (total += stat.size) > (share ? 384 * 1024 * 1024 : maxBytes)) reject('snapshot size exceeded');
           const bytes = Buffer.alloc(stat.size);
           let length = 0;
           while (length < bytes.length) {
@@ -99,11 +132,17 @@ export function nativeInventory(path: string, signal: AbortSignal, result = fals
             reject('file changed during inspection: ' + rel);
           if (inventory && stamp(fstatSync(fd, { bigint: true })) !== stamp(identity))
             reject('file changed during inspection: ' + rel);
-          if (inventory && forbiddenText.test(bytes.toString('utf8'))) {
+          // npm documents the literal placeholder below inside its executable
+          // configuration definitions. Keep screening every other occurrence.
+          const text = (inventory || share) ? bytes.toString('utf8') : '';
+          const screened = share ? text.replaceAll(String.raw`-----BEGIN PRIVATE KEY-----\\nXXXX\\nXXXX\\n-----END PRIVATE KEY-----`, '') : text;
+          if (forbiddenText.test(screened)) {
             if (result) reject('sensitive output: ' + rel);
             continue;
           }
-          files.set(rel, { mode: exactMode ? stat.mode & 0o7777 : stat.mode & 0o111 ? 0o755 : 0o644, bytes });
+          const file = { mode: exactMode ? stat.mode & 0o7777 : stat.mode & 0o111 ? 0o755 : 0o644, bytes };
+          if (share) materializeNativeFiles(share.destination, new Map([[rel, file]]));
+          else files.set(rel, file);
         } finally { closeSync(fd); }
       }
     };

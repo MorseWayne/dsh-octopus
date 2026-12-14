@@ -6,6 +6,17 @@ import { localModelRef } from './opencode-local.ts';
 import { nativeLoginModel } from './opencode-login.ts';
 
 export const OPEN_CODE_VERSION = '2.5.1';
+// Official anomalyco/opencode linux-x64 ELF hashes, not archive digests.
+// A release must pass the offline authenticated CLI suite before admission.
+export const openCodeBuilds = Object.freeze({
+  '2.5.0': 'ad7ec72fd40aa52e8d0e08061b1084f2eb3416a4eeb505078ec402c6f47e6bb5',
+  [OPEN_CODE_VERSION]: '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b',
+});
+export type OpenCodeVersion = keyof typeof openCodeBuilds;
+export function supportedOpenCodeVersion(version: unknown): version is OpenCodeVersion {
+  return typeof version === 'string' && Object.hasOwn(openCodeBuilds, version);
+}
+export const openCodeVersions = Object.keys(openCodeBuilds).join(' / ');
 
 export type OpenCodePrice = 'free' | 'paid' | 'unknown';
 export type OpenCodeDeclaredCapabilities = {
@@ -158,7 +169,7 @@ export function openCodeSupportsMcp(status: LocalAgentStatus, model: string, acc
 }
 
 export function canProjectLogin(status: LocalAgentStatus) {
-  return status.id === 'opencode' && status.enabled && status.version === OPEN_CODE_VERSION &&
+  return status.id === 'opencode' && status.enabled && supportedOpenCodeVersion(status.version) &&
     status.signedIn !== false && !status.coInstallConflict?.detected &&
     ((status.available && !status.code) || status.code === 'opencode_model');
 }
@@ -173,7 +184,7 @@ export interface OpenCodeDeclarations {
 }
 
 export function openCodeReady(status?: LocalAgentStatus) {
-  return status?.id === 'opencode' && status.enabled === true && status.available === true && status.version === OPEN_CODE_VERSION &&
+  return status?.id === 'opencode' && status.enabled === true && status.available === true && supportedOpenCodeVersion(status.version) &&
     !status.code && !status.coInstallConflict?.detected && status.models.some(m =>
       selectable(status, m) || status.accounts?.some(a => selectable(status, m, a.accountId)));
 }
@@ -195,16 +206,16 @@ const failures = {
     '无法验证 OpenCode 状态目录。请检查目录是否存在、归你所有，且路径中没有符号链接。目录本身或同一挂载点内的上级目录应为本人私有（700）。'],
   opencode_data_directory: ['host', 'Cannot verify the OpenCode data directory. Check ownership, symlinks and write permissions. A group-writable directory needs a private 0700 parent on the same mount.',
     '无法验证 OpenCode 数据目录。请检查目录归属、符号链接和写入权限。如果同组用户可写，需要同一挂载点内有本人私有的上级目录（700）。'],
-  opencode_handshake: ['host', 'OpenCode ACP requires version 2.5.1 and protocol 1. Check the executable and refresh detection.',
-    'OpenCode 握手失败。请核对 2.5.1 程序和 ACP 协议 1，再刷新检测。'],
+  opencode_handshake: ['host', `OpenCode requires matching CLI and service versions (${openCodeVersions}) and ACP protocol 1. Refresh detection.`,
+    `请确认 OpenCode 服务与命令行版本一致（${openCodeVersions}），支持 ACP 协议 1，再刷新检测。`],
   opencode_model: ['host', 'OpenCode model unavailable or CLI did not confirm selection. Refresh detection and check the requested model.',
     '模型不可用或 OpenCode 未确认选模。请刷新检测并核对所选模型。'],
   opencode_image_model: ['host_policy', 'Select a signed-in OpenCode model that advertises image input.',
     '请选择支持图片输入的 OpenCode 已登录模型。'],
   opencode_image_approval: ['host_policy', 'OpenCode image export requires one-time approval in the original native tool step. Approval missing, disabled or withdrawn.',
     'OpenCode 传图需原生工具步骤的单次确认。审批缺失、已关闭或授权已撤回。'],
-  opencode_image_file: ['host_policy', 'Select one unchanged, non-linked project PNG via image_paths. Use a relative path, RGB/RGBA without metadata, up to 1 MiB and 1024 × 1024.',
-    '请用 image_paths 选择项目内未变化、无链接的单张 PNG。需相对路径、无元数据的 RGB/RGBA，最多 1 MiB 和 1024 × 1024。'],
+  opencode_image_file: ['host_policy', 'Select up to five unchanged, non-linked project PNGs via image_paths. Use a relative path, RGB/RGBA without metadata, up to 1 MiB and 1024 × 1024.',
+    '请用 image_paths 选择项目内未变化、无链接的 PNG，最多 5 张。需相对路径、无元数据的 RGB/RGBA，每张最多 1 MiB 和 1024 × 1024。'],
   opencode_image_scope: ['host_policy', 'OpenCode image attachments require a new read-only turn without tools, skills, additional paths or continuation.',
     'OpenCode 图片仅限全新只读轮次，不能组合工具、技能、额外路径或续聊。'],
   opencode_account: ['host', 'Legacy OpenCode binding unavailable or executable changed. Check the original binding and saved CLI.',
@@ -235,8 +246,8 @@ const failures = {
     'OpenCode 连接中断。请检查本轮记录和 CLI 进程，勿自动重发。'],
   opencode_workspace: ['host', 'OpenCode workspace missing, protected or mismatched. Restore the original project directory before continuing.',
     '工作目录缺失、受保护或不匹配。请恢复原项目目录后再续聊。'],
-  opencode_resume: ['host', 'OpenCode did not advertise load or resume. Check the 2.5.1 executable and refresh detection.',
-    'OpenCode 未声明原生续聊能力。请核对 2.5.1 程序并刷新检测。'],
+  opencode_resume: ['host', 'OpenCode did not advertise load or resume. Check the executable and refresh detection.',
+    'OpenCode 未声明原生续聊能力。请核对程序并刷新检测。'],
   opencode_session_missing: ['host', 'Original OpenCode session unavailable. Restore the original run state or start a separate task explicitly.',
     '原生会话不可用。请恢复原任务的会话数据，或明确新建任务。'],
   opencode_session_mismatch: ['host', 'OpenCode session, owner or account mismatch. Check the original run, session and account.',

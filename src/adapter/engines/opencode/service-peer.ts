@@ -4,9 +4,9 @@ import { open, opendir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Socket } from 'node:net';
-import { OPEN_CODE_VERSION } from '../../../core/opencode.ts';
+import { openCodeBuilds, supportedOpenCodeVersion } from '../../../core/opencode.ts';
 import { openNativeDirectory, pin } from './native-directory.ts';
-import { OPENCODE_ELF_SHA256, verifyDigest } from './pinned-cli.ts';
+import { verifyDigest } from './pinned-cli.ts';
 import { fdPath, mountId } from './workspace.ts';
 
 const loopback = '127.0.0.1';
@@ -46,13 +46,13 @@ async function serviceFile(home: string, uid: number, signal: AbortSignal) {
       const after = await file.stat({ bigint: true });
       verify(st.ctimeNs === after.ctimeNs && st.size === BigInt(Buffer.byteLength(raw)));
       const { id, version, url, password, pid } = JSON.parse(raw);
-      verify(typeof id === 'string' && id.length > 0 && id.length <= 128 && version === OPEN_CODE_VERSION &&
+      verify(typeof id === 'string' && id.length > 0 && id.length <= 128 && supportedOpenCodeVersion(version) &&
         Number.isSafeInteger(pid) && pid > 0 && pid <= 4194304 &&
         typeof password === 'string' && /^[A-Za-z0-9_-]{43}$/.test(password) &&
         typeof url === 'string' && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(url));
       const port = Number(url.slice(url.lastIndexOf(':') + 1));
       verify(port <= 65535);
-      return { id, pid: pid as number, port, password };
+      return { id, pid: pid as number, port, password, version } as const;
     } finally { await file.close(); }
   } finally { await directory.close(); }
 }
@@ -104,7 +104,7 @@ export async function lockService(signal: AbortSignal) {
   verify(process.platform === 'linux' && process.arch === 'x64' && uid !== undefined && uid === process.geteuid?.());
   const home = homedir();
   verify(home.startsWith('/') && home !== '/' && !/[\0\r\n]/.test(home));
-  const { id, pid, port, password } = await serviceFile(home, uid, signal);
+  const { id, pid, port, password, version } = await serviceFile(home, uid, signal);
   const processDir = await open('/proc/' + pid, pin | constants.O_DIRECTORY);
   const proc = fdPath(processDir);
   try {
@@ -118,9 +118,9 @@ export async function lockService(signal: AbortSignal) {
       const image = await exe.stat({ bigint: true });
       verify(image.isFile() && (image.uid === 0n || image.uid === BigInt(uid)) && (image.mode & 0o111n) &&
         !(image.mode & 0o6022n) && image.size > 0n && image.size <= 512n * 1024n * 1024n);
-      await verifyDigest(exe, OPENCODE_ELF_SHA256, signal);
+      await verifyDigest(exe, openCodeBuilds[version], signal);
       return {
-        home, pid, port,
+        home, pid, port, version,
         // Compare across independent pins without retaining the service password.
         instance: createHash('sha256').update(JSON.stringify([uid, home, id, pid, port, password,
           processStat.dev, processStat.ino, String(image.dev), String(image.ino), String(image.ctimeNs)])).digest('hex'),

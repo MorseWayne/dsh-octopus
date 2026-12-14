@@ -142,8 +142,8 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
         <span>{text('确认仅本次有效，60 秒后过期。停止等待不会撤回已发请求。',
           'This confirmation expires in 60 seconds. Stopping cannot recall a sent request.')}</span>
         <label><input type="checkbox" checked={retry} onChange={e => setRetry(e.currentTarget.checked)}/>
-          {text('我允许 OpenCode 自动重试。2.5.1 遇到限流时可能额外重试 3 次。',
-            'I allow OpenCode to retry. Version 2.5.1 may retry up to 3 times after rate limiting.')}</label>
+          {text('我允许 OpenCode 自动重试。遇到限流时可能额外重试 3 次。',
+            'I allow OpenCode to retry. OpenCode may retry up to 3 times after rate limiting.')}</label>
         <label><input type="checkbox" checked={charges} onChange={e => setCharges(e.currentTarget.checked)}/>
           {text('我接受本次请求及重试可能产生多次费用。', 'I accept possible multiple charges for this request and its retries.')}</label>
       </>}

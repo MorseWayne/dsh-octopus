@@ -330,6 +330,14 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
       models: [{ id: 'opencode/big-pickle', label: 'Big Pickle', efforts: [] }] }),
     statusesLoaded: true,
   } as const;
+  const signed = deriveAgentSharedToolsStatus({ ...verified, status: makeStatus({
+    id: 'opencode', manifest: BUILTIN_AGENT_MANIFESTS.opencode, version: '2.5.0', declared: verified.status.declared!,
+    models: [{ id: 'studio/alpha', label: 'Alpha', efforts: [],
+      openCode: { origin: 'native', anonymous: false, price: 'unknown', workspaceTool: true } }],
+  }) });
+  assert.equal(signed.state, 'inherits');
+  assert.deepEqual(signed.transports, []);
+  assert.match(formatAgentSharedToolsDetail(signed, tZh), /逐轮核验 HTTP.*白名单 MCP/);
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };
   assert.equal(deriveAgentSharedToolsStatus(verified).state, 'inherits');
   assert.match(formatAgentSharedToolsBadge(deriveAgentSharedToolsStatus(verified), tZh), /按需只读子集/);

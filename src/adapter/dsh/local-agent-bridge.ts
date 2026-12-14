@@ -693,7 +693,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
   let tools: readonly BridgeToolSchema[] = [];
   const definitions = new Map<string, ToolDefinition>();
   if (context) {
-    // The approved set contains only fixed, projected schemas. Never merge
+    // The approved set contains only scoped, projected schemas. Never merge
     // the host catalog, extra allowlist entries or the generic gateway.
     tools = context.tools;
   } else if (policy.enabled && options.listTools) {

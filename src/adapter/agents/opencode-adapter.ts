@@ -13,7 +13,7 @@ import type { AgentAdapter, LocalAgentExecutionRequest } from './types.ts';
 import { isProtectedExternalReadPath } from '../engines/agy/runtime/permission-manager.ts';
 import { startOpenCodeProbeBridge } from '../dsh/local-agent-bridge.ts';
 import { assertTrustedDirectory, sandboxSession, type SandboxSession } from '../engines/opencode/sandbox.ts';
-import { allowedOpenCodeModel, isOpenCodeModelId, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeMessage,
+import { allowedOpenCodeModel, isOpenCodeModelId, OPEN_CODE_VERSION, supportedOpenCodeVersion, openCodeAbort, OpenCodeFailure, openCodeMessage,
   hasOpenCodeExplicitTarget, isPaidZenModel, openCodeExplicitTarget, openCodeModelAvailable, openCodeReady, openCodeSupportsMcp,
   type OpenCodeCode } from '../../core/opencode.ts';
 import { LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus } from '../../core/local-agents.ts';
@@ -397,7 +397,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         const inventory = await session({ command, signal: probeSignal, catalogProbe: true });
         const { version, declared } = inventory;
         probeSignal.throwIfAborted();
-        if (version !== OPEN_CODE_VERSION) throw new OpenCodeFailure('opencode_handshake');
+        if (!supportedOpenCodeVersion(version)) throw new OpenCodeFailure('opencode_handshake');
         // A native login registration uses ACP only to verify the CLI and capabilities.
         // Dispatch rows are populated separately from the authenticated service.
         const rows = !login && identities && routingAccounts ? await routingAccounts(command) : [];
@@ -414,7 +414,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
             const probe = await startOpenCodeProbeBridge();
             try {
               const result = await session({ command, signal: probeSignal, mcp: probe.openCode! });
-              if (result.version !== OPEN_CODE_VERSION || !result.mcpReady || probeSignal.aborted) throw new Error('OpenCode MCP probe did not complete discovery');
+              if (result.version !== version || !result.mcpReady || probeSignal.aborted) throw new Error('OpenCode MCP probe did not complete discovery');
               probeStatus.verifiedMcpBridge = 'http';
             } finally { await probe.dispose(); }
           } catch { options?.signal?.throwIfAborted(); } // Text execution is independently usable.

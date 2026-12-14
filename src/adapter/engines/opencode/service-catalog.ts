@@ -87,7 +87,7 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
 // Called after projectProviders has checked the response bounds and uniqueness.
 // An env connection, an unmapped custom provider or an ambiguous login method
 // cannot establish which integration the isolated CLI will use.
-export type LoginCatalog = Map<string,string> & { capabilities?: Map<string,LoginCapabilities> };
+export type LoginCatalog = Map<string,string> & { version?: import('../../../core/opencode.ts').OpenCodeVersion; capabilities?: Map<string,LoginCapabilities> };
 
 export function loginCatalog(integrations: Row[], providers: Row[], models: Row[]) {
   const saved = new Set(integrations.filter(({ connections }) => Array.isArray(connections) &&

@@ -218,7 +218,7 @@ export function TaskForm({
   const [strict, setStrict] = React.useState(false);
   const [resetEpoch, setResetEpoch] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
-  const attachments = useImageAttachments(busy || agent === 'opencode');
+  const attachments = useImageAttachments(busy);
   const imagePicker = React.useRef<HTMLInputElement>(null);
   const [error, setError] = React.useState('');
   const [preview, setPreview] = React.useState<{
@@ -257,7 +257,8 @@ export function TaskForm({
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
   const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
   const isNativeModel = !!ocModel && nativeLoginModel(ocModel);
-  const nativeReadOnly = isNativeModel && !ocModel?.openCode?.workspaceTool;
+  const imageTurn = agent === 'opencode' && attachments.images.length > 0;
+  const nativeReadOnly = imageTurn || (isNativeModel && !ocModel?.openCode?.workspaceTool);
   const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
   const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
@@ -269,7 +270,7 @@ export function TaskForm({
     agents.find(s => s.id === executor)?.accounts, t('octopusAccount'));
   const rule = scenarioRule(config.scenarioRoutes, selectedCategory);
   const policy = effectiveLocalAgentsConfig(config.localAgents);
-  const boundary = mode || (strict ? 'read-only' : localTurnWriteBoundary(policy.writePolicy, selectedCategory));
+  const boundary = nativeReadOnly ? 'read-only' : mode || (strict ? 'read-only' : localTurnWriteBoundary(policy.writePolicy, selectedCategory));
   const preferred = rule?.primary ?? rule?.fallback;
   // The Host never appends an unbound copy of a pinned provider/model. Keep
   // stale routes visible without blocking a matching primary or fallback.
@@ -327,6 +328,15 @@ export function TaskForm({
     if (!simulator && !value('prompt') && !attachments.images.length) { setError(t('octopusPrompt')); return; }
     if (attachments.readingImages) return;
     if (attachments.images.length) args.requiresImage = true;
+    if (args.requiresImage && agent === 'opencode') {
+      if (!isNativeModel || !ocModel?.imageInput || args.requiresResume) {
+        setError(zh ? '请选择支持图片的已登录模型，使用全新只读任务并关闭续聊。'
+          : 'Choose a signed-in image model and a new read-only task without resume.');
+        return;
+      }
+      args.writeMode = 'read-only';
+      delete args.effort;
+    }
     setBusy(true);
     setError('');
     setPreview(undefined);
@@ -342,7 +352,7 @@ export function TaskForm({
         // owner. A source run cannot supply a native thread or workspace.
         const targetCategory = args.category ?? selectedCategory;
         const targetRule = scenarioRule(config.scenarioRoutes, targetCategory);
-        const signedIn = !args.accountId && !args.requiresImage &&
+        const signedIn = !args.accountId &&
           mayUseNativeLogin(args.agent, args.model, targetRule, automaticOpenCode);
         const autoOpenCode = !agent && !preferred && automaticOpenCode;
         const direct = boundary === 'workspace-write' && openCodeWriteAllowed(policy, boundary) && (showOpenCode || autoOpenCode);
@@ -449,7 +459,7 @@ export function TaskForm({
       <label>
         {t('localAgentsFactMode')}
         <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict || nativeReadOnly}
-          searchable={false} value={mode}
+          searchable={false} value={nativeReadOnly ? 'read-only' : mode}
           onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
           options={[
             { value: '', label: strict ? t('octopusStrict') : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
@@ -502,9 +512,12 @@ export function TaskForm({
             <label>{t('octopusGoal')}
             <textarea name="prompt" rows={3} placeholder={t('octopusPrompt')} onPaste={attachments.onPaste} onDragOver={event => { if (!busy) event.preventDefault(); }} onDrop={attachments.onDrop} /></label>
             {attachments.images.length > 0 && <ImageStrip images={attachments.images} t={t} onRemove={attachments.remove} />}
+            {agent === 'opencode' && attachments.images.length > 0 && <p>{zh
+              ? '将原图发送给所选模型，可能产生费用。仅本轮分析图片，不共享项目或工具，不续聊。'
+              : 'Sends original images to the selected model. Charges may apply. One turn only, without project access, tools or resume.'}</p>}
             {attachments.imageError && <span role="alert">{t('localAgentsImageInvalid')}</span>}
             <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void attachments.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
-            <button type="button" disabled={busy || agent === 'opencode' || attachments.readingImages} onClick={() => imagePicker.current?.click()}>{t('localAgentsImageAdd')}</button>
+            <button type="button" disabled={busy || attachments.readingImages} onClick={() => imagePicker.current?.click()}>{t('localAgentsImageAdd')}</button>
           </div>
         )}
         <label>
@@ -575,7 +588,7 @@ export function TaskForm({
             {pins}
             <label>
               {t('octopusEffort')}
-              {isNativeModel && !ocModel?.efforts.length
+              {imageTurn || (isNativeModel && !ocModel?.efforts.length)
                 ? <input key={`effort-native:${resetEpoch}`} disabled value="" placeholder={t('routeDefaultEffort')} />
                 : <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />}
             </label>

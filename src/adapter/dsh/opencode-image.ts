@@ -1,3 +1,4 @@
+import { MAX_LOCAL_AGENT_IMAGES } from '../../core/local-agent-runs.ts';
 import { basename } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
@@ -5,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-user-approval';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { effectiveLocalAgentsConfig, localAgentEnabled, localTurnWriteBoundary, type TaskConstraints } from '../../core/local-agents.ts';
 import { routingConfigFingerprint, type RoutingConfig } from '../../core/routing-policy.ts';
-import { OpenCodeFailure, openCodeMessage, type OpenCodeCode } from '../../core/opencode.ts';
+import { OPEN_CODE_VERSION, OpenCodeFailure, openCodeMessage, type OpenCodeCode } from '../../core/opencode.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { verifiedImageModel, type OpenCodeImage } from '../engines/opencode/image.ts';
 import { verifiedToolsModule, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
@@ -112,26 +113,29 @@ async function approveOpenCodeImage(ctx: Context, coverage: HostToolCoverage | u
   const dispose = () => { for (const remove of off.splice(0)) remove(); withdrawn.abort(); };
   try {
     check();
-    const file = selectOpenCodePng(cwd, selection, stateDir);
-    const name = basename(file.path);
-    if (containsImage(brief, name)) throw new OpenCodeFailure('opencode_image_file');
-    reason = `Send one PNG (${file.size} bytes) to ${model} via OpenCode 2.5.1 for this turn only? OpenCode and the provider may retain it and charges may apply. No folders or tools are shared.`;
+    if (!Array.isArray(selection) || !selection.length || selection.length > (signed ? MAX_LOCAL_AGENT_IMAGES : 1) ||
+        new Set(selection).size !== selection.length) throw new OpenCodeFailure('opencode_image_file');
+    const files = selection.map(path => selectOpenCodePng(cwd, [path], stateDir));
+    const names = files.map(file => basename(file.path));
+    if (names.some(name => containsImage(brief, name))) throw new OpenCodeFailure('opencode_image_file');
+    const listing = files.map(file => `“${file.path}” (${file.size} B)`).join(', ');
+    reason = `Send ${files.length === 1 ? 'one PNG' : files.length + ' PNGs'} to ${model} via OpenCode${signed ? '' : ' ' + OPEN_CODE_VERSION} for this turn only? OpenCode and the provider may retain images and charges may apply. No folders or tools are shared.`;
     const result = await approval.request({ agent, toolName: definition.name, callId, signal, reason,
-      displayReason: { en: `${reason} Selected project file “${file.path}”.`,
-        'zh-CN': `仅本轮通过 OpenCode 2.5.1 向 ${model} 发送项目内的“${file.path}”（PNG，${file.size} 字节）？OpenCode 和服务商可能留存图片，并可能产生费用。此次确认不共享目录或工具。` } });
+      displayReason: { en: `${reason} Selected project files: ${listing}.`,
+        'zh-CN': `仅本轮通过 OpenCode 向 ${model} 发送项目内的 ${files.length} 张 PNG 吗？${listing}。OpenCode 和服务商可能留存图片，并可能产生费用。此次确认不共享目录或工具。` } });
     if (result !== 'allowed-once' || !confirmed) throw refused();
     check();
-    const data = file.read();
+    const data = files.map(file => ({ mimeType: 'image/png', data: file.read() }));
     let used = false;
     const image: OpenCodeImage = {
       take(target) {
         if (used || model !== target) throw new OpenCodeFailure('opencode_image_approval');
         used = true;
-        file.recheck();
+        for (const file of files) file.recheck();
         check();
         return data;
       },
-      echoes: text => containsImage(text, name) || text.includes(data),
+      echoes: text => names.some(name => containsImage(text, name)) || data.some(part => text.includes(part.data)),
     };
     return { image, dispose, check, submitted: () => used };
   } catch (error) {

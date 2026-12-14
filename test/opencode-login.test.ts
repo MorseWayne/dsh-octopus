@@ -36,8 +36,8 @@ const pin = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 
 function reset() {
   return {
-    models: new Map([[model, 'studio-auth']]), probes: 0, reads: 0, starts: 0, prompts: 0,
-    image:false, effort:false, selectedEffort:'', editable: false, resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
+    serviceVersion: '2.5.1', models: new Map([[model, 'studio-auth']]), probes: 0, reads: 0, starts: 0, prompts: 0,
+    images: [] as string[], image:false, effort:false, selectedEffort:'', editable: false, resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
     sent: [] as string[], loads: 0, proposals: 0, afterPrompt: undefined as (() => void) | undefined,
     failure: '', duringRead: undefined as (() => Promise<void>) | undefined, projected: '',
     afterSubmit: undefined as (() => void) | undefined,
@@ -60,7 +60,7 @@ const stubs = {
   },
   async lockService() {
     return {
-      pid: 4100, port: 8192, async close() {},
+      pid: 4100, version: '2.5.1', port: 8192, async close() {},
       async authorize() { return 'Basic synthetic'; },
     };
   },
@@ -102,7 +102,7 @@ const stubs = {
     signal.throwIfAborted();
     if (peer.failure === 'state-directory') throw new OpenCodeFailure('opencode_state_directory');
     if (peer.failure === 'service') throw new Error('private-service-body');
-    const rows = new Map(peer.models);
+    const rows = Object.assign(new Map(peer.models), { version: peer.serviceVersion });
     if (peer.image || peer.effort) Object.assign(rows, {capabilities:new Map([[model,{
       model,image:peer.image,efforts:peer.effort?['high']:[],
     }]])});
@@ -237,6 +237,7 @@ const stubs = {
       const messageId = 'msg' + peer.prompts;
       const message = (text: string) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
       if (params.prompt[1]?.type==='image') {
+        peer.images = params.prompt.slice(1).map((part:any) => part.mimeType);
         assert.equal(params.prompt[1].mimeType,'image/png');
         assert.deepEqual(readdirSync(root),[]);
         assert.ok(config.permissions.every((p:any)=>p.effect==='deny'));
@@ -974,13 +975,15 @@ test('signed-in image needs capability and one-time approval and uses an empty p
   const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',Buffer.from('00000001000000010802000000','hex')),
     chunk('IDAT',deflateSync(Buffer.from([0,1,2,3]))),chunk('IEND',Buffer.alloc(0))]);
   await writeFile(join(f.directory,'sample.png'),png);
-  const request={...target,image_paths:['sample.png'],run_in_background:false};
+  await writeFile(join(f.directory,'second.png'),png);
+  const request={...target,image_paths:['sample.png','second.png'],run_in_background:false};
   f.hooks.decide=()=> 'denied';
   await assert.rejects(f.dispatch(request));
   assert.equal(peer.prompts,0);
   f.hooks.decide=()=> 'allowed-once';
   const result=await f.dispatch(request);
   assert.equal(result.response,'Picture inspected');
+  assert.deepEqual(peer.images,['image/png','image/png']);
   assert.equal(result.threadId,undefined);
   assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(result.runId)),/iVBORw0KGgo/);
 });
@@ -998,6 +1001,9 @@ test('signed-in model uses only the approved shared context over HTTP MCP',async
   f.hooks.decide=()=> 'allowed-once';
   const result=await f.dispatch({...target,sharedContext:true,run_in_background:false});
   assert.equal(result.response,'Approved context verified');
+  const common = await f.dispatch({...target, constraints: { requiresMcpBridge: true }, run_in_background:false});
+  assert.equal(common.response, 'Approved context verified');
+  await assert.rejects(f.dispatch({...target, sharedContext:false, constraints:{requiresMcpBridge:true}}));
   assert.ok(f.router.localAgents.tracker.get(result.runId)?.evidence?.openCodeGrant?.contextTools?.includes('workspace_list'));
 });
 
@@ -1065,10 +1071,20 @@ for (const mode of ['worktree','workspace-write'] as const) test('signed-in isol
     await writeFile(join(f.project, 'src/uncommitted.ts'), 'local only');
     await mkdir(join(f.project, 'deps'));
     await writeFile(join(f.project, 'deps/value'), 'shared');
-    await writeFile(join(f.project, '.gitignore'), 'deps/\n');
+    const modules = join(f.project, 'node_modules');
+    await mkdir(join(modules, '@org/probe/node_modules/sub'), { recursive: true });
+    await mkdir(join(modules, '.bin'));
+    await writeFile(join(modules, '@org/probe/node_modules/sub/index.js'), 'module.exports = 42');
+    await writeFile(join(modules, '@org/probe/index.js'), '#!/usr/bin/env node\nconsole.log(require("sub"))', { mode: 0o755 });
+    await symlink('../@org/probe/index.js', join(modules, '.bin/probe'));
+    await writeFile(join(modules, '.env'), 'excluded');
+    await writeFile(join(f.project, '.gitignore'), 'deps/\nnode_modules/\n');
     f.local.worktreeSyncUncommitted = true;
-    f.local.worktreeSharedDirs = ['deps'];
-    f.local.worktreeSetupCommand = 'test -f src/uncommitted.ts && grep shared deps/value && ! (echo changed > deps/value) && echo ready > setup.txt';
+    f.local.worktreeSharedDirs = ['deps', 'node_modules'];
+    f.local.worktreeSetupCommand = [
+      'test -f src/uncommitted.ts', 'grep shared deps/value', '! (echo changed > deps/value)',
+      'test ! -e node_modules/.env', 'test "$(probe)" = 42', 'npm --version', 'echo ready > setup.txt',
+    ].join(' && ');
     f.update();
   }
   const task = {...target, category:'deep'};
@@ -1508,4 +1524,40 @@ test('live steering is owner- and turn-bound, verifies history and never restart
   assert.equal((await f.delegate({resume_run_id:runId})).turn,2);
   assert.equal(peer.loads,1);
   assert.equal(peer.prompts,2);
+});
+
+test('workbench sends multiple signed-in image parts only for an explicit owner and read-only model', async t => {
+  const f = await fixture(t);
+  peer.image = true;
+  const route = workbenchRoute('start', f.router.localAgents.routeActions());
+  const images = [
+    { mimeType: 'image/png', dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC' },
+    { mimeType: 'image/gif', dataBase64: 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==' },
+  ];
+  const start = async (extra = {}, headers = {}) => (await route.fetch(new Request('http://dsh.internal/' + LOCAL_AGENT_START_PATH, {
+    method: 'POST', headers: { ...https, 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ ...target, prompt: 'Inspect src/sample.ts', category: 'code-review', writeMode: 'read-only',
+      requiresImage: true, images, ...extra }),
+  }))).json();
+  assert.equal((await start({ model: undefined })).ok, false);
+  assert.equal((await start({ writeMode: 'worktree' })).ok, false);
+  assert.equal((await start({ requiresResume: true })).ok, false);
+  assert.equal((await start({ images: [{ ...images[1], mimeType: 'image/jpeg' }] })).ok, false);
+  assert.equal((await start({}, { 'sec-fetch-site': 'cross-site' })).ok, false);
+  assert.equal(peer.starts, 0);
+  const started = await start();
+  assert.equal(started.ok, true, JSON.stringify(started));
+  await t.waitFor(() => assert.equal(f.router.localAgents.tracker.turnResult(started.runId, 1)?.status, 'completed'));
+  assert.deepEqual(peer.images, ['image/png','image/gif']);
+  const run = f.router.localAgents.tracker.get(started.runId, true);
+  assert.equal(run?.threadId, undefined);
+  assert.equal(run?.evidence?.openCodeGrant?.imageSent, true);
+  assert.doesNotMatch(JSON.stringify(run), /iVBORw0KGgo|R0lGODlh/);
+});
+
+test('an approved service release cannot be paired with a different CLI release', async t => {
+  const f = await fixture(t);
+  peer.serviceVersion = '2.5.0';
+  await assert.rejects(f.delegate(target), /opencode_handshake/);
+  assert.equal(peer.starts, 0);
 });

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { catalogId } from '../../../core/opencode-providers.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
-import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { openCodeBuilds, OpenCodeFailure } from '../../../core/opencode.ts';
 import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
 import { exchange, type OpenCodeTurn } from './acp.ts';
 import { modelSettings } from './catalog.ts';
@@ -15,7 +15,7 @@ import type { LoginSelection } from './native-login.ts';
 import { steerReceipt, type SteerReceipt, type LoginResult } from './login-history.ts';
 import { steerLogin } from './login-steer.ts';
 import type { LocalAgentExecutionRequest } from '../../dsh/local-agent-executor.ts';
-import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, snapshotOpenCodeCli } from './pinned-cli.ts';
+import { openCodeCliFingerprint, snapshotOpenCodeCli } from './pinned-cli.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
 import { fdPath, projectWorkspace } from './workspace.ts';
 
@@ -150,8 +150,9 @@ export async function loginSession(input: Input) {
       args.push('--ro-bind', await trustedFile(file), file);
     args.push('--ro-bind', await loginResolver(temp), '/etc/resolv.conf');
     args.push('--chdir', '/workspace', '--remount-ro', '/', '--', '/bin/opencode', 'acp');
-    const cli = await snapshotOpenCodeCli(command, OPENCODE_ELF_SHA256,
-      await openCodeCliFingerprint(command, OPENCODE_ELF_SHA256), temp, signal);
+    const digest = openCodeBuilds[login.version];
+    const cli = await snapshotOpenCodeCli(command, digest,
+      await openCodeCliFingerprint(command, digest), temp, signal);
     try {
       // bwrap resolves a path. Recheck after preflight, projection and CLI verification.
       const current = await openNativeDirectory('data', homedir(), uid, signal, source);
@@ -199,7 +200,7 @@ export async function loginSession(input: Input) {
           model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { check(); input.submitProposal?.(); },
           ...(input.context && { mcp: input.context }), ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
           ...(input.onEvent && { onEvent: input.onEvent }),
-        }, undefined, undefined, { mode, model: login.model, revalidate: login.revalidate, onPrompt,
+        }, undefined, undefined, { mode, version: login.version, model: login.model, revalidate: login.revalidate, onPrompt,
           ...(previous && { previous }), ...(bridge && { bridge }), ...(input.submitProposal && { proposal: true }),
           ...(input.requireLoad && { requireLoad: true }), completed(value) { completed = value; } });
         await finishSteering();

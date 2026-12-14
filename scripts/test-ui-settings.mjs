@@ -90,8 +90,10 @@ const fixture = (await build({
 })).outputFiles[0].text;
 const inline = source => source.replace(/<\/script/gi, '<\\/script');
 const policy = "default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+// Only the attachment fixture renders inline thumbnails. Keep all network requests blocked.
+const pagePolicy = scenario => scenario.startsWith('accounts-native-login') ? policy + '; img-src data:' : policy;
 const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${policy}">
+<meta http-equiv="Content-Security-Policy" content="${pagePolicy(scenario)}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>${theme}</style>
 <style>
@@ -120,7 +122,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
 // srcdoc frame supplies a genuine viewport for media queries and popover layout.
 const wideFrames = new Set(['accounts-preview','accounts-providers-preview','accounts-native-text-preview','accounts-native-login-preview']);
 const framedPage = scenario => `<!doctype html><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
+<meta http-equiv="Content-Security-Policy" content="${pagePolicy(scenario)}; frame-src about:">
 <style>body { margin: 0; } #result { display: none; } iframe { display:block; margin-inline:auto; border:0; }</style>
 <iframe title="Settings viewport" id="preview" style="${wideFrames.has(scenario) ? 'width:1080px;height:920px' : 'width:360px;height:690px'}"></iframe><pre id="result"></pre>
 <script>

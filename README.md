@@ -163,7 +163,7 @@ Codex, AGY and OpenCode follow the global file write policy in **Work style**. T
 
 #### Using OpenCode
 
-1. Run the official Linux x64 OpenCode 2.5.1 service under the DSH user and sign in through OpenCode. Enable OpenCode in **Agents & accounts** and save.
+1. Run the official Linux x64 OpenCode CLI and service at the same version (2.5.0 or 2.5.1) under the DSH user and sign in through OpenCode. Enable OpenCode in **Agents & accounts** and save.
 2. Choose the full `provider/model` in **Scenario routing**. The existing automatic dispatch setting still applies. Public models and old account bindings are disabled. Choose a signed-in model for any obsolete route. No automatic paid substitution is made.
 3. Select **Work style** to control writes. Models marked **Supports edits** can edit multiple files and run checks in an offline copy. Only verified changes reach the worktree or current checkout. Use Smart merge for a worktree. Direct follow-ups verify previous outputs before proceeding.
 

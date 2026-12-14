@@ -14,7 +14,7 @@ export function verifiedImageModel(model: unknown): model is string {
 
 /** The host retains the selection. No file locator or reusable upload enters the adapter. */
 export interface OpenCodeImage {
-  take(model: string): string;
+  take(model: string): readonly { mimeType: string; data: string }[];
   echoes(text: string): boolean;
 }
 

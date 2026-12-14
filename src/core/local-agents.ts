@@ -898,7 +898,7 @@ export type LocalAgentSelectionMode =
 
 export interface LocalAgentSelectionRequest {
   /** Internal entry point, never copied from tool parameters. */
-  openCodeUse?: 'skill' | 'context' | 'edit' | 'resume';
+  openCodeUse?: 'image' | 'skill' | 'context' | 'edit' | 'resume';
   benchmarks?: readonly Measurement[];
   writeBoundary?: LocalAgentWritePolicy;
   approvalPolicy?: DelegatedApprovalPolicy;
@@ -1215,8 +1215,10 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
             !status.declared?.httpMcp || (request.openCodeUse && request.openCodeUse !== 'resume'))) ||
           (request.openCodeUse === 'context' && !model.openCode?.workspaceTool) || (request.openCodeUse && !named) ||
           (requestedEffort && !model.efforts.includes(requestedEffort)) || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
-          constraints?.requiresImage || constraints?.requiresImageAttachment ||
-          constraints?.requiresAdditionalReadRoots || (constraints?.requiresWorktree && boundary !== 'worktree') || request.scenario.image) {
+          constraints?.requiresImageAttachment || ((constraints?.requiresImage || request.scenario.image) &&
+            (request.openCodeUse !== 'image' || !model.imageInput || !status.declared?.image || boundary !== 'read-only' ||
+              constraints?.requiresResume || requestedEffort)) ||
+          constraints?.requiresAdditionalReadRoots || (constraints?.requiresWorktree && boundary !== 'worktree')) {
         reject('missing-capability', openCodeMessage('opencode_denied')); continue;
       }
     } else if (agent === 'opencode') {

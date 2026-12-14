@@ -1,6 +1,6 @@
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
-import { canProjectLogin, isOpenCodeStateDirectoryError, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
+import { canProjectLogin, type OpenCodeVersion, supportedOpenCodeVersion, isOpenCodeStateDirectoryError, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
 import { readLoginCatalog, readLoginHistory, type readNativeProviders } from './native-service.ts';
 import type { LoginCatalog } from './service-catalog.ts';
 import { loginBindings, type LoginBinding as Binding } from './login-bindings.ts';
@@ -27,6 +27,7 @@ type Scope = {
 };
 
 export interface LoginSelection {
+  version: OpenCodeVersion;
   model: string;
   integration: string;
   signal: AbortSignal;
@@ -42,11 +43,11 @@ export interface LoginSelection {
 
 // A projected row pins its exact provider, model and integration even if
 // another catalog arrives during a preview, approval or ACP handshake.
-const leases = new WeakMap<LocalAgentModelEntry, { scope: Scope; model: string; integration: string }>();
+const leases = new WeakMap<LocalAgentModelEntry, { version: OpenCodeVersion; scope: Scope; model: string; integration: string }>();
 export function loginPreviewCurrent(row: LocalAgentModelEntry) {
   const lease = leases.get(row);
   return () => !!lease && lease.model === row.id && lease.scope.current() &&
-    lease.scope.models.get(row.id) === lease.integration;
+    (!lease.scope.models.version || lease.scope.models.version === lease.version) && lease.scope.models.get(row.id) === lease.integration;
 }
 export function loginSignal(row: LocalAgentModelEntry) {
   if (!loginPreviewCurrent(row)()) throw new OpenCodeFailure('opencode_denied');
@@ -56,7 +57,7 @@ const intent = Symbol('OpenCode login turn');
 export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
   workspace: Workspace, check: () => void, options: { image?: boolean; setup?: { sharedDirs?: readonly string[]; command?: string }; write?: boolean; resume?: Resume; skill?: boolean; proposal?: string; requireLoad?: boolean } = {}) {
   loginSignal(row);
-  const { scope, integration } = leases.get(row)!;
+  const { scope, integration, version } = leases.get(row)!;
   const { resume, skill, proposal, write = false, image = false } = options;
   if (image && (!row.imageInput || write || skill || proposal || resume)) throw new OpenCodeFailure('opencode_image_scope');
   if (write && (!row.openCode?.workspaceTool || skill || proposal)) throw new OpenCodeFailure('opencode_denied');
@@ -65,7 +66,7 @@ export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
       previous.thread !== resume.thread || previous.model !== row.id || previous.integration !== integration || previous.workspace.path !== workspace.path ||
       previous.workspace.dev !== workspace.dev || previous.workspace.ino !== workspace.ino))
     throw new OpenCodeFailure('opencode_session_mismatch');
-  return { [intent]: { scope, integration, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, setup: options.setup, requireLoad: options.requireLoad } };
+  return { [intent]: { scope, integration, version, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, setup: options.setup, requireLoad: options.requireLoad } as const };
 }
 export type LoginIntent = Partial<ReturnType<typeof loginIntent>>;
 export const loginTurn = (request: LoginIntent) => request[intent];
@@ -112,6 +113,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         signal.throwIfAborted();
         if (!scope.current()) throw new Error();
         const models: LoginCatalog = new Map([...rows].filter(([id]) => loginModel(id)));
+        if (rows.version) models.version = rows.version;
         if (rows.capabilities) models.capabilities = new Map([...rows.capabilities].filter(([id]) => models.has(id)));
         // Never publish an older snapshot over a newer read or settings change.
         if (revision === scope.revision) {
@@ -202,8 +204,11 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
       if (!canProjectLogin(base)) return base;
       const scope = live();
       if (!scope || base.command !== scope.command || !fresh(scope)) return base;
+      const version = base.version;
+      if (!supportedOpenCodeVersion(version) || (scope.models.version && scope.models.version !== version))
+        return { ...base, available: false, code: 'opencode_handshake' };
       return withLoginModels(base, scope.models.keys(), row => {
-        leases.set(row, { scope, model: row.id, integration: scope.models.get(row.id)! });
+        leases.set(row, { scope, version, model: row.id, integration: scope.models.get(row.id)! });
       }, [...(scope.models.capabilities?.values() ?? [])]);
     },
     select(request: LoginIntent & { cliEffort?: string; cliModel: string; command: string; runId?: string; ownerSessionId?: string;
@@ -217,7 +222,8 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
       const { runId: run, ownerSessionId: owner, turnIndex: index } = request;
       const previous = turn.previous;
       const effort = request.cliEffort;
-      const supports = (catalog: LoginCatalog) => (!effort || catalog.capabilities?.get(model)?.efforts.includes(effort)) &&
+      const supports = (catalog: LoginCatalog) => (!catalog.version || catalog.version === turn.version) &&
+        (!effort || catalog.capabilities?.get(model)?.efforts.includes(effort)) &&
         (!turn.image || catalog.capabilities?.get(model)?.image);
       if (!supports(scope.models) || (previous && previous.effort !== effort)) throw new OpenCodeFailure('opencode_model');
       if (!run || !owner || !index || index !== (previous?.turn ?? 0) + 1 ||
@@ -241,7 +247,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         signal.throwIfAborted();
         check();
       };
-      return { model, integration, signal: scope.controller.signal, check, preflight, ...(previous && { previous }),
+      return { model, integration, version: turn.version, signal: scope.controller.signal, check, preflight, ...(previous && { previous }),
         directPublished(outputs) {
           const binding = scope.threads.get(run);
           if (binding?.turn !== index || !binding.write) return;

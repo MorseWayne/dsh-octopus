@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { spawnOwnedProcess as spawn } from '../src/adapter/engines/agy/acp/process-tree.ts';
 
+const version = process.env.OPENCODE_SMOKE_VERSION ?? '2.5.1';
 let baseURL = '';
 // Only substitute a loopback provider with a fake key in the standalone CLI's
 // disposable configuration. The MCP endpoint, commands and both bwrap launches are real.
@@ -19,7 +20,7 @@ export function spawnOwnedProcess(bin: string, args: string[], ...rest: Paramete
   const pkg = '@opencode/ai/providers/openai-compatible';
   const settings = {baseURL,apiKey:'offline-only'};
   config.providers = { studio: {package:pkg,settings,models:{alpha:{modelID:'alpha',package:pkg,settings,
-    capabilities:{tools:true,input:['text'],output:['text']}}}} };
+    capabilities:{tools:true,input:['text','image'],output:['text']}}}} };
   args[index] = JSON.stringify(config);
   return spawn(bin,args,...rest);
 }
@@ -29,7 +30,7 @@ let reads = 0;
 export async function readLoginCatalog(signal: AbortSignal) {
   signal.throwIfAborted();
   reads++;
-  return new Map([['studio/alpha', 'studio']]);
+  return Object.assign(new Map([['studio/alpha', 'studio']]), { version });
 }
 export async function readLoginHistory() { return undefined; }
 
@@ -60,11 +61,14 @@ async function offlineProvider(t: TestContext, command: string, onCall?: (index:
   process.env.XDG_DATA_HOME = join(root,'data');
   await mkdir(join(root,'data','opencode'),{recursive:true,mode:0o700});
   let calls = 0, completed = false;
+  const pictures: string[] = [];
   const server = createServer(async (req,res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const data = JSON.parse(Buffer.concat(chunks).toString());
     const tools = data.tools?.map((item:any)=>item.function?.name) ?? [];
+    const images = data.messages.flatMap((m:any) => Array.isArray(m.content) ? m.content.filter((p:any) => p.type === 'image_url') : []);
+    for (const image of images) pictures.push(image.image_url.url);
     const main = tools.includes('octopus_workspace');
     const useTool = main && !calls++;
     if (main) await onCall?.(calls, data.messages);
@@ -72,7 +76,7 @@ async function offlineProvider(t: TestContext, command: string, onCall?: (index:
     if (main && output && JSON.stringify(output).includes('CHECK-PASSED')) completed = true;
     const answer = useTool ? {role:'assistant',tool_calls:[{index:0,id:'call_fixture',type:'function',
       function:{name:'octopus_workspace',arguments:JSON.stringify({command})}}]}
-      : {role:'assistant',content:main ? 'Workspace verified' : 'A test title'};
+      : {role:'assistant',content:main ? 'Workspace verified' : images.length ? 'Images verified' : 'A test title'};
     const base = {id:'chatcmpl-fixture',model:'alpha',created:1700000000};
     if (data.stream) {
       res.writeHead(200,{'content-type':'text/event-stream'});
@@ -90,7 +94,7 @@ async function offlineProvider(t: TestContext, command: string, onCall?: (index:
   const address=server.address();
   assert.ok(address && typeof address==='object');
   baseURL='http://127.0.0.1:'+address.port+'/v1';
-  return { root, check() {
+  return { root, pictures, check() {
     assert.ok(completed, 'the isolated workspace command must return its verification marker');
   } };
 }
@@ -161,7 +165,7 @@ test('real ACP calls only the isolated workspace tool and receives the check res
   let verified = false;
   const signal = AbortSignal.timeout(30000);
   const result = await loginSession({ command:process.env.OPENCODE_SMOKE_BIN!, prompt:'Exercise the isolated tool', workspace,
-    checkout, direct:true, signal, checkWorkspace(){}, login:{model:'studio/alpha',integration:'studio',signal,
+    checkout, direct:true, signal, checkWorkspace(){}, login:{version,model:'studio/alpha',integration:'studio',signal,
       check(){},release(){},invalidate(){},async preflight(){},async bind(){return false;},async revalidate(){verified=true;}} });
   assert.equal(verified,true);
   check();
@@ -235,7 +239,7 @@ test('cancelling the active turn withdraws its unconsumed live instruction', {
     command: process.env.OPENCODE_SMOKE_BIN || join(homedir(),'.opencode/bin/opencode'),
     checkout, workspace, signal, prompt:'Send only one tool call',
     onLiveControl: next => { control=next; }, checkWorkspace(){},
-    login:{model:'studio/alpha',integration:'studio',signal,check(){},release(){},invalidate(){},
+    login:{version,model:'studio/alpha',integration:'studio',signal,check(){},release(){},invalidate(){},
       async preflight(){},async bind(){return false;},async revalidate(){}},
   });
   await Promise.race([started.promise,task.then(()=>assert.fail('missing provider request'))]);
@@ -256,4 +260,26 @@ test('cancelling the active turn withdraws its unconsumed live instruction', {
     release.resolve();
     controller.abort();
   }
+});
+
+test('signed-in ACP delivers both inline images to the offline provider without binding a thread', {
+  skip: !process.env.OPENCODE_SMOKE_BIN, timeout: 45000,
+}, async t => {
+  const { loginSession } = await loadSignedCli();
+  const { root, pictures } = await offlineProvider(t, '');
+  await mkdir(join(root, 'source'));
+  const workspace = await open(join(root, 'source'));
+  t.after(() => workspace.close());
+  const signal = AbortSignal.timeout(30000);
+  const parts = [
+    { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC' },
+    { mimeType: 'image/gif', data: 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==' },
+  ];
+  const result = await loginSession({ command: process.env.OPENCODE_SMOKE_BIN!, prompt: 'Compare both images', workspace,
+    signal, checkWorkspace() {}, image: { take() { return parts; }, echoes() { return false; } },
+    login: { version, model: 'studio/alpha', integration: 'studio', signal, check() {}, release() {}, invalidate() {},
+      async preflight() {}, async bind() { assert.fail('no continuation'); }, async revalidate() {} } });
+  assert.equal(result.answer, 'Images verified');
+  assert.equal(result.bound, false);
+  assert.deepEqual(pictures, parts.map(({ mimeType, data }) => 'data:' + mimeType + ';base64,' + data));
 });

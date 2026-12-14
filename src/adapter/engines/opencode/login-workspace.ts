@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { realpath } from 'node:fs/promises';
+import { copyFile, realpath } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { lstatSync, mkdirSync, realpathSync, rmdirSync } from 'node:fs';
 import { normalizeWorktreeRelativePath } from '../../../core/local-agents.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
-import { nativeExcludedName, nativeInventory, materializeNativeFiles, withNativeParent } from '../../dsh/opencode-native-worktree.ts';
-import { runNativeGit } from '../../dsh/local-agent-worktree.ts';
+import { nativeExcludedName, snapshotDependencies, withNativeParent } from '../../dsh/opencode-native-worktree.ts';
+import { DEFAULT_WORKTREE_SHARED_DIRS, runNativeGit } from '../../dsh/local-agent-worktree.ts';
 import { z } from 'zod';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
@@ -21,12 +21,12 @@ const denied = () => new OpenCodeFailure('opencode_denied');
 
 // The authenticated ACP process never sees this writable mount. Commands have
 // no OpenCode binary, credential directory, repository metadata or network.
-async function commandRunner(checkout: string, shares: Map<string,string>) {
+async function commandRunner(checkout: string, shares: Map<string,string>, temp: string, signal: AbortSignal) {
   const bwrap = await trustedFile('/usr/bin/bwrap');
   const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
     '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv', '--proc', '/proc', '--dev', '/dev',
     '--tmpfs', '/tmp', '--tmpfs', '/home/agent', '--setenv', 'HOME', '/home/agent',
-    '--setenv', 'PATH', '/bin', '--setenv', 'SHELL', '/bin/sh', '--setenv', 'TMPDIR', '/tmp',
+    '--setenv', 'PATH', '/bin:/workspace/node_modules/.bin', '--setenv', 'SHELL', '/bin/sh', '--setenv', 'TMPDIR', '/tmp',
     '--bind', checkout, '/workspace'];
   const lib = '/lib/x86_64-linux-gnu';
   const libs = await realpath(lib);
@@ -37,8 +37,21 @@ async function commandRunner(checkout: string, shares: Map<string,string>) {
     args.push('--ro-bind', await trustedFile('/usr/bin/' + bin), '/bin/' + bin);
   }
   args.push('--symlink', '/bin/bash', '/bin/sh', '--symlink', '/bin/env', '/usr/bin/env');
-  const node = await trustedFile(process.execPath, process.getuid!()).catch(() => undefined);
-  if (node) args.push('--ro-bind', node, '/bin/node');
+  if (process.release.name === 'node' && !process.versions.electron) {
+    // NVM prefixes can be group writable. Copy the running executable, never
+    // resolve a fresh binary through PATH or mount the user's install prefix.
+    const node = join(temp, 'node');
+    await copyFile('/proc/self/exe', node);
+    args.push('--ro-bind', node, '/bin/node');
+    const npm = join(dirname(dirname(process.execPath)), 'lib/node_modules/npm');
+    if (lstatSync(npm, { throwIfNoEntry: false })?.isDirectory() && realpathSync.native(npm) === npm) {
+      const copy = join(temp, 'npm');
+      mkdirSync(copy, { mode: 0o700 });
+      snapshotDependencies(npm, copy, signal);
+      args.push('--ro-bind', copy, '/runtime/npm', '--symlink', '/runtime/npm/bin/npm-cli.js', '/bin/npm',
+        '--setenv', 'npm_config_offline', 'true', '--setenv', 'npm_config_update_notifier', 'false');
+    }
+  }
   const python = await trustedFile('/usr/bin/python3').catch(() => undefined);
   if (python) {
     const library = '/usr/lib/' + basename(python);
@@ -76,9 +89,9 @@ export interface WorkspaceSetup {
 export async function openLoginWorkspace(checkout: string, signal: AbortSignal, check: () => void,
   source: string, temp: string, setup?: WorkspaceSetup) {
   const shares = new Map<string,string>();
-  // Project only explicitly shared, ignored directories. Never give a shell a
+  // Apply the global defaults only to isolated worktrees. Never give a shell a
   // symlink to the user's checkout. Each turn gets a new read-only snapshot.
-  for (const raw of setup?.sharedDirs ?? []) {
+  for (const raw of setup ? setup.sharedDirs ?? DEFAULT_WORKTREE_SHARED_DIRS : []) {
     const path = normalizeWorktreeRelativePath(raw);
     if (!path || path.split('/').some(part => part !== 'node_modules' && part !== 'vendor' && nativeExcludedName(part)) ||
         [...shares.keys()].some(p => p.startsWith(path + '/') || path.startsWith(p + '/'))) throw denied();
@@ -86,16 +99,18 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
     const dir = join(source, path);
     if (!lstatSync(dir, {throwIfNoEntry:false})) continue;
     if (realpathSync.native(dir) !== dir || !lstatSync(dir).isDirectory()) throw denied();
-    await runNativeGit(source, ['check-ignore', '--', path]).catch(() => {
+    try { await runNativeGit(source, ['check-ignore', '--', path]); }
+    catch (error) {
+      if (!setup?.sharedDirs && (error as { code?: number }).code === 1) continue;
       throw new PreparationRefused('OpenCode shared directories must be ignored by Git.');
-    });
+    }
     const snapshot = join(temp, 'shared-' + shares.size);
     mkdirSync(snapshot,{mode:0o700});
-    materializeNativeFiles(snapshot, nativeInventory(dir, signal, false, false, new Map()));
+    snapshotDependencies(dir, snapshot, signal);
     withNativeParent(checkout, path, true, [], destination => mkdirSync(destination,{mode:0o700}));
     shares.set(path,snapshot);
   }
-  const run = await commandRunner(checkout, shares);
+  const run = await commandRunner(checkout, shares, temp, signal);
   if (setup?.command) {
     check();
     const result = JSON.parse(await run(setup.command, signal));

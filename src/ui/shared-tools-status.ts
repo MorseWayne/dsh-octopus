@@ -8,6 +8,8 @@ import {
   type LocalAgentStatus,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
+import { nativeLoginModel } from '../core/opencode-login.ts';
+import { openCodeReady } from '../core/opencode.ts';
 import type { Translate } from './settings-copy.ts';
 
 export const TRACKED_SHARED_TOOL_AGENT_IDS = Object.keys(BUILTIN_AGENT_MANIFESTS);
@@ -121,6 +123,11 @@ function deriveBaseState(input: {
 
   if (requiresMcpHandshake(manifest)) {
     if (!input.enabled) return { state: 'agent-disabled', transports };
+    // Signed-in sessions verify HTTP discovery on the actual approved turn.
+    // No cached handshake or reusable tool grant is implied by this view.
+    if (bridgeKind === 'opencode-context' && openCodeReady(status) && status.declared?.httpMcp &&
+        status.models.some(row => nativeLoginModel(row) && row.openCode?.workspaceTool))
+      return { state: hostCaps.enabled ? 'inherits' : 'sharing-off', transports };
     if (!transports.includes('http')) return { state: 'unknown', transports: [], unknownReason: 'http-unverified' };
   }
   if (transports.length === 0) {

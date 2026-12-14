@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
-import { isOpenCodeStateDirectoryError, OPEN_CODE_VERSION, OpenCodeFailure } from '../../../core/opencode.ts';
+import { isOpenCodeStateDirectoryError, OpenCodeFailure } from '../../../core/opencode.ts';
 import { modelLimit, providerLimit, publicSnapshot, publicUsage, type ProviderSnapshot, type ConsoleUsage } from '../../../core/opencode-providers.ts';
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
@@ -79,7 +79,7 @@ async function exchange(service: Service, resource: keyof typeof limits | Send |
 
 async function catalog(service: Service, signal: AbortSignal) {
   const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-  if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
+  if (info?.version !== service.version || info.pid !== service.pid) throw new Error();
   const rows = async (name: 'integration' | 'provider' | 'model', limit: number) =>
     serviceRows(await exchange(service, name, signal), service.home, limit);
   const integrations = await rows('integration', providerLimit);
@@ -106,13 +106,13 @@ function serviceFailure(error: unknown) {
 
 /** Dispatch consumes only exact provider/model -> integration relationships.
  * The service never receives a project, a prompt or a credential query. */
-export async function readLoginCatalog(caller: AbortSignal) {
+export async function readLoginCatalog(caller: AbortSignal): Promise<LoginCatalog> {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
   try {
     const service = await lockService(signal);
     try {
       const { integrations, providers, models } = await catalog(service, signal);
-      return loginCatalog(integrations, providers, models);
+      return Object.assign(loginCatalog(integrations, providers, models), { version: service.version });
     } finally { await service.close(); }
   } catch (error) { throw serviceFailure(error); }
 }
@@ -125,7 +125,7 @@ export async function readLoginHistory(caller: AbortSignal, thread: string, mode
   const service = await lockService(signal);
   try {
     const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-    if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
+    if (info?.version !== service.version || info.pid !== service.pid) throw new Error();
     const get = (part: SessionRead['part']) => exchange(service, { thread, part }, signal);
     const identity = loginHeader(thread, mode, model, await get('info'), effort);
     const [messages, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
@@ -142,7 +142,7 @@ export async function readNativeProviders(caller: AbortSignal, observe?: (target
     try {
       const { snapshot, targets, integrations, providers, models } = await inspect(service, signal);
       observe?.(targets);
-      observeLogin?.(loginCatalog(integrations, providers, models));
+      observeLogin?.(Object.assign(loginCatalog(integrations, providers, models), { version: service.version }));
       return snapshot;
     } finally { await service.close(); }
   } catch (error) { throw serviceFailure(error); }
@@ -208,7 +208,7 @@ export function createNativeProviderActions(read: typeof readNativeProviders, te
       const service = await lockService(signal);
       try {
         const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-        if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid || currentScope() !== saved) throw new Error();
+        if (info?.version !== service.version || info.pid !== service.pid || currentScope() !== saved) throw new Error();
         const response = await exchange(service, 'experimental/usage/limits', signal) as {
           location: { directory: string };
           data: { budgets: { limit:number; spent:number }[]; go?: ConsoleUsage['go'] } | null;

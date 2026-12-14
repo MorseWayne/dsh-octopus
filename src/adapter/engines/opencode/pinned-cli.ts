@@ -2,9 +2,9 @@ import { constants } from 'node:fs';
 import { copyFile, open, realpath, unlink, type FileHandle } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
+import { OPEN_CODE_VERSION, openCodeBuilds } from '../../../core/opencode.ts';
 
-// Official anomalyco/opencode v2.5.1, linux-x64 ELF (not the release archive).
-export const OPENCODE_ELF_SHA256 = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
+export const OPENCODE_ELF_SHA256 = openCodeBuilds[OPEN_CODE_VERSION];
 
 /** Linux O_PATH pins the inode without opening a racing FIFO or device for I/O. */
 export async function pinOpenCodeCli(command: string) {
@@ -27,7 +27,7 @@ export async function pinOpenCodeCli(command: string) {
 const fdPath = (file: FileHandle) => '/proc/self/fd/' + file.fd;
 
 // A path or an ACP version string alone cannot authorize a recipient. The host
-// supplies its independently verified 2.5.1 build digest at composition time.
+// supplies its independently verified build digest at composition time.
 async function fingerprint(file: FileHandle, command: string, digest: string) {
   const st = await file.stat({ bigint: true });
   if (!isAbsolute(command) || !/^[a-f0-9]{64}$/.test(digest) || st.size <= 0n || st.size > 512n * 1024n * 1024n)

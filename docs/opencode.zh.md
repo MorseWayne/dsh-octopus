@@ -6,7 +6,7 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 
 ## 启用和选模
 
-1. 在 DSH 主机上以相同用户运行官方 Linux x64 OpenCode 2.5.1 服务。请在 OpenCode 登录、续期和切换供应商。需要 Linux 用户命名空间、Bubblewrap 及系统工具。命令默认为 PATH 或 `~/.opencode/bin/opencode`。
+1. 在 DSH 主机上以相同用户运行官方 Linux x64 OpenCode 服务。命令行和服务须使用相同版本，支持 2.5.0 和 2.5.1。请在 OpenCode 登录、续期和切换供应商。需要 Linux 用户命名空间、Bubblewrap 及系统工具。命令默认为 PATH 或 `~/.opencode/bin/opencode`。
 2. 在 **调度中心 → 代理与账号** 启用 OpenCode，保存并刷新。以 DSH 所有者身份从同源设置页查看供应商。刷新不会发起推理。仅列出供应商不代表账号已登录、模型可用或额度充足。
 3. 在 **场景路由** 重新选择完整的 `provider/model`，或在聊天、工作台中点名。无需在 Octopus 中绑定账号。可在「参与自动调度的代理」中关闭自动选择，保留手动派单。
 4. 用 `/octo preview code-review` 或工作台预演验证选模。预演不执行任务。使用 `local_agent_status` 查看模型时，原生登录对应 `openCode.origin` 为 `native`，支持工作区工具时 `openCode.workspaceTool` 为真。需要指定推理强度时，请选择当前模型列出的档位。提交前会再次检查真实登录与 ACP 选模结果。
@@ -18,7 +18,7 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 | 审查代码 | 从项目主会话指定完整 ID，请求 `code-review` 或 `scout`。这两类任务默认只读。 |
 | 修改代码 | 从可写主会话选择支持写入的模型，使用开发类任务。 |
 | 使用 DSH 资料 | 从主会话指定模型和 `sharedContext: true`，确认本轮共享范围。 |
-| 分析图片 | 从主会话指定支持图片的完整模型 ID，提供一个项目内 PNG 相对路径并审批。 |
+| 分析图片 | 从主会话指定支持图片的完整模型 ID，提供项目内 PNG 相对路径并审批，或在工作台新建任务时粘贴、拖放或选择图片。 |
 | 发送纯文本 | 查看供应商中的「单次文本」，只提交手写文本，独立确认费用。 |
 
 ## 用已登录的供应商读代码
@@ -29,7 +29,7 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 
 在 **工作方式** 选择全局策略。工作区工具只获得一次性副本，在独立的断网环境中运行 Bash 和可用的本地程序。命令不能读取 OpenCode 登录目录。登录进程不直接挂载可写的项目。模型可能看到命令输出。没有匹配的登录、模型或主会话权限时任务停止。
 
-- **安全隔离改代码** 从 Git HEAD 开始。选择复制未提交改动时，符合条件的改动会成为工作树基线。显式共享目录必须被 Git 忽略，提供只读快照。初始化命令在首轮隔离副本内执行。完成后查看差异、续聊、丢弃或智能合入。详见[隔离工作树](architecture/opencode-native-worktree.md)。
+- **安全隔离改代码** 从 Git HEAD 开始。选择复制未提交改动时，符合条件的改动会成为工作树基线。共享目录必须被 Git 忽略，每轮生成新的只读快照。默认共享根目录的 `node_modules`，将 `worktreeSharedDirs` 设为 `[]` 可关闭。初始化命令在首轮隔离副本内执行。完成后查看差异、续聊、丢弃或智能合入。详见[隔离工作树](architecture/opencode-native-worktree.md)。
 - **直接修改当前目录** 初次只投影合规的干净文件。续聊可带回本任务上轮写出的文件。若内容、模式或仓库状态变化，系统阻止覆盖。详见[直接写入](architecture/opencode-direct-workspace.md)。
 - **单文件建议** 从原主会话发起 `worktree: true` 并指定一个 `editPaths` 路径，仍须逐次审批，生成的建议只供审阅或丢弃。
 
@@ -52,7 +52,7 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 
 ### 原生单次文本
 
-仅支持官方 OpenCode 2.5.1 内置的 **Google API Key、DeepSeek、Groq 和 Mistral** 连接，要求模型处于活动状态，支持文本输入和纯文本输出。请在 OpenCode 中完成登录，不要把密钥交给 Octopus。OAuth、环境变量、自定义地址、混合来源和不符合已知协议的模型不提供单次文本。
+仅支持已核验版本内置的 **Google API Key、DeepSeek、Groq 和 Mistral** 连接，要求模型处于活动状态，支持文本输入和纯文本输出。请在 OpenCode 中完成登录，不要把密钥交给 Octopus。OAuth、环境变量、自定义地址、混合来源和不符合已知协议的模型不提供单次文本。
 
 **Google 同名模型看前缀。** 搜索 `Ultra` 可以找到 `google-ai-plan`。要用订阅读代码，请指定这个供应商的完整模型 ID 并走[原生任务](#用已登录的供应商读代码)。`google` 使用独立的 API Key。[断网对照](architecture/opencode-native-auth.md#google-ai-plan-与-api-key-同名模型对照)发现单次文本接口没有使用套餐认证，因此不能用套餐发单次文本，也不会替你换成同名 Key。
 
@@ -86,14 +86,14 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 `background` 仅表示宿主已接单。请按回执中的 **同一个 runId 和 turn** 取结果。续聊会产生新轮号，旧轮仍可单独读取。若要求交付报告，还需检查 `receipt.delivery` 和 `receipt.acceptance`，完成推理不代表已经验收。
 
-- `declared` 记录 CLI 的握手声明。检查 2.5.1、ACP 1、实时目录与当前账号的可选模型。图片、共享和写入各有独立条件。
+- `declared` 记录 CLI 的握手声明。检查服务和 CLI 版本、ACP 1、实时目录与当前账号的可选模型。图片、共享和写入各有独立条件。
 - `autoParticipate` 显示自动调度开关。看到 `verifiedMcpBridge: "http"` 仅说明检测时成功握手并列出工具。
 - 派单发送提示后，可在本轮 `evidence.openCodeGrant` 查看是否主动注入点名技能（`skillSent`）和按需共享时开放的工具名（`contextTools`）。它不包含令牌或正文，也不能证明模型调用了工具。下一轮重新核验。
 - `failed` 表示本轮没有交付完整答案。`killed` 表示已停止。已接单的失败可读 `receipt.code`、`receipt.source` 和 `error`。检测失败看该执行器的 `code`。派单前的拒绝可能只返回带方括号代码的提示，没有新轮号。
 
 | 代码 | 建议操作 |
 | --- | --- |
-| `opencode_missing`、`opencode_sandbox`、`opencode_handshake` | 核对命令路径、下文的隔离条件和 2.5.1 版本，再运行 `/octo doctor`。 |
+| `opencode_missing`、`opencode_sandbox`、`opencode_handshake` | 核对命令路径、下文的隔离条件，以及服务和 CLI 是否同为 2.5.0 或 2.5.1，再运行 `/octo doctor`。 |
 | `opencode_state_directory`、`opencode_data_directory` | 分别检查[原生状态目录和数据目录](#检查原生状态目录和数据目录)的属主、路径和权限。 |
 | `opencode_model` | 刷新检测，核对完整模型 ID、已登录的供应商和推理档位。写任务另查 `workspaceTool`、全局策略和主会话权限。 |
 | `opencode_retired` | 移除旧目标，明确选择已登录的模型。 |
@@ -108,7 +108,9 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 ### 让 OpenCode 自己找相关资料
 
-在主会话显式指定已登录的模型和 `sharedContext: true`。批准后本轮只开放允许的项目查询、技能和 Mnemon 资料。授权受主会话、工作目录、工具策略和有效期约束。每次续聊重新确认，之前发出的内容可能留在历史。通用 MCP 网关和任意第三方工具不会自动转发。
+在主会话点名 `agent: "opencode"` 和已登录的完整模型 ID，使用 `sharedContext: true` 或 `constraints: { requiresMcpBridge: true }`。确认后，本轮可按权限查询项目代码、纯文本技能、Mnemon 项目文档和长期记忆。每次续聊须重新确认。普通派单不会自动共享。
+
+在 **共享工具** 中保存 MCP 工具白名单，并允许只读任务使用白名单。主会话原始工具步骤也必须能看到这些工具。模型用 `dsh_discover_tools` 查找说明和参数，用 `dsh_call_tool` 申请调用。每次调用前都要核对工具名和参数并单次确认。外部服务可能修改数据。宿主只返回通过检查的文本结果。工具、身份或共享设置变化会撤销本轮授权。每轮最多 10 分钟、24 次调用，结果合计最多 64 KiB。
 
 ### 本轮发送一项 DSH 技能
 
@@ -116,13 +118,16 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 ## 独立任务和修改建议
 
-图片通过项目主会话的 `image_paths` 入口发送，需匹配当前模型目录和 ACP 的图片能力。只允许单张经过验证的 PNG，最大 1 MiB、1024 × 1024，禁止额外元数据、链接、工具和续聊。OpenCode 和供应商可能留存图片。工作台内嵌附件尚未开放。
+图片需要已登录模型和 ACP 同时声明图片能力。图片任务只分析本次附件，不开放项目、工具或续聊，OpenCode 和供应商可能留存图片。
+
+- 工作台新建任务时，在高级选项中选择 OpenCode 及支持图片的具体模型。可粘贴、拖放或选择最多 5 张 PNG、JPEG、WebP 或 GIF，每张最大 10 MiB。提交会发送原始图片，工作台保留任务附件。
+- 主会话用 `image_paths` 指定最多 5 个不同的项目内 PNG 相对路径。每张最大 1 MiB、1024 × 1024，限无额外元数据的 RGB/RGBA。确认全部路径后一次发送，任一文件发生变化即终止。
 
 ## 数据和执行边界
 
 如果 OpenCode 报告连接需要重新登录，Octopus 会暂停该来源的派单。请在 OpenCode 中核对连接，重新登录后刷新供应商。多个账号共用一个来源时，Octopus 不会切换全局默认账号。
 
-对已连接的 OpenCode Go 或 Console 来源，可在 **查看供应商** 中点 **查询 OpenCode Go 和 Console 用量**。用量只在主动查询时读取，显示 Go 的滚动、周、月窗口和 Console 达到上限的预算项数。它们不代表其他供应商的剩余额度，不能用于跨供应商自动换号。遇到限流或提交结果不确定时不自动换号重发。当前只接受核验过的 Linux x64 2.5.1 程序。
+对已连接的 OpenCode Go 或 Console 来源，可在 **查看供应商** 中点 **查询 OpenCode Go 和 Console 用量**。用量只在主动查询时读取，显示 Go 的滚动、周、月窗口和 Console 达到上限的预算项数。它们不代表其他供应商的剩余额度，不能用于跨供应商自动换号。遇到限流或提交结果不确定时不自动换号重发。
 
 ## 开发与验收
 
@@ -130,5 +135,7 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 
 ```bash
 npm run build
+# 2.5.0 验收时将 OPENCODE_SMOKE_VERSION 设为 2.5.0，并指定相应的二进制路径。
+umask 022
 OCTOPUS_NATIVE_REAL_OFFLINE=1 OPENCODE_SMOKE_BIN="$HOME/.opencode/bin/opencode" node --experimental-strip-types --test test/opencode-login.test.ts test/opencode-signed-workspace.test.ts test/opencode-catalog.test.ts
 ```

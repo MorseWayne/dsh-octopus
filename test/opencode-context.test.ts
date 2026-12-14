@@ -151,7 +151,7 @@ async function fixture(t: TestContext, catalog = false) {
             const listed = await net.rpc('tools/list', 2);
             assert.doesNotMatch(JSON.stringify(listed), privatePattern);
             for (const tool of listed.value.result.tools) {
-              assert.equal(tool.annotations.readOnlyHint, true);
+              assert.equal(tool.annotations.readOnlyHint, tool.name !== 'dsh_call_tool');
               names.push(tool.name);
             }
           } else assert.deepEqual(params.mcpServers, []);
@@ -734,4 +734,35 @@ test('normal route effort, recorded tier and ACP selection agree without a tool 
   assert.deepEqual(f.requests, []);
   assert.deepEqual(f.accountRunCalls, []);
   await f.checkStorage();
+});
+
+test('shared MCP tools require the owner allowlist, current native definition and exact call approval', async t => {
+  const f = await fixture(t);
+  if (!f) return;
+  const { defineTool } = await import('@deepseek-ai/dsh-tools');
+  const name = 'mcp__docs__lookup';
+  const calls: string[] = [];
+  f.ctx.tools.register(defineTool({
+    name, description: 'Look up documentation', parameters: { query: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'Rendered documentation' }] },
+    async execute(args) { calls.push(args.query); return 'PRIVATE-unrendered'; },
+  }));
+  f.update({ allowedTools: [name], allowWhitelistInReadOnly: false });
+  await f.dispatch();
+  assert.ok(!f.lists.at(-1)?.includes('dsh_call_tool'));
+  f.update({ allowWhitelistInReadOnly: true });
+  f.hooks.query = async () => {
+    const page = JSON.parse(await f.call('dsh_discover_tools', { query: 'lookup' }));
+    assert.equal(page.items[0].name, name);
+    assert.equal(await f.call('dsh_call_tool', { name, arguments: { query: 'widgets' } }), 'Rendered documentation');
+  };
+  await f.dispatch();
+  assert.deepEqual(calls, ['widgets']);
+  assert.match(f.requests.at(-1)!, /widgets/);
+  f.hooks.query = async () => {
+    f.hooks.decide = async () => 'denied';
+    assert.ok((await f.invoke('dsh_call_tool', { name, arguments: { query: 'private' } })).isError);
+  };
+  await assert.rejects(f.dispatch());
+  assert.deepEqual(calls, ['widgets']);
 });

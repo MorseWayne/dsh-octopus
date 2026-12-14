@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { MAX_LOCAL_AGENT_IMAGES } from '../../../core/local-agent-runs.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
 import { resemblesNativeSecret } from '../../../core/opencode-native-text.ts';
 import type { LoginWorkspace } from './login-workspace.ts';
 import { loginReplay, type LoginHistory, type LoginResult } from './login-history.ts';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeResumeMethod,
+import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_VERSION, supportedOpenCodeVersion, openCodeAbort, OpenCodeFailure, openCodeResumeMethod,
   type OpenCodeCode, type OpenCodeDeclarations } from '../../../core/opencode.ts';
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent, TurnSkill } from '../../dsh/local-agent-executor.ts';
@@ -148,6 +149,7 @@ interface LoginExchange {
   onPrompt?(thread: string): void;
   bridge?: LoginWorkspace;
   mode: string;
+  version: string;
   model: string;
   previous?: { thread: string; history: LoginHistory };
   proposal?: true;
@@ -438,7 +440,10 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   signal.addEventListener('abort', abort, { once: true });
   try {
     const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'octopus', version: '2' } });
-    if (init.protocolVersion !== 1 || object(init.agentInfo).version !== OPEN_CODE_VERSION) throw new OpenCodeFailure('opencode_handshake');
+    const version = object(init.agentInfo).version;
+    if (init.protocolVersion !== 1 || !supportedOpenCodeVersion(version) ||
+        (login && version !== login.version) || (!login && (turn.prompt !== undefined || turn.forkStage) && version !== OPEN_CODE_VERSION))
+      throw new OpenCodeFailure('opencode_handshake');
     if (login && object(init.agentInfo).name !== 'OpenCode') throw new OpenCodeFailure('opencode_handshake');
     const caps = object(init.agentCapabilities);
     const sessions = object(caps.sessionCapabilities);
@@ -464,7 +469,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         const reply = await rpc('session/list', { cwd: '/workspace' });
         if (!Array.isArray(reply.sessions) || reply.sessions.length || reply.nextCursor != null)
           throw new OpenCodeFailure('opencode_session_mismatch');
-        return { version: OPEN_CODE_VERSION, declared, models: [], mcpReady: false, thread: '', answer: '' };
+        return { version, declared, models: [], mcpReady: false, thread: '', answer: '' };
       }
       if (!validThread(thread)) throw new OpenCodeFailure('opencode_session_missing');
       if (turn.forkStage === 'fork') {
@@ -475,7 +480,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           throw new OpenCodeFailure('opencode_session_mismatch');
         const models = sessionModels(reply);
         if (!models.some(m => m.id === turn.model && m.isDefault)) throw new OpenCodeFailure('opencode_model');
-        return { version: OPEN_CODE_VERSION, declared, models, mcpReady: false, thread: reply.sessionId, answer: '' };
+        return { version, declared, models, mcpReady: false, thread: reply.sessionId, answer: '' };
       }
     }
     if (thread !== undefined && !resumedVia) throw new OpenCodeFailure('opencode_resume');
@@ -551,9 +556,13 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         history?.submitted(text);
         if (image) {
           if (!model || model !== turn.model || (!login && !verifiedImageModel(model))) throw new OpenCodeFailure('opencode_image_model');
-          const data = image.take(model);
-          if (!data) throw new OpenCodeFailure('opencode_image_approval');
-          prompt.push({ type: 'image', mimeType: 'image/png', data });
+          const parts = image.take(model);
+          if (!parts.length || parts.length > MAX_LOCAL_AGENT_IMAGES || (!login && parts.length !== 1))
+            throw new OpenCodeFailure('opencode_image_approval');
+          for (const part of parts) {
+            if (!part.data || !/^image\/(png|jpeg|gif|webp)$/.test(part.mimeType)) throw new OpenCodeFailure('opencode_image_file');
+            prompt.push({ type: 'image', mimeType: part.mimeType, data: part.data });
+          }
         }
         login?.bridge?.arm();
         submitted = true;
@@ -583,7 +592,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       if (login && messageId) login.completed?.(history!.result(messageId, answer));
       usage = turnUsage(result.usage);
     }
-    return { version: OPEN_CODE_VERSION, declared, models: secret ? [] : models, mcpReady: Boolean(turn.mcp),
+    return { version, declared, models: secret ? [] : models, mcpReady: Boolean(turn.mcp),
       thread, answer: answer.trim(), resumedVia, ...(usage && { usage }) };
   } catch (error) {
     check();
