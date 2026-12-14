@@ -265,6 +265,7 @@ describe('structured protocol integration: capability bridge, Fast mode, live st
         `#!/usr/bin/env node
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
+let threadTitle = null;
 let threadStartParams = null;
 let turnStartParams = null;
 let steeredTexts = [];
@@ -307,12 +308,15 @@ createInterface({ input: process.stdin }).on('line', async line => {
     turnStartParams = msg.params;
     send({ id: msg.id, result: { turn: { id: 'turn-live-1', status: 'inProgress' } } });
     // Wait briefly so caller can exercise live in-place turn/steer!
+  } else if (msg.method === 'thread/name/set') {
+    threadTitle = msg.params.name;
+    send({ id: msg.id, result: {} });
   } else if (msg.method === 'turn/steer') {
     steeredTexts.push(msg.params.input[0].text);
     send({ id: msg.id, result: {} });
     const bridgeOut = await callStdioBridge(threadStartParams.config);
     const report = JSON.stringify({
-      threadServiceTier: threadStartParams.serviceTier,
+      threadTitle, threadServiceTier: threadStartParams.serviceTier,
       turnServiceTier: turnStartParams.serviceTier,
       sandboxType: turnStartParams.sandboxPolicy?.type,
       hasDevInstructions: String(threadStartParams.developerInstructions || '').includes('Memory Candidates'),
@@ -402,6 +406,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       assert.equal(finalSnap?.continuationMode, 'new_thread');
 
       const parsedReport = JSON.parse(finalSnap?.response ?? '{}') as {
+        threadTitle: string;
         threadServiceTier: string;
         turnServiceTier: string;
         sandboxType: string;
@@ -409,6 +414,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
         steeredTexts: string[];
         bridgeOut: string;
       };
+      assert.equal(parsedReport.threadTitle, '🐙 Scout with Fast mode and bridge');
       assert.equal(parsedReport.threadServiceTier, 'priority');
       assert.equal(parsedReport.turnServiceTier, 'priority');
       assert.equal(parsedReport.sandboxType, 'readOnly');

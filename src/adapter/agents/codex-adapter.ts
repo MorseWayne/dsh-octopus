@@ -1,7 +1,9 @@
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter, LocalAgentExecutionRequest, LocalAgentExecutionResult } from './types.ts';
 import { spawn } from 'node:child_process';
-import { runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
+import { homedir } from 'node:os';
+import type { NativeSessionRequest } from './types.ts';
+import { connectCodex, type CodexConnection, runCodexRpcTask, type CodexRpcExecutionRequest } from '../dsh/local-agent-codex-rpc.ts';
 import { parseCodexModelList, parseCodexRateLimits, type LocalAgentModelEntry, type LocalAgentQuotaInfo } from '../../core/local-agents.ts';
 import type { LocalAgentContinuationMode } from '../dsh/local-agent-executor.ts';
 import { cliProbe, envForLocalAgent, type ProbeOutput } from './cli.ts';
@@ -224,6 +226,7 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
       cliModel: request.cliModel,
       ...(request.cliEffort ? { cliEffort: request.cliEffort } : {}),
       prompt: request.prompt,
+      ...(request.sessionTitle && { sessionTitle: request.sessionTitle }),
       ...(request.images?.length ? { images: request.images } : {}),
       ...(request.systemInstructions ? { developerInstructions: request.systemInstructions } : {}),
       ...(request.policyUpdateNotice ? { policyUpdateNotice: request.policyUpdateNotice } : {}),
@@ -260,7 +263,34 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
   }
 }
 
+export async function editCodexSession(rpc: CodexConnection, request: NativeSessionRequest) {
+  const { threadId, action, name, signal } = request;
+  signal.throwIfAborted();
+  if (action === 'restore') {
+    await rpc.call('thread/unarchive', { threadId });
+    return {};
+  }
+  const { thread } = await rpc.call('thread/read', { threadId, includeTurns: false }) as {
+    thread?: { id: string; name?: string; status?: { type?: string } };
+  };
+  if (thread?.id !== threadId || thread.status?.type === 'active') throw new Error('Thread unavailable');
+  signal.throwIfAborted();
+  if (action === 'archive') await rpc.call('thread/archive', { threadId });
+  else if (action === 'sync' && thread.name?.trim()) return { name: thread.name };
+  else if (name) await rpc.call('thread/name/set', { threadId, name });
+  else throw new Error('Missing title');
+  return {};
+}
+
+async function manageSession(request: NativeSessionRequest) {
+  if (request.accountId !== undefined) throw new Error('Managed account required');
+  request.signal.throwIfAborted();
+  const rpc = connectCodex({ command: request.command, signal: request.signal, cwd: homedir(), timeoutMs: 12_000 }, () => {});
+  try { return await Promise.race([rpc.failure, rpc.initialize().then(() => editCodexSession(rpc, request))]); }
+  finally { await rpc.close(); }
+}
+
 export function createCodexAdapter(): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
-  return { manifest, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn: executeCodexTurn };
+  return { manifest, manageSession, requiresExecutable: true, probe: cliProbe(manifest.id, manifest.label, probeCodexAppServer), executeTurn: executeCodexTurn };
 }

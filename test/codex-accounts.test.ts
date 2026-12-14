@@ -83,6 +83,12 @@ require('node:readline').createInterface({input:fs.createReadStream(null,{fd:0,a
   } else if(method==='thread/start' || method==='thread/resume') {
     if(method==='thread/resume' && params.threadId!=='thread-'+id) return error();
     result({thread:{id:'thread-'+id}});
+  } else if(method==='thread/read') {
+    if(params.threadId !== 'thread-'+id) return error();
+    result({thread:{id:params.threadId,name:'named'}});
+  } else if(method==='thread/name/set') {
+    if(params.threadId !== 'thread-'+id) return error();
+    result({});
   } else if(method==='turn/start') {
     result({turn:{id:'turn'}});
     if(mode==='hold') return;
@@ -513,3 +519,19 @@ test('installed DSH Connection rejects guests and releases the route and active 
     assert.deepEqual(await readdir(root), []);
     await exited();
   });
+
+test('managed session operations recheck the original identity and never fall back to the CLI account', async t => {
+  const { command, controller, route, adapter, mode, events } = await fixture(t);
+  await login(route);
+  const [{ accountId }] = (await call(route, { action: 'list' })).accounts;
+  const request = { command, accountId, signal: controller.signal, threadId: 'thread-' + accountId, name: 'new' };
+  assert.deepEqual(await adapter.manageSession!({ ...request, action: 'sync' }), { name: 'named' });
+  await adapter.manageSession!({ ...request, action: 'rename' });
+  await mode('changed');
+  await assert.rejects(adapter.manageSession!({ ...request, action: 'rename' }));
+  await call(route, { action: 'setEnabled', accountId, enabled: false });
+  await assert.rejects(adapter.manageSession!({ ...request, action: 'sync' }));
+  const operations = (await events()).filter(e => e.method?.startsWith('thread/'));
+  assert.deepEqual(operations.map(e => e.method), ['thread/read', 'thread/read', 'thread/name/set']);
+  assert.ok(operations.every(e => e.id === accountId && e.threadId === request.threadId));
+});

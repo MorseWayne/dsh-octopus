@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sessionsRoute, type ManageSessions } from './agent-sessions.ts';
 import { focuses, workloads } from '../../core/reviewed-routing.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import {
@@ -72,6 +73,7 @@ export interface LocalAgentHandoffRequest {
 }
 
 export interface LocalAgentRouteActions {
+  sessions?: ManageSessions;
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
   delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
@@ -911,6 +913,7 @@ export function installLocalAgentRunRoutes(
     if (!registry) return;
     const routes = [
       localAgentRunsRoute(tracker), localAgentStreamRoute(tracker), localAgentCancelRoute(tracker), localAgentImageRoute(tracker),
+      ...(actions.sessions ? [sessionsRoute(actions.sessions)] : []),
       ...(actions.start ? [workbenchRoute('start', actions)] : []),
       ...(actions.preview ? [workbenchRoute('preview', actions)] : []),
       ...(actions.resume ? [localAgentResumeRoute(actions)] : []),

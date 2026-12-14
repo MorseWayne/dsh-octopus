@@ -1,3 +1,4 @@
+import { sessionSummary } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
@@ -608,7 +609,7 @@ export class LocalAgentRunTracker {
   } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
-    if (isLocalAgentRunLive(rec.snapshot.phase)) return undefined;
+    if (isLocalAgentRunLive(rec.snapshot.phase) || rec.snapshot.sessionArchived || this.sessionLocks.has(runId)) return undefined;
     const worktree = rec.snapshot.worktree;
     if (recreated) {
       if (!worktree || !isEmptyCleanedWorktree(worktree)) return undefined;
@@ -1179,6 +1180,68 @@ export class LocalAgentRunTracker {
     return true;
   }
 
+  private readonly sessionLocks = new Set<string>();
+
+  sessions() {
+    return [...Array.from(this.records.values(), r => sessionSummary(r.snapshot)),
+      ...Array.from(this.store?.saved.values() ?? [], row => ({ ...row }))];
+  }
+
+  // Reload only a user-selected, previously settled run. Preserve the original
+  // evidence, owner and turn references so all normal resume checks still run.
+  openSession(runId: string) {
+    if (this.sessionLocks.has(runId)) return;
+    if (this.records.has(runId)) return this.get(runId, false);
+    if (this.loadFailed || !this.store) return;
+    const stored = this.store.readSession(runId);
+    if (!stored || isLocalAgentRunLive(stored.snapshot.phase)) return;
+    const { transcript = [], prompt, response, latestDeliveredCorrection, ...snapshot } = stored.snapshot;
+    const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
+    this.store.commit(new Set([runId]), () => stored);
+    this.records.set(runId, {
+      snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
+      ...(response !== undefined && { response }), ...(latestDeliveredCorrection && { latestDeliveredCorrection }),
+      nextSeq: snapshot.events.reduce((seq, item) => Math.max(seq, item.seq + 1), 1),
+    });
+    this.prune(runId);
+    this.flushToDisk();
+    this.emitChange({ type: 'upsert', runId, ...(snapshot.sessionId && { sessionId: snapshot.sessionId }) }, true);
+    return this.get(runId, false);
+  }
+
+  async editSession<T>(runId: string, turn: number, edit: (run: LocalAgentRunSnapshot) =>
+    Promise<{ result: T; title?: string; archived?: boolean; forget?: boolean }>) {
+    if (this.sessionLocks.has(runId) || this.loadFailed) throw new Error('session_busy');
+    const rec = this.records.get(runId);
+    const saved = rec ? undefined : this.store?.readSession(runId);
+    const run = rec?.snapshot ?? saved?.snapshot;
+    if (!run || (run.turns ?? 1) !== turn || isLocalAgentRunLive(run.phase) ||
+        run.queuedPrompts?.length || run.worktree?.agentMerge?.status === 'processing') throw new Error('session_busy');
+    this.sessionLocks.add(runId);
+    try {
+      const change = await edit(run);
+      if (rec && (this.records.get(runId) !== rec || rec.snapshot !== run || isLocalAgentRunLive(run.phase) ||
+          (run.turns ?? 1) !== turn)) throw new Error('session_changed');
+      if (change.forget) {
+        if (run.worktree?.status === 'active' || this.imagePins.has(runId)) throw new Error('active_worktree');
+        if (saved) this.schedulePersist(runId, true);
+        else if (!this.delete(runId)) throw new Error('session_busy');
+        this.assertRunPersisted(runId);
+      } else {
+        const snapshot = { ...run, ...(change.title && { sessionTitle: change.title }),
+          ...(change.archived !== undefined && { sessionArchived: change.archived }) };
+        if (saved) this.store!.commit(new Set([runId]), () => ({ ...saved, snapshot }), true);
+        else if (rec) {
+          rec.snapshot = snapshot;
+          this.schedulePersist(runId, true);
+          this.assertRunPersisted(runId);
+          this.emitChange({ type: 'upsert', runId, ...(run.sessionId && { sessionId: run.sessionId }) }, true);
+        }
+      }
+      return change.result;
+    } finally { this.sessionLocks.delete(runId); }
+  }
+
   list(sessionId?: string): LocalAgentRunSnapshot[] {
     const items: LocalAgentRunSnapshot[] = [];
     for (const rec of this.records.values()) {
@@ -1197,17 +1260,38 @@ export class LocalAgentRunTracker {
     return items;
   }
 
+  private keepSession(run: LocalAgentRunSnapshot) {
+    return !!this.store && !!(run.sessionArchived || run.sessionTitle || (run.agent && run.threadId));
+  }
+
   private prune(protectId?: string): void {
     if (this.records.size <= MAX_RETAINED_RUNS) return;
     const settled = [...this.records.values()]
-      .filter(rec => rec.snapshot.runId !== protectId && !(rec.snapshot.worktree?.openCodeEdit && rec.snapshot.worktree.status === 'active') &&
+      .filter(rec => rec.snapshot.runId !== protectId && !this.sessionLocks.has(rec.snapshot.runId) &&
+        !(this.keepSession(rec.snapshot) && (rec.snapshot.worktree?.status === 'active' || rec.snapshot.queuedPrompts?.length)) &&
+        !(rec.snapshot.worktree?.openCodeEdit && rec.snapshot.worktree.status === 'active') &&
         !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
         !(rec.snapshot.worktree?.agentMerge?.rootReview && rec.snapshot.worktree.status === 'active' && rec.snapshot.worktree.agentMerge.stage !== 'complete') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
     while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
-      this.records.delete(oldest.snapshot.runId);
-      if (this.store) this.dirty.add(oldest.snapshot.runId);
+      const id = oldest.snapshot.runId;
+      if (this.store && this.keepSession(oldest.snapshot)) {
+        if (this.loadFailed || oldest.history.hasPendingWrites()) continue;
+        try {
+          this.store.commit(new Set([id]), () => ({
+            snapshot: cloneSnapshot(oldest, true), turnIndex: oldest.history.index(),
+          }), true);
+        } catch (err) {
+          console.warn(persistenceWarning('Could not save session', err));
+          continue;
+        }
+        oldest.history.discardExpired();
+        this.dirty.delete(id);
+        this.pendingImagePrunes.delete(id);
+        this.retryTurns.delete(id);
+      } else if (this.store) this.dirty.add(id);
+      this.records.delete(id);
       this.emitChange({
         type: 'delete',
         runId: oldest.snapshot.runId,
@@ -1233,7 +1317,7 @@ function cloneSnapshot(rec: MutableRunRecord, includeDetail: boolean): LocalAgen
     ...(snapshot.usage ? { usage: deepCloneJson(snapshot.usage) } : {}),
     ...(snapshot.worktree ? { worktree: deepCloneJson(snapshot.worktree) } : {}),
     ...(snapshot.queuedPrompts?.length ? { queuedPrompts: snapshot.queuedPrompts.map(item => ({ ...item })) } : {}),
-    canResume: canResumeLocalAgentRun(snapshot),
+    canResume: !snapshot.sessionArchived && canResumeLocalAgentRun(snapshot),
     events: snapshot.events.map(e => ({ ...e })),
     ...(includeDetail ? {
       ...(rec.latestDeliveredCorrection ? { latestDeliveredCorrection: rec.latestDeliveredCorrection } : {}),

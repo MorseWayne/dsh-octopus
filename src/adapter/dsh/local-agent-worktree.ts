@@ -97,6 +97,8 @@ export interface WorktreeReconcileOutcome {
 }
 
 export interface WorktreeStorageScanOptions {
+  /** The owner can supply a locked, non-cleaning reconciliation for the preview. */
+  inspectRun?: (run: LocalAgentRunSnapshot) => Promise<WorktreeReconcileOutcome | undefined>;
   baseDir: string;
   runs: readonly LocalAgentRunSnapshot[];
   autoCleanDays: number;
@@ -1959,6 +1961,52 @@ async function readGitTreeEntry(repoDir: string, ref: string, relPath: string): 
   }
 }
 
+// Batch by path count and byte size. A listing that cannot be matched exactly
+// (e.g. a file/directory replacement) falls back to literal single-path reads.
+async function readTreeBatch(repo: string, ref: string, paths: string[]): Promise<Map<string, TreeFileState> | undefined> {
+  if (paths.length < 2 || paths.some(path => path.includes('\uFFFD'))) return;
+  try {
+    const { stdout } = await runGit(repo, ['--no-optional-locks', '--literal-pathspecs',
+      'ls-tree', '-l', '-z', ref, '--', ...paths], RECONCILE_GIT_TIMEOUT_MS);
+    const entries = new Map<string, TreeFileState>(paths.map(path => [path, 'missing']));
+    const blobs: Array<{ path: string; oid: string; size: number; kind: 'symlink' | 'file' }> = [];
+    let bytes = 0;
+    for (const record of stdout.split('\0')) {
+      if (!record) continue;
+      const tab = record.indexOf('\t');
+      const path = record.slice(tab + 1);
+      if (tab < 0 || entries.get(path) !== 'missing') return;
+      const [mode, type, oid, sizeText] = record.slice(0, tab).split(/\s+/);
+      if (type !== 'blob' || !oid || !/^[a-f0-9]{40,64}$/.test(oid)) return;
+      const size = Number(sizeText);
+      entries.set(path, 'unreadable');
+      if (!Number.isSafeInteger(size) || size < 0 || size > MAX_ABSORPTION_FILE_BYTES) continue;
+      bytes += size;
+      if (bytes > MAX_ABSORPTION_FILE_BYTES) return;
+      blobs.push({ path, oid, size, kind: mode === '120000' ? 'symlink' : 'file' });
+    }
+    if (!blobs.length) return entries;
+
+    const batch = execFileAsync('git', ['--no-optional-locks', 'cat-file', '--batch'], {
+      cwd: repo, encoding: 'buffer', windowsHide: true, timeout: RECONCILE_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_ABSORPTION_FILE_BYTES + 64 * 1024,
+    });
+    batch.child.stdin!.on('error', () => {}); // Exit status and framing detect early closure.
+    batch.child.stdin!.end(blobs.map(blob => blob.oid + '\n').join(''));
+    const data = (await batch).stdout;
+    let offset = 0;
+    for (const { path, oid, size, kind } of blobs) {
+      const header = data.indexOf(10, offset);
+      if (header < 0 || data.toString('utf8', offset, header) !== oid + ' blob ' + size) return;
+      const end = header + 1 + size;
+      if (data[end] !== 10) return;
+      entries.set(path, { kind, content: data.subarray(header + 1, end) });
+      offset = end + 1;
+    }
+    if (offset === data.length) return entries;
+  } catch { /* Keep the existing per-file missing/unreadable handling. */ }
+}
+
 async function resolveBaseBranchRef(repoRoot: string, baseBranch: string): Promise<string | undefined> {
   if (baseBranch && baseBranch !== 'HEAD') {
     const candidate = `refs/heads/${baseBranch}`;
@@ -2177,26 +2225,31 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
   } catch { /* ignore */ }
   const checkMainWorkingTree = !baseBranchRef || info.baseBranch === 'HEAD' || mainCurrentBranch === info.baseBranch;
 
+  const paths = [...targetPaths];
   let allAbsorbed = true;
-  let allUnabsorbedMoved = true;
-  for (const relPath of targetPaths) {
-    const wtEntry = readWorkingTreeEntry(info.path, relPath);
-    if (wtEntry === 'unreadable') {
+  for (let offset = 0; offset < paths.length; offset += 64) {
+    const chunk = paths.slice(offset, offset + 64);
+    const main = baseBranchRef ? await readTreeBatch(info.repoRoot, baseBranchRef, chunk) : undefined;
+    let base: Map<string, TreeFileState> | undefined;
+    let loadedBase = false;
+    for (const relPath of chunk) {
+      const wtEntry = readWorkingTreeEntry(info.path, relPath);
+      if (wtEntry === 'unreadable') return { state: 'pending_changes', hasChanges: true, ...summary };
+      const mainWtEntry = checkMainWorkingTree ? readWorkingTreeEntry(info.repoRoot, relPath) : 'unreadable';
+      if (treeFileStatesEqual(wtEntry, mainWtEntry)) continue;
+      const mainHeadEntry = baseBranchRef
+        ? main?.get(relPath) ?? await readGitTreeEntry(info.repoRoot, baseBranchRef, relPath) : 'unreadable';
+      if (treeFileStatesEqual(wtEntry, mainHeadEntry)) continue;
       allAbsorbed = false;
-      allUnabsorbedMoved = false;
-      break;
-    }
-    const mainWtEntry = checkMainWorkingTree ? readWorkingTreeEntry(info.repoRoot, relPath) : 'unreadable';
-    const mainHeadEntry = baseBranchRef ? await readGitTreeEntry(info.repoRoot, baseBranchRef, relPath) : 'unreadable';
-    const absorbed = (checkMainWorkingTree && treeFileStatesEqual(wtEntry, mainWtEntry))
-      || (baseBranchRef !== undefined && treeFileStatesEqual(wtEntry, mainHeadEntry));
-    if (absorbed) continue;
-    allAbsorbed = false;
-    if (allUnabsorbedMoved) {
-      const baseEntry = await readGitTreeEntry(info.path, baseRef, relPath);
+      if (!loadedBase) {
+        base = await readTreeBatch(info.path, baseRef, chunk);
+        loadedBase = true;
+      }
+      const baseEntry = base?.get(relPath) ?? await readGitTreeEntry(info.path, baseRef, relPath);
       const comparisonMain = checkMainWorkingTree ? mainWtEntry : mainHeadEntry;
+      // One unabsorbed path unchanged on main rules out both merge and divergence.
       if (baseEntry === 'unreadable' || comparisonMain === 'unreadable' || treeFileStatesEqual(comparisonMain, baseEntry)) {
-        allUnabsorbedMoved = false;
+        return { state: 'pending_changes', hasChanges: true, ...summary };
       }
     }
   }
@@ -2208,18 +2261,11 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
       detail: 'All changed files are already present on main',
     };
   }
-  if (allUnabsorbedMoved) {
-    return {
-      state: 'diverged',
-      hasChanges: true,
-      ...summary,
-      detail: 'Main branch has newer changes in overlapping files',
-    };
-  }
   return {
-    state: 'pending_changes',
+    state: 'diverged',
     hasChanges: true,
     ...summary,
+    detail: 'Main branch has newer changes in overlapping files',
   };
 }
 
@@ -2265,7 +2311,20 @@ interface OrphanInspectionResult {
   detail?: string;
 }
 
-async function resolveWorktreeGitPointer(dirPath: string): Promise<{ repoRoot?: string; branch?: string } | undefined> {
+async function orphanRepository(root: string) {
+  try {
+    const top = await runGit(root, ['--no-optional-locks', 'rev-parse', '--show-toplevel'], RECONCILE_GIT_TIMEOUT_MS);
+    const repoRoot = top.stdout.trim();
+    if (!repoRoot) return;
+    const branch = await runGit(repoRoot, ['--no-optional-locks', 'rev-parse', '--abbrev-ref', 'HEAD'], RECONCILE_GIT_TIMEOUT_MS)
+      .catch(() => undefined);
+    return { repoRoot, baseBranch: branch?.stdout.trim() || 'HEAD' };
+  } catch { return; }
+}
+
+type OrphanRepositories = Map<string, ReturnType<typeof orphanRepository>>;
+
+async function resolveWorktreeGitPointer(dirPath: string, repos: OrphanRepositories) {
   const dotGit = join(dirPath, '.git');
   const st = lstatSync(dotGit, { throwIfNoEntry: false });
   if (!st || !st.isFile() || st.size > 64 * 1024) return undefined;
@@ -2299,15 +2358,12 @@ async function resolveWorktreeGitPointer(dirPath: string): Promise<{ repoRoot?: 
     }
   } catch { /* use gitDir */ }
 
-  let repoRoot: string | undefined;
-  const candidateRoot = basename(commonDir) === '.git' ? dirname(commonDir) : undefined;
-  if (candidateRoot && existsSync(candidateRoot)) {
-    try {
-      const top = (await runGit(candidateRoot, ['--no-optional-locks', 'rev-parse', '--show-toplevel'], RECONCILE_GIT_TIMEOUT_MS)).stdout.trim();
-      if (top) repoRoot = top;
-    } catch { /* invalid repo root */ }
-  }
-  return { ...(repoRoot ? { repoRoot } : {}), ...(branch ? { branch } : {}) };
+  const root = dirname(commonDir);
+  if (basename(commonDir) !== '.git' || !existsSync(root)) return { branch };
+  // Sibling checkouts share one source checkout. Never reuse across scans.
+  if (!repos.has(root)) repos.set(root, orphanRepository(root));
+  const repo = await repos.get(root);
+  return { branch, repoRoot: repo?.repoRoot, baseBranch: repo?.baseBranch };
 }
 
 function findLinkedRepoSymlinks(dirPath: string, repoRoot: string): Set<string> {
@@ -2331,8 +2387,8 @@ function findLinkedRepoSymlinks(dirPath: string, repoRoot: string): Set<string> 
   return result;
 }
 
-async function inspectOrphanWorktree(dirPath: string): Promise<OrphanInspectionResult> {
-  const pointer = await resolveWorktreeGitPointer(dirPath);
+async function inspectOrphanWorktree(dirPath: string, repos: OrphanRepositories): Promise<OrphanInspectionResult> {
+  const pointer = await resolveWorktreeGitPointer(dirPath, repos);
   if (!pointer) {
     try {
       if (readdirSync(dirPath).length === 0) {
@@ -2356,12 +2412,7 @@ async function inspectOrphanWorktree(dirPath: string): Promise<OrphanInspectionR
     };
   }
   try {
-    let baseBranch: string | undefined;
-    try {
-      baseBranch = (await runGit(repoRoot, ['--no-optional-locks', 'rev-parse', '--abbrev-ref', 'HEAD'], RECONCILE_GIT_TIMEOUT_MS)).stdout.trim() || 'HEAD';
-    } catch {
-      baseBranch = 'HEAD';
-    }
+    const baseBranch = pointer.baseBranch ?? 'HEAD';
     const excludedSymlinks = findLinkedRepoSymlinks(dirPath, repoRoot);
     const dirtyFiles = await collectChangedFilesAgainst(dirPath, 'HEAD', excludedSymlinks);
     if (dirtyFiles.length > 0) {
@@ -2462,6 +2513,22 @@ const CLASSIFICATION_ORDER: Readonly<Record<WorktreeStorageClassification, numbe
   orphan_clean: 7,
 };
 
+// Bound subprocess fan-out and keep directory order deterministic. Drain all
+// workers before releasing any caller's storage locks, including on failure.
+async function mapStorage<T, R>(values: T[], visit: (value: T) => Promise<R>): Promise<R[]> {
+  const result = new Array<R>(values.length);
+  let next = 0;
+  async function worker() {
+    while (next < values.length) {
+      const index = next++;
+      result[index] = await visit(values[index]!);
+    }
+  }
+  const done = await Promise.allSettled(Array.from({ length: Math.min(4, values.length) }, worker));
+  for (const task of done) if (task.status === 'rejected') throw task.reason;
+  return result;
+}
+
 export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): Promise<WorktreeStorageSnapshot> {
   const baseDir = options.baseDir ? resolve(options.baseDir) : '';
   const scannedAt = Date.now();
@@ -2481,8 +2548,9 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
     try {
       entries = readdirSync(baseDir, { withFileTypes: true, encoding: 'utf8' });
     } catch { /* unreadable baseDir */ }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith('.opencode-publish-')) continue;
+    const repos: OrphanRepositories = new Map();
+    const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.opencode-publish-'));
+    const rows = await mapStorage(dirs, async (entry): Promise<WorktreeStorageItem> => {
       const dirName = entry.name;
       const dirPath = join(baseDir, dirName);
       const resolvedPath = resolve(dirPath);
@@ -2514,21 +2582,21 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
           updatedAt: run.finishedAt ?? run.updatedAt ?? dirMtime,
         };
         if (isLocalAgentRunLive(run.phase)) {
-          items.push({ ...baseItem, classification: 'live', safeToAutoClean: false, hasChanges: false });
+          return { ...baseItem, classification: 'live', safeToAutoClean: false, hasChanges: false };
         } else if (wt.status === 'merged' || wt.status === 'discarded') {
-          items.push({
+          return {
             ...baseItem,
             classification: 'empty',
             safeToAutoClean: true,
             hasChanges: false,
             detail: `Lingering directory for ${wt.status} worktree`,
-          });
+          };
         } else {
-          const rec = await inspectStoredWorktree({ ...wt, path: dirPath });
+          const rec = await options.inspectRun?.(run) ?? await inspectStoredWorktree({ ...wt, path: dirPath });
           const safeToAutoClean = rec.state === 'empty'
             || rec.state === 'merged_external'
             || (rec.state === 'missing' && (rec.branchMerged === true || rec.branchExists !== true || rec.hasUnmergedCommits !== true));
-          items.push({
+          return {
             ...baseItem,
             classification: rec.state,
             safeToAutoClean,
@@ -2537,11 +2605,11 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
             ...(rec.additions !== undefined ? { additions: rec.additions } : {}),
             ...(rec.deletions !== undefined ? { deletions: rec.deletions } : {}),
             ...(rec.detail ? { detail: rec.detail } : {}),
-          });
+          };
         }
       } else {
-        const orphan = await inspectOrphanWorktree(dirPath);
-        items.push({
+        const orphan = await inspectOrphanWorktree(dirPath, repos);
+        return {
           id: dirName,
           dirName,
           path: dirPath,
@@ -2558,9 +2626,10 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
           sizeBytes,
           updatedAt: dirMtime,
           ...(orphan.detail ? { detail: orphan.detail } : {}),
-        });
+        };
       }
-    }
+    });
+    items.push(...rows);
   }
 
   // Surface settled active runs whose directory is already missing from disk so callers can reconcile/clean them.
@@ -2570,7 +2639,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
     const resolvedPath = resolve(wt.path);
     if (seenPaths.has(resolvedPath) || existsSync(resolvedPath)) continue;
     seenPaths.add(resolvedPath);
-    const rec = await inspectStoredWorktree(wt);
+    const rec = await options.inspectRun?.(run) ?? await inspectStoredWorktree(wt);
     const dirName = basename(resolvedPath) || sanitizeWorktreeId(run.runId);
     const id = usedIds.has(dirName) ? run.runId : dirName;
     usedIds.add(id);
@@ -2597,8 +2666,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
 
   // The storage preview and the mutation use identical safety criteria. Repeat
   // the inspection at removal because the filesystem can change after a scan.
-  for (const item of items) {
-    if (!item.safeToAutoClean) continue;
+  await mapStorage(items.filter(item => item.safeToAutoClean), async item => {
     try {
       assertCleanupAllowed(baseDir, item.path);
       const info = storageCleanupWorktree(item, byPath.get(resolve(item.path)));
@@ -2611,7 +2679,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
         item.hasChanges = true;
       }
     }
-  }
+  });
   items.sort((a, b) => {
     const orderDiff = CLASSIFICATION_ORDER[a.classification] - CLASSIFICATION_ORDER[b.classification];
     if (orderDiff !== 0) return orderDiff;

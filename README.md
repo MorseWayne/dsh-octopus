@@ -271,3 +271,13 @@ Use `npm run test:focus -- routing --list` to preview matching files. Multiple m
 ## 📄 License
 
 Released under the [MIT License](LICENSE).
+
+### Agent sessions
+
+Open **Sessions** in the workbench to search Octopus records by project, agent, title, model or ID. Select a title to view retained history. Restore archived sessions before continuing. The original account, workspace and permission checks still apply.
+
+Codex receives the short task title with a default 🐙 prefix. Set or clear the prefix in advanced agent settings. Direct dispatch accepts an optional title and otherwise uses the first line of the goal. Continuing a thread preserves its name. Sync reads the Codex name or fills a missing one. Use Rename to overwrite it. Desktop links require a registered local app and the default account.
+
+Archive locally or explicitly include Codex. Native archive can affect child threads, while restore affects only the selected thread. AGY and OpenCode management is local. Deleting a local record removes its Octopus history and attachments, preserving native threads and Git files. Resolve active worktrees first.
+
+With persistent storage, bound, renamed or archived sessions beyond the 40 recent runs load on demand. These records and attachments use disk until removed. Existing per-run limits still apply (32 turn results and 240 transcript items). Only recorded bindings are used. Previously purged sessions cannot be recovered by scanning private history.

@@ -91,6 +91,7 @@ export interface LocalAgentException {
 }
 
 export interface LocalAgentsConfig {
+  codexTitlePrefix?: string;
   /** Separate opt-in, ineffective without an executor-owned confined action. */
   agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
@@ -387,6 +388,7 @@ function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapa
 
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
   const src = ownRecord(input, basePath, [
+    'codexTitlePrefix',
     'agyPermissionReview',
     'hostCapabilities',
     'priority',
@@ -406,6 +408,9 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     'worktreeCleanupAfterMerge',
   ]);
   const defaults = createDefaultLocalAgentsConfig();
+  if (src.codexTitlePrefix !== undefined && (typeof src.codexTitlePrefix !== 'string' ||
+      src.codexTitlePrefix.length > 32 || UNSAFE_TEXT.test(src.codexTitlePrefix)))
+    fail(basePath + '.codexTitlePrefix', 'expected a single line of up to 32 characters');
   if (Object.hasOwn(src, 'agyPermissionReview') && typeof src.agyPermissionReview !== 'boolean') {
     fail(`${basePath}.agyPermissionReview`, 'must be a boolean');
   }
@@ -554,6 +559,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
   }
 
   return {
+    ...(typeof src.codexTitlePrefix === 'string' && { codexTitlePrefix: src.codexTitlePrefix.trim() }),
     ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,

@@ -1,3 +1,4 @@
+import { SESSION_PATH, type SessionAction, type SessionResult } from '../core/agent-sessions.ts';
 import * as React from 'react';
 import {
   LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH, LOCAL_AGENT_IMAGE_PATH,
@@ -137,6 +138,17 @@ async function fetchRoute(
   if (url.origin !== window.location.origin) return undefined;
   for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
   return fetch(url.href, init);
+}
+
+export async function sessionRequest(action: SessionAction, signal?: AbortSignal): Promise<SessionResult> {
+  const res = await fetchRoute(SESSION_PATH, {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store', ...(signal && { signal }),
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(action),
+  });
+  const body = await res?.json() as (SessionResult & { error?: string }) | undefined;
+  if (!res?.ok || !body || !Array.isArray(body.sessions)) throw new Error(body?.error ?? 'unavailable');
+  return body;
 }
 
 export async function fetchLocalAgentRuns(
@@ -748,6 +760,30 @@ export async function reviewWorktreeCleanup(language: 'en' | 'zh'): Promise<{ ok
   if (!result.ok) return result;
   return result.data.ok === true && Array.isArray(result.data.verdicts) && Array.isArray(result.data.snapshot?.items)
     ? result.data : { ok: false, error: 'invalid_worktree_response' };
+}
+
+// One view per mounted workbench. A tab switch can reuse the display and
+// join a pending request, but a completed result never authorizes cleanup.
+export function createWorktreeStorageView() {
+  let snapshot: WorktreeStorageSnapshot | undefined;
+  let pending: Promise<StorageResult> | undefined;
+  function track<T extends StorageResult>(request: Promise<T>): Promise<T> {
+    const next = request.then(result => {
+      if (pending === next && result.ok) snapshot = result.snapshot;
+      return result;
+    }).finally(() => {
+      if (pending === next) pending = undefined;
+    });
+    pending = next;
+    return next;
+  }
+  return {
+    cached: () => snapshot,
+    load: () => pending ?? track(fetchWorktreeStorage()),
+    reconcile: () => track(reconcileWorktrees({ autoClean: false })),
+    review: (language: 'en' | 'zh') => track(reviewWorktreeCleanup(language)),
+    cleanup: (options: Parameters<typeof cleanupWorktrees>[0]) => track(cleanupWorktrees(options)),
+  };
 }
 
 // ---------------------------------------------------------------------------

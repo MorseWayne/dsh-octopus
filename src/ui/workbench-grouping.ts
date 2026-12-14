@@ -21,7 +21,7 @@ export function matchesWorkbenchSearch(run: LocalAgentRunSnapshot, sessionTitle:
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return true;
   const pathNeedle = needle.replaceAll('\\', '/');
-  return [run.description, run.agentLabel, run.model, run.category, run.worktree?.branch, sessionTitle]
+  return [run.sessionTitle, run.description, run.threadId, run.agentLabel, run.model, run.category, run.worktree?.branch, sessionTitle]
     .some(value => value?.toLocaleLowerCase().includes(needle))
     || Boolean(run.evidence?.changedFiles?.some(path => path.toLocaleLowerCase().replaceAll('\\', '/').includes(pathNeedle)));
 }

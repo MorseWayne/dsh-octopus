@@ -2,7 +2,7 @@ import { parseCodexModelList, parseCodexRateLimits, type AgentAccountStatus, typ
   type LocalAgentQuotaInfo, type LocalAgentStatus } from '../../core/local-agents.ts';
 import { inspectCodex, readCodexIdentity, type CodexAccounts } from '../dsh/codex-accounts.ts';
 import type { CodexConnection } from '../dsh/local-agent-codex-rpc.ts';
-import { createCodexAdapter, executeCodexTurn } from './codex-adapter.ts';
+import { createCodexAdapter, editCodexSession, executeCodexTurn } from './codex-adapter.ts';
 import type { AgentAdapter } from './types.ts';
 
 const cliSelector = 'codex-cli';
@@ -92,6 +92,16 @@ export function createAccountCodexAdapter(manager: CodexAccounts): AgentAdapter 
       }));
       signal.throwIfAborted();
       return { ...combine(status, rows), manifest };
+    },
+    async manageSession(request) {
+      const { accountId, command } = request;
+      const signal = AbortSignal.any([lifetime, request.signal]);
+      if (accountId === undefined) return cli.manageSession!({ ...request, signal });
+      return manager.store.use(accountId, command, (home, identity) =>
+        inspectCodex(command, home, signal, async rpc => {
+          if (await readCodexIdentity(rpc) !== identity) throw new Error('Codex identity changed');
+          return editCodexSession(rpc, { ...request, signal });
+        }));
     },
     async executeTurn(request) {
       const { accountId, command } = request;

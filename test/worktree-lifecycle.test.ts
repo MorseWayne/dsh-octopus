@@ -1076,3 +1076,65 @@ test('selected cleanup records a removed merged directory without losing merge h
   assert.ok(tracker.get(id)?.worktree?.directoryRemovedAt);
   assert.equal(branchExists(repo, wt.branch), false);
 });
+
+test('storage batches literal paths across chunks, reconciles once and rechecks on refresh', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const tracker = new LocalAgentRunTracker();
+  const tools = makeTools(stateDir, { tracker });
+  const paths = ['-dash', '[abc]', 'a\tb', 'line\nbreak', '空 格', ...Array.from({ length: 70 }, (_, i) => 'path-' + i)];
+  const content = (i: number, value: number) => Buffer.from([0, 255, i, 10, value, 0, 10]);
+  paths.forEach((name, i) => writeFileSync(join(repo, name), content(i, 1)));
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'binary files');
+  const wt = await createLocalAgentWorktree(repo, 'batch-compare', baseDir);
+  paths.forEach((name, i) => {
+    writeFileSync(join(wt.path, name), content(i, 2));
+    writeFileSync(join(repo, name), content(i, 3));
+  });
+  git(repo, 'commit', '-qam', 'change all on main');
+  const id = tracker.start({ ...baseRunInput, worktree: wt });
+  tracker.finish(id, { phase: 'completed' });
+
+  const { channel } = await import('node:diagnostics_channel');
+  const started = channel('tracing:child_process.spawn:start');
+  const calls: string[][] = [];
+  const record = (event: unknown) => {
+    const argv = (event as { process: { spawnargs: string[] } }).process.spawnargs;
+    if (argv[0] === 'git') calls.push(argv);
+  };
+  started.subscribe(record);
+  t.after(() => { started.unsubscribe(record); });
+  const first = tools.inspectWorktrees();
+  assert.equal(first, tools.inspectWorktrees());
+  const snapshot = await first;
+  assert.equal(snapshot.items[0]?.classification, 'diverged');
+  assert.equal(snapshot.items[0]?.changedFilesCount, paths.length);
+  assert.equal(tracker.get(id)?.worktree?.reconcileState, 'diverged');
+  assert.equal(calls.filter(args => args.includes('--numstat')).length, 1);
+  const blobs = calls.filter(args => args.includes('cat-file'));
+  assert.ok(blobs.length > 0 && blobs.length <= 4 && blobs.every(args => args.includes('--batch')));
+
+  // The root directory mtime need not change when a nested file is edited.
+  writeFileSync(join(repo, '空 格'), content(4, 1));
+  calls.length = 0;
+  const result = await tools.reconcileWorktrees({ autoClean: false });
+  assert.ok(result.ok);
+  assert.equal(result.snapshot.items[0]?.classification, 'pending_changes');
+  assert.equal(result.reconciled, 1);
+  assert.equal(calls.filter(args => args.includes('--numstat')).length, 1);
+  assert.equal(tracker.get(id)?.worktree?.reconcileState, 'pending_changes');
+});
+
+test('preview is never reused as permission to clean a changed orphan', async t => {
+  const { stateDir, baseDir } = makeFixture(t);
+  const tools = makeTools(stateDir);
+  const path = join(baseDir, 'empty-orphan');
+  mkdirSync(path);
+  assert.equal((await tools.inspectWorktrees()).safeCleanCount, 1);
+  writeFileSync(join(path, 'uncommitted'), 'keep me');
+  const result = await tools.cleanupWorktreesAction({ mode: 'safe' });
+  assert.ok(result.ok);
+  assert.equal(result.cleaned.length, 0);
+  assert.equal(result.snapshot.items[0]?.classification, 'orphan_dirty');
+  assert.equal(readFileSync(join(path, 'uncommitted'), 'utf8'), 'keep me');
+});

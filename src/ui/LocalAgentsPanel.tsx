@@ -1,3 +1,4 @@
+import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
 import { isOpenCodeCode, openCodeMessage } from '../core/opencode.ts';
 import { nativeLoginModel } from '../core/opencode-login.ts';
 import * as React from 'react';
@@ -1088,6 +1089,12 @@ export function LocalAgentsPanel({
             }} />
         </label>
 
+        <label className="dtr-field">
+          {t('sessionPrefix')}
+          <input type="text" maxLength={32} disabled={disabled}
+            value={localCfg.codexTitlePrefix ?? DEFAULT_TITLE_PREFIX}
+            onChange={event => update({ codexTitlePrefix: event.currentTarget.value })}/>
+        </label>
         <label className="dtr-field">
           {t('wtDays')}
           <input type="number" min={MIN_WORKTREE_AUTO_CLEAN_DAYS} max={MAX_WORKTREE_AUTO_CLEAN_DAYS} step={1}

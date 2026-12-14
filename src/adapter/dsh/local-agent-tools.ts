@@ -13,6 +13,8 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { manageSession } from './agent-sessions.ts';
+import { nativeTitle } from '../../core/agent-sessions.ts';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { defineTool, type ToolCallView, type ToolResult, type ToolResultView } from '@deepseek-ai/dsh-tools';
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
@@ -881,7 +883,10 @@ export class LocalAgentTools {
           return submit(body);
         });
       }
-      const execute = (cwd: string) => this.runner({ ...request, cwd, ...(ownerSessionId && { runId, ownerSessionId, checkOpenCodeTurn }),
+      const snapshot = this.tracker.get(runId, false);
+      const sessionTitle = request.agent === 'codex' && snapshot
+        ? nativeTitle(snapshot.sessionTitle || snapshot.description, this.access.config().localAgents?.codexTitlePrefix) : '';
+      const execute = (cwd: string) => this.runner({ ...request, cwd, ...(sessionTitle && { sessionTitle }), ...(ownerSessionId && { runId, ownerSessionId, checkOpenCodeTurn }),
         ...(native && { openCodeNative: native }), approvalPolicy, inWorktree: worktree?.status === 'active',
         ...(timer ? { onAgyPhase: phase => {
           if (phase === 'execution') onSubmission?.();
@@ -1489,6 +1494,7 @@ export class LocalAgentTools {
     const start = async () => {
       const run = this.tracker.get(runId, false);
       if (!run) return { ok: false as const, status: 404, error: 'Run not found' };
+      if (run.sessionArchived) return { ok: false as const, status: 409, error: 'Restore this session before continuing.' };
       if (isLocalAgentRunLive(run.phase)) return { ok: false as const, status: 409, error: 'Run is currently active' };
       let recreated: LocalAgentWorktreeInfo | undefined;
       let opened: Awaited<ReturnType<LocalAgentTools['openTurnBridge']>> | undefined;
@@ -2282,7 +2288,7 @@ export class LocalAgentTools {
     const prompt = args.prompt || (inline ? 'Inspect the attached images.' : '');
     const images = validateLocalAgentImages(args.images ?? []);
     const imageGrant = inline ? workbenchImageGrant(args.model!, images) : undefined;
-    const description = args.description ?? (prompt.trim().slice(0, 200) || 'Image');
+    const description = args.description?.trim() || (prompt.trim().split(/\r?\n/, 1)[0]?.slice(0, 80) || 'Image');
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
     const baseCwd = resolve(resolveWorkingDirectory(this.ctx, caller), args.cwd?.trim() || '.');
@@ -2573,6 +2579,11 @@ export class LocalAgentTools {
 
   routeActions(): LocalAgentRouteActions {
     return {
+      sessions: async (input, signal) => {
+        if (input.action === 'list') return { sessions: this.tracker.sessions() };
+        return this.withWorktreeWrite(input.runId, () => manageSession(input, this.tracker, this.adapterRegistry,
+          effectiveLocalAgentsConfig(this.access.config().localAgents), AbortSignal.any([signal, this.lifetime.signal])));
+      },
       allowFollowUp: (runId, request, path) => {
         const run = this.tracker.get(runId, false);
         // A queued follow-up can arrive before the first prompt has supplied
@@ -2625,7 +2636,7 @@ export class LocalAgentTools {
               return { ok: false as const, status: 500, error: err instanceof Error ? err.message : String(err) };
             }
           }
-          this.tracker.delete(runId);
+          if (!this.tracker.delete(runId)) return { ok: false as const, status: 409, error: 'Run is in use' };
           if (current.agent === 'opencode') this.adapterRegistry.get('opencode').nativeLogin?.forget(runId);
           return { ok: true as const, runId };
         });
@@ -2918,23 +2929,46 @@ export class LocalAgentTools {
     }
   }
 
-  async inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
-    const autoCleanDays = this.readAutoCleanDays();
-    const baseDir = this.worktreeBaseDir ?? '';
+  private storageInspection: Promise<WorktreeStorageSnapshot> | undefined;
+
+  inspectWorktrees(): Promise<WorktreeStorageSnapshot> {
+    // Rapid tab switches and concurrent readers can share an outstanding GET.
+    // Explicit refresh and all destructive paths always start their own scan.
+    return this.storageInspection ??= this.scanAndReconcile(false)
+      .then(result => result.snapshot)
+      .finally(() => { this.storageInspection = undefined; });
+  }
+
+  private async scanAndReconcile(explicit: boolean) {
+    const updates = new Map<string, LocalAgentWorktreeInfo['status']>();
+    let reconciled = 0;
     const snapshot = await scanWorktreeStorage({
-      baseDir,
+      baseDir: this.worktreeBaseDir ?? '',
       runs: this.tracker.list(),
-      autoCleanDays,
+      autoCleanDays: this.readAutoCleanDays(),
+      inspectRun: async run => {
+        const wt = run.worktree;
+        if (!wt || wt.status !== 'active' || wt.openCodeEdit ||
+            (!explicit && wt.agentMerge?.turn === (run.turns ?? 1))) return;
+        // Reconcile under the same repository lock used for resume and merge.
+        // Recheck ownership after waiting, before using the result for this row.
+        return this.withWorktreeWrite(run.runId, async () => {
+          const current = this.tracker.get(run.runId, false);
+          if (current?.worktree?.path !== wt.path || current.turns !== run.turns ||
+              current.worktree.directoryIdentity !== wt.directoryIdentity) return;
+          const result = await this.reconcileSingleRunLocked(run.runId, { autoClean: false });
+          if (!result.ok || !result.outcome) return;
+          if (result.run?.worktree) updates.set(run.runId, result.run.worktree.status);
+          reconciled++;
+          return result.outcome;
+        });
+      },
     });
     for (const item of snapshot.items) {
-      if (!item.runId) continue;
-      const run = this.tracker.get(item.runId, false);
-      if (!run?.worktree || run.worktree.status !== 'active' || isLocalAgentRunLive(run.phase)) continue;
-      if (run.worktree.agentMerge?.turn === (run.turns ?? 1)) continue;
-      const res = await this.reconcileSingleRun(run.runId, { autoClean: false });
-      if (res.ok && res.run?.worktree) item.worktreeStatus = res.run.worktree.status;
+      const status = item.runId && updates.get(item.runId);
+      if (status) item.worktreeStatus = status;
     }
-    return snapshot;
+    return { snapshot, reconciled };
   }
 
   async reviewStorageForCleanup(signal: AbortSignal, language: 'en' | 'zh' = 'en'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }> {
@@ -3002,6 +3036,9 @@ export class LocalAgentTools {
     | { ok: false; status: number; error: string }
   > {
     const autoClean = options?.autoClean === true;
+    if (!autoClean && !options?.runId && !scheduled) {
+      return { ok: true, cleaned: [], ...await this.scanAndReconcile(true) };
+    }
     const cleaned: string[] = [];
     let reconciled = 0;
 

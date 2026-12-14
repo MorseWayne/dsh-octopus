@@ -22,6 +22,7 @@ const baseRoutes = [
 ];
 const fullRoutes = [
   ...baseRoutes,
+  ['sessions', 'POST', 'buffered', 'required'],
   ['runs/start', 'POST', 'streaming', 'required'],
   ['routing/preview', 'POST', 'streaming', 'required'],
   ['runs/resume', 'POST', 'streaming', 'required'],

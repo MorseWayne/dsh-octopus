@@ -510,3 +510,14 @@ test('Codex probe keeps slow (>900ms) signed-out, error, and cancelled probes un
   assert.equal(aborted.signedIn, undefined);
   assert.match(aborted.error ?? '', /cancelled/i);
 });
+
+test('Codex only titles new threads, including a missing-thread restart, without requiring name support', async t => {
+  for (const mode of ['normal', 'missing', 'archived']) {
+    const f = await fixture(t, mode);
+    const result = await f.run({ sessionTitle: '🐙 修复登录', ...(mode === 'normal' ? {} :
+      { resumeThreadId: 'old', fallbackHistoryPrompt: 'history' }) });
+    assert.ok(result.response);
+    const titles = (await f.frames()).filter(row => row.method === 'thread/name/set');
+    assert.deepEqual(titles.map(row => row.params), mode === 'archived' ? [] : [{ threadId: 'thread', name: '🐙 修复登录' }]);
+  }
+});

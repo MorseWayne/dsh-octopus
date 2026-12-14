@@ -1,4 +1,4 @@
-export type OctopusTab = 'tasks' | 'worktrees' | 'basics' | 'agents' | 'routing';
+export type OctopusTab = 'tasks' | 'sessions' | 'worktrees' | 'basics' | 'agents' | 'routing';
 export type OctopusFocusTarget = 'shared-tools';
 export interface OctopusFocusRequest {
   target: OctopusFocusTarget;

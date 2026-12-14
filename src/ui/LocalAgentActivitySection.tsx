@@ -165,7 +165,7 @@ function activityItem(run: LocalAgentRunSnapshot, unread: boolean, t: Translate)
   const status = live ? 'running' : run.phase === 'killed' ? 'canceled' : run.phase === 'failed' ? 'failed' : 'done';
   const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
   const model = run.model ? run.model + (run.effort ? ' (' + run.effort + ')' : '') : '';
-  const text = run.description || runId;
+  const text = run.sessionTitle || run.description || runId;
   return {
     id: runId + ':' + turn,
     text: unread ? t('localAgentsUnreadBadge') + ' · ' + text : text,
@@ -301,7 +301,8 @@ function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalA
 }
 
 export function LocalAgentRunsCard({ t }: { t: Translate }) {
-  const { runs, loading, refresh, cancelRun } = useLocalAgentRuns(undefined);
+  const { runs: recent, loading, refresh, cancelRun } = useLocalAgentRuns(undefined);
+  const runs = recent.filter(run => !run.sessionArchived);
   const { unreadIds, soundEnabled, setSoundEnabled, markRead } = useLocalAgentUnread();
   const [now, setNow] = React.useState(() => Date.now());
   const hasLive = runs.some(r => isLocalAgentRunLive(r.phase));
@@ -363,7 +364,7 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="dtr-la-label" style={unreadIds.has(run.runId) ? { fontWeight: 600 } : undefined}>
-                    {run.description}
+                    {run.sessionTitle || run.description}
                   </div>
                   {sub && <div className="dtr-la-settings-sub">{sub}</div>}
                 </div>

@@ -502,6 +502,8 @@ export interface LocalAgentRunSnapshot {
   background: boolean;
   category: string;
   description: string;
+  sessionTitle?: string;
+  sessionArchived?: boolean;
   prompt?: string;
   agent?: LocalAgentId;
   agentLabel?: string;

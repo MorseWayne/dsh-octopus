@@ -841,7 +841,7 @@ export function LocalAgentSessionTabTitle({ t, useTabInfo }: LocalAgentSidebarTa
   const { tab } = useTabInfo();
   const runId = parseLocalAgentRunAddress(tab.contentId);
   const { run } = useLocalAgentRunDetail(runId);
-  const label = run?.description
+  const label = run?.sessionTitle || run?.description
     || (run?.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   return (
     <span className="dtr-sv-tabtitle">
@@ -2376,7 +2376,7 @@ export function LocalAgentSessionInner({
       <div className="dtr-sv-header">
         <div className="dtr-sv-top">
           <StateDot state={runDotState(run.phase, run.receipt)} />
-          <span className="dtr-sv-title" title={run.description}>{run.description}</span>
+          <span className="dtr-sv-title" title={run.description}>{run.sessionTitle || run.description}</span>
           <div className="dtr-sv-actions">
             {!live && !reviewOnlyWorktree && readyHandoffAgents.length > 0 && (
               <button

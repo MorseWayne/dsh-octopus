@@ -1,3 +1,4 @@
+import { sessionSummary, type SessionSummary } from '../../core/agent-sessions.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,7 +18,7 @@ interface LegacyIndex {
 
 interface Manifest {
   version: 3;
-  runs: { runId: string; file: string }[];
+  runs: { runId: string; file: string; savedSession?: SessionSummary }[];
 }
 
 // Only the writer chooses filenames. Imported run IDs are opaque map keys.
@@ -50,6 +51,9 @@ export function readStoredRunSnapshot(path: string, runId: string): LocalAgentRu
 export class LocalAgentRunStore {
   private readonly path: string;
   private readonly dir: string;
+  // Cold sessions keep their existing private shards. The manifest is the
+  // atomic commit point for both eviction and loading a session on demand.
+  readonly saved = new Map<string, SessionSummary>();
   private files = new Map<string, string>();
 
   constructor(path: string) {
@@ -81,12 +85,16 @@ export class LocalAgentRunStore {
     this.checkDirectory();
     const runs: StoredRun[] = [];
     const referenced = new Set<string>();
-    for (const { runId, file } of index.runs) {
+    for (const { runId, file, savedSession } of index.runs) {
       if (typeof runId !== 'string' || !runId || typeof file !== 'string' || !shardName.test(file) ||
           this.files.has(runId) || referenced.has(file))
         throw new Error('Invalid run manifest entry');
       referenced.add(file);
       this.files.set(runId, file);
+      if (savedSession && savedSession.runId === runId && typeof savedSession.title === 'string') {
+        this.saved.set(runId, savedSession);
+        continue;
+      }
       try {
         const path = join(this.dir, file);
         if (!lstatSync(path).isFile()) throw new Error('Invalid run detail file');
@@ -109,20 +117,36 @@ export class LocalAgentRunStore {
     return { version: 3, runs };
   }
 
-  commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined): void {
+  readSession(runId: string): StoredRun | undefined {
+    if (!this.saved.has(runId)) return;
+    this.checkDirectory();
+    const path = join(this.dir, this.files.get(runId)!);
+    if (!lstatSync(path).isFile()) throw new Error('Invalid run detail file');
+    const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
+    if (run?.snapshot?.runId !== runId) throw new Error('Invalid saved session');
+    return run;
+  }
+
+  commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined, saveSession = false): void {
     this.checkDirectory();
     const next = new Map(this.files);
+    const saved = new Map(this.saved);
     const staged: string[] = [];
     try {
       for (const id of dirty) {
         const run = getRun(id);
+        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot));
+        else saved.delete(id);
         if (!run) { next.delete(id); continue; }
         const file = randomUUID() + '.json';
         writePrivateJson(join(this.dir, file), run);
         staged.push(file);
         next.set(id, file);
       }
-      const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => ({ runId, file })) };
+      const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => {
+        const savedSession = saved.get(runId);
+        return { runId, file, ...(savedSession && { savedSession }) };
+      }) };
       writePrivateJson(this.path, manifest);
     } catch (err) {
       for (const name of staged) this.remove(name);
@@ -133,6 +157,11 @@ export class LocalAgentRunStore {
       if (previous) this.remove(previous);
     }
     this.files = next;
+    for (const id of dirty) {
+      const row = saved.get(id);
+      if (row) this.saved.set(id, row);
+      else this.saved.delete(id);
+    }
   }
 
   private remove(name: string): void {

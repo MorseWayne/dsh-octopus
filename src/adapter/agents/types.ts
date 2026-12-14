@@ -2,7 +2,17 @@ import type { AgentCapabilityManifest, LocalAgentEntryConfig, LocalAgentStatus }
 import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../dsh/local-agent-executor.ts';
 
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
+export interface NativeSessionRequest {
+  command: string;
+  signal: AbortSignal;
+  threadId: string;
+  accountId?: string;
+  action: 'sync' | 'rename' | 'archive' | 'restore';
+  name: string;
+}
+
 export interface AgentAdapter {
+  manageSession?(request: NativeSessionRequest): Promise<{ name?: string }>;
   /** Only project the current native catalog for an owner. Keep it out of the shared CLI cache. */
   readonly nativeLogin?: Pick<import('../engines/opencode/native-login.ts').NativeLogin, 'load' | 'project' | 'forget'>;
   /** CLI-backed adapters require a probed executable. In-process adapters can run without one. */

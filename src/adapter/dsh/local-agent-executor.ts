@@ -49,6 +49,7 @@ export type { LocalAgentContinuationMode } from '../../core/agent-adapter.ts';
 export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: string) => Promise<T>) => Promise<T>;
 
 export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, LoginIntent {
+  sessionTitle?: string;
   runId?: string;
   ownerSessionId?: string;
   /** Last synchronous ownership check before writing an OpenCode prompt. */

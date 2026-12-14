@@ -439,7 +439,21 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
         },
       });
     }
+    // Name only newly created threads. Some older servers ignore unknown
+    // methods entirely, so a cosmetic operation must never hold up the turn.
+    let naming: Promise<void> | undefined;
+    if (continuationMode !== 'resumed' && req.sessionTitle && !string(fields(opened.thread).name).trim()) {
+      naming = rpc.call('thread/name/set', { threadId, name: req.sessionTitle }).then(() => {}, () => {
+        status('codex-name', 'Codex title was not synced. Retry from Sessions.', 'warning');
+      });
+    }
     await completed.promise;
+    if (naming) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([naming, new Promise<void>(resolve => { timer = setTimeout(resolve, 500); })]);
+      } finally { clearTimeout(timer); }
+    }
     const response = transcript.response();
     if (!response) throw new Error('Codex completed without a text response');
     return { response, threadId, fastApplied, continuationMode, durationMs: Date.now() - startedAt, ...(usage ? { usage } : {}) };

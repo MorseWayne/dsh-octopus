@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_WORKTREE_AUTO_CLEAN_DAYS } from '../src/core/local-agents.ts';
 import type { WorktreeStorageItem, WorktreeStorageSnapshot } from '../src/core/local-agent-runs.ts';
-import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees, reviewWorktreeCleanup } from '../src/ui/local-agent-runs-client.ts';
+import { cleanupWorktrees, createWorktreeStorageView, fetchWorktreeStorage, reconcileWorktrees, reviewWorktreeCleanup } from '../src/ui/local-agent-runs-client.ts';
 import { routingConfigToDraft, routingDraftIssue, routingDraftToConfig } from '../src/ui/routing-editor.ts';
 import {
   formatStorageBytes, groupWorktreeStorageItems, matchesStorageFilter, needsDeleteConfirmation,
@@ -109,4 +109,36 @@ test('storage filters and deletion confirmation follow classification and safety
     ['sess-b', 'demo-repo · sess-b', 'session'],
     ['__orphan__', '孤儿目录 / 未关联会话', 'orphan'],
   ]);
+});
+
+test('workbench reuses an in-flight scan and the latest display, but refreshes after tab switches', async t => {
+  const root = globalThis as unknown as { window?: unknown; fetch: typeof fetch };
+  const original = root.window;
+  t.after(() => { if (original === undefined) delete root.window; else root.window = original; });
+  root.window = { location: new URL('https://example.test/dsh/') };
+  const requests: string[] = [];
+  const fetch = t.mock.method(root, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push(init.method ?? '');
+    return Response.json(init.method === 'POST'
+      ? { ok: true, reconciled: 1, cleaned: [], snapshot: { ...snapshot, scannedAt: 2 } } : snapshot);
+  });
+  const view = createWorktreeStorageView();
+  assert.equal(view.cached(), undefined);
+  const first = view.load();
+  assert.equal(view.load(), first);
+  await first;
+  assert.deepEqual(view.cached(), snapshot);
+  assert.equal(createWorktreeStorageView().cached(), undefined);
+  const refresh = view.reconcile();
+  const reopened = view.load();
+  assert.equal(view.cached()?.scannedAt, 1);
+  await Promise.all([refresh, reopened]);
+  assert.equal(view.cached()?.scannedAt, 2);
+  assert.deepEqual(requests, ['GET', 'POST']);
+  fetch.mock.mockImplementationOnce(async () => Response.json({ error: 'offline' }, { status: 500 }));
+  assert.deepEqual(await view.load(), { ok: false, error: 'offline' });
+  assert.equal(view.cached()?.scannedAt, 2);
+  await view.load();
+  assert.equal(view.cached()?.scannedAt, 1);
+  assert.equal(fetch.mock.callCount(), 4);
 });
