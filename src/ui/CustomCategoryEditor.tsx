@@ -2,40 +2,28 @@ import * as React from 'react';
 import {
   CUSTOM_CATEGORY_TEMPLATES, MAX_CUSTOM_CATEGORIES, generateCustomCategoryId,
 } from '../core/categories.ts';
-import type { CatalogIndex } from './catalog-index.ts';
-import type { ModelChoice } from './ModelPicker.tsx';
-import { RouteRow, type RegisterField } from './RouteRow.tsx';
 import type {
   CustomCategoryDraft, CustomCategorySeed, RoutingSection, RoutingValidationIssue,
 } from './routing-editor.ts';
 import type { Translate } from './settings-copy.ts';
 
 interface Props {
-  hideTargets?: boolean;
-  smartActive?: boolean;
   t: Translate;
   locale: 'en' | 'zh';
   custom: readonly CustomCategoryDraft[];
   instance: string;
-  catalog: CatalogIndex;
-  catalogReady: boolean;
-  catalogStatus: string | undefined;
-  defaultSummary: string | undefined;
   disabled: boolean;
   issue: RoutingValidationIssue | undefined;
-  registerField: RegisterField;
   onAdd(seed?: CustomCategorySeed): string | undefined;
   onUpdate(id: string, patch: Partial<Pick<CustomCategoryDraft, 'id' | 'name' | 'purpose' | 'avoid' | 'enabled' | 'proactive'>>): void;
   onRemove(id: string): void;
-  onModel(section: RoutingSection, choice: ModelChoice): void;
-  onEffort(section: RoutingSection, provider: string, model: string, effort: string): void;
 }
 
 const META_FIELDS = new Set(['id', 'name', 'purpose', 'avoid']);
 
 export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
-  t, locale, custom, instance, catalog, catalogReady, catalogStatus, hideTargets=false, smartActive=false,
-  defaultSummary, disabled, issue, registerField, onAdd, onUpdate, onRemove, onModel, onEffort,
+  t, locale, custom, instance,
+  disabled, issue, onAdd, onUpdate, onRemove,
 }: Props) {
   const [editing, setEditing] = React.useState<ReadonlySet<string>>(() => new Set());
   const [manualIds, setManualIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -120,29 +108,32 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
     {custom.map(entry => {
       const hasMetaIssue = issue?.section === entry.id && META_FIELDS.has(issue.field);
       const isOpen = editing.has(entry.id) || hasMetaIssue;
-      const followsDefault = entry.binding.mode === 'default';
-      const explicit = entry.binding.mode === 'explicit' ? entry.binding : undefined;
       const confirming = confirmDeleteId === entry.id;
       const baseId = `dtr-${instance}-${entry.id}`;
 
-      return <RouteRow
-        key={entry.id} hideTargets={hideTargets} smartActive={smartActive}
-        t={t} section={entry.id} name={entry.name || entry.id} purpose={entry.purpose}
-        instance={instance} catalog={catalog} catalogReady={catalogReady} catalogStatus={catalogStatus}
-        provider={explicit?.provider} model={explicit?.model} effort={explicit?.reasoningEffort}
-        followsDefault={followsDefault} defaultSummary={defaultSummary}
-        enabled={entry.enabled} proactive={entry.proactive} disabled={disabled}
-        issueField={issue?.section === entry.id ? issue.field : undefined}
-        registerField={registerField} onToggleEnabled={handleToggle} onModel={onModel} onEffort={onEffort}
-        extraActions={<>
+      return <div key={entry.id} className={`dtr-card dtr-route${entry.enabled ? '' : ' dtr-route-disabled'}`}
+        role="group" aria-labelledby={`${baseId}-title`}>
+        <div className="dtr-stack">
+          <div className="dtr-inline dtr-route-title">
+            <button type="button" role="switch" aria-checked={entry.enabled}
+              aria-label={t(entry.enabled ? 'disableCategory' : 'enableCategory', { name: entry.name || entry.id })}
+              className="dtr-switch dtr-switch-sm" disabled={disabled}
+              onClick={() => handleToggle(entry.id, !entry.enabled)} />
+            <h4 id={`${baseId}-title`}>{entry.name || entry.id}</h4>
+            <code className="dtr-route-id">{entry.id}</code>
+            {!entry.enabled && <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>}
+            {entry.enabled && entry.proactive && <span className="dtr-pill dtr-pill-accent">{t('proactive')}</span>}
+          </div>
+          {entry.purpose && <p className="dtr-route-purpose">{entry.purpose}</p>}
+        </div>
+        <div className="dtr-controls">
           <button type="button" disabled={disabled} aria-expanded={isOpen} onClick={() => toggleEditor(entry.id)}>
             {t(isOpen ? 'customDone' : 'customEdit')}
           </button>
           <button type="button" className="dtr-danger-button" disabled={disabled} onClick={() => setConfirmDeleteId(entry.id)}>
             {t('customDelete')}
           </button>
-        </>}
-      >
+        </div>
         {confirming && <div className="dtr-custom-confirm" role="alert">
           <span>{t('customDeleteHint')}</span>
           <div className="dtr-inline">
@@ -159,7 +150,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
             <label className="dtr-field">
               <span>{t('customName')}</span>
               <input
-                ref={node => registerField(entry.id, 'name', node)}
                 id={`${baseId}-name`} type="text" maxLength={40} disabled={disabled}
                 placeholder={t('customNamePlaceholder')} value={entry.name}
                 aria-invalid={(issue?.section === entry.id && issue.field === 'name') || undefined}
@@ -180,7 +170,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
             <label className="dtr-field">
               <span>{t('customId')}{entry.persisted ? ` · ${t('customIdLocked')}` : ''}</span>
               <input
-                ref={node => registerField(entry.id, 'id', node)}
                 id={`${baseId}-id`} type="text" maxLength={40} disabled={disabled || entry.persisted}
                 value={entry.id}
                 aria-invalid={(issue?.section === entry.id && issue.field === 'id') || undefined}
@@ -199,7 +188,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
           <label className="dtr-field">
             <span>{t('customPurpose')}</span>
             <input
-              ref={node => registerField(entry.id, 'purpose', node)}
               id={`${baseId}-purpose`} type="text" maxLength={120} disabled={disabled}
               placeholder={t('customPurposePlaceholder')} value={entry.purpose}
               aria-invalid={(issue?.section === entry.id && issue.field === 'purpose') || undefined}
@@ -211,7 +199,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
           <label className="dtr-field">
             <span>{t('customAvoid')}</span>
             <input
-              ref={node => registerField(entry.id, 'avoid', node)}
               id={`${baseId}-avoid`} type="text" maxLength={80} disabled={disabled}
               placeholder={t('customAvoidPlaceholder')} value={entry.avoid}
               aria-invalid={(issue?.section === entry.id && issue.field === 'avoid') || undefined}
@@ -233,7 +220,7 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
             />
           </div>
         </div>}
-      </RouteRow>;
+      </div>;
     })}
   </section>;
 });

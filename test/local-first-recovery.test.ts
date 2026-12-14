@@ -115,13 +115,13 @@ test('actual registered local-first delegate recovers without opening settings a
     try {
       const root = await h.lead('recovery');
       const {sections} = await h.ctx.systemPrompt.assemble({scope:root,agent:root});
-      assert.match(sections.find(s=>s.name==='octopus:local-agents')?.text ?? '', /local-first/);
-      assert.match(sections.find(s=>s.name==='octopus:policy')?.text ?? '', /by default via `smart_subagent`/);
+      assert.match(sections.find(s=>s.name==='octopus:local-agents')?.text ?? '', /local_agent_delegate/);
+      assert.ok(!sections.some(s => s.name === 'octopus:policy'));
       assert.equal(probes,2);
       const delegate = (extra = {}) => h.tool(root,'local_agent_delegate',{category:'scout',description:'local test',prompt:'inspect',run_in_background:false,...extra});
-      await assert.rejects(delegate(),/readiness unconfirmed.*Do not switch/); assert.equal(runs,0);
-      outcome = 'missing'; await assert.rejects(delegate(),/No CLI task started.*missing-executable.*Report the reason/);
-      await assert.rejects(delegate({agent:'agy'}),/missing-executable.*Do not switch/);
+      await assert.rejects(delegate(),/readiness unconfirmed.*Report the blocker/); assert.equal(runs,0);
+      outcome = 'missing'; await assert.rejects(delegate(),/No CLI task started.*missing-executable.*Report the blocker/);
+      await assert.rejects(delegate({agent:'agy'}),/missing-executable.*Report the blocker/);
       outcome = 'ready'; await delegate(); assert.equal(runs,1);
       const before = probes;
       fail = true; await assert.rejects(delegate(),/ACP ended without a text response/);

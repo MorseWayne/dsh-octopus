@@ -37,7 +37,7 @@ const model = 'opencode/big-pickle';
 const prompt = { agent: 'opencode', category: 'deep', description: 'Inspect', prompt: 'Investigate the index.',
   sharedContext: true, run_in_background: false };
 const workspace = ['workspace_list', 'workspace_search', 'workspace_excerpt'];
-const all = [...workspace, 'skill_list', 'skill', 'team_task_list', 'team_task_get', 'mnemon_document_search', 'mnemon_recall'];
+const all = [...workspace, 'skill_list', 'skill', 'mnemon_document_search', 'mnemon_recall'];
 const privatePattern = /CANARY-|PRIVATE-|\.env|\/hidden-root/;
 type Row = Record<string, any>;
 
@@ -47,9 +47,9 @@ async function fixture(t: TestContext, catalog = false) {
   let router: InstanceType<typeof TeamRouter> | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });
   const source = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.3.0-rc.1'; } catch { return false; }
   });
-  if (!source) { t.skip('Requires DSH_INSTALL_DIR with native alpha.4 plugins'); return; }
+  if (!source) { t.skip('Requires DSH_INSTALL_DIR with native RC.1 plugins'); return; }
   const dynamicModel = 'opencode/new-3.5';
   const noToolsModel = 'opencode/deepseek-v4.1-flash-free';
   const zenModel = 'opencode/zen-only';
@@ -62,7 +62,6 @@ async function fixture(t: TestContext, catalog = false) {
   host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-skill').default));
   host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-tool-skill'), { excludedSkills: ['excluded'] }));
   host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-user-approval').default));
-  host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-tool-agent-team')));
   const routing = createDefaultRoutingConfig();
   const cfg = routing.localAgents = createDefaultLocalAgentsConfig();
   cfg.agents.opencode = { enabled: true, command: process.execPath };
@@ -226,7 +225,6 @@ async function fixture(t: TestContext, catalog = false) {
   t.mock.method(registry.get('opencode'), 'executeTurn', adapter.executeTurn);
   await router.start();
   const owner = await host.lead();
-  await ctx.agentTeams.createTask(owner, { subject: 'Index review', description: 'CANARY-TEAM' }, host.signals.signal);
   const mnemon = registerProjectSources(ctx, owner);
   const skill = { name: 'review-index', source: 'runtime', description: 'Index guidance', content: 'CANARY-SKILL',
     resourceBase: { kind: 'directory', path: '/hidden-root' }, path: '/hidden-root/SKILL.md' };
@@ -260,7 +258,6 @@ async function fixture(t: TestContext, catalog = false) {
     for (const file of await readdir(directory, { recursive: true })) {
       if (/\.(?:json|jsonl|log)$/.test(file)) {
         const data = await readFile(join(directory, file), 'utf8');
-        // The native Team fixture itself is persisted by DSH.
         assert.doesNotMatch(data.replaceAll('CANARY-TEAM', ''), privatePattern);
       }
     }
@@ -271,7 +268,7 @@ async function fixture(t: TestContext, catalog = false) {
     lists, net, replies, checkStorage, dynamicModel, noToolsModel, zenModel, zenAccountId, configSteps, accountRunCalls };
 }
 
-test('registered sharedContext drives six sources on demand, one native thread, no implicit grant or replay', async t => {
+test('registered sharedContext drives workspace, skills and memory on demand, one native thread, no implicit grant or replay', async t => {
   const f = await fixture(t);
   if (!f) return;
   const { hooks, call, lists, requests, prompts, dispatch } = f;
@@ -298,16 +295,13 @@ test('registered sharedContext drives six sources on demand, one native thread, 
     const skills = JSON.parse(await call('skill_list')).items;
     assert.deepEqual(skills.map((s: Row) => s.name).sort(), ['review-index', 'unsafe']);
     assert.equal(await call('skill', { name: skills.find((s: Row) => s.description.includes('Index'))?.name }), 'CANARY-SKILL');
-    const tasks = JSON.parse(await call('team_task_list')).tasks;
-    assert.equal(tasks[0].description, undefined);
-    assert.equal(JSON.parse(await call('team_task_get', { task_id: tasks[0].id })).description, 'CANARY-TEAM');
     for (const name of ['mnemon_document_search', 'mnemon_recall'])
       assert.equal(await call(name, { query: 'index' }), 'CANARY-' + name);
   };
   const first = await dispatch({ run_in_background: undefined }, undefined, 'original');
   assert.equal(first.response, 'Reviewed.');
   assert.deepEqual(first.evidence.openCodeGrant.contextTools, all);
-  assert.deepEqual(native, ['skill', 'team_task_list', 'team_task_get', 'mnemon_document_search', 'mnemon_recall']);
+  assert.deepEqual(native, ['skill', 'mnemon_document_search', 'mnemon_recall']);
   assert.deepEqual(f.mnemon.calls, ['mnemon_document_search/index', 'mnemon_recall/index']);
   assert.equal(requests.length, 1);
   for (const token of [model, 'keyless OpenCode Zen', 'history', '无法撤回', ...all]) assert.ok(requests[0]!.toLowerCase().includes(token.toLowerCase()));
@@ -320,7 +314,9 @@ test('registered sharedContext drives six sources on demand, one native thread, 
   assert.deepEqual(lists.at(-1), []);
   assert.equal(requests.length, 1);
   hooks.query = async () => { assert.equal(JSON.parse(await call('workspace_list')).items.length, 2); };
-  await dispatch({ ...resume, constraints: { requiresMcpBridge: true } });
+  await assert.rejects(dispatch({ ...resume, constraints: { requiresMcpBridge: true } }),/opencode_denied/);
+  assert.equal(requests.length,1);
+  await dispatch({ ...resume });
   assert.deepEqual(f.sessions, ['session/new', 'session/load', 'session/load']);
   assert.equal(requests.length, 2);
   await f.checkStorage();
@@ -360,21 +356,21 @@ test('one-time export consent fails closed before submission, including disabled
   await f.checkStorage();
 });
 
-test('configuration, native visibility and the captured step are ceilings. Team requirements stay independent', async t => {
+test('configuration, native visibility and the captured step are ceilings. removed board queries stay unavailable', async t => {
   const f = await fixture(t);
   if (!f) return;
   const { ctx, owner, dispatch, update, lists } = f;
   update({ allowWhitelistInReadOnly: false, mnemonReadOnly: false, skills: false });
   await dispatch();
   assert.deepEqual(lists.at(-1), workspace);
-  await assert.rejects(dispatch({ constraints: { requiresMcpBridge: true } }), /no selected read-only/);
+  await assert.rejects(dispatch({ constraints: { requiresMcpBridge: true } }), /opencode_denied/);
   update({ skills: true, mnemonReadOnly: true, allowWhitelistInReadOnly: true, allowedTools: ['team_task_list'] });
   const partial = ToolStep.capture({ getAll: () => ctx.tools.getAll(owner).filter(d =>
     ['local_agent_delegate', 'team_task_list', 'mnemon_recall'].includes(d.name)) }, owner);
   await dispatch({}, partial);
-  assert.deepEqual(lists.at(-1), [...workspace, 'team_task_list', 'mnemon_recall']);
+  assert.deepEqual(lists.at(-1), [...workspace, 'mnemon_recall']);
   const previous = ToolStep.capture(ctx.tools, owner);
-  const undo = owner.ctx.tools.restrict({ deny: ['skill', 'mnemon_recall', 'team_task_list'] });
+  const undo = owner.ctx.tools.restrict({ deny: ['skill', 'mnemon_recall'] });
   await dispatch({}, previous);
   assert.deepEqual(lists.at(-1), [...workspace, 'mnemon_document_search']);
   undo();
@@ -382,8 +378,7 @@ test('configuration, native visibility and the captured step are ceilings. Team 
   await dispatch();
   assert.ok(!lists.at(-1)!.includes('skill_list'));
   shadow();
-  await dispatch({ sharedContext: false, constraints: { requiresMcpBridge: true } });
-  assert.deepEqual(lists.at(-1), ['team_task_list']);
+  await assert.rejects(dispatch({ sharedContext: false, constraints: { requiresMcpBridge: true } }), /opencode_denied/);
   assert.equal(f.requests.length, 4);
   await f.checkStorage();
 });
@@ -556,14 +551,14 @@ test('bridge limits simultaneous calls, and a rejected call cannot be followed b
   const release = Promise.withResolvers<void>();
   let count = 0;
   f.ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec.name === 'team_task_list') {
+    if (exec.name === 'mnemon_recall') {
       if (++count === 2) entered.resolve();
       await release.promise;
     }
     return next();
   });
   f.hooks.query = async () => {
-    const pending = [f.invoke('team_task_list'), f.invoke('team_task_list')];
+    const pending = [f.invoke('mnemon_recall', {query:'index'}), f.invoke('mnemon_recall', {query:'index'})];
     await entered.promise;
     try {
       const result = await f.invoke('workspace_list');
@@ -623,12 +618,12 @@ test('the native body rechecks ownership after asynchronous wrappers, even witho
   await f.checkStorage();
 });
 
-test('explicit skillName still has its own consent and can accompany sharedContext and required Team', async t => {
+test('explicit skillName still has its own consent and can accompany sharedContext', async t => {
   const f = await fixture(t);
   if (!f) return;
   f.hooks.namedSkill = true;
-  f.hooks.query = async () => { await f.call('team_task_list'); };
-  const result = await f.dispatch({ skillName: 'review-index', constraints: { requiresMcpBridge: true } });
+  f.hooks.query = async () => { await f.call('workspace_list'); };
+  const result = await f.dispatch({ skillName: 'review-index' });
   assert.equal(result.evidence.openCodeGrant.skillSent, true);
   assert.deepEqual(f.lists, [all]);
   assert.equal(f.requests.length, 2);
@@ -637,7 +632,7 @@ test('explicit skillName still has its own consent and can accompany sharedConte
   await f.checkStorage();
 });
 
-test('dynamic keyless free model uses six sharedContext sources, skillName, Team queries, effort and resume while preserving edit, fork, image and auto-route boundaries', async t => {
+test('dynamic keyless free model uses sharedContext sources, skillName, effort and resume while preserving edit, fork, image and auto-route boundaries', async t => {
   const f = await fixture(t, true);
   if (!f) return;
   const { ctx, owner, dynamicModel, noToolsModel, zenModel, zenAccountId, configSteps, accountRunCalls } = f;
@@ -656,21 +651,16 @@ test('dynamic keyless free model uses six sharedContext sources, skillName, Team
     queries.push(await f.call('workspace_excerpt', { path: 'src/index.ts' }));
     queries.push(await f.call('skill_list'));
     queries.push(await f.call('skill', { name: 'review-index' }));
-    const tasksText = await f.call('team_task_list');
-    queries.push(tasksText);
-    const tasks = JSON.parse(tasksText).tasks;
-    queries.push(await f.call('team_task_get', { task_id: tasks[0].id }));
     queries.push(await f.call('mnemon_document_search', { query: 'index' }));
     queries.push(await f.call('mnemon_recall', { query: 'index' }));
   };
-  const first = await f.dispatch({ model: dynamicModel, effort: 'high', skillName: 'review-index',
-    constraints: { requiresMcpBridge: true } });
+  const first = await f.dispatch({ model: dynamicModel, effort: 'high', skillName: 'review-index' });
   assert.equal(first.response, 'Reviewed.');
   assert.deepEqual(configSteps, [`model:${dynamicModel}`, 'effort:high']);
   assert.equal(summarizeRunTokens(f.router.localAgents.tracker.get(first.runId, false)?.usage), '2.0k tok');
   assert.equal(f.requests.length, 2);
   assert.ok(f.requests.every(r => r.includes(dynamicModel)));
-  assert.equal(queries.length, 9);
+  assert.equal(queries.length, 7);
   assert.equal(f.prompts.pop()!.split('CANARY-SKILL').length, 2);
 
   f.hooks.query = async () => {};

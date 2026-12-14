@@ -490,7 +490,7 @@ test('a changed local directory, remote environment or lost agent closes an alre
   directory.mock.restore();
   assert.equal(binding.current(), false);
   const beforeRemote = capture()!;
-  const environment = t.mock.method(ctx.workingDirectory, 'environment', () => ({ kind: 'remote' }));
+  const environment = t.mock.method(ctx.workingDirectory, 'host', () => ({ kind: 'remote' }));
   assert.equal(beforeRemote.current(), false);
   assert.equal(capture(), undefined);
   environment.mock.restore();

@@ -1,3 +1,4 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
@@ -47,10 +48,10 @@ function makeDummyTool(name: string, description: string, fn?: (args: Record<str
 test('Phase 1: AGY MCP policy defaults mnemon_runtime_memory, timeline_*, and auxiliary subagent/job tools to lazy', () => {
   assert.equal(DEFAULT_MAX_EAGER_SCHEMA_BYTES, 20_000)
   const policy = resolveEffectiveMcpToolPolicy()
-  assert.equal(resolveToolExposure('smart_subagent', policy).mode, 'eager')
+  assert.equal(resolveToolExposure('smart_subagent', policy).mode, 'off')
   assert.equal(resolveToolExposure('local_agent_delegate', policy).mode, 'eager')
   assert.equal(resolveToolExposure('local_agent_result', policy).mode, 'eager')
-  assert.equal(resolveToolExposure('send_message', policy).mode, 'eager')
+  assert.equal(resolveToolExposure('send_message', policy).mode, 'off')
   assert.equal(resolveToolExposure('bash', policy).mode, 'eager')
   assert.equal(resolveToolExposure('skill', policy).mode, 'eager')
 
@@ -61,7 +62,7 @@ test('Phase 1: AGY MCP policy defaults mnemon_runtime_memory, timeline_*, and au
   assert.equal(resolveToolExposure('timeline_tasks', policy).mode, 'lazy')
   assert.equal(resolveToolExposure('local_agent_status', policy).mode, 'lazy')
   assert.equal(resolveToolExposure('local_agent_cancel', policy).mode, 'lazy')
-  assert.equal(resolveToolExposure('subagent_fork', policy).mode, 'lazy')
+  assert.equal(resolveToolExposure('subagent_fork', policy).mode, 'off')
   assert.equal(resolveToolExposure('job_output', policy).mode, 'lazy')
   assert.equal(resolveToolExposure('present', policy).mode, 'lazy')
   assert.equal(resolveToolExposure('read_image', policy).mode, 'lazy')
@@ -88,6 +89,7 @@ test('Phase 1: extractSystemPrompt deduplicates stacked section replacements and
 
 test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dispatches through pipeline, and passes through for AGY', async () => {
   const ctx = new Context()
+  const dataFiber = await ctx.plugin(PersistedSessionDataService)
   const projFiber = await ctx.plugin(SessionProjectionRegistry)
   const promptFiber = await ctx.plugin(SystemPrompt)
   const toolsFiber = await ctx.plugin(ToolsService)
@@ -105,7 +107,7 @@ test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dis
     })
 
     ctx.tools.register(makeDummyTool('read', 'Read a file'))
-    ctx.tools.register(makeDummyTool('smart_subagent', 'Delegate task'))
+    ctx.tools.register(makeDummyTool('local_agent_delegate', 'Delegate task'))
     ctx.tools.register(makeDummyTool('timeline_tree', 'Manage timeline tree'))
     ctx.tools.register(makeDummyTool('mnemon_runtime_memory', 'Update runtime memory'))
     ctx.tools.register(makeDummyTool('blocked_lazy', 'Denied lazy tool'))
@@ -115,7 +117,7 @@ test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dis
 
     // 1. Direct model sees only eager core + 2 meta gateway tools
     const gptTools = ctx.tools.getAll(gptAgent).map(t => t.name)
-    assert.deepEqual(gptTools, ['read', 'smart_subagent', DSH_DISCOVER_TOOLS_NAME, DSH_CALL_TOOL_NAME])
+    assert.deepEqual(gptTools, ['read', 'local_agent_delegate', DSH_DISCOVER_TOOLS_NAME, DSH_CALL_TOOL_NAME])
     assert.equal(ctx.tools.get('timeline_tree', gptAgent), undefined)
     const catalog = registry.renderLazyCatalog(gptAgent)
     assert.ok(catalog.includes('timeline_tree'))
@@ -123,7 +125,7 @@ test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dis
 
     // 2. AGY main provider sees full underlying tools (no double-wrapping) and empty catalog
     const agyTools = ctx.tools.getAll(agyAgent).map(t => t.name)
-    assert.deepEqual(agyTools, ['read', 'smart_subagent', 'timeline_tree', 'mnemon_runtime_memory', 'blocked_lazy'])
+    assert.deepEqual(agyTools, ['read', 'local_agent_delegate', 'timeline_tree', 'mnemon_runtime_memory', 'blocked_lazy'])
     assert.equal(registry.renderLazyCatalog(agyAgent), '')
 
     // 3. Unscoped lookup sees full underlying tools
@@ -181,5 +183,6 @@ test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dis
     await toolsFiber.dispose()
     await promptFiber.dispose()
     await projFiber.dispose()
+    await dataFiber.dispose()
   }
 })

@@ -11,7 +11,7 @@ import {
 export interface SessionAgent { session: { id: string } }
 export interface PermissionHost {
   agents: { get(id: string): SessionAgent | undefined }
-  workingDirectory: { environment(session: SessionAgent['session']): { id: string; cwd: string } | undefined }
+  workingDirectory: { host(session: SessionAgent['session']): { id: string; cwd: string } | undefined }
   sandboxPolicy: { resolve(r: { session: SessionAgent['session'] }): FilePolicy }
   permissionPresets: { current(session: SessionAgent['session']): string }
   approval: {
@@ -43,7 +43,7 @@ export function hostPermissions(
   }
   function readPolicy(key: string): SessionPolicy {
     const { session } = agent(key)
-    const target = host.workingDirectory.environment(session)
+    const target = host.workingDirectory.host(session)
     if (target) throw new Error(`Antigravity ACP 仅支持本机执行。请将会话从远程主机 "${target.id}" 切回本机后重试。`)
     const file = host.sandboxPolicy.resolve({ session })
     const approval = host.approval.overrideOf(session) ?? host.approval.config.policy

@@ -9,7 +9,7 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { openCodeSupportsMcp } from '../../core/opencode.ts';
 import type { LocalAgentStatus } from '../../core/local-agents.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
-import { alpha4ToolsModule, isTeamBoardQuery, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { verifiedToolsModule, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
 import { captureTurnSkillCatalog } from './turn-skill.ts';
 import { captureOpenCodeMnemon } from './opencode-mnemon.ts';
 import { contextProjection, numberArg, queryArg, querySchema, safeText, schema, validate, workspaceTools } from './opencode-projection.ts';
@@ -17,29 +17,6 @@ import { contextProjection, numberArg, queryArg, querySchema, safeText, schema, 
 type Fields = Record<string, unknown>;
 const lifetimeMs = 10 * 60_000;
 const refused = () => new PreparationRefused('[opencode_denied] Shared context requires current one-time approval, the original native step and an unchanged local project. Do not retry or switch channels.');
-const board = [
-  schema('team_task_list', 'List shared Team task IDs and summaries.', { cursor: { type: 'integer', minimum: 0 } }),
-  schema('team_task_get', 'Read one Team task by ID.', { task_id: { type: 'string', maxLength: 128 } }, ['task_id']),
-];
-
-function boardText(name: string, value: unknown, remember: (text: string) => void) {
-  const view = (task: Fields) => {
-    const { id, subject, status, ready, description } = task;
-    validate(typeof id === 'string' && typeof subject === 'string' && typeof status === 'string' && typeof ready === 'boolean');
-    const title = safeSlice(subject, 160);
-    remember(title);
-    if (name === 'team_task_list') return { id, subject: title, status, ready };
-    validate(typeof description === 'string');
-    const text = safeSlice(description, 3000);
-    remember(text);
-    return { id, subject: title, status, ready, description: text, truncated: text.length < description.length };
-  };
-  if (name === 'team_task_get') return JSON.stringify(view(value as Fields));
-  const { tasks, nextCursor } = value as { tasks: Fields[]; nextCursor?: number };
-  validate(Array.isArray(tasks) && tasks.length <= 10 && (nextCursor === undefined || Number.isSafeInteger(nextCursor)));
-  return JSON.stringify({ tasks: tasks.map(view), nextCursor });
-}
-
 // Keep only turn-local comparisons. Neither ACP events nor tracker evidence
 // should contain a tool result, a native failure or a private source body.
 function echoFilter() {
@@ -65,17 +42,17 @@ function directory(path: string) {
 
 /** Freeze the upper bound before probing the CLI. No provider receives data
  * and no MCP endpoint exists until the selected target has been approved. */
-export function captureOpenCodeContext(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+export function captureOpenCodeContext(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   cwd: string, policy: BridgeHostCapabilitiesPolicy, lifetime: AbortSignal, permitted: () => boolean) {
   try {
     return capture(ctx, coverage, exec, cwd, policy, lifetime, permitted);
   } catch { throw refused(); }
 }
 
-function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   cwd: string, policy: BridgeHostCapabilitiesPolicy, lifetime: AbortSignal, permitted: () => boolean) {
   const { agent, toolStep: step, definition: delegate } = exec;
-  const api: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = alpha4ToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
+  const api: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
   const approval = ctx.get('approval');
   const wd = ctx.get('workingDirectory');
   validate(policy.enabled && api && agent && delegate && !exec.parent && exec.rootCallId === exec.callId &&
@@ -83,7 +60,7 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
     Object.getPrototypeOf(step) === api.ToolStep.prototype && exec.callId && approval?.request && wd);
   const { session } = agent;
   const root = coverage?.auditedRoot?.(agent);
-  validate(root?.kind === 'native' && !wd.environment(session) &&
+  validate(root?.kind === 'native' && !wd.host(session) &&
     (approval.overrideOf?.(session) ?? approval.config?.policy) === 'ask');
   const base = wd.get(session);
   const registry = serviceIdentity(ctx.tools);
@@ -116,11 +93,6 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
     schema('skill', 'Load one self-contained text skill discovered via skill_list. No folders or resources.',
       { name: { type: 'string', maxLength: 128 } }, ['name']));
   }
-  for (const tool of board) {
-    if (!policy.allowWhitelistInReadOnly || !policy.allowedTools.includes(tool.name)) continue;
-    const def = step.declarations.find(d => d.name === tool.name);
-    if (def && offer(def, () => coverage?.ownsTeamQuery?.(agent, def) === true)) tools.push(tool);
-  }
   const mnemon = new Map<string, NonNullable<ReturnType<typeof captureOpenCodeMnemon>>>();
   if (policy.mnemonReadOnly) for (const name of ['mnemon_document_search', 'mnemon_recall'] as const) {
     const def = step.declarations.find(d => d.name === name);
@@ -152,7 +124,7 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
           ctx.tools.get(delegate.name, agent) === delegate && step.declares(delegate) && !ctx.tools.checkGuards(exec) &&
           serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) &&
           serviceIdentity(agent.ctx.get('workingDirectory')) === serviceIdentity(wd) &&
-          wd.get(session) === base && !wd.environment(session) && isDeepStrictEqual(directory(base), ownerDirectory) &&
+          wd.get(session) === base && !wd.host(session) && isDeepStrictEqual(directory(base), ownerDirectory) &&
           (!workspace || isDeepStrictEqual(directory(cwd), workspace)) &&
           serviceIdentity(ctx.get('approval')) === serviceIdentity(approval) &&
           serviceIdentity(agent.ctx.get('approval')) === serviceIdentity(approval) &&
@@ -174,7 +146,7 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
     ctx.on('agent/disposed', ({ agent: lost }) => { if (agent === lost) dispose(); }, { global: true }),
     ctx.on('session/event', (s, e) => {
       if (s === session && mnemon.size && e.type === 'turn/end') dispose();
-      else if (s === session && ['approval/policy', 'workspace-root/change', 'team/mode'].includes(e.type)) refresh();
+      else if (s === session && ['approval/policy', 'workspace-root/change'].includes(e.type)) refresh();
     }, { global: true }));
   if (skills) off.push(ctx.on('skills/change', dispose, { global: true }));
 
@@ -194,7 +166,7 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
       },
     });
     const prepared = await pipeline.prepare({ name, arguments: args, agent, toolStep: step, signal: active,
-      rootCallId: exec.rootCallId, callId: ToolCallId(randomUUID()), parent: { token: exec.token, environment: exec.environment } });
+      rootCallId: exec.rootCallId, callId: ToolCallId(randomUUID()), parent: { token: exec.token, host: exec.host } });
     inner = prepared.exec;
     guards.add(inner);
     const outcome = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared;
@@ -270,10 +242,6 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
       const skill = queryArg(args.name);
       text = await skills.load(skill, active, () => executeNative(name, { name: skill }, active));
       echoes.remember(text);
-    } else if (isTeamBoardQuery(name)) {
-      const params = name === 'team_task_list' ? { cursor: numberArg(args.cursor, 0, 30000), limit: 10 } : { task_id: queryArg(args.task_id) };
-      if (params.task_id) validate(params.task_id.length <= 128);
-      text = boardText(name, await executeNative(name, params, active), echoes.remember);
     } else {
       text = projection.query(name, args, echoes.remember);
     }
@@ -288,11 +256,9 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
   const approve = async (
     model: string,
     identity: ReturnType<typeof directory>,
-    requireTeam: boolean,
     status: LocalAgentStatus,
   ) => {
-    if (requested || !openCodeSupportsMcp(status, model) ||
-        (requireTeam && !tools.some(tool => isTeamBoardQuery(tool.name)))) throw refused();
+    if (requested || !openCodeSupportsMcp(status, model)) throw refused();
     requested = true;
     workspace = identity;
     check();
@@ -300,7 +266,6 @@ function capture(ctx: Context, coverage: ReviewedCoverage | undefined, exec: Too
     const sources = [
       ['project code and repository documents', '项目代码和仓库文档'],
       ...(skills ? [['visible text skills', '可见的纯文本技能']] : []),
-      ...(tools.some(t => isTeamBoardQuery(t.name)) ? [['Team tasks', 'Team 看板']] : []),
       ...(mnemon.has('mnemon_document_search') ? [['Mnemon project documents', 'Mnemon 项目文档']] : []),
       ...(mnemon.has('mnemon_recall') ? [['long-term project memories', '项目长期记忆']] : []),
     ];

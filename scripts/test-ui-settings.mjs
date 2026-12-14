@@ -31,7 +31,7 @@ const dsh = await executable(['dsh']);
 const cli = process.env.DSH_INSTALL_DIR || (dsh && dirname(dirname(await realpath(dsh))));
 assert(cli, 'No installed DSH found; point DSH_INSTALL_DIR to the @deepseek-ai/dsh package');
 const fromDsh = createRequire(join(resolve(cli), 'package.json'));
-assert.equal(fromDsh('./package.json').version, '0.2.3-alpha.4', 'Expected the alpha.4 Web host');
+assert.equal(fromDsh('./package.json').version, pkg.engines.dsh, 'Expected the declared DSH Web host');
 const renderer = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-react/client'));
 const themes = dirname(fromDsh.resolve('@deepseek-ai/dsh-client-ui-theme/package.json'));
 const theme = (await Promise.all(['base.css', 'design-platform.css'].map(file => readFile(join(themes, 'src', 'styles', file), 'utf8')))).join('\n');

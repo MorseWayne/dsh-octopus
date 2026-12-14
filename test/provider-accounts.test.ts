@@ -325,7 +325,7 @@ test('OpenCode owner grant reaches the registered delegate, native resume, saved
   assert.equal(f.keyReads(), 7);
 });
 
-test('OpenCode smart dispatch reaches the paid identity through the native tool pipeline and refuses revoked pins', async t => {
+test('OpenCode local dispatch reaches the paid identity through the native tool pipeline and refuses revoked pins', async t => {
   const f = await fixture(t);
   await f.probe();
   const accountId = await f.seedZen();
@@ -339,7 +339,7 @@ test('OpenCode smart dispatch reaches the paid identity through the native tool 
   const send = async (id: string, patch = {}) => {
     const args = { category: 'code-review', description: 'Synthetic check', prompt: 'review', workload: 'general', depth: 'routine', ...patch };
     const result = await h.ctx.tools.execute({ agent: lead, toolStep: ToolStep.capture(h.ctx.tools, lead),
-      signal: h.signals.signal, calls: [{ type: 'tool-call', name: 'smart_subagent', id: ToolCallId(id), arguments: JSON.stringify(args) }] });
+      signal: h.signals.signal, calls: [{ type: 'tool-call', name: 'local_agent_delegate', id: ToolCallId(id), arguments: JSON.stringify(args) }] });
     return result.results[0]!.result;
   };
   assert.equal((await send('account-only', { agent: 'opencode', accountId })).isError, true);

@@ -1,3 +1,4 @@
+import { isNativeControlTool } from './host-tool-policy.ts'
 export const DSH_DISCOVER_TOOLS_NAME = 'dsh_discover_tools'
 export const DSH_CALL_TOOL_NAME = 'dsh_call_tool'
 
@@ -127,7 +128,7 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
     id: 'goals_teams_workflow',
     kind: 'supplement',
     label: '目标、时间线、团队任务与多代理工作流',
-    description: '长时目标（goal）、Timeline 任务树、团队共享任务板、JS 多代理 workflow 与 Plan 模式退出',
+    description: '长时目标（goal）、Timeline 任务树、JS 多代理 workflow 与 Plan 模式退出',
     defaultMode: 'lazy',
     tools: [
       'get_goal',
@@ -138,10 +139,6 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
       'timeline_read',
       'timeline_reply',
       'timeline_pull',
-      'team_task_create',
-      'team_task_list',
-      'team_task_get',
-      'team_task_update',
       'workflow',
       'exit_plan_mode',
     ],
@@ -186,45 +183,18 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
   },
 ] as const
 
-export const SUBAGENT_REPLACEMENT_GUIDANCE =
-  'When host instructions (such as task-category model routing, smart routing, local-first routing, or Agent Teams) direct you to delegate or coordinate via `local_agent_delegate`, `local_agent_status`, `local_agent_result`, `local_agent_cancel`, `smart_subagent`, `reviewed_subagent`, `subagent`, `subagent_fork`, `octopus_delegate`, `list_agents`, `wait_agent`, `send_message`, or `list_subagent_models`, call the bridged DSH `dsh-tools` MCP tool (for example `mcp_dsh-tools_local_agent_delegate`, `mcp_dsh-tools_smart_subagent`, or `mcp_dsh-tools_subagent`) instead of Antigravity\'s native `invoke_subagent`, so host routing policies, local CLI agents, and cross-provider models take effect.'
+export const SUBAGENT_REPLACEMENT_GUIDANCE = 'Use mcp_dsh-tools_local_agent_delegate for local delegation and resume.'
 
 export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
   {
     id: 'subagents',
     kind: 'replace',
-    label: '子代理与跨 Provider 模型路由',
-    description: '用 DSH subagent 与本地 CLI Agent 派单体系替代 agy 原生 invoke_subagent，使任务分类路由、本地路由与跨模型生效',
+    label: '本地代理派单',
+    description: '借助 Octopus 选择本地执行器',
     nativeLabel: 'invoke_subagent / manage_subagents',
     defaultMode: 'replace',
-    tools: [
-      'subagent',
-      'smart_subagent',
-      'reviewed_subagent',
-      'subagent_fork',
-      'list_agents',
-      'wait_agent',
-      'send_message',
-      'list_subagent_models',
-      'octopus_delegate',
-      'octopus_status',
-      'octopus_cancel',
-      'local_agent_delegate',
-      'local_agent_status',
-      'local_agent_result',
-      'local_agent_cancel',
-    ],
-    defaultLazyTools: [
-      'subagent',
-      'subagent_fork',
-      'list_agents',
-      'wait_agent',
-      'list_subagent_models',
-      'octopus_status',
-      'octopus_cancel',
-      'local_agent_status',
-      'local_agent_cancel',
-    ],
+    tools: ['local_agent_delegate','local_agent_status','local_agent_result','local_agent_cancel','local_agent_worktree'],
+    defaultLazyTools: ['local_agent_status','local_agent_cancel','local_agent_worktree'],
     replacementGuidance: SUBAGENT_REPLACEMENT_GUIDANCE,
   },
   {
@@ -386,6 +356,8 @@ export function resolveToolExposure(
   effective: EffectiveMcpToolPolicy,
 ): { mode: ToolExposureMode; group: SupplementGroupMeta | ReplaceGroupMeta; replacedNative: boolean; overridden: boolean } {
   const group = classifyDshTool(toolName)
+  if (isNativeControlTool(toolName))
+    return {mode:'off', group, replacedNative:false, overridden:false}
   const override = Object.hasOwn(effective.overrides, toolName) ? effective.overrides[toolName] : undefined
   if (override) {
     return {

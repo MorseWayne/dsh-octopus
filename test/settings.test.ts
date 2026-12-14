@@ -11,7 +11,7 @@ import type { ProfileContext } from '@deepseek-ai/dsh-app-boot';
 import { ConfigEditor } from '@deepseek-ai/dsh-config-editor';
 import { SettingsConflictError, SettingsForms } from '@deepseek-ai/dsh-settings';
 import { Config, installConfigValidation, readRoutingConfig } from '../src/adapter/dsh/config.ts';
-import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
+import { resolveRoutingConfig, createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, selectLocalAgentTarget, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { RoutingEditor, type RoutingFormValue } from '../src/ui/routing-editor.ts';
 import { en, zh } from '../src/ui/settings-copy.ts';
@@ -113,63 +113,13 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
 
 it('uses clear lead coordinator copy in both locales', () => {
   assert.equal(en.delegationOrchestrator, 'Lead coordinator');
-  assert.equal(en.delegationOrchestratorNote, 'The lead scopes and verifies while subagents run matching work; does not switch the lead model or enable team boards.');
+  assert.match(en.delegationOrchestratorNote, /local agents/);
   assert.equal(zh.delegationOrchestrator, '主助手统筹（推荐）');
-  assert.equal(zh.delegationOrchestratorNote, '主助手分配工作并检查结果。');
+  assert.match(zh.delegationOrchestratorNote, /本地代理/);
 });
 
 describe('native V3 Settings persistence and CAS', { concurrency: false, timeout: 30_000 }, () => {
-  it('keeps direct Team inheritance and the original system prompt through two edits and reboots', async t => {
-    const h = await settingsFixture(t);
-    const team = await NativeHarness.create();
-    t.after(() => team.close());
-    const lead = await team.lead();
-    const policy = async () => (await team.ctx.systemPrompt.assemble({ scope: lead, agent: lead }))
-      .sections.find(section => section.name === 'octopus:policy')?.text ?? '';
-    let attempt = 0;
-    for (const fresh of [true, false]) {
-      if (!fresh) await h.save({ version: 3 });
-      const apply = () => team.updatePolicy(h.descriptor().value as typeof team.policy);
-      apply();
-      const originalPrompt = await policy();
-      assert.equal(originalPrompt.includes('smart_subagent'), fresh);
-      const verify = async () => {
-        assert.equal(await policy(), originalPrompt);
-        const receipt = await team.delegate(lead, 'deep', 'direct-' + ++attempt);
-        assert.deepEqual(receipt.target, { mode: 'inherit' });
-        const child = await team.child(lead, receipt.executionId);
-        await team.idle(child, 1);
-        assert.equal(team.requests(child)[0]!.model, 'strong');
-        const config = readRoutingConfig(h.live());
-        assert.equal(config.smart, undefined);
-        assert.equal(!!config.builtins.scout?.enabled, fresh);
-      };
-      await verify();
-      for (const field of ['historyLimit', 'strict']) {
-        const editor = h.editor();
-        const baseline = h.descriptor().revision;
-        assert.equal(await editor.save(), false);
-        assert.equal(h.descriptor().revision, baseline);
-        if (field === 'historyLimit') editor.edit({ ...editor.getSnapshot().draft!, historyLimit: '23' });
-        else editor.editBehavior({ strict: true });
-        assert.equal(await editor.save(), true);
-        assert.equal(await editor.save(), false);
-        editor.dispose();
-        apply();
-        await verify();
-        await h.stop();
-        await h.start();
-        apply();
-        await verify();
-        const saved = h.live().routing.get();
-        assert.equal(saved.historyLimit, 23);
-        assert.equal(saved.behavior.strict, field === 'strict');
-        assert.equal(saved.behavior.smartGuidance, fresh ? true : undefined);
-      }
-    }
-  });
-
-  it('edits only history in native Settings without dropping the Team guard or writing legacy keys', async t => {
+  it('persists a paused legacy rule only on an explicit save and preserves unrelated local settings', async t => {
     const h = await settingsFixture(t);
     const original = {
       version: 3,
@@ -184,15 +134,6 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
       },
     };
     await h.save(original);
-    const team = await NativeHarness.create({ routing: h.live().routing.get() });
-    t.after(() => team.close());
-    const lead = await team.lead();
-    const verify = async () => {
-      await assert.rejects(team.delegate(lead, 'deep'), /must enter via smart_subagent/);
-      assert.equal(team.created.length, 1);
-      assert.deepEqual((await team.status(lead)).routing, readRoutingConfig(h.live()));
-    };
-    await verify();
     const before = await readFile(h.patchPath);
     const editor = h.editor();
     const draft = editor.getSnapshot().draft!;
@@ -210,18 +151,18 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     await h.stop();
     await h.start();
     const saved = h.live().routing.get();
-    assert.deepEqual(saved.smart, { mode: 'best-effort' });
+    assert.equal(saved.smart, undefined);
+    assert.deepEqual(saved.scenarioRoutes.writing, { needsLocalTarget: true });
     assert.equal(saved.historyLimit, 42);
     assert.deepEqual(saved.localAgents.agents, original.localAgents.agents);
     assert.deepEqual(saved.localAgents.exceptions, original.localAgents.exceptions);
-    assert.equal(saved.localAgents.priority, 'local-first');
+    assert.equal(saved.localAgents.priority, undefined);
     assert.equal(saved.localAgents.worktreeAutoCleanDays, 0);
     assert.equal(saved.localAgents.worktreeMergeRepairRounds, 0);
     assert.equal(saved.localAgents.worktreeSyncUncommitted, false);
     assert.equal(saved.localAgents.writePolicy, 'worktree');
     assert.doesNotMatch(await readFile(h.patchPath, 'utf8'), /allowWrite|reviewed|reviewer|candidatePool|preference|subagent-model-selection-settings/);
-    team.updatePolicy({ routing: saved });
-    await verify();
+    assert.ok(readRoutingConfig(h.live()).scenarioRoutes?.writing?.needsLocalTarget);
   });
 
   it('commits routes and behavior together on the same Fiber/ref and persists on reboot', async t => {
@@ -240,13 +181,13 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(h.entry(), entry);
     assert.equal(h.entry().fiber, fiber);
     assert.equal(h.live().routing, ref);
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
     assert.ok(h.descriptor().revision > descriptor.revision);
     assert.equal(h.live().stateDir, h.stateDir);
     assert.deepEqual(h.live().unknownStatic, h.staticValue);
     assert.match(await readFile(h.patchPath, 'utf8'), /Preserve this profile comment/);
     await h.stop(); await h.start();
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
     assert.deepEqual(h.live().unknownStatic, h.staticValue);
   });
 
@@ -258,7 +199,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     await h.save(routing);
     await h.stop();
     await h.start();
-    assert.deepEqual(readRoutingConfig(h.live()).smart, routing.smart);
+    assert.equal(readRoutingConfig(h.live()).smart, undefined);
     await h.save({ ...routing, historyLimit: 50 });
     assert.equal(readRoutingConfig(h.live()).historyLimit, 50);
     await h.save(createDefaultRoutingConfig());
@@ -359,20 +300,20 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.deepEqual(await readFile(h.patchPath), bytes);
     assert.equal(h.descriptor().revision, revision);
     assert.equal(h.live().routing, ref);
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
   });
 
   it('can override and then restore layered routing without a null or migration sentinel', async t => {
     const h = await settingsFixture(t, true);
-    assert.deepEqual(readRoutingConfig(h.live()), h.inherited);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(h.inherited));
     const routing = createDefaultRoutingConfig();
     routing.behavior.guidance = false;
     await h.save(routing);
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
     await h.stop(); await h.start();
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
     await h.ctx().settings.mutate(namespace, [{ op: 'unset', path: ['routing'] }], h.descriptor().revision);
-    assert.deepEqual(readRoutingConfig(h.live()), h.inherited);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(h.inherited));
   });
 
   it('preserves static fields during form replacement and refuses writes to stateDir', async t => {
@@ -381,7 +322,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     const routing = createDefaultRoutingConfig(); routing.defaultTarget = explicitTarget('review');
     await h.ctx().settings.replace(namespace, { routing }, h.descriptor().revision);
     assert.equal(h.entry().fiber, fiber);
-    assert.deepEqual(readRoutingConfig(h.live()), routing);
+    assert.deepEqual(readRoutingConfig(h.live()), resolveRoutingConfig(routing));
     assert.equal(h.live().stateDir, h.stateDir);
     assert.deepEqual(h.live().unknownStatic, h.staticValue);
     assert.equal(h.entry().options.config.stateDir, h.stateDir);

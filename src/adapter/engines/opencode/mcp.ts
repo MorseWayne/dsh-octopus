@@ -73,7 +73,7 @@ export interface OpenCodeMcpGrant {
   assertSucceeded(answer?: string): void;
 }
 
-// Enumeration has no model. Every actual Team or shared prompt pins its auxiliary models.
+// Enumeration has no model. Every actual shared prompt pins its auxiliary models.
 export function keylessMcpConfig(
   grant: OpenCodeMcpGrant | undefined,
   model?: string,

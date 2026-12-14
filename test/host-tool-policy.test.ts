@@ -113,7 +113,7 @@ test('classifies universal 2 presets, dsh:builtin, plugin origins, mnemon fallba
   // Known core built-ins fall back to dsh:builtin when origin is omitted.
   for (const name of [
     'web_search', 'present', 'office_render', 'office_convert', 'office_recalculate', 'office_export',
-    'get_goal', 'create_goal', 'update_goal', 'team_task_list', 'team_task_get',
+    'get_goal', 'create_goal', 'update_goal',
     'schedule_create', 'schedule_list', 'plugin_manager', 'cordis_inspect',
   ]) {
     assert.deepEqual(classifyShareableHostTool(name, 'Built-in'), {
@@ -176,7 +176,7 @@ test('classifies universal 2 presets, dsh:builtin, plugin origins, mnemon fallba
 });
 
 test('intersects permits with availability, honors mnemonReadOnly default and per-tool fallback, and blocks denied tools', () => {
-  const blocked = ['subagent', 'ask_user_question', 'run_code', 'exit_plan_mode', 'team_task_update', 'ops_remove',
+  const blocked = ['team_task_list', 'team_task_get', 'subagent_codex', 'change_host', 'subagent', 'ask_user_question', 'run_code', 'exit_plan_mode', 'team_task_update', 'ops_remove',
     'ops_discover_tools', 'bash', 'create_worktree', 'terminal_run', 'user_terminal_read', ...MNEMON_BLOCKED_WRITE_TOOLS];
   const invalid = ['space tool', 'bad/tool', '', 'a'.repeat(129)];
   for (const name of blocked) assert.ok(isUnshareableHostTool(name), name);

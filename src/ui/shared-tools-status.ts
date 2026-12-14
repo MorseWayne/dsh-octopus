@@ -19,7 +19,6 @@ export type AgentSharedToolsState =
   | 'inherits-not-ready'
   | 'sharing-off'
   | 'agent-disabled'
-  | 'team-not-selected'
   | 'unsupported'
   | 'conflict'
   | 'unknown';
@@ -34,7 +33,7 @@ export interface AgentSharedToolsView {
   bridgeKind: ReturnType<typeof hostMcpBridgeKind>;
   /** The host implements a scoped read-only bridge for this executor. */
   verifiableReadOnlySubset: boolean;
-  /** OpenCode's bridge requires either a Team request or approved shared context. */
+  /** OpenCode's bridge requires approved shared context. */
   optInMcpBridgeOnly: boolean;
   /** Saved permission to ask, not a grant or an MCP probe result. */
   textSkillEnabled?: boolean;
@@ -139,11 +138,6 @@ function deriveBaseState(input: {
     return { state: 'sharing-off', transports };
   }
 
-  if (bridgeKind === 'opencode-team' && (!hostCaps.allowWhitelistInReadOnly ||
-    !hostCaps.allowedTools.some(name => name === 'team_task_get' || name === 'team_task_list'))) {
-    return { state: 'team-not-selected', transports };
-  }
-
   if (!status.available) {
     return {
       state: 'inherits-not-ready',
@@ -171,7 +165,7 @@ export function deriveAgentSharedToolsStatus(input: {
   const manifest = status?.manifest;
   const label = formatSharedToolsAgentLabel(input.id, status);
   const bridgeKind = hostMcpBridgeKind(input.id, manifest);
-  const verifiableReadOnlySubset = bridgeKind === 'opencode-team';
+  const verifiableReadOnlySubset = bridgeKind === 'opencode-context';
   const optInMcpBridgeOnly = verifiableReadOnlySubset;
   const confinementUnavailable = Boolean(
     manifest && !verifiableReadOnlySubset && !manifest.supportsStrictReadOnly && !manifest.supportsWorktreeConfinement,
@@ -274,7 +268,6 @@ export function sharedToolsBadgeClass(view: AgentSharedToolsView): string {
     case 'bridge-unavailable':
     case 'sharing-off':
     case 'agent-disabled':
-    case 'team-not-selected':
     case 'unsupported':
     case 'unknown':
       return 'dtr-pill dtr-pill-muted';
@@ -315,8 +308,6 @@ export function formatSharedToolsStateLabel(
       return t('hostAgentStateSharingOff');
     case 'agent-disabled':
       return t('hostAgentStateDisabled');
-    case 'team-not-selected':
-      return t('hostAgentStateTeamNotSelected');
     case 'unsupported':
       return t('hostAgentStateUnsupported');
     case 'conflict':
@@ -327,7 +318,7 @@ export function formatSharedToolsStateLabel(
 }
 
 export function formatAgentSharedToolsBadge(view: AgentSharedToolsView, t: Translate): string {
-  const base = view.textSkillEnabled && view.state === 'team-not-selected' ? t('hostAgentSkillOnly') : formatSharedToolsStateLabel(view.state, {
+  const base = formatSharedToolsStateLabel(view.state, {
     verifiableReadOnlySubset: view.verifiableReadOnlySubset,
     optInMcpBridgeOnly: view.optInMcpBridgeOnly,
     ...(view.unknownReason ? { unknownReason: view.unknownReason } : {}),
@@ -392,11 +383,6 @@ export function formatAgentSharedToolsDetail(view: AgentSharedToolsView, t: Tran
         parts.push(t('hostAgentDetailAgentDisabled'));
         if (view.verifiableReadOnlySubset) parts.push(t('hostAgentDetailReadOnlyNoWrite'));
       }
-      break;
-    case 'team-not-selected':
-      if (transport) parts.push(t('hostAgentDetailProtocol', { transport }));
-      parts.push(t('hostAgentDetailTeamNotSelected'));
-      if (view.optInMcpBridgeOnly) parts.push(t('hostAgentDetailOpenCodeSharedContext'));
       break;
     case 'unsupported':
       parts.push(t('hostAgentDetailUnsupported'));

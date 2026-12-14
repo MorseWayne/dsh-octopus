@@ -1,6 +1,6 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.2.3-alpha.4 /path/to/dsh-octopus.tgz
-// node scripts/test-host-compat.mjs --canary 0.2.3 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs 0.3.0-rc.1 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs --canary 0.3.0 /path/to/dsh-octopus.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.
 import assert from 'node:assert/strict';
@@ -62,7 +62,9 @@ try {
   assert.ok(supported.includes(host), `Host ${host} is not declared in ${manifest.engines.dsh}`);
   const deps = { ...manifest.devDependencies, ...manifest.peerDependencies };
   const pinned = Object.keys(deps).filter(isDsh);
-  assert.ok(pinned.includes('@deepseek-ai/dsh-app-boot') && pinned.includes('@deepseek-ai/dsh-subagent'));
+  assert.ok(pinned.includes('@deepseek-ai/dsh-app-boot') && pinned.includes('@deepseek-ai/dsh-tools'));
+  for (const name of ['@deepseek-ai/dsh-agent-team', '@deepseek-ai/dsh-subagent'])
+    assert.ok(!Object.hasOwn(manifest.peerDependencies, name), 'Plugin must work without ' + name);
   for (const name of pinned) deps[name] = host;
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'octopus-compat-test', private: true, type: 'module',
     dependencies: { ...deps, '@deepseek-ai/dsh': host, [pkg]: 'file:./bundle.tgz' } }));
@@ -109,21 +111,20 @@ try {
   try { await import(pathToFileURL(localRequire.resolve(`${pkg}/client`)).href); }
   finally { delete globalThis.window; }
   const slots = new Map(), stops = [], requestedForms = [], optionalRemotes = [];
-  assert.ok(client.inject.includes('remote.models'));
+  assert.ok(!client.inject.includes('remote.models'));
   client.apply({
-    effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
+    on: () => () => {}, effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
     inject: names => { optionalRemotes.push(...names); },
-    configForms: { get: ns => { requestedForms.push(ns); return {}; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['octopus']); return fn(); } },
+    configForms: { get: ns => { requestedForms.push(ns); return { getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }), subscribe: () => () => {} }; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['octopus']); return fn(); } },
     slots: { inject: (_, fn) => fn(), register: (options, component) => { const key = options.name + '/' + (options.key ?? options.id);
       slots.set(key, { options, component }); return () => slots.delete(key); } },
   });
-  assert.deepEqual(requestedForms.sort(), ['octopus', 'subagent-model-selection-settings']);
+  assert.deepEqual(requestedForms.sort(), ['octopus']);
   assert.deepEqual(optionalRemotes.sort(), [
-    'remote.pluginManager',
     'remote.settings',
     'resources',
-    'sessionActivities',
+    'sessionPanelActivities',
     'sessions',
     'sidebarRight',
     'sidebarRightTabs',
@@ -131,7 +132,7 @@ try {
   const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
   assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'octopus');
   assert.equal(typeof detail.component, 'function'); assert.equal(detail.component, settings.component);
-  for (const stop of stops.reverse()) stop();
+  for (const stop of stops.reverse()) stop?.();
   assert.equal(slots.size, 0);
 
   const metrics = await import(pathToFileURL(join(installed, 'scripts', 'agy-readonly-metrics.mjs')).href);
@@ -139,15 +140,15 @@ try {
 
   const tests = [
     'integration.test.ts',
+    'local-route-admission.test.ts',
     'settings.test.ts',
     'local-agent-structured-integration.test.ts',
     'worktree-lifecycle.test.ts',
     'octopus-phase4-workbench.test.ts',
   ];
-  // These contracts exercise native services and checks pinned specifically to
-  // alpha.4. Keep them in the release gate. A future canary uses the portable suites.
-  if (!canary || host === '0.2.3-alpha.4') {
-    tests.push('native-auto-review.test.ts', 'smart-dispatch.test.ts');
+  if (!canary) {
+    const coverage = await import(pathToFileURL(join(installed, 'lib/adapter/dsh/reviewed-coverage.js')).href);
+    assert.equal(coverage.VERIFIED_DSH, host);
   }
   mkdirSync(join(dir, 'test'));
   for (const file of ['helpers.ts', ...tests]) copyFileSync(join(repo, 'test', file), join(dir, 'test', file));

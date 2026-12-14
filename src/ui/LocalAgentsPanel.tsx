@@ -35,7 +35,7 @@ import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
 import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
 import { openCodeWriteHint } from './route-models.ts';
-import { Icon } from './ModelPicker.tsx';
+import { Icon } from './Icon.tsx';
 import { HostCapabilitiesSection, sharedToolsSummary } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
 import {

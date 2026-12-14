@@ -48,7 +48,7 @@ test('v3 legacy fields load with custom, category, group and wildcard routes; ke
   assert.throws(()=>parseRoutingConfig({...cfg,scenarioRoutes:{typo:{primary}}}),/unknown scenario/);
 });
 
-test('V3 edits keep channel priority, scenario endpoints and local exception precedence separate', () => {
+test('V3 edits retire channel priority and keep local exception precedence', () => {
   const catalog = { groups: [{ id: 'native', name: 'Native', models: [{ id: 'native-model', name: 'Native' }] }], failures: [] };
   const exact = { ...primary, model: 'gpt-6.2-sol' };
   const global = { ...primary, model: 'gpt-6-luna' };
@@ -63,7 +63,7 @@ test('V3 edits keep channel priority, scenario endpoints and local exception pre
     draft.historyLimit = '21';
     const { localAgents, scenarioRoutes } = routingDraftToConfig(draft);
     assert.ok(localAgents && scenarioRoutes);
-    assert.equal(localAgents.priority, priority);
+    assert.ok(!Object.hasOwn(localAgents, 'priority'));
     assert.equal(localAgents.writePolicy, 'read-only');
     assert.ok(!Object.hasOwn(localAgents, 'allowWrite'));
     const choose = (category: string, routes = scenarioRoutes) =>
@@ -77,7 +77,7 @@ test('V3 edits keep channel priority, scenario endpoints and local exception pre
     assert.equal(choose('deep', { deep: { effort: 'high' } }).model, exact.model);
     assert.equal(choose('writing', {}).model, global.model);
     const preview = recommendScenarioRoutes(both, catalog, localAgents);
-    assert.equal(preview.engineering?.primary?.channel, priority === 'local-first' ? 'local' : 'dsh');
+    assert.equal(preview.engineering?.primary?.channel, 'local');
   }
 });
 
@@ -111,14 +111,14 @@ test('only unavailable primary endpoints roll over; warning and spendable credit
     assert.ok(selected.explanation.excluded.some(e=>e.agent==='codex'));
   }
 });
-test('fill uses live routes, diversifies backups and supports DSH-only catalogs',()=>{
+test('fill uses live routes, diversifies backups and ignores DSH-only catalogs',()=>{
   const catalog = {groups:[{id:'native',name:'Native',models:[{id:'gpt-6.2-sol',name:'Sol'}]}],failures:[]};
   const routes = recommendScenarioRoutes(both,catalog,{...localConfig,priority:'local-first'});
-  assert.equal(recommendScenarioRoutes(both,catalog,localConfig).engineering?.primary?.channel,'dsh');
+  assert.equal(recommendScenarioRoutes(both,catalog,localConfig).engineering?.primary?.channel,'local');
   assert.equal(Object.keys(routes).length,7);
   assert.deepEqual(routes['frontend-visual']?.primary,fallback);
   assert.equal(routes['frontend-visual']?.fallback?.channel,'local');
-  assert.equal(recommendScenarioRoutes([],catalog).engineering?.primary?.channel,'dsh');
+  assert.deepEqual(recommendScenarioRoutes([],catalog).engineering,{});
   assert.deepEqual(recommendScenarioRoutes([]).engineering,{});
 });
 
@@ -200,13 +200,11 @@ test('incompatible preferred effort blocks preview and fill before channel fallb
   const {scenarioPreviews} = await import('../src/core/local-agents.ts');
   const local=[status('codex',[primary.model])];
   local[0]!.models[0]!.efforts=['xhigh'];
-  const native:import('../src/core/recommendations.ts').ModelCatalog={groups:[{id:'native',name:'N',models:[{id:'ready',name:'Ready'}]}],failures:[]};
+  const native={groups:[{id:'native',name:'N',models:[{id:'ready',name:'Ready'}]}],failures:[]};
   const config={...localConfig,priority:'local-first' as const};
   assert.match(scenarioPreviews(local,native,config).engineering!.blocked!,/No compatible automatic effort/);
   assert.deepEqual(recommendScenarioRoutes(local,native,config).engineering,{});
   assert.throws(()=>selectLocalAgentTarget(config,local,{category:'deep',scenario}),/No compatible automatic effort/);
-  assert.equal(scenarioPreviews(local,native,localConfig).engineering!.primary!.endpoint.channel,'dsh');
-  native.groups[0]!.models[0]!.reasoning={efforts:[{id:'xhigh',name:'Extra high'}]};
   assert.match(scenarioPreviews(local,native,localConfig).engineering!.blocked!,/No compatible automatic effort/);
 });
 

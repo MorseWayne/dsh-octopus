@@ -6,7 +6,7 @@ import {
 } from '../src/core/categories.ts';
 import { candidateSelected, createDefaultRoutingConfig, parseBinding, parseRoutingConfig, parseTarget, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import type { CustomCategory } from '../src/core/routing-policy.ts';
-import { resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
+import { resolveActiveRegistry } from '../src/core/active-registry.ts';
 
 const target = { mode: 'explicit', provider: 'p', model: 'm' } as const;
 const custom = (id = 'custom-evidence'): CustomCategory => ({ id, name: 'Evidence', purpose: 'Verify sources.', enabled: true, proactive: false, binding: { mode: 'default' } });
@@ -93,7 +93,7 @@ describe('V3 strict parsing and fingerprint', () => {
     assert.equal(candidateSelected(versionedPool,{...versioned,model:'模型@2026+East'}), false);
     const parsed = parseRoutingConfig({...base,candidatePool:[a,b]});
     assert.notStrictEqual(parsed.candidatePool!.find(row => row.provider === 'p'), a);
-    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(parsed)), []);
+    assert.equal(resolveActiveRegistry(parsed).config.candidatePool, undefined);
     const max = Array.from({length:128}, (_,i)=>({...a,model:`m${i}`}));
     assert.equal(parseRoutingConfig({...base,candidatePool:max}).candidatePool?.length,128);
     for (const bad of [null, {}, [...max,a], [a,a], new Array(1), Object.assign([a],{extra:true}),
@@ -113,8 +113,8 @@ describe('V3 strict parsing and fingerprint', () => {
     assert.deepEqual(old.reviewed,reviewed); assert.ok(!Object.hasOwn(old,'preference'));
     assert.deepEqual(auto.builtins,fixed.builtins); assert.deepEqual(auto.custom,fixed.custom); assert.deepEqual(auto.defaultTarget,target);
     assert.notEqual(routingConfigFingerprint(old),routingConfigFingerprint(auto));
-    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(auto)),[]);
-    assert.deepEqual(requiredGrantPairs(resolveActiveRegistry({...auto,reviewed})),[{provider:'p',model:'m'}]);
+    assert.equal(resolveActiveRegistry(auto).config.scenarioRoutes?.['*'], undefined);
+    assert.deepEqual(resolveActiveRegistry({...auto,reviewed}).config.scenarioRoutes?.['*'], {needsLocalTarget:true});
     const {reviewed:_off,...restored} = auto; assert.deepEqual(restored,fixed);
     for(const value of [false,undefined,'true',1]) rejectConfig({...old,reviewed:{...reviewed,useAutomaticPool:value}},/useAutomaticPool/);
     for(const preference of ['balanced','quality','cost','speed'] as const) {

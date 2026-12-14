@@ -411,7 +411,7 @@ test('installed DSH child enforces worktree and isolated runtime mounts with rea
   await mount('dsh-session-persistence-jsonl', { root: join(dir, 'sessions'), compression: 'none' }, true);
   await mount('dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' });
   await mount('dsh-session-data-persisted');
-  await mount('dsh-agent-loop', { agents: [] });
+  await mount('dsh-agent-loop', {});
   await mount('dsh-subprocess-local');
   await mount('dsh-sandbox-local');
   await mount('dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: repo });

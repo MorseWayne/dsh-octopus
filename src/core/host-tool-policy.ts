@@ -70,12 +70,21 @@ export function effectiveHostCapabilitiesConfig(cfg?: LocalAgentHostCapabilities
   return cfg ?? createDefaultHostCapabilitiesConfig();
 }
 
+// Delegated agents cannot change the owner's execution host or delegate recursively.
+// AGY main conversations can expose local_agent_* but never the retired tool family.
+const nativeControlTools = new Set([
+  'subagent', 'smart_subagent', 'reviewed_subagent', 'list_agents', 'wait_agent', 'send_message',
+  'list_subagent_models', 'octopus_delegate', 'octopus_status', 'octopus_cancel', 'change_host', 'list_host',
+]);
+export function isNativeControlTool(name: string): boolean {
+  return nativeControlTools.has(name) || name.startsWith('team_task_') || name.startsWith('subagent_');
+}
+
 const blockedTools = new Set<string>([
-  'subagent', 'smart_subagent', 'reviewed_subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message',
-  'list_subagent_models', 'octopus_delegate', 'octopus_status', 'octopus_cancel', 'local_agent_delegate',
+  'local_agent_delegate',
   'local_agent_status', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'workflow', 'ask_user_question', 'agy_acp_tool',
   'agy_read_history', 'run_code', 'create_skill', 'timeline_tree', 'timeline_tasks', 'timeline_reply', 'timeline_pull',
-  'exit_plan_mode', 'team_task_create', 'team_task_update',
+  'exit_plan_mode',
   'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'pwsh', 'job_list', 'job_output', 'job_kill',
   'enter_worktree', 'exit_worktree', 'create_worktree', 'working_directory', 'todo_write', 'ops_inspect_local_file',
   'ops_glob', 'ops_grep', 'ops_read_files', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_diff', 'ops_stat',
@@ -96,8 +105,6 @@ const KNOWN_DSH_BUILTIN_TOOLS = new Set<string>([
   'get_goal',
   'create_goal',
   'update_goal',
-  'team_task_list',
-  'team_task_get',
   'plugin_manager',
   'cordis_inspect',
 ]);
@@ -128,7 +135,7 @@ export function isMnemonReadOnlyTool(name: string): boolean {
 }
 
 export function isUnshareableHostTool(name: string): boolean {
-  return blockedTools.has(name) || name.startsWith('terminal_') || name.startsWith('user_terminal_');
+  return isNativeControlTool(name) || blockedTools.has(name) || name.startsWith('terminal_') || name.startsWith('user_terminal_');
 }
 
 export function parseMcpToolServerName(name: string): string | undefined {

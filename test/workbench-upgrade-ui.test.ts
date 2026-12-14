@@ -354,7 +354,8 @@ test('scenario editor renders seven primary rows, folds benchmarks on demand, re
   for (const dict of [en, zh]) {
     const html = renderToStaticMarkup(React.createElement(ScenarioRoutes, {t:makeT(dict), draft, editor:{}, disabled:false}));
     const [visible, details] = html.split('<details');
-    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 21);
+    assert.equal((visible!.match(/role="combobox"/g) ?? []).length, 20);
+    assert.doesNotMatch(visible!, /dsh-first|local-first|DSH 子助手优先|DSH subagents first/);
     assert.match(visible!, /aria-expanded="false"[^>]*>(?:Expand benchmarks|展开跑分)/);
     assert.match(visible!, /Use model default|使用模型默认强度/);
     assert.match(visible!, /global fallback model is configured|已设置全局兜底模型/);

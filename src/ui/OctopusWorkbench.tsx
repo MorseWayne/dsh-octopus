@@ -276,6 +276,7 @@ export function TaskForm({
     e?.channel === 'local' && (!agent || e.agent === agent) && (!model.trim() || e.model === model.trim()) ? [e] : []);
   const candidates = matching.filter(e => e.agent !== 'opencode' || !e.accountId || !ocStatus || hasBinding(e.model, e.accountId));
   const staleBinding = matching.length > 0 && !candidates.length;
+  const paused = rule?.needsLocalTarget && !agent && !model.trim();
   const blocked = staleBinding && !pin;
   const active = agent === 'opencode' ? candidates[0] ?? matching[0] : preferred;
   const ocRule = active?.channel === 'local' && active.agent === 'opencode' &&
@@ -299,7 +300,7 @@ export function TaskForm({
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (blocked || modelIssue || (needsKey && !selected)) return;
+    if (paused || blocked || modelIssue || (needsKey && !selected)) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const value = (key: string) => String(fields.get(key) ?? '').trim();
@@ -599,10 +600,13 @@ export function TaskForm({
             </label>}
           </details>
         )}
+        {paused && <span role="alert">{zh
+          ? '旧 DSH 路由已暂停。请指定本地代理，或在场景路由中确认新目标。'
+          : 'This legacy DSH route is paused. Choose a local agent or confirm a replacement in Scenario routing.'}</span>}
         {blocked && <span role="alert">{zh
           ? '此场景的 OpenCode 旧绑定不可用。请在「场景路由」解除或修复旧绑定，或为本次任务另选模型或绑定。'
           : 'The saved OpenCode binding is unavailable. Clear or repair it in Scenario routing, or choose a different model or binding for this task.'}</span>}
-        <button className="oct-primary" disabled={busy || unavailable || blocked || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
+        <button className="oct-primary" disabled={busy || unavailable || paused || blocked || !!modelIssue || (needsKey && !selected) || !categories.entries.length}>
           {busy ? '…' : t(simulator ? 'octopusSimulate' : 'octopusStart')}
         </button>
       </fieldset>

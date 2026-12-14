@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.en.svg" alt="DSH Octopus — One brain, many specialized tentacles for DeepSeek Harness" width="100%" />
+<h1>DSH Octopus</h1>
 
 <p>
   <strong>English</strong> · <a href="README.zh.md">简体中文</a>
@@ -8,14 +8,14 @@
 
 <p>
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-2.1.0-547DAE?style=flat-square" alt="Version 2.1.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
+  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
   <strong>One brain, many tentacles — the multi-agent Dispatch Center &amp; workbench for DeepSeek Harness (DSH).</strong><br />
-  Coordinate DSH native subagents, Codex CLI, Antigravity (AGY) and OpenCode in one workspace.
+  Delegate from DSH to Codex CLI, Antigravity (AGY) and OpenCode.
 </p>
 
 <p>
@@ -38,9 +38,9 @@ Every AI coding agent has its own sweet spot:
 - **Codex CLI** excels at deep engineering refactors, complex debugging, rigorous code reviews, and high-speed terminal execution;
 - **Antigravity (AGY)** shines across frontier multi-model workflows (Gemini / Claude), visual &amp; frontend tasks, broad repository discovery, and flexible multi-account scheduling;
 - **OpenCode** can use your current signed-in providers and free keyless models. Save scenario routes or enable isolated edits when needed.
-- **DSH native subagents &amp; Agent Teams** excel at direct API channel routing, structured team delegation, and persistent host context.
 
-**DSH Octopus does not treat local agents as a workaround — it brings them together so each agent contributes its native strengths under one unified DSH brain.**
+
+**Octopus delegates only to local agents.** DSH manages its own subagents and Teams independently.
 
 You describe the task in DSH, and **DSH Octopus** handles the rest:
 1. Chooses an executor, model and reasoning effort using available account and quota information.
@@ -53,7 +53,7 @@ You describe the task in DSH, and **DSH Octopus** handles the rest:
 ## ✨ Why DSH Octopus?
 
 ### 1. Coordinate each agent's strengths instead of working in silos
-Use the same Dispatch Center for Codex CLI, the embedded AGY engine, OpenCode and DSH native subagents. Choose a model for a single task, save a primary and fallback for a scenario, or let Octopus choose among eligible agents.
+Use the same Dispatch Center for Codex CLI, the embedded AGY engine, and OpenCode. Choose a model for a single task, save a primary and fallback for a scenario, or let Octopus choose among eligible agents.
 
 ### 2. Share DSH tools with Codex and AGY
 Maintaining separate prompts, Skills, web/image readers, and MCP servers across multiple CLIs gets old fast.  
@@ -104,7 +104,7 @@ Once enabled, open **Dispatch Center** from the DSH left sidebar:
 - **Worktrees**: Inspect isolated checkouts, outstanding changes and cleanup eligibility.
 - **Work style** sets delegation, file write policy, agent permissions, reasoning effort and worktree automation.
 - **Agents &amp; accounts** lets you enable Codex, AGY and OpenCode, refresh detection, inspect models, manage accounts and choose shared DSH tools. AGY’s main-chat tools have separate settings.
-- **Scenario routing** controls which agents participate in automatic routing, channel priority and primary and fallback models. You can also check benchmarks and preview routes with saved settings.
+- **Scenario routing** controls which agents participate in automatic routing, and primary and fallback models. You can also check benchmarks and preview routes with saved settings.
 
 ### 2. `/octo` Slash Command in Any Chat
 Check status or simulate routes without leaving your conversation:
@@ -119,11 +119,11 @@ Check status or simulate routes without leaving your conversation:
 ### 3. Seamless Main-Session Delegation Tools
 Your lead assistant calls these automatically based on your delegation mode:
 - **`local_agent_delegate`**: Selects a local agent, model, effort and account. Scouting and review default to read-only; development tasks follow the write policy. On `resume_run_id`, request any extra `read_paths` again. Handoffs are read-only unless you explicitly transfer an eligible worktree to the next agent.
-- **OpenCode** supports one-off requests, saved routes and [opt-in automatic routing](#using-opencode). In the original chat, an approved keyless read-only turn can use `sharedContext: true` to look up projected code, repository docs, project Mnemon documents and memories, standalone skills and Team tasks. Only authorized sources are available. `requiresMcpBridge` alone requests Team queries.
+- **OpenCode** supports one-off requests, saved routes and [opt-in automatic routing](#using-opencode). In the original chat, an approved keyless read-only turn can use `sharedContext: true` to look up projected code, repository docs, project Mnemon documents and memories, standalone skills. Only authorized sources are available.
 - **Separate approvals** apply to `fork_run_id`, which resends the original conversation, and `worktree: true` with one `editPaths` entry, which creates a single-file proposal for review or discard. Neither can be combined with shared context. No production image model has been approved.
 - **One DSH skill for OpenCode**. Keep the skill in DSH. With global sharing and **DSH skills** enabled, ask the lead to use `local_agent_delegate` with `"agent": "opencode"` and one exact `skillName`, or name it again on a bound `resume_run_id`. Choose a model-visible, standalone text guide up to 16 KiB. No folders, scripts, attachments or MCP access travel with it. Check the skill name and model before approving the one-time export to OpenCode Zen. Denial stops the task. Omitting the name skips injection, but text already in conversation history cannot be recalled and may be used again.
-- Team leads use `octopus_delegate`, `octopus_status`, and `octopus_cancel` to start, inspect, and cancel routed team tasks.
-- **`smart_subagent`**: Select an eligible local agent or DSH subagent using scenario rules, current permissions and task requirements.
+- Use **`local_agent_worktree`** to inspect and review isolated changes.
+
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**: Inspect live catalogs/quotas, read retained turn outputs, or stop background runs.
 
 Read the settlement receipt for the exact `runId` **and** `turn`: an ACP stop is not a delivered answer, and a submitted task report is not acceptance. Check the evidence and remaining gaps before merging. The offline `node scripts/agy-readonly-metrics.mjs <turn-history-directory>` command groups instrumented read-only AGY turns by peer version without printing prompts, paths, commands or account IDs. See the [receipt and metrics guide (中文)](docs/local-agent-delivery.zh.md).
@@ -134,14 +134,15 @@ Read the settlement receipt for the exact `runId` **and** `turn`: an ACP stop is
 
 ### Step 1: Install the plugin
 
-**DSH Web (recommended)**  
-Go to **Plugins → Add plugin**, enter `dsh-octopus@2.1.0`, install and enable it. Restart DSH and refresh if prompted.
-
-**CLI** (replace `web` with your target profile if needed)
+Use DSH `0.3.0-rc.1`. Build in this checkout, link the absolute path into the Web profile and enable Octopus in Plugins.
 
 ```bash
-dsh plugin --profile web add dsh-octopus@2.1.0
+npm ci
+npm run build
+dsh plugin --profile web add "link:$PWD"
 ```
+
+Existing local routes are retained. Reselect paused native targets in Scenario routing. Confirm a promoted OpenCode fallback before using a signed-in model or a named account.
 
 ### Step 2. Check your agents
 
@@ -155,7 +156,7 @@ Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI 
 
 In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode defaults to off. Its single switch covers verified free keyless models and eligible signed-in models across providers. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
 
-Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Channel priority and third-party adapter policies are unchanged.
+Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Third-party adapter policies are unchanged.
 
 Under **Work style**, Codex and AGY follow the global file write policy. OpenCode requires separate permission for each write mode. Switching modes grants no new permission. A previous grant applies again when its mode is selected. Uncheck it and save to revoke it even while inactive. The main session must allow writes. Code review and scouting default to read-only.
 
@@ -196,12 +197,12 @@ One isolated 2.5.1 check found 13 keyless models and 74 additional paid entries 
 
 </details>
 
-Use **Work style** for delegation, write access and effort. Set channel priority and fallback models in **Scenario routing**. This window shares a draft across the workbench, inline settings and plugin details. Authorize DSH models separately in DSH’s subagent settings.
+Use **Work style** for delegation, writes and effort. Use **Scenario routing** for local agents and primary and fallback models. Both share one draft.
 
 **Fill empty scenarios** skips groups with a primary, a fallback or an incompatible effort. **Preview replacements** shows model, account and effort changes. Confirm to update the draft, then save to use the new rules.
 
 ### Step 3: Start collaborating
-- **Delegate naturally in chat**: Ask your lead assistant to investigate, build, refactor, or review—it automatically routes to the best-fit local agent or DSH subagent and brings results back.
+- **Delegate naturally in chat**: Ask your lead assistant to investigate, build, refactor, or review—it automatically routes to the best-fit local agent and brings results back.
 - **Dispatch directly in Workbench** to start parallel tasks and review changes. To preview local execution first, open **Scenario routing**.
 
 **Workbench inputs.** Start, resume, enqueue and steer accept inline `images` on compatible executors. OpenCode accepts text only. Handoffs cannot carry images. Use the chat delegation tool for `image_paths` or extra `read_paths` on a supported executor. Workbench rejects both kinds of path. Start, resume and handoff accept `requireTaskReport`, `accountId` and AGY-only `approvalPolicy`, including their snake_case aliases. Resume keeps the original account and cannot relax approval. Queue actions reject these options.
@@ -221,9 +222,7 @@ Use **Work style** for delegation, write access and effort. Set channel priority
 
 ## 🔀 Task Routing &amp; Architecture
 
-<p align="center">
-  <img src="docs/images/routing-flow.en.svg" alt="DSH Octopus routing and execution workflow diagram" width="100%" />
-</p>
+Chat or workbench → Local routing → Account and permission checks → Execution → Review
 
 DSH Octopus ships with **13 built-in task categories** spanning product engineering, quality &amp; delivery, analysis &amp; communication, and general fallbacks, plus custom category extensions:
 
@@ -233,9 +232,7 @@ DSH Octopus ships with **13 built-in task categories** spanning product engineer
 
 Switch freely between **3 delegation modes** depending on how proactive you want your lead assistant to be:
 
-<p align="center">
-  <img src="docs/images/delegation-modes.en.svg" alt="Comparison of three delegation modes: Passive, Specialist-first, Orchestrator" width="100%" />
-</p>
+Passive mode waits for explicit requests. Specialist-first delegates specialist work. Lead coordinator delegates independent tasks and verifies results.
 
 ### Benchmark board and open routing
 
@@ -243,7 +240,7 @@ In **Dispatch Center → Scenario routing**, expand benchmarks to refresh either
 
 The host stores validated summaries and source URLs under `<stateDir>/benchmarks/`, one atomic snapshot per source. Opening the board or dispatching a task reads the cache. A failed refresh shows its error and retains the last successful snapshot, including after restart. First use starts empty. Manual imports share concurrent requests for the same source, allow up to eight concurrent submissions and time out after two minutes.
 
-**When no model is specified** uses the saved local-first or DSH-first preference for open choices. Explicit routes and Team task ownership retain their existing dispatch boundaries. A channel change requires a confirmed pre-start exclusion. Account quota, supported effort, task capabilities and declared tools are checked at dispatch. The board previews a routine text task with the current effort policy and known grants. Filling the table edits the draft.
+**Without a model pin**, Octopus uses local scenario rules or eligible automatic participants. It reports blockers and never resubmits a started task.
 
 FrontierCode informs repository implementation work in the development group. Terminal-Bench informs terminal work in development and debugging. Review, architecture, visual and writing tasks use scenario presets. All eligible combinations with an exact suite, agent, model and actual effort match are compared, even if an earlier candidate has no score. With at least two matches, only the measured leader can move to the front: its lead over every comparator must exceed two percentage points and the sum of their reported confidence half-widths. Otherwise the preset order stands. Missing or ambiguous scores never count as zero; every candidate other than a promoted leader keeps its relative order. Capability Atlas and Artificial Analysis remain model-level references.
 

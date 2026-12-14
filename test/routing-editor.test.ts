@@ -2,27 +2,15 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BUILTIN_IDS, CLASSIC7_IDS, CUSTOM_CATEGORY_TEMPLATES, MAX_CUSTOM_CATEGORIES } from '../src/core/categories.ts';
 import { Config, readRoutingConfig, readRoutingSettings } from '../src/adapter/dsh/config.ts';
-import { legacyScenarioTarget, resolveActiveRegistry, usesSmartPool } from '../src/core/active-registry.ts';
 import { scenarioRule } from '../src/core/scenario-routing.ts';
-import { previewRecommendations } from '../src/core/recommendations.ts';
-import type { ModelCatalog } from '../src/core/recommendations.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
 import {
-  inspectModelGrants, isAllowedModelArray, requiredModelRoutes,
-} from '../src/ui/model-grants.ts';
-import {
-  RoutingEditor, routingConfigMutations, routingConfigToDraft, routingDraftIssue, routingDraftToConfig, routingFormConfig, routingRequiredGrantRoutes,
+  RoutingEditor, routingConfigMutations, routingConfigToDraft, routingDraftIssue, routingDraftToConfig, routingFormConfig,
 } from '../src/ui/routing-editor.ts';
 import type { RoutingForm, RoutingFormSnapshot, RoutingFormValue, RoutingMutation } from '../src/ui/routing-editor.ts';
 import { createDefaultHostCapabilitiesConfig } from '../src/core/host-tool-policy.ts';
 import { createDefaultLocalAgentsConfig, WORKTREE_CHECK_DEFAULTS } from '../src/core/local-agents.ts';
 
-const available: ModelCatalog = {
-  groups: [{ id: 'openai', name: 'OpenAI', models: [
-    { id: 'gpt-5-mini', name: 'Mini', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
-    { id: 'gpt-5-codex', name: 'Codex' },
-  ] }], failures: [],
-};
 function v3(): RoutingFormValue { return { routing: createDefaultRoutingConfig() }; }
 
 class FakeForm implements RoutingForm {
@@ -74,15 +62,15 @@ it('migrates legacy smart settings with only the Octopus routing form', async ()
     primary: { channel: 'local', agent: 'codex', model: 'gpt-6.2-astra' },
     fallback: { channel: 'dsh', provider: 'api', model: 'ready' },
   } } });
-  assert.equal(await editor.save({ catalogReady: false }), true);
+  assert.equal(await editor.save(), true);
   assert.equal(form.writes.length, 1);
   assert.deepEqual(form.writes[0]!.ops.map(op => ({ op: op.op, path: op.path })), [{ op: 'set', path: ['routing'] }]);
   const saved = form.state.value!.routing!;
-  assert.deepEqual(saved.smart, { mode: 'best-effort' });
+  assert.equal(saved.smart, undefined);
   assert.equal(saved.candidatePool, undefined);
   assert.equal(saved.preference, undefined);
-  assert.deepEqual(saved.builtins.deep, initial.builtins.deep);
-  assert.deepEqual(saved.scenarioRoutes?.engineering?.fallback, { channel: 'dsh', provider: 'api', model: 'ready' });
+  assert.equal(saved.builtins.deep, undefined);
+  assert.equal(saved.scenarioRoutes?.engineering?.fallback, undefined);
   editor.dispose();
 });
 
@@ -90,7 +78,7 @@ describe('V3 routing form and draft helpers', () => {
   it('renders all 13 built-ins enabled by default and produces normalized V3 config', () => {
     const draft = routingConfigToDraft(createDefaultRoutingConfig());
     assert.deepEqual(Object.keys(draft.builtins), BUILTIN_IDS);
-    assert.ok(BUILTIN_IDS.every(id => draft.builtins[id].enabled && draft.builtins[id].binding.mode === 'default'));
+    assert.ok(BUILTIN_IDS.every(id => draft.builtins[id].enabled));
     assert.deepEqual(draft.custom, []);
     assert.equal(draft.historyLimit, '100');
     assert.equal(routingDraftIssue(draft), undefined);
@@ -117,149 +105,6 @@ describe('V3 routing form and draft helpers', () => {
     assert.notEqual(writes[0]!.value, source);
   });
 
-  it('validates history limits and active explicit catalog entries only', () => {
-    const draft = routingConfigToDraft(createDefaultRoutingConfig());
-    for (const value of ['', ' ', '0', '1001', '1.5', 'nan']) {
-      draft.historyLimit = value;
-      assert.equal(routingDraftIssue(draft)?.reason, 'history');
-    }
-    draft.historyLimit = '100';
-    draft.builtins.quick.binding = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini', reasoningEffort: 'low' };
-    assert.equal(routingDraftIssue(draft, undefined, false)?.reason, 'catalogRequired');
-    assert.equal(routingDraftIssue(draft, available), undefined);
-
-    // Stale effort on enabled category fails; disabling the category allows saving with dormant binding.
-    draft.builtins.quick.binding = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini', reasoningEffort: 'high' };
-    assert.equal(routingDraftIssue(draft, available)?.field, 'effort');
-    draft.builtins.quick.enabled = false;
-    assert.equal(routingDraftIssue(draft, available), undefined);
-    assert.equal(routingDraftIssue(draft, undefined, false), undefined);
-  });
-
-  it('allows disabling all categories even if defaultTarget points to an unavailable catalog model', () => {
-    const draft = routingConfigToDraft(createDefaultRoutingConfig());
-    draft.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'removed-model' };
-    assert.equal(routingDraftIssue(draft, available)?.field, 'model');
-    for (const id of BUILTIN_IDS) draft.builtins[id].enabled = false;
-    assert.equal(routingDraftIssue(draft, available), undefined);
-    assert.equal(routingDraftIssue(draft, undefined, false), undefined);
-  });
-
-  it('rejects failed provider groups for active bindings', () => {
-    const draft = routingConfigToDraft(createDefaultRoutingConfig());
-    draft.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' };
-    const failed = { ...available, failures: [{ id: 'openai', name: 'OpenAI', message: 'timeout' }] };
-    assert.equal(routingDraftIssue(draft, failed)?.field, 'provider');
-  });
-});
-
-describe('Read-only model grant inspection and zero-grant-write saves', () => {
-  const mini = { provider: 'openai', model: 'gpt-5-mini' };
-  const codex = { provider: 'openai', model: 'gpt-5-codex' };
-  const leftoverB = { provider: 'other', model: 'leftover-b' };
-
-  it('opts a saved V3 draft into scout recommendations and saves only octopus without touching host grants', async () => {
-    const form = new FakeForm({ routing: { ...createDefaultRoutingConfig(), builtins: {} } });
-    const editor = new RoutingEditor(form);
-    const pair = { provider: 'openai-codex', model: 'gpt-6.2-sol' };
-    const catalog: ModelCatalog = { failures: [], groups: [{ id: pair.provider, name: 'Adapter', models: [
-      { id: pair.model, name: 'Sol', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
-    ] }] };
-    const preview = () => previewRecommendations(routingDraftToConfig(editor.getSnapshot().draft!), catalog, { group: 'analysis' });
-    assert.deepEqual(preview().skippedDisabled, ['scout']);
-    editor.setBuiltinEnabled('scout', true);
-    assert.equal(editor.getSnapshot().dirty, true);
-    assert.equal(editor.applyRecommendations(preview()), true);
-    assert.equal(form.writes.length, 0);
-    assert.equal(await editor.save({ catalog }), true);
-    assert.equal(form.writes.length, 1);
-    assert.deepEqual(form.state.value!.routing!.builtins.scout, { enabled: true, binding: { mode: 'explicit', ...pair, reasoningEffort: 'low' } });
-    assert.equal(editor.getSnapshot().dirty, false);
-    editor.dispose();
-  });
-
-  it('computes required routes strictly from active effective targets', () => {
-    const config = createDefaultRoutingConfig();
-    config.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' };
-    assert.deepEqual(requiredModelRoutes(config), [mini]);
-
-    // Override all enabled built-ins to codex => defaultTarget (mini) is no longer needed!
-    for (const id of BUILTIN_IDS) {
-      config.builtins[id] = { ...config.builtins[id], binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-codex' } };
-    }
-    assert.deepEqual(requiredModelRoutes(config), [codex]);
-
-    // Disable all built-ins => zero grants required!
-    for (const id of BUILTIN_IDS) config.builtins[id] = { enabled: false, binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-codex' } };
-    assert.deepEqual(requiredModelRoutes(config), []);
-  });
-
-  it('inspects malformed, disabled, missing, and authorized allowlists read-only', () => {
-    assert.equal(isAllowedModelArray([]), true);
-    assert.equal(isAllowedModelArray([mini]), true);
-    for (const allowedModels of [null, {}, [null], [{ provider: 'openai' }], [{ provider: '', model: 'gpt-5-mini' }], [{ provider: 'openai', model: 0 }], new Array(1)]) {
-      assert.equal(isAllowedModelArray(allowedModels), false);
-      assert.deepEqual(inspectModelGrants([mini], {
-        status: 'ready', writable: true, revision: 1,
-        value: { enabled: true, allowedModels: allowedModels as never },
-      }), { kind: 'invalid', required: [mini], missing: [mini], readOnly: false });
-    }
-    assert.deepEqual(inspectModelGrants([mini, leftoverB], {
-      status: 'ready', writable: true, value: { enabled: false, allowedModels: [leftoverB] },
-    }), { kind: 'disabled', required: [mini, leftoverB], missing: [mini, leftoverB], readOnly: false });
-    assert.deepEqual(inspectModelGrants([mini], {
-      status: 'ready', writable: false, value: { enabled: false, allowedModels: [mini] },
-    }), { kind: 'disabled', required: [mini], missing: [mini], readOnly: true });
-    assert.deepEqual(inspectModelGrants([mini, codex], {
-      status: 'ready', writable: false, value: { enabled: true, allowedModels: [codex] },
-    }), { kind: 'missing', required: [mini, codex], missing: [mini], readOnly: true });
-    assert.deepEqual(inspectModelGrants([mini], {
-      status: 'ready', writable: false, value: { enabled: true, allowedModels: [mini, leftoverB] },
-    }), { kind: 'authorized', required: [mini], missing: [], readOnly: false });
-  });
-
-  it('performs zero writes on unchanged config even with unauthorized bindings and disabled grants', async () => {
-    const config = createDefaultRoutingConfig();
-    config.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' };
-    const form = new FakeForm({ routing: config });
-    const editor = new RoutingEditor(form);
-    assert.equal(await editor.save({ catalog: available }), false);
-    assert.equal(form.writes.length, 0);
-    editor.dispose();
-  });
-
-  it('saves history with an unchanged binding, but still checks new bindings and invalid fields', async () => {
-    for (const catalog of [undefined, { groups: [], failures: [] }]) {
-      const config = createDefaultRoutingConfig();
-      config.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'gpt-5-codex' };
-      config.builtins.deep = { binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' } };
-      const form = new FakeForm({ routing: config });
-      const editor = new RoutingEditor(form);
-
-      // Structural validation still blocks invalid historyLimit even when catalog is unavailable.
-      editHistory(editor, '0');
-      assert.equal(await editor.save({ catalogReady: false }), false);
-      assert.equal(editor.getSnapshot().issue?.reason, 'history');
-      assert.equal(form.writes.length, 0);
-
-      // Valid unrelated historyLimit saves cleanly without catalog and without touching grants.
-      const nextHistory = 42;
-      editHistory(editor, String(nextHistory));
-      assert.equal(await editor.save(catalog ? { catalog } : { catalogReady: false }), true);
-      assert.equal(form.writes.length, 1);
-      assert.equal(form.state.value!.routing!.historyLimit, nextHistory);
-      assert.deepEqual(form.state.value!.routing!.builtins.deep, config.builtins.deep);
-      assert.deepEqual(form.state.value!.routing!.defaultTarget, config.defaultTarget);
-
-      // Newly binding a category to an unverified model still fails catalog check when catalog is unavailable.
-      editor.setSectionBinding('quick', { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' });
-      assert.equal(await editor.save({ catalogReady: false }), false);
-      assert.equal(editor.getSnapshot().issue?.reason, 'catalogRequired');
-      assert.equal(form.writes.length, 1);
-      editor.dispose();
-    }
-  });
-
   it('does zero host grant writes on discard, refused conflict, transport error, and retry, while preserving conflict handling', async () => {
     const config = createDefaultRoutingConfig();
     config.defaultTarget = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' };
@@ -275,21 +120,21 @@ describe('Read-only model grant inspection and zero-grant-write saves', () => {
     // Refused save and transport failure preserve draft and perform zero grant writes.
     editHistory(editor, '42');
     form.reject = true;
-    assert.equal(await editor.save({ catalog: available }), false);
+    assert.equal(await editor.save(), false);
     assert.equal(editor.getSnapshot().error?.kind, 'refused');
     assert.equal(editor.getSnapshot().draft?.historyLimit, '42');
     assert.equal(form.writes.length, 1);
 
     form.reject = false;
     form.transportError = true;
-    assert.equal(await editor.save({ catalog: available }), false);
+    assert.equal(await editor.save(), false);
     assert.equal(editor.getSnapshot().error?.kind, 'transport');
     assert.equal(editor.getSnapshot().draft?.historyLimit, '42');
     assert.equal(form.writes.length, 2);
 
     // Retry writes only octopus and zero grants.
     form.transportError = false;
-    assert.equal(await editor.save({ catalog: available }), true);
+    assert.equal(await editor.save(), true);
     assert.equal(form.state.value!.routing!.historyLimit, 42);
     assert.equal(form.writes.length, 3);
     editor.dispose();
@@ -297,35 +142,6 @@ describe('Read-only model grant inspection and zero-grant-write saves', () => {
 });
 
 describe('RoutingEditor V3 behaviors, presets, custom categories & recommendations', () => {
-  it('switches classic7 / all presets without clearing bindings or custom categories', async () => {
-    const config = createDefaultRoutingConfig();
-    config.builtins['backend-data'] = { binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-codex' } };
-    config.custom.push({
-      id: 'custom-evidence-check', name: '证据核验', purpose: 'Verify API facts with citations',
-      enabled: true, proactive: false, binding: { mode: 'default' },
-    });
-    const form = new FakeForm({ routing: config });
-    const editor = new RoutingEditor(form);
-
-    editor.applyBuiltinPreset('classic7');
-    const draft = editor.getSnapshot().draft!;
-    for (const id of BUILTIN_IDS) {
-      assert.equal(draft.builtins[id].enabled, CLASSIC7_IDS.includes(id));
-    }
-    assert.deepEqual(draft.builtins['backend-data'].binding, { mode: 'explicit', provider: 'openai', model: 'gpt-5-codex' });
-    assert.equal(draft.custom.length, 1);
-    assert.equal(draft.custom[0]!.enabled, true);
-    assert.equal(form.writes.length, 0); // Not auto-saved
-
-    assert.equal(draft.builtins.scout.enabled, false);
-    editor.setBuiltinEnabled('scout', true);
-    assert.equal(Object.values(editor.getSnapshot().draft!.builtins).filter(c => c.enabled).length, 8);
-    editor.applyBuiltinPreset('all');
-    assert.ok(BUILTIN_IDS.every(id => editor.getSnapshot().draft!.builtins[id].enabled));
-    assert.equal(editor.getSnapshot().dirty, false); // Back to saved state
-    editor.dispose();
-  });
-
   it('supports custom category CRUD, template seeding, Chinese slug fallback, ID lock after save, and max 8 limit', async () => {
     const form = new FakeForm();
     const editor = new RoutingEditor(form);
@@ -392,43 +208,17 @@ describe('RoutingEditor V3 behaviors, presets, custom categories & recommendatio
     editor.dispose();
   });
 
-  it('applies scoped recommendations, skips disabled built-ins, preserves custom categories, and rejects stale previews', async () => {
-    const config = createDefaultRoutingConfig();
-    config.builtins['backend-data'] = { enabled: false };
-    config.custom.push({
-      id: 'custom-evidence-check', name: 'Evidence', purpose: 'Verify APIs',
-      enabled: true, proactive: false, binding: { mode: 'default' },
-    });
-    const form = new FakeForm({ routing: config });
-    const editor = new RoutingEditor(form);
-
-    const preview = previewRecommendations(routingDraftToConfig(editor.getSnapshot().draft!), available, { group: 'implementation' });
-    assert.ok(preview.skippedDisabled.includes('backend-data'));
-    assert.ok(preview.changes.every(change => change.category !== 'backend-data'));
-    assert.equal(editor.applyRecommendations(preview, 1), true);
-    assert.equal(editor.getSnapshot().draft!.custom[0]!.persisted, true);
-    assert.equal(editor.getSnapshot().draft!.custom[0]!.binding.mode, 'default');
-
-    // Stale preview after local edit is refused
-    const preview2 = previewRecommendations(routingDraftToConfig(editor.getSnapshot().draft!), available);
-    editHistory(editor, '55');
-    assert.equal(editor.applyRecommendations(preview2, 1), false);
-    assert.equal(editor.getSnapshot().error?.kind, 'previewChanged');
-    assert.equal(form.writes.length, 0);
-    editor.dispose();
-  });
-
   it('edits behavior atomically in routing and allows behavior-only save without catalog loaded', async () => {
     const config = createDefaultRoutingConfig();
     config.builtins.writing = { binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' } };
     const form = new FakeForm({ routing: config });
     const editor = new RoutingEditor(form);
 
-    editor.editBehavior({ delegationMode: 'orchestrator', strict: true, guidance: false });
+    editor.editBehavior({ delegationMode: 'orchestrator', guidance: false });
     assert.equal(editor.getSnapshot().dirty, true);
-    assert.equal(await editor.save({ catalogReady: false }), true);
+    assert.equal(await editor.save(), true);
     assert.equal(form.writes.length, 1);
-    assert.deepEqual(form.state.value?.routing?.behavior, { guidance: false, delegationMode: 'orchestrator', strict: true });
+    assert.deepEqual(form.state.value?.routing?.behavior, { guidance: false, delegationMode: 'orchestrator', strict: false });
     assert.equal(editor.getSnapshot().dirty, false);
     assert.equal(editor.getSnapshot().notice, 'saved');
     editor.dispose();
@@ -460,67 +250,11 @@ describe('RoutingEditor V3 behaviors, presets, custom categories & recommendatio
   });
 });
 
-it('computes required grant routes only for enabled custom and builtin categories while saves write zero grants', async () => {
-  const route = (model: string) => ({ channel: 'dsh' as const, provider: 'api', model });
-  const config = createDefaultRoutingConfig();
-  for (const id of BUILTIN_IDS) config.builtins[id] = { enabled: id === 'deep' || id === 'quick' };
-  config.custom = ['on', 'off'].map(s => ({
-    id: 'custom-' + s, name: s, purpose: s, enabled: s === 'on', proactive: false, binding: { mode: 'default' as const },
-  }));
-  config.scenarioRoutes = {
-    deep: { primary: route('exact'), fallback: route('backup') },
-    engineering: { primary: route('shadowed') },
-    architecture: { primary: route('disabled-group') },
-    '*': { primary: route('global'), fallback: route('backup') },
-    'custom-on': { primary: { channel: 'local', agent: 'agy', model: 'local' }, fallback: route('custom') },
-    'custom-off': { primary: route('disabled-custom') },
-  };
-  const form = new FakeForm({ routing: config });
-  const editor = new RoutingEditor(form);
-  const expected = ['backup', 'custom', 'exact', 'global'];
-  assert.deepEqual(requiredModelRoutes(config).map(r => r.model).sort(), expected);
-  assert.equal(await editor.save(), false);
-  assert.equal(form.writes.length, 0);
-  editHistory(editor, '88');
-  assert.equal(await editor.save(), true);
-  assert.equal(form.writes.length, 1);
-  assert.equal(form.state.value!.routing!.historyLimit, 88);
-  editor.dispose();
-});
-
-it('keeps no-op legacy config untouched and migrates only on explicit edit with zero grant writes', async () => {
-  const config: ParsedRoutingConfig = createDefaultRoutingConfig();
-  config.smart = { mode: 'best-effort', reviewer: { provider: 'old', model: 'reviewer', allowScenarioData: true } };
-  config.preference = 'cost';
-  config.candidatePool = [];
-  config.builtins.deep = { binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' } };
-  const form = new FakeForm({ routing: config });
-  const editor = new RoutingEditor(form);
-  editor.setScenarioRule('engineering', { effort: 'low' });
-  editor.setScenarioRule('engineering', {});
-  assert.equal(Object.hasOwn(editor.getSnapshot().draft!, 'scenarioRoutes'), false);
-  assert.equal(editor.getSnapshot().dirty, false);
-  assert.equal(await editor.save({ catalog: available }), false);
-  assert.deepEqual(form.writes, []);
-  assert.deepEqual(form.state.value!.routing, config);
-
-  // An explicit edit migrates legacy fields without touching host grants even when catalog is unavailable.
-  editHistory(editor, '64');
-  assert.equal(await editor.save({ catalogReady: false }), true);
-  assert.equal(form.writes.length, 1);
-  assert.equal(form.state.value!.routing!.historyLimit, 64);
-  assert.deepEqual(form.state.value!.routing!.smart, { mode: 'best-effort' });
-  assert.equal(form.state.value!.routing!.preference, undefined);
-  assert.equal(form.state.value!.routing!.candidatePool, undefined);
-  assert.deepEqual(form.state.value!.routing!.builtins.deep, config.builtins.deep);
-  editor.dispose();
-});
-
 it('fills only blank scenario groups, preserves compatible effort-only rows, skips incompatible effort without changing it, and ignores rows edited during discovery', async () => {
   const form = new FakeForm();
   const editor = new RoutingEditor(form);
-  const primary = { channel: 'dsh' as const, provider: 'native', model: 'ready' };
-  const compatOnly = { channel: 'dsh' as const, provider: 'native', model: 'supports-low' };
+  const primary = { channel: 'local' as const, agent: 'codex', model: 'ready' };
+  const compatOnly = { channel: 'local' as const, agent: 'codex', model: 'supports-low' };
   // engineering already has fallback -> whole group must remain untouched; debugging-qa has only compatible effort -> keeps effort and fills primary;
   // writing-creative has only incompatible effort -> skipped without silently dropping effort.
   editor.setScenarioRule('engineering', { effort: 'low', fallback: primary });
@@ -597,7 +331,7 @@ it('tracks dirtySections accurately across basics, agents, routing, reverts back
       hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false },
     },
     effortProfile: { preset: 'fast' },
-    scenarioRoutes: { engineering: { primary: { channel: 'dsh', provider: 'openai', model: 'gpt-5-mini' } } },
+    scenarioRoutes: { engineering: { primary: { channel: 'local', agent: 'codex', model: 'gpt-5-mini' } } },
   });
   assert.deepEqual(editor.getSnapshot().dirtySections, ['basics', 'agents', 'routing']);
 
@@ -645,8 +379,8 @@ it('tracks dirtySections accurately across basics, agents, routing, reverts back
   assert.equal(editor.getSnapshot().draft?.historyLimit, '88');
   editor.editBehavior({ delegationMode: 'specialist-first' });
   form.delay = true;
-  const p1 = editor.save({ catalogReady: false });
-  const p2 = editor.save({ catalogReady: false });
+  const p1 = editor.save();
+  const p2 = editor.save();
   assert.equal(form.writes.length, 1, 'concurrent saves must deduplicate into a single mutate call');
   form.pending!();
   assert.deepEqual(await Promise.all([p1, p2]), [true, true]);
@@ -663,7 +397,7 @@ it('handles Preview Replace diffs, effort clearing, cancel/no-auto-save, and gua
   const editor = new RoutingEditor(form);
   const oldPrimary = { channel: 'local' as const, agent: 'codex', model: 'gpt-6.2-astra', accountId: 'acct-a' };
   const newPrimary = { channel: 'local' as const, agent: 'agy', model: 'gemini-4-neon' };
-  const fallback = { channel: 'dsh' as const, provider: 'openai', model: 'gpt-5-mini' };
+  const fallback = { channel: 'local' as const, agent: 'codex', model: 'gpt-5-mini' };
   editor.setScenarioRule('engineering', { primary: oldPrimary, fallback, effort: 'max' });
   editor.setScenarioRule('*', { primary: oldPrimary });
   editor.setScenarioRule('deep', { primary: oldPrimary });
@@ -721,7 +455,7 @@ it('handles Preview Replace diffs, effort clearing, cancel/no-auto-save, and gua
 });
 
 describe('shared routing draft boundaries', () => {
-  const primary = { channel: 'dsh', provider: 'openai', model: 'gpt-5-mini' } as const;
+  const primary = { channel: 'local', agent: 'codex', model: 'gpt-5-mini' } as const;
   const load = async () => ({ engineering: { primary } });
   const preview = async (editor: RoutingEditor, current?: () => boolean) => {
     const result = await editor.prepareScenarioReplace(load, undefined, current);
@@ -747,7 +481,7 @@ describe('shared routing draft boundaries', () => {
     assert.equal(await editor.save(), false);
     editor.edit({ ...draft(), localAgents: { ...local, worktreeAutoCleanDays: NaN } });
     assert.deepEqual(editor.getSnapshot().dirtySections, ['agents']);
-    editor.edit({ ...draft(), localAgents: { ...local, priority: 'local-first' } });
+    editor.edit({ ...draft(), localAgents: { ...local, agents: { codex: { enabled: true, autoParticipate: false }, agy: { enabled: true } } } });
     assert.deepEqual(editor.getSnapshot().dirtySections, ['routing']);
     editor.edit({ ...draft(), localAgents: { ...local, timeoutSeconds: 32 }, effortProfile: { preset: 'custom', heavy: '' } });
     assert.deepEqual(editor.getSnapshot().dirtySections, ['basics', 'agents']);
@@ -771,7 +505,7 @@ describe('shared routing draft boundaries', () => {
   });
 
   it('invalidates both discovery modes on changed settings, including undo, read-only or changed data sources', async () => {
-    for (const change of ['*', 'backend-data', 'profile', 'priority', 'source', 'readOnly', 'external', 'discard']) {
+    for (const change of ['*', 'backend-data', 'profile', 'participation', 'source', 'readOnly', 'external', 'discard']) {
       for (const mode of ['fill', 'replace']) {
         const form = new FakeForm();
         const editor = new RoutingEditor(form);
@@ -786,7 +520,7 @@ describe('shared routing draft boundaries', () => {
           case 'external': form.push(v3()); break;
           case 'discard': editor.discard(); break;
           case 'profile': editor.edit({ ...draft, effortProfile: { preset: 'fast' } }); break;
-          case 'priority': editor.edit({ ...draft, localAgents: { ...createDefaultLocalAgentsConfig(), priority: 'local-first' } }); break;
+          case 'participation': editor.edit({ ...draft, localAgents: { ...createDefaultLocalAgentsConfig(), agents: { codex: { enabled: true, autoParticipate: false }, agy: { enabled: true } } } }); break;
           default:
             editor.setScenarioRule(change, { effort: 'high' });
             editor.setScenarioRule(change, {});
@@ -863,7 +597,7 @@ describe('shared routing draft boundaries', () => {
 it('rejects save when concurrent host revision arrives before mutate completes, with zero grant writes', async () => {
   const form = new FakeForm();
   const editor = new RoutingEditor(form);
-  const primary = { channel: 'dsh' as const, provider: 'native', model: 'private' };
+  const primary = { channel: 'local' as const, agent: 'codex', model: 'private' };
   editor.setScenarioRule('quick', { primary });
   form.delay = true;
   const saving = editor.save();
@@ -883,173 +617,6 @@ describe('V3 compatibility at the settings boundary', () => {
   const reviewer = { provider: 'old', model: 'judge', allowScenarioData: true } as const;
   const reviewed = { mode: 'required', priority: 'quality', reviewer } as const;
   const smart = { mode: 'best-effort' } as const;
-  const fixed = { mode: 'explicit', provider: 'old', model: 'fixed', reasoningEffort: 'high' } as const;
-  const inherit = { mode: 'inherit' } as const;
-  const unrelated = { writing: { primary: { channel: 'local', agent: 'codex', model: 'writer' } } } as const;
-
-  function decisions(value: RoutingFormValue) {
-    const config = readRoutingConfig(Config(value));
-    assert.deepEqual(routingFormConfig(value), config);
-    const registry = resolveActiveRegistry(config);
-    return registry.entries.map(category => ({
-      id: category.id, source: category.bindingSource,
-      managed: !!scenarioRule(config.scenarioRoutes, category.id) || usesSmartPool(category, config),
-      target: legacyScenarioTarget(category, config),
-    }));
-  }
-
-  it('keeps Team dispatch, dormant defaults and per-category locks across history-only edits', async () => {
-    for (const scenarioRoutes of [undefined, unrelated]) {
-      for (const [policy, automatic] of [
-        [{ smart: { ...smart, reviewer } }, true],
-        [{ reviewed }, true],
-        [{ reviewed: { ...reviewed, useAutomaticPool: true }, defaultTarget: fixed }, true],
-        [{ smart, defaultTarget: fixed }, true],
-        [{ reviewed, defaultTarget: fixed }, false],
-        [{ defaultTarget: fixed }, false],
-        [{}, false],
-      ] as const) {
-        const initial = {
-          ...createDefaultRoutingConfig(), ...policy, preference: 'cost' as const, candidatePool: [],
-          ...(scenarioRoutes && { scenarioRoutes }),
-          builtins: { scout: { enabled: false }, quick: { binding: fixed }, debugging: { binding: inherit } },
-          custom: [fixed, inherit, { mode: 'default' } as const].map(binding => ({
-            id: 'custom-' + binding.mode, name: 'Task', purpose: 'Example', binding, enabled: true, proactive: false,
-          })),
-        };
-        const source = structuredClone(initial);
-        const form = new FakeForm({ routing: initial });
-        const editor = new RoutingEditor(form);
-        const before = decisions(form.state.value!);
-        const draft = editor.getSnapshot().draft!;
-        assert.deepEqual(draft.smart, automatic ? smart : undefined);
-        for (const key of ['reviewed', 'preference', 'candidatePool']) assert.ok(!Object.hasOwn(draft, key));
-        assert.equal(before.find(entry => entry.id === 'deep')?.managed, automatic);
-        assert.equal(before.find(entry => entry.id === 'custom-default')?.managed, automatic);
-        for (const id of ['quick', 'debugging', 'custom-explicit', 'custom-inherit']) {
-          assert.equal(before.find(entry => entry.id === id)?.managed, false);
-        }
-        assert.equal(await editor.save(), false);
-        assert.equal(form.writes.length, 0);
-        editHistory(editor);
-        assert.equal(await editor.save({ catalogReady: false }), true);
-        const saved = form.state.value!.routing!;
-        assert.deepEqual(decisions(form.state.value!), before);
-        assert.deepEqual(saved.defaultTarget, initial.defaultTarget);
-        assert.deepEqual(saved.smart, automatic ? smart : undefined);
-        assert.deepEqual(saved.scenarioRoutes, scenarioRoutes);
-        assert.deepEqual(saved.custom, initial.custom);
-        assert.deepEqual(saved.builtins.quick, initial.builtins.quick);
-        for (const key of ['reviewed', 'preference', 'candidatePool']) assert.ok(!Object.hasOwn(saved, key));
-        assert.deepEqual(initial, source);
-        assert.equal(editor.getSnapshot().dirty, false);
-        assert.equal(await editor.save(), false);
-        assert.equal(form.writes.length, 1);
-        assert.deepEqual(form.writes[0]!.ops.map(op => op.path), [['routing']]);
-        editor.dispose();
-      }
-    }
-  });
-
-  it('distinguishes absent settings, saved V3 defaults and scenario-only guidance on first edit', async () => {
-    for (const [initial, guidance, scout] of [
-      [{}, true, true],
-      [{ routing: { version: 3 } }, false, false],
-      [{ routing: createDefaultRoutingConfig() }, false, true],
-      [{ routing: { version: 3, scenarioRoutes: unrelated } }, true, false],
-    ] as const) {
-      const form = new FakeForm(initial as RoutingFormValue);
-      const editor = new RoutingEditor(form);
-      const before = decisions(form.state.value!);
-      assert.equal(readRoutingSettings(Config(initial)).smartGuidance, guidance);
-      assert.equal(editor.getSnapshot().draft!.builtins.scout.enabled, scout);
-      editHistory(editor);
-      editHistory(editor, '100');
-      assert.equal(editor.getSnapshot().dirty, false);
-      assert.equal(await editor.save(), false);
-      assert.equal(form.writes.length, 0);
-      editHistory(editor);
-      assert.equal(await editor.save(), true);
-      const after = readRoutingSettings(Config(form.state.value));
-      assert.equal(after.smartGuidance, guidance);
-      assert.equal(after.config.smart, undefined);
-      assert.equal(after.config.behavior.smartGuidance, 'routing' in initial ? undefined : true);
-      assert.deepEqual(decisions(form.state.value!), before);
-      assert.equal(editor.getSnapshot().draft!.builtins.scout.enabled, scout);
-      assert.equal(await editor.save(), false);
-      assert.equal(form.writes.length, 1);
-      editor.dispose();
-    }
-    const form = new FakeForm({});
-    const editor = new RoutingEditor(form);
-    editor.setScenarioRule('writing', unrelated.writing);
-    assert.equal(await editor.save(), true);
-    assert.equal(form.state.value!.routing!.smart, undefined);
-    assert.equal(form.state.value!.routing!.behavior.smartGuidance, undefined);
-    assert.equal(decisions(form.state.value!).find(entry => entry.id === 'deep')?.managed, false);
-    editor.dispose();
-  });
-
-  it('round-trips the prompt preference independently of fixed models, grants, undo and conflicts', async () => {
-    const form = new FakeForm({});
-    const editor = new RoutingEditor(form);
-    editHistory(editor);
-    assert.equal(await editor.save(), true);
-    const saved = structuredClone(form.state.value!.routing!);
-    assert.equal(saved.behavior.smartGuidance, true);
-    editor.editBehavior({ smartGuidance: false });
-    assert.equal(editor.getSnapshot().dirty, true);
-    editor.discard();
-    assert.equal(editor.getSnapshot().draft!.behavior.smartGuidance, true);
-    editor.setSectionBinding('default', fixed);
-    const draft = editor.getSnapshot().draft!;
-    assert.equal(readRoutingSettings(Config({ routing: routingDraftToConfig(draft) })).smartGuidance, false);
-    assert.deepEqual(routingRequiredGrantRoutes(draft), [{ provider: fixed.provider, model: fixed.model }]);
-    editor.setSectionBinding('default', inherit);
-    assert.equal(editor.getSnapshot().dirty, false);
-    assert.equal(await editor.save(), false);
-    editHistory(editor, '75');
-    form.push({ routing: { ...saved, behavior: { ...saved.behavior, smartGuidance: false } } }, form.state.revision);
-    assert.equal(editor.getSnapshot().stale, true);
-    assert.equal(await editor.save(), false);
-    assert.equal(form.writes.length, 1);
-    editor.dispose();
-  });
-
-  it('validates a newly chosen fixed default and never wakes a dormant one on an unrelated edit', async () => {
-    const pair = { provider: 'openai', model: 'gpt-5-mini' };
-    for (const initial of [{}, { routing: { ...createDefaultRoutingConfig(), reviewed } },
-      { routing: { ...createDefaultRoutingConfig(), smart, defaultTarget: { mode: 'explicit' as const, ...pair } } },
-      { routing: { ...createDefaultRoutingConfig(), smart, defaultTarget: fixed } }]) {
-      const form = new FakeForm(initial);
-      const editor = new RoutingEditor(form);
-      assert.deepEqual(routingRequiredGrantRoutes(editor.getSnapshot().draft!), []);
-      editor.setNativeModelMode('default', 'explicit', undefined, pair);
-      assert.deepEqual(routingRequiredGrantRoutes(editor.getSnapshot().draft!), [pair]);
-      assert.equal(await editor.save({ catalogReady: false }), false);
-      assert.equal(editor.getSnapshot().issue?.reason, 'catalogRequired');
-      assert.equal(await editor.save({ catalog: available }), true);
-      assert.equal(readRoutingSettings(Config(form.state.value)).smartGuidance, false);
-      assert.deepEqual(form.state.value!.routing!.defaultTarget, { mode: 'explicit', ...pair });
-      assert.equal(form.writes.length, 1);
-      editor.dispose();
-    }
-  });
-
-  it('keeps a reverted edit clean and checks new category models under a legacy automatic policy', async () => {
-    const form = new FakeForm({ routing: { ...createDefaultRoutingConfig(), reviewed: { ...reviewed, useAutomaticPool: true } } });
-    const editor = new RoutingEditor(form);
-    editor.setSectionBinding('default', fixed);
-    editor.setSectionBinding('default', inherit);
-    assert.equal(editor.getSnapshot().dirty, false);
-    assert.equal(await editor.save(), false);
-    editor.setSectionBinding('deep', fixed);
-    assert.equal(await editor.save(), false);
-    assert.equal(editor.getSnapshot().issue?.reason, 'catalogRequired');
-    assert.equal(form.writes.length, 0);
-    editor.dispose();
-  });
-
   it('accepts legacy write flags only on input and never writes them back on a history edit', async () => {
     for (const [localAgents, policy] of [
       [{ allowWrite: true }, 'workspace-write'], [{ allowWrite: false }, 'read-only'],
@@ -1108,5 +675,79 @@ describe('V3 compatibility at the settings boundary', () => {
       assert.equal(form.writes.length, 0);
       editor.dispose();
     }
+  });
+});
+
+describe('local-only profile migration', () => {
+  const dsh = {channel: 'dsh', provider: 'legacy', model: 'native'} as const;
+  const local = {channel: 'local', agent: 'codex', model: 'local-model', accountId:'pinned'} as const;
+  it('keeps local endpoints and suspends native-only rules instead of inheriting a wildcard', async () => {
+    const original = {
+      ...createDefaultRoutingConfig(),
+      scenarioRoutes: {
+        '*': {primary: local},
+        engineering: {primary: dsh, fallback: local, effort: 'high'},
+        deep: {primary: dsh, effort:'low'},
+        writing: {primary: local, fallback: dsh},
+        'code-review': {fallback:dsh},
+      },
+      localAgents: {...createDefaultLocalAgentsConfig(), priority:'dsh-first'},
+    };
+    const form = new FakeForm({routing: original});
+    const editor = new RoutingEditor(form);
+    assert.equal(await editor.save(), false);
+    assert.equal(form.writes.length, 0);
+    assert.deepEqual(original.scenarioRoutes.deep.primary, dsh);
+    const draft = editor.getSnapshot().draft!;
+    assert.deepEqual(draft.scenarioRoutes!.engineering, {primary:local, effort:'high'});
+    assert.deepEqual(draft.scenarioRoutes!.writing, {primary:local});
+    assert.deepEqual(scenarioRule(draft.scenarioRoutes,'deep'), {needsLocalTarget:true, effort:'low'});
+    assert.deepEqual(scenarioRule(draft.scenarioRoutes,'code-review'), {needsLocalTarget:true});
+    assert.equal(Object.hasOwn(draft.localAgents!, 'priority'), false);
+    assert.equal(await editor.fillScenarioRoutes(async()=>({'code-review': {primary:local}})), 'empty');
+    editor.editBehavior({guidance:false});
+    assert.ok(await editor.save());
+    assert.deepEqual(form.state.value!.routing!.scenarioRoutes, draft.scenarioRoutes);
+    assert.equal(JSON.stringify(form.state.value).includes('dsh-first'), false);
+    editor.setScenarioRule('deep',{primary:local});
+    assert.ok(await editor.save());
+    assert.deepEqual(scenarioRule(form.state.value!.routing!.scenarioRoutes,'deep'), {primary:local,effort:'high'});
+    editor.dispose();
+  });
+
+  it('retains a potentially billable OpenCode fallback without activating it after unrelated saves', async () => {
+    for (const endpoint of [
+      {channel:'local',agent:'opencode',model:'studio/chat'} as const,
+      {channel:'local',agent:'opencode',model:'opencode/paid',accountId:'oc-'+'a'.repeat(32)} as const,
+    ]) {
+      const initial = { ...createDefaultRoutingConfig(),scenarioRoutes:{ engineering:{primary:dsh,fallback:endpoint} } };
+      const form = new FakeForm({routing:initial});
+      const editor = new RoutingEditor(form);
+      const pending = {primary:endpoint, needsLocalTarget:true};
+      assert.deepEqual(editor.getSnapshot().draft!.scenarioRoutes!.engineering, pending);
+      editor.editBehavior({guidance:false});
+      assert.ok(await editor.save());
+      assert.deepEqual(scenarioRule(form.state.value!.routing!.scenarioRoutes,'deep'), {needsLocalTarget:true});
+      editor.setScenarioRule('engineering',{primary:endpoint});
+      assert.ok(await editor.save());
+      assert.deepEqual(scenarioRule(form.state.value!.routing!.scenarioRoutes,'deep'), {primary:endpoint});
+      editor.dispose();
+    }
+  });
+
+  it('only carries forward active fixed bindings and respects more specific local rules', () => {
+    const cfg = createDefaultRoutingConfig();
+    cfg.defaultTarget = {mode:'explicit',provider:'old',model:'old'};
+    cfg.builtins.deep = {binding:{mode:'inherit'}};
+    cfg.builtins.quick = {binding:{mode:'explicit',provider:'old',model:'pinned'}};
+    cfg.scenarioRoutes = {engineering:{primary:local}};
+    const draft = routingConfigToDraft(cfg);
+    assert.deepEqual(scenarioRule(draft.scenarioRoutes,'deep'), {primary:local});
+    assert.ok(scenarioRule(draft.scenarioRoutes,'writing')?.needsLocalTarget);
+    assert.ok(scenarioRule(draft.scenarioRoutes,'quick')?.needsLocalTarget);
+    cfg.smart = {mode:'best-effort'};
+    const auto = routingConfigToDraft(cfg);
+    assert.equal(scenarioRule(auto.scenarioRoutes,'writing'), undefined);
+    assert.ok(scenarioRule(auto.scenarioRoutes,'quick')?.needsLocalTarget);
   });
 });

@@ -331,10 +331,10 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
     statusesLoaded: true,
   } as const;
   const selected = { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['team_task_get'] };
-  assert.equal(deriveAgentSharedToolsStatus(verified).state, 'team-not-selected');
-  assert.match(formatAgentSharedToolsBadge(deriveAgentSharedToolsStatus(verified), tZh), /技能逐次确认.*未选看板查询/);
-  const sharedZh = /确认本轮共享后.*按权限查阅代码、仓库文档、纯文本技能、Mnemon 项目文档和长期记忆、Team 看板.*不自动共享工具/;
-  const sharedEn = /approve shared context.*code, docs, text skills, Mnemon project documents and memories, and Team tasks as permitted.*do not share tools automatically/;
+  assert.equal(deriveAgentSharedToolsStatus(verified).state, 'inherits');
+  assert.match(formatAgentSharedToolsBadge(deriveAgentSharedToolsStatus(verified), tZh), /按需只读子集/);
+  const sharedZh = /确认本轮共享后.*按权限查阅代码、仓库文档、纯文本技能、Mnemon 项目文档和长期记忆.*不自动共享工具/;
+  const sharedEn = /approve shared context.*code, docs, text skills, Mnemon project documents and memories as permitted.*do not share tools automatically/;
   assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), sharedZh);
   assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tEn), sharedEn);
   assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), /技能无需 MCP.*主会话.*逐次确认.*所选 OpenCode 模型.*历史/);
@@ -352,14 +352,13 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   const disabledAgent = deriveAgentSharedToolsStatus({ ...verified, enabled: false });
   assert.doesNotMatch(formatAgentSharedToolsDetail(disabledAgent, tZh), /逐次确认/);
   assert.doesNotMatch(formatAgentSharedToolsDetail(disabledAgent, tZh), /可按权限查阅/);
-  assert.equal(deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...selected, allowWhitelistInReadOnly: false } }).state, 'team-not-selected');
+  assert.equal(deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...selected, allowWhitelistInReadOnly: false } }).state, 'inherits');
   const openCodeOptIn = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: selected });
   assert.equal(openCodeOptIn.state, 'inherits');
   assert.equal(openCodeOptIn.optInMcpBridgeOnly, true);
   assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tZh), '按需只读子集');
   assert.equal(formatAgentSharedToolsBadge(openCodeOptIn, tEn), 'Opt-in read-only subset');
-  assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tZh), /requiresMcpBridge=true.*发起会话有权使用.*team_task_list、team_task_get.*不能写入/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tEn), /requiresMcpBridge=true.*team_task_list and team_task_get.*authorized in the calling Team.*No writes/);
+  for (const t of [tEn, tZh]) assert.doesNotMatch(formatAgentSharedToolsDetail(openCodeOptIn,t), /team_task_|Team|requiresMcpBridge/);
   assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tZh), sharedZh);
   assert.match(formatAgentSharedToolsDetail(openCodeOptIn, tEn), sharedEn);
 });

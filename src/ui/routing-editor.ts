@@ -8,16 +8,14 @@ import {
   WORKTREE_CHECK_DEFAULTS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
-import type { ModelCatalog, RecommendationPreview } from '../core/recommendations.ts';
 import { compareCategoryIds, fingerprintNormalized } from '../core/routing-fingerprint.ts';
 import {
   resolveRoutingConfig, resolveRoutingSettings, routingConfigFingerprint, routingConfigForSave,
 } from '../core/routing-policy.ts';
 import type {
-  Binding, BuiltinOverride, CustomCategory, ParsedRoutingConfig, RoutingBehavior, RoutingConfig, Target,
+  BuiltinOverride, CustomCategory, ParsedRoutingConfig, RoutingBehavior, RoutingConfig,
 } from '../core/routing-policy.ts';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS, SCENARIO_GROUPS, type ScenarioRouteRule } from '../core/scenario-routing.ts';
-import { requiredModelRoutes } from './model-grants.ts';
 import { sameHostCapabilitiesConfig } from './shared-tools-status.ts';
 
 export interface RoutingFormValue {
@@ -38,7 +36,6 @@ export interface RoutingForm {
 
 export interface BuiltinDraftEntry {
   enabled: boolean;
-  binding: Binding;
 }
 export interface CustomCategoryDraft {
   id: string;
@@ -48,14 +45,11 @@ export interface CustomCategoryDraft {
   avoid: string;
   enabled: boolean;
   proactive: boolean;
-  binding: Binding;
 }
 export interface RoutingDraft {
   scenarioRoutes?: NonNullable<RoutingConfig['scenarioRoutes']>;
   effortProfile?: NonNullable<RoutingConfig['effortProfile']>;
-  smart?: NonNullable<RoutingConfig['smart']>;
   localAgents?: LocalAgentsConfig;
-  defaultTarget: Target;
   behavior: RoutingBehavior;
   builtins: Record<BuiltinId, BuiltinDraftEntry>;
   custom: CustomCategoryDraft[];
@@ -169,7 +163,7 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
   const { delegationMode, ...routingBehavior } = behavior;
   const config = effectiveLocalAgentsConfig(localAgents);
   const {
-    priority, writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
+    writePolicy, worktreeAutoAgentMerge, worktreeCleanupAfterMerge, worktreeSyncUncommitted,
     worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds, ...agents
   } = config;
   agents.agents = { ...config.agents };
@@ -185,7 +179,7 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
       worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
       worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
     agents,
-    routing: [priority, LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
+    routing: [LOCAL_AGENT_IDS.map(id => automaticParticipation(id, config)),
       routingBehavior, routes, [...custom].sort(compareCategoryIds)],
   };
 }
@@ -234,7 +228,6 @@ function draftFromConfig(config: RoutingConfig, persistedCustomIds?: ReadonlySet
     const override = config.builtins[id];
     builtins[id] = {
       enabled: override?.enabled ?? BUILTINS[id].defaultEnabled,
-      binding: override?.binding ? structuredClone(override.binding) : { mode: 'default' },
     };
   }
   const custom: CustomCategoryDraft[] = config.custom.map(entry => ({
@@ -245,14 +238,11 @@ function draftFromConfig(config: RoutingConfig, persistedCustomIds?: ReadonlySet
     avoid: entry.avoid ?? '',
     enabled: entry.enabled,
     proactive: entry.proactive,
-    binding: structuredClone(entry.binding),
   }));
   return {
     ...(config.scenarioRoutes && {scenarioRoutes: structuredClone(config.scenarioRoutes)}),
     ...(config.effortProfile && {effortProfile: structuredClone(config.effortProfile)}),
-    defaultTarget: structuredClone(config.defaultTarget),
     behavior: { ...config.behavior },
-    ...(config.smart ? {smart:structuredClone(config.smart)} : {}),
     ...(config.localAgents ? {localAgents:structuredClone(config.localAgents)} : {}),
     builtins,
     custom,
@@ -267,7 +257,6 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     if (!entry) continue;
     const override: BuiltinOverride = {};
     if (entry.enabled !== BUILTINS[id].defaultEnabled) override.enabled = entry.enabled;
-    if (entry.binding.mode !== 'default') override.binding = entry.binding;
     if (Object.keys(override).length > 0) builtins[id] = override;
   }
   const custom: CustomCategory[] = draft.custom.map(entry => ({
@@ -277,15 +266,13 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
     ...(entry.avoid.trim() === '' ? {} : { avoid: entry.avoid }),
     enabled: entry.enabled,
     proactive: entry.proactive,
-    binding: entry.binding,
+    binding: { mode: 'default' },
   }));
   return resolveRoutingConfig({
     version: 3,
     ...(draft.scenarioRoutes && {scenarioRoutes: draft.scenarioRoutes}),
     ...(draft.effortProfile && {effortProfile: draft.effortProfile}),
-    defaultTarget: draft.defaultTarget,
     behavior: draft.behavior,
-    ...(draft.smart !== undefined && { smart: draft.smart }),
     ...(draft.localAgents ? { localAgents: draft.localAgents } : {}),
     builtins,
     custom,
@@ -293,76 +280,17 @@ export function routingDraftToConfig(draft: RoutingDraft): RoutingConfig {
   });
 }
 
-export function routingRequiredGrantRoutes(draft: RoutingDraft) {
-  return requiredModelRoutes(routingDraftToConfig(draft));
+export function routingConfigMutations(input: unknown): RoutingMutation[] {
+  return [{ op: 'set', path: ['routing'], value: routingConfigForSave(input) }];
 }
 
-export function routingConfigMutations(input: unknown, missingRouting = false): RoutingMutation[] {
-  return [{ op: 'set', path: ['routing'], value: routingConfigForSave(input, missingRouting) }];
-}
-
-function validateExplicitTarget(
-  section: RoutingSection,
-  target: Extract<Target, { mode: 'explicit' }>,
-  checkCatalog: boolean,
-  catalog?: ModelCatalog,
-  catalogReady = catalog !== undefined,
-): RoutingValidationIssue | undefined {
-  if (!target.provider.trim()) return { section, field: 'provider', reason: 'required' };
-  if (!target.model.trim()) return { section, field: 'model', reason: 'required' };
-  if (!checkCatalog) return undefined;
-  if (!catalogReady || !catalog) return { section, field: 'model', reason: 'catalogRequired' };
-  const group = catalog.groups.find(entry => entry.id === target.provider.trim());
-  if (!group || catalog.failures.some(failure => failure.id === group.id)) {
-    return { section, field: 'provider', reason: 'catalog' };
-  }
-  const model = group.models.find(entry => entry.id === target.model.trim());
-  if (!model) return { section, field: 'model', reason: 'catalog' };
-  if (target.reasoningEffort !== undefined && !model.reasoning?.efforts.some(effort => effort.id === target.reasoningEffort?.trim())) {
-    return { section, field: 'effort', reason: 'catalog' };
-  }
-  return undefined;
-}
-
-export function routingDraftIssue(
-  draft: RoutingDraft,
-  catalog?: ModelCatalog,
-  catalogReady = catalog !== undefined,
-  skipCatalogForSection?: (section: RoutingSection, target: Extract<Target, { mode: 'explicit' }>) => boolean,
-): RoutingValidationIssue | undefined {
+export function routingDraftIssue(draft: RoutingDraft): RoutingValidationIssue | undefined {
   const history = Number(draft.historyLimit);
   if (draft.historyLimit.trim() === '' || !Number.isInteger(history) || history < 1 || history > 1000) {
     return { section: 'default', field: 'historyLimit', reason: 'history' };
   }
   if (draft.custom.length > MAX_CUSTOM_CATEGORIES) {
     return { section: 'default', field: 'id', reason: 'customLimit' };
-  }
-
-  let anyEnabledFollowsDefault = false;
-  for (const id of BUILTIN_IDS) {
-    const entry = draft.builtins[id];
-    if (entry?.enabled && entry.binding.mode === 'default') anyEnabledFollowsDefault = true;
-  }
-  for (const entry of draft.custom) {
-    if (entry.enabled && entry.binding.mode === 'default') anyEnabledFollowsDefault = true;
-  }
-
-  // When smart routing is enabled, defaultTarget is dormant (default categories use smart routing),
-  // whereas explicit per-category fixed bindings remain active under Mode A.
-  if (draft.defaultTarget.mode === 'explicit') {
-    const checkCatalog = !draft.smart && anyEnabledFollowsDefault
-      && !skipCatalogForSection?.('default', draft.defaultTarget);
-    const issue = validateExplicitTarget('default', draft.defaultTarget, checkCatalog, catalog, catalogReady);
-    if (issue) return issue;
-  }
-
-  for (const id of BUILTIN_IDS) {
-    const entry = draft.builtins[id];
-    if (!entry || entry.binding.mode !== 'explicit') continue;
-    // Dormant bindings on disabled categories still need valid structure, but stale catalog entries never block saving or disabling.
-    const checkCatalog = entry.enabled && !skipCatalogForSection?.(id, entry.binding);
-    const issue = validateExplicitTarget(id, entry.binding, checkCatalog, catalog, catalogReady);
-    if (issue) return issue;
   }
 
   const seenCustomIds = new Set<string>();
@@ -379,11 +307,6 @@ export function routingDraftIssue(
     if (!validSingleLine(entry.purpose, 120)) return { section, field: 'purpose', reason: 'text' };
     if (entry.avoid !== '' && (UNSAFE_TEXT.test(entry.avoid) || (entry.avoid.trim() !== '' && !validSingleLine(entry.avoid, 80)))) {
       return { section, field: 'avoid', reason: 'text' };
-    }
-    if (entry.binding.mode === 'explicit') {
-      const checkCatalog = entry.enabled && !skipCatalogForSection?.(section, entry.binding);
-      const issue = validateExplicitTarget(section, entry.binding, checkCatalog, catalog, catalogReady);
-      if (issue) return issue;
     }
   }
 
@@ -425,40 +348,6 @@ export function routingDraftIssue(
   return undefined;
 }
 
-function sameExplicitTarget(
-  a: Extract<Target, { mode: 'explicit' }>,
-  b: Binding | Target | undefined,
-): boolean {
-  return b?.mode === 'explicit'
-    && a.provider.trim() === b.provider.trim()
-    && a.model.trim() === b.model.trim()
-    && (a.reasoningEffort?.trim() || undefined) === (b.reasoningEffort?.trim() || undefined);
-}
-
-function hasSavedActiveDefault(config: RoutingConfig): boolean {
-  if (config.smart) return false;
-  for (const id of BUILTIN_IDS) {
-    const entry = config.builtins[id];
-    if ((entry?.enabled ?? BUILTINS[id].defaultEnabled) && (entry?.binding?.mode ?? 'default') === 'default') return true;
-  }
-  return config.custom.some(entry => entry.enabled && entry.binding.mode === 'default');
-}
-
-function isUnchangedActiveTarget(
-  section: RoutingSection,
-  target: Extract<Target, { mode: 'explicit' }>,
-  saved: RoutingConfig | undefined,
-): boolean {
-  if (!saved) return false;
-  if (section === 'default') return hasSavedActiveDefault(saved) && sameExplicitTarget(target, saved.defaultTarget);
-  if (isBuiltinId(section)) {
-    const prev = saved.builtins[section];
-    return (prev?.enabled ?? BUILTINS[section].defaultEnabled) && sameExplicitTarget(target, prev?.binding);
-  }
-  const prev = saved.custom.find(entry => entry.id === section);
-  return !!prev?.enabled && sameExplicitTarget(target, prev.binding);
-}
-
 /** Staged, revision-bound V3 editor. Preset toggles, custom categories, previews, and saves are explicit actions. */
 export class RoutingEditor {
   private state: RoutingEditorSnapshot = {
@@ -466,8 +355,6 @@ export class RoutingEditor {
     issue: undefined, error: undefined, notice: undefined,
   };
   private listeners = new Set<() => void>();
-  private readonly customBindings = new Map<string, Target>();
-  private readonly explicitTargets = new Map<string, Extract<Target, { mode: 'explicit' }>>();
   private savedConfig: RoutingConfig | undefined;
   private savedFingerprint: string | undefined;
   private sourceFingerprint: string | undefined;
@@ -547,24 +434,6 @@ export class RoutingEditor {
     for (const listener of this.listeners) listener();
   }
 
-  private remember(draft: RoutingDraft, reset = false): void {
-    if (reset) { this.customBindings.clear(); this.explicitTargets.clear(); }
-    if (draft.defaultTarget.mode === 'explicit') this.explicitTargets.set('default', structuredClone(draft.defaultTarget));
-    for (const id of BUILTIN_IDS) {
-      const binding = draft.builtins[id].binding;
-      if (binding.mode !== 'default') {
-        this.customBindings.set(id, structuredClone(binding));
-        if (binding.mode === 'explicit') this.explicitTargets.set(id, structuredClone(binding));
-      }
-    }
-    for (const entry of draft.custom) {
-      if (entry.binding.mode !== 'default') {
-        this.customBindings.set(entry.id, structuredClone(entry.binding));
-        if (entry.binding.mode === 'explicit') this.explicitTargets.set(entry.id, structuredClone(entry.binding));
-      }
-    }
-  }
-
   private baselineChanged(host: RoutingFormSnapshot): boolean {
     if (!host.value || host.status !== 'ready' || host.revision !== this.state.revision) return true;
     try { return routingFormFingerprint(host.value) !== this.sourceFingerprint; }
@@ -597,9 +466,6 @@ export class RoutingEditor {
       this.savedFingerprint = config && fingerprintNormalized(config);
       this.persistedCustomIds = new Set(config?.custom.map(entry => entry.id) ?? []);
       const draft = config === undefined ? undefined : draftFromConfig(config, this.persistedCustomIds);
-      this.customBindings.clear();
-      this.explicitTargets.clear();
-      if (draft) this.remember(draft, true);
       this.publish({
         draft, revision: host.revision, dirty: false, dirtySections: [], saving: false, stale: false,
         issue: undefined, error: undefined, notice,
@@ -621,14 +487,9 @@ export class RoutingEditor {
     if (this.disposed || !this.savedConfig || this.state.saving || host.status !== 'ready' || !host.writable) return;
     const stale = host.revision !== revision || this.baselineChanged(host);
     const cloned = structuredClone(draft);
-    // Editing the default itself selects a fixed route. An untouched explicit default stays dormant.
-    if (cloned.defaultTarget.mode === 'explicit' && !sameExplicitTarget(cloned.defaultTarget, this.state.draft?.defaultTarget)) {
-      delete cloned.smart;
-    }
     if (cloned.scenarioRoutes && !Object.keys(cloned.scenarioRoutes).length) delete cloned.scenarioRoutes;
     restoreOmissions(cloned, this.savedConfig);
     if (this.scenario) this.trackScenarioEdit(this.state.draft!, cloned);
-    this.remember(cloned);
     const dirtySections = this.dirtySections(cloned);
     this.publish({
       ...this.state, draft: cloned, revision, dirty: dirtySections.length > 0, dirtySections, stale,
@@ -663,58 +524,6 @@ export class RoutingEditor {
     this.edit({ ...draft, builtins }, revision);
   }
 
-  setSectionBinding(section: RoutingSection, binding: Binding, revision = this.state.revision): void {
-    const draft = this.state.draft;
-    if (!draft) return;
-    if (section === 'default') {
-      if (binding.mode === 'default') return;
-      const next = { ...draft, defaultTarget: binding };
-      // Re-selecting a dormant model is an explicit choice, even if its tuple is unchanged.
-      if (binding.mode === 'explicit') delete next.smart;
-      else if (this.savedConfig?.smart) next.smart = this.savedConfig.smart;
-      this.edit(next, revision);
-      return;
-    }
-    if (isBuiltinId(section)) {
-      this.edit({
-        ...draft,
-        builtins: { ...draft.builtins, [section]: { ...draft.builtins[section], binding } },
-      }, revision);
-      return;
-    }
-    const index = draft.custom.findIndex(entry => entry.id === section);
-    if (index < 0) return;
-    const nextCustom = [...draft.custom];
-    nextCustom[index] = { ...nextCustom[index]!, binding };
-    this.edit({ ...draft, custom: nextCustom }, revision);
-  }
-
-  setCategoryMode(section: Exclude<RoutingSection, 'default'>, mode: 'default' | 'target', revision = this.state.revision): void {
-    const target = this.customBindings.get(section) ?? { mode: 'inherit' as const };
-    this.setSectionBinding(section, mode === 'default' ? { mode: 'default' } : target, revision);
-  }
-
-  setNativeModelMode(
-    section: RoutingSection,
-    mode: 'inherit' | 'explicit',
-    revision = this.state.revision,
-    choice?: { provider: string; model: string },
-  ): void {
-    const previous = this.explicitTargets.get(section);
-    const matches = previous?.provider === choice?.provider && previous?.model === choice?.model;
-    const target: Target = mode === 'inherit'
-      ? { mode: 'inherit' }
-      : choice && !matches
-        ? { mode: 'explicit', provider: choice.provider, model: choice.model }
-        : previous ?? { mode: 'explicit', provider: '', model: '' };
-    this.setSectionBinding(section, target, revision);
-  }
-
-  setSectionEffort(section: RoutingSection, provider: string, model: string, effort: string, revision = this.state.revision): void {
-    const target: Target = { mode: 'explicit', provider, model, ...(effort ? { reasoningEffort: effort } : {}) };
-    this.setSectionBinding(section, target, revision);
-  }
-
   addCustomCategory(seed?: CustomCategorySeed, revision = this.state.revision): string | undefined {
     const draft = this.state.draft;
     if (!draft || draft.custom.length >= MAX_CUSTOM_CATEGORIES) return undefined;
@@ -733,7 +542,6 @@ export class RoutingEditor {
       avoid: seed?.avoid ?? '',
       enabled: true,
       proactive: seed?.proactive ?? false,
-      binding: { mode: 'default' },
     };
     this.edit({ ...draft, custom: [...draft.custom, entry] }, revision);
     return id;
@@ -741,7 +549,7 @@ export class RoutingEditor {
 
   updateCustomCategory(
     id: string,
-    patch: Partial<Pick<CustomCategoryDraft, 'id' | 'name' | 'purpose' | 'avoid' | 'enabled' | 'proactive' | 'binding'>>,
+    patch: Partial<Pick<CustomCategoryDraft, 'id' | 'name' | 'purpose' | 'avoid' | 'enabled' | 'proactive'>>,
     revision = this.state.revision,
   ): void {
     const draft = this.state.draft;
@@ -763,8 +571,6 @@ export class RoutingEditor {
     if (!draft) return;
     const nextCustom = draft.custom.filter(entry => entry.id !== id);
     if (nextCustom.length === draft.custom.length) return;
-    this.customBindings.delete(id);
-    this.explicitTargets.delete(id);
     const routes = {...draft.scenarioRoutes};
     delete routes[id];
     this.edit({ ...draft, ...(draft.scenarioRoutes && {scenarioRoutes:routes}), custom: nextCustom }, revision);
@@ -774,7 +580,7 @@ export class RoutingEditor {
     const draft = this.state.draft;
     if (!draft) return;
     const routes = {...draft.scenarioRoutes};
-    if (rule.primary || rule.fallback || rule.effort) routes[id] = rule;
+    if (rule.needsLocalTarget || rule.primary || rule.fallback || rule.effort) routes[id] = rule;
     else delete routes[id];
     this.edit({...draft,scenarioRoutes:routes});
   }
@@ -832,7 +638,7 @@ export class RoutingEditor {
     for (const { id } of SCENARIO_GROUPS) {
       if (edited.has(id)) continue;
       const before = routes[id] ?? {};
-      if (before.primary || before.fallback) { skippedExistingIds.push(id); continue; }
+      if (before.needsLocalTarget || before.primary || before.fallback) { skippedExistingIds.push(id); continue; }
       const row = proposed[id];
       if (!row?.primary) continue;
       const { after, effortCleared } = proposedRule(before, row, supported);
@@ -893,24 +699,7 @@ export class RoutingEditor {
 
   discard(): void { if (!this.disposed && !this.state.saving) this.accept(); }
 
-  applyRecommendations(preview: RecommendationPreview, revision = this.state.revision): boolean {
-    const host = this.form.getSnapshot();
-    if (this.disposed || this.state.saving || !this.state.draft || host.status !== 'ready' || !host.writable) return false;
-    try {
-      if (revision === undefined || revision !== host.revision || revision !== this.state.revision
-        || preview.baselineFingerprint !== fingerprintNormalized(routingDraftToConfig(this.state.draft))) {
-        this.publish({ ...this.state, error: { kind: 'previewChanged', detail: '' } });
-        return false;
-      }
-      this.edit(routingConfigToDraft(preview.config, this.persistedCustomIds), revision);
-      return true;
-    } catch (error) {
-      this.publish({ ...this.state, error: { kind: 'validation', detail: error instanceof Error ? error.message : String(error) } });
-      return false;
-    }
-  }
-
-  async save(options: { catalog?: ModelCatalog; catalogReady?: boolean } = {}): Promise<boolean> {
+  async save(): Promise<boolean> {
     if (this.disposed) return false;
     if (this.activeSave) return this.activeSave;
     const state = this.state;
@@ -922,13 +711,7 @@ export class RoutingEditor {
       return false;
     }
 
-    const catalogReady = options.catalogReady ?? options.catalog !== undefined;
-    const issue = routingDraftIssue(
-      state.draft,
-      options.catalog,
-      catalogReady,
-      (section, target) => isUnchangedActiveTarget(section, target, this.savedConfig),
-    );
+    const issue = routingDraftIssue(state.draft);
     if (issue) {
       this.publish({ ...state, issue, error: undefined, notice: undefined });
       return false;
@@ -948,7 +731,7 @@ export class RoutingEditor {
     this.publish({ ...state, saving: true, issue: undefined, error: undefined, notice: undefined });
     const run = (async () => {
       try {
-        if (!await this.form.mutate(routingConfigMutations(parsedConfig, host.value?.routing === undefined), state.revision)) {
+        if (!await this.form.mutate(routingConfigMutations(parsedConfig), state.revision)) {
           this.publish({
             ...state, saving: false, stale: this.baselineChanged(this.form.getSnapshot()),
             error: { kind: 'refused', detail: '' }, notice: undefined,

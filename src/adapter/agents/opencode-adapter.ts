@@ -66,7 +66,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
       run.resumeThreadId !== undefined || run.turnSkill || run.capabilityBridge || run.requiresImage))
     throw new OpenCodeFailure('opencode_denied');
   const mcp = run.capabilityBridge?.openCode;
-  if ((run.requiresMcpBridge || run.capabilityBridge) && (!run.requiresMcpBridge || !mcp?.toolNames.length))
+  if ((run.requiresMcpBridge || run.capabilityBridge) && (!run.requiresMcpBridge || !mcp?.context || !mcp.toolNames.length))
     throw new OpenCodeFailure('opencode_denied');
   if (!run.runId || !run.ownerSessionId) throw new OpenCodeFailure('opencode_session_mismatch');
   if (mcp?.context) {

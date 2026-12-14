@@ -52,30 +52,3 @@ export function rankCandidates(cards: readonly ModelEvidence[], capabilities: Re
   return results.sort((a,b) => order(a)-order(b) || tupleKey(a).localeCompare(tupleKey(b))).map((card,i) =>
     ({card,priority:policy.priority,fit:0,token:'c'+(i+1),cost:null,seconds:null}));
 }
-
-export function reviewerPayload(ranked: readonly Candidate[], category: string, scenario: Scenario, priority: ReviewedPolicy['priority']) {
-  // Caller passes only built-in category IDs or 'custom', never custom labels/purpose, the task, code, identifiers, or paths.
-  const safe = scenarioSchema.parse({workload:scenario.workload, depth:scenario.depth, image:scenario.image, focus:scenario.focus, minContextTokens:scenario.minContextTokens});
-  return JSON.stringify({ category:isBuiltinId(category) ? category : 'custom', workload:safe.workload, depth:safe.depth, focus:safe.focus, image:safe.image,
-    minContextTokens:safe.minContextTokens, priority, nomination: ranked[0]?.token,
-    candidates: ranked.map(({card, token}) => ({ id: token, evidence: card.evidence, summary: card.summary.slice(0, 280),
-      capabilities: card.strengths, effort: card.effort, estimatedTaskUsd: card.costUsdPerTask, estimatedTaskSeconds: card.durationSeconds,
-      externalBenchmarkNotAccountData: card.benchmark === undefined ? null : { index: card.benchmark.index, coding: card.benchmark.codingPct,
-        terminal: card.benchmark.terminalPct, minutes: card.benchmark.minutesPerTask, usd: card.benchmark.usdPerTask } })) });
-}
-const verdictSchema = z.discriminatedUnion('decision', [z.strictObject({ decision: z.literal('approve') }),
-  z.strictObject({ decision: z.literal('switch'), id: z.string().regex(/^c[1-9][0-9]?$/), reason: z.enum(['task-fit', 'speed', 'cost', 'quality']) }),
-  z.strictObject({ decision: z.literal('abstain') })]);
-export function applyVerdict(text: string, candidates: readonly Candidate[], category: string, scenario: Scenario) {
-  if (!candidates.length) throw new Error('No qualified candidates; no delegation was started');
-  let raw: unknown;
-  try { raw = JSON.parse(text); } catch { throw new Error('Invalid reviewer JSON; no delegation was started'); }
-  const result = verdictSchema.safeParse(raw);
-  if (!result.success) throw new Error('Invalid reviewer response; no delegation was started');
-  const verdict = result.data;
-  if (verdict.decision === 'abstain') throw new Error('Reviewer abstained; no delegation was started');
-  const candidate = verdict.decision === 'approve' ? candidates[0] : candidates.find(x => x.token === verdict.id);
-  if (!candidate || (verdict.decision === 'switch' && candidate === candidates[0])) throw new Error('Reviewer did not select a valid alternative; no delegation was started');
-  if (verdict.decision === 'switch') throw new Error('The diagnostic probe accepts no alternate route.');
-  return { candidate, verdict };
-}

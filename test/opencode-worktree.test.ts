@@ -44,9 +44,9 @@ async function fixture(t: TestContext, options: { noSandbox?: boolean; noApprova
   t.after(async () => { await router?.stop(); router?.localAgents.tracker.flushToDisk(); await host.close(); });
   const { ctx } = host;
   const source = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-sandbox-policy/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-sandbox-policy/package.json').version === '0.3.0-rc.1'; } catch { return false; }
   });
-  assert.ok(source, 'Set DSH_INSTALL_DIR to the offline alpha.4 installation');
+  assert.ok(source, 'Set DSH_INSTALL_DIR to the offline RC.1 installation');
   if (!options.noSandbox) host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-sandbox-policy').default, { mode: 'workspace-write' }));
   if (!options.noApproval) host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-user-approval').default, { policy: 'ask' }));
   const project = join(host.directory, 'project');
@@ -510,6 +510,8 @@ test('background round returns evidence on the same turn, each new edit requires
   assert.equal((await f.tool('local_agent_result', { run_id: first.runId, turn: 1 })).status, 'completed');
   const run = f.local.tracker.get(first.runId)!;
   assert.deepEqual(run.evidence?.changedFiles, [file]);
+  await f.owner.whenIdle();
+  if (f.host.ctx.agents.turnBoundaryOf(f.owner.session).openTurnStartSeq === null) f.owner.session.append("turn/start", {turn: 2});
   f.hooks.decide = async () => 'rejected';
   await assert.rejects(f.dispatch());
   assert.equal(f.approvals.length, 2);

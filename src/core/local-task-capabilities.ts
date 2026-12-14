@@ -31,11 +31,6 @@ export interface TurnInputCapabilities {
   readonly supportsAdditionalReadRoots?: boolean;
 }
 
-export const dshTurnInputs = {
-  subagent: { label: 'DSH subagent', supportsImageAttachments: false, supportsAdditionalReadRoots: false },
-  team: { label: 'Native Team', supportsImageAttachments: false, supportsAdditionalReadRoots: false },
-} as const;
-
 export function unsupportedTurnInputs(label: string, capabilities: TurnInputCapabilities | undefined, needs?: TurnInputRequirements) {
   const missing = [];
   if (needs?.requiresAdditionalReadRoots && !capabilities?.supportsAdditionalReadRoots)

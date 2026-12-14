@@ -101,10 +101,7 @@ export function installOctopusCommand(
         return {
           kind: 'success',
           text: [
-            'DSH Octopus · ' +
-              (routing.smart ? 'smart' : 'fixed') +
-              ' · ' +
-              local.priority,
+            'DSH Octopus · local agents',
             ...lines,
             runs.filter((r) => isLocalAgentRunLive(r.phase)).length + ' active / ' + runs.length + ' recent',
             command === 'doctor' ? agyStatus() : 'Open Octopus in the left sidebar.',

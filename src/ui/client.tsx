@@ -13,22 +13,14 @@ import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { DELEGATION_MODES, type DelegationMode } from '../core/routing-policy.ts';
-import { createCatalogReader } from './catalog-reader.ts';
-import { indexCatalog } from './catalog-index.ts';
+import { createRevisionGuard } from './revision-guard.ts';
 import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
-import { GrantDiagnostics, type GrantNoticeStatus, type RecheckOutcome } from './GrantDiagnostics.tsx';
-import type { InventoryReader } from './grant-diagnostics.ts';
-import {
-  MODEL_AUTHORIZATION_ENTRY, activeModelGrants, inspectModelGrants,
-  type ModelAuthorizationReader, type Route,
-} from './model-grants.ts';
 import { OctopusSelect } from './OctopusSelect.tsx';
-import { Icon } from './ModelPicker.tsx';
+import { Icon } from './Icon.tsx';
 import {
-  RoutingEditor, routingRequiredGrantRoutes, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
+  RoutingEditor, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
-import { type ProfileCatalog } from './activation-request.ts';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
 import { LocalAgentActivitySection, LocalAgentActivityBadge } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
@@ -56,7 +48,6 @@ interface ClientServices {
   layout?: OctopusLayout;
   locale: { register(ns: string, dictionaries: { en: typeof en; zh: typeof zh }): () => void; bind(ns: string): Translate };
   configForms: {
-    get(entry: typeof MODEL_AUTHORIZATION_ENTRY): ModelAuthorizationReader;
     get(entry: 'octopus'): RoutingForm;
     whileServed(namespaces: string[], register: () => () => void): () => void;
   };
@@ -66,11 +57,8 @@ interface ClientServices {
     register(options: Record<string, unknown>, component: (props: any) => React.ReactNode): () => void;
   };
   get(key: 'layout'): OctopusLayout | undefined;
-  get(key: 'pluginNavigation'): { openBundle(name: string): void; openList?(): void } | undefined;
   remote: {
-    pluginManager?: InventoryReader;
     settings?: { describe(): Promise<{ ok: true; value: { writable: boolean; namespaces: { ns: string; revision: number; value: unknown }[] } } | { ok: false }> };
-    models: { catalog(): Promise<{ ok: true; value: ProfileCatalog } | { ok: false; error: { message: string } }> };
     $on(event: string, listener: () => void): () => void;
   };
   on(event: string, listener: () => void): () => void;
@@ -140,24 +128,12 @@ function DelegationSettings({t,id,mode,onMode}: {
   </section>;
 }
 
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.models'];
+export const inject = ['slots', 'locale', 'configForms', 'remote'];
 export function apply(ctx: Context): void {
   registerAgyConsole(ctx as Parameters<typeof registerAgyConsole>[0]);
   const client = ctx as unknown as ClientServices;
   ctx.effect(() => client.locale.register(NS, { en, zh }), 'octopus: editor dictionaries');
   const form = client.configForms.get('octopus');
-  const grants = client.configForms.get(MODEL_AUTHORIZATION_ENTRY);
-  let reader: InventoryReader | undefined;
-  const inventory = () => reader;
-  const readerListeners = new Set<() => void>();
-  const subscribeInventory = (listener: () => void) => {
-    readerListeners.add(listener);
-    return () => { readerListeners.delete(listener); };
-  };
-  const setReader = (value: InventoryReader | undefined) => {
-    reader = value;
-    for (const listener of readerListeners) listener();
-  };
   const optional = ctx as unknown as { inject(keys: string[], callback: (child: Context) => void): void };
   type SessionSnapshot = { ids: string[]; byId: WorkbenchSessions };
   type SessionList = { getSnapshot(): SessionSnapshot; subscribe(listener: () => void): () => void };
@@ -173,55 +149,32 @@ export function apply(ctx: Context): void {
     notifySessions();
     child.effect(() => () => { unsubscribe(); if (sessionList === list) sessionList = undefined; notifySessions(); }, 'octopus: sessions');
   });
-  optional.inject(['remote.pluginManager'], child => {
-    setReader((child as unknown as ClientServices).remote.pluginManager);
-    child.effect(() => () => setReader(undefined), 'octopus: release diagnostics reader');
-  });
   let describe: (() => ReturnType<NonNullable<ClientServices['remote']['settings']>['describe']>) | undefined;
   optional.inject(['remote.settings'], child => {
     const settings = (child as unknown as ClientServices).remote.settings!;
     describe = () => settings.describe();
     child.effect(() => () => { describe = undefined; }, 'octopus: release settings probe');
   });
-  const recheck = async (required: readonly Route[]): Promise<RecheckOutcome> => {
-    const reply = await describe?.();
-    if (!reply?.ok) return 'unknown';
-    const row = reply.value.namespaces.find(item => item.ns === MODEL_AUTHORIZATION_ENTRY);
-    const v = row?.value as Partial<NonNullable<ReturnType<typeof grants.getSnapshot>['value']>> | undefined;
-    const next = inspectModelGrants(required, {
-      status: row ? 'ready' : 'unavailable',
-      writable: reply.value.writable,
-      revision: row?.revision,
-      value: v && typeof v.enabled === 'boolean' && Array.isArray(v.allowedModels)
-        ? { enabled: v.enabled, allowedModels: v.allowedModels }
-        : undefined,
-    });
-    if (next.kind === 'none' || next.kind === 'authorized') return 'available';
-    return next.kind === 'unserved' || next.kind === 'invalid' ? 'unchanged' : 'served';
-  };
-  const readGrants = () => grants.getSnapshot();
-  const subscribeGrants = (listener: () => void) => grants.subscribe(listener);
   const readForm = () => form.getSnapshot();
   const subscribeForm = (listener: () => void) => form.subscribe(listener);
 
-  const directory = createCatalogReader(() => client.remote.models.catalog(), async () => {
+  const revisions = createRevisionGuard(async () => {
     const reply = await describe?.();
     const row = reply?.ok ? reply.value.namespaces.find(row => row.ns === 'octopus') : undefined;
     const shown = form.getSnapshot();
     if (!row || !shown.value || shown.status !== 'ready' || row.revision !== shown.revision) return;
     if (routingFormFingerprint(row.value as RoutingFormValue) !== routingFormFingerprint(shown.value)) return;
     return row.revision;
-  }, (refresh, verifyRevision) => [
+  }, verifyRevision => [
     form.subscribe(verifyRevision),
-    ...['plugin-manager/changed','llm/adapters-updated','llm/models-updated','settings/document-updated','credentials/record-updated','credentials/reference-updated']
-      .map(event => client.remote.$on(event, refresh)),
+    client.remote.$on('settings/document-updated', verifyRevision),
   ]);
 
   // A plugin instance owns one in-memory draft. A reconnect must be verified
   // even if all editors were collapsed when the connection reset.
   const shared = new RoutingEditor(form, { suspendWhenUnmounted: true });
   let rememberedToolTab: AgentToolTabId | undefined;
-  ctx.effect(() => client.on('connection/reset', directory.reconnect), 'octopus: verify settings on reconnect');
+  ctx.effect(() => client.on('connection/reset', revisions.reconnect), 'octopus: verify settings on reconnect');
   ctx.effect(() => () => shared.dispose(), 'octopus: dispose routing editor');
 
   const dirtySectionLabel = (section: RoutingDirtySection): string =>
@@ -252,13 +205,11 @@ export function apply(ctx: Context): void {
     agyGuardRef?: React.MutableRefObject<AgyUnsavedGuard | null> | undefined;
   }): React.ReactNode {
     const host = React.useSyncExternalStore(subscribeForm, readForm);
-    const grantSnapshot = React.useSyncExternalStore(subscribeGrants, readGrants);
-    React.useSyncExternalStore(subscribeInventory, inventory);
     const state = React.useSyncExternalStore(editor.subscribe, editor.getSnapshot);
-    const directorySnapshot = React.useSyncExternalStore(directory.subscribe, directory.getSnapshot);
-    const {catalog, busy:catalogBusy, error:catalogError, revisionPending, confirmedRevision} = directorySnapshot;
+    const revisionSnapshot = React.useSyncExternalStore(revisions.subscribe, revisions.getSnapshot);
+    const {revisionPending, confirmedRevision} = revisionSnapshot;
     const sourcesCurrent = React.useCallback(() =>
-      readGrants() === grantSnapshot && directory.getSnapshot() === directorySnapshot, [grantSnapshot, directorySnapshot]);
+      revisions.getSnapshot() === revisionSnapshot, [revisionSnapshot]);
     const awaitingRevision = revisionPending || (confirmedRevision !== undefined && (host.revision === undefined || host.revision < confirmedRevision));
     const instance = React.useId();
     const locale: 'en' | 'zh' = t('language') === 'zh' ? 'zh' : 'en';
@@ -270,14 +221,6 @@ export function apply(ctx: Context): void {
     }, []);
     const draft = state.draft;
 
-    const requiredRoutes = React.useMemo(() => {
-      if (!draft) return [];
-      try {
-        return routingRequiredGrantRoutes(draft);
-      } catch {
-        return [];
-      }
-    }, [draft]);
     const savedRouting = React.useMemo(() => {
       try { return host.value && routingFormConfig(host.value); }
       catch { return undefined; } // Invalid settings are reported by the editor.
@@ -294,31 +237,8 @@ export function apply(ctx: Context): void {
       !discovery.error && !discovery.busy && discovery.fresh !== false &&
         openCode?.command === savedAgents?.agents.opencode?.command ? ocStatus : undefined);
     const invalidBinding = hasInvalidBinding();
-    const grantStatus = React.useMemo(
-      () => inspectModelGrants(requiredRoutes, grantSnapshot),
-      [requiredRoutes, grantSnapshot],
-    );
-    const grantNotice: GrantNoticeStatus | undefined = grantStatus.kind === 'none' || grantStatus.kind === 'authorized' ? undefined : grantStatus;
-    const recheckGrants = React.useCallback(() => recheck(requiredRoutes), [requiredRoutes]);
-    const navigation = grantNotice ? client.get('pluginNavigation') : undefined;
-    const runWithAgyGuard = React.useCallback((proceed: () => void) => {
-      leaveAgy(effectiveAgyGuardRef.current, proceed);
-    }, [effectiveAgyGuardRef]);
-    const openBundle = React.useMemo(
-      () => typeof navigation?.openBundle === 'function'
-        ? (name: string) => runWithAgyGuard(() => { close?.(); navigation.openBundle(name); })
-        : undefined,
-      [navigation, close, runWithAgyGuard],
-    );
-    const openPlugins = React.useMemo(
-      () => typeof navigation?.openList === 'function'
-        ? () => runWithAgyGuard(() => { close?.(); navigation.openList!(); })
-        : undefined,
-      [navigation, close, runWithAgyGuard],
-    );
     const hostDisabled = awaitingRevision || state.saving || host.status !== 'ready' || !host.writable;
     const disabled = hostDisabled || state.stale;
-    const catalogReady = !!catalog && !catalogBusy && !catalogError;
     if (!draft) return <p role="status">{state.error?.detail || t(host.status === 'loading' ? 'loading' : 'unavailable')}</p>;
     if (view === 'tasks' || view === 'worktrees') return null;
     const profile: NonNullable<typeof draft.effortProfile> = draft.effortProfile ?? DEFAULT_EFFORT_PROFILE;
@@ -371,14 +291,14 @@ export function apply(ctx: Context): void {
           onMode={delegationMode=>editor.editBehavior({delegationMode})}/>
         {agents('basics')}
       </fieldset>}
-      {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} catalog={catalogError ? undefined : catalog} disabled={disabled}
-        savedAgents={savedAgents} grants={activeModelGrants(grantSnapshot)} catalogBusy={catalogBusy}
+      {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} disabled={disabled}
+        savedAgents={savedAgents}
         sourcesCurrent={sourcesCurrent}
         status={status}>
-        <CustomCategoryEditor hideTargets t={t} locale={locale} custom={draft.custom} instance={instance} catalog={indexCatalog(catalog)}
-          catalogReady={catalogReady} catalogStatus={catalogError} defaultSummary={undefined} disabled={disabled} issue={state.issue}
-          registerField={()=>{}} onAdd={seed=>editor.addCustomCategory(seed)} onUpdate={(id,patch)=>editor.updateCustomCategory(id,patch)}
-          onRemove={id=>editor.removeCustomCategory(id)} onModel={()=>{}} onEffort={()=>{}}/>
+        <CustomCategoryEditor t={t} locale={locale} custom={draft.custom} instance={instance}
+          disabled={disabled} issue={state.issue}
+          onAdd={seed=>editor.addCustomCategory(seed)} onUpdate={(id,patch)=>editor.updateCustomCategory(id,patch)}
+          onRemove={id=>editor.removeCustomCategory(id)} />
       </ScenarioRoutes>}
       {(!view || view === 'agents') && <section className="dtr-section" aria-label={view ? t('tabLocalAgents') : undefined}>
         {!view && <h2>{t('tabLocalAgents')}</h2>}
@@ -387,12 +307,8 @@ export function apply(ctx: Context): void {
       {(!view || view === 'routing') && <details className="dtr-section"><summary>{t('routingAdvanced')}</summary>
         <label className="dtr-check"><input type="checkbox" disabled={disabled} checked={draft.behavior.guidance}
           onChange={e=>editor.editBehavior({guidance:e.target.checked})}/>{t('guidanceToggle')}</label>
-        <label className="dtr-field">{t('historyLimit')}<input type="number" min={1} max={1000} value={draft.historyLimit} disabled={disabled}
-          onChange={e=>editor.edit({...draft,historyLimit:e.target.value})}/></label>
         {simulator}
       </details>}
-      {grantNotice && <GrantDiagnostics id={instance+'-grants'} status={grantNotice} locale={locale} catalog={catalog} inventory={inventory}
-        recheck={recheckGrants} dirty={state.dirty} openPlugins={openPlugins} openBundle={openBundle}/>}
       {state.issue && <p role="alert">{state.issue.section} · {fieldLabel(t,state.issue.field)} · {state.issue.detail ?? reasonLabel(t,state.issue.reason)}</p>}
       {state.error && <p role="alert">{state.error.detail || t(state.error.kind === 'previewChanged' ? 'previewChanged' : 'refused')}</p>}
       {state.stale && <p role="status" className="dtr-warning">{t('stale')}</p>}
@@ -416,8 +332,8 @@ export function apply(ctx: Context): void {
           <button type="button" disabled={state.saving || (!state.stale && !state.dirty)} onClick={()=>editor.discard()}>{t(state.stale?'reload':'discardChanges')}</button>
           <button className="dtr-primary" type="button" disabled={disabled || !state.dirty || invalidBinding}
             onClick={() => {
-              if (directory.getSnapshot() === directorySnapshot && !hasInvalidBinding())
-                void editor.save({ ...(catalog && { catalog }), catalogReady });
+              if (revisions.getSnapshot() === revisionSnapshot && !hasInvalidBinding())
+                void editor.save();
             }}>{t(state.saving?'saving':'save')}</button>
         </div>
       </footer>
@@ -511,36 +427,37 @@ export function apply(ctx: Context): void {
   // Optional Session activity island source (keeps top status island synced with live local agent runs).
   (ctx as unknown as {
     inject(deps: string[], cb: (scope: Context) => void): void;
-  }).inject(['sessionActivities'], (scope) => {
+  }).inject(['sessionPanelActivities'], (scope) => {
     const activities = (scope as unknown as {
-      sessionActivities: {
-        registerSource(source: {
+      sessionPanelActivities: {
+        register(source: {
           id: string;
           title: () => string;
           observe: (sessionId: string) => {
-            getSnapshot: () => readonly { id: string; status: 'running' | 'done' | 'failed' }[];
+            getSnapshot: () => readonly { id: string; text: string; status: 'running' | 'done' | 'failed' | 'canceled' }[];
             subscribe: (listener: () => void) => () => void;
           };
         }): () => void;
       };
-    }).sessionActivities;
-    scope.effect(() => activities.registerSource({
+    }).sessionPanelActivities;
+    scope.effect(() => activities.register({
       id: 'local-agents',
       title: () => t('localAgentsPanelSectionTitle'),
       observe: (sessionId) => {
         const listObs = observeLocalAgentRunsList(sessionId);
         let cachedRuns: unknown;
-        let cachedItems: readonly { id: string; status: 'running' | 'done' | 'failed' }[] = [];
+        let cachedItems: readonly { id: string; text: string; status: 'running' | 'done' | 'failed' | 'canceled' }[] = [];
         return {
           getSnapshot: () => {
             const snap = listObs.getSnapshot();
             if (snap.runs !== cachedRuns) {
               cachedRuns = snap.runs;
-              cachedItems = snap.runs.map(run => ({
+              cachedItems = snap.runs.filter(run => run.sessionId === sessionId).map(run => ({
                 id: run.runId,
+                text: run.description,
                 status: isLocalAgentRunLive(run.phase)
                   ? 'running'
-                  : run.phase === 'failed'
+                  : run.phase === 'killed' ? 'canceled' : run.phase === 'failed'
                     ? 'failed'
                     : 'done',
               }));

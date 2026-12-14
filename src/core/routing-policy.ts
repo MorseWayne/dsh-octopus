@@ -1,4 +1,4 @@
-import { SCENARIO_GROUPS, type ScenarioRouteRule, type EffortProfile, type RouteEndpoint } from './scenario-routing.ts';
+import { SCENARIO_GROUPS, scenarioRule, type ScenarioRouteRule, type EffortProfile, type RouteEndpoint } from './scenario-routing.ts';
 import { BUILTINS, BUILTIN_IDS, CUSTOM_ID_PATTERN, MAX_CUSTOM_CATEGORIES, isBuiltinId } from './categories.ts';
 import type { BuiltinId } from './categories.ts';
 import { parseLocalAgentsConfig, type LocalAgentsConfig } from './local-agents.ts';
@@ -295,13 +295,18 @@ export function parseRoutingConfig(input: unknown): ParsedRoutingConfig {
     for (const key of Object.keys(routes).sort()) {
       const path = 'routing.scenarioRoutes.' + key;
       if (!(key === '*' || isBuiltinId(key) || SCENARIO_GROUPS.some(g => g.id === key) || result.custom.some(c => c.id === key))) fail(path, 'unknown scenario');
-      const rule = record(routes[key], path, ['primary', 'fallback', 'effort']);
+      const rule = record(routes[key], path, ['primary', 'fallback', 'effort', 'needsLocalTarget']);
+      if (Object.hasOwn(rule, 'needsLocalTarget') && rule.needsLocalTarget !== true)
+        fail(path, 'needsLocalTarget must be true or omitted');
       const parsed: ScenarioRouteRule = {
+        ...(rule.needsLocalTarget === true && { needsLocalTarget: true }),
         ...(rule.primary === undefined ? {} : {primary: parseEndpoint(rule.primary, path + '.primary')}),
         ...(rule.fallback === undefined ? {} : {fallback: parseEndpoint(rule.fallback, path + '.fallback')}),
         ...(rule.effort === undefined ? {} : {effort: exactId(rule.effort, 48, path + '.effort')}),
       };
-      if (parsed.primary || parsed.fallback || parsed.effort) normalized[key] = parsed;
+      if (parsed.needsLocalTarget && (parsed.fallback || parsed.primary?.channel === 'dsh'))
+        fail(path, 'a paused route may only retain one local suggestion');
+      if (parsed.primary || parsed.fallback || parsed.effort || parsed.needsLocalTarget) normalized[key] = parsed;
     }
     if (Object.keys(normalized).length) result.scenarioRoutes = normalized;
   }
@@ -328,34 +333,58 @@ export function usesAutomaticDefault({ smart, reviewed, defaultTarget }: Pick<Pa
   return !!smart || reviewed?.useAutomaticPool === true || (!!reviewed && defaultTarget.mode === 'inherit');
 }
 
-/** Resolve a present V3 value without mutating the host's object or waking a saved default. */
+/**
+ * Read legacy V3 without writing the host form. Preserve route precedence: simply deleting
+ * a native-only row could silently route its tasks to a wildcard or a billable executor.
+ */
 export function resolveRoutingConfig(input: unknown): RoutingConfig {
   const parsed = parseRoutingConfig(input);
   const { reviewed, smart, preference, candidatePool, ...config } = parsed;
-  return usesAutomaticDefault(parsed) ? { ...config, smart: { mode: 'best-effort' } } : config;
-}
-
-/** Managed routes affect strict validation. A prompt preference alone must never bypass it. */
-export function hasManagedRouting(config: RoutingConfig): boolean {
-  return !!config.smart || !!config.scenarioRoutes;
-}
-
-/** New-install guidance never changes the Team entry guard or native strict validation. */
-export function resolveRoutingSettings(raw: unknown) {
-  const config = raw === undefined ? createDefaultRoutingConfig() : resolveRoutingConfig(raw);
-  const smartGuidance = raw === undefined || hasManagedRouting(config)
-    || (config.defaultTarget.mode === 'inherit' && config.behavior.smartGuidance === true);
-  return { config, smartGuidance };
-}
-
-/** A first edit removes the absence signal. Scenario rules already supply their own guidance. */
-export function routingConfigForSave(input: unknown, missingRouting: boolean): RoutingConfig {
-  const config = resolveRoutingConfig(input);
-  if (missingRouting && config.defaultTarget.mode === 'inherit' && !hasManagedRouting(config)
-    && config.behavior.smartGuidance === undefined) {
-    config.behavior.smartGuidance = true;
+  const routes = config.scenarioRoutes ?? {};
+  for (const [id, rule] of Object.entries(routes)) {
+    if (rule.primary?.channel !== 'dsh' && rule.fallback?.channel !== 'dsh') continue;
+    const local = [rule.primary, rule.fallback].find(endpoint => endpoint?.channel === 'local');
+    // Never turn a backup that may spend on a signed-in or named account into a
+    // primary on upgrade. Keep its exact tuple visible for explicit confirmation.
+    const review = rule.primary?.channel === 'dsh' && local?.agent === 'opencode'
+      && (local.accountId !== undefined || loginModel(local.model));
+    routes[id] = {
+      ...(local && { primary: local }),
+      ...((!local || review) && { needsLocalTarget: true }),
+      ...(rule.effort && { effort: rule.effort }),
+    };
   }
+
+  function retireBinding(id: string) {
+    const higher = scenarioRule(routes, id);
+    if (!higher?.primary && !higher?.fallback && !higher?.needsLocalTarget)
+      routes[id] = { ...routes[id], needsLocalTarget: true };
+  }
+  // A saved category override (including explicit inherit) formerly chose a native child.
+  for (const id of BUILTIN_IDS) {
+    const row = config.builtins[id];
+    if (!row?.binding) continue;
+    retireBinding(id);
+    delete row.binding;
+    if (row.enabled === undefined) delete config.builtins[id];
+  }
+  for (const row of config.custom) {
+    if (row.binding.mode !== 'default') retireBinding(row.id);
+    row.binding = { mode: 'default' };
+  }
+  if (config.defaultTarget.mode === 'explicit' && !usesAutomaticDefault(parsed)) retireBinding('*');
+  if (Object.keys(routes).length) config.scenarioRoutes = routes;
+  config.defaultTarget = { mode: 'inherit' };
+  config.behavior = { guidance: config.behavior.guidance, delegationMode: config.behavior.delegationMode, strict: false };
   return config;
+}
+
+export function resolveRoutingSettings(raw: unknown) {
+  return { config: raw === undefined ? createDefaultRoutingConfig() : resolveRoutingConfig(raw) };
+}
+
+export function routingConfigForSave(input: unknown): RoutingConfig {
+  return resolveRoutingConfig(input);
 }
 
 export function routingConfigFingerprint(input: unknown): string {

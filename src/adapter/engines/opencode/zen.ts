@@ -18,10 +18,8 @@ export function validZenKey(key: unknown): key is string {
 type Grant = Pick<OpenCodeMcpGrant, 'serverName' | 'toolNames'> & { context?: unknown };
 
 export function zenTools(mcp?: Grant) {
-  if (mcp && (mcp.context || mcp.serverName !== 'dsh_octopus' || !mcp.toolNames.length || mcp.toolNames.length > 2 ||
-      mcp.toolNames.some(name => name !== 'team_task_get' && name !== 'team_task_list')))
-    throw new Error('Invalid OpenCode MCP grant');
-  return mcp?.toolNames.map(name => 'dsh_octopus_' + name) ?? [];
+  if (mcp) throw new Error('Invalid OpenCode MCP grant');
+  return [] as string[];
 }
 
 export function zenConfig(model: string, apiKey: string, mcp?: Grant, selection?: OpenCodeSelection, effort?: string) {

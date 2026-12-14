@@ -2,7 +2,7 @@
 
 > 在左侧导航栏打开 **调度中心** 即可一站式管理多 Agent 任务、工作树变更、本机代理/多账号与智能路由；在任意聊天窗口输入 `/octo` 也可随时查看状态或预演派单。
 
-Octopus 让 DSH 原生子助手、Agent Teams、Codex CLI、内置 Antigravity（AGY）引擎和可选的 OpenCode 协同工作。
+Octopus 让 Codex CLI、内置 Antigravity（AGY）引擎和可选的 OpenCode 协同工作。
 
 ## 从哪里开始
 
@@ -36,9 +36,9 @@ Octopus 让 DSH 原生子助手、Agent Teams、Codex CLI、内置 Antigravity�
 验证复用断网的 Linux Bubblewrap 沙箱。常规检查可读取目标仓库已安装的依赖。含 OpenCode 原生工作树的智能合入批次另建隔离副本，不复用主区依赖。代理自己跑过的检查不能代替这一步。每条命令默认限时 600 秒，候选与基线对照共用 3600 秒预算。若要复验常规检查，在插件源码目录执行 `node --experimental-strip-types scripts/check-final-code.mjs /待验快照目录 /目标仓库目录`。
 
 ### 2. 派单时共享 DSH 工具
-- 在**调度中心 → 代理与账号 → 派单时共享 DSH 技能与工具**配置一次。清单是上限。免密 OpenCode 可在主会话中申请[按需共享](opencode-context.zh.md)，经单次确认后组合查询项目代码、仓库文档、Mnemon 项目文档和长期记忆、独立纯文本技能及看板。仅提供本轮有权限的来源。结果可能发给所选模型并留在历史里。
+- 在**调度中心 → 代理与账号 → 派单时共享 DSH 技能与工具**配置一次。清单是上限。免密 OpenCode 可在主会话中申请[按需共享](opencode-context.zh.md)，经单次确认后组合查询项目代码、仓库文档、Mnemon 项目文档和长期记忆、独立纯文本技能。仅提供本轮有权限的来源。结果可能发给所选模型并留在历史里。
 - Codex 和 AGY 每轮重新授权。取消勾选或关闭共享并保存后，本轮不再接受相应的新调用，尚未返回的结果也会被拦截。已经交付的内容和目录读取权限不受影响。AGY 主对话的工具设置单独管理。
-- Codex、AGY 会过滤递归委派、重复的本地文件和终端工具及记忆写入类工具。工具较多时通过 `dsh_discover_tools` / `dsh_call_tool` 按需发现。OpenCode 单独指定 `requiresMcpBridge` 仍只申请已勾选并获准的看板查询。[会话分叉](opencode-fork.zh.md)和[专用工作树编辑](opencode-worktree.zh.md)要在聊天中分别提出并确认。
+- Codex、AGY 会过滤递归委派、重复的本地文件和终端工具及记忆写入类工具。工具较多时通过 `dsh_discover_tools` / `dsh_call_tool` 按需发现。[会话分叉](opencode-fork.zh.md)和[专用工作树编辑](opencode-worktree.zh.md)要在聊天中分别提出并确认。
 - 打开共享总开关和 **DSH 技能库**，在聊天中明确派给 OpenCode 或续聊原任务时，用 `skillName` [点名一项独立纯文本技能](opencode.zh.md#本轮发送一项-dsh-技能)。每次都须确认发送给所选供应商和模型，不授权工具或目录。续聊不点名就不再注入，已进入历史的正文仍可能保留，无法撤回。
 
 ### 3. 派单时会用哪个账号？
@@ -53,10 +53,10 @@ Octopus 让 DSH 原生子助手、Agent Teams、Codex CLI、内置 Antigravity�
 更换任务绑定请新建任务或交接。停用或移除 OpenCode 旧绑定会取消在途任务，移除后原绑定无法恢复，供应商原文件不变。看到模型不代表认证成功、有额度或一直免费。
 
 ### 4. 场景路由与 `/octo` 快捷命令
-- `smart_subagent` 根据场景规则、实时权限和任务要求选路。同一模型未指定账号时，优先选支持场景保存强度的账号。无法满足时，选路摘要会说明实际档位和回退原因。单次指定强度必须满足。仅在首轮提示提交前明确得知该账号不支持所选模型或强度时，才可换合格账号重试。指定账号和原地续聊保持原绑定。
+- `local_agent_delegate` 根据场景规则、实时权限和任务要求选路。同一模型未指定账号时，优先选支持场景保存强度的账号。无法满足时，选路摘要会说明实际档位和回退原因。单次指定强度必须满足。仅在首轮提示提交前明确得知该账号不支持所选模型或强度时，才可换合格账号重试。指定账号和原地续聊保持原绑定。
 - 在聊天中使用 `/octo status`、`/octo runs`、`/octo preview [category]` 或 `/octo doctor`。
 
 ## 兼容与安全默认
-- 目标宿主：DSH **`0.2.3-alpha.4`**、Node.js `>=24`。
+- 目标宿主：DSH **`0.3.0-rc.1`**、Node.js `>=24`。
 - 本机任务默认只读。写入须符合全局策略、代理开关和主会话权限。单独启用 OpenCode 不会开启自动调度或写入。
 - 配置行 ID 为 `octopus`。新的运行记录保存在 `~/.dsh/storages/octopus/`，AGY 账号沿用 `~/.dsh/agy-acp/`。

@@ -2,7 +2,7 @@
 
 > Open **Dispatch Center** in the left sidebar to manage multi-agent tasks, worktree diffs, local engines/accounts, and smart routing in one place—or run `/octo` in any chat to check status or preview routes.
 
-Octopus coordinates DSH subagents and Agent Teams with Codex CLI, the embedded Antigravity (AGY) engine and optional OpenCode.
+Octopus coordinates Codex CLI, the embedded Antigravity (AGY) engine and optional OpenCode.
 
 ## Where to start
 
@@ -36,9 +36,9 @@ For integration the root selects compatible snapshots from one repository. The H
 Validation uses the existing offline Linux Bubblewrap runner. Standard checks can read the target repository’s installed dependencies. Smart merge batches containing OpenCode native worktrees use separate copies without the main checkout’s installed dependencies. An agent’s own checks cannot replace this verification. The defaults are 600 seconds per script and 3,600 seconds per verification attempt, shared with baseline comparisons. For the standard checks, use `node --experimental-strip-types scripts/check-final-code.mjs /path/to/source-snapshot /path/to/target-repository`.
 
 ### 2. Share DSH tools with delegated agents
-- Choose tools once under **Dispatch Center → Agents & accounts**. Saved selections are an upper bound. An approved keyless OpenCode turn can request `sharedContext` to discover code, repository documents, project Mnemon documents and memories, standalone skills and Team tasks. Only sources available to the initiating session are offered. Excerpts can reach the chosen model and remain in history.
+- Choose tools once under **Dispatch Center → Agents & accounts**. Saved selections are an upper bound. An approved keyless OpenCode turn can request `sharedContext` to discover code, repository documents, project Mnemon documents and memories, standalone skills. Only sources available to the initiating session are offered. Excerpts can reach the chosen model and remain in history.
 - Codex and AGY start each turn with a fresh set of permissions. Removing a tool or disabling sharing blocks new calls and pending results for the rest of that turn. Already delivered content and directory access remain available. AGY main-chat settings are separate.
-- Codex and AGY filter recursive delegation, duplicate file/shell tools and memory writes. They use `dsh_discover_tools` / `dsh_call_tool` for large selections. For OpenCode, `requiresMcpBridge` alone still requests only explicitly selected and authorized Team queries. Forking history and requesting a single-file proposal each require a separate chat request and approval.
+- Codex and AGY filter recursive delegation, duplicate file/shell tools and memory writes. They use `dsh_discover_tools` / `dsh_call_tool` for large selections. Forking history and requesting a single-file proposal each require a separate chat request and approval.
 - To share one standalone text skill, enable global sharing and **DSH skills**. In chat, specify `skillName` on an explicit OpenCode delegation or a bound follow-up. DSH asks once per request before sending the text to the selected provider and model. The skill grants no tools or directory access. Later turns omit the text unless named and approved again. Prior history may retain it and cannot be recalled.
 
 ### 3. Which account will a task use?
@@ -53,10 +53,10 @@ Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Code
 To change a task’s binding, start a new task or hand off. Disabling or removing a legacy OpenCode binding cancels active turns. Removal permanently breaks the binding without deleting the provider’s original files. A model listing cannot verify authentication, remaining quota or future prices.
 
 ### 4. Scenario routing and `/octo` commands
-- `smart_subagent` checks scenario rules, current permissions and task requirements. For the same local model, an unpinned route prefers accounts that support the saved effort. If it is unavailable, the summary explains the actual choice. One-time effort requests remain strict. Only an explicit account rejection before first prompt submission allows retry on another eligible account. Pinned and resumed tasks keep their accounts.
+- `local_agent_delegate` checks scenario rules, current permissions and task requirements. For the same local model, an unpinned route prefers accounts that support the saved effort. If it is unavailable, the summary explains the actual choice. One-time effort requests remain strict. Only an explicit account rejection before first prompt submission allows retry on another eligible account. Pinned and resumed tasks keep their accounts.
 - Run `/octo status`, `/octo runs`, `/octo preview [category]` or `/octo doctor` in chat.
 
 ## Compatibility & Safe Defaults
-- Target host: DSH **`0.2.3-alpha.4`** on Node.js `>=24`.
+- Target host: DSH **`0.3.0-rc.1`** on Node.js `>=24`.
 - Local tasks default to read-only. Global write policy, executor settings and the owning session’s permissions all apply. Enabling OpenCode alone leaves automatic routing and both write switches off.
 - The configuration row is `octopus`. New runs are stored under `~/.dsh/storages/octopus/`, and AGY accounts use `~/.dsh/agy-acp/`.

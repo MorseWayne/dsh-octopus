@@ -1,10 +1,8 @@
-import { scenarioRule } from './scenario-routing.ts';
 import { BUILTIN_LIST } from './categories.ts';
 import type { BuiltinGroupId } from './categories.ts';
-import { resolveRoutingConfig, usesAutomaticDefault } from './routing-policy.ts';
-import type { Binding, FrozenTarget, RoutingConfig } from './routing-policy.ts';
+import { resolveRoutingConfig } from './routing-policy.ts';
+import type { RoutingConfig } from './routing-policy.ts';
 import { compareCategoryIds, fingerprintNormalized } from './routing-fingerprint.ts';
-import type { ReviewedPolicy } from './reviewed-routing.ts';
 import { sha256 } from './sha256.ts';
 
 export interface ActiveCategory {
@@ -19,8 +17,6 @@ export interface ActiveCategory {
   readonly avoidEn?: string;
   readonly deliverableCheckEn?: string;
   readonly proactive: boolean;
-  readonly bindingSource: 'default' | 'category';
-  readonly effectiveTarget: FrozenTarget;
 }
 export interface ActiveRegistry {
   readonly config: RoutingConfig;
@@ -54,18 +50,12 @@ function indexById(entries: readonly ActiveCategory[]): ReadonlyMap<string, Acti
 export function resolveActiveRegistry(input: unknown): ActiveRegistry {
   const config = freeze(resolveRoutingConfig(input));
   const entries: ActiveCategory[] = [];
-  const routing = (binding: Binding | undefined): Pick<ActiveCategory, 'bindingSource' | 'effectiveTarget'> => (
-    binding === undefined || binding.mode === 'default'
-      ? { bindingSource: 'default', effectiveTarget: config.defaultTarget }
-      : { bindingSource: 'category', effectiveTarget: binding }
-  );
   for (const { id, group, en, zh, proactive, defaultEnabled } of BUILTIN_LIST) {
     const entry = config.builtins[id];
     if (!(entry?.enabled ?? defaultEnabled)) continue;
     entries.push(Object.freeze({
       id, origin: 'builtin', group, nameEn: en.name, nameZh: zh.name, purposeEn: en.purpose, purposeZh: zh.purpose,
       shortPurposeEn: en.shortPurpose, avoidEn: en.avoid, deliverableCheckEn: en.deliverableCheck, proactive,
-      ...routing(entry?.binding),
     }));
   }
   for (const entry of [...config.custom].sort(compareCategoryIds)) {
@@ -76,42 +66,11 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
       purposeEn: entry.purpose, purposeZh: entry.purpose,
       shortPurposeEn: points.length > 40 ? `${points.slice(0, 39).join('')}…` : entry.purpose,
       ...(entry.avoid === undefined ? {} : { avoidEn: entry.avoid }), proactive: entry.proactive,
-      ...routing(entry.binding),
     }));
   }
   return Object.freeze({ config, configDigest: sha256(fingerprintNormalized(config)), entries: Object.freeze(entries), byId: indexById(entries) });
 }
 
-/** Compatibility entry point for callers holding a legacy reviewed policy. */
-export function usesCandidatePool(category: ActiveCategory, reviewed: ReviewedPolicy): boolean {
-  return category.bindingSource === 'default' && usesAutomaticDefault({ reviewed, defaultTarget: category.effectiveTarget });
-}
-
-/** Category-specific bindings (including inherit) bypass the automatic default. */
-export function usesSmartPool(category: ActiveCategory, config: RoutingConfig): boolean {
-  return category.bindingSource === 'default' && usesAutomaticDefault(config);
-}
-
-/** A legacy smart pool leaves the default route open; explicit category bindings still apply. */
-export function legacyScenarioTarget(category: ActiveCategory, config: RoutingConfig) {
-  return usesSmartPool(category, config) ? undefined : category.effectiveTarget;
-}
-
-export function requiredGrantPairs(registry: ActiveRegistry): Array<{ provider: string; model: string }> {
-  const pairs = new Map<string, { provider: string; model: string }>();
-  const add = ({provider, model}: {provider: string; model: string}) =>
-    pairs.set(JSON.stringify([provider, model]), {provider, model});
-  for (const category of registry.entries) {
-    const rule = scenarioRule(registry.config.scenarioRoutes, category.id);
-    if (rule?.primary || rule?.fallback) {
-      for (const endpoint of [rule.primary, rule.fallback]) if (endpoint?.channel === 'dsh') add(endpoint);
-    } else {
-      const target = legacyScenarioTarget(category, registry.config);
-      if (target?.mode === 'explicit') add(target);
-    }
-  }
-  return [...pairs.values()];
-}
 export function resolveActiveCategory(registry: ActiveRegistry, id: unknown): ActiveCategory | undefined {
   return typeof id === 'string' ? registry.byId.get(id) : undefined;
 }

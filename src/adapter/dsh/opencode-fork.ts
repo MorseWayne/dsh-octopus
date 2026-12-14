@@ -8,7 +8,7 @@ import { allowedOpenCodeModel, OpenCodeFailure, openCodeMessage } from '../../co
 import { sourceGeneration, type ForkSource } from '../engines/opencode/session-state.ts';
 import type { OpenCodeFork } from '../engines/opencode/fork.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
-import { alpha4ToolsModule, hostPackageSources, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { VERIFIED_DSH, verifiedToolsModule, hostPackageSources, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
 
 const keys = new Set(['agent', 'fork_run_id', 'category', 'prompt', 'description', 'run_in_background']);
 export function forkRequest(raw: Record<string, unknown>) {
@@ -47,10 +47,10 @@ function readSource(tracker: LocalAgentRunTracker, run: string, owner: string, c
 
 /** The grant stays in memory, attached to one native call and one immutable
  * generation. Only the source run ID and turn belong in the child's receipt. */
-export async function approveFork(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+export async function approveFork(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   tracker: LocalAgentRunTracker, stateDir: string, run: string, lifetime: AbortSignal, permitted: () => boolean) {
   const { agent, definition, toolStep: step, callId } = exec;
-  const pipeline = alpha4ToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
+  const pipeline = verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
   const approval = ctx.get('approval');
   const wd = ctx.get('workingDirectory');
   if (!agent || !step || !definition || !pipeline || Object.getPrototypeOf(step) !== pipeline.ToolStep.prototype ||
@@ -58,7 +58,7 @@ export async function approveFork(ctx: Context, coverage: ReviewedCoverage | und
       step.agent !== agent || !step.declares(definition) || !wd || !approval?.request ||
       !hostPackageSources(ctx).some(require => {
         try {
-          return require('@deepseek-ai/dsh-user-approval/package.json').version === '0.2.3-alpha.4' &&
+          return require('@deepseek-ai/dsh-user-approval/package.json').version === VERIFIED_DSH &&
             Object.getPrototypeOf(approval) === require('@deepseek-ai/dsh-user-approval').ApprovalService.prototype;
         } catch { return false; }
       })) throw denied();
@@ -73,7 +73,7 @@ export async function approveFork(ctx: Context, coverage: ReviewedCoverage | und
       if (!signal.aborted && permitted() && agent.session === session && session.id === agent.id &&
           ctx.agents.get(agent.id) === agent && coverage?.auditedRoot?.(agent)?.root === root.root &&
           ctx.tools.get(definition.name, agent) === definition && !ctx.tools.checkGuards(exec) &&
-          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && !wd.environment(session) &&
+          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && !wd.host(session) &&
           wd.get(session) === cwd && serviceIdentity(ctx.get('approval')) === serviceIdentity(approval) &&
           serviceIdentity(agent.ctx.get('approval')) === serviceIdentity(approval) &&
           (approval.overrideOf(session) ?? approval.config.policy) === 'ask') return;

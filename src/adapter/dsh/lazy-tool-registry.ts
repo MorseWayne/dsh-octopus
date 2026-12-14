@@ -281,7 +281,7 @@ export class LazyToolRegistry implements ToolRegistry {
           arguments: targetArgs,
           signal: exec.signal,
           ...(exec.agent ? { agent: exec.agent } : {}),
-          parent: { token: exec.token, environment: exec.environment },
+          parent: { token: exec.token, host: exec.host },
         }
         const prepared = await this.pipeline.prepare(input)
         const settled = prepared.kind === 'dispatch'

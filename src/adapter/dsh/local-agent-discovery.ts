@@ -95,18 +95,7 @@ export class LocalAgentDiscovery {
   }
 
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
-    const current = this.cacheKey === this.key(config);
-    return this.adapterRegistry.ids().filter(id => {
-      const adapter = this.adapterRegistry.get(id);
-      if (!localAgentEnabled(config, id, adapter.manifest)) return false;
-      // Keep explicit built-in targets addressable even without a warm catalog.
-      // Ranking checks readiness again before submission.
-      if (id === 'opencode' || config.priority === 'local-first' ||
-          (isBuiltinLocalAgentId(id) && !automaticParticipation(id, config))) return true;
-      const entry = current && this.cached.get(id);
-      if (entry && entry.checkedAt + this.ttlMs > Date.now()) return this.isReady(id);
-      return adapter.hasConfiguration ? adapter.hasConfiguration() : (!isBuiltinLocalAgentId(id) || Boolean(resolveLocalAgentCommand(id, config.agents[id]?.command).command));
-    });
+    return this.adapterRegistry.ids().filter(id => localAgentEnabled(config, id, this.adapterRegistry.manifest(id)));
   }
 
   invalidate(): void {

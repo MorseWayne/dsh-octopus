@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { resolveActiveCategory, resolveActiveRegistry, requiredGrantPairs } from '../src/core/active-registry.ts';
+import { resolveActiveCategory, resolveActiveRegistry } from '../src/core/active-registry.ts';
 import { BUILTIN_IDS } from '../src/core/categories.ts';
 import { createDefaultRoutingConfig, routingConfigFingerprint } from '../src/core/routing-policy.ts';
 import type { CustomCategory } from '../src/core/routing-policy.ts';
@@ -12,7 +12,7 @@ const custom = (id: string, values: Partial<CustomCategory> = {}): CustomCategor
   id, name: '证据', purpose: '核验文档', enabled: true, proactive: true, binding: { mode: 'default' }, ...values,
 });
 
-test('resolves built-in order, sorted enabled custom IDs, metadata and effective binding sources', () => {
+test('resolves built-in order, sorted enabled custom IDs, metadata and retired native bindings', () => {
   const config = createDefaultRoutingConfig(); config.defaultTarget = target;
   config.builtins = { ...config.builtins, writing: { enabled: false }, deep: { binding: { mode: 'inherit' } } };
   config.custom = [custom('custom-z'), custom('custom-a', { binding: { ...target, reasoningEffort: 'high' }, avoid: 'Only if sourced' }), custom('custom-off', { enabled: false })];
@@ -21,10 +21,8 @@ test('resolves built-in order, sorted enabled custom IDs, metadata and effective
   for (const id of ['writing', 'custom-off', 'Custom-a', null, 0, Symbol()]) assert.equal(resolveActiveCategory(registry, id), undefined);
   const a = resolveActiveCategory(registry, 'custom-a')!;
   assert.deepEqual([a.nameEn, a.nameZh, a.origin, a.group, a.purposeEn, a.avoidEn, a.proactive], ['证据', '证据', 'custom', 'custom', '核验文档', 'Only if sourced', true]);
-  assert.equal(a.bindingSource, 'category');
-  assert.equal(resolveActiveCategory(registry, 'custom-z')!.bindingSource, 'default');
-  assert.deepEqual(resolveActiveCategory(registry, 'deep')!.effectiveTarget, { mode: 'inherit' });
-  assert.deepEqual(a.effectiveTarget, { ...target, reasoningEffort: 'high' });
+  for (const id of ['custom-a', 'deep', '*']) assert.equal(registry.config.scenarioRoutes?.[id]?.needsLocalTarget, true);
+  assert.equal(config.custom[1].binding.mode, 'explicit');
   assert.equal(registry.byId.get('custom-a'), a);
 });
 
@@ -56,18 +54,4 @@ test('hashes the canonical fingerprint as SHA-256, including multibyte input', (
   assert.equal(resolveActiveRegistry(config).configDigest, digest);
   config.builtins.quick = { enabled: false };
   assert.notEqual(resolveActiveRegistry(config).configDigest, digest);
-});
-
-test('grant pairs use only active effective targets and deduplicate by provider/model, not effort', () => {
-  const config = createDefaultRoutingConfig(); config.defaultTarget = { ...target, model: 'unused' };
-  for (const id of BUILTIN_IDS) config.builtins[id] = { enabled: false };
-  const empty = resolveActiveRegistry(config);
-  assert.deepEqual(requiredGrantPairs(empty), []);
-  assert.equal(empty.byId.size, 0);
-  config.builtins.quick = { binding: target }; config.builtins.deep = { binding: { ...target, reasoningEffort: 'high' } };
-  config.builtins.writing = { enabled: false, binding: { ...target, model: 'denied' } };
-  config.custom = [custom('custom-z', { binding: { ...target, provider: 'other' } }), custom('custom-off', { enabled: false })];
-  assert.deepEqual(requiredGrantPairs(resolveActiveRegistry(config)), [{ provider: 'p', model: 'm' }, { provider: 'other', model: 'm' }]);
-  config.custom.push(custom('custom-default'));
-  assert.ok(requiredGrantPairs(resolveActiveRegistry(config)).some(pair => pair.model === 'unused'));
 });

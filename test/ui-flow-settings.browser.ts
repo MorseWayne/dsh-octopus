@@ -3,33 +3,17 @@
 import { BUILTIN_AGENT_MANIFESTS, createDefaultLocalAgentsConfig, projectProbeStatus } from '../src/core/local-agents.ts';
 import type { OpenCodeAccountList, OpenCodeLocalProvider } from '../src/core/local-agent-accounts.ts';
 import { createDefaultRoutingConfig, type ParsedRoutingConfig } from '../src/core/routing-policy.ts';
-import type { ModelAuthorizationSnapshot } from '../src/ui/model-grants.ts';
 import type { RoutingMutation } from '../src/ui/routing-editor.ts';
 import type { Translate } from '../src/ui/settings-copy.ts';
 
 const acp = 'antigravity-acp';
 const neon = 'gemini-4-neon';
-const defaultOnly = 'fixture-model-with-default-effort-only';
 const retained = { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini', reasoningEffort: 'low' } as const;
-const grantsId = 'subagent-model-selection-settings';
 const legacyPolicy = {
   mode: 'required', priority: 'quality', useAutomaticPool: true,
   reviewer: { provider: 'openai', model: 'gpt-5-mini', allowScenarioData: true },
 } as const;
 const legacyPool = [{ provider: 'openai', model: 'gpt-5-mini', effort: 'low' }];
-const catalog = {
-  default: { provider: acp, model: neon }, routableProviders: [acp, 'openai'], failures: [],
-  groups: [
-    { id: acp, name: 'Antigravity ACP', models: [
-      { id: neon, name: 'Gemini 4 Neon', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } },
-      { id: defaultOnly, name: 'Model without named efforts' },
-    ] },
-    { id: 'openai', name: 'OpenAI API fixture', models: [
-      { id: 'gpt-5-mini', name: 'GPT 5 Mini', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
-    ] },
-  ],
-};
-
 type Disposer = () => void;
 function deferred<T>() {
   return Promise.withResolvers<T>();
@@ -98,43 +82,17 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   if (legacy) Object.assign(initial, { reviewed: legacyPolicy, candidatePool: legacyPool });
   if (availability) {
     initial.smart = { mode: 'best-effort', reviewer: legacyPolicy.reviewer };
-    initial.candidatePool = [{ provider: acp, model: neon, effort: 'low' }, { provider: acp, model: neon, effort: 'high' }, { provider: acp, model: defaultOnly }];
+    initial.candidatePool = [{ provider: acp, model: neon, effort: 'low' }, { provider: acp, model: neon, effort: 'high' }];
     initial.builtins.quick = { enabled: true, binding: { ...retained, provider: acp, model: neon } };
   }
   const writes: { ops: readonly RoutingMutation[]; revision: number }[] = [];
   const events = new Map<string, Set<Disposer>>();
   const unsubs = new Set<Disposer>();
-  const pendingReads: Array<ReturnType<typeof deferred<{ok:true;value:typeof catalog}>>> = [];
-  function holdRead() {
-    const gate=deferred<{ok:true;value:typeof catalog}>();
-    pendingReads.push(gate);
-    return gate;
-  }
-  const initialRead=paired ? holdRead() : undefined;
-  const servedCatalog = structuredClone(catalog);
-  if (availability) servedCatalog.groups = servedCatalog.groups.filter(group => group.id !== acp);
-  let bundleEnabled = false;
-  const pluginManager = {
-    listBundles: async () => ({ ok: true, value: [{ name: '@morsewayne/dsh-agy-acp', installed: true, enabled: bundleEnabled }] }),
-    listPlugins: async () => ({ ok: true, value: [] }),
-  };
-  if (paired) servedCatalog.groups[1]!.models.push(structuredClone(servedCatalog.groups[0]!.models[0]!));
   let refuseNextSave = false;
   const reconnectRevision = deferred<void>();
   const subscriptions = new Set<Disposer>();
   const stopEffects: Disposer[] = [];
-  const catalogReads: string[] = [];
   const slots = new Map<string, { options: Record<string, unknown>; component: unknown }>();
-  const grantListeners = new Set<Disposer>();
-  let grantWrites = 0;
-  let grantSnapshot: ModelAuthorizationSnapshot = {
-    status: 'ready', writable: true, revision: 10,
-    value: { enabled: true, allowedModels: [{ provider: retained.provider, model: retained.model }] },
-  };
-  const setGrants = (next: ModelAuthorizationSnapshot) => {
-    grantSnapshot = next;
-    for (const listener of grantListeners) listener();
-  };
   const form = {
     snapshot: { status: 'ready', writable: true, revision: 7, value: { routing: structuredClone(initial) } },
     getSnapshot() { return form.snapshot; },
@@ -172,7 +130,6 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     effect(start: () => Disposer) { stopEffects.push(start()); },
     inject(keys:string[], run:(child:unknown)=>void) {
       if ((paired || layout) && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect});
-      if (availability && keys.includes('remote.pluginManager')) run({remote:{pluginManager},effect:context.effect});
     },
     get(key: string) { return layout && key === 'layout' ? panels : undefined; }, on: subscribeEvent,
     locale: {
@@ -184,15 +141,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     configForms: {
       get(id: string) {
         if (id === 'octopus') return form;
-        check(id === grantsId, `Unexpected configForms.get(${id})`);
-        return {
-          getSnapshot: () => grantSnapshot,
-          subscribe(listener: Disposer) { grantListeners.add(listener); return () => { grantListeners.delete(listener); }; },
-          async mutate() {
-            grantWrites++;
-            throw new Error('Octopus must never change host model grants');
-          },
-        };
+        throw new Error(`Unexpected non-Octopus form: ${id}`);
       },
       whileServed(ids: string[], register: () => Disposer) { equal(ids, ['octopus'], 'Expected routing namespace'); return register(); },
     },
@@ -205,7 +154,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     },
     remote: {
       $on: subscribeEvent,
-      models: { async catalog() { catalogReads.push('models/catalog'); const gate=pendingReads.shift(); if(gate) return gate.promise; return { ok: true, value: structuredClone(servedCatalog) }; } },
+      models: { async catalog() { throw new Error('Native catalogs are not part of local routing'); } },
     },
   };
   const { react, dom } = globals.dtrTestRuntime;
@@ -234,12 +183,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   mount('fixture', 'settings.section');
   if (paired) mount('bundle-detail', 'plugins.bundle.config');
   return {
-    t, initial, writes, catalogReads, initialRead, holdRead, reconnectRevision, selections, mount, unmount,
-    enableAgyBundle() { bundleEnabled = true; },
-    restoreCatalog() { servedCatalog.groups = structuredClone(catalog.groups); },
-    readGrants: () => grantSnapshot,
-    grantWrites: () => grantWrites,
-    setGrants,
+    t, initial, writes, reconnectRevision, selections, mount, unmount,
     emit:(event:string)=>events.get(event)?.forEach(listener=>listener()),
     refuse:()=>{refuseNextSave=true;},
 
@@ -247,7 +191,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     dispose() {
       for (const root of roots.values()) root.unmount();
       for (const stop of stopEffects.reverse()) stop();
-      equal([subscriptions.size, grantListeners.size, unsubs.size, slots.size], [0, 0, 0, 0], 'Slot unmount leaked fixture subscriptions');
+      equal([subscriptions.size, unsubs.size, slots.size], [0, 0, 0], 'Slot unmount leaked fixture subscriptions');
     },
   };
 }
@@ -313,16 +257,8 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   const old = await showPreview(details, t);
   const competing = await showPreview(inline, t);
   await until(() => button(t('scenarioPreviewApply'), old).disabled, 'other entry superseded preview');
-  const grants = fixture.readGrants();
-  fixture.setGrants({ ...grants, revision: 11, value: { enabled: true, allowedModels: [{ provider: acp, model: neon }] } });
-  await until(() => button(t('scenarioPreviewApply'), competing).disabled, 'grant revision invalidates preview');
-  const newer = await showPreview(inline, t);
-  check(renderedText(newer).includes(neon), 'Recalculation ignored the new grants');
-  const gate = fixture.holdRead();
   fixture.emit('llm/models-updated');
-  await until(() => button(t('scenarioPreviewApply'), newer).disabled, 'catalog refresh invalidates preview');
-  fixture.setGrants({ ...grants, revision: 12 });
-  gate.resolve({ ok: true, value: catalog });
+  check(!button(t('scenarioPreviewApply'), competing).disabled, 'Native model changes must not invalidate a local preview');
   const ready = await showPreview(inline, t);
   button(t('scenarioPreviewApply'), ready).click();
   await until(() => !inline.querySelector('.dtr-replace-preview'), 'confirmed preview closes');
@@ -360,7 +296,7 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => writes.length && main.querySelector('[data-status=saved]') && inline.querySelector('[data-status=saved]'), 'one shared save');
   equal(writes.length, 1, 'Two entries issued duplicate mutations');
   equal(fixture.saved().effortProfile, fixture.initial.effortProfile, 'Unrelated save preserves effort');
-  equal(fixture.saved().scenarioRoutes?.engineering, { primary: { channel: 'dsh', provider: retained.provider, model: retained.model } }, 'Override and incompatible effort replaced');
+  equal(fixture.saved().scenarioRoutes?.engineering?.primary, { channel: 'local', agent: 'codex', model: 'gpt-6.2-sol' }, 'Confirmed local replacement');
   equal(fixture.saved().localAgents?.hostCapabilities?.enabled, false, 'Saved shared tools edit');
   equal(fixture.saved().behavior.delegationMode, 'orchestrator', 'Saved work style');
   equal(writes[0]!.revision, 7, 'Shared draft should save against the verified revision');
@@ -567,7 +503,10 @@ export async function run(scenario: string) {
             ],
           });
         }
-        return Response.json({agents:[],fresh:true});
+        return Response.json({agents:[{
+          id:'codex',label:'Codex',enabled:true,available:true,signedIn:true,probedAt:Date.now(),
+          models:[{id:'gpt-6.2-sol',label:'Sol',efforts:['low','high']}],
+        }],fresh:true});
       }
       if (String(url).includes('octopus/host-tools')) return Response.json({tools:[]});
       return deny('fetch')();
@@ -587,9 +526,8 @@ export async function run(scenario: string) {
         await until(() => document.querySelector('.oct-launch > details > summary'), 'settings launcher');
         get('.oct-launch > details > summary').click();
       }
-      await until(() => document.querySelector('.dtr-editor') && fixture.catalogReads.length === 1, 'Settings section render and catalog loading');
+      await until(() => document.querySelector('.dtr-editor'), 'Settings section render');
       const {t} = fixture;
-      fixture.initialRead?.resolve({ok:true,value:catalog});
       await until(()=>!!document.querySelector('.dtr-scenario-row button'),'scenario table');
       const page = get('#fixture');
       const visibleRows = () => [...page.querySelectorAll('.dtr-scenario-row')].filter(row => visible(row) && !row.closest('details.dtr-advanced') && row.querySelector('button'));
@@ -603,13 +541,8 @@ export async function run(scenario: string) {
       equal(advanced.querySelectorAll('[data-category-toggle=code-review] input').length, 1, 'Review keeps a single enable control');
       check(!advanced.querySelector('[data-category-toggle=code-review] [role=combobox]'), 'Duplicate review settings');
       advanced.open = false;
-      if (fixture.initialRead) {
-        // The paired editors mount before the deferred directory has reached React.
-        const target = get<HTMLButtonElement>('.dtr-scenario-row [role=combobox]', page);
-        target.click();
-        await until(() => [...document.querySelectorAll('[role=option]')].some(row => row.textContent?.includes(retained.model)), 'DSH catalog options');
-        target.click();
-      }
+      check(!page.querySelector('.dtr-diagnostics'), 'Native grants are absent');
+      check(!renderedText(page).includes('DSH subagents first'), 'No channel priority settings');
       if (layout) {
         if (accounts && first) {
           await firstOpenCodeFlow(fixture, page, accounts, keyless ? 'keyless' : openCodeCapture);
@@ -641,7 +574,6 @@ export async function run(scenario: string) {
           await guardFlow(fixture, page, agy);
           steps.push('AGY failed saves retain edits. Tabs, inline collapse, modal exit and a single tools jump verified.');
         }
-        equal(fixture.grantWrites(), 0, 'No grants changed by any surface');
         if (scenario === 'shared') equal(agy.writes, [], 'No AGY updates from Octopus');
       } else {
         await until(() => !button(t('scenarioFill'),page).disabled, 'discovery ready');
@@ -677,29 +609,22 @@ export async function run(scenario: string) {
         await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'scenario rules saved once');
         check(button(t('save'), page).disabled, 'Clean draft must disable save');
         const saved=fixture.saved();
-        equal(Object.keys(saved.scenarioRoutes ?? {}).length,7,'all groups persisted');
-        check(saved.scenarioRoutes?.engineering?.primary?.channel === 'dsh','catalog model selected');
-        equal(saved.smart, scenario === 'legacy' || scenario === 'availability' ? {mode:'best-effort'} : undefined, 'automatic defaults preserved');
+        equal(Object.keys(saved.scenarioRoutes ?? {}).length,8,'seven local groups and the paused legacy category');
+        check(saved.scenarioRoutes?.engineering?.primary?.channel === 'local','local model selected');
+        check(saved.scenarioRoutes?.quick?.needsLocalTarget === true, 'Legacy target remains paused');
+        check(!saved.smart, 'Legacy smart setting retired');
         check(!saved.reviewed && !saved.candidatePool && !saved.preference,'retired settings migrated');
-        equal(fixture.grantWrites(),0,'saving scenario routes must never write Host model grants');
         if (!capture) {
-          const leftover = { enabled: false, allowedModels: [{ provider: 'other', model: 'leftover-b' }] };
-          fixture.setGrants({ status: 'ready', writable: true, revision: 10, value: structuredClone(leftover) });
-          await until(() => page.querySelector('.dtr-diagnostics')?.textContent?.includes('openai / gpt-5-mini'), 'diagnostics lists missing model');
-          const diagText = renderedText(get('.dtr-diagnostics', page));
-          check(!/Sync model authorization|补齐模型授权/.test(diagText), 'repair copy must be absent');
-          const routingAdvanced = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section:has(input[max="1000"])', page);
+          const routingAdvanced = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section', page);
           routingAdvanced.open = true;
           get<HTMLInputElement>('input[type=checkbox]', routingAdvanced).click();
-          await until(() => !button(t('save'), page).disabled, 'unrelated save stays enabled when grants disabled');
+          await until(() => !button(t('save'), page).disabled, 'guidance change can be saved');
           button(t('save'), page).click();
-          await until(() => fixture.writes.length === 2 && page.querySelector('[data-status=saved]'), 'unrelated setting saved with disabled grants');
+          await until(() => fixture.writes.length === 2 && page.querySelector('[data-status=saved]'), 'guidance change saved');
           check(button(t('save'), page).disabled, 'Save must disable after unrelated changes');
-          equal(fixture.grantWrites(), 0, 'saving with disabled grants and leftover B must write zero Host grants');
-          equal(fixture.readGrants().value, leftover, 'leftover B and disabled toggle remain untouched');
         }
         if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
-        steps.push('Seven editable routes, category overrides, staged fill, non-blocking diagnostics, and zero Host grant writes verified.');
+        steps.push('Seven editable routes, category overrides, staged fill, paused legacy rules and local dispatch verified.');
       }
     } finally { if (!capture) fixture.dispose(); }
     equal(errors, [], 'Unexpected browser console/transport errors');

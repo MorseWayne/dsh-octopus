@@ -4,7 +4,13 @@ import type { BuiltinId } from './categories.ts';
 export type RouteEndpoint =
   | { channel: 'local'; agent: string; model: string; accountId?: string }
   | { channel: 'dsh'; provider: string; model: string };
-export interface ScenarioRouteRule { primary?: RouteEndpoint; fallback?: RouteEndpoint; effort?: string }
+export interface ScenarioRouteRule {
+  primary?: RouteEndpoint;
+  fallback?: RouteEndpoint;
+  effort?: string;
+  /** The user must choose or confirm a replacement before automatic routing. */
+  needsLocalTarget?: true;
+}
 export type Difficulty = 'light' | 'standard' | 'heavy';
 export interface EffortProfile { preset: 'balanced' | 'fast' | 'custom'; light?: string; standard?: string; heavy?: string }
 export const DEFAULT_EFFORT_PROFILE = Object.freeze({ preset: 'balanced' } as const);
@@ -29,8 +35,10 @@ export function scenarioGroup(category: string) {
 export function scenarioRule(routes: Record<string, ScenarioRouteRule> | undefined, category: string) {
   const group = scenarioGroup(category);
   const rules = [routes?.[category], group && routes?.[group.id], routes?.['*']];
-  const endpoints = rules.find(rule => rule?.primary || rule?.fallback);
+  const endpoints = rules.find(rule => rule?.needsLocalTarget || rule?.primary || rule?.fallback);
   const effort = rules.find(rule => rule?.effort)?.effort;
+  // A paused migration row shadows broader rules. Its saved suggestion is UI-only.
+  if (endpoints?.needsLocalTarget) return { needsLocalTarget: true as const, ...(effort && { effort }) } as ScenarioRouteRule;
   return endpoints || effort ? {...endpoints,...(effort && {effort})} : undefined;
 }
 export function endpointRank(category: string, endpoint: RouteEndpoint): number {

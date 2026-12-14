@@ -10,7 +10,6 @@ import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
 import { AgentRegistry } from '@deepseek-ai/dsh-agent';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import { AgentLoop } from '@deepseek-ai/dsh-agent-loop';
-import { TeamService } from '@deepseek-ai/dsh-agent-team';
 import * as localFs from '@deepseek-ai/dsh-fs-local';
 import { LlmAdapter, LlmRuntime, ReasoningEffortId, ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { ContentBlock, GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -20,23 +19,16 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite';
-import { SubagentRuntime } from '@deepseek-ai/dsh-subagent';
-import type { SubagentActivation } from '@deepseek-ai/dsh-subagent';
-import * as fork from '@deepseek-ai/dsh-subagent-fork-in-process';
-import * as spawn from '@deepseek-ai/dsh-subagent-spawn-in-process';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { SubagentModelSelectionConfig, type Config as SelectionConfig } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings';
 import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { ToolsService } from '@deepseek-ai/dsh-tools';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory';
 import * as router from '../src/index.ts';
-import { NativeTeams } from '../src/adapter/dsh/native-team.ts';
 import type { Config as EffectiveRouterConfig } from '../src/adapter/dsh/config.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import type { CustomCategory, RoutingConfig, Target } from '../src/core/routing-policy.ts';
 import type { ActiveCategory } from '../src/core/active-registry.ts';
-import type { ExecutionRecord } from '../src/core/execution-store.ts';
 
 export const safeRouting = createDefaultRoutingConfig;
 export const explicitTarget = (model: string, reasoningEffort?: string): Extract<Target, { mode: 'explicit' }> => ({
@@ -132,25 +124,9 @@ export class OfflineAdapter extends LlmAdapter {
   }
 }
 
-export interface RouterStatus {
-  teamId: string;
-  routing: RoutingConfig;
-  categories: Array<Pick<ActiveCategory, 'id' | 'origin' | 'group' | 'proactive'> & {
-    name: string; purpose: string; source: ActiveCategory['bindingSource'] | 'automatic-pool' | 'smart-pool'; target: Target | null;
-    savedSource?: ActiveCategory['bindingSource']; savedTarget?: Target;
-  }>;
-  executions: Array<ExecutionRecord & { actualModel: ReturnType<typeof route> | null }>;
-}
-export interface Delegated {
-  kind: 'activation'; name: string; executionId: string; category: string; target: Target;
-}
-
 export class NativeHarness {
   readonly ctx = new Context();
-  private selection!: SelectionConfig;
   readonly adapter = new OfflineAdapter();
-  readonly teams = new NativeTeams(this.ctx);
-  readonly activations = new Map<string, SubagentActivation>();
   readonly errors: Array<{ agent: Agent; error: unknown }> = [];
   readonly handles: AgentHandle[] = [];
   readonly created: Agent[] = [];
@@ -186,6 +162,7 @@ export class NativeHarness {
     const { ctx } = this;
     // Mount service providers in dependency order; namespace plugins retain inject/Config metadata.
     this.fibers.push(await ctx.plugin(SessionStore));
+    this.fibers.push(await ctx.plugin(PersistedSessionDataService));
     this.fibers.push(await ctx.plugin(SessionProjectionRegistry));
     this.fibers.push(await ctx.plugin(SystemPrompt));
     this.fibers.push(await ctx.plugin(ToolsService));
@@ -197,26 +174,9 @@ export class NativeHarness {
     this.fibers.push(await ctx.plugin(WorkingDirectoryService, { defaultDirectory: this.directory }));
     this.fibers.push(await ctx.plugin(jsonl, { root: join(this.directory, 'sessions'), compression: 'none' }));
     this.fibers.push(await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' }));
-    this.fibers.push(await ctx.plugin(PersistedSessionDataService));
-    this.fibers.push(await ctx.plugin(AgentLoop, { agents: [] }));
-    this.fibers.push(await ctx.plugin(SubagentRuntime, { maxActiveSubagents: 32, maxDepth: 2 }));
-    this.fibers.push(await ctx.plugin(spawn, { providerName: 'spawn' }));
-    this.fibers.push(await ctx.plugin(fork, { providerName: 'fork' }));
-    // Tests opt in explicitly; production/native Team mode defaults to false.
-    this.fibers.push(await ctx.plugin(TeamService, { defaultEnabled: this.defaultEnabled }));
+    this.fibers.push(await ctx.plugin(AgentLoop, {}));
     ctx.on('agent/error', ({ agent, error }) => { this.errors.push({ agent, error }); });
     ctx.on('agent/created', ({ agent }) => { this.created.push(agent); return undefined; });
-    // Native continuable activations normally unload on empty-inbox settlement. Park a
-    // non-waking native context at true idle so task/override assertions can use the same
-    // live Agent. It is cleared synchronously before the next explicitly driven turn.
-    ctx.on('agent/status', ({ agent, status }) => {
-      if (!this.closed && !this.completing.has(agent) && status === 'idle' && this.teams.tryMembership(agent)?.role === 'teammate') {
-        agent.inject(createUserMessage({ content: text('Parked offline test context.'), source: { kind: 'user' } }));
-      }
-    });
-    const selection = await ctx.plugin(SubagentModelSelectionConfig, { enabled: false });
-    this.selection = selection.effectiveConfig as SelectionConfig;
-    this.fibers.push(selection);
     if (mountRouter) await this.reloadRouter();
   }
 
@@ -254,26 +214,6 @@ export class NativeHarness {
     return handle.agent;
   }
 
-  async teammate(lead: Agent, name: string, prompt: string, provider: 'spawn' | 'fork' = 'spawn', description = 'Offline teammate') {
-    const activation = await this.ctx.subagents.startActivation({
-      name, label: description, prompt: text(prompt), provider, parent: lead,
-      delivery: 'caller', signal: this.signals.signal,
-    });
-    this.activations.set(activation.childId, activation);
-    const agent = this.ctx.agents.get(activation.childId);
-    assert.ok(agent, `Native teammate ${name} should be resident`);
-    return agent;
-  }
-
-  /** Dispose the exact native activation; future resumes have a different owner. */
-  async evict(agent: Agent) {
-    const activation = this.activations.get(agent.id);
-    assert.ok(activation, 'Cold-resume fixture requires its returned native activation');
-    await activation.dispose();
-    this.activations.delete(agent.id);
-    assert.equal(this.ctx.agents.get(agent.id), undefined);
-  }
-
   requests(agent: Agent) {
     return this.adapter.requests.filter((request) => request.sessionId === agent.id);
   }
@@ -299,33 +239,6 @@ export class NativeHarness {
     return await definition.execute(args, { agent: caller, signal: this.signals.signal } as ToolRunContext) as T;
   }
 
-  status(agent: Agent) { return this.tool<RouterStatus>(agent, 'octopus_status'); }
-
-  setRoutes(routes: {provider:string;model:string}[] | undefined) {
-    updateVolatile(this.selection.allowedModels, createVolatile(routes ?? []));
-    updateVolatile(this.selection.enabled, createVolatile(routes !== undefined));
-  }
-
-  authorize(_agent: Agent, models = ['strong', 'fast', 'review']) {
-    this.setRoutes(models.map(model => ({provider:'offline', model})));
-  }
-
-  delegate(lead: Agent, category = 'unspecified', name = 'routed-worker', prompt = 'Produce evidence for this task.') {
-    return this.tool<Delegated>(lead, 'octopus_delegate', { category, name, prompt, description: 'Offline routed task' });
-  }
-
-  async child(lead: Agent, executionId: string) {
-    const record = (await this.status(lead)).executions.find(row => row.id === executionId);
-    assert.ok(record?.childId, 'Accepted routing must publish a native child identity');
-    const agent = this.ctx.agents.get(SessionId(record.childId));
-    assert.ok(agent, 'Native routed child must be resident');
-    return agent;
-  }
-
-  cancel(lead: Agent, executionId: string) {
-    return this.tool<{ executionId: string; stopped: boolean; sideEffectsRolledBack: boolean }>(lead, 'octopus_cancel', { executionId });
-  }
-
   async close() {
     if (this.closed) return;
     this.closed = true;
@@ -335,7 +248,6 @@ export class NativeHarness {
       // Draining native activations before the persistence provider unloads avoids
       // racing independently owned Cordis sibling disposers.
       for (const handle of [...this.handles].reverse()) {
-        if (this.ctx.subagents) await this.ctx.subagents.drainDescendants([handle.agent]);
         await handle.dispose();
       }
       await this.unloadRouter();

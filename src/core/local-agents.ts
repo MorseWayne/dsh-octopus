@@ -8,11 +8,10 @@ import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, openCodeNati
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
-import { HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
+import { isNativeControlTool, HOST_TOOL_NAME_RE, MAX_ALLOWED_HOST_TOOLS, type LocalAgentHostCapabilitiesConfig } from './host-tool-policy.ts';
 import type { Scenario, RankingPolicy } from './reviewed-routing.ts';
-import type { ModelCatalog } from './recommendations.ts';
 import {
-  IncompatibleEffortProfile, compareDshEndpoints, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
+  IncompatibleEffortProfile, endpointRank, resolveScenarioEffort, selectedModelEffort, scenarioRule, SCENARIO_GROUPS,
   type Difficulty, type EffortProfile, type RouteEndpoint, type ScenarioRouteRule
 } from './scenario-routing.ts';
 export * from './agent-adapter.ts';
@@ -22,10 +21,6 @@ export * from './host-tool-policy.ts';
 export const LOCAL_AGENT_IDS = Object.freeze(['codex', 'agy', 'opencode'] as const);
 export type LocalAgentId = string;
 export type BuiltinLocalAgentId = typeof LOCAL_AGENT_IDS[number];
-
-export const LOCAL_AGENT_PRIORITIES = Object.freeze(['dsh-first', 'local-first'] as const);
-export type LocalAgentPriority = typeof LOCAL_AGENT_PRIORITIES[number];
-export const DEFAULT_LOCAL_AGENT_PRIORITY = 'dsh-first';
 
 export const LOCAL_AGENT_WRITE_POLICIES = Object.freeze(['read-only', 'worktree', 'workspace-write'] as const);
 export type LocalAgentWritePolicy = typeof LOCAL_AGENT_WRITE_POLICIES[number];
@@ -116,7 +111,6 @@ export interface LocalAgentsConfig {
   /** Separate opt-in, ineffective without an executor-owned confined action. */
   agyPermissionReview?: boolean;
   hostCapabilities?: LocalAgentHostCapabilitiesConfig;
-  priority: LocalAgentPriority;
   agents: Record<'codex' | 'agy', LocalAgentEntryConfig> & Record<string, LocalAgentEntryConfig>;
   exceptions: LocalAgentException[];
   /** Three-tier write policy: read-only (default), automatic isolated Git worktree, or direct workspace-write. */
@@ -261,10 +255,6 @@ export function isBuiltinLocalAgentId(value: unknown): value is BuiltinLocalAgen
   return value === 'codex' || value === 'agy' || value === 'opencode';
 }
 
-export function isLocalAgentPriority(value: unknown): value is LocalAgentPriority {
-  return value === 'dsh-first' || value === 'local-first';
-}
-
 export function isLocalAgentWritePolicy(value: unknown): value is LocalAgentWritePolicy {
   return value === 'read-only' || value === 'worktree' || value === 'workspace-write';
 }
@@ -311,7 +301,6 @@ export function localTurnWriteBoundary(policy: LocalAgentWritePolicy, category: 
 
 export function createDefaultLocalAgentsConfig(): LocalAgentsConfig {
   return {
-    priority: DEFAULT_LOCAL_AGENT_PRIORITY,
     agents: {
       codex: { enabled: true },
       agy: { enabled: true },
@@ -403,7 +392,7 @@ function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapa
   for (let i = 0; i < tools.length; i++) {
     const name: unknown = Object.getOwnPropertyDescriptor(tools, i)?.value;
     if (typeof name !== 'string' || !HOST_TOOL_NAME_RE.test(name)) fail(`${listPath}[${i}]`, 'invalid tool name');
-    names.add(name);
+    if (!isNativeControlTool(name)) names.add(name);
   }
   return {
     enabled: flag('enabled'), mnemonReadOnly: flag('mnemonReadOnly'), skills: flag('skills'),
@@ -437,12 +426,7 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     fail(`${basePath}.agyPermissionReview`, 'must be a boolean');
   }
 
-  let priority: LocalAgentPriority = defaults.priority;
-  if (Object.hasOwn(src, 'priority')) {
-    if (!isLocalAgentPriority(src.priority)) fail(`${basePath}.priority`, `expected ${LOCAL_AGENT_PRIORITIES.join(' or ')}`);
-    priority = src.priority;
-  }
-
+  if (Object.hasOwn(src, 'priority') && src.priority !== 'dsh-first' && src.priority !== 'local-first') fail(basePath + '.priority','unknown legacy priority');
   const agents: LocalAgentsConfig['agents'] = {
     codex: { ...defaults.agents.codex },
     agy: { ...defaults.agents.agy },
@@ -588,7 +572,6 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
   }
 
   return {
-    priority,
     ...(typeof src.agyPermissionReview === 'boolean' ? { agyPermissionReview: src.agyPermissionReview } : {}),
     ...(Object.hasOwn(src, 'hostCapabilities') ? { hostCapabilities: parseHostCapabilities(src.hostCapabilities, `${basePath}.hostCapabilities`) } : {}),
     agents,
@@ -1154,6 +1137,8 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   const { category, requestedModel, requestedEffort, constraints } = request;
   const boundary = request.writeBoundary ?? constraints?.writeMode ?? localTurnWriteBoundary(config.writePolicy, category);
   const rule = scenarioRule(request.scenarioRoutes, category);
+  if (rule?.needsLocalTarget && !request.agent && !requestedModel)
+    throw new PreparationRefused('Select a local agent for this legacy route in Scenario routing.');
   const participation = { agent: request.agent, rule, model: requestedModel };
   const manifestFor = (s: LocalAgentStatus) => request.manifests?.[s.id] ?? (s.manifest?.id === s.id ? s.manifest : builtinManifest(s.id));
   if (request.accountId !== undefined && !request.agent) {
@@ -1383,45 +1368,32 @@ export interface ScenarioPreview {
   fallback?: PreviewCandidate;
   blocked?: string;
 }
-export function scenarioPreviews(statuses: readonly LocalAgentStatus[], catalog?: ModelCatalog,
+export function scenarioPreviews(statuses: readonly LocalAgentStatus[], _legacyCatalog?: unknown,
   config = createDefaultLocalAgentsConfig(), benchmarks: readonly Measurement[] = [], profile?: EffortProfile,
   routes?: Record<string,ScenarioRouteRule>, localError?:string): Record<string,ScenarioPreview> {
   const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
   function preview(group: typeof SCENARIO_GROUPS[number]): ScenarioPreview {
     const category = group.categories[0]!;
-    const lock = scenarioRule(routes,category)?.effort;
+    const rule = scenarioRule(routes, category);
+    if (rule?.needsLocalTarget) return { blocked: 'Select a local agent for this legacy route in Scenario routing.' };
+    const lock = rule?.effort;
     const scenario:Scenario = {workload:previewWorkload(group.id),depth:'routine',focus:'none',image:false,minContextTokens:0};
     const ranked:PreviewCandidate[] = [];
-    // Evaluate channels in dispatch order. An incompatible first choice stops selection.
-    for (const channel of config.priority === 'local-first' ? ['local','dsh'] : ['dsh','local']) {
-      try {
-        if (channel === 'local') {
-          if (localError) throw new PreparationRefused(localError);
-          const writeBoundary=localTurnWriteBoundary(config.writePolicy,category);
-          const local = rankedLocalTargets(config,statuses,{category,scenario,benchmarks,
-            ...(writeBoundary === 'worktree' && {constraints:{requiresWorktree:true}}),
-            writeBoundary,
-            ...(profile && {effortProfile:profile}),
-            ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
-          for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
-            effort:choice.effort,basis:choice.basis ?? (['auto-ranked','fallback-default'].includes(choice.selectionMode) ? 'preset' : 'configured'),
-            comparison:choice.comparison,benchmarkCoverage:choice.explanation.benchmarkCoverage});
-        } else {
-          const pairs = (catalog?.groups ?? []).filter(g=>!catalog?.failures.some(f=>f.id===g.id))
-            .flatMap(g=>g.models.map(m=>({endpoint:{channel:'dsh' as const,provider:g.id,model:m.id},efforts:m.reasoning?.efforts.map(e=>e.id) ?? []})));
-          pairs.sort((a,b)=>compareDshEndpoints(category,a.endpoint,b.endpoint));
-          for (const {endpoint,efforts} of pairs) {
-            const effort=selectedModelEffort(endpoint.model,efforts,category,scenario.depth,undefined,profile,lock,undefined);
-            if (effort || !efforts.length) ranked.push({endpoint,effort,basis:'dsh'});
-          }
-          if (!ranked.length && catalog?.failures.length) throw new PreparationRefused('DSH catalog readiness unconfirmed.');
-        }
-      } catch (error) {
-        if (error instanceof LocalCandidatesUnavailable) continue;
-        if (!(error instanceof PreparationRefused)) throw error;
-        if (!ranked.length) return {blocked:error.message};
-        break;
-      }
+    try {
+      if (localError) throw new PreparationRefused(localError);
+      const writeBoundary=localTurnWriteBoundary(config.writePolicy,category);
+      const local = rankedLocalTargets(config,statuses,{category,scenario,benchmarks,
+        ...(writeBoundary === 'worktree' && {constraints:{requiresWorktree:true}}),
+        writeBoundary,
+        ...(profile && {effortProfile:profile}),
+        ...(lock && {scenarioRoutes:{[category]:{effort:lock}}})});
+      for (const choice of local) ranked.push({endpoint:{channel:'local',agent:choice.agent,model:choice.model},
+        effort:choice.effort,basis:choice.basis ?? (['auto-ranked','fallback-default'].includes(choice.selectionMode) ? 'preset' : 'configured'),
+        comparison:choice.comparison,benchmarkCoverage:choice.explanation.benchmarkCoverage});
+    } catch (error) {
+      if (error instanceof LocalCandidatesUnavailable) return {};
+      if (!(error instanceof PreparationRefused)) throw error;
+      return {blocked:error.message};
     }
     const primary=ranked[0];
     if (!primary) return {};
@@ -1436,62 +1408,19 @@ export function recommendScenarioRoutes(...args:Parameters<typeof scenarioPrevie
     [id,{...(primary && {primary:primary.endpoint}),...(fallback && {fallback:fallback.endpoint})}]));
 }
 
-/** Concise write-policy summary reused across local-first guidance and reminders. */
 export function localAgentWritePolicySummary(writePolicy: LocalAgentWritePolicy): string {
-  if (writePolicy === 'workspace-write') return 'workspace writes enabled (code-review/scout default to read-only); pass `worktree: true` for isolated branches';
-  if (writePolicy === 'worktree') return 'auto-worktree for edits; code-review/scout stay read-only';
-  return 'read-only by default; pass `worktree: true` for isolated edits';
+  if (writePolicy === 'workspace-write') return 'Workspace writes enabled. Code review and scout default to read-only. Use worktree: true for isolated edits.';
+  if (writePolicy === 'worktree') return 'Use isolated Git worktrees for edits. Code review and scout default to read-only.';
+  return 'Read-only by default. Use worktree: true for isolated edits.';
 }
 
-/** Concise system-prompt section emitted only when at least one enabled local CLI agent is available. */
-export function buildLocalAgentsGuidance(
-  config: LocalAgentsConfig,
-  readyAgents: readonly LocalAgentId[],
-  options?: { compact?: boolean; unified?: boolean },
-): string {
-  if (readyAgents.length === 0) return config.priority === 'local-first' && !Object.values(config.agents).some(entry => entry.enabled)
-    ? 'Local-first: all local agents are disabled in settings. Explain this before using DSH for an unnamed new task.' : '';
-  const list = readyAgents.join(', ');
-  const { writePolicy } = config;
-  const agyGuidance = readyAgents.includes('agy') ? [agyDispatchGuidance] : [];
-  const writeBoundary = writePolicy === 'workspace-write'
-    ? 'Workspace writes are enabled for local agents. Code-review and scout default to read-only. Pass `worktree: true` for isolated Git branch edits with UI diff/merge.'
-    : writePolicy === 'worktree'
-      ? 'Local agents automatically use isolated Git worktree branches with UI diff/merge for non-read-only tasks (code-review and scout stay read-only; pass `worktree: false` to force read-only, or `worktree: true` to force a worktree).'
-      : 'Local agents are read-only by default (pass `worktree: true` to allow safe edits in an isolated Git worktree branch with UI diff/merge; otherwise keep direct workspace edits on DSH subagents).';
-  const backgroundContract = 'Local runs execute in the background by default (not DSH jobs). Completion and stall notices are reported to this session; use local_agent_result or local_agent_cancel with the runId and turn from the receipt.';
-  if (options?.unified) return [
-    `[octopus: local-agents (${list}) · ${config.priority}]`,
-    'Use smart_subagent for scenario routing. Use local_agent_delegate for an explicitly local task or to resume a local run.',
-    writeBoundary, ...agyGuidance, backgroundContract,
-  ].join('\n');
-  const preflight = 'The listed CLIs are enabled candidates, not a live readiness claim. For ordinary local-first work, local_agent_delegate checks readiness. Explain a confirmed pre-start unavailability before using DSH; never switch on uncertain readiness, a started run, or an empty answer.';
-  if (config.priority === 'local-first') {
-    if (options?.compact) {
-      return [
-        `[octopus: local-agents (${list}) · local-first]`,
-        writeBoundary,
-        ...agyGuidance, backgroundContract,
-        preflight,
-        'Always honor explicit user requests naming a local agent or DSH subagent directly.',
-      ].join('\n');
-    }
-    return [
-      `[octopus: local-agents (${list}) · local-first]`,
-      `For unnamed new delegations, prefer \`local_agent_delegate\` (omit \`agent\` to auto-select the best ready local agent and model; runs in the background by default, supports \`worktree: true\` for isolated branch edits and \`resume_run_id\` to continue an existing thread). ${writeBoundary}`,
-      ...agyGuidance, backgroundContract,
-      preflight,
-      'Keep DSH Team board tasks (`taskId`) and conversation forks on DSH subagents. Always honor explicit user requests naming a local agent or DSH subagent directly.',
-    ].join('\n');
-  }
+export function buildLocalAgentsGuidance(config: LocalAgentsConfig, agents: readonly LocalAgentId[]): string {
+  if (!agents.length) return '';
   return [
-    `[octopus: local-agents (${list}) · dsh-first]`,
-    `DSH subagents remain the default for unnamed delegations. Use \`local_agent_delegate\` when the user explicitly names a local agent (pass \`agent\`; omit model/effort for automatic selection; runs in the background by default, supports \`worktree: true\` and \`resume_run_id\`). ${writeBoundary}`,
-    'Select the model by scenario, then resolve effort from task difficulty.',
-    ...agyGuidance, backgroundContract,
+    'Configured local agents: ' + agents.join(', ') + '. Omit agent and model for automatic routing. Respect explicit choices.',
+    localAgentWritePolicySummary(config.writePolicy),
+    ...(agents.includes('agy') ? [agyDispatchGuidance] : []),
+    'Runs are background by default. Keep working independently or end the turn while waiting for completion. Do not poll.',
+    'Use runId and turn for local_agent_result or local_agent_cancel. Continue the same run via resume_run_id. Never retry an uncertain submission.',
   ].join('\n');
-}
-
-export function isKnownScope(scope: string, customIds: readonly string[]): boolean {
-  return scope === '*' || (BUILTIN_IDS as readonly string[]).includes(scope) || customIds.includes(scope);
 }

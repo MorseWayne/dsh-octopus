@@ -71,9 +71,9 @@ async function fixture(t: TestContext, cli?: { command: string; model: string; s
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await h.close(); });
   const installed = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.3.0-rc.1'; } catch { return false; }
   });
-  if (!installed) { t.skip('Set DSH_INSTALL_DIR for alpha.4 native approval'); return; }
+  if (!installed) { t.skip('Set DSH_INSTALL_DIR for RC.1 native approval'); return; }
   h.fibers.push(await ctx.plugin(installed('@deepseek-ai/dsh-user-approval').default));
   const requests: string[] = [], trace: string[] = [], prompts: string[] = [], dataDirs: string[] = [];
   const hooks = { mode: '', decide: async () => 'allowed-once', beforePrompt: () => {},
@@ -249,7 +249,7 @@ test('native one-time approval, WAL, isolated fork, repeated call, durable resul
   assert.equal(child.continuationMode, 'forked_thread');
   assert.equal(child.turn, 1);
   assert.equal(child.response, 'branch answer');
-  assert.deepEqual(child.evidence.openCodeGrant, { teamQueries: [], skillSent: false });
+  assert.deepEqual(child.evidence.openCodeGrant, { skillSent: false });
   assert.deepEqual(child.evidence.openCodeFork, { runId: parent.runId, turn: 1 });
   assert.deepEqual(tracker.get(parent.runId), original);
   assert.deepEqual(trace, ['initialize', 'session/list', 'initialize', 'session/fork', 'initialize', 'session/load',

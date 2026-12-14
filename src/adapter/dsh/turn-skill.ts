@@ -7,10 +7,10 @@ import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeNativeText } from '../../core/opencode-native-text.ts';
-import { alpha4ToolsModule, ownsNativeSkill, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { verifiedToolsModule, ownsNativeSkill, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
 import type { TurnSkill } from './local-agent-executor.ts';
 
-// Invocation-neutral alpha.4 registry views. The optional host service is not a
+// Invocation-neutral RC.1 registry views. The optional host service is not a
 // plugin dependency. Never treat discovery or get() alone as authorization.
 interface Summary {
   name: string;
@@ -70,12 +70,12 @@ function identity(skill: Summary) {
 
 /** Capture before asynchronous route selection. Keep the originating scope and
  * call live through background setup, without granting the adapter host access. */
-export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+export function captureTurnSkill(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   name: string, lifetime: AbortSignal, permitted: () => boolean) {
   if (!isTurnSkillName(name))
     throw new PreparationRefused('skillName must be one exact DSH skill name.');
   const { agent, toolStep: step, definition: delegate } = exec;
-  const host = alpha4ToolsModule(ctx);
+  const host = verifiedToolsModule(ctx);
   const api: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = host?.('@deepseek-ai/dsh-tools/pipeline');
   if (!api || !agent || !step || !delegate || !exec.callId || Object.getPrototypeOf(step) !== api.ToolStep.prototype ||
       step.agent !== agent || !step.declares(delegate))
@@ -100,7 +100,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
         ctx.agents.get(agent.id) === agent && coverage?.auditedRoot?.(agent)?.root === root.root &&
         ctx.tools.get(delegate.name, agent) === delegate && ctx.tools.get('skill', agent) === definition &&
         serviceIdentity(ctx.get('skills')) === serviceIdentity(registry) &&
-        serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === cwd && !wd.environment(session) &&
+        serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === cwd && !wd.host(session) &&
         serviceIdentity(ctx.get('approval')) === serviceIdentity(approval) &&
         serviceIdentity(agent.ctx.get('approval')) === serviceIdentity(approval) &&
         (approval.overrideOf?.(session) ?? approval.config?.policy) !== 'never' &&
@@ -111,7 +111,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
   check();
   const refresh = () => { try { check(); } catch { /* withdrawal is final */ } };
   const off = [
-    // alpha.4 invalidations carry no name. A remove/re-add with identical
+    // RC.1 invalidations carry no name. A remove/re-add with identical
     // metadata must not resurrect a grant while approval or I/O is pending.
     ctx.on('skills/change', () => revoked.abort(), { global: true }),
     ctx.on('loader/volatile-update', refresh, { global: true }),
@@ -140,7 +140,7 @@ export function captureTurnSkill(ctx: Context, coverage: ReviewedCoverage | unde
     });
     const args = { name };
     const prepared = await pipeline.prepare({ name: 'skill', callId: ToolCallId(randomUUID()), rootCallId: exec.rootCallId,
-      arguments: args, agent, toolStep: step, parent: { token: exec.token, environment: exec.environment }, signal });
+      arguments: args, agent, toolStep: step, parent: { token: exec.token, host: exec.host }, signal });
     inner = prepared.exec;
     const outcome = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared;
     const result = await pipeline.complete(prepared.exec, outcome);

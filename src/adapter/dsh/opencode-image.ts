@@ -8,7 +8,7 @@ import { routingConfigFingerprint, type RoutingConfig } from '../../core/routing
 import { OpenCodeFailure, openCodeMessage, type OpenCodeCode } from '../../core/opencode.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { verifiedImageModel, type OpenCodeImage } from '../engines/opencode/image.ts';
-import { alpha4ToolsModule, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { verifiedToolsModule, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
 import { selectOpenCodePng } from './opencode-image-file.ts';
 
 const fields = new Set(['agent', 'model', 'category', 'prompt', 'description', 'image_paths', 'constraints',
@@ -26,7 +26,7 @@ interface ImageRequest {
 }
 
 /** This route never participates in ranking, probing, account lookup or resume. */
-export async function prepareOpenCodeImage(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+export async function prepareOpenCodeImage(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   { args, category, cwd, stateDir, brief, lifetime, currentPolicy }: ImageRequest) {
   if (!verifiedImageModel(args.model))
     throw new PreparationRefused(openCodeMessage('opencode_image_model'));
@@ -58,12 +58,12 @@ function containsImage(text: string, name: string) {
 
 /** Only a direct native invocation may request an image export. Keep both the
  * live Host authorization and selected inode bound until the ACP write. */
-async function approveOpenCodeImage(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+async function approveOpenCodeImage(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   model: string, selection: unknown, cwd: string, stateDir: string | undefined, brief: string,
   lifetime: AbortSignal, permitted: () => boolean) {
   const { agent, toolStep: step, definition, callId } = exec;
   const api: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined =
-    alpha4ToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
+    verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
   const root = agent && coverage?.auditedRoot?.(agent);
   const wd = ctx.get('workingDirectory'), approval = ctx.get('approval');
   const refused = (code: OpenCodeCode = 'opencode_image_approval') => new PreparationRefused(openCodeMessage(code));
@@ -80,7 +80,7 @@ async function approveOpenCodeImage(ctx: Context, coverage: ReviewedCoverage | u
       if (!signal.aborted && verifiedImageModel(model) && permitted() && agent.session === session &&
           session.id === agent.id && ctx.agents.get(agent.id) === agent &&
           coverage?.auditedRoot?.(agent)?.root === root.root && ctx.tools.get(definition.name, agent) === definition &&
-          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === cwd && !wd.environment(session) &&
+          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === cwd && !wd.host(session) &&
           serviceIdentity(ctx.get('approval')) === serviceIdentity(approval) &&
           serviceIdentity(agent.ctx.get('approval')) === serviceIdentity(approval) &&
           (approval.overrideOf(session) ?? approval.config?.policy) === 'ask' && !ctx.tools.checkGuards(exec)) return;

@@ -534,7 +534,7 @@ test('shipped client registers native slots, navigates the global layout and ret
     let observeActivity!: (sessionId: string) => { subscribe(notify: () => void): () => void };
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const ctx = {
-      sessionActivities: { registerSource(source: { observe: typeof observeActivity }) {
+      sessionPanelActivities: { register(source: { observe: typeof observeActivity }) {
         observeActivity = source.observe;
         return () => {};
       } },
@@ -566,7 +566,7 @@ test('shipped client registers native slots, navigates the global layout and ret
         cleanup.push(fn());
       },
       inject(keys: string[], register: (scope: unknown) => void) {
-        if (keys.includes('sessionActivities')) register(ctx);
+        if (keys.includes('sessionPanelActivities')) register(ctx);
       },
       on() {},
       get() {},

@@ -23,12 +23,8 @@ export const DIRECT_MODEL_CORE_EAGER_TOOLS: ReadonlySet<string> = new Set([
   'grep',
   'bash',
   // Core multi-agent delegation & communication tools
-  'smart_subagent',
   'local_agent_delegate',
   'local_agent_result',
-  'send_message',
-  'octopus_delegate',
-  'reviewed_subagent',
   // Core skill loading & user questioning
   'skill',
   'ask_user_question',

@@ -213,7 +213,7 @@ test('a disabled legacy adapter supplies diagnostics and never suppresses retry 
   assert.deepEqual(diagnostics.accounts, accounts);
   assert.deepEqual(diagnostics.models.map(m => m.id), ['claude-other', 'gemini-other']);
   assert.deepEqual(discovery.getCachedReadyAgents(cfg), []);
-  assert.deepEqual(discovery.detectActiveAgents(cfg), []);
+  assert.deepEqual(discovery.detectActiveAgents(cfg), ['codex']);
   assert.throws(() => selectLocalAgentTarget(cfg, inventory, request), PreparationRefused);
   assert.throws(() => selectLocalAgentTarget(cfg, inventory, { ...request, agent: multi.id }), /disabled/);
 

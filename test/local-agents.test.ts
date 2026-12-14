@@ -168,7 +168,7 @@ test('localAgents config schema validates cleanly and preserves legacy fingerpri
     allowWrite: true,
     timeoutSeconds: 900,
   });
-  assert.equal(parsed.priority, 'local-first');
+  assert.equal(Object.hasOwn(parsed,'priority'), false);
   assert.equal(parsed.writePolicy, 'workspace-write');
   assert.ok(!Object.hasOwn(parsed, 'allowWrite'));
   assert.equal(parsed.timeoutSeconds, 900);
@@ -250,7 +250,6 @@ test('built-in opt-outs exclude exceptions, ranking and both recommended endpoin
   const request = {category:'visual-engineering', scenario};
   for (const id of ['codex', 'agy'] as const) {
     const local = createDefaultLocalAgentsConfig();
-    local.priority = 'local-first';
     const target = statuses.find(s => s.id === id)!;
     const other = statuses.find(s => s.id !== id)!;
     const endpoint = {channel:'local' as const,agent:id,model:target.models[0]!.id};
@@ -275,7 +274,7 @@ test('built-in opt-outs exclude exceptions, ranking and both recommended endpoin
     assert.deepEqual(recommendScenarioRoutes(statuses,undefined,local).engineering,{});
     const catalog = {groups:[{id:'offline',name:'DSH',models:[{id:'only',name:'Only'}]}],failures:[]};
     assert.deepEqual(recommendScenarioRoutes(statuses,catalog,local).engineering,
-      {primary:{channel:'dsh',provider:'offline',model:'only'}});
+      {});
   }
 });
 
@@ -557,11 +556,11 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     // Prompt section reflects local-first priority and read-only boundary
     const assembly = await h.ctx.systemPrompt.assemble({ scope: root, agent: root });
     const localSection = assembly.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
-    assert.match(localSection, /local-first/);
+    assert.match(localSection, /local_agent_delegate/);
     assert.match(localSection, /read-only/i);
 
     const status = await h.tool<{ priority: string; agents: Array<{ id: string; available: boolean }> }>(root, 'local_agent_status');
-    assert.equal(status.priority, 'local-first');
+    assert.equal(status.priority, undefined);
     assert.equal(status.agents.filter(a => a.available).length, 2);
 
     // Reviewer approves top nominee
@@ -592,8 +591,8 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.match(executed[0]!.prompt, /READ-ONLY/);
     assert.equal(executed[0]!.allowWrite, false);
 
-    // Guidance builder separates dsh-first vs local-first cleanly
-    assert.match(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), ['codex']), /dsh-first/);
+    // Local dispatch has no alternative channel.
+    assert.doesNotMatch(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), ['codex']), /dsh-first|local-first|smart_subagent/);
     assert.equal(buildLocalAgentsGuidance(createDefaultLocalAgentsConfig(), []), '');
 
     router.stop();
@@ -641,7 +640,7 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
   const ok = await editor.save({ catalogReady: false });
   assert.equal(ok, true);
   assert.equal(revision, 2);
-  assert.equal(savedValue.routing.localAgents?.priority, 'local-first');
+  assert.equal(savedValue.routing.localAgents?.priority, undefined);
   assert.equal(savedValue.routing.localAgents?.writePolicy, 'read-only');
   assert.ok(!Object.hasOwn(savedValue.routing.localAgents!, 'allowWrite'));
   assert.equal(savedValue.routing.localAgents?.agents.codex.fastMode, false);
@@ -825,7 +824,7 @@ test('tool presentation formats readable call and result cards for status, foreg
     }],
   });
   assert.equal(statusCard?.card, 'generic');
-  assert.match(statusCard?.title ?? '', /local-first/);
+  assert.equal(statusCard?.title, 'Local CLI agents');
   assert.match((statusCard?.content?.[0] as { text?: string })?.text ?? '', /Codex CLI/);
 
   const callView = presentLocalAgentDelegateCall({ agent: 'codex', category: 'scout', description: 'Check package.json', run_in_background: true });
@@ -1289,15 +1288,14 @@ test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree ma
 
   // Guidance reflects each tier accurately.
   assert.match(buildLocalAgentsGuidance(legacyRo, ['codex']), /read-only by default/i);
-  assert.match(buildLocalAgentsGuidance(wtCfg, ['codex']), /automatically use isolated Git worktree/i);
-  assert.match(buildLocalAgentsGuidance(directCfg, ['codex']), /Workspace writes are enabled/i);
+  assert.match(buildLocalAgentsGuidance(wtCfg, ['codex']), /isolated Git worktree/i);
+  assert.match(buildLocalAgentsGuidance(directCfg, ['codex']), /Workspace writes enabled/i);
 
   // Compact mode keeps write/background contract without repeating the delegation priority preamble.
   const localFirstWt = parseLocalAgentsConfig({ priority: 'local-first', writePolicy: 'worktree' });
-  const compactGuide = buildLocalAgentsGuidance(localFirstWt, ['codex', 'agy'], { compact: true });
-  assert.match(compactGuide, /\[octopus: local-agents \(codex, agy\) · local-first\]/);
-  assert.match(compactGuide, /automatically use isolated Git worktree/i);
-  assert.match(compactGuide, /Local runs execute in the background by default \(not DSH jobs\)/);
+  const compactGuide = buildLocalAgentsGuidance(localFirstWt, ['codex', 'agy']);
+  assert.match(compactGuide, /codex, agy/);
+  assert.match(compactGuide, /background by default/);
   assert.doesNotMatch(compactGuide, /For unnamed new delegations, prefer/);
 });
 

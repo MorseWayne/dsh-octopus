@@ -545,7 +545,6 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
   const isError = phase === 'result' && block.isError === true;
   const running = phase === 'preparing' || phase === 'start';
 
-  const priority = typeof data?.priority === 'string' ? data.priority : undefined;
   const writePolicy = data?.writePolicy === 'worktree'
     ? 'worktree'
     : (data?.writePolicy === 'workspace-write' || data?.allowWrite === true ? 'workspace-write' : 'read-only');
@@ -557,7 +556,7 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
     ? t('localAgentsPhaseFailed')
     : running
       ? t('localAgentsChecking')
-      : [priority, ...readyLabels].filter(Boolean).join(' · ');
+      : readyLabels.join(' · ');
 
   return (
     <div className="dtr-tv">
@@ -587,7 +586,6 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
           ) : data ? (
             <>
               <div className="dtr-tv-facts">
-                {priority && <span><span className="dtr-tv-fact-k">{t('localAgentsPriorityLabel')}</span>{priority}</span>}
                 <span>
                   <span className="dtr-tv-fact-k">{t('localAgentsFactMode')}</span>
                   {writePolicy === 'workspace-write'

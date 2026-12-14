@@ -37,15 +37,15 @@ async function fixture(t: TestContext, team = false, catalog = false) {
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });
   const source = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.3.0-rc.1'; } catch { return false; }
   });
-  if (!source) { t.skip('Set DSH_INSTALL_DIR to exercise native alpha.4 skill registration'); return; }
+  if (!source) { t.skip('Set DSH_INSTALL_DIR to exercise native RC.1 skill registration'); return; }
   const zenAccountId = 'oc-' + 'c'.repeat(32);
   const keylessModel = 'opencode/new-3.5';
   const zenModel = 'opencode/big-pickle';
   const accountCalls: string[] = [];
   // The isolated harness owns the scope tags. Link the installed skill plugins
-  // to this copy of dsh-scope, as in a single alpha.4 installation.
+  // to this copy of dsh-scope, as in a single RC.1 installation.
   const scopeUrl = import.meta.resolve('@deepseek-ai/dsh-scope');
   const link = registerHooks({ resolve(specifier, context, next) {
     return specifier === '@deepseek-ai/dsh-scope' ? { url: scopeUrl, shortCircuit: true } : next(specifier, context);
@@ -56,7 +56,7 @@ async function fixture(t: TestContext, team = false, catalog = false) {
   const approval = await ctx.plugin(source('@deepseek-ai/dsh-user-approval').default);
   host.fibers.push(approval);
   const net = team ? memoryNetwork(t) : undefined;
-  if (team) host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-tool-agent-team')));
+
   const routing = createDefaultRoutingConfig();
   const cfg = routing.localAgents = createDefaultLocalAgentsConfig();
   cfg.agents.opencode = { enabled: true, command: process.execPath };
@@ -276,30 +276,12 @@ test('skill selection never auto-routes and cannot use a different step, a hidde
   assert.doesNotMatch(f.prompts[0]!, secret);
 });
 
-test('skill export and required Team MCP are independent, including combined approval and cleanup', async t => {
+test('old required Team MCP cannot be satisfied even by an old allowlist or combined skill request', async t => {
   const f = await fixture(t, true);
-  if (!f) return;
-  const mcp = { constraints: { requiresMcpBridge: true } };
-  await assert.rejects(f.dispatch(mcp), /no selected read-only/);
-  f.update({ allowedTools: ['team_task_list', 'skill'], allowWhitelistInReadOnly: true });
-  const { runId } = await f.dispatch(mcp);
-  assert.ok(f.prompts[0]!.includes(JSON.stringify(body)));
-  f.update({ skills: false });
-  await assert.rejects(f.dispatch({ ...mcp, resume_run_id: runId }), /skill unavailable/);
-  await f.dispatch({ ...mcp, resume_run_id: runId, skillName: undefined });
-  assert.doesNotMatch(f.prompts[1]!, secret);
-  assert.equal(f.requests.length, 1);
-  f.update({ skills: true });
-  let calls = 0;
-  f.ctx.on('tools/pre-execute', (exec, next) => {
-    if (exec.name === 'team_task_list') calls++;
-    return next();
-  });
-  f.hooks.reply = 'tool-echo';
-  await assert.rejects(f.dispatch({ ...mcp, resume_run_id: runId }), /opencode_tool/);
-  assert.equal(f.prompts.length, 3);
-  assert.equal(calls, 0);
-  assert.equal(f.net!.servers.size, 0);
+  assert.ok(f);
+  f.update({ allowedTools:['team_task_list','skill'], allowWhitelistInReadOnly:true });
+  await assert.rejects(f.dispatch({constraints:{requiresMcpBridge:true}}),/opencode_denied/);
+  assert.equal(f.requests.length,0); assert.equal(f.prompts.length,0); assert.equal(f.net.servers.size,0);
   await f.checkStorage();
 });
 
@@ -383,6 +365,7 @@ test('load with the session cwd, pin the actual provider and content, and drop p
       return { ...candidate, ...(state === 'changed' && { content: body + ' changed' }) };
     },
   }));
+  await (await import('node:fs/promises')).mkdir(join(host.directory, 'sessions'), {recursive:true});
   const run = () => dispatch({ skillName: candidate.name, cwd: 'sessions' });
   await assert.rejects(run(), /skill unavailable/);
   state = 'private';
@@ -491,7 +474,7 @@ test('withdrawing a skill cancels pending host approval even when its answerer d
   } finally { reply.resolve('allowed-once'); }
 });
 
-test('dynamic keyless free and historical named Zen models allow skillName and Team queries with effort while keeping Zen keys and sharedContext locked', async t => {
+test('dynamic keyless free and historical named Zen models allow skillName with effort and reject retired Team queries while keeping Zen keys and sharedContext locked', async t => {
   const f = await fixture(t, true, true);
   if (!f) return;
   f.update({ enabled: true, skills: true, allowWhitelistInReadOnly: true, allowedTools: ['team_task_list'] });
@@ -503,11 +486,12 @@ test('dynamic keyless free and historical named Zen models allow skillName and T
   await assert.rejects(f.dispatch({ model: f.keylessModel, accountId: f.zenAccountId }), /opencode_denied/);
   assert.equal(f.requests.length, 1);
   assert.deepEqual(f.accountCalls, []);
-  const zen = await f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, effort: 'high',
-    constraints: { requiresMcpBridge: true } });
+  await assert.rejects(f.dispatch({model:f.zenModel,accountId:f.zenAccountId,effort:'high',constraints:{requiresMcpBridge:true}}),/opencode_denied/);
+  assert.deepEqual(f.accountCalls,[]);
+  const zen = await f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, effort: 'high' });
   assert.equal(zen.response, 'OK');
   assert.match(f.requests[1]!, /OpenCode Zen \(Zen Pro\)/);
-  assert.deepEqual(f.accountCalls, [`${f.zenAccountId}:${f.zenModel}:high:team_task_list`]);
+  assert.deepEqual(f.accountCalls, [`${f.zenAccountId}:${f.zenModel}:high:undefined`]);
 
   await assert.rejects(f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, sharedContext: true }), /opencode_denied/);
   await assert.rejects(f.dispatch({ model: f.zenModel, accountId: f.zenAccountId, effort: 'low' }), /does not support effort "low"/);

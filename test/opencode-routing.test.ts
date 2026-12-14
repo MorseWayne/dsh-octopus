@@ -42,7 +42,6 @@ function status(): LocalAgentStatus {
 }
 function settings(autoParticipate?: boolean) {
   const config = createDefaultLocalAgentsConfig();
-  config.priority = 'local-first';
   config.agents.opencode = { enabled:true, command:process.execPath, ...(autoParticipate !== undefined && {autoParticipate}) };
   return config;
 }

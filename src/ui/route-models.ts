@@ -129,7 +129,7 @@ export function invalidOpenCodeChange(before: Rules, after: Rules, status: Local
     const endpoint = rule[key];
     if (endpoint?.channel !== 'local' || endpoint.agent !== 'opencode') return false;
     const prior = before?.[id]?.[key];
-    if (prior?.channel === 'local' && prior.agent === endpoint.agent &&
+    if ((!before?.[id]?.needsLocalTarget || rule.needsLocalTarget) && prior?.channel === 'local' && prior.agent === endpoint.agent &&
       prior.model === endpoint.model && prior.accountId === endpoint.accountId) return false;
     const model = status?.models.find(m => m.id === endpoint.model);
     if (!model || !status || (nativeLoginModel(model) && endpoint.accountId !== undefined)) return true;

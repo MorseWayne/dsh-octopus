@@ -61,7 +61,7 @@ test('native T8 validates candidate resolution on its own fiber before updating 
     assert.equal((fiber.effectiveConfig as Config).routing, ref);
     assert.deepEqual(readRoutingConfig(live), initial.routing);
   }
-  const routing = createDefaultRoutingConfig(); routing.behavior.strict = true; routing.historyLimit = 8;
+  const routing = createDefaultRoutingConfig(); routing.behavior.guidance = false; routing.historyLimit = 8;
   assert.deepEqual(readRoutingConfig(fiber.resolveConfig({ ...initial, routing }) as Config), routing);
   assert.deepEqual(readRoutingConfig(live), initial.routing);
   const other = await ctx.plugin({ name: 'unrelated-config-probe', apply() {} }, {});

@@ -340,7 +340,7 @@ test('disabling an account revokes a live prompt without retrying another identi
   assert.equal(anonymous.mock.callCount(), 0);
 });
 
-test('named Zen config pins every auxiliary model, denies local tools and accepts only existing scoped Team actions', () => {
+test('named Zen config pins every auxiliary model, denies local tools and refuses retired Team actions', () => {
   for (const chosen of [model, 'opencode/deepseek-v4.1-flash-free']) {
     const config = zenConfig(chosen, marker);
     assert.deepEqual(config.enabled_providers, ['opencode']);
@@ -348,9 +348,7 @@ test('named Zen config pins every auxiliary model, denies local tools and accept
     assert.equal(config.small_model, chosen);
     assert.deepEqual(config.agents, { title: { model: chosen }, summary: { model: chosen }, compaction: { model: chosen } });
     assert.deepEqual(config.permissions, [{ action: '*', resource: '*', effect: 'deny' }]);
-    const allowed = zenConfig(chosen, marker, { serverName: 'dsh_octopus', toolNames: ['team_task_get'] });
-    assert.deepEqual(allowed.permissions.slice(1), [{ action: 'dsh_octopus_team_task_get', resource: '*', effect: 'allow' }]);
-    assert.deepEqual(allowed.policies.filter(p => p.effect === 'allow').map(p => p.resource), ['opencode', 'dsh_octopus_team_task_get:*']);
+    assert.throws(() => zenConfig(chosen, marker, { serverName: 'dsh_octopus', toolNames: ['team_task_get'] }));
   }
   assert.throws(() => zenConfig('opencode/paid', marker));
   assert.throws(() => zenConfig(model, marker, { serverName: '*', toolNames: ['team_task_get'] }));

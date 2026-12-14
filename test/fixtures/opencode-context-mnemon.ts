@@ -13,7 +13,7 @@ export function registerProjectSources(ctx: Context, agent: Agent) {
   const state = { calls, fail: false, large: false };
   for (const name of ['mnemon_document_search', 'mnemon_recall']) {
     const definition = defineTool({
-      name, description: 'PRIVATE-NATIVE-SCHEMA',
+      name, description: 'PRIVATE-NATIVE-SCHEMA', isConcurrencySafe: () => true,
       parameters: { query: { type: 'string', required: true }, scope: { type: 'string', required: true } },
       output: { schema: { type: 'object', additionalProperties: false, properties: { snippet: { type: 'string', required: true } } },
         render: () => [{ type: 'text', text: 'PRIVATE-NATIVE-RENDER' }] },

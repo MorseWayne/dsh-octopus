@@ -289,9 +289,9 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
   const hooks = { decide: () => 'allowed-once' };
   if (capability) {
     const source = hostPackageSources(h.ctx).find(req => {
-      try { return req('@deepseek-ai/dsh-' + (capability === 'edit' ? 'sandbox-policy' : 'tool-skill') + '/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+      try { return req('@deepseek-ai/dsh-' + (capability === 'edit' ? 'sandbox-policy' : 'tool-skill') + '/package.json').version === '0.3.0-rc.1'; } catch { return false; }
     });
-    assert.ok(source, 'Provide the offline alpha.4 DSH_INSTALL_DIR for approval tests');
+    assert.ok(source, 'Provide the offline RC.1 DSH_INSTALL_DIR for approval tests');
     if (capability === 'skill') {
       const url = import.meta.resolve('@deepseek-ai/dsh-scope');
       const link = registerHooks({ resolve(specifier, context, next) {
@@ -390,7 +390,7 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
   }
   async function smart(options: object) {
     const result = await h.ctx.tools.execute({ agent: owner, toolStep: ToolStep.capture(h.ctx.tools, owner),
-      signal: h.signals.signal, calls: [{ type: 'tool-call', id: ToolCallId('smart-' + ++serial), name: 'smart_subagent',
+      signal: h.signals.signal, calls: [{ type: 'tool-call', id: ToolCallId('smart-' + ++serial), name: 'local_agent_delegate',
         arguments: JSON.stringify({ ...task, workload: 'general', depth: 'routine', ...options }) }] });
     const out = result.results[0]!.result;
     assert.equal(out.isError, false, JSON.stringify(out));
@@ -561,7 +561,7 @@ test('catalog expiry and new exact targets refresh only native discovery, with n
   assert.deepEqual([peer.reads, peer.probes, peer.prompts], [4, 1, 0]);
 });
 
-test('a saved scenario discovers its signed-in model on the first Smart dispatch', async t => {
+test('a saved scenario discovers its signed-in model on the first local dispatch', async t => {
   const f = await fixture(t);
   f.update({ primary });
   await f.smart({});
@@ -570,7 +570,7 @@ test('a saved scenario discovers its signed-in model on the first Smart dispatch
   assert.equal(peer.reads, 2);
 });
 
-test('registered delegate reads only the projection in a new session, saved primary and smart fallback use the same model', async t => {
+test('registered delegate reads only the projection in a new session, saved primary and local fallback use the same model', async t => {
   const f = await fixture(t);
   const first = await f.delegate({ ...target, constraints: { requiresStrictReadOnly: true } });
   assert.equal(first.response, marker, JSON.stringify(first));
@@ -592,7 +592,7 @@ test('registered delegate reads only the projection in a new session, saved prim
   assert.equal(peer.probes, 1, 'native routes reuse the isolated CLI handshake');
 });
 
-test('the single automatic switch covers multiple providers, survives smart narrowing and cannot bypass free-only or capability constraints', async t => {
+test('the single automatic switch covers multiple providers, survives local narrowing and cannot bypass free-only or capability constraints', async t => {
   const f = await fixture(t);
   peer.models.set('other/same', 'other-auth');
   f.local.agents.opencode!.autoParticipate = true;

@@ -33,7 +33,7 @@ const CATEGORIES: Record<Category, CategorySpec> = {
     stamps: { 1: '[AGY command history v1; sha256=', 2: '[AGY command history v2; sha256=' },
   },
 }
-// Exact default transform of alpha.4's dsh-compaction-tool-result-pruner.
+// Exact default transform of RC.1's dsh-compaction-tool-result-pruner.
 // This is not a parser for arbitrary "middle pruned" strings.
 const HOST_LIMIT = 8192, HOST_HEAD = 4096, HOST_TAIL = 1024
 const HOST_MARK = '\n\n[... tool result middle pruned ...]\n\n'
@@ -50,7 +50,7 @@ interface Event {
   surfaceOp?: 'append' | { op: 'replace'; startSeq: number; endSeq: number }
   sourceEventSeqs?: readonly number[]
 }
-// Isolate the optional alpha.4 host capability. Do not fall back to deprecated
+// Isolate the optional RC.1 host capability. Do not fall back to deprecated
 // eventAt, path reads, two individual appends, or an unpriced mutation.
 interface Session {
   seq: number
@@ -137,7 +137,7 @@ function overLimit(text: string, limit = LIMIT): boolean {
 }
 const headOf = (text: string, n: number) => Array.from(text.slice(0, 2 * n)).slice(0, n).join('')
 const tailOf = (text: string, n: number) => Array.from(text.slice(-2 * n)).slice(-n).join('')
-// Default alpha.4 token-meter: one text block, including role and block framing.
+// Default RC.1 token-meter: one text block, including role and block framing.
 const hostTextPrice = (text: string) => Math.ceil(text.length / 4) + 8
 function possibleHostText(text: string): boolean {
   return text.length >= HOST_HEAD + HOST_MARK.length + HOST_TAIL &&

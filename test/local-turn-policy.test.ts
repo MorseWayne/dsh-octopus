@@ -149,7 +149,7 @@ test('approval cannot pick an executor, relax review or switch the original acco
   assert.equal(tracker.get(first.runId)?.turns, 3);
 });
 
-test('a scenario-selected OpenCode bridge needs a Team whitelist and the original ToolStep', async t => {
+test('a legacy Team whitelist cannot enable a generic OpenCode bridge', async t => {
   const { tools, routing, local, tracker, delegate, calls } = fixture(t);
   routing.scenarioRoutes = { scout: { primary: { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' } } };
   const bridge = local.hostCapabilities!;
@@ -158,15 +158,15 @@ test('a scenario-selected OpenCode bridge needs a Team whitelist and the origina
   bridge.allowedTools = ['mnemon_recall'];
   const args = { category: 'scout', requiresMcpBridge: true };
   const preview = await tools.previewRoute(args);
-  assert.ok(!preview.ok && /read-only Team/.test(preview.error));
+  assert.ok(!preview.ok && /opencode_denied/.test(preview.error));
   const dispatch = () => delegate({ constraints: { requiresMcpBridge: true }, run_in_background: true });
-  await assert.rejects(dispatch(), /read-only Team/);
+  await assert.rejects(dispatch(), /opencode_denied/);
   bridge.allowedTools = ['team_task_get'];
   bridge.allowWhitelistInReadOnly = false;
   assert.equal((await tools.previewRoute(args)).ok, false);
   bridge.allowWhitelistInReadOnly = true;
-  assert.ok((await tools.previewRoute(args)).ok);
-  await assert.rejects(dispatch(), /original tool step/);
+  assert.equal((await tools.previewRoute(args)).ok, false);
+  await assert.rejects(dispatch(), /opencode_denied/);
   assert.equal((await tools.startRunFromUi({ ...args, prompt: 'query' })).ok, false);
   assert.equal(tracker.list().length, 0);
   assert.equal(calls.length, 0);

@@ -71,7 +71,14 @@ export type LocalAgentRunEvidence = {
   /** Approved source for this attempt. Successful forks also report forked_thread. */
   openCodeFork?: { runId: string; turn: number };
   /** Authorization observed at prompt submission, never an assertion of tool use or a reusable grant. */
-  openCodeGrant?: { nativeLogin?: true; teamQueries: ('team_task_list' | 'team_task_get')[]; skillSent: boolean; imageSent?: true; contextTools?: string[] };
+  openCodeGrant?: {
+    nativeLogin?: true;
+    /** Kept for already persisted receipts. */
+    teamQueries?: string[];
+    skillSent: boolean;
+    imageSent?: true;
+    contextTools?: string[];
+  };
   /** New AGY read-only turns only. From this turn's ACP handshake and tool frames, never prompt text. */
   agyReadOnlyProbe?: { cliVersion?: string; observedTerminalRequest: boolean };
   accountId?: string;
@@ -211,7 +218,7 @@ export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undef
 export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentCapabilityManifest | undefined) {
   if (!manifest) return 'none';
   if (executor !== manifest.id) return 'unwired';
-  if (executor === 'opencode') return 'opencode-team';
+  if (executor === 'opencode') return 'opencode-context';
   if (manifest.mcpBridgeScope === 'read-only' || requiresMcpHandshake(manifest)) return 'unwired';
   return manifest.supportsMcpBridge.length ? 'shared' : 'none';
 }
@@ -267,7 +274,7 @@ export function missingManifestCapability(manifest: AgentCapabilityManifest | un
   if (constraints?.requiresMcpBridge) {
     if (!effectiveMcpTransports(manifest, status).length) return 'an MCP bridge';
     const kind = hostMcpBridgeKind(status?.id ?? manifest?.id, manifest);
-    if (kind !== 'shared' && kind !== 'opencode-team') return 'a compatible host tool bridge';
+    if (kind !== 'shared' && kind !== 'opencode-context') return 'a compatible host tool bridge';
   }
   if ((constraints?.requiresWorktree || constraints?.writeMode === 'worktree') && !manifest?.supportsWorktreeConfinement)
     return 'worktree confinement';

@@ -149,7 +149,7 @@ export function openCodeSupportsMcp(status: LocalAgentStatus, model: string, acc
   if (!openCode) return allowedOpenCodeModel(model);
   if (openCode.price !== 'free') return false;
   if (accountId === undefined) return openCode.anonymous && openCode.declared?.tools === true;
-  // Preserve the historical named Team/skill scope. A public declaration
+  // Preserve the historical named skill scope. A public declaration
   // cannot confer capabilities on a credentialed turn.
   const named = openCode.anonymous ? openCode.zenDeclared : openCode.declared;
   return allowedOpenCodeModel(model) && named?.tools === true;

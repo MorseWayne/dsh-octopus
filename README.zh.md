@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.svg" alt="DSH Octopus — 一个大脑，多条触手：让最擅长的模型与本地 Agent 协同工作" width="100%" />
+<h1>DSH Octopus</h1>
 
 <p>
   <a href="README.md">English</a> · <strong>简体中文</strong>
@@ -8,14 +8,14 @@
 
 <p>
   <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-2.1.0-547DAE?style=flat-square" alt="Version 2.1.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.2.3--alpha.4-3B8276?style=flat-square" alt="DSH Compatibility" />
+  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
   <strong>一个大脑，多条触手 —— DeepSeek Harness（DSH）的多 Agent 智能调度中心与工作台。</strong><br />
-  在同一个工作台编排 DSH 原生子助手、Codex CLI、Antigravity（AGY）和 OpenCode。
+  在 DSH 主会话中调度 Codex CLI、Antigravity（AGY）和 OpenCode。
 </p>
 
 <p>
@@ -38,9 +38,9 @@
 - **Codex CLI** 擅长深度工程改造、复杂调试、代码审查与高速并行执行；
 - **Antigravity（AGY）** 擅长前沿多模型协同（Gemini / Claude）、界面视觉与广度探索，且支持多账号灵活调度；
 - **OpenCode** 可使用当前已登录的供应商和免费免密模型，支持场景路由和按需开启的隔离编辑。
-- **DSH 原生子助手与 Agent Teams** 擅长直接复用宿主配置好的 API 渠道、团队任务拆解与持久上下文。
 
-**DSH Octopus 的核心理念不是把本地 Agent 当“备胎”，而是让各家 Agent 发挥各自最擅长的能力，在同一个大脑下高效协同。**
+
+**Octopus 只派给本地代理。** DSH 自带的子助手和 Team 由宿主管理。
 
 你只需要在 DSH 里提需求，**DSH Octopus** 负责：
 1. 根据任务需要和能查到的账号、额度信息，选择执行器、模型和推理强度。
@@ -53,7 +53,7 @@
 ## ✨ 为什么用 DSH Octopus？
 
 ### 1. 充分发挥各家 Agent 特长，而不是单打独斗
-在同一个调度中心使用 Codex CLI、内置 AGY 引擎、OpenCode 和 DSH 原生子助手。可以为一项任务选模型，为一类场景设首选和备选，也可以让系统从符合条件的代理中选择。
+在同一个调度中心使用 Codex CLI、内置 AGY 引擎和 OpenCode。可以为一项任务选模型，为一类场景设首选和备选，也可以让系统从符合条件的代理中选择。
 
 ### 2. 向 Codex 和 AGY 共享 DSH 工具
 用多家本地 CLI 最头疼的事，就是要在每个工具里重复配一遍提示词规则、Skills、联网读图工具和 MCP 服务。  
@@ -104,7 +104,7 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 - **工作树**：检查隔离目录、尚未合入的改动和可清理的工作树。
 - **工作方式**可设置委派模式、全局写入策略、代理写入权限、推理强度和工作树自动化。
 - **代理与账号**可启用 Codex、AGY 和 OpenCode，刷新检测、查看模型、管理账号和选择派单时共享的 DSH 工具。AGY 主对话的工具另行设置。
-- **场景路由**可选择参与自动调度的代理、通道优先级和各场景的首选、备选模型。可展开查看细分类别和跑分，或按已保存设置预演本地选路。
+- **场景路由**可选择参与自动调度的代理和各场景的首选、备选模型。可展开查看细分类别和跑分，或按已保存设置预演本地选路。
 
 ### 2. 聊天快捷命令 `/octo`
 不用切页面也能在任何对话里随时掌握状态：
@@ -119,11 +119,11 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 ### 3. 主会话无缝协同工具
 主助手在对话中会按你设定的委派策略自动调用对应能力：
 - **`local_agent_delegate`** 按任务选择本地 Agent、模型、推理档位与账号。勘察和审查默认只读，开发任务遵循写入设置。用 `resume_run_id` 续聊时，上一轮通过 `read_paths` 指定的额外文件需重新申请。交接默认只读，要把改动交给另一个 Agent 继续编辑，请明确勾选转交工作树。
-- **OpenCode** 支持单次指定、场景绑定和[可选的自动调度](#使用-opencode)。在项目主会话里说「请让 OpenCode 按需查项目资料，核对实现和设计」，主助手可用 `sharedContext: true` 申请[本轮按需共享](docs/opencode-context.zh.md)。免密只读任务经确认后可组合查询代码、仓库文档、Mnemon 项目文档和长期记忆、纯文本技能及 Team 看板，以实际获准的来源为限。单独要求 `requiresMcpBridge` 仍只申请看板查询。
+- **OpenCode** 支持单次指定、场景绑定和[可选的自动调度](#使用-opencode)。在项目主会话里说「请让 OpenCode 按需查项目资料，核对实现和设计」，主助手可用 `sharedContext: true` 申请[本轮按需共享](docs/opencode-context.zh.md)。免密只读任务经确认后可组合查询代码、仓库文档、Mnemon 项目文档和长期记忆、纯文本技能，以实际获准的来源为限。
 - **独立授权**：[分叉](docs/opencode-fork.zh.md)会重发原对话历史；[单文件编辑](docs/opencode-worktree.zh.md)由宿主把修改建议写入专用工作树，只供审阅或丢弃，不直接改项目。两者都不能与按需共享混用。[图片通道](docs/opencode-image.zh.md)尚无获准生产模型。
 - **给 OpenCode 一项 DSH 技能**。只在 DSH 维护技能。开启共享总开关和 **DSH 技能库**后，在主会话明确指定 OpenCode 和本轮的 `skillName`。只支持当前模型可见、无需附件的纯文本技能，最多 16 KiB。核对技能名和模型后，单次确认发往 OpenCode Zen。拒绝则停止派单。续聊省略名称就不再注入，已进入历史的正文仍可能被使用，无法撤回。见[使用示例](docs/opencode.zh.md#本轮发送一项-dsh-技能)。
-- 团队负责人使用 `octopus_delegate`、`octopus_status` 和 `octopus_cancel` 发起、查看和取消路由任务。
-- **`smart_subagent`**：按场景规则、当前授权和任务需求，在符合条件的本机 Agent 和 DSH 子助手中选路。
+- **`local_agent_worktree`** 检查和验收工作树中的改动。
+
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**：查询实时目录与额度、读取结果或终止运行中的后台任务。
 
 本地助手停止不等于任务通过验收。见[如何读每轮交付回执、处理写入中断，以及比较 AGY 只读交付率](docs/local-agent-delivery.zh.md)。
@@ -134,14 +134,15 @@ AGY 按模型组跟踪各账号的 5 小时和 7 天额度。
 
 ### 第 1 步：安装插件
 
-**方式一：DSH Web 界面（推荐）**  
-打开 **插件 → 添加插件**，输入 `dsh-octopus@2.1.0`，点击安装并启用；若 DSH 提示需要重启，重启后刷新页面即可。
-
-**方式二：命令行安装**（以 `web` profile 为例）
+使用 DSH `0.3.0-rc.1`。在本仓库根目录构建，使用绝对路径链接到 Web 配置，并在插件页启用 Octopus。
 
 ```bash
-dsh plugin --profile web add dsh-octopus@2.1.0
+npm ci
+npm run build
+dsh plugin --profile web add "link:$PWD"
 ```
+
+升级时保留已有本地路由。旧 DSH 专属目标会暂停，需在场景路由中重新选择。原有 OpenCode 备选涉及已登录或已绑定账号时须确认后启用。
 
 ### 第 2 步　看看哪些代理能用
 
@@ -155,7 +156,7 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 
 在 **场景路由 → 参与自动调度的代理** 勾选已启用的代理并保存。Codex、AGY 默认参与，OpenCode 默认关闭。OpenCode 使用同一开关管理已确认免费的免密模型和所有符合条件的原生登录模型。对应配置为 `routing.localAgents.agents.<id>.autoParticipate`，其中 `<id>` 为 `codex`、`agy` 或 `opencode`。
 
-取消勾选后，自动选路、自动兜底和推荐填表都会跳过该代理。填表和替换建议按草稿生成。仍可点名、手动派单或指定它为场景首选和备选。已保存的主备规则与账号绑定继续生效，通道优先级和第三方适配器的规则不变。
+取消勾选后，自动选路、自动兜底和推荐填表都会跳过该代理。填表和替换建议按草稿生成。仍可点名、手动派单或指定它为场景首选和备选。已保存的主备规则与账号绑定继续生效，第三方适配器沿用其声明的策略。
 
 在 **工作方式** 选择全局写入策略。Codex 和 AGY 跟随全局策略，OpenCode 的两种写入方式分别授权。切换策略不会新增授权，切回原策略时，仍保留的授权会再次生效。要撤销授权，取消勾选后保存即可，即使该策略未启用也能撤销。写入需要主会话有写权限，代码审查和侦察任务默认只读。
 
@@ -196,12 +197,12 @@ DSH 所有者可在同源的 **代理与账号 → OpenCode → 查看供应商*
 
 </details>
 
-需要调整委派方式、写入范围和推理强度时，去**工作方式**。要选通道优先级和首选、备选模型，去**场景路由**。同一窗口里的工作台、内联设置和插件详情共用草稿。DSH 模型授权仍要在 DSH 的子智能体模型选择设置里单独管理。
+在**工作方式**设置委派方式、写入范围和推理强度，在**场景路由**选择参与自动调度的本地代理和首选、备选模型。各入口共用草稿。
 
 **只填空白场景** 会跳过已有首选、备选或强度不兼容的组。**预览替换** 会列出模型、账号和强度变更。确认后写入草稿，保存后生效。
 
 ### 第 3 步：开始派单协同
-- **在聊天里自然提需求**，主助手会把调研、编码、审查、排障派给合适的本地 Agent 或 DSH 子助手，完成后把结果带回主会话。
+- **在聊天里自然提需求**，主助手会把调研、编码、审查、排障派给合适的本地 Agent，完成后把结果带回主会话。
 - **在「任务工作台」直接派单**，提交任务目标，跟进进度并审阅差异。需要先了解本地选路时，打开「场景路由」中的「本地执行预演」。
 
 **工作台输入。** 在支持图片的执行器上，新建、续聊、排队和插话可传内嵌 `images`。OpenCode 仅接受文本，交接不接受图片。工作台拒绝图片路径和额外读取路径。需要时请在聊天中用委派工具向支持的执行器传入 `image_paths` 或 `read_paths`。新建、续聊和交接接受 `requireTaskReport`、`accountId`、仅限 AGY 的 `approvalPolicy` 及其下划线写法。续聊保持原账号，不能放宽审批。队列操作拒绝这些选项。
@@ -221,9 +222,7 @@ DSH 所有者可在同源的 **代理与账号 → OpenCode → 查看供应商*
 
 ## 🔀 任务分工与工作原理
 
-<p align="center">
-  <img src="docs/images/routing-flow.svg" alt="DSH Octopus 智能路由与执行闭环流程图" width="100%" />
-</p>
+聊天或工作台 → 本地选路 → 账号与权限检查 → 执行 → 回执与变更验收
 
 DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研发、质量与交付、分析与表达、通用兜底），并支持按需添加自定义类别：
 
@@ -233,9 +232,7 @@ DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研
 
 同时支持 **3 种委派积极度**，按你的使用习惯自由切换：
 
-<p align="center">
-  <img src="docs/images/delegation-modes.svg" alt="三种委派模式对比：被动路由、专长优先、主助手统筹" width="100%" />
-</p>
+手动模式只响应明确的派单要求。专长优先会主动分配专业工作。主助手统筹会拆分独立任务并验收。
 
 ### 组合跑分看板与开放选路
 
@@ -243,7 +240,7 @@ DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研
 
 主机在 `<stateDir>/benchmarks/` 分源原子保存校验后的汇总与出处。打开看板和派单只读缓存。首次使用从空缓存开始，刷新失败会显示原因；离线或重启后可继续读取上次成功结果。同源刷新合并请求，最多并行读取八份提交，整次刷新限时两分钟。
 
-**未指定模型时**沿用已保存的本地优先或 DSH 优先。开放候选在启动前确认首选通道不可用后才尝试另一通道；显式指定、场景主备、旧绑定和 Team 任务仍走各自的派单检查。看板按常规文本任务、当前强度策略和已知授权预览；自动填表写入草稿，实际派单会复核账号额度、档位、能力和工具。
+**未指定模型时**，Octopus 按本地场景规则或自动参与名单选路。没有合格候选时返回原因。已启动的任务不会自动改派。
 
 开发与重构类仓库改码可参考 FrontierCode，开发或排错类终端任务可参考 Terminal-Bench。审查、架构、视觉和写作沿用场景预设。所有就绪且评测、代理、模型、实际强度均匹配的候选都参加比较，中间缺测不会截断后面的记录。至少有两组可比，且第一名领先每个对手均超过 2 个百分点及双方已报告的置信区间半宽之和，才将它提到首位；否则沿用预设。缺测或归属不明不计零分，除被提到首位的候选外，其余候选保持相对顺序。Capability Atlas 的 AA 数据仅作模型级参考。
 

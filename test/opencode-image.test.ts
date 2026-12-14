@@ -99,9 +99,9 @@ async function fixture(t: TestContext, installApproval = true) {
   const controls = { mode: 'ok', decide: async () => 'allowed-once', beforeSend: async () => {} };
   if (installApproval) {
     const source = hostPackageSources(ctx).find(req => {
-      try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.2.3-alpha.4'; } catch { return false; }
+      try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.3.0-rc.1'; } catch { return false; }
     });
-    assert.ok(source, 'DSH_INSTALL_DIR must point to the local alpha.4 installation');
+    assert.ok(source, 'DSH_INSTALL_DIR must point to the local RC.1 installation');
     host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-user-approval').default));
     ctx.on('approval/request', async request => {
       requests.push(request.reason!);
@@ -243,7 +243,7 @@ test('native delegate and one-shot approval deliver fresh RGB pixels via ACP wit
   assert.equal(f.requests.length, 2);
   for (const reason of f.requests) assert.ok(reason.includes(model) && reason.includes('2.5.1') && reason.includes('anonymous'));
   const run = f.tools.tracker.get(first.runId, true)!;
-  assert.deepEqual(run.evidence?.openCodeGrant, { skillSent: false, teamQueries: [], imageSent: true });
+  assert.deepEqual(run.evidence?.openCodeGrant, { skillSent: false, imageSent: true });
   assert.equal(run.canResume, false);
   assert.equal(run.threadId, undefined);
   assert.equal(run.cwd, undefined);

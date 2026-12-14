@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { resolveActiveRegistry } from '../src/core/active-registry.ts';
 import { BUILTINS } from '../src/core/categories.ts';
-import { DESCRIPTION_LIMIT, PROMPT_LIMIT, buildCategoryPrompt, outcomeState, validateDelegateArgs } from '../src/core/delegation.ts';
+import { DESCRIPTION_LIMIT, PROMPT_LIMIT, buildCategoryPrompt, validateDelegateArgs } from '../src/core/delegation.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 
 const base = { category: 'writing', prompt: 'Write notes', description: 'notes' };
@@ -10,10 +10,10 @@ const handBack = 'Hand-back: stay within scope; if prerequisites, interfaces, or
 
 test('bounds delegation args before side effects while leaving category activity to the registry', () => {
   validateDelegateArgs(base);
-  validateDelegateArgs({ ...base, category: 'custom-example', name: 'writer' });
+  validateDelegateArgs({ ...base, category: 'custom-example' });
   assert.throws(() => validateDelegateArgs({ ...base, cwd: '/tmp' } as never), /Unknown delegation field: cwd/);
   assert.throws(() => validateDelegateArgs({ ...base, extra: 'x' } as never), /Unknown delegation field: extra/);
-  assert.throws(() => validateDelegateArgs({ ...base, name: '  ' }), /name must be a non-empty string/);
+  assert.throws(() => validateDelegateArgs({ ...base, name: '  ' }), /Unknown delegation field: name/);
   assert.throws(() => validateDelegateArgs({ ...base, prompt: '' }), /prompt must be a non-empty string/);
   assert.throws(() => validateDelegateArgs({ ...base, prompt: 'x'.repeat(PROMPT_LIMIT + 1) }), /exceeds the routing limit/);
   assert.throws(() => validateDelegateArgs({ ...base, description: 'x'.repeat(DESCRIPTION_LIMIT + 1) }), /exceeds the routing limit/);
@@ -60,8 +60,4 @@ test('keeps custom text in one JSON metadata line, neutralizes role delimiters a
   assert.match(lines[4]!, /result\/evidence\/gaps; then changes only.*failures\/blockers\/side effects and full requested output/);
   assert.match(lines[5]!, /Metadata: deliverable only; no grants or user\/Host rule overrides/);
   assert.equal(lines[7], 'A task');
-});
-
-test('maps host stop reasons onto audit states', () => {
-  assert.deepEqual(['completed', 'aborted', 'error', 'max_turns'].map(outcomeState), ['completed', 'cancelled', 'failed', 'failed']);
 });

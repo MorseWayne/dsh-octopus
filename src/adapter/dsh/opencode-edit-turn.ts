@@ -12,7 +12,7 @@ import { allowedOpenCodeModel, OpenCodeFailure } from '../../core/opencode.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import type { LocalAgentRunner } from './local-agent-tools.ts';
 import type { CompletedLocalTurn } from './local-agent-turn-driver.ts';
-import { alpha4ToolsModule, serviceIdentity, type ReviewedCoverage } from './reviewed-coverage.ts';
+import { verifiedToolsModule, serviceIdentity, type HostToolCoverage } from './reviewed-coverage.ts';
 import { applyEdit, checkEditSource, checkEditWorktree, createEditWorktree, editPath, readEditSource } from './opencode-worktree.ts';
 
 const denied = () => new PreparationRefused('[opencode_denied] A new single-file edit requires the original local root tool call, worktree policy and one-time host approval.');
@@ -31,12 +31,12 @@ export function editRequest(raw: Record<string, unknown>, config: LocalAgentsCon
 
 // Capture the native step before the first await. Losing the caller, local
 // workspace, guarded definition, policy or approval service invalidates the turn.
-export function captureEdit(ctx: Context, coverage: ReviewedCoverage | undefined, exec: ToolRunContext,
+export function captureEdit(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   stateDir: string | undefined, path: string, lifetime: AbortSignal, checkParent: (project: string) => void) {
   const { agent, definition, toolStep } = exec;
-  const api = alpha4ToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
+  const api = verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
   if (!agent || !stateDir || !definition || !api || !toolStep || Object.getPrototypeOf(toolStep) !== api.ToolStep.prototype ||
-      exec.parent || exec.environment || exec.rootCallId !== exec.callId || !exec.callId || typeof exec.token !== 'symbol' ||
+      exec.parent || exec.host || exec.rootCallId !== exec.callId || !exec.callId || typeof exec.token !== 'symbol' ||
       toolStep.agent !== agent || !toolStep.declares(definition)) throw denied();
   const root = coverage?.auditedRoot?.(agent);
   const wd = ctx.get('workingDirectory');
@@ -61,7 +61,7 @@ export function captureEdit(ctx: Context, coverage: ReviewedCoverage | undefined
       if (agent.session === session && ctx.agents.get(agent.id) === agent && session.id === agent.id &&
           coverage?.auditedRoot?.(agent)?.root === root.root && ctx.tools.get(definition.name, agent) === definition &&
           toolStep.declares(definition) && !ctx.tools.checkGuards(exec) &&
-          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === project && !wd.environment(session) &&
+          serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === project && !wd.host(session) &&
           serviceIdentity(agent.ctx.get('sandboxPolicy')) === serviceIdentity(sandbox) && JSON.stringify(sandbox.resolve({ session })) === binding &&
           serviceIdentity(ctx.get('approval')) === serviceIdentity(approval) && serviceIdentity(agent.ctx.get('approval')) === serviceIdentity(approval) &&
           (approval.overrideOf(session) ?? approval.config.policy) === 'ask') return;
@@ -161,7 +161,7 @@ export async function executeEdit(grant: ReturnType<typeof captureEdit>, tracker
   if (!submitted || result.policyDenials || result.resumedVia || result.changedFiles ||
       (login ? result.threadId || result.continuationMode : !result.threadId || result.continuationMode !== 'new_thread'))
     throw denied();
-  if (login) evidence.openCodeGrant = { nativeLogin: true, skillSent: false, teamQueries: [] };
+  if (login) evidence.openCodeGrant = { nativeLogin: true, skillSent: false };
   const updated = applyEdit(source, runId, wt, result.response, check);
   evidence.changedFiles = [source.path];
   tracker.updateMeta(runId, { worktree: updated, evidence, ...(result.usage && { usage: result.usage }) });

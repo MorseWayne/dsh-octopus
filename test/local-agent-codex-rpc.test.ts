@@ -421,7 +421,7 @@ test('Codex probe preserves usable local logins and custom providers while refus
   assert.deepEqual(missingPath.models, []);
 });
 
-test('cliProbe respects explicit available=false and LocalAgentDiscovery respects adapter.hasConfiguration()', async () => {
+test('unavailable probes stay unavailable while enabled executors remain addressable', async () => {
   const probe = cliProbe('custom', 'Custom', async () => ({
     models: [{ id: 'm1', label: 'M1', efforts: ['medium'] }],
     available: false,
@@ -442,9 +442,9 @@ test('cliProbe respects explicit available=false and LocalAgentDiscovery respect
   const discovery = new LocalAgentDiscovery({ adapters: [fakeAgyAdapter] });
   const cfg = createDefaultLocalAgentsConfig();
   cfg.agents.codex.enabled = false; // Test AGY independent of a locally installed Codex.
-  cfg.priority = 'dsh-first';
   cfg.agents.agy = { enabled: true, command: process.execPath };
-  assert.deepEqual(discovery.detectActiveAgents(cfg), [], 'agents.agy.command override must not activate AGY when hasConfiguration() is false');
+  assert.deepEqual(discovery.detectActiveAgents(cfg), ['agy']);
+  assert.deepEqual(discovery.getCachedReadyAgents(cfg), []);
   configured = true;
   assert.deepEqual(discovery.detectActiveAgents(cfg), ['agy']);
 });

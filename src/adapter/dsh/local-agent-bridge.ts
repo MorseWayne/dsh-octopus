@@ -27,7 +27,7 @@ import {
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import { safeSlice } from '../../core/local-agent-runs.ts';
 import { sanitizeAdditionalReadRoots } from '../engines/agy/runtime/permission-manager.ts';
-import { alpha4ToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
+import { verifiedToolsModule, type AuditedRoot } from './reviewed-coverage.ts';
 import { resolveStdioBridgeInvocation } from './local-agent-stdio-bridge.ts';
 
 export { resolveStdioBridgeInvocation };
@@ -87,8 +87,6 @@ export interface LocalAgentCapabilityBridgeOptions {
   workspaceIdentity?: { path: string; dev: bigint; ino: bigint };
   maxConcurrentCalls?: number;
   openCodeContext?: ApprovedContext;
-  /** Verify a scoped native definition and the owning session's live grant. */
-  openCodeAuthorized?: (definition: ToolDefinition) => boolean;
 }
 
 const GATEWAY_RESERVED = new Set(['dsh_discover_tools', 'dsh_call_tool']);
@@ -489,18 +487,17 @@ async function projectBridgeContentBlock(
   }
   return { type: 'text', text: JSON.stringify(block) };
 }
-async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal, toolStep?: ToolStep,
+async function executeHost(ctx: Context, agent: Agent | undefined, name: string, args: Fields, signal: AbortSignal,
   executeBatch = (input: ToolBatchInput) => ctx.tools.execute(input)): Promise<BridgeToolResult> {
   const id = ToolCallId(randomUUID());
   const batch = await executeBatch({
     calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args ?? {}) }],
-    signal, ...(agent ? { agent } : {}), ...(toolStep && { toolStep }),
+    signal, ...(agent ? { agent } : {}),
   });
   const outcome = batch.results.find(item => item.callId === id)?.result;
   if (!outcome) throw new Error('Host returned no matching tool result');
   const content: BridgeContentBlock[] = [];
   for (const block of outcome.content) {
-    if (toolStep && block.type !== 'text') return textResult('Unexpected non-text DSH board query result', true);
     content.push(await projectBridgeContentBlock(ctx, block as unknown as Record<string, unknown>, signal));
   }
   return { content: content.length > 0 ? content : [{ type: 'text', text: '' }], isError: Boolean(outcome.isError) };
@@ -616,7 +613,9 @@ function watchSharedTools(options: LocalAgentCapabilityBridgeOptions, tools: Ret
       subscriptions.push(ctx.on('tools/change', refresh, { global: true }));
       if (agent) {
         subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) dispose(); }, { global: true }));
-        subscriptions.push(ctx.on('session/event', (_session, event) => { if (event.type === 'team/mode') refresh(); }, { global: true }));
+        subscriptions.push(ctx.on('session/event', (session,event) => {
+          if (agent.session === session && event.type === 'workspace-root/change') dispose();
+        }, { global: true }));
       }
     }
     lifetime?.addEventListener('abort', dispose, { once: true });
@@ -678,16 +677,15 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
   const limit = context ? 2 : options.maxConcurrentCalls ?? 8;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid bridge concurrency limit');
   if (policy.enabled && !ctx && (!options.listTools || !options.callTool)) throw new Error('Expected DSH context or tool callbacks');
-  const authorize = options.openCodeAuthorized;
-  if (context && (authorize || !policy.enabled || !options.workspaceIdentity || !context.current()))
+  if (context && (!policy.enabled || !options.workspaceIdentity || !context.current()))
     throw new PreparationRefused('Shared context unavailable.');
-  if ((authorize || context) && (!agent || !ctx || !options.readOnlyRun || options.listTools || options.callTool))
+  if (context && (!agent || !ctx || !options.readOnlyRun || options.listTools || options.callTool))
     throw new Error('OpenCode MCP requires a scoped read-only DSH turn');
-  const isolated = probe || !!authorize || !!context;
-  const step = authorize || context ? options.originatingStep : undefined;
-  const host = ctx && !options.listTools && typeof ctx.tools?.get === 'function' ? alpha4ToolsModule(ctx) : undefined;
+  const isolated = probe || !!context;
+  const step = context ? options.originatingStep : undefined;
+  const host = ctx && !options.listTools && typeof ctx.tools?.get === 'function' ? verifiedToolsModule(ctx) : undefined;
   const pipelineApi: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined = host?.('@deepseek-ai/dsh-tools/pipeline');
-  if ((authorize || context) && (!step || !pipelineApi || Object.getPrototypeOf(step) !== pipelineApi.ToolStep.prototype || step.agent !== agent))
+  if (context && (!step || !pipelineApi || Object.getPrototypeOf(step) !== pipelineApi.ToolStep.prototype || step.agent !== agent))
     throw new PreparationRefused('OpenCode MCP requires the owning session’s original native tool step.');
   let tools: readonly BridgeToolSchema[] = [];
   const definitions = new Map<string, ToolDefinition>();
@@ -695,11 +693,6 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
     // The approved set contains only fixed, projected schemas. Never merge
     // the host catalog, extra allowlist entries or the generic gateway.
     tools = context.tools;
-  } else if (step && authorize) {
-    tools = step.declarations.filter(def => ctx!.tools.get(def.name, agent!) === def && authorize(def)).map(def => {
-      const { name, description, parameters } = projectToolSchema(def, false);
-      return { name, description, inputSchema: parameters };
-    });
   } else if (policy.enabled && options.listTools) {
     tools = await options.listTools();
   } else if (policy.enabled) {
@@ -722,38 +715,23 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
   const skills = skillInfo.lines;
   const currentList = () => [...eager.values(), ...(lazy.size ? gateways : [])];
   const listed = currentList();
-  // A turn can lose a declaration, but cannot acquire it again after withdrawal.
-  const withdrawn = new Set<string>();
-  function authorizedDefinition(name: string) {
-    if (!eager.has(name) || withdrawn.has(name)) return undefined;
-    try {
-      const live = ctx!.tools.get(name, agent!);
-      if (live && step?.declares(live) && authorize?.(live)) return live;
-    } catch { /* A lost scope or an ambiguous definition withdraws the grant. */ }
-    withdrawn.add(name);
-    return undefined;
-  }
-  const stillAuthorized = (name: string) => !authorize || !!authorizedDefinition(name);
-  const allAuthorized = () => context ? context.current() : listed.every(tool => stillAuthorized(tool.name));
+  const allAuthorized = () => context?.current() ?? true;
   if (isolated && !listed.length) throw new PreparationRefused('Required OpenCode MCP bridge has no selected and authorized read-only tools.');
   // Use the owning ToolsService's native batch pipeline. Its lookup runs again
   // immediately before the body, after approval, guards and async around-wrappers.
   let scopedBatch: ((input: ToolBatchInput) => Promise<ToolBatchResult>) | undefined;
-  if (pipelineApi && !context && (step || shared)) {
+  if (pipelineApi && shared) {
     const source: ConstructorParameters<typeof ToolExecutionPipeline>[1] = {
       get(name, scope, original) {
         if (scope !== agent || original !== step) return undefined;
-        if (shared) {
-          shared.refresh();
-          return hasTool(name) ? definitions.get(name) : undefined;
-        }
-        return authorizedDefinition(name);
+        shared.refresh();
+        return hasTool(name) ? definitions.get(name) : undefined;
       },
     };
     scopedBatch = input => pipelineApi.executeToolBatch(input, new pipelineApi.ToolExecutionPipeline(ctx!, source));
   }
   const callTool: NonNullable<typeof options.callTool> = options.callTool ?? ((name, args, signal) =>
-    stillAuthorized(name) ? executeHost(ctx!, agent, name, args, signal, step, scopedBatch) : textResult('DSH tool authorization withdrawn', true));
+    executeHost(ctx!, agent, name, args, signal, scopedBatch));
   const bearer = Buffer.from('Bearer ' + randomBytes(32).toString('hex'));
   const serverName = options.serverName ?? 'dsh_octopus';
   let configuredName = serverName;
@@ -857,8 +835,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
         shared?.refresh();
         if (shared && typeof target === 'string' && !hasTool(target))
           result = textResult('DSH tool authorization withdrawn', true);
-        if ((context && (denied || !context.current())) ||
-            (authorize && (lifetime.signal.aborted || typeof params.name !== 'string' || !stillAuthorized(params.name))))
+        if (context && (denied || !context.current()))
           result = textResult('DSH tool authorization withdrawn', true);
         if (result.isError) denied = true;
         break;
@@ -893,14 +870,12 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
     server.closeAllConnections();
   });
 
-  const subscriptions: (() => void)[] = [];
   const revoke = () => {
     if (lifetime.signal.aborted) return;
     rejectArguments = undefined;
     context?.signal.removeEventListener('abort', revoke);
     context?.dispose();
     shared?.dispose();
-    for (const off of subscriptions.splice(0)) off();
     lifetime.abort();
     bearer.fill(0);
     for (const controller of active.values()) controller.abort();
@@ -921,13 +896,6 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
       signal.addEventListener('abort', revoke, { once: true });
       try {
         const current = () => !lifetime.signal.aborted && allAuthorized();
-        if (authorize && ctx) {
-          const changed = () => { if (!current()) revoke(); };
-          subscriptions.push(ctx.on('tools/change', changed, { global: true }));
-          subscriptions.push(ctx.on('loader/volatile-update', changed, { global: true }));
-          subscriptions.push(ctx.on('agent/disposed', ({ agent: lost }) => { if (lost === agent) revoke(); }, { global: true }));
-          subscriptions.push(ctx.on('session/event', (_session, event) => { if (event.type === 'team/mode') changed(); }, { global: true }));
-        }
         const close = await openMcpSocket(directory, address.port, bearer, AbortSignal.any([signal, lifetime.signal]), method => {
           if (method === 'initialize') initialized = true;
           if (initialized && method === 'tools/list') listedReply.resolve();

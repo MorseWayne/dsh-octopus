@@ -94,7 +94,7 @@ test('eager and lazy tools respect disclosure, schema budgets and toolSummary de
 test('hard blocks apply to discovery and every dispatch path even when explicitly whitelisted', async t => {
   const denied = ('mnemon_runtime_memory mnemon_remember mnemon_document_create mnemon_document_manage mnemon_memory_body_create ' +
     'mnemon_memory_body_update mnemon_memory_body_merge mnemon_link mnemon_forget mnemon_view_action mnemon_subagent_result ' +
-    'subagent smart_subagent reviewed_subagent subagent_fork local_agent_delegate octopus_delegate ask_user_question ' +
+    'team_task_get team_task_list team_task_update subagent_claude_code subagent_codex change_host list_host subagent smart_subagent reviewed_subagent subagent_fork local_agent_delegate octopus_delegate ask_user_question ' +
     'run_code job_future terminal_spawn user_terminal_input ops_replace read apply_patch').split(' ');
   const h = await fixture(t, {
     listTools: () => ['lookup', ...denied].map(name => tool(name)),

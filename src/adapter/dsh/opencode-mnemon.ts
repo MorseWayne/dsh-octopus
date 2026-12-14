@@ -4,7 +4,7 @@ import { types } from 'node:util';
 import type { Context, Fiber } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
-import { alpha4Coverage, alpha4ToolsModule, serviceIdentity } from './reviewed-coverage.ts';
+import { hostToolCoverage, verifiedToolsModule, serviceIdentity } from './reviewed-coverage.ts';
 
 type Name = 'mnemon_document_search' | 'mnemon_recall';
 const limits = { mnemon_document_search: 4, mnemon_recall: 6 } as const;
@@ -91,7 +91,7 @@ function owner(ctx: Context, agent: Agent, definition: ToolDefinition, anchor: s
     const source = effects.filter(e => e.label === 'dsh-mnemon: Source tool lifecycle');
     const root = effects.filter(e => e.label === 'dsh-mnemon.lifecycle-root()');
     const registrations = effects.filter(e => e.label === 'tools.register()');
-    // alpha.4 direct entries are unique within a layer. The source registers
+    // RC.1 direct entries are unique within a layer. The source registers
     // mnemon_* contributions dynamically. An extra same-layer name (including
     // a fake filling a disabled contribution) breaks this one-to-one count.
     const names = [...layer.tools.keys()].filter(key => key.startsWith('mnemon_'));
@@ -108,10 +108,10 @@ export function captureOpenCodeMnemon(ctx: Context, agent: Agent, step: ToolStep
   try {
     if (name !== 'mnemon_document_search' && name !== 'mnemon_recall') return;
     const anchor = installAnchor(ctx);
-    const host = alpha4ToolsModule(ctx);
+    const host = verifiedToolsModule(ctx);
     if (!host || !anchor || !isAbsolute(anchor) || !isAbsolute(cwd) || resolve(cwd) !== cwd) return;
     const api: typeof import('@deepseek-ai/dsh-tools/pipeline') = host('@deepseek-ai/dsh-tools/pipeline');
-    const coverage = alpha4Coverage(ctx);
+    const coverage = hostToolCoverage(ctx);
     const root = coverage.auditedRoot?.(agent);
     const { session } = agent;
     const tools = serviceIdentity(ctx.tools);
@@ -133,7 +133,7 @@ export function captureOpenCodeMnemon(ctx: Context, agent: Agent, step: ToolStep
           ctx.agents.get(agent.id) !== agent || ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== start ||
           header.origin === 'subagent' || header.parentSession || header.cwd !== cwd ||
           serviceIdentity(ctx.get('workingDirectory')) !== serviceIdentity(wd) || wd.get(session) !== cwd ||
-          wd.environment(session)) return false;
+          wd.host(session)) return false;
       return installAnchor(ctx) === anchor && tools === serviceIdentity(ctx.tools) &&
         coverage.auditedRoot?.(agent)?.root === root.root && ctx.tools.get(name, agent) === definition &&
         definition.name === name && definition.execute === body && definition.output.render === render &&
