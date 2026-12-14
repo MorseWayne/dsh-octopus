@@ -4,7 +4,7 @@ import { closeSync, linkSync, chmodSync, constants, fstatSync, lstatSync, mkdirS
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { nativeOpenCodeWriteEnabled, openCodeWorktreeSetupBlocked, type LocalAgentsConfig } from '../../core/local-agents.ts';
+import { openCodeWorktreeSetupBlocked, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { sessionDirectory } from '../engines/opencode/session-state.ts';
 import { readStoredRunSnapshot } from './local-agent-run-store.ts';
 import { runNativeGit } from './local-agent-worktree.ts';
@@ -12,8 +12,8 @@ import type { BigIntStats } from 'node:fs';
 import type { LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 
 export function checkNativeSetup(config: LocalAgentsConfig) {
-  if (!nativeOpenCodeWriteEnabled(config) || openCodeWorktreeSetupBlocked(config))
-    throw new PreparationRefused('OpenCode native writes need Worktree policy and native write enabled, with shared paths, setup and uncommitted sync disabled.');
+  if (config.writePolicy !== 'worktree' || openCodeWorktreeSetupBlocked(config))
+    throw new PreparationRefused('OpenCode native writes need the worktree policy, with shared paths, setup and uncommitted sync disabled.');
 }
 
 function reject(detail: string): never {

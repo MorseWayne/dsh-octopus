@@ -1086,7 +1086,7 @@ test('Workbench preview and new tasks use saved OpenCode policy unless explicitl
     import { createDefaultLocalAgentsConfig } from './src/core/local-agents.ts';
     export const config = createDefaultRoutingConfig();
     config.localAgents = createDefaultLocalAgentsConfig();
-    config.localAgents.agents.opencode = {enabled:true, nativeWrite:true, directWrite:true};
+    config.localAgents.agents.opencode = {enabled:true};
     export function changedConfig() {
       const changed = JSON.parse(JSON.stringify(config));
       changed.localAgents.agents.codex.autoParticipate = false;
@@ -2187,7 +2187,7 @@ test('downstream UI surfaces label native login distinctly and block accountId, 
     priority: 'local-first',
     writePolicy: 'worktree',
     timeoutSeconds: 600,
-    agents: { codex: { enabled: true }, agy: { enabled: true }, opencode: { enabled: true, nativeWrite: true } },
+    agents: { codex: { enabled: true }, agy: { enabled: true }, opencode: { enabled: true } },
     exceptions: [],
   };
   const h = await loadStatefulUiBundle(`

@@ -1,6 +1,6 @@
 # OpenCode 单文件工作树编辑
 
-**这里生成一份供审阅或丢弃的单文件建议。** 在本地 DSH 项目主会话明确要求修改一个文件后，主助手调用原生 `local_agent_delegate`，每个新任务单独确认。自动选模和场景规则不能代替这次确认。此入口不需要打开 `nativeWrite` 或 `directWrite`。
+**这里生成一份供审阅或丢弃的单文件建议。** 在本地 DSH 项目主会话明确要求修改一个文件后，主助手调用原生 `local_agent_delegate`，每个新任务单独确认。自动选模和场景规则不能代替这次确认。
 
 要让 OpenCode 自己编辑多份文件、运行本地检查并交由智能合入复核，请用[原生受管工作树](architecture/opencode-native-worktree.md)，省略 `editPaths`。需要一次性写回当前项目时，另见[直接写入](architecture/opencode-direct-workspace.md)。
 

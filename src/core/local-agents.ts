@@ -72,29 +72,16 @@ export interface LocalAgentEntryConfig {
   /** Built-in automatic routing preference. Only OpenCode defaults to off. */
   autoParticipate?: boolean;
   fastMode?: boolean;
-  /** Opt in to anonymous, confined native OpenCode worktrees. */
-  nativeWrite?: boolean;
-  /** Opt in to anonymous, confined single-turn publication to the source checkout. */
-  directWrite?: boolean;
   /** Optional explicit executable path; omitted means auto-detect. */
   command?: string;
-}
-
-export function nativeOpenCodeWriteEnabled(config: LocalAgentsConfig) {
-  return config.writePolicy === 'worktree' && config.agents.opencode?.nativeWrite === true;
 }
 
 export function openCodeWorktreeSetupBlocked(config: LocalAgentsConfig) {
   return Boolean(config.worktreeSyncUncommitted || config.worktreeSharedDirs?.length || config.worktreeSetupCommand);
 }
 
-export function directOpenCodeWriteEnabled(config: LocalAgentsConfig) {
-  return config.writePolicy === 'workspace-write' && config.agents.opencode?.directWrite === true;
-}
-
 export function openCodeWriteAllowed(config: LocalAgentsConfig, boundary: LocalAgentWritePolicy) {
-  return boundary === 'worktree' ? nativeOpenCodeWriteEnabled(config)
-    : boundary === 'workspace-write' && directOpenCodeWriteEnabled(config);
+  return boundary !== 'read-only' && config.writePolicy === boundary;
 }
 
 export interface LocalAgentException {
@@ -450,12 +437,10 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
         if (id === 'opencode') fail(entryPath + '.fastMode', 'OpenCode does not support fast mode');
         parsed.fastMode = entry.fastMode;
       }
-      for (const optIn of ['nativeWrite', 'directWrite'] as const) {
-        if (!Object.hasOwn(entry, optIn)) continue;
-        const value = entry[optIn];
-        if (id !== 'opencode' || typeof value !== 'boolean')
-          fail(entryPath + '.' + optIn, 'expected a boolean for OpenCode');
-        parsed[optIn] = value;
+      // Accept legacy OpenCode booleans on load and omit them on the next save.
+      for (const key of ['nativeWrite', 'directWrite']) {
+        if (Object.hasOwn(entry, key) && (id !== 'opencode' || typeof entry[key] !== 'boolean'))
+          fail(entryPath + '.' + key, 'expected a boolean for OpenCode');
       }
       if (Object.hasOwn(entry, 'command') && entry.command !== undefined) {
         parsed.command = cleanText(entry.command, 512, `${entryPath}.command`);

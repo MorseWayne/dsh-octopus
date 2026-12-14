@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { availableModelEfforts, effectiveLocalAgentsConfig, openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked,
+import { availableModelEfforts, effectiveLocalAgentsConfig, openCodeAnonymous, openCodeWorktreeSetupBlocked,
   type LocalAgentsConfig, type LocalAgentStatus } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import type { LocalAgentTools } from './local-agent-tools.ts';
@@ -9,7 +9,6 @@ import type { LocalAgentTools } from './local-agent-tools.ts';
 function openCodeAccess(local: LocalAgentsConfig, status: LocalAgentStatus) {
   const mode = local.writePolicy;
   if (mode === 'read-only') return 'read-only policy';
-  if (!openCodeWriteAllowed(local, mode)) return `read-only (${mode} opt-in off)`;
   if (mode === 'worktree' && openCodeWorktreeSetupBlocked(local))
     return 'worktree edits unavailable with shared directories, setup commands or uncommitted sync';
   if (!status.models.some(m => m.openCode?.nativeChat && openCodeAnonymous(m) && availableModelEfforts(status, m)))

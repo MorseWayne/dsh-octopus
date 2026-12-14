@@ -114,34 +114,36 @@ async function fixture(t: TestContext, realNative = false) {
     return result.value as { status: string; runId: string; threadId?: string; turn: number };
   };
   return { project, stateDir, policy, routing, config, update, local, seen, dispatch, owner, actual,
-    setHook(fn: typeof hook) { hook = fn; },
-    enable() { config.agents.opencode!.nativeWrite = true; update(); } };
+    setHook(fn: typeof hook) { hook = fn; } };
 }
 
-test('OpenCode native write defaults off and saved opt-in preserves read-only and account fences', async t => {
+test('OpenCode ignores legacy write flags and preserves global, parent and account boundaries', async t => {
   const f = await fixture(t);
-  await assert.rejects(f.dispatch({ agent: 'opencode' }), /read.only|worktree|兼容|模型/i);
-  assert.equal(f.seen.length, 0);
-  f.enable();
-  assert.equal(parseLocalAgentsConfig(f.config).agents.opencode?.nativeWrite, true);
+  for (const value of [true, false]) {
+    const opencode = { enabled: true, nativeWrite: value, directWrite: !value };
+    assert.deepEqual(parseLocalAgentsConfig({ agents: { opencode } }).agents.opencode, { enabled: true });
+  }
   assert.throws(() => parseLocalAgentsConfig({ agents: { codex: { enabled: true, nativeWrite: true } } }), /nativeWrite/);
+  assert.throws(() => parseLocalAgentsConfig({ agents: { opencode: { enabled: true, directWrite: 'yes' } } }), /directWrite/);
+  f.config.writePolicy = 'read-only';
+  f.update();
+  await assert.rejects(f.dispatch({ agent: 'opencode', worktree: true }));
+  await assert.rejects(f.dispatch({ agent: 'opencode', writeMode: 'workspace-write' }));
+  assert.equal(f.seen.length, 0);
+  f.config.writePolicy = 'worktree';
+  f.update();
   f.policy.mode = 'read-only';
   await assert.rejects(f.dispatch({ agent: 'opencode' }), /parent write policy/);
   assert.equal((await f.dispatch({ agent: 'opencode', worktree: false })).status, 'completed');
   assert.equal(f.seen.at(-1)?.path, undefined);
   f.policy.mode = 'workspace-write';
-  f.config.writePolicy = 'workspace-write';
-  f.update();
-  await assert.rejects(f.dispatch({ agent: 'opencode' }));
-  f.config.writePolicy = 'worktree';
-  f.update();
+  await assert.rejects(f.dispatch({ agent: 'opencode', writeMode: 'workspace-write' }));
   await assert.rejects(f.dispatch({ agent: 'opencode', accountId: 'oc-' + '1'.repeat(32) }));
   await assert.rejects(f.dispatch({ agent: 'opencode', worktree: true, editPaths: files }), /editPaths|opencode_denied/);
 });
 
 test('ordinary native dispatch publishes actual multi-file changes, resumes and feeds Smart Merge checks', async t => {
   const f = await fixture(t);
-  f.enable();
   f.setHook(async input => {
     assert.ok(input.nativeWorkspace);
     if (input.thread) assert.equal(readFileSync(join(input.nativeWorkspace, files[1]!), 'utf8'), after);
@@ -181,7 +183,7 @@ test('ordinary native dispatch publishes actual multi-file changes, resumes and 
   assert.equal(checked.checks[0]?.status, 'passed');
   assert.deepEqual((await git(f.project, 'diff', '--name-only', checked.main, checked.commit)).split('\n'), files);
   assert.equal(await git(f.project, 'rev-parse', 'HEAD'), checked.main);
-  f.config.agents.opencode!.nativeWrite = false;
+  f.config.writePolicy = 'read-only';
   f.update();
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: first.runId, prompt: 'Denied follow-up' }));
   const prepared = await prepareSmartMerge(worktree);
@@ -194,7 +196,6 @@ test('ordinary native dispatch publishes actual multi-file changes, resumes and 
 
 test('unsafe output and cancellation discard the copy without publishing files', async t => {
   const f = await fixture(t);
-  f.enable();
   const cancelled = new AbortController();
   f.setHook(async input => {
     const path = input.nativeWorkspace!;
@@ -340,7 +341,6 @@ test('real 2.5.1 native production sandbox with an offline model fixture', {
   skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 90_000,
 }, async t => {
   const f = await fixture(t, true);
-  f.enable();
   let result;
   try { result = await f.dispatch({ agent: 'opencode', model: 'opencode/flint-40b-free' }); }
   catch (error) { throw new Error('Offline production sandbox failed: ' + f.actual!.observed.join(', '), { cause: error }); }
@@ -360,16 +360,12 @@ test('real 2.5.1 native production sandbox with an offline model fixture', {
   }
 });
 
-test('direct write is separately opt-in, honors strict read-only and publishes only verified changes', async t => {
+test('direct write follows global policy, honors strict read-only and publishes only verified changes', async t => {
   const f = await fixture(t);
   f.config.writePolicy = 'workspace-write';
-  f.enable(); // The worktree grant gives no direct-write access.
-  await assert.rejects(f.dispatch({ agent: 'opencode' }), /model|read.only|worktree/i);
+  f.update();
   assert.equal((await f.dispatch({ agent: 'opencode', constraints: { requiresStrictReadOnly: true } })).status, 'completed');
   assert.equal(f.seen.at(-1)?.path, undefined);
-  f.config.agents.opencode!.directWrite = true;
-  f.update();
-  assert.equal(parseLocalAgentsConfig(f.config).agents.opencode?.directWrite, true);
   const originalMode = statSync(f.project).mode & 0o777;
   try {
     chmodSync(f.project, 0o775);
@@ -427,7 +423,6 @@ test('direct write is separately opt-in, honors strict read-only and publishes o
 test('direct publication rejects conflicting changes, scope violations, active Git, revocation and cancellation', async t => {
   const f = await fixture(t);
   f.config.writePolicy = 'workspace-write';
-  f.config.agents.opencode!.directWrite = true;
   f.update();
   const file = join(f.project, files[0]!);
   const second = join(f.project, files[1]!);
@@ -457,11 +452,11 @@ test('direct publication rejects conflicting changes, scope violations, active G
   unlinkSync(join(f.project, '.git/MERGE_HEAD'));
   f.setHook(async input => {
     stageEdit(input);
-    f.config.agents.opencode!.directWrite = false;
+    f.config.writePolicy = 'read-only';
     f.update();
   });
   await assert.rejects(f.dispatch({ agent: 'opencode' }), /policy changed/);
-  f.config.agents.opencode!.directWrite = true;
+  f.config.writePolicy = 'workspace-write';
   f.update();
   const cancel = new AbortController();
   f.setHook(async input => {
@@ -515,7 +510,6 @@ test('real 2.5.1 direct production sandbox with an offline model fixture', {
 }, async t => {
   const f = await fixture(t, true);
   f.config.writePolicy = 'workspace-write';
-  f.config.agents.opencode!.directWrite = true;
   f.update();
   const index = readFileSync(join(f.project, '.git/index'));
   let result;
@@ -567,7 +561,6 @@ test('direct write refuses ignored outputs, untracked collisions, linked files a
 
 async function newNativeRun(t: TestContext) {
   const f = await fixture(t);
-  f.enable();
   const first = await f.dispatch({ agent: 'opencode' });
   return { ...f, first, worktree: f.local.tracker.get(first.runId)!.worktree! };
 }
@@ -718,7 +711,6 @@ test('native Git refusal leaves the registered checkout intact while a verified 
   });
   await t.test('owned dirty worktree is discarded through Git quarantine', async t => {
     const f = await fixture(t);
-    f.enable();
     f.setHook(async input => writeFileSync(join(input.nativeWorkspace!, files[0]!), after));
     const first = await f.dispatch({ agent: 'opencode' });
     const info = f.local.tracker.get(first.runId)!.worktree!;
@@ -735,7 +727,6 @@ test('native resume and review refuse user-added files before the model receives
   writeFileSync(join(f.project, '.gitignore'), 'local-cache.js\n');
   await git(f.project, 'add', '.gitignore');
   await git(f.project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Ignore local cache');
-  f.enable();
   const first = await f.dispatch({ agent: 'opencode' });
   const worktree = f.local.tracker.get(first.runId)!.worktree!;
   for (const name of ['personal.js', '.credentials', 'local-cache.js']) {
@@ -756,7 +747,6 @@ test('an ignored native output rejects publishing and preserves the prior native
   writeFileSync(join(f.project, '.gitignore'), 'cached.js\n');
   await git(f.project, 'add', '.gitignore');
   await git(f.project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Ignore fixture output');
-  f.enable();
   const first = await f.dispatch({ agent: 'opencode' });
   const worktree = f.local.tracker.get(first.runId)!.worktree!;
   const saved = join(dirname(f.seen[0]!.data!), 'db', 'opencode.db');
@@ -773,7 +763,6 @@ test('an ignored native output rejects publishing and preserves the prior native
 
 test('native writeback with a failed DB rename retains first-turn recovery and fences all worktree consumers', async t => {
   const f = await fixture(t);
-  f.enable();
   f.setHook(async input => {
     assert.ok(input.dataDir && input.nativeWorkspace);
     // The candidate passes validation. Only installation over the destination fails.
@@ -807,7 +796,6 @@ test('native writeback with a failed DB rename retains first-turn recovery and f
 
 test('a revoked native resume with no new files leaves the settled worktree reviewable', async t => {
   const f = await fixture(t);
-  f.enable();
   f.setHook(async input => writeFileSync(join(input.nativeWorkspace!, files[0]!), after));
   const first = await f.dispatch({ agent: 'opencode' });
   const worktree = f.local.tracker.get(first.runId)!.worktree!;
@@ -823,7 +811,6 @@ test('a revoked native resume with no new files leaves the settled worktree revi
 
 test('in-flight native write polls parent authorization and aborts an idle sandbox promptly', { timeout: 3000 }, async t => {
   const f = await fixture(t);
-  f.enable();
   const active = Promise.withResolvers<AbortSignal>();
   f.setHook(async input => {
     writeFileSync(join(input.nativeWorkspace!, files[0]!), after);
@@ -856,7 +843,6 @@ test('direct write rejects case collisions within one new-file batch', async t =
 
 test('native resume retains prior agent-created files and refuses an unsettled database generation', async t => {
   const f = await fixture(t);
-  f.enable();
   f.setHook(async input => {
     const file = join(input.nativeWorkspace!, 'authored.js');
     if (input.thread) assert.equal(readFileSync(file, 'utf8'), after);

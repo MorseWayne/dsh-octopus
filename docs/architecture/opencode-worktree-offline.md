@@ -28,4 +28,4 @@
 
 即使同时配置 `permissions` 和 `tool.use`，允许编辑仍可能让模型看到 `write` 和 `opencode_worktree_remove`。`advertised-tools` 记录实际列出的名称，`tool-evidence` 记录实际执行的调用。不能把名称筛选当作写入边界；此脚本不在沙箱内提供 Git 程序，并从挂载层保护 Git 元数据与主检出区。
 
-后续的 [DSH 受管工作树验收](opencode-native-worktree.md#定向验收)和[直接写入验收](opencode-direct-workspace.md#定向验证)已另行覆盖真实 CLI、模拟模型与合成仓库的派单和发布路径。生产使用仍需检查当前模型目录、代理写入开关、全局策略和主会话授权。独立脚本的通过结果不能代替这些检查。
+后续的 [DSH 受管工作树验收](opencode-native-worktree.md#定向验收)和[直接写入验收](opencode-direct-workspace.md#定向验证)已另行覆盖真实 CLI、模拟模型与合成仓库的派单和发布路径。生产使用仍需检查当前模型目录、全局策略和主会话授权。独立脚本的通过结果不能代替这些检查。

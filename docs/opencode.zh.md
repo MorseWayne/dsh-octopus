@@ -46,12 +46,17 @@
 
 **推荐先用受管工作树。** 在项目主会话中确认有权写入 Git 主检出区根目录。查看上一步的模型查询结果，在官方模型的 `openCode` 字段下核对 `anonymous: true`、`price: "free"` 和 `nativeChat: true`。最后一项表示目录已确认支持 Chat Completions 和工具调用。仅支持 Responses 的模型、Zen 账号和本机兼容账号均不能用于原生写入。
 
-| 想要的结果 | 在「工作方式」选写入策略 | 在同页 OpenCode 一行勾选并保存 |
-| --- | --- | --- |
-| [隔离修改，先审后合](architecture/opencode-native-worktree.md) | 安全隔离改代码（`worktree`） | 允许在隔离工作树中修改文件和运行本地检查（`nativeWrite`） |
-| [一次性修改当前项目](architecture/opencode-direct-workspace.md) | 直接修改当前目录（`workspace-write`） | 允许将校验通过的修改直接写回当前目录（`directWrite`） |
+在 **工作方式** 中选择全局写入策略并保存。Codex、AGY 和 OpenCode 共用这项设置，写入仍需主会话有相应权限。
 
-两个开关默认都关。切换策略不会新增授权，切回原策略时，仍保留的授权会再次生效。要撤销已有授权，可在「工作方式」取消勾选并保存。停用 OpenCode 并保存会清除自动参与和两项写入授权。全局 `routing.localAgents.writePolicy` 也影响其他本机代理，不能代替 OpenCode 对应开关或父会话授权。开启前检查项目内容是否适合发给所选模型。原生写入不组合账号、图片、额外读取路径、共享工具或技能。明确要求只读的任务保持只读。
+| 想要的结果 | 全局写入策略 |
+| --- | --- |
+| 只读审查或勘察 | 只读（`read-only`） |
+| [隔离修改，先审后合](architecture/opencode-native-worktree.md) | 安全隔离改代码（`worktree`） |
+| [一次性修改当前项目](architecture/opencode-direct-workspace.md) | 直接修改当前目录（`workspace-write`） |
+
+**升级提示**　旧配置中的 `nativeWrite` 和 `directWrite` 已停用，下次保存路由设置时会移除。即使旧值为 `false`，只要全局策略允许写入，符合条件的 OpenCode 模型就能接写入任务。
+
+开启前检查项目内容是否适合发给所选模型。原生写入不组合账号、图片、额外读取路径、共享工具或技能。明确要求只读的任务保持只读。
 
 - **受管工作树**从已提交的 HEAD 开始。关闭复制未提交改动，清空共享目录和初始化命令。对主助手说「请让 OpenCode 在独立工作树修复导入报错，补测试并运行可用检查」。普通开发任务可用 `worktree: true`，省略 `editPaths`。完成后查看差异，可回原任务续改，再用 **智能合入（Smart Merge）** 复核并独立检查候选。检查失败或无法验证会阻止发布。
 - **直接写入**适合范围明确的新任务。CLI 在临时副本编辑，宿主复核后将合规改动写回当前检出区，保留为未暂存变更。脏文件不参与，不允许删除。每次都要新建任务，不能原地续聊。发布后取消不会撤回改动，请核对实际差异。
@@ -162,7 +167,7 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 | --- | --- |
 | `opencode_missing`、`opencode_sandbox`、`opencode_handshake` | 核对命令路径、下文的隔离条件和 2.5.1 版本，再运行 `/octo doctor`。 |
 | `opencode_state_directory`、`opencode_data_directory` | 分别检查[原生状态目录和数据目录](#检查原生状态目录和数据目录)的属主、路径和权限。 |
-| `opencode_model`、`opencode_account` | 刷新检测，核对完整模型 ID、价格、账号目录和程序绑定。写任务另查 `nativeChat`、写入策略、对应开关和主会话权限。 |
+| `opencode_model`、`opencode_account` | 刷新检测，核对完整模型 ID、价格、账号目录和程序绑定。写任务另查 `nativeChat`、写入策略和主会话权限。 |
 | `opencode_local_changed` | 检查原绑定是否仍可用，必要时撤销绑定并更新相关场景。 |
 | `opencode_auth`、`opencode_forbidden`、`opencode_rate_limit` | 分别检查所选供应商的身份认证、模型使用权限和限流或额度。遇到 429 请等限制解除，勿把密钥发到聊天中。 |
 | `opencode_mcp_handshake`、`opencode_denied`、`opencode_tool`、`opencode_skill` | 分别核对桥的工具枚举、只读权限、原主会话可用的 Team 查询和本轮技能审批。 |

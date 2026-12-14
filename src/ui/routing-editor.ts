@@ -146,10 +146,6 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
     if (entry && baseline?.agents[id]?.autoParticipate === undefined && entry.autoParticipate === automaticParticipation(id))
       delete entry.autoParticipate;
   }
-  for (const key of ['nativeWrite', 'directWrite'] as const) {
-    if (baseline?.agents.opencode?.[key] === undefined && local.agents.opencode?.[key] === false)
-      delete local.agents.opencode[key];
-  }
   if (!baseline?.worktreeSharedDirs && !local.worktreeSharedDirs?.length) delete local.worktreeSharedDirs;
   if (!baseline) {
     try {
@@ -170,12 +166,11 @@ function sectionValues({ localAgents, effortProfile, behavior, custom, ...routes
   for (const id of LOCAL_AGENT_IDS) {
     const entry = config.agents[id];
     if (!entry) continue;
-    const { autoParticipate, nativeWrite, directWrite, ...executor } = entry;
+    const { autoParticipate, ...executor } = entry;
     agents.agents[id] = executor;
   }
-  const openCode = config.agents.opencode;
   return {
-    basics: [delegationMode, effortProfile, writePolicy, !!openCode?.nativeWrite, !!openCode?.directWrite,
+    basics: [delegationMode, effortProfile, writePolicy,
       worktreeAutoAgentMerge, worktreeCleanupAfterMerge,
       worktreeSyncUncommitted, worktreeMergeRepairRounds, worktreeCheckTimeoutSeconds, worktreeCheckBudgetSeconds],
     agents,

@@ -806,10 +806,10 @@ const CSS = `
 .dtr-participants, .dtr-write-permissions { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .dtr-participants legend { padding: 0; font-weight: 600; }
 .dtr-participant-options { display: flex; flex-wrap: wrap; gap: 0 20px; margin-block: 4px; }
-.dtr-participant-options .dtr-check, .dtr-write-options .dtr-check {
+.dtr-participant-options .dtr-check {
   display: flex; align-items: baseline; min-block-size: 28px; padding-block: 4px; min-inline-size: 0;
 }
-.dtr-participant-options .dtr-check:has(:disabled), .dtr-write-options .dtr-check:has(:disabled) {
+.dtr-participant-options .dtr-check:has(:disabled) {
   color: var(--dtr-muted); cursor: default;
 }
 .dtr-write-row {

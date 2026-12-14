@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { availableModelEfforts, hasAutomaticOpenCodeModel, isBuiltinLocalAgentId, participatesInRoute,
-  openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
+  openCodeAnonymous, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
   type LocalAgentsConfig, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { nativeLoginModel } from '../core/opencode-login.ts';
 import { isOpenCodeCode, liveZenGrant, openCodeMessage, openCodeReady } from '../core/opencode.ts';
@@ -53,7 +53,6 @@ export function openCodeWriteHint(config: LocalAgentsConfig, boundary: LocalAgen
   if (named || (model && !openCodeAnonymous(model))) return t('ocNamedReadOnly');
   const direct = boundary === 'workspace-write';
   if (config.writePolicy !== boundary) return t(direct ? 'ocDirectPolicy' : 'ocTreePolicy');
-  if (!openCodeWriteAllowed(config, boundary)) return t(direct ? 'ocDirectOff' : 'ocTreeOff');
   if (!direct && openCodeWorktreeSetupBlocked(config))
     return t('ocTreeSetup');
   if (!status) return t('localAgentsUnconfirmed');

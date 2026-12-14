@@ -206,7 +206,26 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.equal(readRoutingConfig(h.live()).smart, undefined);
   });
 
-  it('separates participation, write grants and enablement across native save and reload', async t => {
+  it('loads legacy OpenCode write flags without carrying them into a new settings revision', async t => {
+    const h = await settingsFixture(t);
+    const localAgents = createDefaultLocalAgentsConfig();
+    localAgents.writePolicy = 'worktree';
+    localAgents.agents.opencode = { enabled: true, autoParticipate: true };
+    const legacy = structuredClone(localAgents);
+    Object.assign(legacy.agents.opencode!, { nativeWrite: false, directWrite: true });
+    await h.save({ ...createDefaultRoutingConfig(), localAgents: legacy });
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents, localAgents);
+    const editor = h.editor();
+    const draft = editor.getSnapshot().draft!;
+    assert.deepEqual(draft.localAgents, localAgents);
+    editor.edit({ ...draft, localAgents: { ...localAgents, writePolicy: 'read-only' } });
+    assert.equal(await editor.save(), true);
+    editor.dispose();
+    assert.doesNotMatch(await readFile(h.patchPath, 'utf8'), /nativeWrite|directWrite/);
+    assert.equal(readRoutingConfig(h.live()).localAgents!.writePolicy, 'read-only');
+  });
+
+  it('separates participation, global write policy and enablement across native save and reload', async t => {
     const h = await settingsFixture(t);
     const localAgents = createDefaultLocalAgentsConfig();
     localAgents.agents.opencode = {enabled:true,command:'/fixture/opencode'};
@@ -233,11 +252,7 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     edit();
     assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
     assert.equal(await editor.save(),true);
-    assert.equal(readRoutingConfig(h.live()).localAgents!.agents.opencode?.nativeWrite,undefined);
-    localAgents.agents.opencode.nativeWrite = true;
-    edit();
-    assert.deepEqual(editor.getSnapshot().dirtySections,['basics']);
-    assert.equal(await editor.save(),true);
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents!.agents.opencode,localAgents.agents.opencode);
     editor.dispose();
     await h.stop(); await h.start();
     assert.deepEqual(readRoutingConfig(h.live()).localAgents,localAgents);
@@ -246,11 +261,10 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     assert.deepEqual(draft.localAgents,localAgents);
     const next = structuredClone(draft.localAgents!);
     next.writePolicy = 'read-only';
-    next.agents.opencode!.nativeWrite = false;
     reopened.edit({...draft,localAgents:next});
     assert.deepEqual(reopened.getSnapshot().dirtySections,['basics']);
     assert.equal(await reopened.save(),true);
-    assert.equal(readRoutingConfig(h.live()).localAgents!.agents.opencode!.nativeWrite,false);
+    assert.deepEqual(readRoutingConfig(h.live()).localAgents,next);
     reopened.dispose();
   });
 

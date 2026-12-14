@@ -150,7 +150,7 @@ Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI 
 
 - **Status unknown or stale?** Refresh detection or run `/octo doctor`. If identity is still unknown, check the CLI login or AGY account. A model list alone cannot confirm authentication or quota.
 - **Program missing?** Check the installation on the DSH host. Leave paths blank for automatic detection. Edit the command path in the selected agent’s advanced settings. For AGY, the path shortcut opens the engine’s existing `agyBin` setting.
-- **What needs saving?** Agent switches, command paths, routing, write permissions and shared tools share a draft. Previews use saved settings. Reloading clears unsaved edits. Save AGY engine settings separately. **Account actions take effect immediately.** Discarding a draft cannot undo them.
+- **What needs saving?** Agent switches, command paths, routing, the write policy and shared tools share a draft. Previews use saved settings. Reloading clears unsaved edits. Save AGY engine settings separately. **Account actions take effect immediately.** Discarding a draft cannot undo them.
 
 #### Choose automatic routing and write permissions
 
@@ -158,7 +158,7 @@ In **Scenario routing → Agents in automatic routing**, check the enabled agent
 
 Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Third-party adapter policies are unchanged.
 
-Under **Work style**, Codex and AGY follow the global file write policy. OpenCode requires separate permission for each write mode. Switching modes grants no new permission. A previous grant applies again when its mode is selected. Uncheck it and save to revoke it even while inactive. The main session must allow writes. Code review and scouting default to read-only.
+Codex, AGY and OpenCode follow the global file write policy in **Work style**. The main session must allow writes. Code review and scouting default to read-only.
 
 #### Using OpenCode
 
@@ -176,12 +176,12 @@ The DSH owner can inspect connections in **Agents & accounts → OpenCode → Vi
 
 One-time text sends no project files, tools or conversation history. Use a native task for Google AI Ultra. A Google API key with the same model name cannot replace a subscription.
 
-**To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Both write switches start off. In **Work style**, choose the global policy, check the matching permission in the OpenCode row and save.
+**To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Choose the global policy in **Work style** and save.
 
-| Goal | Policy and OpenCode switch | Result |
+| Goal | Global write policy | Result |
 | --- | --- | --- |
-| Review changes first | **Isolated branch (Worktree)** + **Allow native edits and local checks in managed worktrees** | Review the diff, continue in the same worktree or use **Smart merge** for review and independent checks. |
-| Update the current checkout | **Direct workspace write** + **Allow validated edits to the current checkout** | The host publishes validated edits from a temporary copy as unstaged changes. Each turn needs a new task. |
+| Review changes first | **Isolated branch (Worktree)** | Review the diff, continue in the same worktree or use **Smart merge** for review and independent checks. |
+| Update the current checkout | **Direct workspace write** | The host publishes validated edits from a temporary copy as unstaged changes. Each turn needs a new task. |
 
 Project content may reach the selected provider. Read-only requests stay read-only. See the [OpenCode guide (中文)](docs/opencode.zh.md) for sandbox requirements and recovery.
 

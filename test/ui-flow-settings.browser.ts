@@ -1179,23 +1179,18 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
     check(radio, 'Write policy control available');
     radio.click();
     const access = get('[data-write-agent=opencode]', page);
-    await until(() => access.querySelector('[data-write-grant]'), 'Matching grant in Work style');
-    const checkbox = (label:string) => get<HTMLInputElement>('input[aria-label="' + label + '"]', access);
-    const grant = checkbox(t(mobile ? 'ocDirectGrant' : 'ocTreeGrant'));
-    await until(() => !grant.disabled, 'matching OpenCode write switch enabled');
-    grant.click();
-    const hint = t(mobile ? 'ocDirectTurn' : 'ocTreeTurn');
-    await until(() => renderedText(access).includes(hint), 'write eligibility without image support');
+    await until(() => radio.getAttribute('aria-checked') === 'true', 'Global write policy selected');
+    check(!access.querySelector('input'), 'OpenCode follows the global write policy');
     auto().click();
     await until(() => auto().checked, 'shared automatic routing setting');
     await save();
-    check(saved().localAgents?.agents.opencode?.[mobile ? 'directWrite' : 'nativeWrite'], 'Write opt-in persisted');
+    equal(saved().localAgents?.writePolicy, mobile ? 'workspace-write' : 'worktree', 'Global write policy persisted');
     if (mobile) {
       equal(innerWidth,360,'Mobile access viewport');
       get('.dtr-local-write-grid', page).scrollIntoView({block:'start',behavior:'instant'});
-      if (grant.getBoundingClientRect().bottom > get('.dtr-footer',page).getBoundingClientRect().top)
+      if (access.getBoundingClientRect().bottom > get('.dtr-footer',page).getBoundingClientRect().top)
         access.scrollIntoView({block:'center',behavior:'instant'});
-      check(visible(grant) && grant.checked && page.scrollWidth <= page.clientWidth + 1,'Visible mobile write controls without overflow');
+      check(visible(access) && page.scrollWidth <= page.clientWidth + 1,'Visible mobile write status without overflow');
       return;
     }
     const positionPicker = async () => {
@@ -1213,7 +1208,7 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
     model().click();
     await until(() => editOption(), 'synthetic OpenCode edit option');
     editOption()!.click();
-    await until(() => renderedText(primary()).includes(hint) && renderedText(primary()).includes(t('routeKeylessDefault')),
+    await until(() => renderedText(primary()).includes(t('ocTreeTurn')) && renderedText(primary()).includes(t('routeKeylessDefault')),
       'keyless worktree selection with separate account control');
     await positionPicker();
     model().click();
@@ -1258,24 +1253,21 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
   }
   const policy = (key: Parameters<Translate>[0]) => Array.from(page.querySelectorAll<HTMLButtonElement>('.dtr-local-write-grid [role=radio]'))
     .find(node => get('.dtr-mode-title',node).textContent === t(key))!;
-  const grant = () => get<HTMLInputElement>('[data-write-agent=opencode] [data-write-grant=nativeWrite]',page);
-  policy('localAgentsWritePolicyWorktree').click();
-  await until(() => page.querySelector('[data-write-grant=nativeWrite]'), 'Matching worktree authorization');
-  check(!grant().checked && !page.querySelector('[data-write-grant=directWrite]'), 'Policy change never grants permission');
-  grant().click();
-  await until(() => grant().checked && renderedText(get('.dtr-status',page)).includes(t('octopusBasics')), 'Work style draft');
-  await save();
-  check(saved().localAgents?.agents.opencode?.nativeWrite, 'Worktree authorization persisted');
-  policy('localAgentsWritePolicyDirect').click();
-  await until(() => page.querySelector('[data-write-grant=directWrite]'), 'Direct policy selected');
-  check(!get<HTMLInputElement>('[data-write-grant=directWrite]',page).checked && grant().checked && !grant().disabled,
-    'Existing inactive permission is revocable');
-  grant().click();
-  await until(() => !grant().checked, 'Stored grant revoked in the draft');
-  policy('localAgentsWritePolicyReadOnly').click();
-  await until(() => policy('localAgentsWritePolicyReadOnly').getAttribute('aria-checked') === 'true', 'Read-only restored');
-  await save();
-  check(!saved().localAgents?.agents.opencode?.nativeWrite && !saved().localAgents?.agents.opencode?.directWrite, 'Revocation persisted');
+  for (const [label, mode] of [
+    ['localAgentsWritePolicyWorktree','worktree'],
+    ['localAgentsWritePolicyDirect','workspace-write'],
+    ['localAgentsWritePolicyReadOnly','read-only'],
+  ] as const) {
+    policy(label).click();
+    await until(() => policy(label).getAttribute('aria-checked') === 'true', 'Global policy ' + mode);
+    const row = get('[data-write-agent=opencode]',page);
+    check(!row.querySelector('input'), 'No separate OpenCode write controls');
+    equal(renderedText(get('[role=status]',row)), renderedText(get('[data-write-agent=codex] [role=status]',page)),
+      'OpenCode and Codex show the same write policy');
+    await save();
+    equal(saved().localAgents?.writePolicy, mode, 'Global policy saved');
+    check(!/nativeWrite|directWrite/.test(JSON.stringify(saved().localAgents?.agents.opencode)), 'No agent-specific flags');
+  }
   for (const id of ['codex','agy']) {
     const input = auto(id);
     input.focus();
@@ -1316,11 +1308,12 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
   for (const id of ['codex','agy']) {
     check(!auto(id).checked && saved().localAgents?.agents[id]?.autoParticipate === false, id + ' opt-out survives remount');
   }
+  const writesBeforeRefresh = fixture.writes.length;
   state.revoked = true;
   await refresh();
   await until(() => renderedText(primary()).includes(t('routeStaleBinding')), 'Revoked binding stays visible');
   check(!renderedText(primary()).includes(ocId), 'No opaque account ID in stale binding');
-  equal(fixture.writes.length, 4, 'Refresh never replaces a binding');
+  equal(fixture.writes.length, writesBeforeRefresh, 'Refresh never replaces a binding');
 }
 
 // Exact owner endpoint only. These cases never call a provider or mount an

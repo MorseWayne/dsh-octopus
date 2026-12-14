@@ -7,7 +7,7 @@ Octopus coordinates Codex CLI, the embedded Antigravity (AGY) engine and optiona
 ## Where to start
 
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE reasoning and tool calls, inspect line-by-line Git worktree diffs, send inline annotations back to the same session losslessly, and safely merge or discard.
-- **Work style** controls delegation, reasoning effort, file writes and worktree automation. Codex and AGY follow the global write policy. Grant OpenCode access under the matching policy. Switching policies grants no new permission. Uncheck an existing grant and save to revoke it even while inactive.
+- **Work style** controls delegation, reasoning effort, file writes and worktree automation. Codex, AGY and OpenCode follow the same global write policy.
 - **Agents & accounts** lets you enable agents, inspect models, manage accounts, edit advanced settings and choose shared tools. If status is unknown, refresh detection or run `/octo doctor` before changing your login.
 - **Scenario routing → Agents in automatic routing** includes Codex and AGY by default. Uncheck an agent to exclude it from automatic selection, automatic fallback and recommended fills. You can still name it, pick it manually or use it in a primary or fallback rule. Save before previewing dispatch.
 
@@ -17,9 +17,9 @@ Workbench accepts inline images on compatible new turns, follow-ups and queue su
 
 1. With the official 2.5.1 Linux x64 executable and sandbox dependencies on the DSH host, enable OpenCode in **Agents & accounts** and save. Octopus discovers eligible signed-in and free keyless models on demand, including after restart.
 2. In **Scenario routing**, search by full `provider/model` ID and choose a primary or fallback. Signed-in and keyless models need no account selection. For automatic selection, check **OpenCode** under **Agents in automatic routing**, save and run `/octo preview code-review`. This switch covers both sources, including any already enabled settings. Signed-in tasks can use subscriptions or incur charges.
-3. For edits, ask the lead to list models with `openCode.nativeChat` via `local_agent_status`. Only verified free keyless Chat Completions models with tools qualify. Responses models do not. Use a local session with write permission for the source repository. Both OpenCode write switches default to off.
+3. For edits, ask the lead to list models with `openCode.nativeChat` via `local_agent_status`. Only verified free keyless Chat Completions models with tools qualify. Responses models do not. Use a local session with write permission for the source repository.
 
-Under **Work style**, choose **Isolated branch (Worktree)**, allow edits in the OpenCode row and save. Review the diff, continue in the same worktree or use Smart merge. For a one-off edit to the current checkout, choose **Direct workspace write** and separately allow validated edits. The host publishes unstaged changes from a temporary copy. Direct tasks cannot resume. Project content may reach the selected model. See the [OpenCode guide (中文)](opencode.zh.md).
+Under **Work style**, choose **Isolated branch (Worktree)** and save. Review the diff, continue in the same worktree or use Smart merge. For a one-off edit to the current checkout, choose **Direct workspace write** and save. The host publishes unstaged changes from a temporary copy. Direct tasks cannot resume. Project content may reach the selected model. See the [OpenCode guide (中文)](opencode.zh.md).
 
 ## Core Capabilities
 
@@ -43,7 +43,7 @@ Validation uses the existing offline Linux Bubblewrap runner. Standard checks ca
 
 ### 3. Which account will a task use?
 
-Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Codex or AGY and **View providers** for OpenCode. Save agent switches, routing and write permissions together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
+Open **Dispatch Center → Agents & accounts**. Use **Manage accounts** for Codex or AGY and **View providers** for OpenCode. Save agent switches, routing and the write policy together. AGY engine settings are saved separately. **Account actions take effect immediately.** Discarding the draft cannot undo them.
 
 - **Codex** keeps your CLI login. For a separate ChatGPT account, enter the device code on OpenAI’s sign-in page. Enabled accounts can take new tasks automatically. Wait until an account is idle before changing it. Removal deletes its local credentials and Codex sessions.
 - **AGY** keeps existing accounts and tracks 5-hour and 7-day quotas by model group. If a program is missing, check the DSH host. Advanced settings show the command path for each agent. The AGY shortcut opens the existing `agyBin` setting.
@@ -58,5 +58,5 @@ To change a task’s binding, start a new task or hand off. Disabling or removin
 
 ## Compatibility & Safe Defaults
 - Target host: DSH **`0.3.0-rc.1`** on Node.js `>=24`.
-- Local tasks default to read-only. Global write policy, executor settings and the owning session’s permissions all apply. Enabling OpenCode alone leaves automatic routing and both write switches off.
+- The global write policy defaults to read-only. Edits require a supported model and a writable owning session. Automatic routing for OpenCode remains optional.
 - The configuration row is `octopus`. New runs are stored under `~/.dsh/storages/octopus/`, and AGY accounts use `~/.dsh/agy-acp/`.

@@ -439,20 +439,16 @@ test('OpenCode route picker shows model support separately from policy, identity
       t:makeT('en'), draft, status:view, editor:{}, disabled:false, grants:[],
     })).replaceAll('&amp;', '&');
   };
-  assert.ok(render(local).includes(en.ocTreeOff));
+  assert.ok(render(local).includes(en.ocTreeTurn));
   const picker=ui.controls.find(c=>c.props.options && c.props['aria-label']==='Development & refactoring · Primary')!.props as unknown as OctopusSelectProps;
   assert.ok(picker.options.find(o=>o.label.includes(native.id))?.detail?.includes(en.ocWriteCapable));
   assert.ok(picker.options.find(o=>o.label.includes(readonly.id))?.detail?.includes(en.localAgentsReadOnlyTag));
-  cfg.agents.opencode!.nativeWrite=true;
-  assert.ok(render(local).includes(en.ocTreeTurn));
   assert.ok(render({...local,accountId:personal}).includes(en.ocNamedReadOnly));
   assert.ok(render({...local,model:readonly.id}).includes(en.ocWriteModelMissing));
   assert.ok(render(local,'code-review').includes(en.ocReadOnlyTurn));
   cfg.worktreeSyncUncommitted=true;
   assert.ok(render(local).includes(en.ocTreeSetup));
   cfg.writePolicy='workspace-write';
-  assert.ok(render(local).includes(en.ocDirectOff));
-  cfg.agents.opencode!.directWrite=true;
   assert.ok(render(local).includes(en.ocDirectTurn));
   assert.ok(render(local,'scout').includes(en.ocReadOnlyTurn));
 });

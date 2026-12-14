@@ -21,7 +21,7 @@ import {
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentsConfig,
   localAgentEnabled,
-  openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked,
+  openCodeAnonymous,
   localDiscoveryKey,
   normalizeWorktreeRelativePath, type LocalAgentEntryConfig, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
@@ -34,7 +34,6 @@ import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts'
 import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
 import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { ManagedAccounts } from './ManagedAccounts.tsx';
-import { openCodeWriteHint } from './route-models.ts';
 import { Icon } from './Icon.tsx';
 import { HostCapabilitiesSection, sharedToolsSummary } from './HostCapabilitiesSection.tsx';
 import { LocalAgentRunsCard } from './LocalAgentActivitySection.tsx';
@@ -482,7 +481,7 @@ export function LocalAgentsPanel({
   const updateAgent = (id: LocalAgentId, entry: LocalAgentsConfig['agents'][string]) => {
     const agents = { ...localCfg.agents, [id]: entry };
     // Restore inheritance for adapters supplied only by discovery.
-    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined && entry.autoParticipate === undefined && entry.nativeWrite === undefined && entry.directWrite === undefined &&
+    if (!savedLocalCfg.agents[id] && !entry.command && entry.fastMode === undefined && entry.autoParticipate === undefined &&
         entry.enabled === localAgentEnabled(savedLocalCfg, id, statusById.get(id)?.manifest)) delete agents[id];
     update({ agents });
   };
@@ -490,12 +489,7 @@ export function LocalAgentsPanel({
   const toggleAgent = (id: LocalAgentId) => {
     const entry = entryFor(id);
     const next = { ...entry, enabled: !entry.enabled };
-    // Also discard dormant grants from older disabled configurations on re-enable.
-    if (id === 'opencode') {
-      delete next.autoParticipate;
-      delete next.nativeWrite;
-      delete next.directWrite;
-    }
+    if (id === 'opencode') delete next.autoParticipate;
     updateAgent(id, next);
   };
 
@@ -532,28 +526,16 @@ export function LocalAgentsPanel({
   }
 
   function writePermissions() {
-    const grants = [
-      { key: 'nativeWrite', policy: 'worktree', label: 'ocTreeGrant' },
-      { key: 'directWrite', policy: 'workspace-write', label: 'ocDirectGrant' },
-    ] as const;
-    const grantsChanged = grants.some(({key}) => !!localCfg.agents.opencode?.[key] !== !!savedLocalCfg.agents.opencode?.[key]);
-    const setupChanged = writePolicy === 'worktree' && openCodeWorktreeSetupBlocked(localCfg) !== openCodeWorktreeSetupBlocked(savedLocalCfg);
+    const mode = executionLabel(writePolicy, t);
     return <div className="dtr-write-permissions" role="group" aria-label={t('writeAgents')}>
       {LOCAL_AGENT_IDS.map(id => {
         const entry = entryFor(id);
         const summary = summariesById.get(id)!;
         const status = summary.freshness === 'live' && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange
           ? statusById.get(id) : undefined;
-        const pending = writePolicy !== savedLocalCfg.writePolicy || summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange ||
-          (id === 'opencode' && (grantsChanged || (entry.nativeWrite && setupChanged)));
-        const mode = executionLabel(writePolicy, t);
+        const pending = writePolicy !== savedLocalCfg.writePolicy || summary.hasDraftEnableChange || summary.commandPath.hasDraftPathChange;
         const readiness = !status ? t('localAgentsUnconfirmed') : t(STATE_PILLS[summary.state].key);
-        const granted = id === 'opencode' && entry.enabled && openCodeWriteAllowed(localCfg, writePolicy);
-        const conditions = granted && openCodeWriteHint(localCfg, writePolicy, t, status);
-        const hint = !entry.enabled ? t('localAgentsStatusDisabled')
-          : id !== 'opencode' ? t('writeFollows', {mode})
-          : writePolicy === 'read-only' ? t('ocReadPolicy')
-          : t(granted ? 'writeGranted' : 'writeNotGranted', {mode});
+        const hint = entry.enabled ? t('writeFollows', {mode}) : t('localAgentsStatusDisabled');
         return <div key={id} className="dtr-write-row" data-write-agent={id}>
           <strong>{deriveAgentTabTitle(id, status, t)}</strong>
           <div className="dtr-write-options">
@@ -561,27 +543,6 @@ export function LocalAgentsPanel({
               {!entry.enabled && !pending ? hint : t(pending ? 'writeAfterSave' : 'writeCurrent', {hint})}
             </span>
             {entry.enabled && <span className="dtr-muted">{t('writeReadiness', {readiness})}</span>}
-            {id === 'opencode' && <>
-              {grants.map(({key, policy, label}) => {
-                const matches = entry.enabled && writePolicy === policy;
-                const checked = entry[key] === true;
-                // Dormant grants stay revocable, including those saved before the agent was disabled.
-                if (!matches && !checked && !savedLocalCfg.agents.opencode?.[key]) return null;
-                return <label key={key} className="dtr-check">
-                  <input type="checkbox" data-write-grant={key} aria-label={t(label)}
-                    checked={checked} disabled={disabled || (!matches && !checked)}
-                    onChange={event => {
-                      if (matches || !event.currentTarget.checked)
-                        updateAgent(id, {...entry, [key]:event.currentTarget.checked});
-                    }}/>
-                  <span>{t(label)}{!matches && checked && <span className="dtr-muted"> · {t('writeInactive')}</span>}</span>
-                </label>;
-              })}
-              {entry.enabled && writePolicy !== 'read-only' && <span className="dtr-muted">
-                {conditions && conditions !== readiness && <>{conditions} </>}
-                {t('ocWriteScope')} {writePolicy === 'workspace-write' && t('ocDirectHelp')}
-              </span>}
-            </>}
           </div>
         </div>;
       })}

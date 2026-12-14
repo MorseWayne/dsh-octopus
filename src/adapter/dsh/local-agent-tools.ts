@@ -53,7 +53,7 @@ import {
   routeSummary,
   formatLocalAgentLabel,
   effectiveHostCapabilitiesConfig, hostMcpBridgeKind,
-  effectiveLocalAgentsConfig, directOpenCodeWriteEnabled, openCodeWriteAllowed,
+  effectiveLocalAgentsConfig, openCodeWriteAllowed,
   findModelInAgent,
   isLocalAgentId,
   isLocalAgentWritePolicy,
@@ -673,11 +673,11 @@ export class LocalAgentTools {
   }
 
   private checkDirectOpenCodeParent(owner: Agent | undefined, config: LocalAgentsConfig, cwd: string) {
-    if (!directOpenCodeWriteEnabled(config) || !this.stateDir || !owner ||
+    if (config.writePolicy !== 'workspace-write' || !this.stateDir || !owner ||
         !(owner.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: owner.session }) ||
         isProtectedExternalReadPath(cwd, this.stateDir) || isWithinRoots([this.stateDir], cwd) ||
         isWithinRoots([cwd], this.stateDir))
-      throw new PreparationRefused('OpenCode direct writes require the saved opt-in, a local owning session with a write policy, and separate managed storage.');
+      throw new PreparationRefused('OpenCode direct writes require the direct workspace write policy, a local owning session with a write policy, and separate managed storage.');
     this.checkParent(owner, 'workspace-write', cwd);
     // Report a known publication refusal during preview, before reserving a
     // run or sending the prompt. Full directory stamps are still checked at use.

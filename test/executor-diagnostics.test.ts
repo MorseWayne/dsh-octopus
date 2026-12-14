@@ -776,7 +776,7 @@ test('the delegate card recognizes the DSH error envelope and renders the host d
   }
 });
 
-test('OpenCode exposes independent opt-ins, preserves nativeChat without vision and clears dormant permissions', async () => {
+test('All agents show the global write policy and OpenCode retains per-model editing support', async () => {
   const ui = await loadNativeUiModule('src/ui/LocalAgentsPanel.tsx');
   const card = await loadNativeUiModule('src/ui/LocalAgentToolViews.tsx');
   const saved = createDefaultLocalAgentsConfig();
@@ -801,13 +801,7 @@ test('OpenCode exposes independent opt-ins, preserves nativeChat without vision 
       statusSnapshot:{agents:[status], checkedAt:Date.now(), fresh:true, busy:false},
       onChange:(next:typeof saved) => { draft=next; },
     }));
-  const control = (label:string) => ui.controls.find(c=>c.props['aria-label']===label)?.props;
   const enable = () => (ui.controls.find(c=>c.props.role==='switch')!.props.onClick as ()=>void)();
-  const check = (label:string, checked=true) => {
-    const input=control(label)!;
-    assert.equal(input.disabled,false);
-    (input.onChange as (event:unknown)=>void)({currentTarget:{checked}});
-  };
   for (const id of ['codex','agy','opencode']) {
     const accounts = render('agents', id);
     assert.ok(accounts.includes('data-account-toggle="'+id+'"'));
@@ -824,31 +818,17 @@ test('OpenCode exposes independent opt-ins, preserves nativeChat without vision 
   }
   const first = render();
   assert.equal(first.match(/data-write-agent=/g)?.length,3);
-  assert.equal(first.match(/跟随全局策略/g)?.length,2);
+  assert.equal(first.match(/跟随全局策略（隔离分支）/g)?.length,3);
   assert.equal(first.match(/派单状态：/g)?.length,3);
-  assert.equal(first.match(/data-write-grant=/g)?.length,1);
-  assert.match(first,/隔离分支 · 尚未授权/);
-  assert.equal(control(t('ocDirectGrant')),undefined);
-  check(t('ocTreeGrant'));
-  assert.match(render(),/保存后生效 · 隔离分支 · 已授权.*隔离工作树写入需要主会话有写权限/);
+  assert.doesNotMatch(first, /data-write-grant|尚未授权/);
   draft.writePolicy='workspace-write';
-  assert.match(render(),/直接写入 · 尚未授权/);
-  assert.equal(control(t('ocDirectGrant'))!.checked,false);
-  assert.equal(control(t('ocTreeGrant'))!.checked,true);
-  check(t('ocDirectGrant'));
-  assert.match(render(),/直接写入需要主会话有写权限.*不能续聊/);
+  assert.equal(render().match(/保存后生效 · 跟随全局策略（直接写入）/g)?.length,3);
+  draft.writePolicy='read-only';
+  assert.equal(render().match(/跟随全局策略（只读）/g)?.length,3);
+  draft.agents.opencode!.autoParticipate = true;
   render('agents');
   enable();
   assert.deepEqual({...draft.agents.opencode},{enabled:false,command:'/fixture/opencode'});
-  // Old inactive grants are revocable even with a disabled agent and a read-only global policy.
-  draft.agents.opencode = {...draft.agents.opencode!,nativeWrite:true,directWrite:true,autoParticipate:true};
-  draft.writePolicy = 'read-only';
-  for (const key of ['ocTreeGrant','ocDirectGrant'] as const) {
-    assert.match(render(), /取消勾选可撤销授权/);
-    check(t(key),false);
-  }
-  assert.doesNotMatch(render(),/data-write-grant/);
-  draft.agents.opencode = {...draft.agents.opencode!,nativeWrite:true,directWrite:true};
   render('agents');
   enable();
   assert.deepEqual({...draft.agents.opencode},{enabled:true,command:'/fixture/opencode'});
