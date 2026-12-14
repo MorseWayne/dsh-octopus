@@ -105,7 +105,7 @@ test('registered tools execute a commandless adapter and retain route and accoun
   const { registry, calls } = fixture();
   const initial = new AgentAdapterRegistry(registry.ids().filter(id => id !== multi.id).map(id => registry.get(id)));
   const cfg = createDefaultRoutingConfig();
-  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), priority: 'local-first',
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: initial });
   await router.start();
@@ -159,11 +159,11 @@ test('registered tools execute a commandless adapter and retain route and accoun
 });
 
 test('local empty overrides preserve auto-selection, account aliases and the original resume binding', async t => {
-  const h = await NativeHarness.create({},false,{mountRouter:false});
+  const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { registry, calls } = fixture();
   const cfg = createDefaultRoutingConfig();
-  cfg.localAgents = {...createDefaultLocalAgentsConfig(),priority:'local-first',
+  cfg.localAgents = {...createDefaultLocalAgentsConfig(),
     hostCapabilities:{...createDefaultHostCapabilitiesConfig(),enabled:false}};
   const router = new TeamRouter(h.ctx,{routing:createVolatile(cfg),stateDir:h.directory} as never,{adapterRegistry:registry});
   await router.start();
@@ -260,8 +260,8 @@ test('a complete status inventory does not make a text-only explicit adapter an 
   assert.equal(select({ scenarioRoutes: { deep: { primary: { channel: 'local', agent: status.id, model } } } }).agent, status.id);
 });
 
-for (const priority of ['local-first', 'dsh-first'] as const) test(`explicit adapter routing and bridge checks under ${priority}`, async t => {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
+test('explicit adapter routing and bridge checks', async t => {
+  const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { registry: fixtures } = fixture();
   const registry = new AgentAdapterRegistry(['codex', 'agy'].map(id => fixtures.get(id)));
@@ -270,7 +270,6 @@ for (const priority of ['local-first', 'dsh-first'] as const) test(`explicit ada
   const otherProbe = t.mock.method(third, 'probe');
   const config = createDefaultRoutingConfig();
   const local = config.localAgents = createDefaultLocalAgentsConfig();
-  local.priority = priority;
   const routing = createVolatile(config);
   const router = new TeamRouter(h.ctx, { routing, stateDir: h.directory } as never, { adapterRegistry: registry });
   await router.start();
@@ -342,7 +341,7 @@ for (const priority of ['local-first', 'dsh-first'] as const) test(`explicit ada
 });
 
 test('a read-only bridge declaration cannot attach the shared whitelist on a fresh or resumed turn', async t => {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const { registry, calls } = fixture();
   const legacy = registry.get(claude.id);
@@ -437,7 +436,7 @@ test('fresh delegation retries only an unpinned pre-prompt rejection and records
     return { response: 'done', threadId: 'thread', durationMs: 1 };
   };
   const cfg = createDefaultRoutingConfig();
-  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), priority: 'local-first',
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(),
     hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } };
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never, { adapterRegistry: registry });
   await router.start();
@@ -480,7 +479,7 @@ test('AGY dispatch and resume refuse hard requirements before creating a turn an
   await h.unloadRouter();
   const { registry, calls } = fixture();
   const cfg = createDefaultRoutingConfig();
-  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), priority:'local-first', writePolicy:'workspace-write',
+  cfg.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy:'workspace-write',
     hostCapabilities:{ ...createDefaultHostCapabilitiesConfig(), enabled:false } };
   const router = new TeamRouter(h.ctx, {routing:createVolatile(cfg),stateDir:h.directory} as never, {adapterRegistry:registry});
   await router.start();

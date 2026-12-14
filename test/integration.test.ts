@@ -18,7 +18,7 @@ const d={channel:'dsh',provider:'offline',model:'fast'};
 const args={category:'code-review',description:'review',prompt:'review the fixtures',run_in_background:false};
 const retired=['octopus_status','octopus_cancel','octopus_delegate','reviewed_subagent','smart_subagent','team_task_list','team_task_get','team_task_create','team_task_update','subagent','subagent_fork','subagent_codex','subagent_claude_code','list_agents','wait_agent','send_message','list_subagent_models'];
 async function setup(t,rule?,unavailable=[],fail=false,legacy=false){
- const h=await NativeHarness.create({},false,{mountRouter:false});
+ const h=await NativeHarness.create({}, { mountRouter: false });
  const cfg=createDefaultRoutingConfig();
  cfg.localAgents=createDefaultLocalAgentsConfig();
  cfg.localAgents.priority='dsh-first';
@@ -143,7 +143,7 @@ test('real PTC registry resolves local delegation directly without smart dispatc
 });
 test('DSH Team mode remains the host’s own choice; native tools coexist without Octopus delegation hooks', async t=>{
  const nativeTool=await import('@deepseek-ai/dsh-tool-subagent');
- const h=await NativeHarness.create({},false,{mountRouter:false});
+ const h=await NativeHarness.create({}, { mountRouter: false });
  const {SubagentRuntime}=await import('@deepseek-ai/dsh-subagent');
  const spawn=await import('@deepseek-ai/dsh-subagent-spawn-in-process');
  const {TeamService}=await import('@deepseek-ai/dsh-agent-team');

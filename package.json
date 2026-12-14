@@ -40,9 +40,11 @@
     "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-client.mjs",
     "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test": "node scripts/run-tests.mjs all",
     "test:fast": "node scripts/run-tests.mjs fast",
+    "test:focus": "node scripts/run-tests.mjs focus",
     "test:integration": "node scripts/run-tests.mjs integration",
+    "test:ui": "node scripts/test-ui-settings.mjs",
     "check": "npm run build && npm test"
   },
   "dependencies": {

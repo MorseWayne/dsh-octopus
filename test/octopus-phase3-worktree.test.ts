@@ -34,7 +34,6 @@ async function makeRepo(parent: string) {
 function config(dir: string, repo: string) {
   const routing = createDefaultRoutingConfig();
   routing.localAgents = createDefaultLocalAgentsConfig();
-  routing.localAgents.priority = 'local-first';
   routing.localAgents.agents.codex.enabled = false;
   const accounts = ['acct-a', 'acct-b'].map(id => {
     const homeDir = join(dir, id);
@@ -91,7 +90,7 @@ function assertPromptTiming(evidence: LocalAgentRunSnapshot['evidence'], recover
 }
 
 test('named accounts resume in their managed worktree with per-turn approval and change evidence', async t => {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  const h = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => h.close());
   const repo = await makeRepo(h.directory);
   const settings = config(h.directory, repo);

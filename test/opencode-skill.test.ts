@@ -32,7 +32,7 @@ const skill = { name, source: 'runtime', description: 'Style review', content: b
 const args = { category: 'code-review', agent: 'opencode', skillName: name, description: 'Review', prompt: 'Check wording.', run_in_background: false };
 
 async function fixture(t: TestContext, team = false, catalog = false) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   const { ctx } = host;
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });

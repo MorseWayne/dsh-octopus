@@ -303,12 +303,11 @@ test('runtime owner route → discovery → common selection → real adapter �
   const { command, mode, events, dir } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = createDefaultLocalAgentsConfig();
-  local.priority = 'local-first';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
   routing.localAgents = local;
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', {
@@ -400,10 +399,9 @@ test('login refuses a nested stateDir before spawning or creating any credential
   const { command, events } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
-  local.priority = 'local-first';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   const routes = new Map<string, Route>();
   h.ctx.provide('connection', { fetch: { register(route: Route) { routes.set(route.path, route); return () => routes.delete(route.path); } } });
@@ -431,10 +429,9 @@ test('image and priority eligibility come from the selected account and are rech
   await writeFile(image, Buffer.from('iVBORw0KGgo=', 'base64'));
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
-  local.priority = 'local-first';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   h.routerFiber = await h.ctx.plugin(plugin, { routing, stateDir: dir });
   const lead = await h.lead();

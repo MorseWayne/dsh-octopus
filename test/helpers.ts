@@ -46,10 +46,9 @@ export const route = (model: string, reasoningEffort?: string) => ({
   provider: 'offline', model, ...(reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) }),
 });
 
-/** Only the LLM transport is synthetic: all sessions, Agents, Teams and hooks are native. */
+/** Only the LLM transport is synthetic: sessions, Agents and hooks are native. */
 export class OfflineAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = [];
-  reviewerReply = '{"decision":"approve"}';
   /** Live capabilities: changing these does not replace the registered adapter. */
   readonly efforts = new Map<string, readonly string[]>();
   private readonly gates: Array<ReturnType<typeof this.makeGate>> = [];
@@ -117,7 +116,7 @@ export class OfflineAdapter extends LlmAdapter {
       return;
     }
     yield { type: 'block-start', index: 0, blockType: 'text' };
-    const message = options.purpose === 'octopus-review' ? this.reviewerReply : 'Offline completion.';
+    const message = 'Offline completion.';
     yield { type: 'text-delta', index: 0, text: message };
     yield { type: 'block-end', index: 0, block: { type: 'text', text: message } };
     yield { type: 'finish', reason: { kind: 'stop' } };
@@ -135,25 +134,16 @@ export class NativeHarness {
   routerFiber: Fiber | undefined;
   private serial = 0;
   private closed = false;
-  private readonly completing = new WeakSet<Agent>();
-
-  /** Let a selected real child settle naturally instead of parking test context. */
-  allowCompletion(agent: Agent) {
-    this.completing.add(agent);
-    agent.inbox.clear();
-  }
 
   readonly directory: string;
   readonly policy: HarnessConfig;
-  private readonly defaultEnabled: boolean;
-  private constructor(directory: string, policy: HarnessConfig, defaultEnabled: boolean) {
+  private constructor(directory: string, policy: HarnessConfig) {
     this.directory = directory;
     this.policy = policy;
-    this.defaultEnabled = defaultEnabled;
   }
 
-  static async create(policy: HarnessConfig = {}, defaultEnabled = true, { mountRouter = true } = {}) {
-    const harness = new NativeHarness(await mkdtemp(join(tmpdir(), 'dsh-octopus-native-')), policy, defaultEnabled);
+  static async create(policy: HarnessConfig = {}, { mountRouter = true } = {}) {
+    const harness = new NativeHarness(await mkdtemp(join(tmpdir(), 'dsh-octopus-native-')), policy);
     try { await harness.mount(mountRouter); return harness; }
     catch (error) { await harness.close(); throw error; }
   }

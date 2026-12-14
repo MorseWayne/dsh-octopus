@@ -230,11 +230,18 @@ DSH Octopus 内置 **13 个覆盖研发全流程的任务类别**（产品与研
 
 ```bash
 npm install
-npm run typecheck   # TypeScript 类型检查
-npm test            # 运行全部单元测试
-npm run build       # 构建服务端与 Web 客户端产物到 lib/
-npm run check       # 一键执行 typecheck + test + build
+npm run test:fast                    # 日常检查，覆盖路由、配置、权限和状态
+npm run test:focus -- routing        # 按文件名片段选专项，可传多个片段
+npm run test:focus -- opencode-dispatch-ui.test.ts  # 精确指定一个文件
+npm run test:integration             # 快速层以外的测试，包含宿主、Git 和模拟 CLI
+npm test                             # 全部 Node 测试
+npm run typecheck                    # 仅做类型检查
+npm run build                        # 构建服务端和 Web 客户端到 lib/
+npm run check                        # 构建并运行全部 Node 测试
+npm run test:ui                      # 本机 DSH Web 和 Chromium 浏览器验收
 ```
+
+专项按文件名匹配，多个匹配项取并集。用 `npm run test:focus -- routing --list` 预览范围。新文件默认进入集成层。快速层共用一个进程，适合无外部服务依赖、能还原模拟状态的用例。提交前运行 `npm run check` 即可覆盖两层。升级宿主或准备发布时，另做[离线 CLI、浏览器与打包验证](docs/ARCHITECTURE.md#宿主兼容性验证)。
 
 ### 架构与参考文档
 - [OpenCode 启用、选模、路由与写入](docs/opencode.zh.md)

@@ -230,11 +230,18 @@ FrontierCode informs repository implementation work in the development group. Te
 
 ```bash
 npm install
-npm run typecheck   # TypeScript typecheck
-npm test            # Run unit and integration test suite
-npm run build       # Build server and Web client bundles to lib/
-npm run check       # Run typecheck + test + build together
+npm run test:fast                    # Daily routing, settings, permission and state checks
+npm run test:focus -- routing        # Match one or more filename fragments
+npm run test:focus -- opencode-dispatch-ui.test.ts  # Exact file
+npm run test:integration             # Remaining tests, including host, Git and CLI fixtures
+npm test                             # All Node tests
+npm run typecheck                    # TypeScript typecheck
+npm run build                        # Build server and Web client into lib/
+npm run check                        # Build and run all Node tests
+npm run test:ui                      # Browser checks with local DSH Web and Chromium
 ```
+
+Use `npm run test:focus -- routing --list` to preview matching files. Multiple matches run once per file. New suites enter the integration tier by default. Fast suites share one process and must restore their mocks. Run `npm run check` before committing to cover both tiers. Host upgrades and releases also need [offline CLI, browser and packed-host checks](docs/ARCHITECTURE.md#宿主兼容性验证).
 
 ### Architecture &amp; documentation
 - [OpenCode setup, routing and write policies (中文)](docs/opencode.zh.md)

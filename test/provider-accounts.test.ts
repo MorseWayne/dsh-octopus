@@ -138,7 +138,7 @@ function services(h: Awaited<ReturnType<typeof NativeHarness.create>>, credentia
 }
 
 async function fixture(t: TestContext, credentials = true) {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  const h = await NativeHarness.create({}, { mountRouter: false });
   const installed = services(h, credentials);
   const { routes } = installed;
   const config = createDefaultRoutingConfig();
@@ -148,7 +148,6 @@ async function fixture(t: TestContext, credentials = true) {
   local.agents.opencode = { enabled: true, command };
   local.agents.codex = { enabled: false, command: command + '-missing' };
   local.agents.agy.enabled = false;
-  local.priority = 'local-first';
   local.writePolicy = 'read-only';
   const routing = createVolatile(config);
   const stateDir = join(h.directory, 'state');
@@ -351,13 +350,12 @@ test('custom Codex CLI stays available alongside managed inventory and cannot sw
 test('plugin reload retains Codex threads and does not restore retired OpenCode modes', async t => {
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   const { records } = services(h);
   const cwd = join(h.directory, 'project');
   await mkdir(cwd);
   local.writePolicy = 'read-only';
-  local.priority = 'local-first';
   local.agents.agy.enabled = false;
   const command = await writeCodex(h.directory, true);
   local.agents.codex = { enabled: true, command };

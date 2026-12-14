@@ -39,7 +39,7 @@ function git(cwd: string, ...params: string[]) {
 }
 
 async function fixture(t: TestContext, options: { noSandbox?: boolean; noApproval?: boolean } = {}) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); router?.localAgents.tracker.flushToDisk(); await host.close(); });
   const { ctx } = host;

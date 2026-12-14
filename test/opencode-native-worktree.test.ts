@@ -1,121 +1,18 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { open } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
-import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
-import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
-import { applySmartMerge, inspectRootMerge, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff, prepareSmartMerge,
+import { preflightLocalAgentWorktreeMerge, inspectRootMerge, getLocalAgentWorktreeDiff, getLocalAgentWorktreeFileDiff,
   removeIntegratedWorktree, scanWorktreeStorage, verifyRootMerge } from '../src/adapter/dsh/local-agent-worktree.ts';
 import { withDirectWorkspace } from '../src/adapter/dsh/opencode-direct-workspace.ts';
 import { nativeJournalPath, withNativeWorkspace } from '../src/adapter/dsh/opencode-native-worktree.ts';
 import { nativeCompletion } from '../src/adapter/engines/opencode/native-provider.ts';
-import { parseModelMetadata } from '../src/adapter/engines/opencode/catalog.ts';
-import { catalogRow } from './fixtures/opencode-catalog.ts';
 import { stageNativeState } from '../src/adapter/engines/opencode/native-state.ts';
-import { sandboxSession, type SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
-import { createDefaultLocalAgentsConfig, parseLocalAgentsConfig } from '../src/core/local-agents.ts';
-import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import { NativeHarness } from './helpers.ts';
-
-const model = 'opencode/big-pickle';
-const files = ['left.js', 'right.js'];
-const base = 'export const label = "before";\n';
-const after = 'export const label = "after";\n';
-const task = { category: 'deep', description: 'Edit two files', prompt: 'Edit both labels and check the result.',
-  run_in_background: false };
-
-async function git(cwd: string, ...args: string[]) {
-  const { stdout } = await promisify(execFile)('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd, encoding: 'utf8',
-    env: { PATH: '/usr/bin', HOME: '/nonexistent', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
-  });
-  return stdout.trim();
-}
-
-async function fixture(t: TestContext, realNative = false) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
-  let router: TeamRouter | undefined;
-  t.after(async () => { await router?.stop(); await host.close(); });
-  const project = join(host.directory, 'project'), stateDir = join(host.directory, 'state');
-  mkdirSync(project);
-  mkdirSync(stateDir, { mode: 0o700 });
-  for (const file of files) writeFileSync(join(project, file), base);
-  writeFileSync(join(project, '.env'), 'FIXTURE_ONLY_PRIVATE');
-  writeFileSync(join(project, 'opencode.json'), '{}');
-  const verify = `const fs=require('fs');for(const name of ['left.js','right.js']){if(!fs.readFileSync(name,'utf8').includes('after'))throw Error(name)};console.log('verified-both-edits')`;
-  writeFileSync(join(project, 'package.json'), JSON.stringify({ scripts: { test: `node -e "${verify}"` } }));
-  await git(project, 'init', '--template=', '-b', 'main');
-  await git(project, 'add', '.');
-  await git(project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'base');
-  const policy = { mode: 'workspace-write', workspaceRoot: project };
-  host.fibers.push(await host.ctx.plugin(ctx => ctx.provide('sandboxPolicy', { resolve: () => policy } as never)));
-  const routing = createDefaultRoutingConfig();
-  const config = routing.localAgents = createDefaultLocalAgentsConfig();
-  config.writePolicy = 'worktree';
-  config.agents.opencode = { enabled: true,
-    command: realNative ? (process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode')) : process.execPath };
-  const actual = realNative ? offlineRelay() : undefined;
-  const saved = createVolatile(routing);
-  const update = () => {
-    updateVolatile(saved, createVolatile(routing));
-    host.ctx.emit('loader/volatile-update', [['routing']]);
-  };
-  const seen: Array<{ path?: string; thread?: string; data?: string }> = [];
-  let hook: (input: SandboxSession) => Promise<void> = async () => {};
-  const peer = async (input: SandboxSession) => {
-    const output = { version: '2.5.1', models: [{ id: model, label: 'Big Pickle', efforts: [] }],
-      thread: 'native-fixture-thread', declared: { loadSession: true, resume: false, httpMcp: false, image: false, fork: false },
-      mcpReady: false, answer: input.prompt ? 'Checked the fixture.' : '',
-      resumedVia: input.thread ? 'load' as const : undefined };
-    if (!input.prompt) return actual ? sandboxSession(input) : { ...output, keylessCatalog: parseModelMetadata([{
-      ...catalogRow('big-pickle'), package: '@opencode/ai/providers/openai-compatible',
-      settings: { baseURL: 'https://opencode.ai/inference/openai/v1', apiKey: 'public' }, capabilities: { tools: true },
-    }], 'keyless') };
-    const path = input.nativeWorkspace;
-    seen.push({ path, thread: input.thread, data: input.dataDir });
-    assert.equal(input.identity, undefined);
-    assert.equal(input.mcp, undefined);
-    if (actual && path) return sandboxSession(input, actual.relay);
-    for (const hidden of ['.git', '.env', 'opencode.json']) if (path) assert.equal(existsSync(join(path, hidden)), false);
-    await input.onSession!(output.thread);
-    input.checkWorkspace!();
-    await hook(input);
-    if (path) writeFileSync(join(input.dataDir!, 'opencode.db'), input.thread ? 'candidate resume DB' : 'candidate initial DB');
-    return output;
-  };
-  router = new TeamRouter(host.ctx, { routing: saved, stateDir } as never);
-  const local = router.localAgents;
-  const adapter = createOpenCodeAdapter(stateDir, peer);
-  for (const id of ['agy', 'codex']) t.mock.method(local.adapterRegistry.get(id), 'probe',
-    async () => ({ id, enabled: false, available: false, models: [] }));
-  t.mock.method(local.adapterRegistry.get('opencode'), 'probe', adapter.probe);
-  t.mock.method(local.adapterRegistry.get('opencode'), 'executeTurn', adapter.executeTurn);
-  await router.start();
-  const owner = await host.lead();
-  owner.session.append('workspace-root/change', { cwd: project });
-  owner.session.append('turn/start', { turn: 1 });
-  let sequence = 0;
-  const dispatch = async (args: object, signal = host.signals.signal) => {
-    const result = (await host.ctx.tools.execute({
-      agent: owner, signal, toolStep: ToolStep.capture(host.ctx.tools, owner),
-      calls: [{ type: 'tool-call', name: 'local_agent_delegate', id: ToolCallId('native-' + ++sequence),
-        arguments: JSON.stringify({ ...task, ...args }) }],
-    })).results[0]!.result;
-    if (result.isError) throw new Error(result.error.message);
-    return result.value as { status: string; runId: string; threadId?: string; turn: number };
-  };
-  return { project, stateDir, policy, routing, config, update, local, seen, dispatch, owner, actual,
-    setHook(fn: typeof hook) { hook = fn; } };
-}
+import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
+import { parseLocalAgentsConfig } from '../src/core/local-agents.ts';
+import { after, base, files, fixture, git, model } from './fixtures/opencode-native-worktree.ts';
 
 test('OpenCode ignores legacy write flags and preserves global, parent and account boundaries', async t => {
   const f = await fixture(t);
@@ -186,8 +83,7 @@ test('ordinary native dispatch publishes actual multi-file changes, resumes and 
   f.config.writePolicy = 'read-only';
   f.update();
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: first.runId, prompt: 'Denied follow-up' }));
-  const prepared = await prepareSmartMerge(worktree);
-  await assert.rejects(applySmartMerge(worktree, prepared, checked.main, () => {}, undefined, checked.commit), /Smart Merge/);
+  await assert.rejects(preflightLocalAgentWorktreeMerge(first.runId, worktree), /Smart Merge/);
   const manual = await f.local.routeActions().merge!(first.runId);
   assert.equal(manual.ok, false);
   if (!manual.ok) assert.match(manual.error, /Smart Merge/);
@@ -251,113 +147,6 @@ test('native session state checkpoints only validated staged bytes and reopens t
   symlinkSync(join(storage, 'opencode.db'), join(copy.data, 'opencode.db-wal'));
   await assert.rejects(copy.commit(signal, () => {}), /Invalid native session database component/);
   assert.deepEqual(readFileSync(join(storage, 'opencode.db')), saved);
-});
-
-/** Injected only at test composition. No model or network destination override is available in saved routing. */
-function offlineRelay() {
-  const observed: string[] = [];
-  const proof = 'native-offline-command-passed';
-  const calls = [
-    ...files.map(file => ['edit', { path: '/workspace/' + file, oldString: base.trim(), newString: after.trim() }] as const),
-    ['shell', {
-      command: [
-        'test ! -e /workspace/.git', 'test ! -e /home/agent/.config/opencode/auth.json', 'test ! -e /workspace/.env',
-        ...files.map(file => `grep -Fx '${after.trim()}' ${file}`),
-        "printf '%s%s\\n' native-offline-command- passed",
-      ].join(' && '), workdir: '/workspace', timeout: 5000,
-    }] as const,
-  ];
-  return { observed, proof, async relay(directory: string, modelId: string, signal: AbortSignal, check: () => void) {
-    const fd = await open(directory);
-    const server = createServer({ requestTimeout: 5000 }, async (req, res) => {
-      try {
-        signal.throwIfAborted();
-        check();
-        assert.equal(req.url, '/zen/v1/chat/completions');
-        assert.equal(req.method, 'POST');
-        let raw = '';
-        for await (const part of req) {
-          raw += part;
-          assert.ok(raw.length <= 1024 * 1024);
-        }
-        const body = JSON.parse(nativeCompletion(Buffer.from(raw), modelId).toString());
-        const names = (body.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
-        const results = body.messages.filter((message: { role: string }) => message.role === 'tool');
-        let delta: Record<string, unknown> = { role: 'assistant', content: 'Offline acceptance' };
-        let finish = 'stop';
-        if (names.includes('edit') && names.includes('shell')) {
-          const index = results.length;
-          assert.deepEqual(results.map((row: { tool_call_id: string }) => row.tool_call_id),
-            Array.from({ length: index }, (_, i) => 'call_native_' + i));
-          if (index < calls.length) {
-            assert.equal(index, observed.length);
-            const [name, args] = calls[index]!;
-            observed.push(name);
-            finish = 'tool_calls';
-            delta = { role: 'assistant', tool_calls: [{
-              id: 'call_native_' + index, type: 'function', function: { name, arguments: JSON.stringify(args) },
-            }] };
-          } else {
-            assert.equal(index, calls.length);
-            assert.ok(JSON.stringify(results.at(-1)?.content).includes(proof), 'Native shell proof absent');
-            delta.content = proof;
-          }
-        }
-        const metadata = { id: 'chatcmpl-native-offline', model: body.model, created: 1_700_000_000 };
-        if (body.stream) {
-          const callList = delta.tool_calls as object[] | undefined;
-          if (callList) delta.tool_calls = callList.map((call, index) => ({ ...call, index }));
-          const base = { ...metadata, object: 'chat.completion.chunk' };
-          res.writeHead(200, { 'content-type': 'text/event-stream' });
-          res.end([
-            { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
-            { ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] },
-          ].map(row => `data: ${JSON.stringify(row)}\n\n`).join('') + 'data: [DONE]\n\n');
-        } else {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ...metadata, object: 'chat.completion',
-            choices: [{ index: 0, message: delta, finish_reason: finish }] }));
-        }
-      } catch (error) {
-        observed.push(String(error).slice(0, 200));
-        res.writeHead(400).end();
-      }
-    });
-    try {
-      await new Promise<void>((yes, no) => {
-        server.once('error', no);
-        server.listen('/proc/self/fd/' + fd.fd + '/provider.sock', yes);
-      });
-    } catch (error) { await fd.close(); throw error; }
-    return async () => {
-      try {
-        await new Promise<void>(yes => { server.close(() => yes()); server.closeAllConnections(); });
-      } finally { await fd.close(); }
-    };
-  } };
-}
-
-test('real 2.5.1 native production sandbox with an offline model fixture', {
-  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 90_000,
-}, async t => {
-  const f = await fixture(t, true);
-  let result;
-  try { result = await f.dispatch({ agent: 'opencode', model: 'opencode/flint-40b-free' }); }
-  catch (error) { throw new Error('Offline production sandbox failed: ' + f.actual!.observed.join(', '), { cause: error }); }
-  assert.equal(result.status, 'completed');
-  assert.deepEqual(f.actual!.observed, ['edit', 'edit', 'shell']);
-  const run = f.local.tracker.get(result.runId)!;
-  assert.equal(f.local.tracker.turnResult(result.runId, 1)?.response, f.actual!.proof);
-  assert.deepEqual(run.evidence?.changedFiles, files);
-  const review = await inspectRootMerge(run.worktree!);
-  assert.deepEqual(review.changedPaths, files);
-  const plan = await verifyRootMerge([{ worktree: run.worktree!, snapshot: review.snapshot }], t.signal);
-  assert.deepEqual(plan.checks.map(check => [check.script, check.status]), [['test', 'passed']], JSON.stringify(plan.checks));
-  assert.match(plan.checks[0]!.output, /\nverified-both-edits$/);
-  for (const file of files) {
-    assert.equal(readFileSync(join(run.worktree!.path, file), 'utf8'), after);
-    assert.equal(readFileSync(join(f.project, file), 'utf8'), base);
-  }
 });
 
 test('direct write follows global policy, honors strict read-only and publishes only verified changes', async t => {
@@ -503,24 +292,6 @@ test('direct publication rolls back earlier files when a concurrent edit wins ha
   assert.equal(readFileSync(left, 'utf8'), base);
   assert.equal(readFileSync(right, 'utf8'), 'user edit during publication');
   assert.equal(existsSync(join(f.project, '.octopus-direct-publish')), false);
-});
-
-test('real 2.5.1 direct production sandbox with an offline model fixture', {
-  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 90_000,
-}, async t => {
-  const f = await fixture(t, true);
-  f.config.writePolicy = 'workspace-write';
-  f.update();
-  const index = readFileSync(join(f.project, '.git/index'));
-  let result;
-  try { result = await f.dispatch({ agent: 'opencode' }); }
-  catch (error) { throw new Error('Offline production sandbox failed: ' + f.actual!.observed.join(', '), { cause: error }); }
-  assert.equal(result.status, 'completed');
-  assert.deepEqual(f.actual!.observed, ['edit', 'edit', 'shell']);
-  assert.deepEqual(f.local.tracker.get(result.runId)?.evidence?.changedFiles, files);
-  assert.equal(f.local.tracker.turnResult(result.runId, 1)?.response, f.actual!.proof);
-  assert.deepEqual(readFileSync(join(f.project, '.git/index')), index);
-  for (const file of files) assert.equal(readFileSync(join(f.project, file), 'utf8'), after);
 });
 
 test('direct write refuses ignored outputs, untracked collisions, linked files and an interrupted publication', async t => {
@@ -782,7 +553,7 @@ test('native writeback with a failed DB rename retains first-turn recovery and f
   const blocked = /interrupted publication/;
   await assert.rejects(f.dispatch({ agent: 'opencode', resume_run_id: run.runId }), blocked);
   await assert.rejects(inspectRootMerge(worktree), blocked);
-  await assert.rejects(prepareSmartMerge(worktree), blocked);
+  await assert.rejects(verifyRootMerge([{ worktree, snapshot: 'interrupted' }], t.signal), blocked);
   await assert.rejects(getLocalAgentWorktreeDiff(run.runId, worktree), blocked);
   await assert.rejects(getLocalAgentWorktreeFileDiff(run.runId, worktree, files[0]!), blocked);
   await assert.rejects(removeIntegratedWorktree(worktree, dirname(worktree.path)), blocked);

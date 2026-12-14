@@ -59,7 +59,7 @@ async function fixture(t: TestContext, options: {
   version?: string; entry?: string; names?: Name[]; include?: boolean; scoped?: boolean;
   root?: boolean; source?: boolean; config?: object; open?: boolean; provide?: boolean; plain?: boolean;
 } = {}) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const { ctx, directory: cwd } = host;
   const agent = await host.lead();

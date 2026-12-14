@@ -42,7 +42,7 @@ const privatePattern = /CANARY-|PRIVATE-|\.env|\/hidden-root/;
 type Row = Record<string, any>;
 
 async function fixture(t: TestContext, catalog = false) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   const { ctx, directory } = host;
   let router: InstanceType<typeof TeamRouter> | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });

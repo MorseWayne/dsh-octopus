@@ -15,7 +15,10 @@ function files(dir: string): string[] {
     return statSync(path).isDirectory() ? files(path) : /\.(?:tsx?|mjs)$/.test(name) ? [path] : [];
   });
 }
+const importsByFile = new Map<string, string[]>();
 function imports(path: string): string[] {
+  const cached = importsByFile.get(path);
+  if (cached) return cached;
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
   const result: string[] = [];
   function visit(node: ts.Node) {
@@ -26,6 +29,7 @@ function imports(path: string): string[] {
     ts.forEachChild(node, visit);
   }
   visit(source);
+  importsByFile.set(path, result);
   return result;
 }
 const layer = (path: string) => relative(src, path).split(/[\\/]/)[0]!;

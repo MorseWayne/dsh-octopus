@@ -81,7 +81,7 @@ const args = { category: 'scout', description: 'Read colors', prompt: 'Read the 
   agent: 'opencode', model, image_paths: [file], run_in_background: false };
 
 async function fixture(t: TestContext, installApproval = true) {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   const { ctx, directory } = host;
   let router: InstanceType<typeof TeamRouter> | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });

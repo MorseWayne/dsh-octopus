@@ -29,11 +29,10 @@ const provider = 'antigravity-acp';
 const files = ['accounts.json', 'config.json', 'sessions.json', 'usage.json'];
 const routing = createDefaultRoutingConfig();
 routing.localAgents = createDefaultLocalAgentsConfig();
-routing.localAgents.priority = 'local-first';
 routing.localAgents.agents.codex.enabled = false;
 
 export async function verifyNativeCredentialRouting(t: TestContext, source: 'host' | 'managed') {
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   h.fibers.push(await h.ctx.plugin(Commands));
   const stateDir = source === 'host' ? join(h.directory, 'state') : undefined;

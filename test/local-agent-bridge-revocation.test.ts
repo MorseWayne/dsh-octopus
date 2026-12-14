@@ -33,7 +33,7 @@ const effects = (host: NativeHarness) => host.ctx.fiber.getEffects().map(e => e.
   ['ctx.on("tools/change")', 'ctx.on("loader/volatile-update")', 'ctx.on("agent/disposed")', 'ctx.on("session/event")'].includes(label)).sort();
 
 for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows direct and on-demand tools across settings updates', { timeout: 5000 }, async t => {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const owner = await host.lead();
   const net = memoryNetwork(t);
@@ -119,7 +119,7 @@ for (const id of ['codex', 'agy'] as const) test(id + ' shared bridge narrows di
 
 for (const phase of ['wrapper', 'result', 'identity', 'owner'] as const)
   test('shared bridge checks live authority at ' + phase + ' and cannot regain it', { timeout: 5000 }, async t => {
-    const host = await NativeHarness.create({}, true, { mountRouter: false });
+    const host = await NativeHarness.create({}, { mountRouter: false });
     t.after(() => host.close());
     const owner = await host.lead();
     const net = memoryNetwork(t);
@@ -155,7 +155,7 @@ for (const phase of ['wrapper', 'result', 'identity', 'owner'] as const)
   });
 
 test('turn cancellation cuts off the shared bridge before a slow runner settles', { timeout: 5000 }, async t => {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const owner = await host.lead();
   const net = memoryNetwork(t);
@@ -201,7 +201,7 @@ test('turn cancellation cuts off the shared bridge before a slow runner settles'
 });
 
 test('a failed skill catalog load releases the shared bridge listeners', async t => {
-  const host = await NativeHarness.create({}, true, { mountRouter: false });
+  const host = await NativeHarness.create({}, { mountRouter: false });
   t.after(() => host.close());
   const owner = await host.lead();
   owner.ctx.tools.register(query('skill', async () => 'unused'));

@@ -33,7 +33,6 @@ const provider = 'antigravity-acp';
 const files = ['accounts.json', 'config.json', 'sessions.json', 'usage.json'];
 const routing = createDefaultRoutingConfig();
 routing.localAgents = createDefaultLocalAgentsConfig();
-routing.localAgents.priority = 'local-first';
 routing.localAgents.agents.codex.enabled = false;
 
 test('empty AGY store exposes the embedded manifest and cannot start a turn', async () => {
@@ -69,7 +68,7 @@ test('AGY catalog accepts effort suffixes only for advertised config selectors',
 // change process.env outside this concurrent group.
 describe('AGY co-install conflicts', { concurrency: 2 }, () => {
   for (const owner of ['provider', 'tool', 'command', 'delegation']) test(`existing ${owner} protects all AGY registrations and stores`, async t => {
-    const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+    const h = await NativeHarness.create({ routing }, { mountRouter: false });
     t.after(() => h.close());
     h.fibers.push(await h.ctx.plugin(Commands));
     if (owner === 'provider') h.ctx.llm.registerAdapter([provider], new OfflineAdapter());
@@ -163,7 +162,7 @@ test('read-only delegatedPermission permits workspace inspection, rejects out-of
 });
 
 test('confined read-only AGY delegation accepts default mode, downgrades auto mode, and surfaces sanitized failure details', async t => {
-  const h = await NativeHarness.create({ routing }, true, { mountRouter: false });
+  const h = await NativeHarness.create({ routing }, { mountRouter: false });
   t.after(() => h.close());
   const stateDir = join(h.directory, 'mode-state');
   const storage = join(stateDir, 'agy-acp');

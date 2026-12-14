@@ -16,7 +16,7 @@ const neon = 'gemini-4-neon';
 const task = {category:'visual-engineering',description:'Polish',prompt:'Review layout'};
 const config = safeRouting();
 async function fixture(discovery: LocalAgentDiscovery) {
-  const h = await NativeHarness.create({}, false, {mountRouter:false});
+  const h = await NativeHarness.create({}, { mountRouter: false });
   let runtime!: router.TeamRouter;
   h.routerFiber = await h.ctx.plugin({...router, apply:async(ctx,c)=>{
     runtime = new router.TeamRouter(ctx,c,{localAgentDiscovery:discovery});

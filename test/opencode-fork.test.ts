@@ -62,11 +62,16 @@ function append(db: DatabaseSync, id: string, text: string, answer: string) {
 }
 function database(path: string, action: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(path);
-  try { action(db); } finally { db.close(); }
+  // Commit each synthetic CLI operation once, including all schema and seed rows.
+  try {
+    db.exec('BEGIN');
+    action(db);
+    db.exec('COMMIT');
+  } finally { db.close(); }
 }
 
 async function fixture(t: TestContext, cli?: { command: string; model: string; session: (input: SandboxSession) => ReturnType<typeof exchange> }) {
-  const h = await NativeHarness.create({}, true, { mountRouter: false });
+  const h = await NativeHarness.create({}, { mountRouter: false });
   const { ctx } = h;
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await h.close(); });
@@ -163,8 +168,6 @@ async function fixture(t: TestContext, cli?: { command: string; model: string; s
           if (sessionId !== 'ses_parent') assert.equal(db.prepare('SELECT COUNT(*) n FROM session_v2').get()!.n, 1);
           const first = db.prepare("SELECT data FROM session_message WHERE session_id=? AND type='user' ORDER BY seq LIMIT 1").get(sessionId);
           assert.ok(String(first?.data).includes(history));
-        });
-        database(dbPath, db => {
           for (const msg of db.prepare('SELECT id,type FROM session_message WHERE session_id=? ORDER BY seq').all(sessionId)) {
             if (msg.type === 'user') update('user_message_chunk', history, String(msg.id));
             else if (msg.type === 'assistant' && mode !== 'no-history') update('agent_message_chunk', 'old answer', mode === 'bad-replay' ? 'unknown' : String(msg.id));

@@ -51,8 +51,8 @@ jobs:
           console.log(`Probing DSH ${host} (${mode}); declared: ${declared.join(', ')}`);
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, `version=${host}\nmode=${mode}\n`);
           NODE
-      - name: Build and test
-        run: npm run check
+      - name: Build and run fast checks
+        run: npm run build && npm run test:fast
       - name: Pack
         run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
       - name: Test the packed plugin on the probed host

@@ -113,8 +113,8 @@ test('only unavailable primary endpoints roll over; warning and spendable credit
 });
 test('fill uses live routes, diversifies backups and ignores DSH-only catalogs',()=>{
   const catalog = {groups:[{id:'native',name:'Native',models:[{id:'gpt-6.2-sol',name:'Sol'}]}],failures:[]};
-  const routes = recommendScenarioRoutes(both,catalog,{...localConfig,priority:'local-first'});
-  assert.equal(recommendScenarioRoutes(both,catalog,localConfig).engineering?.primary?.channel,'local');
+  const routes = recommendScenarioRoutes(both,catalog,localConfig);
+  assert.equal(routes.engineering?.primary?.channel,'local');
   assert.equal(Object.keys(routes).length,7);
   assert.deepEqual(routes['frontend-visual']?.primary,fallback);
   assert.equal(routes['frontend-visual']?.fallback?.channel,'local');
@@ -158,7 +158,7 @@ test('profile compatibility is resolved on the chosen local model', () => {
 test('live effort, category and workload gate comparison equally for previews, fill and dispatch', async () => {
   const {scenarioPreviews} = await import('../src/core/local-agents.ts');
   const {exactMeasurement} = await import('../src/core/combination-benchmarks.ts');
-  const config = {...localConfig,priority:'local-first' as const};
+  const config = localConfig;
   const statuses=[status('codex',[primary.model]),status('agy',[fallback.model])];
   const row = (agent:string,model:string,score:number,effort='high') => ({
     suite:'frontier' as const,agent,model,score,effort,samples:132,url:'https://cognition.com/data/frontier-code-2.0/data.json',
@@ -201,7 +201,7 @@ test('incompatible preferred effort blocks preview and fill before channel fallb
   const local=[status('codex',[primary.model])];
   local[0]!.models[0]!.efforts=['xhigh'];
   const native={groups:[{id:'native',name:'N',models:[{id:'ready',name:'Ready'}]}],failures:[]};
-  const config={...localConfig,priority:'local-first' as const};
+  const config=localConfig;
   assert.match(scenarioPreviews(local,native,config).engineering!.blocked!,/No compatible automatic effort/);
   assert.deepEqual(recommendScenarioRoutes(local,native,config).engineering,{});
   assert.throws(()=>selectLocalAgentTarget(config,local,{category:'deep',scenario}),/No compatible automatic effort/);
@@ -221,7 +221,7 @@ test('terminal comparison preserves preset across overlapping confidence interva
 
 test('an unmeasured Opus between scored candidates does not hide Neon from dispatch, preview or fill', async () => {
   const {scenarioPreviews} = await import('../src/core/local-agents.ts');
-  const config = {...localConfig,priority:'local-first' as const};
+  const config = localConfig;
   const opus = 'claude-opus-5-5', sol = 'gpt-6.2-sol';
   const statuses = [status('codex',[primary.model,sol]),status('agy',[opus,fallback.model])];
   const row = (agent:string,model:string,score:number,effort='high') => ({suite:'frontier' as const,

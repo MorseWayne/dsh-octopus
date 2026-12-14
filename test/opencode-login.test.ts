@@ -345,7 +345,7 @@ Reflect.deleteProperty(globalThis, key);
 
 async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
   peer = reset();
-  const h = await NativeHarness.create({}, false, { mountRouter: false });
+  const h = await NativeHarness.create({}, { mountRouter: false });
   const approvals: string[] = [];
   const hooks = { decide: () => 'allowed-once' };
   if (capability) {
@@ -397,7 +397,6 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
   const local = config.localAgents = createDefaultLocalAgentsConfig();
   if (capability === 'edit') local.writePolicy = 'worktree';
   if (capability === 'skill') local.hostCapabilities = { enabled: true, skills: false, allowedTools: [], allowWhitelistInReadOnly: false, mnemonReadOnly: false, readOnlyHelpers: false };
-  local.priority = 'local-first';
   local.agents.opencode = { enabled: true, command: process.execPath };
   local.agents.codex.enabled = local.agents.agy.enabled = false;
   local.agents.codex.command = join(h.directory, 'missing-codex');

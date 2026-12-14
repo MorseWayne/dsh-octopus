@@ -10,7 +10,6 @@ import { fixtureAgyAdapter, NativeHarness } from './helpers.ts';
 
 function config() {
   const c = createDefaultLocalAgentsConfig();
-  c.priority = 'local-first';
   c.agents.agy.enabled = true;
   c.agents.codex.enabled = false;
   return c;
@@ -94,7 +93,7 @@ test('expired host snapshot is shown during panel refresh, even on a cold mount'
   assert.equal(probes,4);
 });
 
-test('actual registered local-first delegate recovers without opening settings and distinguishes pre-start from post-start failures', async () => {
+test('registered local delegate recovers without opening settings and distinguishes pre-start from post-start failures', async () => {
   const h = await NativeHarness.create();
   try {
     await h.unloadRouter();

@@ -1,15 +1,14 @@
+import { loadUiModule as loadBundle } from './fixtures/ui-bundle.ts';
+import { makeT } from './native-ui-helpers.ts';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
-import { build } from 'esbuild';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { parseUnifiedDiff } from '../src/core/diff-annotations.ts';
-import { en, zh, type Translate } from '../src/ui/settings-copy.ts';
+import { en, zh } from '../src/ui/settings-copy.ts';
 import {
   clampDiffTreeWidth,
   clampRailWidth,
@@ -33,8 +32,6 @@ import {
 
 const uiDir = fileURLToPath(process.env.DTR_TEST_UI_SOURCE_URL ?? new URL('../src/ui/', import.meta.url));
 const rootDir = resolve(uiDir, '..', '..');
-const require = createRequire(import.meta.url);
-const uiBundles = new Map<string, Promise<string>>();
 
 function walkSourceFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -48,39 +45,8 @@ function walkSourceFiles(dir: string): string[] {
 }
 
 async function loadUiModule(relPath: string): Promise<Record<string, any>> {
-  const entry = join(rootDir, relPath);
-  let bundle = uiBundles.get(entry);
-  if (!bundle) {
-    bundle = build({
-      entryPoints: [entry],
-      bundle: true,
-      write: false,
-      format: 'cjs',
-      platform: 'browser',
-      target: 'es2022',
-      external: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom'],
-    }).then(result => result.outputFiles[0]!.text);
-    uiBundles.set(entry, bundle);
-  }
-  const code = await bundle;
-  const mod = { exports: {} as Record<string, any> };
-  runInNewContext(`(function(require, module, exports){${code}\n})`, { URL, console, setTimeout, clearTimeout })(
-    require,
-    mod,
-    mod.exports,
-  );
-  return mod.exports;
+  return loadBundle(join(rootDir, relPath));
 }
-
-const makeT = (dict: typeof en | typeof zh): Translate => ((key, params) => {
-  let text = dict[key];
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
-}) as Translate;
 
 test('zero native <select> elements remain anywhere under src/ui/', () => {
   const offenders: string[] = [];

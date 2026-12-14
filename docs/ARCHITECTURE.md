@@ -32,6 +32,23 @@ DSH 0.3.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 ## 宿主兼容性验证
 
+日常先用 `npm run test:fast`，改动特定模块时用 `npm run test:focus -- local-agent-bridge`。若只跑集成层，先确保 `lib/` 对应当前源码，工作台测试会读取构建产物。新增 `test/*.test.ts` 默认进入集成层，在确认测试足够轻量且不污染进程后可加入 [快速测试清单](../scripts/run-tests.mjs)。
+
+全量和集成测试按文件隔离进程。Node 编译缓存默认放在 `node_modules/.cache/octopus-tests/`，也可通过 `NODE_COMPILE_CACHE` 指定目录。缓存仅复用编译产物，每轮都重新执行测试。用 `npm run test:focus -- agent-merge` 检查合并和恢复，用 `npm run test:focus -- opencode-native-worktree opencode-signed-workspace` 检查工作树和登录态写入。设置下述环境变量后，真实 CLI 通过模拟登录目录和本机提供商运行两种写入模式。工作树验收还会在独立检出中执行项目检查。
+
+升级宿主或准备发布时，使用已安装的 RC.1、固定版本 OpenCode、可用的 bwrap 和 Chromium，在独立终端运行以下检查。检查 Node 测试摘要中的跳过数，确认本机可选测试已执行。
+
+```bash
+export DSH_HOME="$(mktemp -d)"
+export DSH_INSTALL_DIR="$(npm root -g)/@deepseek-ai/dsh"
+export DSH_TEST_CLI_PACKAGE="$DSH_INSTALL_DIR/package.json"
+export OPENCODE_SMOKE_BIN="$(command -v opencode)"
+OCTOPUS_NATIVE_REAL_OFFLINE=1 npm run check
+npm run test:ui
+npm pack --ignore-scripts --pack-destination "$DSH_HOME"
+node scripts/test-host-compat.mjs 0.3.0-rc.1 "$DSH_HOME"/dsh-octopus-*.tgz
+```
+
 - **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。
-- **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天把同一份构建产物在本地临时改写清单后，对 npm 上最新的 DSH 版本跑一遍，**只预警，不影响发布**。失败说明下一版宿主可能触碰到上表中的某个触点。
+- **提前预警**：[host-canary.yml](<../.github/workflows/host-canary.yml>) 每天构建后跑快速层，再将打包产物安装到待测版本上验证。仅对未声明的宿主版本临时改写清单。预警结果不影响发布。
 - **验证边界**：源代码、自动化 fixture、真实 Web 上的本地派单与正式发布是不同的验证层级。本说明描述源码契约，不表示已经在实际账号中跑通完整付费复核、真实派单或上线。

@@ -520,7 +520,6 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     cfg.smart = { mode: 'best-effort', reviewer: { provider: 'offline', model: 'review', allowScenarioData: true } };
     cfg.candidatePool = [];
     cfg.localAgents = {
-      priority: 'local-first',
       agents: { codex: { enabled: true }, agy: { enabled: true } },
       exceptions: [],
       writePolicy: 'read-only',
@@ -553,7 +552,7 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     await router.start();
     const root = await h.lead('local-root');
 
-    // Prompt section reflects local-first priority and read-only boundary
+    // Prompt section reflects the read-only boundary
     const assembly = await h.ctx.systemPrompt.assemble({ scope: root, agent: root });
     const localSection = assembly.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '';
     assert.match(localSection, /local_agent_delegate/);
@@ -563,8 +562,6 @@ test('local_agent_status and local_agent_delegate integrate with TeamRouter, rea
     assert.equal(status.priority, undefined);
     assert.equal(status.agents.filter(a => a.available).length, 2);
 
-    // Reviewer approves top nominee
-    h.adapter.reviewerReply = '{"decision":"approve"}';
     const result = await h.tool<{
       status: string;
       agent: string;
@@ -630,7 +627,6 @@ test('UI helpers: same-origin status URL, balanced en/zh copy keys, and RoutingE
     ...initial.draft,
     localAgents: {
       ...createDefaultLocalAgentsConfig(),
-      priority: 'local-first',
       agents: { codex: { enabled: true, fastMode: false }, agy: { enabled: true } },
       hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), allowedTools: ['saved.unloaded'] },
       exceptions: [{ agent: 'codex', scope: 'code-review', model: 'gpt-6.2-astra', effort: 'high' }],
@@ -817,7 +813,6 @@ test('tool presentation formats readable call and result cards for status, foreg
     content: [{
       type: 'text',
       text: JSON.stringify({
-        priority: 'local-first',
         allowWrite: false,
         agents: [{ id: 'codex', label: 'Codex CLI', enabled: true, available: true, version: '0.174.0', models: [{ id: 'gpt-6.2-sol' }] }],
       }),
@@ -1291,9 +1286,7 @@ test('three-tier writePolicy: parsing, backwards compatibility, auto-worktree ma
   assert.match(buildLocalAgentsGuidance(wtCfg, ['codex']), /isolated Git worktree/i);
   assert.match(buildLocalAgentsGuidance(directCfg, ['codex']), /Workspace writes enabled/i);
 
-  // Compact mode keeps write/background contract without repeating the delegation priority preamble.
-  const localFirstWt = parseLocalAgentsConfig({ priority: 'local-first', writePolicy: 'worktree' });
-  const compactGuide = buildLocalAgentsGuidance(localFirstWt, ['codex', 'agy']);
+  const compactGuide = buildLocalAgentsGuidance(wtCfg, ['codex', 'agy']);
   assert.match(compactGuide, /codex, agy/);
   assert.match(compactGuide, /background by default/);
   assert.doesNotMatch(compactGuide, /For unnamed new delegations, prefer/);
@@ -1319,7 +1312,6 @@ test('local_agent_delegate honors writePolicy=worktree (auto-worktree, read-only
     const cfg = createDefaultRoutingConfig();
     cfg.localAgents = {
       ...createDefaultLocalAgentsConfig(),
-      priority: 'local-first',
       writePolicy: 'worktree',
     };
     const discovery = new LocalAgentDiscovery({ adapters: [fixtureAgyAdapter],

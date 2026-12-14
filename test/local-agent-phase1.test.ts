@@ -137,7 +137,6 @@ describe('phase 1: config validation & AGY auto-update guard', () => {
     assert.equal(normalizeWorktreeRelativePath('*.env'), undefined);
 
     const parsed = parseLocalAgentsConfig({
-      priority: 'local-first',
       worktreeSharedDirs: ['./.cache/', 'node_modules', '.cache'],
       worktreeSetupCommand: '  npm ci  ',
     });

@@ -26,7 +26,6 @@ function fixture(t: TestContext) {
   const policy = { sessionId: owner.id, workspaceRoot: cwd, mode: 'workspace-write' };
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
-  local.priority = 'local-first';
   local.writePolicy = 'workspace-write';
   local.agents.opencode = { enabled: true };
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
