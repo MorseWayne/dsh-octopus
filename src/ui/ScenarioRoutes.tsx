@@ -4,6 +4,7 @@ import { BUILTIN_LIST } from '../core/categories.ts';
 import { LOCAL_AGENT_IDS, automaticParticipation, effectiveLocalAgentsConfig, hasAutomaticOpenCodeModel, availableModelEfforts, openCodeAnonymous, localTurnWriteBoundary,
   localAgentEnabled, localDiscoveryKey, scenarioPreviews, recommendScenarioRoutes, type LocalAgentsConfig } from '../core/local-agents.ts';
 import { nativeLoginModel } from '../core/opencode-login.ts';
+import { openCodeDescription } from '../core/opencode.ts';
 import { SCENARIO_GROUPS, type RouteEndpoint, type ScenarioRouteRule } from '../core/scenario-routing.ts';
 import { deriveAgentTabTitle } from './local-agent-tabs.ts';
 import { localStatusView } from './local-agent-status.ts';
@@ -304,7 +305,9 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         {t('routeParticipationHint')}{config.agents.opencode?.enabled && ' ' + t('routeOpenCodeLimit')}
       </div>
       {savedOpenCodeEnabled && loginState.error && !busy && <span role="alert" className="dtr-text-warn">
-        {locale === 'zh' ? '无法读取原生模型。请核对 DSH 所有者登录和 OpenCode 本机服务，再刷新模型。'
+        {loginState.error === 'opencode_binding_index' || loginState.error === 'opencode_state_directory'
+          ? openCodeDescription(loginState.error, locale === 'zh')
+          : locale === 'zh' ? '无法读取原生模型。请核对 DSH 所有者登录和 OpenCode 本机服务，再刷新模型。'
           : 'Cannot load signed-in models. Check DSH owner sign-in and the local OpenCode service, then refresh models.'}
       </span>}
       {ocIssue && <span role="status" className="dtr-text-warn">OpenCode · {ocIssue}</span>}

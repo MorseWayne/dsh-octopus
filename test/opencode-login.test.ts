@@ -447,7 +447,7 @@ for (const page of [lan, https]) test('workbench preview and start discover on c
 test('unreadable legacy index blocks discovery and submission, disabled scopes cannot revive a preview', async t => {
   const f = await fixture(t);
   peer.failure = 'index';
-  await f.post(status, 409);
+  assert.deepEqual(await f.post(status, 409), { error: 'opencode_binding_index' });
   peer.failure = '';
   const preview = await f.router.localAgents.previewRoute({ ...target, category: 'code-review' }, undefined, f.owner);
   assert.ok(preview.ok && preview.loginCurrent?.());
@@ -1115,7 +1115,7 @@ test('concurrent cold-start status and providerReader coordinate without returni
   const s4 = login.status(false);
   indexGate.resolve();
   assert.equal((await r4).partial, false);
-  await assert.rejects(s4, /opencode_auth/);
+  await assert.rejects(s4, { code: 'opencode_binding_index' });
 
   // Direction 5: caller-aborted providerReader does not leave status empty; status recovers with its own live read.
   peer.failure = '';

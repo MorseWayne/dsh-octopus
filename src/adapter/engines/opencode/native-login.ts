@@ -1,6 +1,6 @@
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
-import { canProjectLogin, isOpenCodeStateDirectoryError, OpenCodeFailure } from '../../../core/opencode.ts';
+import { canProjectLogin, isOpenCodeStateDirectoryError, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
 import { readLoginCatalog, readLoginHistory, type readNativeProviders } from './native-service.ts';
 import type { LoginHistory, LoginResult } from './login-history.ts';
 
@@ -101,9 +101,11 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
     // Defer even synchronous failures until the pending read is registered.
     const promise = Promise.resolve().then(async () => {
       try {
-        if (!reservedLocalModels) throw new Error();
+        if (!reservedLocalModels) throw new OpenCodeFailure('opencode_binding_index');
         const rows = await source(signal);
-        const reserved = await reservedLocalModels();
+        let reserved: Set<string>;
+        try { reserved = await reservedLocalModels(); }
+        catch { throw new OpenCodeFailure('opencode_binding_index'); }
         signal.throwIfAborted();
         if (!scope.current()) throw new Error();
         const models = new Map([...rows].filter(([id]) => loginModel(id) && !reserved.has(id)));
@@ -116,7 +118,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         return models;
       } catch (error) {
         if (revision === scope.revision) clearCatalog(scope);
-        if (isOpenCodeStateDirectoryError(error)) throw error;
+        if (nativeCatalogDiagnostic(error)) throw error;
         throw new OpenCodeFailure('opencode_auth');
       } finally {
         if (scope.pending?.revision === revision) delete scope.pending;

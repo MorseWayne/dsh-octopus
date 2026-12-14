@@ -1560,6 +1560,29 @@ test('native directory errors explain the protection requirement, hide private d
   assert.equal(attempts, 2);
 });
 
+test('provider view distinguishes a failed DSH binding check from a failed OpenCode connection', async t => {
+  const location = new URL('https://settings.test/');
+  let unavailable = true;
+  const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
+    AbortSignal, location, document: { baseURI: location.href },
+    fetch: async (url: URL) => {
+      if (url.pathname.endsWith('/providers')) return Response.json({ partial: false, sources: [] });
+      assert.match(url.pathname, /native-login$/);
+      return unavailable
+        ? Response.json({ error: 'opencode_binding_index', message: 'private details' }, { status: 409 })
+        : Response.json({ enabled: true, providers: [], models: [] });
+    },
+  });
+  t.after(h.resetHooks);
+  const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false, savedEnabled: true });
+  await t.waitFor(() => assert.match(render(true).html, /DSH 凭据服务/));
+  assert.doesNotMatch(render(true).html, /private|opencode_binding_index|检查 OpenCode 的连接/);
+  assert.match(render(false).html, /DSH credentials service/);
+  unavailable = false;
+  await render(true).controls.find(c => c.text === '刷新供应商')!.props.onClick();
+  await t.waitFor(() => assert.doesNotMatch(render(true).html, /role="alert"|正在读取/));
+});
+
 test('a failed legacy binding check can recover without reading the native service or account details', async t => {
   const location = new URL('https://settings.test/');
   const calls: string[] = [];

@@ -10,6 +10,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { CodexAccountStore } from '../src/adapter/dsh/codex-account-store.ts';
 import { OPENCODE_ACCOUNTS_PATH } from '../src/core/local-agent-accounts.ts';
+import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
 import { OPENCODE_PROVIDERS_PATH } from '../src/core/opencode-providers.ts';
 import { invalidOpenCodeChange, localModelOptions } from '../src/ui/route-models.ts';
 import { makeT } from './native-ui-helpers.ts';
@@ -44,9 +45,11 @@ let binds = 0;
 // Intercept the external service and process boundaries for this test module graph. The
 // runtime must pass its real pin before the fixture can use the inert binary.
 const fixtures = {
-  async readNativeProviders(_signal: AbortSignal, observe?: (targets: Map<string,string>) => void) {
+  async readNativeProviders(_signal: AbortSignal, observe?: (targets: Map<string,string>) => void,
+    observeLogin?: (models: Map<string,string>) => void) {
     nativeReads++;
     observe?.(new Map([['groq/openai/gpt-oss-120b','offline-target']]));
+    observeLogin?.(new Map([['groq/openai/gpt-oss-120b', 'groq']]));
     return { partial: false, sources: [{ integration: 'opencode', providers: ['opencode'], keys: 1, env: 0, oauth: 1,
       models: [model, onlyNative, 'opencode/premium'].map(ref => ({ ref, enabled: true, text: true,
         image: true, reasoning: true, tools: true })) },
@@ -457,6 +460,27 @@ test('missing credentials leaves OpenCode anonymous and mounts no management rou
   assert.equal(f.routes.has(path), false);
   assert.equal((await f.delegate({ agent: 'opencode', model })).response, 'anonymous');
   assert.equal((await f.probe())[0]?.accounts, undefined);
+});
+
+test('DSH credentials becoming ready after Octopus restores binding checks and native dispatch discovery', async t => {
+  const f = await fixture(t, false);
+  const manifest = f.router.localAgents.adapterRegistry.get('opencode').manifest;
+  assert.equal(manifest.multiAccount, false);
+  const login = () => f.fetch({ action: 'status' }, 200, '/' + OPENCODE_LOGIN_PATH);
+  const blocked = async () => assert.deepEqual(
+    await f.fetch({ action: 'status' }, 409, '/' + OPENCODE_LOGIN_PATH), { error: 'opencode_binding_index' });
+  await f.fetch(readProviders, 200, providersPath);
+  await blocked();
+  const credentials = await f.h.ctx.plugin({ apply(ctx) { ctx.provide('credentials', f.store); } });
+  await t.waitFor(() => assert.ok(f.routes.has(path)));
+  assert.equal(manifest.multiAccount, true);
+  assert.deepEqual(await f.fetch({ action: 'hasBindings' }), { hasBindings: false });
+  await f.fetch(readProviders, 200, providersPath);
+  assert.deepEqual(await login(), { enabled: true, providers: ['groq'], models: ['groq/openai/gpt-oss-120b'] });
+  assert.equal(f.keyReads(), 0);
+  await credentials.dispose();
+  assert.equal(manifest.multiAccount, false);
+  await blocked();
 });
 
 test('owner provider read works without credentials and cannot change discovery, drafts, automatic, named or fallback dispatch', async t => {

@@ -54,6 +54,8 @@ export type OpenCodeAccount = Pick<Entry, 'accountId' | 'label'> & {
   paidModels?: ZenPaidGrant[];
 };
 export interface OpenCodeIdentityService {
+  /** Whether the Host currently provides the complete record API. */
+  available?(): boolean;
   /** An identity collision is not an eligibility decision. Do not probe or read a key. */
   ownsAccount?(accountId: string): Promise<boolean>;
   localModel?(accountId: string, model: string): Promise<boolean>;
@@ -105,15 +107,21 @@ function project(rows: Entry[]): OpenCodeAccount[] {
  * routingAccounts() is a non-secret inventory, with no sign-in or quota assertion.
  */
 export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials'): unknown }, host: OpenCodeIdentityHost<Caller>) {
-  function records(): Records {
+  function currentStore() {
     const service = ctx.get('credentials') as Partial<Records> | undefined;
     if (!service || typeof service.readRecord !== 'function' ||
-        typeof service.modifyRecord !== 'function' || typeof service.deleteRecord !== 'function') throw unavailable();
+        typeof service.modifyRecord !== 'function' || typeof service.deleteRecord !== 'function') return;
     return service as Records;
+  }
+  // DSH may still be loading credentials when the router starts. Resolve the
+  // active service on each operation so startup order cannot disable it.
+  function records(): Records {
+    const service = currentStore();
+    if (!service) throw unavailable();
+    return service;
   }
   const digest = host.trustedCliSha256;
   if (!hash.safeParse(digest).success) return undefined;
-  try { records(); } catch { return undefined; }
   const active = new Map<string, Map<AbortController, string>>();
   const read = async () => accounts(await records().readRecord(indexKey));
   const change = (store: Records, edit: (rows: Entry[]) => Entry[]) => store.modifyRecord(indexKey, async current => ({
@@ -183,6 +191,7 @@ export function createOpenCodeIdentities<Caller>(ctx: { get(name: 'credentials')
   }
 
   const turns: OpenCodeIdentityService = {
+    available: () => !!currentStore(),
     async localModel(accountId, model) {
       if (!id.safeParse(accountId).success) return false;
       try { return (await read()).some(row => row.accountId === accountId && row.origin?.local.models.includes(model)); }

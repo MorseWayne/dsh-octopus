@@ -6,14 +6,14 @@ import {
   loginProvider,
   type NativeLoginStatus,
 } from '../core/opencode-login.ts';
-import { canProjectLogin, isOpenCodeStateDirectoryError, OpenCodeFailure } from '../core/opencode.ts';
+import { canProjectLogin, nativeCatalogDiagnostic, OpenCodeFailure } from '../core/opencode.ts';
 import { OPENCODE_PROVIDERS_PATH, modelLimit, providerLimit } from '../core/opencode-providers.ts';
 import { AccountRequestError } from './account-client.ts';
 
 const NATIVE_LOGIN_TIMEOUT_MS = 20_000;
 export type NativeLoginAction = { action: 'status' | 'refresh' };
 
-export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory';
+export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory' | 'opencode_binding_index';
 
 export interface NativeLoginState {
   status?: NativeLoginStatus;
@@ -85,12 +85,13 @@ export function publicNativeLoginStatus(value: unknown): NativeLoginStatus {
   return { enabled: raw.enabled, providers, models };
 }
 
-// Catalog and login share a single public filesystem error. Never display the response text.
+// Never display the response text.
 export async function nativeResponse(response: Response, json: boolean, deadline: AbortSignal) {
   if (!response.ok || !json) {
     if (json && response.status === 409) {
       const body = await response.json().catch(() => undefined);
-      if (body?.error === 'opencode_state_directory') throw new OpenCodeFailure('opencode_state_directory');
+      if (body?.error === 'opencode_state_directory' || body?.error === 'opencode_binding_index')
+        throw new OpenCodeFailure(body.error);
     }
     throw new AccountRequestError(response.status || 502);
   }
@@ -100,8 +101,8 @@ export async function nativeResponse(response: Response, json: boolean, deadline
 }
 
 export function nativeRequestError(error: unknown): NativeRequestError {
-  if (isOpenCodeStateDirectoryError(error)) return 'opencode_state_directory';
-  return error instanceof AccountRequestError && [401, 403].includes(error.status) ? 'denied' : 'failed';
+  return nativeCatalogDiagnostic(error) ??
+    (error instanceof AccountRequestError && [401, 403].includes(error.status) ? 'denied' : 'failed');
 }
 
 async function requestLogin(payload: NativeLoginAction | { action: 'canResume'; runId: string; turn: number }, signal: AbortSignal) {

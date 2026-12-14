@@ -78,8 +78,11 @@ async function fixture(t: TestContext) {
 
 test('OpenCode management accepts only a trusted user, bounded inputs and its own record grammar', linux, async t => {
   const { store, host, manager, manage, reads, records, probe } = await fixture(t);
-  for (const service of [undefined, {}, { ...store, deleteRecord: undefined }])
-    assert.equal(createOpenCodeIdentities({ get: () => service }, host), undefined);
+  for (const service of [undefined, {}, { ...store, deleteRecord: undefined }]) {
+    const unavailable = createOpenCodeIdentities({ get: () => service }, host)!;
+    await assert.rejects(unavailable.reservedLocalModels());
+    await assert.rejects(unavailable.manage(user, { action: 'list' }), /operation failed/);
+  }
   assert.equal(createOpenCodeIdentities({ get: () => store }, { ...host, trustedCliSha256: '' }), undefined);
   for (const caller of [undefined, {}, 'user', { isUser: true }, { kind: 'tool' }])
     for (const body of [add, { action: 'list' }, { action: 'remove' }, { action: 'setEnabled' }])

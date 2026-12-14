@@ -121,10 +121,18 @@ export class OctopusRouter {
         return undefined;
       return configuration.routing.get();
     }, login);
-    if (identities) installOpenCodeAccounts(ctx, {
-      manage: action => identities.manage(owner, action),
-      busy: identities.busy,
-      changed: () => { login.invalidateCatalog(); this.localAgents.discovery.invalidate(); },
+    if (identities) ctx.inject(['credentials'], child => {
+      if (!identities.turns.available?.()) return;
+      const changed = () => { login.invalidateCatalog(); this.localAgents.discovery.invalidate(); };
+      child.effect(() => {
+        changed();
+        return changed;
+      }, 'octopus.openCodeCredentials');
+      installOpenCodeAccounts(child, {
+        manage: action => identities.manage(owner, action),
+        busy: identities.busy,
+        changed,
+      });
     });
   }
 

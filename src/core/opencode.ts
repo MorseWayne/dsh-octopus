@@ -205,6 +205,8 @@ const failures = {
     'OpenCode 图片仅限全新免密只读轮次，不能组合工具、技能、额外路径或续聊。'],
   opencode_account: ['host', 'Legacy OpenCode binding unavailable or executable changed. Check the original binding and saved CLI.',
     'OpenCode 旧绑定不可用或程序已更换。请检查原绑定和已保存的程序。'],
+  opencode_binding_index: ['host', 'DSH could not check existing OpenCode account bindings. Check the DSH credentials service and refresh models.',
+    'DSH 无法核对 OpenCode 旧账号绑定。请检查 DSH 凭据服务后刷新模型。'],
   opencode_local_changed: ['host', 'The bound OpenCode configuration or login changed or became unreadable. Check the existing binding and update affected routes.',
     '已绑定的 OpenCode 配置或登录已变化或无法读取。请检查原绑定并更新受影响的路由。'],
   opencode_auth: ['upstream', 'OpenCode authentication failed. Check the selected provider login without sharing a key in chat.',
@@ -271,6 +273,12 @@ export class OpenCodeFailure extends LocalTurnFailure {
 
 export function isOpenCodeStateDirectoryError(error: unknown) {
   return error instanceof OpenCodeFailure && error.code === 'opencode_state_directory';
+}
+
+// Only these fixed diagnostics may cross the native catalog HTTP boundary.
+export function nativeCatalogDiagnostic(error: unknown) {
+  if (error instanceof OpenCodeFailure &&
+      (error.code === 'opencode_state_directory' || error.code === 'opencode_binding_index')) return error.code;
 }
 
 export function openCodeAbort(signal: AbortSignal) {

@@ -8,7 +8,7 @@ import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAct
 import { openCodeAccountAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
 import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { publicProvider } from '../../core/opencode-local.ts';
-import { isOpenCodeStateDirectoryError } from '../../core/opencode.ts';
+import { nativeCatalogDiagnostic } from '../../core/opencode.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import { OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
@@ -43,7 +43,7 @@ export function sameOriginLoginWorkbench(request: Request | undefined, path: str
 }
 
 const serviceUnavailable = (error: unknown) =>
-  accountReply({ error: isOpenCodeStateDirectoryError(error) ? 'opencode_state_directory' : 'service_unavailable' }, 409);
+  accountReply({ error: nativeCatalogDiagnostic(error) ?? 'service_unavailable' }, 409);
 
 const loginAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('status') }),

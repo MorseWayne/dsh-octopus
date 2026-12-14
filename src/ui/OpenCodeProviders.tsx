@@ -121,6 +121,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
     </span>}
     {(view === 'opencode_state_directory' || loginError === 'opencode_state_directory') &&
       <span role="alert" className="dtr-error">{openCodeDescription('opencode_state_directory', zh)}</span>}
+    {(view === 'opencode_binding_index' || loginError === 'opencode_binding_index') &&
+      <span role="alert" className="dtr-error">{openCodeDescription('opencode_binding_index', zh)}</span>}
     {snapshot && loginError === 'failed' && <span role="alert" className="dtr-error">
       {text('无法核对可派单模型。请检查 OpenCode 的连接后刷新供应商。',
         'Cannot verify models for dispatch. Check the OpenCode connection and refresh providers.')}

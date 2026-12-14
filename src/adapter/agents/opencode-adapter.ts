@@ -250,7 +250,8 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
 
 export function createOpenCodeAdapter(stateDir: string, session = sandboxSession, identities?: OpenCodeIdentityService,
   routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>, login?: NativeLogin): AgentAdapter {
-  const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: !!identities && !!routingAccounts };
+  const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode,
+    get multiAccount() { return !!identities && !!routingAccounts && (identities.available?.() ?? true); } };
   // Never authorize from a mutable public status or a caller's model metadata.
   // A failed or superseded refresh must not leave a previous selection live.
   let generation = 0;
