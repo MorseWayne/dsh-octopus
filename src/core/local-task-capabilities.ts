@@ -1,8 +1,8 @@
 // Operations are requirements on a turn. They never select a broader write or approval policy.
 export const operationParameters = {
-  requiresShell: { type: 'boolean', description: 'Shell execution is essential. Commands remain subject to the turn policy.' },
-  requiresDirectoryListing: { type: 'boolean', description: 'The child must enumerate workspace paths. Omit when the brief supplies the file paths.' },
-  requiresWorkspaceSearch: { type: 'boolean', description: 'The child must search across workspace files. Omit when supplied files or excerpts suffice.' },
+  requiresShell: { type: 'boolean', description: 'Needs shell commands.' },
+  requiresDirectoryListing: { type: 'boolean', description: 'Needs workspace directory listing.' },
+  requiresWorkspaceSearch: { type: 'boolean', description: 'Needs workspace text search.' },
 } as const;
 
 export type WorkspaceRequirement = keyof typeof operationParameters;

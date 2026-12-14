@@ -16,6 +16,7 @@
   "types": "lib/index.d.ts",
   "exports": {
     ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
+    "./lazy-tools": { "types": "./lib/adapter/dsh/lazy-tool-registry.d.ts", "default": "./lib/adapter/dsh/lazy-tool-registry.js" },
     "./active-registry": { "types": "./lib/core/active-registry.d.ts", "default": "./lib/core/active-registry.js" },
     "./routing-policy": { "types": "./lib/core/routing-policy.d.ts", "default": "./lib/core/routing-policy.js" },
     "./categories": { "types": "./lib/core/categories.d.ts", "default": "./lib/core/categories.js" },

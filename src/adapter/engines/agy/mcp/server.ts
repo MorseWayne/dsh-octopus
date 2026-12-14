@@ -67,7 +67,7 @@ export interface ReverseMcpBridgeOptions {
   maxConcurrentCalls?: number
   /** Maximum estimated ACP eager MCP declaration bytes before compacting verbose descriptions (default: 52_000; 0/Infinity disables). */
   maxEstimatedSchemaBytes?: number
-  /** Combined UTF-8 text budget per host result (default: 9_000; 0/non-finite disables). */
+  /** Combined UTF-8 text budget per host result (default: 6_500; 0/non-finite disables). */
   maxInlineTextBytes?: number
   spilloverDir?: string
   /** Optional callback fired when call metrics or errors change. */
@@ -75,7 +75,12 @@ export interface ReverseMcpBridgeOptions {
   log?: ((msg: string) => void) | undefined
 }
 
-const DEFAULT_BLOCKED_TOOLS = new Set<string>([MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME])
+const DEFAULT_BLOCKED_TOOLS = new Set<string>([
+  MIRROR_TOOL_NAME,
+  WRAPPER_TOOL_NAME,
+  DSH_DISCOVER_TOOLS_NAME,
+  DSH_CALL_TOOL_NAME,
+])
 const SPILL_TTL_MS = 2 * 60 * 60 * 1000
 
 async function pruneExpiredSpills(directory: string, now: number): Promise<void> {
@@ -642,7 +647,7 @@ export class ReverseMcpBridge {
   }
 
   private async previewHostResult(name: string, result: BridgeToolResult): Promise<BridgeToolResult> {
-    const limit = Math.floor(this.opts.maxInlineTextBytes ?? 9_000)
+    const limit = Math.floor(this.opts.maxInlineTextBytes ?? 6_500)
     if (!Number.isFinite(limit) || limit <= 0) return result
     const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])
     if (texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= limit) return result

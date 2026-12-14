@@ -216,7 +216,7 @@ export function buildNativeSubagentGuidance(config: RoutingConfig, session?: Ses
 
 export const REMINDER_SOURCE = 'octopus:reminder';
 export const REMINDER_REFRESH_TURNS = 4;
-export const SMART_REMINDER_REFRESH_TURNS = 4;
+export const SMART_REMINDER_REFRESH_TURNS = 12;
 export interface VisibleReminderMessage { readonly role: string; readonly sourceKind: string; readonly text?: string }
 
 /** Called for a pending human turn. Its input is not yet part of visibleMessages. */

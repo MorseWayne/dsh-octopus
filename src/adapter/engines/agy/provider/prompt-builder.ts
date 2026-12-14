@@ -83,18 +83,35 @@ const SYSTEM_BRIDGE_GUIDANCE = [
 
 const SUBAGENT_BRIDGE_GUIDANCE = SUBAGENT_REPLACEMENT_GUIDANCE
 
+const SECTION_REPLACEMENT_HEADER_RE = /^The following replaces the earlier instructions from ([^\n.]+)\./
+
 export function extractSystemPrompt(
   system: string | undefined,
   messages?: readonly PromptMessage[],
 ): string {
   const parts: string[] = []
+  const replacementIndexBySection = new Map<string, number>()
   const base = typeof system === 'string' ? system.trim() : ''
   if (base) parts.push(base)
   if (messages) {
     for (const msg of messages) {
       if (!msg || msg.role !== 'system') continue
       const text = extractBlocksPlainText(msg.content).trim()
-      if (text && !parts.includes(text)) {
+      if (!text) continue
+      const match = SECTION_REPLACEMENT_HEADER_RE.exec(text)
+      if (match) {
+        const sectionKey = match[1]!.trim()
+        const prevIdx = replacementIndexBySection.get(sectionKey)
+        if (prevIdx !== undefined) {
+          // Keep only the latest replacement for the same section so updates do not stack.
+          parts[prevIdx] = text
+          continue
+        }
+        replacementIndexBySection.set(sectionKey, parts.length)
+        parts.push(text)
+        continue
+      }
+      if (!parts.includes(text)) {
         parts.push(text)
       }
     }
@@ -132,6 +149,32 @@ export function prepareSystemPrompt(
 export function buildSystemPromptBlock(append: string, updated: boolean): PromptContentBlock {
   const tag = updated ? 'host_system_instructions_updated' : 'host_system_instructions'
   return { type: 'text', text: `<${tag}>\n${append}\n</${tag}>\n` }
+}
+
+/**
+ * Send only the changed paragraph blocks when a mid-session host system prompt update is small,
+ * avoiding re-sending ~20 KiB of unchanged instructions on every minor section change.
+ */
+export function buildSystemPromptUpdateBlock(
+  previousAppend: string | null | undefined,
+  nextAppend: string,
+): PromptContentBlock {
+  if (!previousAppend) {
+    return buildSystemPromptBlock(nextAppend, true)
+  }
+  const prevBlocks = new Set(previousAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean))
+  const nextBlocks = nextAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
+  const changed = nextBlocks.filter(block => !prevBlocks.has(block))
+  if (changed.length === 0) {
+    return buildSystemPromptBlock(nextAppend, true)
+  }
+  const deltaBody =
+    'Only the updated host instruction blocks below supersede their earlier versions; all other prior host instructions remain in effect.\n\n'
+    + changed.join('\n\n')
+  if (deltaBody.length < Math.floor(nextAppend.length * 0.45)) {
+    return buildSystemPromptBlock(deltaBody, true)
+  }
+  return buildSystemPromptBlock(nextAppend, true)
 }
 
 export function buildMidTurnPromptBlock(messages: readonly { source: string; text: string }[]): { type: 'text'; text: string } {

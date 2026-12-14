@@ -60,6 +60,7 @@ import {
   type ReadPromptImage,
   type ReadPromptFile,
   buildSystemPromptBlock,
+  buildSystemPromptUpdateBlock,
   latestCompactionId,
   prepareAuxiliarySystemPrompt,
   prepareSystemPrompt,
@@ -465,21 +466,24 @@ export class AcpAdapter extends LlmAdapter {
         lazyToolCatalog,
       })
       let pendingSystemHash: string | null = null
+      let pendingSystemText: string | null = null
       let promptBlocks = baseBlocks
       if (preparedSystem) {
         if (created || session.appliedSystemHash === null) {
           promptBlocks = [buildSystemPromptBlock(preparedSystem.append, false), ...baseBlocks]
           pendingSystemHash = preparedSystem.hash
+          pendingSystemText = preparedSystem.append
         } else if (session.appliedSystemHash !== preparedSystem.hash) {
-          promptBlocks = [buildSystemPromptBlock(preparedSystem.append, true), ...baseBlocks]
+          promptBlocks = [buildSystemPromptUpdateBlock(session.appliedSystemText, preparedSystem.append), ...baseBlocks]
           pendingSystemHash = preparedSystem.hash
+          pendingSystemText = preparedSystem.append
         }
       }
 
       if (session.currentMode !== targetMode) throw new Error(`Antigravity did not accept permission mode ${targetMode}`)
       const launch = { client, session, policy, targetModel, targetMode }
       const { rec, turn } = this.startRecording(launch, promptBlocks, driveMode, options.signal, pendingSystemHash,
-        !crashRetried && !cfg.mcpBridge)
+        !crashRetried && !cfg.mcpBridge, pendingSystemText)
 
       // Peek first item before yielding so quota/429/geo failover and pre-output crash recovery stay seamless.
       // Never fail over on TOS_VIOLATION to avoid cascading bans across backup accounts.
@@ -530,6 +534,7 @@ export class AcpAdapter extends LlmAdapter {
     signal?: AbortSignal,
     pendingSystemHash?: string | null,
     canRecoverApproval = false,
+    pendingSystemText?: string | null,
   ) {
       const { client, session, policy, targetModel, targetMode } = launch
       const sessionKey = session.dshSessionKey
@@ -662,7 +667,7 @@ export class AcpAdapter extends LlmAdapter {
             rec.fail(err, noAccountFailover)
             return
           }
-          if (pendingSystemHash) this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash)
+          if (pendingSystemHash) this.deps.pool.recordAppliedSystemHash(session, pendingSystemHash, pendingSystemText)
           if (reason.kind === 'stop') this.deps.pool.reportAccountSuccess(session.accountId, targetModel)
           this.deps.pool.recordTurnUsage(res.usage, { ...usageMeta, countRequest: !cancelled })
           // Release active turn slot synchronously BEFORE waking consumers to prevent next-turn race.

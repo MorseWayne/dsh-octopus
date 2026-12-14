@@ -7,7 +7,7 @@ export const DSH_CALL_TOOL_NAME = 'dsh_call_tool'
  * and silently evicts the largest eager MCP tools once total declaration size crosses ~64 KiB.
  */
 export const AGY_PER_TOOL_OVERHEAD_BYTES = 280
-export const DEFAULT_MAX_EAGER_SCHEMA_BYTES = 52_000
+export const DEFAULT_MAX_EAGER_SCHEMA_BYTES = 20_000
 /** Estimated bytes occupied by the two built-in meta-gateway tools (`dsh_discover_tools` + `dsh_call_tool`). */
 export const META_GATEWAY_ESTIMATED_BYTES = 1_850
 
@@ -49,6 +49,8 @@ export interface SupplementGroupMeta {
   readonly description: string
   readonly defaultMode: SupplementGroupMode
   readonly tools: readonly string[]
+  /** Subset of `tools` that stay `'lazy'` even when the group mode is `'eager'` (unless overridden). */
+  readonly defaultLazyTools?: readonly string[]
 }
 
 export interface ReplaceGroupMeta {
@@ -59,6 +61,8 @@ export interface ReplaceGroupMeta {
   readonly nativeLabel: string
   readonly defaultMode: ReplaceGroupMode
   readonly tools: readonly string[]
+  /** Subset of `tools` that stay `'lazy'` even when the group mode is `'replace'` (unless overridden). */
+  readonly defaultLazyTools?: readonly string[]
   readonly replacementGuidance: string
 }
 
@@ -67,8 +71,8 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
     id: 'memory_core',
     kind: 'supplement',
     label: 'Mnemon 核心记忆与文档',
-    description: '日常热记忆读写、检索与项目文档（runtime_memory / recall / remember / document_*）',
-    defaultMode: 'eager',
+    description: '日常热记忆读写、检索与项目文档（runtime_memory / recall / remember / document_*），默认按需发现',
+    defaultMode: 'lazy',
     tools: [
       'mnemon_runtime_memory',
       'mnemon_recall',
@@ -84,11 +88,19 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
     id: 'delivery_skills',
     kind: 'supplement',
     label: '交付物、技能与工作区扩展',
-    description: '成果交付（present）、DSH 技能、网页全文抓取、图片读取与 Worktree 管理',
+    description: '技能加载（skill 常驻）；成果交付、网页抓取、图片读取与 Worktree 管理默认按需发现',
     defaultMode: 'eager',
     tools: [
       'present',
       'skill',
+      'create_skill',
+      'web_fetch',
+      'read_image',
+      'working_directory',
+      'create_worktree',
+    ],
+    defaultLazyTools: [
+      'present',
       'create_skill',
       'web_fetch',
       'read_image',
@@ -114,13 +126,18 @@ export const SUPPLEMENT_GROUPS: readonly SupplementGroupMeta[] = [
   {
     id: 'goals_teams_workflow',
     kind: 'supplement',
-    label: '目标、团队任务与多代理工作流',
-    description: '长时目标（goal）、团队共享任务板、JS 多代理 workflow 与 Plan 模式退出',
+    label: '目标、时间线、团队任务与多代理工作流',
+    description: '长时目标（goal）、Timeline 任务树、团队共享任务板、JS 多代理 workflow 与 Plan 模式退出',
     defaultMode: 'lazy',
     tools: [
       'get_goal',
       'create_goal',
       'update_goal',
+      'timeline_tree',
+      'timeline_tasks',
+      'timeline_read',
+      'timeline_reply',
+      'timeline_pull',
       'team_task_create',
       'team_task_list',
       'team_task_get',
@@ -197,6 +214,17 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
       'local_agent_result',
       'local_agent_cancel',
     ],
+    defaultLazyTools: [
+      'subagent',
+      'subagent_fork',
+      'list_agents',
+      'wait_agent',
+      'list_subagent_models',
+      'octopus_status',
+      'octopus_cancel',
+      'local_agent_status',
+      'local_agent_cancel',
+    ],
     replacementGuidance: SUBAGENT_REPLACEMENT_GUIDANCE,
   },
   {
@@ -249,6 +277,7 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     nativeLabel: 'run_command / manage_task',
     defaultMode: 'replace',
     tools: ['bash', 'job_output', 'job_list', 'job_kill'],
+    defaultLazyTools: ['job_output', 'job_list', 'job_kill'],
     replacementGuidance:
       'Use Antigravity’s native `run_command` for ordinary local or read-only commands that need no host credentials or DSH runtime environment variables. For Git commits or pushes, authenticated remote operations, or commands that depend on host HOME credentials or DSH runtime environment variables, use `mcp_dsh-tools_bash` in the project working directory. Use `mcp_dsh-tools_job_*` for DSH-managed background jobs. The native terminal may use an isolated account HOME.',
   },
@@ -367,14 +396,20 @@ export function resolveToolExposure(
     }
   }
 
+  const isDefaultLazy = Boolean(group.defaultLazyTools?.includes(toolName))
   if (group.kind === 'replace') {
     const repMode = effective.replace[group.id]
-    const mode: ToolExposureMode = repMode === 'replace' ? 'eager' : repMode === 'lazy' ? 'lazy' : 'off'
+    const mode: ToolExposureMode = repMode === 'replace'
+      ? (isDefaultLazy ? 'lazy' : 'eager')
+      : repMode === 'lazy'
+        ? 'lazy'
+        : 'off'
     return { mode, group, replacedNative: repMode === 'replace', overridden: false }
   }
 
+  const groupMode = effective.groups[group.id]
   return {
-    mode: effective.groups[group.id],
+    mode: groupMode === 'eager' && isDefaultLazy ? 'lazy' : groupMode,
     group,
     replacedNative: false,
     overridden: false,

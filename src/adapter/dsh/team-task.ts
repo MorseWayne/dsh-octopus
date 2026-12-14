@@ -85,9 +85,9 @@ export class TeamTasks {
 }
 
 export const teamBriefParameters = {
-  taskId: {type: 'string', description: 'Existing native Team card (task-N). Reuses its title, details and acceptance criteria.'},
-  prompt: {type: 'string', description: 'With taskId, optional additional requirements. Otherwise supply the self-contained goal, scope, constraints and acceptance criteria.'},
-  description: {type: 'string', description: 'Short display title in the user’s language (up to 200 characters). Defaults to the card title with taskId, required otherwise.'},
+  taskId: {type: 'string', description: 'Team card ID (task-N) to reuse.'},
+  prompt: {type: 'string', description: 'Self-contained goal, scope and checks (or extra notes with taskId).'},
+  description: {type: 'string', description: 'Short UI title in user language (<=200 chars; optional with taskId).'},
 } as const;
 
 export function boundTaskBrief(task: TeamTaskView, args: DelegateArgs) {

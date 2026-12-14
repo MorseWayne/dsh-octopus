@@ -142,6 +142,7 @@ export interface ManagedAcpSession {
   hasMcpServers?: boolean
   supportsSystemPromptAppend?: boolean
   appliedSystemHash?: string | null | undefined
+  appliedSystemText?: string | null | undefined
   appliedCompactionId?: string | null | undefined
   contextUsed: number | null
   contextSize: number
@@ -942,9 +943,10 @@ export class AcpSessionPool extends EventEmitter {
     this.invalidate(key, new SessionPolicyChangedError())
   }
 
-  recordAppliedSystemHash(session: ManagedAcpSession, hash: string): void {
+  recordAppliedSystemHash(session: ManagedAcpSession, hash: string, text?: string | null): void {
     if (!this.owns(session)) return
     session.appliedSystemHash = hash
+    if (text !== undefined) session.appliedSystemText = text
     this.deps.sessionIndex?.updateMeta(session.dshSessionKey, { appliedSystemHash: hash })
   }
 
