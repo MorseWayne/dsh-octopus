@@ -3,8 +3,8 @@ import type { LocalAgentExecutionRequest, LocalAgentExecutionResult } from '../d
 
 export type { LocalAgentExecutionRequest, LocalAgentExecutionResult };
 export interface AgentAdapter {
-  /** A volatile Host grant. Never store its projections in the CLI cache. */
-  readonly nativeLogin?: Pick<import('../engines/opencode/native-login.ts').NativeLogin, 'automatic' | 'project'>;
+  /** Only project the current native catalog for an owner. Keep it out of the shared CLI cache. */
+  readonly nativeLogin?: Pick<import('../engines/opencode/native-login.ts').NativeLogin, 'load' | 'project'>;
   /** CLI-backed adapters require a probed executable. In-process adapters can run without one. */
   readonly requiresExecutable?: boolean;
   /** Account-backed child sessions require a live DSH root. */

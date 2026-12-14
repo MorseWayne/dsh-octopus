@@ -646,7 +646,6 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
                               ? meta.origin : undefined;
                             return m.id + ' · ' + openCodeModelDetail({id:m.id,openCode:{anonymous:meta.anonymous === true,price,
                               ...(origin && {origin}),
-                              ...('automatic' in meta && meta.automatic === true && {automatic:true}),
                               ...('nativeChat' in meta && meta.nativeChat === true && {nativeChat:true})}},t);
                           }).join(' · ')}
                         </div>

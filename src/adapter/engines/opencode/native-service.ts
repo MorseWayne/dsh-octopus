@@ -94,7 +94,7 @@ async function inspect(service: Service, signal: AbortSignal) {
   const { integrations, providers, models, snapshot } = await catalog(service, signal);
   const targets = nativeTextTargets(service.instance, integrations, providers, models);
   signal.throwIfAborted();
-  return { snapshot, targets, integrations };
+  return { snapshot, targets, integrations, providers, models };
 }
 
 // Only the host's fixed directory diagnostic can cross the service boundary.
@@ -116,7 +116,7 @@ export async function readLoginCatalog(caller: AbortSignal) {
   } catch (error) { throw serviceFailure(error); }
 }
 
-// Only a thread created by this grant's pinned ACP process may reach this
+// Only a thread created by the pinned ACP process may reach this
 // reader. Never list sessions, fetch a different thread or return native rows.
 export async function readLoginHistory(caller: AbortSignal, thread: string, mode: string, model: string,
   previous?: LoginHistory, result?: LoginResult) {
@@ -133,13 +133,15 @@ export async function readLoginHistory(caller: AbortSignal, thread: string, mode
   } finally { await service.close(); }
 }
 
-export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void): Promise<ProviderSnapshot> {
+export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void,
+  observeLogin?: (models: Map<string, string>) => void): Promise<ProviderSnapshot> {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
   try {
     const service = await lockService(signal);
     try {
-      const { snapshot, targets } = await inspect(service, signal);
+      const { snapshot, targets, integrations, providers, models } = await inspect(service, signal);
       observe?.(targets);
+      observeLogin?.(loginCatalog(integrations, providers, models));
       return snapshot;
     } finally { await service.close(); }
   } catch (error) { throw serviceFailure(error); }

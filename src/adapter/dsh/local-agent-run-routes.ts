@@ -72,7 +72,10 @@ export interface LocalAgentRouteActions {
   allowFollowUp?: (runId: string, request: Request, path: string) => boolean;
   delete?: (runId: string, options?: { discardWorktree?: boolean; onlySettled?: boolean }) => Promise<{ ok: true; runId: string } | { ok: false; status: number; error: string }>;
   start?: (req: LocalAgentStartRequest, request?: Request) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
-  preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<{ ok: true; selection: LocalAgentPreviewSelection } | { ok: false; refused: true; error: string }>;
+  preview?: (req: LocalAgentPreviewRequest, request?: Request) => Promise<
+    | { ok: true; selection: LocalAgentPreviewSelection }
+    | { ok: false; status?: number; refused: true; error: string; sessionIds?: string[] }
+  >;
   resume?: (runId: string, prompt: string, options?: LocalAgentResumeOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
   queue?: (runId: string, req: LocalAgentQueueRequest) => Promise<{ ok: true; runId: string; queued?: number; steered?: boolean; turn?: number } | { ok: false; status: number; error: string }>;
   handoff?: (runId: string, req: LocalAgentHandoffRequest) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; status: number; error: string }>;
@@ -826,6 +829,7 @@ const routeSchema = z.strictObject({
   refresh: z.boolean().optional(),
 });
 const previewSchema = routeSchema.extend({
+  sessionId: optionalText,
   requiresImageAttachment: z.boolean().optional(), requiresAdditionalReadRoots: z.boolean().optional(),
 });
 const startSchema = routeSchema.extend({ requireTaskReport: z.boolean().optional(), prompt: z.string().trim().max(200000), description: optionalText,

@@ -38,14 +38,21 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
 }) {
   const locale = t('language') === 'zh' ? 'zh' : 'en';
   const discovery = React.useSyncExternalStore(status.subscribe,status.snapshot,status.snapshot);
-  const { busy, error } = discovery;
+  const { error } = discovery;
   React.useEffect(() => { void status.load(false); }, [status]);
   const config = effectiveLocalAgentsConfig(draft.localAgents);
   const saved = effectiveLocalAgentsConfig(savedAgents);
   const savedOpenCodeEnabled = saved.agents.opencode?.enabled === true;
-  const { loginState } = useMergedLocalStatuses(discovery.agents, savedOpenCodeEnabled);
+  const { agents: mergedAgents, loginState, store: loginStore, sameOrigin } = useMergedLocalStatuses(discovery.agents, savedOpenCodeEnabled);
+  const busy = discovery.busy || (savedOpenCodeEnabled && loginState.busy);
+  const refreshModels = () => Promise.all([status.load(true), savedOpenCodeEnabled && sameOrigin && loginStore.refresh()]);
+  function currentAgents(snapshot: typeof discovery) {
+    const current = loginStore.snapshot().status;
+    if (snapshot === discovery && current === loginState.status) return mergedAgents;
+    return mergeOpenCodeLoginStatus(snapshot.agents, current, { savedEnabled: savedOpenCodeEnabled });
+  }
   function inputs(snapshot: typeof discovery) {
-    const merged = mergeOpenCodeLoginStatus(snapshot.agents, loginState.status, { savedEnabled: savedOpenCodeEnabled });
+    const merged = currentAgents(snapshot);
     const available = (snapshot.error ? [] : merged ?? []).filter(s => localAgentEnabled(config, s.id, s.manifest));
     const failure = snapshot.error || (!snapshot.agents ? (locale === 'zh' ? '等待本机探测' : 'Waiting for local discovery') : undefined);
     return [available, authorized, config, rows, draft.effortProfile, draft.scenarioRoutes, failure] as const;
@@ -75,14 +82,13 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
   const participationHint = React.useId();
   const ocAuto = config.agents.opencode?.enabled && automaticParticipation('opencode', config);
   const ocStatus = local.find(s => s.id === 'opencode');
-  const ocIssue = ocAuto && !busy && !error && (openCodeIssue(ocStatus, t) ||
-    (!hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
+  const ocIssue = ocAuto && !busy && !error && !loginState.error &&
+    ((ocStatus?.code !== 'opencode_model' && openCodeIssue(ocStatus, t)) ||
+      (!hasAutomaticOpenCodeModel(ocStatus) && t('routeOpenCodeExcluded')));
   function efforts(endpoint:RouteEndpoint | undefined) {
     if (!endpoint) return [];
     if (endpoint.channel==='dsh') return catalog?.groups.find(g=>g.id===endpoint.provider)?.models.find(m=>m.id===endpoint.model)?.reasoning?.efforts.map(e=>e.id) ?? [];
-    const baseAgents = status.snapshot().agents;
-    const merged = mergeOpenCodeLoginStatus(baseAgents, loginState.status, { savedEnabled: savedOpenCodeEnabled });
-    const agentStatus = merged?.find(s => s.id === endpoint.agent);
+    const agentStatus = currentAgents(status.snapshot())?.find(s => s.id === endpoint.agent);
     const model = agentStatus?.models.find(m => m.id === endpoint.model);
     return model && agentStatus ? availableModelEfforts(agentStatus, model, endpoint.accountId) ?? [] : [];
   }
@@ -132,12 +138,15 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
   async function suggest(mode: 'fill' | 'replace') {
     const signal = active.current!.signal;
     let snapshot = discovery;
+    let loginModels = JSON.stringify(loginState.status?.models);
     const load = async () => {
-      await status.load(true);
+      await refreshModels();
       snapshot = status.snapshot();
+      loginModels = JSON.stringify(loginStore.snapshot().status?.models);
       return recommendScenarioRoutes(...inputs(snapshot));
     };
-    const current = () => !signal.aborted && sourcesCurrent() && status.snapshot() === snapshot;
+    const current = () => !signal.aborted && sourcesCurrent() && status.snapshot() === snapshot &&
+      JSON.stringify(loginStore.snapshot().status?.models) === loginModels;
     setActionBusy(true);
     setFillNotice(null);
     setReplacePreview(null);
@@ -250,7 +259,7 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
   return <section className="dtr-section">
     <div className="dtr-local-cards-head"><h3 id={headingId} ref={heading} tabIndex={-1}>{t('scenarioRouting')}</h3>
       <div className="dtr-scenario-actions" aria-busy={actionBusy}>
-        <button type="button" disabled={busy || actionBusy} onClick={() => void status.load(true)}>{t('routeRefresh')}</button>
+        <button type="button" disabled={busy || actionBusy} onClick={() => void refreshModels()}>{t('routeRefresh')}</button>
         <button type="button" disabled={actionDisabled} onClick={() => void suggest('fill')}>{t('scenarioFill')}</button>
         <button type="button" ref={previewButton} disabled={actionDisabled} onClick={() => void suggest('replace')}>{t('scenarioPreviewReplace')}</button>
       </div>
@@ -285,8 +294,10 @@ export function ScenarioRoutes({ t, draft, editor, catalog, grants, disabled, sa
       <div className="dtr-muted" id={participationHint}>
         {t('routeParticipationHint')}{config.agents.opencode?.enabled && ' ' + t('routeOpenCodeLimit')}
       </div>
-      {ocStatus && loginState.status?.enabled && loginState.status.automaticProvider &&
-        <span role="status" className="dtr-muted">{t('routeNativeAutoActive', { provider: loginState.status.automaticProvider })}</span>}
+      {savedOpenCodeEnabled && loginState.error && !busy && <span role="alert" className="dtr-text-warn">
+        {locale === 'zh' ? '无法读取原生模型。请核对 DSH 所有者登录和 OpenCode 本机服务，再刷新模型。'
+          : 'Cannot load signed-in models. Check DSH owner sign-in and the local OpenCode service, then refresh models.'}
+      </span>}
       {ocIssue && <span role="status" className="dtr-text-warn">OpenCode · {ocIssue}</span>}
     </fieldset>
     {(routes['*']?.primary || routes['*']?.fallback) && <p className="dtr-muted">{locale==='zh'?'已设置全局兜底模型。没有更具体的规则时，使用该模型，而不是此通道偏好。':'A global fallback model is configured. It takes precedence over this channel preference when no more specific rule matches.'}</p>}

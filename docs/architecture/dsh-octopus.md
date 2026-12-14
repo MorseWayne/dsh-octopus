@@ -41,7 +41,7 @@ DSH Octopus 是与 Orca 工作方式对齐的多代理开发工作台。核心�
 
 **第二层 · 任务工作台运行时**位于 `src/adapter/dsh/`。界面操作与 `local_agent_delegate` 共用运行记录、轮次、取消、队列、输出与续跑。派前检查先于建树。工作树从任务起点隔离脏工作区，保留可审查的 diff，由显式操作合并或丢弃。写边界决定可以改哪里，审批策略决定某项操作由谁批准，两者分别检查。每轮按授权建立 Reverse MCP 能力桥，随轮次回收。仅适配层可以引入 DSH 运行时包。UI 通过核心类型、工具结果和宿主路由读取状态，与适配层互不导入。
 
-**第三层 · 执行器与协议**位于 `src/adapter/agents/`。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。CodexAdapter 通过 App Server JSON-RPC 探测和执行。第一阶段的 AGY 适配器沿用 CLI 探测与 ACP 执行。第二阶段将独立插件 `@morsewayne/dsh-agy-acp` 的完整实现并入 `src/adapter/engines/agy/`，由同一个进程内引擎服务主提供方与委派适配器。OpenCode 2.5.1 通过同一 SPI 接入。启用后可点名或绑定场景，另开 `autoParticipate` 才会把确认免费的免密模型加入自动候选。具名账号按完整模型 ID 和账号绑定核验。工作树和直接写入还需满足各自的开关、全局策略、模型能力及父会话授权。见 [OpenCode 使用说明](../opencode.zh.md)。
+**第三层 · 执行器与协议**位于 `src/adapter/agents/`。向 `AgentAdapterRegistry` 注册含有 `manifest`、`probe`、`executeTurn` 的对象即可扩展。探测返回实时模型和可选账号，执行消费最终账号、模型、工作目录、写边界、取消信号及续跑上下文。CodexAdapter 通过 App Server JSON-RPC 探测和执行。第一阶段的 AGY 适配器沿用 CLI 探测与 ACP 执行。第二阶段将独立插件 `@morsewayne/dsh-agy-acp` 的完整实现并入 `src/adapter/engines/agy/`，由同一个进程内引擎服务主提供方与委派适配器。OpenCode 2.5.1 通过同一 SPI 接入。启用后可点名或绑定场景，另开 `autoParticipate` 才会把确认免费的免密模型和所有可执行的原生登录模型加入自动候选。具名账号按完整模型 ID 和账号绑定核验。工作树和直接写入还需满足各自的开关、全局策略、模型能力及父会话授权。见 [OpenCode 使用说明](../opencode.zh.md)。
 
 ### 接入下一个执行器：先做一个只能回答文本的版本
 

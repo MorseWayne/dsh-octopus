@@ -184,7 +184,9 @@ export class TeamRouter {
     const login = createNativeLogin(() => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
-    }, () => this.localAgents.discovery.invalidate(), identities?.reservedLocalModels);
+    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true,
+      identities?.reservedLocalModels);
+    this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
@@ -211,7 +213,7 @@ export class TeamRouter {
     if (identities) installOpenCodeAccounts(ctx, {
       manage: action => identities.manage(owner, action),
       busy: identities.busy,
-      changed: () => this.localAgents.discovery.invalidate(),
+      changed: () => { login.invalidateCatalog(); this.localAgents.discovery.invalidate(); },
     });
   }
 
@@ -537,7 +539,8 @@ export class TeamRouter {
     if (typeof this.ctx.tools.guard === 'function') this.reviewed.install();
     this.localAgents.install();
     installOctopusCommand(this.ctx, this.localAgents, () => readRoutingConfig(this.configuration),
-      () => this.agyEngine.active ? formatAgyStatusReport(this.agyEngine.pool.getStatus()) : this.agyEngine.getCoInstallConflict().reason);
+      () => this.agyEngine.active ? formatAgyStatusReport(this.agyEngine.pool.getStatus()) : this.agyEngine.getCoInstallConflict().reason,
+      agent => this.isLiveRoot(agent));
     this.ctx.inject(['systemPrompt'], child => {
       let order = FALLBACK_SECTION_ORDER;
       try {

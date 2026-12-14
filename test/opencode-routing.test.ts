@@ -221,6 +221,32 @@ test('a fresh user selects and saves the full keyless ID without an account or a
   editor.dispose();
 });
 
+test('automatic OpenCode can choose signed-in models alongside a keyless default, while explicit routes stay independent', () => {
+  const signed = (id: string) => ({ id, label: id, efforts: [],
+    openCode: { anonymous: false, price: 'unknown' as const, origin: 'native' as const } });
+  const first = signed('plan/same'), second = signed('studio/same');
+  const mixed = { ...status(), models: [{ ...free, isDefault: true }, first, second] };
+  const auto = settings(true);
+  const off = settings(false);
+  const choose = (config: typeof auto, extra = {}) => selectLocalAgentTarget(config, [mixed], { ...request, ...extra });
+  assert.equal(choose(auto).model, free.id, 'Signing in does not replace the existing keyless default');
+  assert.equal(choose(auto, { constraints: { requireFreeOpenCode: true } }).model, free.id);
+  assert.equal(recommendScenarioRoutes([mixed], undefined, auto).engineering?.fallback?.model, first.id);
+  const signedOnly = { ...mixed, models: [first, second] };
+  assert.equal(selectLocalAgentTarget(auto, [signedOnly], request).nativeLogin, 'automatic');
+  const routes = recommendScenarioRoutes([signedOnly], undefined, auto);
+  assert.equal(routes.engineering?.primary?.model, first.id);
+  assert.equal(routes.engineering?.fallback?.model, second.id);
+  assert.equal(recommendScenarioRoutes([mixed], undefined, off).engineering?.primary, undefined);
+  assert.throws(() => choose(off));
+  assert.equal(choose(off, { agent: 'opencode', requestedModel: second.id }).nativeLogin, 'explicit');
+  assert.equal(choose(off, { scenarioRoutes: routes }).model, first.id);
+  assert.throws(() => choose(off, { agent: 'opencode', requestedModel: 'same' }));
+  assert.throws(() => choose(auto, { agent: 'opencode', requestedModel: second.id, accountId }));
+  assert.throws(() => choose(auto, { agent: 'opencode', requestedModel: first.id, constraints: { requiresMcpBridge: true } }));
+  assert.equal(selectLocalAgentTarget(auto, [{ ...mixed, models: [second] }], request).model, second.id);
+});
+
 test('manual handoff never preselects an opted-out fallback, even when the source is opted out', () => {
   const codex = {id:'codex',label:'Codex',enabled:true,available:true,probedAt:1,models:[{id:'test',label:'Test',efforts:[]}]};
   const agy = {...codex,id:'agy',label:'AGY',autoParticipate:false};

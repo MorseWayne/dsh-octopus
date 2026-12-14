@@ -47,7 +47,7 @@ import {
   isDelegatedApprovalPolicy,
   executorInputRefusal, executorRefusal, manifestRefusal, missingManifestCapability,
   AccountModelUnsupportedError, chooseAccount, confirmedUnavailable,
-  localAgentEnabled, participatesInRoute,
+  localAgentEnabled, participatesInRoute, automaticParticipation,
   type LocalAgentSelectionMode,
   routeSummary,
   formatLocalAgentLabel,
@@ -110,7 +110,7 @@ import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
 import { loginIntent, loginPreviewCurrent, loginTurn } from '../engines/opencode/native-login.ts';
 import { sameOriginLoginWorkbench } from './opencode-account-route.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH } from '../../core/local-agent-runs.ts';
-import { loginModel, nativeLoginModel } from '../../core/opencode-login.ts';
+import { loginModel, mayUseNativeLogin, nativeLoginModel } from '../../core/opencode-login.ts';
 import type { ToolStep } from '@deepseek-ai/dsh-tools';
 import { isTeamBoardQuery, type ReviewedCoverage } from './reviewed-coverage.ts';
 import { captureOpenCodeContext, type ContextRequest } from './opencode-context.ts';
@@ -1969,8 +1969,9 @@ export class LocalAgentTools {
     const rule = scenarioRule(routing.scenarioRoutes, cat.id);
     const openCodeRoute = requestedAgent === 'opencode' ||
       (!requestedAgent && [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === 'opencode'));
-    const strict = (openCodeRoute || (includeNativeLogin && !requestedAgent &&
-      this.adapterRegistry.ids().includes('opencode') && this.adapterRegistry.get('opencode').nativeLogin?.automatic())) &&
+    const openCodeEnabled = !!localCfg.agents.opencode?.enabled && !!this.adapterRegistry.manifest('opencode');
+    const autoOpenCode = openCodeEnabled && automaticParticipation('opencode', localCfg);
+    const strict = (openCodeRoute || (includeNativeLogin && !requestedAgent && !rule?.primary && !rule?.fallback && autoOpenCode)) &&
       (args.requiresStrictReadOnly || args.constraints?.requiresStrictReadOnly);
     const mode = args.writeMode ?? args.constraints?.writeMode ?? (strict && args.worktree !== true ? 'read-only' : undefined);
     if (args.writeMode && args.constraints?.writeMode && args.writeMode !== args.constraints.writeMode)
@@ -2000,13 +2001,17 @@ export class LocalAgentTools {
         throw new PreparationRefused('Local policy changed during preflight; no CLI task started. Do not change channels.');
       }
     };
+    const nativeEligible = openCodeEnabled && mayUseNativeLogin(requestedAgent, requestedModel, rule, autoOpenCode) &&
+      writeBoundary === 'read-only' && accountId === undefined &&
+      openCodeUse !== 'context' && !constraints.requireFreeOpenCode && !constraints.requiresMcpBridge &&
+      !constraints.requiresImage && !constraints.requiresAdditionalReadRoots;
     const prepare = async (runSignal: AbortSignal) => {
       const route = { agent: requestedAgent, rule, model: requestedModel };
       // Smart admission carries an exact tuple through host approval. Recheck its
       // price and identity before reserving a turn, without polling other CLIs.
       const checkPrice = requestedAgent === 'opencode' && constraints.requireFreeOpenCode === true;
       const statuses = await this.discovery.probeAll(localCfg, { route, signal: runSignal,
-        includeNativeLogin: includeNativeLogin && openCodeUse !== 'context' && !constraints.requireFreeOpenCode,
+        includeNativeLogin: includeNativeLogin && nativeEligible,
         forceRefresh: checkPrice || args.refresh === true || constraints.requiresMcpBridge === true,
         ...(checkPrice && { boundAgent: requestedAgent }),
         ...(localCfg.priority === 'local-first' ? { dispatch: requestedAgent ?? 'auto' as const } : {}) });
@@ -2067,14 +2072,29 @@ export class LocalAgentTools {
       return { chosenStatus, selection, billing };
     };
     return { cat, localCfg, approvalPolicy, requestedWorktree, initialAllowWrite, autoWorktree,
-      constraints, prepare, assertPolicy, writeBoundary };
+      constraints, prepare, assertPolicy, writeBoundary, nativeEligible };
   }
 
   async previewRoute(args: LocalAgentPreviewRequest, signal = this.lifetime.signal, owner?: Agent, workbench?: Request) {
     try {
-      const roots = owner ? [owner] : this.ctx.agents?.list?.().filter(agent => this.access.root(agent));
-      const caller = roots?.length === 1 ? roots[0] : undefined;
-      const route = this.prepareRoute(args, undefined, !!owner || (!!caller && sameOriginLoginWorkbench(workbench, LOCAL_AGENT_PREVIEW_PATH)));
+      const isWorkbench = sameOriginLoginWorkbench(workbench, LOCAL_AGENT_PREVIEW_PATH);
+      if (owner && args.sessionId && args.sessionId !== String(owner.id))
+        throw new PreparationRefused('The owning session changed.');
+      const roots = owner ? [owner] : (this.ctx.agents?.list?.().filter(agent => this.access.root(agent)) ?? []);
+      const chooseOwner = (error: string) => ({
+        ok: false as const, status: 409, refused: true as const, error,
+        sessionIds: roots.map(agent => String(agent.id)),
+      });
+      const caller = isWorkbench && args.sessionId ? roots.find(agent => String(agent.id) === args.sessionId)
+        : roots.length === 1 ? roots[0] : undefined;
+      // Only prepare the plan until the root is known; no probe runs before the owner check.
+      const route = this.prepareRoute(args, undefined, !!owner || isWorkbench);
+      if (isWorkbench && !caller && (args.sessionId || route.nativeEligible)) {
+        return chooseOwner(roots.length ? 'Select the owning session' : 'Open the owning root session before previewing this route');
+      }
+      if (!owner && workbench && !isWorkbench && route.nativeEligible) {
+        throw new PreparationRefused(openCodeMessage('opencode_denied'));
+      }
       if (caller) this.checkParent(caller, route.writeBoundary, resolveWorkingDirectory(this.ctx, caller));
       const { selection, chosenStatus } = await route.prepare(AbortSignal.any([signal, this.lifetime.signal]));
       if (caller) this.checkParent(caller, route.writeBoundary, resolveWorkingDirectory(this.ctx, caller));
@@ -3179,9 +3199,8 @@ export class LocalAgentTools {
     }
     return [...active].filter(id => {
       if (mode === 'all') return true;
-      if (!participatesInRoute(id, this.adapterRegistry.manifest(id), {}, localCfg, this.adapterRegistry.get(id).nativeLogin?.automatic())) return false;
-      if (id !== 'opencode') return true;
-      return this.discovery.automaticReady(localCfg, id);
+      // A cold OpenCode catalog is not a reason to hide an enabled participant.
+      return participatesInRoute(id, this.adapterRegistry.manifest(id), {}, localCfg);
     });
   }
 

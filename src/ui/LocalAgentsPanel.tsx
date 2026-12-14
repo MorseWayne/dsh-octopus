@@ -266,7 +266,7 @@ export function LocalAgentsPanel({
   const store = localStatusView(localDiscoveryKey(savedLocalCfg));
   const storeView = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const { agents: rawStatuses, checkedAt, expiresAt, fresh, busy, error: probeError } = statusSnapshot ?? storeView;
-  const { agents: statuses, loginState } = useMergedLocalStatuses(rawStatuses, savedLocalCfg.agents.opencode?.enabled === true);
+  const { agents: statuses, store: loginStore, sameOrigin } = useMergedLocalStatuses(rawStatuses, savedLocalCfg.agents.opencode?.enabled === true);
   const sharedAgyStore = getSharedStatusStore();
   const subscribeAgyPassive = React.useCallback(
     (listener: () => void) => (agyStatus !== undefined ? () => {} : sharedAgyStore.subscribePassive(listener)),
@@ -776,9 +776,7 @@ export function LocalAgentsPanel({
         const hasAnonymous = summary.models.some(openCodeAnonymous);
         const hasNative = summary.models.some(nativeLoginModel);
         const keyRequired = id === 'opencode' && summary.state === 'ready' && !hasAnonymous && !hasNative;
-        const nativeProviders = loginState.status?.enabled && loginState.status.providers.length
-          ? loginState.status.providers
-          : [...new Set(summary.models.filter(nativeLoginModel).map(m => m.id.split('/', 1)[0]!).filter(Boolean))];
+        const nativeProviders = [...new Set(summary.models.filter(nativeLoginModel).map(m => m.id.split('/', 1)[0]!).filter(Boolean))];
         const accountText = keyRequired ? t('routeAccountOnly')
           : id === 'opencode' && summary.state === 'ready' && hasNative
             ? t(hasAnonymous ? 'localAgentsModeKeylessAndNative' : 'localAgentsModeNative', { providers: nativeProviders.join(zh ? '、' : ', ') })
@@ -926,8 +924,12 @@ export function LocalAgentsPanel({
               </div>
             )}
 
+            {id === 'opencode' && entry.enabled && !accountsOpen && <span className="dtr-muted">
+              {zh ? '保存后可直接使用 OpenCode 已登录的模型。只读任务可能消耗订阅额度或产生费用。'
+                : 'After saving, read-only tasks can use your signed-in OpenCode models and may consume subscription quota or incur charges.'}
+            </span>}
             {modelsDisclosure}
-            {id === 'opencode' && (accountsOpen || summary.state === 'ready' || Boolean(loginState.status?.enabled)) &&
+            {id === 'opencode' && (accountsOpen || summary.state === 'ready') &&
               summary.freshness !== 'checking' && summary.freshness !== 'refreshing' &&
               <ControlledModels t={t} onOpenRouting={onOpenRouting}
                 status={summary.savedEnabled && summary.freshness === 'live' && !hasDraftChange &&
@@ -1043,7 +1045,10 @@ export function LocalAgentsPanel({
               <small className="dtr-muted">{t('localAgentsCheckedAt', { time: new Date(checkedAt).toLocaleString(locale) })}</small>
             )}
           </div>
-          <button type="button" disabled={busy} onClick={() => void store.load(true)}>
+          <button type="button" disabled={busy} onClick={() => {
+            void store.load(true);
+            if (sameOrigin && savedLocalCfg.agents.opencode?.enabled) void loginStore.refresh();
+          }}>
             {busy ? t(statuses ? 'localAgentsUpdating' : 'localAgentsRefreshing') : t('localAgentsRefresh')}
           </button>
         </div>

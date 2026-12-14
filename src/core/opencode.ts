@@ -155,6 +155,12 @@ export function openCodeSupportsMcp(status: LocalAgentStatus, model: string, acc
   return allowedOpenCodeModel(model) && named?.tools === true;
 }
 
+export function canProjectLogin(status: LocalAgentStatus) {
+  return status.id === 'opencode' && status.enabled && status.version === OPEN_CODE_VERSION &&
+    status.signedIn !== false && !status.coInstallConflict?.detected &&
+    ((status.available && !status.code) || status.code === 'opencode_model');
+}
+
 /** Observations from initialize. None grants access to a tool or an account. */
 export interface OpenCodeDeclarations {
   loadSession: boolean;

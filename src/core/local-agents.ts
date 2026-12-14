@@ -144,7 +144,6 @@ export interface LocalAgentModelEntry {
     anonymous: boolean;
     price: OpenCodePrice;
     origin?: 'zen' | 'local' | 'native';
-    automatic?: boolean;
     declared?: OpenCodeDeclaredCapabilities;
     zenDeclared?: OpenCodeDeclaredCapabilities;
     nativeChat?: true;
@@ -233,13 +232,13 @@ export function automaticParticipation(id: BuiltinLocalAgentId, config?: LocalAg
 }
 
 export function participatesInRoute(id: string, manifest: AgentCapabilityManifest | undefined,
-  request: LocalAgentParticipationRequest, config?: LocalAgentsConfig, nativeAutomatic = false): boolean {
+  request: LocalAgentParticipationRequest, config?: LocalAgentsConfig): boolean {
   const policy = builtinManifest(id)?.routingParticipation ?? (manifest?.id === id ? manifest.routingParticipation : undefined);
   if (request.agent === id) return true;
   // Opting out narrows the built-in executor to explicit routes, never its model or account inventory.
   if (policy !== 'explicit' && (!isBuiltinLocalAgentId(id) || automaticParticipation(id, config))) return true;
   if (request.agent) return false;
-  if (id === 'opencode' && config?.agents.opencode?.enabled && (automaticParticipation(id, config) || nativeAutomatic) &&
+  if (id === 'opencode' && config?.agents.opencode?.enabled && automaticParticipation(id, config) &&
       !request.rule?.primary && !request.rule?.fallback) return true;
   return [request.rule?.primary, request.rule?.fallback].some(e => e?.channel === 'local' && e.agent === id && (!request.model || e.model === request.model));
 }
@@ -1030,11 +1029,7 @@ function automaticOpenCodeModel(model: LocalAgentModelEntry): boolean {
 
 export function hasAutomaticOpenCodeModel(status?: LocalAgentStatus): boolean {
   return status?.id === 'opencode' &&
-    status.models.some(m => automaticOpenCodeModel(m) && availableModelEfforts(status, m) !== undefined);
-}
-
-export function hasAutomaticLogin(status: LocalAgentStatus) {
-  return status.id === 'opencode' && status.models.some(m => nativeLoginModel(m) && m.openCode?.automatic === true);
+    status.models.some(m => (automaticOpenCodeModel(m) || nativeLoginModel(m)) && availableModelEfforts(status, m) !== undefined);
 }
 
 /** Only definitive discovery failures permit crossing channels before a turn starts. */
@@ -1062,7 +1057,7 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
   if (status.id === 'opencode') {
     if (pin === undefined) {
       if ((!openCodeAnonymous(model) && !nativeLoginModel(model)) || !openCodeModelAvailable(status, model.id)) {
-        excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' is unavailable for keyless OpenCode dispatch.'});
+        excluded.push({agent: status.id, reason: 'account-mismatch', detail: model.id + ' is unavailable without an explicit OpenCode binding.'});
         return;
       }
       return supportsImage() ? { quotaState: quotaForModel(manifest, model, status) } : undefined;
@@ -1172,7 +1167,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   }
   const declared = new Map(statuses.map(s => [s.id, manifestFor(s)]));
   const named = { agent: request.agent };
-  statuses = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), participation, config, hasAutomaticLogin(s)));
+  statuses = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), participation, config));
   const excluded: Exclusion[] = [];
   const options: LocalOption[] = [];
   const add = (endpoint: RouteEndpoint | undefined, mode: LocalAgentSelectionMode, lock?: string) => {
@@ -1193,7 +1188,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
   const hasChain = !!(rule?.primary || rule?.fallback);
   // An explicit local agent/model can override the chain. Automatic dispatch stays within it.
   if (!hasChain || requestedModel || (request.agent && !options.some(o => o.endpoint.agent === request.agent))) {
-    const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named, config, hasAutomaticLogin(s))).flatMap(status => status.models.map(model => ({
+    const defaults = statuses.filter(s => participatesInRoute(s.id, manifestFor(s), named, config)).flatMap(status => status.models.map(model => ({
       endpoint: { channel: 'local' as const, agent: status.id, model: model.id }, isDefault: !!model.isDefault,
     }))).sort((a,b) => endpointRank(category,a.endpoint) - endpointRank(category,b.endpoint)
       || Number(b.isDefault) - Number(a.isDefault));
@@ -1242,7 +1237,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
       nativeLogin = constraints?.requireAutomaticNativeOpenCode || (!named && !configured) ? 'automatic' : 'explicit';
       if (account !== undefined || constraints?.requireFreeOpenCode ||
-          (nativeLogin === 'automatic' && !model.openCode?.automatic) ||
+          (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
           boundary !== 'read-only' || request.openCodeUse === 'context' || (request.openCodeUse && !named) ||
           requestedEffort || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
           constraints?.requiresImage || constraints?.requiresImageAttachment ||
@@ -1257,7 +1252,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       const configured = mode === 'scenario-primary' || mode === 'scenario-fallback';
       const automatic = constraints?.requireFreeOpenCode || (!configured && !request.agent);
       if (automatic && (!automaticParticipation(agent, config) || account !== undefined || !automaticOpenCodeModel(model))) {
-        reject('model-mismatch', model.id + ' is not eligible for automatic OpenCode routing. Only confirmed free anonymous models are eligible.');
+        reject('model-mismatch', model.id + ' is not eligible for automatic OpenCode routing. Automatic Zen routing requires a verified free anonymous model.');
         continue;
       }
       const legacy = !model.openCode && openCodeAnonymous(model) && !status.models.some(m => m.openCode);

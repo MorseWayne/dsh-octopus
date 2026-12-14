@@ -10,7 +10,7 @@ import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { publicProvider } from '../../core/opencode-local.ts';
 import { isOpenCodeStateDirectoryError } from '../../core/opencode.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
-import { loginProvider, OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
+import { OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
 
 interface Manager {
@@ -45,38 +45,23 @@ export function sameOriginLoginWorkbench(request: Request | undefined, path: str
 const serviceUnavailable = (error: unknown) =>
   accountReply({ error: isOpenCodeStateDirectoryError(error) ? 'opencode_state_directory' : 'service_unavailable' }, 409);
 
-const provider = z.string().refine(loginProvider);
 const loginAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('status') }),
   z.strictObject({ action: z.literal('canResume'), runId: z.string().regex(/^lar-[0-9a-f]{12}$/), turn: z.number().int().positive() }),
-  z.strictObject({ action: z.literal('revoke') }),
   z.strictObject({ action: z.literal('refresh') }),
-  z.strictObject({ action: z.literal('enable'), providers: z.array(provider).min(1).max(32),
-    acceptNativeHistory: z.literal(true), acceptNativeConfig: z.literal(true),
-    acceptChargesAndRetries: z.literal(true), automaticProvider: provider.optional() }),
 ]);
 
 export function openCodeLoginRoute(lifetime: AbortSignal, login: NativeLogin) {
-  lifetime.addEventListener('abort', login.revoke, { once: true });
-  const current = () => !lifetime.aborted;
-  let pending = false;
   return accountRoute('/' + OPENCODE_LOGIN_PATH, loginAction, async (action, request) => {
-    if (!request.headers.get('host') || !current()) return accountReply({ error: 'forbidden' }, 403);
+    if (!request.headers.get('host') || lifetime.aborted) return accountReply({ error: 'forbidden' }, 403);
     if (action.action === 'canResume') return { available: login.canResume(action.runId, action.turn) };
-    if (action.action === 'revoke') login.revoke();
-    if (action.action === 'status' || action.action === 'revoke') return login.status();
-    if (pending) return accountReply({ error: 'service_unavailable' }, 409);
-    pending = true;
     try {
-      const signal = AbortSignal.any([request.signal, lifetime]);
-      if (action.action === 'refresh') return await login.refresh(signal);
-      const { providers, automaticProvider } = action;
-      if (new Set(providers).size !== providers.length || (automaticProvider && !providers.includes(automaticProvider)))
-        return accountReply({ error: 'invalid_request' }, 400);
-      return await login.refresh(signal, { current, providers, ...(automaticProvider && { automaticProvider }) });
+      const result = await login.status(action.action === 'refresh');
+      lifetime.throwIfAborted();
+      request.signal.throwIfAborted();
+      return result;
     } catch (error) { return serviceUnavailable(error); }
-    finally { pending = false; }
-  }, { limit: 4096, allow: action => action.action === 'enable' });
+  });
 }
 
 const textFields = {
@@ -84,7 +69,7 @@ const textFields = {
   prompt: z.string().refine(value => safeNativeText(value, nativePromptLimit)),
 };
 const providerAction = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('readProviders'), authorize: z.literal(true) }),
+  z.strictObject({ action: z.literal('readProviders') }),
   z.strictObject({ action: z.literal('prepareText'), review: z.literal(true), offer: z.string().regex(nativeNonce), ...textFields }),
   z.strictObject({ action: z.literal('sendText'), ticket: z.string().regex(nativeNonce), ...textFields,
     confirmSend: z.literal(true), allowRetries: z.literal(true), acceptMultipleCharges: z.literal(true) }),
@@ -134,7 +119,8 @@ export function installOpenCodeProviders(ctx: Context, lifetime: AbortSignal, te
       const scope = new AbortController();
       child.effect(() => () => scope.abort(), 'octopus.openCodeProviders');
       const signal = AbortSignal.any([lifetime, scope.signal]);
-      registry.register(openCodeProviderRoute(signal, readNativeProviders, textScope));
+      const read = login?.providerReader(readNativeProviders) ?? readNativeProviders;
+      registry.register(openCodeProviderRoute(signal, read, textScope));
       if (login) registry.register(openCodeLoginRoute(signal, login));
     } catch { child.logger.warn('Octopus could not mount OpenCode provider viewing.'); }
   });

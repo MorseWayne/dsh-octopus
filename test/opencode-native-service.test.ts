@@ -33,7 +33,7 @@ const integrations = ['google', 'google-ai-plan'].map((id, i) => ({ id, name: pr
 const providers = integrations.map(({ id }) => ({ id, integrationID: id, name: privateData, settings: { key: privateData } }));
 const models = providers.map(({ id }) => model(id));
 const payloads = [info, scope(integrations), scope(providers), scope(models)];
-const action = { action: 'readProviders', authorize: true };
+const action = { action: 'readProviders' };
 const path = '/' + OPENCODE_PROVIDERS_PATH;
 const lifetime = new AbortController().signal;
 const lan = { origin: 'http://192.168.31.130:3080', host: '192.168.31.130:3080' };
@@ -196,6 +196,23 @@ nativeTest('explicit owner read verifies every peer before Basic auth and projec
   })) });
 });
 
+nativeTest('one verified provider read updates all signed-in choices without another probe or exporting the join', async () => {
+  const login = createNativeLogin(() => 'fixture', () => false, async () => new Set(['second/reserved']));
+  const handler = openCodeProviderRoute(lifetime, login.providerReader(readNativeProviders), enabled);
+  const service = [info, scope([{ id: 'private-source', connections: [methods[0]] }]),
+    scope(['first', 'second'].map(id => ({ id, integrationID: 'private-source' }))),
+    scope([['first', 'same'], ['second', 'same'], ['second', 'reserved']].map(([provider, id]) => ({
+      ...model(provider!, id), type: 'chat', status: 'active', capabilities: { input: ['text'], output: ['text'], tools: true },
+    })))];
+  mock.state.bodies = [...service, info, scope([]), scope([]), scope([])];
+  assert.equal((await handler.fetch(post())).status, 200);
+  assert.deepEqual(await login.status(), { enabled: true, providers: ['first', 'second'], models: ['first/same', 'second/same'] });
+  assert.equal(mock.state.sent.length, 4);
+  assert.equal((await handler.fetch(post())).status, 200);
+  assert.deepEqual((await login.status()).models, []);
+  assert.equal(mock.state.sent.length, 8);
+});
+
 nativeTest('a private state parent permits an ordinary 0775 leaf but never relaxes service.json or peer checks', async () => {
   for (const failure of ['mode', 'owner', 'links', 'symlink', 'size', 'mount', 'peer', '']) {
     mock = fixture();
@@ -312,18 +329,17 @@ nativeTest('native state and data require a trusted path and a same-mount privat
 });
 
 nativeTest('catalog and login expose only a state directory code, then permit an explicit retry', async () => {
-  const login = createNativeLogin(() => 'fixture', () => {}, async () => new Set());
+  const login = createNativeLogin(() => 'fixture', () => false, async () => new Set());
   const access = openCodeLoginRoute(lifetime, login);
   const handler = route();
   mock.state.directories.set(stateRoot, { link: true });
-  const grant = post({ action: 'enable', providers: ['google'], acceptNativeHistory: true, acceptNativeConfig: true,
-    acceptChargesAndRetries: true }, 'http://dsh.internal/' + OPENCODE_LOGIN_PATH);
-  for (const response of [await handler.fetch(post()), await access.fetch(grant)]) {
+  const query = post({ action: 'status' }, 'http://dsh.internal/' + OPENCODE_LOGIN_PATH);
+  for (const response of [await handler.fetch(post()), await access.fetch(query)]) {
     assert.equal(response.status, 409);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await response.json(), { error: 'opencode_state_directory' });
   }
-  assert.equal(login.status().enabled, false);
+  await assert.rejects(login.status(), { code: 'opencode_state_directory' });
   assert.equal(mock.state.connects, 0);
   assert.equal(mock.handles.size, 0);
   mock.state.directories.clear();
@@ -338,8 +354,6 @@ test('the native client recognizes only the fixed 409 directory code and clears 
   const store = createNativeLoginStore((_, signal) => nativeResponse(response, true, signal));
   assert.equal(await store.refresh(), false);
   assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: code });
-  store.clearDirectoryError();
-  assert.equal(store.snapshot().error, undefined);
   for (const invalid of [failure(privateData), failure(code, 502), failure('opencode_data_directory')]) {
     response = invalid;
     await store.refresh();
@@ -441,7 +455,7 @@ test('providers require a same-origin owner POST over HTTP or HTTPS, independent
   const read = async () => { reads++; return { partial: false, sources: [] }; };
   const handler = openCodeProviderRoute(lifetime, read);
   assert.deepEqual([handler.auth, handler.methods, handler.path], ['required', ['POST'], path]);
-  for (const request of [new Request(origin + path), post({}), post({ action: 'list' }), post({ action: 'readProviders' }),
+  for (const request of [new Request(origin + path), post({}), post({ action: 'list' }), post({ action: 'readProviders', authorize: true }),
     post({ ...action, authorize: 1 }), post({ ...action, url: origin }), post({ ...action, directory: '/' }),
     post(action, origin + path + '?x=1'), post(action, origin + path, { 'sec-fetch-site': 'cross-site' }),
     post(action, origin + path, { host: 'other.test' }), post(action, origin + path, { origin: '' }),

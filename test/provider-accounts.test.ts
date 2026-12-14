@@ -32,7 +32,7 @@ const origin = 'http://127.0.0.1:3080';
 const add = { action: 'add', label: '测试', apiKey };
 const list = { action: 'list' };
 const providersPath = '/' + OPENCODE_PROVIDERS_PATH;
-const readProviders = { action: 'readProviders', authorize: true };
+const readProviders = { action: 'readProviders' };
 const onlyNative = 'opencode/native-only';
 let nativeReads = 0;
 const trusted = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
@@ -84,6 +84,8 @@ Reflect.set(globalThis, slot, fixtures);
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const caller = context.parentURL ?? '';
+    if (caller.endsWith('/opencode/native-login.ts') && specifier === './native-service.ts')
+      return { shortCircuit: true, url: 'data:text/javascript,export const readLoginCatalog=async()=>new Map();export function readLoginHistory(){throw new Error()}' };
     if (caller.endsWith('/opencode-account-route.ts') && specifier.endsWith('/native-service.ts'))
       return { shortCircuit: true, url: 'data:text/javascript,export {createNativeProviderActions} from "' +
         new URL(specifier, caller) + '"; export const {readNativeProviders}=globalThis[Symbol.for("octopus.offline.providers")]' };

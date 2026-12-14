@@ -39,8 +39,7 @@ export function openCodeModelDetail(m: OpenCodeModelInfo, t: Translate, named = 
     : t('routeAccountOnly');
   return [
     originLabel,
-    ...(native && m.openCode?.automatic ? [t('routeNativeAuto')] : []),
-    t(price === 'free' ? 'routeFree' : price === 'paid' ? 'routePaid' : 'routeUnknownPrice'),
+    native ? t('routeNativeCost') : t(price === 'free' ? 'routeFree' : price === 'paid' ? 'routePaid' : 'routeUnknownPrice'),
     t(!named && !native && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag'),
   ].join(' · ');
 }
@@ -95,7 +94,7 @@ export function useZenGrantExpiry(status: LocalAgentStatus | undefined) {
   return next;
 }
 
-// This is the isolated probe's inventory only. Keep unauthorized billing
+// Keep unauthorized billing
 // candidates in the legacy consent editor, out of all model pickers.
 export function openCodeAccess(status: LocalAgentStatus, model: LocalAgentModelEntry) {
   if (status.id !== 'opencode') return;

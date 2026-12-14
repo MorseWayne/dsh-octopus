@@ -2160,13 +2160,13 @@ export function LocalAgentSessionInner({
 
   React.useEffect(() => {
     if (!run?.agent) return;
-    setHandoffTarget(suggestedHandoffTarget(agentStatuses, run.agent));
+    setHandoffTarget(suggestedHandoffTarget(rawAgentStatuses, run.agent));
     setHandoffApproval('');
     setHandoffShareWorktree(false);
     setHandoffModel('');
     setHandoffAccount('');
     setHandoffEffort('');
-  }, [run?.agent, run?.runId, run?.turns, agentStatuses]);
+  }, [run?.agent, run?.runId, run?.turns, rawAgentStatuses]);
 
   React.useEffect(() => {
     if (!live) {
@@ -2250,7 +2250,7 @@ export function LocalAgentSessionInner({
   };
 
   const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
-  // Handoff cannot carry a native sign-in grant into another task.
+  // Handoff does not export a native session to another task.
   const handoffTargetStatus = rawAgentStatuses.find(s => s.id === handoffTarget);
   const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
   useZenGrantExpiry(openCode ? currentAgentStatus : handoffOpen ? handoffOpenCode : undefined);

@@ -334,7 +334,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
     } finally { await workspace.close(); }
   }
   return { manifest, requiresExecutable: true, requiresParent: true,
-    ...(login && { nativeLogin: { project: login.project, automatic: login.automatic } }),
+    ...(login && { nativeLogin: { project: login.project, load: login.load } }),
     async hasRoutingAccount(id, model) {
       if (!identities?.ownsAccount) return false;
       if (model && !isOpenCodeModelId(model)) return identities.localModel?.(id, model) ?? false;

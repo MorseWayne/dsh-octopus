@@ -37,7 +37,7 @@
 
 - **Codex CLI** 擅长深度工程改造、复杂调试、代码审查与高速并行执行；
 - **Antigravity（AGY）** 擅长前沿多模型协同（Gemini / Claude）、界面视觉与广度探索，且支持多账号灵活调度；
-- **OpenCode** 可以先用免费免密模型，按需查看原生供应商、设置场景路由或开启隔离编辑。
+- **OpenCode** 可使用当前已登录的供应商和免费免密模型，支持场景路由和按需开启的隔离编辑。
 - **DSH 原生子助手与 Agent Teams** 擅长直接复用宿主配置好的 API 渠道、团队任务拆解与持久上下文。
 
 **DSH Octopus 的核心理念不是把本地 Agent 当“备胎”，而是让各家 Agent 发挥各自最擅长的能力，在同一个大脑下高效协同。**
@@ -153,7 +153,7 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 
 #### 选择自动调度范围和写入权限
 
-在 **场景路由 → 参与自动调度的代理** 勾选已启用的代理并保存。Codex、AGY 默认参与，OpenCode 须主动勾选且仅限已确认免费的免密模型。对应配置为 `routing.localAgents.agents.<id>.autoParticipate`，其中 `<id>` 为 `codex`、`agy` 或 `opencode`。
+在 **场景路由 → 参与自动调度的代理** 勾选已启用的代理并保存。Codex、AGY 默认参与，OpenCode 默认关闭。OpenCode 使用同一开关管理已确认免费的免密模型和所有符合条件的原生登录模型。对应配置为 `routing.localAgents.agents.<id>.autoParticipate`，其中 `<id>` 为 `codex`、`agy` 或 `opencode`。
 
 取消勾选后，自动选路、自动兜底和推荐填表都会跳过该代理。填表和替换建议按草稿生成。仍可点名、手动派单或指定它为场景首选和备选。已保存的主备规则与账号绑定继续生效，通道优先级和第三方适配器的规则不变。
 
@@ -163,17 +163,17 @@ dsh plugin --profile web add dsh-octopus@2.1.0
 
 OpenCode 默认关闭。以下步骤对应当前源码，旧版安装可能没有部分开关。
 
-1. 在 DSH 主机上准备[官方 OpenCode 2.5.1 Linux x64 程序](https://github.com/anomalyco/opencode/releases/tag/v2.5.1)、bwrap 和 socat。打开 **代理与账号 → OpenCode**，启用并保存，点 **刷新检测 → Octopus 可派单模型**。通常命令路径留空即可。有免费免密模型就能先试，不用添加账号。
-2. 在主会话问「请刷新本机模型，列出 OpenCode 免费免密模型，标出哪些能改代码」。主助手可用 `local_agent_status` 查询。指定模型时用完整的 `供应商/模型`。要固定某类任务，在 **场景路由** 搜索供应商或模型，选为首选或备选并保存。免密路由无需填写 `accountId`。
-3. 想让系统自动选它，在 **场景路由 → 参与自动调度的代理** 勾选 **OpenCode**，保存后运行 `/octo preview code-review` 预演。只纳入已确认免费且可用的免密模型。旧配置不会自动开启，已有主备规则仍优先。
+1. 在 DSH 主机上准备[官方 OpenCode 2.5.1 Linux x64 程序](https://github.com/anomalyco/opencode/releases/tag/v2.5.1)、bwrap 和 socat。在 **代理与账号 → OpenCode** 启用并保存，通常命令路径留空即可。使用原生登录时，请以运行 DSH 的同一系统用户启动官方本机服务。
+2. 在聊天、工作台或 **场景路由** 中指定完整的 `供应商/模型`。主助手可用 `local_agent_status` 查询可用模型。免密和原生登录都无需填写 `accountId`。关闭自动调度时仍可点名或保存场景主备。
+3. 要自动选模，在 **场景路由 → 参与自动调度的代理** 勾选 **OpenCode**，保存后运行 `/octo preview code-review` 预演。**之前已打开的开关也会纳入原生登录模型。** 任务可能消耗订阅额度或产生费用，重试可能额外计费。已有主备规则仍优先。
 
-**使用 OpenCode 中已登录的供应商**　以所有者身份登录 DSH，设置页面和 API 必须同源，支持局域网 HTTP 和 HTTPS。在 **代理与账号 → OpenCode** 中读取供应商，选择要授权的来源，确认会话留存及费用风险。需要同一用户已运行的官方 Linux x64 2.5.1 服务。登录和切换账号都在 OpenCode 里做，不用再填密钥。
+**使用已登录的供应商**　登录和切换账号都在 OpenCode 里操作。Octopus 按需发现所有可用的原生只读模型，重启后同样生效。例如目录里有对应模型时，可以说「让 OpenCode 用 `google-ai-plan/gemini-4-neon` 只读审查导入逻辑」。任务可能把相关代码发给供应商并留存历史。提交前会核对登录状态和完整模型 ID，失效时拒绝该目标，不换用其他供应商的同名模型。
 
-授权后即可点名或保存场景主备。例如：「让 OpenCode 用 `google-ai-plan/gemini-4-neon` 只读审查导入逻辑」。请以实际目录为准。要让系统自动使用订阅或收费模型，需要另选一个自动调度供应商，不能用免密开关代替。宿主重载后需重新授权。[使用步骤及边界](docs/opencode.zh.md#用已登录的供应商读代码)
+DSH 所有者可在同源的 **代理与账号 → OpenCode → 查看供应商** 检查连接，支持 HTTPS 和受信局域网内的 HTTP。面板自动加载，刷新保留在途任务与线程绑定。停用 OpenCode 或重启宿主会清除内存中的线程绑定，无法核验原线程时须新建任务。[使用步骤及边界](docs/opencode.zh.md#用已登录的供应商读代码)
 
 **发送单次文本**　先启用并保存 OpenCode。在原生目录中搜索完整的 `供应商/模型`，通过校验的 Google、DeepSeek、Groq、Mistral 内置 API Key 模型会显示 **单次文本**。核对原文和目标模型，分别确认允许重试及可能产生的费用后发送。OpenCode 使用当前登录，可能额外重试最多 3 次。停止等待不能撤回已发请求。
 
-单次文本不附带项目文件、工具或会话历史，也不授权派单。Google AI Ultra 请使用上面的原生任务，不能用同名 Google API Key 代替套餐。详见[原生单次文本](docs/opencode.zh.md#原生单次文本)。
+单次文本不附带项目文件、工具或会话历史。Google AI Ultra 请使用上面的原生任务，不能用同名 Google API Key 代替套餐。详见[原生单次文本](docs/opencode.zh.md#原生单次文本)。
 
 **要改代码**，请在有 Git 项目写权限的本地主会话操作。当前目录须确认模型免费、免密，支持 Chat Completions 和工具调用（`openCode.nativeChat`）。Responses 模型不适用。两个写入开关默认关闭，在 **工作方式** 选择全局策略，在下方 OpenCode 一行勾选对应权限并保存。
 

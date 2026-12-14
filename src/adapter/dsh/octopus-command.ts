@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
 import { availableModelEfforts, effectiveLocalAgentsConfig, openCodeAnonymous, openCodeWriteAllowed, openCodeWorktreeSetupBlocked,
@@ -22,6 +23,7 @@ export function installOctopusCommand(
   tools: LocalAgentTools,
   config: () => RoutingConfig,
   agyStatus: () => string,
+  isRoot: (agent: Agent) => boolean,
 ) {
   ctx.inject(['commands'], (scope) => {
     const commands = scope.get('commands') as
@@ -32,8 +34,9 @@ export function installOctopusCommand(
       name: 'octo',
       description: 'DSH Octopus Workbench',
       input: { hint: '[status | runs | preview [category] | doctor]' },
-      async handler(invocation?: { rawInput?: string; signal?: AbortSignal }) {
+      async handler(invocation?: { rawInput?: string; signal?: AbortSignal; agent?: Agent }) {
         const [command, category] = (invocation?.rawInput?.trim() || 'status').split(/\s+/);
+        const owner = invocation?.agent && isRoot(invocation.agent) ? invocation.agent : undefined;
         const runs = tools.tracker.list();
         if (command === 'runs') {
           const lines = runs
@@ -56,7 +59,7 @@ export function installOctopusCommand(
           return { kind: 'success', text: lines.join('\n') || 'No recent runs.' };
         }
         if (command === 'preview') {
-          const result = await tools.previewRoute(category ? { category } : {});
+          const result = await tools.previewRoute(category ? { category } : {}, invocation?.signal, owner);
           return {
             kind: 'success',
             text: result.ok
@@ -75,7 +78,7 @@ export function installOctopusCommand(
         const routing = config();
         const local = effectiveLocalAgentsConfig(routing.localAgents);
         const statuses = await tools.discovery.probeAll(local, {
-          forceRefresh: command === 'doctor',
+          forceRefresh: command === 'doctor', includeNativeLogin: !!owner,
           ...(invocation?.signal ? { signal: invocation.signal } : {}),
         });
         const lines = statuses.map((s) =>
@@ -83,7 +86,7 @@ export function installOctopusCommand(
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
             ...(s.enabled && s.autoParticipate !== undefined ? [s.autoParticipate
-              ? (s.id === 'opencode' ? 'free keyless auto routing enabled' : 'auto routing enabled')
+              ? (s.id === 'opencode' ? 'auto routing includes free keyless and signed-in models (subscription or charges may apply)' : 'auto routing enabled')
               : 'explicit routes only'] : []),
             ...(s.id === 'opencode' && s.available ? [
               openCodeAccess(local, s), 'named accounts are read-only',

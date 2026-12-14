@@ -103,7 +103,7 @@ export interface AgentCapabilityManifest extends TurnInputCapabilities {
   readonly quotaGranularity: 'model-group' | 'account' | 'none';
   /** Defaults for adapters registered without a saved settings entry. */
   readonly defaultEnabled?: boolean;
-  /** Default participation. OpenCode also supports a saved, free-only opt-in. */
+  /** Default participation. OpenCode also supports a saved switch for eligible keyless and signed-in models. */
   readonly routingParticipation?: 'automatic' | 'explicit';
   /** HTTP support needs a successful adapter handshake and tools/list probe. */
   readonly mcpBridgeVerification?: 'http-handshake';
@@ -185,7 +185,7 @@ export function inferModelQuotaGroup(modelId: string): string | undefined {
 export interface TaskConstraints extends WorkspaceRequirements, TurnInputRequirements {
   /** Preserve the automatic dispatch restrictions when smart routing submits an exact tuple. */
   requireFreeOpenCode?: boolean;
-  /** Smart auto-selection must still have the independent native opt-in at execution. */
+  /** Keep the signed-in model and recheck autoParticipate after Smart narrows the route. */
   requireAutomaticNativeOpenCode?: boolean;
   writeMode?: LocalAgentWritePolicy;
   requiresWorktree?: boolean;

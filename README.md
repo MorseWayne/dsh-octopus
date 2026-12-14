@@ -37,7 +37,7 @@ Every AI coding agent has its own sweet spot:
 
 - **Codex CLI** excels at deep engineering refactors, complex debugging, rigorous code reviews, and high-speed terminal execution;
 - **Antigravity (AGY)** shines across frontier multi-model workflows (Gemini / Claude), visual &amp; frontend tasks, broad repository discovery, and flexible multi-account scheduling;
-- **OpenCode** can start with a free keyless model. You can also view native providers, route tasks by scenario or enable isolated code edits.
+- **OpenCode** can use your current signed-in providers and free keyless models. Save scenario routes or enable isolated edits when needed.
 - **DSH native subagents &amp; Agent Teams** excel at direct API channel routing, structured team delegation, and persistent host context.
 
 **DSH Octopus does not treat local agents as a workaround — it brings them together so each agent contributes its native strengths under one unified DSH brain.**
@@ -153,7 +153,7 @@ Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI 
 
 #### Choose automatic routing and write permissions
 
-In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode requires opt-in and a verified free keyless model. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
+In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode defaults to off. Its single switch covers verified free keyless models and eligible signed-in models across providers. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
 
 Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Channel priority and third-party adapter policies are unchanged.
 
@@ -163,17 +163,17 @@ Under **Work style**, Codex and AGY follow the global file write policy. OpenCod
 
 OpenCode starts disabled. These steps describe the current source tree. An older installation may lack some controls.
 
-1. On the DSH host, use the [official OpenCode 2.5.1 Linux x64 executable](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) with Bubblewrap and socat. Under **Agents & accounts → OpenCode**, enable it, save, then choose **Refresh detection → Models eligible for Octopus dispatch**. Leave the path blank if detected. You can start with a free keyless model without adding an account.
-2. Ask “List the free keyless OpenCode models and show which can edit files.” The lead can refresh `local_agent_status`. Use the full `provider/model` ID for an exact choice. In **Scenario routing**, search by provider or model, select a primary or fallback and save. Keyless routes omit `accountId`.
-3. For automatic selection, check **OpenCode** under **Scenario routing → Agents in automatic routing**, save and try `/octo preview code-review`. Only available, confirmed free keyless models qualify. Existing settings keep this off. Saved routes still take precedence.
+1. On the DSH host, use the [official OpenCode 2.5.1 Linux x64 executable](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) with Bubblewrap and socat. Enable OpenCode in **Agents & accounts** and save. Leave the path blank if detected. For signed-in providers, run the official local service under the same OS user as DSH.
+2. Choose a full `provider/model` ID in chat, Workbench or **Scenario routing**. The lead can list available models with `local_agent_status`. Keyless and signed-in models omit `accountId`. Saved primary and fallback routes work with automatic routing off.
+3. For automatic selection, check **OpenCode** under **Scenario routing → Agents in automatic routing**, save and try `/octo preview code-review`. **An existing enabled switch also includes signed-in models.** Tasks may use subscription quota or incur charges, including retries. Saved routes still take precedence.
 
-**To use a provider you signed into in OpenCode**, open **Agents & accounts → OpenCode** as the DSH owner. The settings page and API must share an origin. You can use HTTPS or HTTP on a trusted LAN. Read the provider list, choose which providers may receive tasks and review history retention and potential charges. The official 2.5.1 Linux x64 service must be running under the same user. Sign in and switch accounts in OpenCode. Keep keys out of Octopus.
+**Signed-in providers.** Sign in and switch accounts in OpenCode. Octopus discovers eligible read-only models on demand, including after a restart. You can ask “Have OpenCode review the import logic using `google-ai-plan/gemini-4-neon`” if it appears in your catalog. The provider can receive relevant project code and retain history. Octopus checks the login and exact model before sending. If either is unavailable it rejects that target without substituting a similarly named model.
 
-Select the exact `provider/model` for a read-only task or a saved scenario route. For example, ask “Have OpenCode review the import logic using `google-ai-plan/gemini-4-neon`” if it appears in your catalog. Automatic use of a signed-in provider requires separate consent for one provider. The free keyless switch cannot grant it. Reauthorize after the host reloads.
+The DSH owner can inspect connections in **Agents & accounts → OpenCode → View providers** on the same origin over HTTPS or HTTP on a trusted LAN. The list loads automatically. Refreshing preserves running tasks and thread bindings. Disabling OpenCode or restarting the host clears in-memory thread bindings. Start a new task if the original thread cannot be verified.
 
 **To send one text request**, enable and save OpenCode first. Search the native catalog for a full `provider/model` ID. Eligible built-in Google, DeepSeek, Groq and Mistral models show **One-time text** when OpenCode manages their API keys. Review the exact text and model, then explicitly accept internal retries and potential charges before sending. OpenCode chooses the current login. It may retry up to three times. Stopping cannot recall a sent request.
 
-One-time text sends no project files, tools or conversation history and grants no dispatch rights. Use a native task for Google AI Ultra. A Google API key with the same model name is not a substitute for a subscription.
+One-time text sends no project files, tools or conversation history. Use a native task for Google AI Ultra. A Google API key with the same model name cannot replace a subscription.
 
 **To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Both write switches start off. In **Work style**, choose the global policy, check the matching permission in the OpenCode row and save.
 

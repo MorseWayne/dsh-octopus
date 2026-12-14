@@ -5,7 +5,7 @@ import { scenarioRule } from '../core/scenario-routing.ts';
 import type { RoutingConfig } from '../core/routing-policy.ts';
 import { automaticParticipation, effectiveLocalAgentsConfig, findModelInAgent, isLocalAgentWritePolicy, localDiscoveryKey,
   localTurnWriteBoundary, openCodeAnonymous, openCodeWriteAllowed, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
-import { nativeLoginModel } from '../core/opencode-login.ts';
+import { mayUseNativeLogin, nativeLoginModel } from '../core/opencode-login.ts';
 import { zenGrantExpiresAt } from '../core/opencode.ts';
 import { localModelOptions, openCodeAccess, openCodeIssue, openCodeModelDetail, openCodeWriteHint, useZenGrantExpiry } from './route-models.ts';
 import { useMergedLocalStatuses } from './opencode-login-client.ts';
@@ -237,8 +237,10 @@ export function TaskForm({
     ? zenGrantExpiresAt(ocStatus, s.accountId, s.model) : undefined;
   // A late preview must still match the saved policy and the exact live grant.
   const result = preview?.config === config ? preview.selection : undefined;
-  const selection = result?.agent === 'opencode' && result.accountId &&
-    (!hasBinding(result.model, result.accountId) || preview?.grantUntil !== grantUntil(result)) ? undefined : result;
+  const selection = result?.agent === 'opencode' && (
+    (result.accountId && (!hasBinding(result.model, result.accountId) || preview?.grantUntil !== grantUntil(result))) ||
+    (result.nativeLogin && !ocStatus?.models.some(m => m.id === result.model && nativeLoginModel(m)))
+  ) ? undefined : result;
   // Keep the executor in the selection even when two adapters publish the same ID.
   const [pin, setPin] = React.useState<{ agent: string; id: string; label: string }>();
   const accounts = agents.flatMap(status => {
@@ -283,11 +285,16 @@ export function TaskForm({
   const namedOpenCode = !isNativeModel && (!!pin || !!ocRule?.accountId);
   const modeHint = (choice: LocalAgentWritePolicy) => showOpenCode && !modelIssue
     ? openCodeWriteHint(policy, choice, t, ocStatus, hintedModel, namedOpenCode) : undefined;
+  const automaticOpenCode = automaticParticipation('opencode', policy);
+  const possibleNativeAuto = agent === 'opencode' && !model && boundary === 'read-only' &&
+    policy.agents.opencode?.enabled === true && mayUseNativeLogin(agent, model, rule, automaticOpenCode);
   const savedPins = candidates.flatMap(endpoint => endpoint.accountId
     ? [endpoint.agent + ' · ' + accountName(endpoint.agent, endpoint.accountId)] : []);
   const needsKey = !!ocModel && !openCodeAnonymous(ocModel) && !isNativeModel && !savedPins.length;
   const defaultAccount = staleBinding ? t('routeStaleBinding') : savedPins.length ? (zh ? '遵循场景绑定' : 'Use scenario bindings')
-    : needsKey ? t('routeNeedsAccount') : isNativeModel ? t('routeNativeDefault') : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
+    : needsKey ? t('routeNeedsAccount') : isNativeModel ? t('routeNativeDefault')
+    : possibleNativeAuto ? `${t('octopusAuto')} · ${t('routeNativeCost')}`
+    : t(agent === 'opencode' ? 'routeKeylessDefault' : 'octopusAuto');
   const readable = (executor: string, value: string) => value.replace(/(?:cx|oc)-[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,
     id => accountName(executor, id));
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -323,16 +330,26 @@ export function TaskForm({
     setPreview(undefined);
     try {
       if (simulator) {
-        const { selection } = await previewWorkbenchRoute(args);
+        const { selection } = await previewWorkbenchRoute({
+          ...args,
+          ...(ownerId ? { sessionId: ownerId } : {}),
+        });
         setPreview({ config, selection, grantUntil: grantUntil(selection) });
       } else {
-        // New direct writes use the selected task's owner, never its continuation.
-        const directOwner = boundary === 'workspace-write' && policy.agents.opencode?.enabled && openCodeWriteAllowed(policy, boundary) &&
-          (showOpenCode || (!agent && !preferred && automaticParticipation('opencode', policy))) &&
+        // A new signed-in task or direct write uses only the selected task's
+        // owner. A source run cannot supply a native thread or workspace.
+        const targetCategory = args.category ?? selectedCategory;
+        const targetRule = scenarioRule(config.scenarioRoutes, targetCategory);
+        const targetBoundary = args.writeMode ?? localTurnWriteBoundary(policy.writePolicy, targetCategory);
+        const signedIn = targetBoundary === 'read-only' && !args.accountId && !args.requiresImage &&
+          mayUseNativeLogin(args.agent, args.model, targetRule, automaticOpenCode);
+        const autoOpenCode = !agent && !preferred && automaticOpenCode;
+        const direct = boundary === 'workspace-write' && openCodeWriteAllowed(policy, boundary) && (showOpenCode || autoOpenCode);
+        const taskOwner = policy.agents.opencode?.enabled && (direct || signedIn) &&
           sourceRun?.sessionId && sourceRun.runId === source?.sourceRunId &&
           (!source.sessionId || source.sessionId === sourceRun.sessionId) && !isOpenCodeEditWorktree(sourceRun.worktree)
           ? sourceRun.sessionId : undefined;
-        const sessionId = ownerId || directOwner;
+        const sessionId = ownerId || taskOwner;
         const result = await startWorkbenchRun({
           ...args, ...(sessionId ? { sessionId } : source),
           prompt: value('prompt'),
@@ -467,15 +484,15 @@ export function TaskForm({
             )}
           </div>
         )}
+        {ownerChoices.length > 0 && <label>{t('octopusChooseSession')}
+          <OctopusSelect triggerRef={ownerTrigger} showDetailInTrigger aria-label={t('octopusChooseSession')} aria-required="true" disabled={busy}
+            value={ownerId} placeholder={t('octopusChooseSession')}
+            onChange={id => { setOwnerId(id); clearFeedback(); }}
+            options={ownerChoices.map(id => ({ value: id, label: sessionsById?.[id]?.displayTitle || sessionsById?.[id]?.title || id,
+              detail: [sessionsById?.[id]?.cwd, id].filter(Boolean).join(' · ') }))} />
+        </label>}
         {!simulator && (
           <div>
-            {ownerChoices.length > 0 && <label>{t('octopusChooseSession')}
-              <OctopusSelect triggerRef={ownerTrigger} showDetailInTrigger aria-label={t('octopusChooseSession')} aria-required="true" disabled={busy}
-                value={ownerId} placeholder={t('octopusChooseSession')}
-                onChange={id => { setOwnerId(id); clearFeedback(); }}
-                options={ownerChoices.map(id => ({ value: id, label: sessionsById?.[id]?.displayTitle || sessionsById?.[id]?.title || id,
-                  detail: [sessionsById?.[id]?.cwd, id].filter(Boolean).join(' · ') }))} />
-            </label>}
             {!ownerChoices.length && <p>{formOwner ? `${t('octopusOwner')}: ${owner?.displayTitle || owner?.title || formOwner}`
               : sourceRun ? t('octopusDirectOwner') : t('octopusAutoOwner')}</p>}
             <label>{t('octopusCwd')}
@@ -590,6 +607,7 @@ export function TaskForm({
         </button>
       </fieldset>
       {error && <p role="alert">{error}</p>}
+      {result?.nativeLogin && !selection && <p role="status">{t('routeStaleModel')}</p>}
       {selection && (
         <section aria-live="polite">
           <strong>
@@ -597,6 +615,7 @@ export function TaskForm({
               .filter(Boolean)
               .join(' · ')}
           </strong>
+          {selection.nativeLogin && <p>{t('routeNativeLogin')} · {t('routeNativeCost')}</p>}
           <p>{readable(selection.agent, executionLabel(selection.explanation.summary, t))}</p>
           <p>
             {executionLabel(selection.writeBoundary, t)} · {executionLabel(selection.approvalPolicy, t)}
@@ -913,7 +932,7 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel t={t} sessionsById={sessionsById}/></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'worktrees'}>
       <div className="oct-page-inner">
-        {renderEditor(activeTab, <TaskForm simulator dirtySectionLabels={draftDirtySections}
+        {renderEditor(activeTab, <TaskForm simulator sessionsById={sessionsById} dirtySectionLabels={draftDirtySections}
           config={config} agents={adapters.agents ?? []} accountsReady={!adapters.error && !adapters.busy && adapters.fresh !== false} t={t} />)}
       </div>
     </div>

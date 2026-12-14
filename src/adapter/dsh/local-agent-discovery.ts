@@ -1,9 +1,12 @@
 import { realpathSync } from 'node:fs';
+import { loginModel } from '../../core/opencode-login.ts';
+import { canProjectLogin, isOpenCodeStateDirectoryError, openCodeMessage, openCodeModelAvailable } from '../../core/opencode.ts';
+import type { RouteEndpoint } from '../../core/scenario-routing.ts';
 import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel, hasAutomaticLogin,
+  findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, participatesInRoute, hasAutomaticOpenCodeModel,
   type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -82,14 +85,13 @@ export class LocalAgentDiscovery {
   }
 
   /** An account-only catalog cannot suppress a local-first retry of other executors. */
-  automaticReady(config: LocalAgentsConfig, id: string): boolean {
+  automaticReady(config: LocalAgentsConfig, id: string, includeLogin = true): boolean {
     if (this.cacheKey !== this.key(config)) return false;
     if (id !== 'opencode') return !!this.isReady(id) && participatesInRoute(id, this.adapterRegistry.manifest(id), {}, config);
     const entry = this.cached.get(id);
     if (!entry || entry.checkedAt + this.ttlMs <= Date.now()) return false;
-    const status = this.currentStatus(entry.status, config, true);
-    return status.available && (hasAutomaticLogin(status) ||
-      (automaticParticipation(id, config) && hasAutomaticOpenCodeModel(status)));
+    const status = this.currentStatus(entry.status, config, includeLogin);
+    return automaticParticipation(id, config) && hasAutomaticOpenCodeModel(status);
   }
 
   detectActiveAgents(config: LocalAgentsConfig): LocalAgentId[] {
@@ -154,17 +156,26 @@ export class LocalAgentDiscovery {
     }
     const ids = this.adapterRegistry.ids().filter(id => options?.boundAgent ? id === options.boundAgent
       : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
-        id === 'opencode' && options?.includeOpenCode === false ? undefined : config,
-        options?.includeNativeLogin && this.adapterRegistry.get(id).nativeLogin?.automatic()));
+        id === 'opencode' && options?.includeOpenCode === false ? undefined : config));
     const automatic = target === 'auto' && !route?.rule?.primary && !route?.rule?.fallback;
-    const retry = target && !ids.some(id => automatic ? this.automaticReady(config, id)
-      : (target === 'auto' || target === id) && this.isReady(id));
+    const includeLogin = options?.includeNativeLogin === true;
+    const retry = target && !ids.some(id => {
+      if (automatic) return this.automaticReady(config, id, includeLogin);
+      if (target !== 'auto' && target !== id) return false;
+      if (this.isReady(id)) return true;
+      const entry = includeLogin && id === 'opencode' && this.cached.get(id);
+      return !!entry && entry.checkedAt + this.ttlMs > Date.now() && this.currentStatus(entry.status, config, true).available;
+    });
     const generation = this.controller.signal;
     const run = Promise.all(ids.map(id => {
       const pending = this.inflight.get(id);
       if (pending) return pending;
       const entry = this.cached.get(id);
-      if (entry && !retry && !options?.forceRefresh && entry.checkedAt + this.ttlMs > Date.now()) return entry.status;
+      // A valid handshake with an empty keyless catalog can still serve
+      // native models. Refresh just the login data on that route.
+      if (entry && !options?.forceRefresh && entry.checkedAt + this.ttlMs > Date.now() &&
+          (!retry || (includeLogin && id === 'opencode' && this.adapterRegistry.get(id).nativeLogin &&
+            canProjectLogin(entry.status) && entry.status.code === 'opencode_model'))) return entry.status;
       // Record the executable target privately. The same configured symlink can
       // resolve to a different binary by the time a user submits a key.
       const target = id === 'opencode' && config.agents[id]?.enabled
@@ -175,10 +186,38 @@ export class LocalAgentDiscovery {
       }).finally(() => { if (!generation.aborted) this.inflight.delete(id); });
       this.inflight.set(id, flight);
       return flight;
-    })).then(statuses => {
+    })).then(async statuses => {
+      const base = includeLogin && statuses.find(s => s.id === 'opencode');
+      if (base && !generation.aborted) {
+        const login = this.adapterRegistry.get(base.id).nativeLogin;
+        const nativeRef = (id: string | undefined) => loginModel(id) &&
+          !base.models.some(m => m.id === id) && !base.accounts?.some(a => a.models?.includes(id));
+        const nativeEndpoint = (e: RouteEndpoint | undefined) =>
+          e?.channel === 'local' && e.agent === 'opencode' && !e.accountId && nativeRef(e.model);
+        const primary = route?.rule?.primary;
+        const fallback = route?.rule?.fallback;
+        const requested = route?.model ?? [primary, fallback].find(nativeEndpoint)?.model;
+        try {
+          await login?.load(base, options?.forceRefresh === true, requested);
+        } catch (error) {
+          // Discovery failures must not disable independent Zen/legacy routes,
+          // nor a usable non-native primary when only a native fallback failed.
+          const primaryNative = !route?.model && nativeEndpoint(primary);
+          const primaryStatus = primary?.channel === 'local' && primary.agent !== 'opencode'
+            ? statuses.find(s => s.id === primary.agent) : undefined;
+          const primaryUsable = primary?.channel === 'local' && (primary.agent === 'opencode'
+            ? openCodeModelAvailable(base, primary.model, primary.accountId)
+            : route?.agent !== 'opencode' && !!primaryStatus?.available && !!findModelInAgent(primaryStatus, primary.model));
+          const fallbackNative = !route?.model && nativeEndpoint(fallback) && !primaryUsable;
+          if (!base.available || (route?.model ? nativeRef(route.model) : (primaryNative || fallbackNative))) {
+            const code = isOpenCodeStateDirectoryError(error) ? 'opencode_state_directory' : 'opencode_auth';
+            statuses = statuses.map(s => s === base ? { ...base, available: false, code, error: openCodeMessage(code) } : s);
+          }
+        }
+      }
       if (route && (generation.aborted || key !== this.key(config)))
         throw new PreparationRefused('Local discovery changed during route preparation. Retry with the current configuration.');
-      return statuses.map(status => this.currentStatus(status, config, options?.includeNativeLogin === true));
+      return statuses.map(status => this.currentStatus(status, config, includeLogin));
     });
     if (!signal) return run;
     let abort!: () => void;

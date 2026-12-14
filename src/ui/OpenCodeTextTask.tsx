@@ -9,7 +9,7 @@ type Review = { ticket: string; expiresAt: number; prompt: string };
 
 export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, disabled }: {
   model: string; offer: string; zh: boolean; disabled: boolean; close(): void;
-  post(action: NativeTextRequest | { action:'readProviders'; authorize:true }, signal: AbortSignal): Promise<unknown>;
+  post(action: NativeTextRequest | { action:'readProviders' }, signal: AbortSignal): Promise<unknown>;
 }) {
   const text = (cn: string, en: string) => zh ? cn : en;
   const [offer, setOffer] = React.useState(initialOffer);
@@ -59,7 +59,7 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
     active.current = controller;
     setPhase('refreshing');
     try {
-      const body = await post({ action:'readProviders', authorize:true }, controller.signal);
+      const body = await post({ action:'readProviders' }, controller.signal);
       if (controller.signal.aborted) return;
       const snapshot = publicSnapshot(body as ProviderSnapshot);
       const next = snapshot.sources.flatMap(source => source.models).find(row => row.ref === model)?.textOffer;
@@ -131,8 +131,6 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
     {(phase === 'edit' || phase === 'review' || phase === 'renew') && <>
       <span>{text(`确认后仅发送下方文字到 ${provider?.name}。OpenCode 选择当前 API Key。不附带文件、工具、项目指令或历史。请勿填写密钥。`,
         `Only this text goes to ${provider?.name} after confirmation. OpenCode selects the current API key. No files, tools, project instructions or history. Omit secrets.`)}</span>
-      {phase === 'edit' && <span>{text('目录授权自读取起 5 分钟内有效，过期后可保留原文重新授权。',
-        'Catalog access lasts 5 minutes from the read. You can renew it without losing your text.')}</span>}
       <label className="dtr-field">{phase === 'review' ? text('核对将发送的原文', 'Review the exact text to send') : text('任务内容', 'Task text')}
         <textarea value={prompt} rows={5} maxLength={nativePromptLimit} autoComplete="off" spellCheck={false}
           readOnly={phase !== 'edit'} aria-invalid={!!prompt && !valid}
@@ -151,10 +149,10 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
       </>}
     </>}
     {phase === 'renew' && <span role="alert">{provider?.id === 'google'
-      ? text('核对未完成，原文已保留。请在 OpenCode 确认该模型仍可使用 Google API Key，再授权读取。不会改用同名的 AI Plan 模型。',
-        'Review incomplete. Your text is preserved. Check that this model still uses a Google API key in OpenCode, then authorize a fresh read. A matching AI Plan model cannot replace it.')
-      : text('核对未完成，原文已保留。请重新授权读取目录，确认原模型仍可用后再核对。',
-        'Review incomplete. Your text is preserved. Authorize a fresh read to check the same model, then review again.')}</span>}
+      ? text('核对未完成，原文已保留。请在 OpenCode 确认该模型仍可使用 Google API Key，再刷新目录。不会改用同名的 AI Plan 模型。',
+        'Review incomplete. Your text is preserved. Check that this model still uses a Google API key in OpenCode, then refresh the catalog. A matching AI Plan model cannot replace it.')
+      : text('核对未完成，原文已保留。请刷新目录，确认原模型仍可用后再核对。',
+        'Review incomplete. Your text is preserved. Refresh the catalog to check the same model, then review again.')}</span>}
     {busy && <span role="status">{phase === 'refreshing' ? text('正在重新读取目录…', 'Reading the catalog again…')
       : phase === 'preparing' ? text('正在准备确认…', 'Preparing review…')
       : text('正在复核并发送。中止后已发请求仍可能计费。', 'Checking and sending. Sent requests may still incur charges if stopped.')}</span>}
@@ -173,7 +171,7 @@ export function OpenCodeTextTask({ model, offer: initialOffer, post, close, zh, 
       {busy ? <button type="button" onClick={stop}>{text('中止', 'Stop')}</button>
         : <button type="button" onClick={close}>{text('关闭并清除', 'Close and clear')}</button>}
       {phase === 'renew' && <button type="button" className="dtr-primary" disabled={disabled} onClick={renew}>
-        {text('重新授权读取目录', 'Authorize a fresh read')}
+        {text('刷新目录', 'Refresh the catalog')}
       </button>}
       {(phase === 'expired' || phase === 'review') && <button type="button" onClick={edit}>{text('返回编辑', 'Edit text')}</button>}
       {(phase === 'edit' || phase === 'review') && <button type="button" className="dtr-primary"

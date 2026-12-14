@@ -1237,7 +1237,8 @@ async function postWorkbench<T>(path: string, payload: LocalAgentPreviewRequest 
     headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(payload) });
   if (!response) throw new Error('Workbench unavailable');
   const body = await response.json();
-  if (path === LOCAL_AGENT_START_PATH && response.status === 409 && Array.isArray(body.sessionIds))
+  if ((path === LOCAL_AGENT_START_PATH || path === LOCAL_AGENT_PREVIEW_PATH) &&
+      response.status === 409 && Array.isArray(body.sessionIds))
     throw new WorkbenchOwnerRequired(body.sessionIds);
   if (!response.ok || !body.ok) throw new Error(body.error ?? response.statusText);
   return body;

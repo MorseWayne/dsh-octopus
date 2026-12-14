@@ -337,8 +337,8 @@ test('status model: requires verified manifest, separates saved vs draft, marks 
   const sharedEn = /approve shared context.*code, docs, text skills, Mnemon project documents and memories, and Team tasks as permitted.*do not share tools automatically/;
   assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), sharedZh);
   assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tEn), sharedEn);
-  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), /技能无需 MCP.*主会话.*逐次确认.*OpenCode Zen.*历史/);
-  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /do not require MCP.*main chat.*OpenCode Zen.*History/);
+  assert.match(formatAgentSharedToolsDetail(deriveAgentSharedToolsStatus(verified), tZh), /技能无需 MCP.*主会话.*逐次确认.*所选 OpenCode 模型.*历史/);
+  assert.match(formatAgentSharedToolsDetail(openCodeOff, tEn), /do not require MCP.*main chat.*selected OpenCode model.*History/);
   const sharingOff = deriveAgentSharedToolsStatus({ ...verified, hostCapabilities: { ...createDefaultHostCapabilitiesConfig(), enabled: false } });
   assert.equal(sharingOff.state, 'sharing-off');
   assert.doesNotMatch(formatAgentSharedToolsDetail(sharingOff, tZh), /可按权限查阅/);
