@@ -3,6 +3,7 @@ import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeA
 import { OpenCodeSmartMergeEntry } from './SessionSmartMergeControls.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import {
+  agentMergeReason,
   getActiveWorktreeAction,
   isOpenCodeEditWorktree,
   needsOpenCodeSmartMerge,
@@ -1092,7 +1093,7 @@ function useWorktreeReview({
         onCloseViews();
         onMutated(res.run);
       } else {
-        setFeedback({ tone: 'error', text: res.error, ...(res.conflicts ? { conflicts: res.conflicts } : {}), ...(res.conflict ? { conflict: true } : {}) });
+        setFeedback({ tone: 'error', text: agentMergeReason(res.error, t), ...(res.conflicts ? { conflicts: res.conflicts } : {}), ...(res.conflict ? { conflict: true } : {}) });
       }
     } finally {
       setLocalBusyAction(null);

@@ -1033,6 +1033,7 @@ export function SessionSmartMergeButton({
 }) {
   if (!controller.showButton) return null;
   const isDisabled = controller.busy || controller.manualBusy || disabled;
+  const showTarget = controller.pendingRuns.some(run => run.worktree.baseBranch && run.worktree.baseBranch !== 'main');
   return (
     <button
       type="button"
@@ -1055,6 +1056,7 @@ export function SessionSmartMergeButton({
       }}
     >
       {controller.busy ? t('wtSmartMergeBusy') : t('wtSmartMerge', { count: controller.pendingCount })}
+      {showTarget && <span aria-label={t('wtMergeTarget', { branch: 'main' })}> → main</span>}
     </button>
   );
 }

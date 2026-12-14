@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import type { CheckoutEntry, CheckoutSync, CheckoutSyncFile } from '../../core/local-agent-runs.ts';
 
@@ -12,15 +12,17 @@ const exec = promisify(execFile);
 const ref = 'refs/heads/main';
 const limit = 16 * 1024 * 1024;
 export interface SyncHooks {
+  candidateEnv?: NodeJS.ProcessEnv;
   authorizeCheckout(path: string): void;
   record(plan: CheckoutSync): void;
   beforePublish?(): Promise<void>;
 }
 
-async function git(repo: string, args: string[], input?: Buffer | string, index?: string) {
+async function git(repo: string, args: string[],
+  { input, index, env = process.env }: { input?: string; index?: string | undefined; env?: NodeJS.ProcessEnv | undefined } = {}) {
   const command = exec('git', ['--literal-pathspecs', '-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false',
     '-c', 'core.splitIndex=false', ...args], { cwd: repo, encoding: 'buffer', timeout: 20_000, maxBuffer: limit,
-    env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...(index && { GIT_INDEX_FILE: index }) } });
+    env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...(index && { GIT_INDEX_FILE: index }) } });
   command.child.stdin?.on('error', () => {}).end(input);
   return (await command).stdout;
 }
@@ -31,6 +33,17 @@ function entry(mode: string, blob: string, path: string): CheckoutEntry {
   if (mode === '000000') return null;
   if (mode !== '100644' && mode !== '100755') throw conflict([path]);
   return { mode, blob };
+}
+
+// Read each checkout's related paths and refs together. rev-parse has no
+// NUL separator, so fall back to individual fields for paths with newlines.
+export async function checkoutFields(cwd: string, fields: string[][]) {
+  const read = async (args: string[]) =>
+    (await exec('git', ['rev-parse', '--path-format=absolute', ...args], { cwd, timeout: 20_000 })).stdout.replace(/\r?\n$/, '');
+  const lines = (await read(fields.flat())).split(/\r?\n/);
+  const values = lines.length === fields.length ? lines : await Promise.all(fields.map(read));
+  if (values.some(value => !value)) throw new Error('checkout_changed');
+  return values;
 }
 
 async function target(repo: string) {
@@ -50,16 +63,20 @@ function blobId(bytes: Buffer, hashLength: number) {
   return createHash(hashLength === 40 ? 'sha1' : 'sha256').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
 }
 
-function working(root: string, path: string, hashLength: number) {
+function validatePath(path: string) {
   if (path.includes('\uFFFD') || /[\\]/.test(path) || path.split('/').some(p => !p || ['.', '..', '.git'].includes(p.toLowerCase())))
     throw conflict([path]);
+}
+
+function working(root: string, path: string, hashLength: number) {
+  validatePath(path);
   const full = join(root, path);
   for (let dir = dirname(full); dir !== root; dir = dirname(dir)) {
     const st = lstatSync(dir, { throwIfNoEntry: false });
     if (st && (!st.isDirectory() || existsSync(join(dir, '.git')))) throw conflict([path]);
   }
   const st = lstatSync(full, { throwIfNoEntry: false });
-  if (!st) return { state: null, bytes: Buffer.alloc(0), permissions: 0o644 };
+  if (!st) return { state: null, permissions: 0o644 };
   if (!st.isFile() || st.size > limit) throw conflict([path]);
   const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -67,24 +84,41 @@ function working(root: string, path: string, hashLength: number) {
     if (!stat.isFile() || stat.size > limit) throw conflict([path]);
     const bytes = readFileSync(fd);
     const blob = blobId(bytes, hashLength);
-    return { state: entry(stat.mode & 0o100 ? '100755' : '100644', blob, path), bytes, permissions: stat.mode & 0o777 };
+    return { state: entry(stat.mode & 0o100 ? '100755' : '100644', blob, path), permissions: stat.mode & 0o777 };
   } finally { closeSync(fd); }
 }
 
-async function indexEntry(repo: string, path: string, index?: string) {
-  const line = (await git(repo, ['ls-files', '-v', '--stage', '-z', '--', path], undefined, index)).toString();
-  if (!line) return null;
-  const m = /^H (\d{6}) ([a-f0-9]+) 0\t/.exec(line);
-  if (!m || line.slice(m[0].length) !== path + '\0') throw conflict([path]);
-  return entry(m[1]!, m[2]!, path);
-}
-
-async function checkIndexParents(root: string, path: string, index?: string) {
-  // Adding a child must never evict an independently staged ancestor.
-  for (let parent = dirname(path); parent !== '.'; parent = dirname(parent)) {
-    const staged = (await git(root, ['ls-files', '--stage', '-z', '--', parent], undefined, index)).toString();
-    if (staged.split('\0').some(row => row.slice(row.indexOf('\t') + 1) === parent)) throw conflict([path]);
+// A literal top-level pathspec includes both the selected entries and any
+// staged file occupying an ancestor. Read a fresh index at each write boundary.
+async function indexEntries(repo: string, paths: string[], index?: string) {
+  const wanted = new Set(paths);
+  const roots = new Set<string>();
+  const parents = new Set<string>();
+  for (const path of paths) {
+    validatePath(path);
+    roots.add(path.split('/')[0]!);
+    for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) parents.add(dir);
   }
+  const entries = new Map<string, CheckoutEntry>();
+  const specs = [...roots];
+  for (let i = 0; i < specs.length; i += 64) {
+    const result = await git(repo, ['ls-files', '-v', '--stage', '-z', '--', ...specs.slice(i, i + 64)], { index });
+    for (const row of result.toString().split('\0')) {
+      if (!row) continue;
+      const tab = row.indexOf('\t');
+      const path = row.slice(tab + 1);
+      // Neither a staged parent nor a staged descendant can be overwritten.
+      if (tab < 0 || parents.has(path)) throw conflict([path]);
+      for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) {
+        if (wanted.has(dir)) throw conflict([dir]);
+      }
+      if (!wanted.has(path)) continue;
+      const m = /^H (\d{6}) ([a-f0-9]+) 0$/.exec(row.slice(0, tab));
+      if (!m || entries.has(path)) throw conflict([path]);
+      entries.set(path, entry(m[1]!, m[2]!, path));
+    }
+  }
+  return (path: string) => entries.get(path) ?? null;
 }
 
 export async function assertResolverGitConfig(cwd: string) {
@@ -94,10 +128,14 @@ export async function assertResolverGitConfig(cwd: string) {
   throw new Error('resolution_requires_builtin_git');
 }
 
-async function checkIdle(repo: string) {
+async function checkIdle(repo: string, checkRef = false) {
   assertNoDirectPublication(repo);
   await assertResolverGitConfig(repo);
-  const dir = (await git(repo, ['rev-parse', '--absolute-git-dir'])).toString().trimEnd();
+  const [dir, branch] = await checkoutFields(repo, [
+    ['--absolute-git-dir'], ...(checkRef ? [['--git-path', ref]] : []),
+  ]);
+  if (!dir) throw new Error('checkout_changed');
+  if (branch && existsSync(branch + '.lock')) throw new Error('git_lock_busy');
   if (['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some(p => existsSync(join(dir, p))))
     throw new Error('git_operation_in_progress');
   if (!lstatSync(join(dir, 'index'), { throwIfNoEntry: false })?.isFile()) throw new Error('unsupported_index');
@@ -106,71 +144,34 @@ async function checkIdle(repo: string) {
 
 export async function checkMainAvailable(repo: string) {
   const checkout = await target(repo);
+  if (checkout === repo) return checkIdle(repo, true);
   if (checkout) await checkIdle(checkout);
   const refPath = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-path', ref])).toString().trimEnd();
   if (existsSync(refPath + '.lock')) throw new Error('git_lock_busy');
 }
 
-async function build(repo: string, head: string, commit: string, root: string, scratch: string) {
-  const raw = (await git(repo, ['diff', '--raw', '-z', '--no-abbrev', '--no-renames', head, commit])).toString().split('\0');
+// Both merge modes protect the entire path, including the index and ignored
+// or untracked files. Never turn local edits into an implicit merge input.
+export async function checkoutDelta(repo: string, head: string, commit: string, root: string, env?: NodeJS.ProcessEnv) {
+  const raw = (await git(repo, ['diff', '--raw', '-z', '--no-abbrev', '--no-renames', head, commit], { env })).toString().split('\0');
+  const indexFor = await indexEntries(root, raw.filter((_, i) => i % 2 === 1));
   const files: CheckoutSyncFile[] = [];
   const conflicts: string[] = [];
-  const blobs = new Map<string, Buffer>();
-  let totalBytes = 0;
-  function retain(id: string, bytes: Buffer) {
-    if (blobs.has(id)) return;
-    totalBytes += bytes.length;
-    if (totalBytes > 256 * 1024 * 1024) throw new Error('checkout_sync_too_large');
-    blobs.set(id, bytes);
-  }
   for (let i = 0; i + 1 < raw.length; i += 2) {
     const path = raw[i+1]!;
     try {
       const [hm, cm, hb, cb] = raw[i]!.slice(1).split(' ');
-      const h = entry(hm!, hb!, path), c = entry(cm!, cb!, path);
-      const w = working(root, path, head.length);
-      const index = await indexEntry(root, path);
-      await checkIndexParents(root, path);
-      if (!equal(index, h) && !equal(index, w.state)) throw conflict([path]);
-      let after = c;
-      let result: CheckoutSyncFile['result'] = 'updated';
-      if (equal(w.state, c)) result = 'contained';
-      else if (!equal(w.state, h)) {
-        if (!w.state || !c) throw conflict([path]);
-        const mode = w.state.mode === h?.mode ? c.mode : w.state.mode;
-        let contained = w.state.blob === c.blob;
-        if (!contained && h?.blob !== c.blob) {
-          const patch = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', head, commit, '--', path]);
-          try { await git(root, ['apply', '--reverse', '--check', '--whitespace=nowarn'], patch); contained = true; }
-          catch { /* A clean three-way merge can still preserve both edits. */ }
-        }
-        let blob = w.state.blob;
-        if (!contained && h?.blob !== c.blob) {
-          if (!h) throw conflict([path]);
-          const names = ['work', 'base', 'candidate'].map(n => join(scratch, n));
-          writeFileSync(names[0]!, w.bytes);
-          writeFileSync(names[1]!, await git(repo, ['cat-file', 'blob', h.blob]));
-          writeFileSync(names[2]!, await git(repo, ['cat-file', 'blob', c.blob]));
-          let merged: Buffer;
-          try { merged = await git(scratch, ['merge-file', '--stdout', ...names]); }
-          catch { throw conflict([path]); }
-          blob = blobId(merged, head.length);
-          retain(blob, merged);
-        }
-        after = { mode, blob };
-        result = equal(after, w.state) ? 'contained' : 'merged';
+      const before = entry(hm!, hb!, path), after = entry(cm!, cb!, path);
+      if (!equal(indexFor(path), before) || !equal(working(root, path, head.length).state, before)) {
+        throw conflict([path]);
       }
-      if (w.state && !equal(w.state, after)) retain(w.state.blob, w.bytes);
-      files.push({ path, before: w.state, after, index, target: c, result });
+      files.push({ path, before, after, index: before, target: after, result: 'updated' });
     } catch (error) {
       if (!(error instanceof Error && error.message.startsWith('checkout_conflict:'))) throw error;
       conflicts.push(path);
     }
   }
   if (conflicts.length) throw conflict(conflicts);
-  for (const [id, bytes] of blobs) {
-    if ((await git(repo, ['hash-object', '-w', '--stdin'], bytes)).toString().trim() !== id) throw new Error('checkout_changed');
-  }
   return files;
 }
 
@@ -181,17 +182,7 @@ export async function advanceMain(repo: string, head: string, commit: string, au
   if (checkout) {
     hooks?.authorizeCheckout(checkout);
     await checkIdle(checkout);
-    const scratch = mkdtempSync(join(tmpdir(), 'octopus-sync-'));
-    try { plan.files = await build(repo, head, commit, checkout, scratch); }
-    finally { rmSync(scratch, { recursive: true, force: true }); }
-  }
-  // Receipts can outlive Git's dangling-object grace period. Keep backup and
-  // synthesized result blobs reachable, including while a sync is interrupted.
-  const retained = new Set(plan.files.filter(f => f.before && !equal(f.before, f.after)).flatMap(f =>
-    [f.before?.blob, f.after?.blob].filter((b): b is string => !!b)));
-  if (retained.size) {
-    const tree = (await git(repo, ['mktree'], [...retained].map(b => '100644 blob ' + b + '\t' + b + '\n').join(''))).toString().trim();
-    await git(repo, ['update-ref', 'refs/octopus/checkout-backups/' + tree, tree]);
+    plan.files = await checkoutDelta(repo, head, commit, checkout, hooks?.candidateEnv);
   }
   authorize();
   hooks?.record(plan);
@@ -210,9 +201,10 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   if (checkout) {
     authorizeCheckout?.(checkout);
     await checkIdle(checkout);
+    const indexFor = await indexEntries(checkout, files.map(f => f.path));
     for (const f of files) {
       const w = working(checkout, f.path, head.length).state;
-      const i = await indexEntry(checkout, f.path);
+      const i = indexFor(f.path);
       if ((!equal(w, f.before) && !(published && equal(w, f.after))) ||
           (!equal(i, f.index) && !(published && equal(i, f.target)))) throw conflict([f.path]);
     }
@@ -230,27 +222,30 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   const ensureTarget = async () => {
     authorizeCheckout?.(checkout);
     assertNoDirectPublication(checkout);
-    if (identity(checkout) !== plan.identity || (await git(checkout, ['symbolic-ref', '-q', 'HEAD'])).toString().trim() !== ref ||
-        (await git(checkout, ['rev-parse', ref])).toString().trim() !== commit) throw new Error('checkout_changed');
+    const [current, branch, indexPath] = await checkoutFields(checkout, [
+      [ref], ['--symbolic-full-name', 'HEAD'], ['--git-path', 'index'],
+    ]);
+    if (identity(checkout) !== plan.identity || branch !== ref || current !== commit || !indexPath)
+      throw new Error('checkout_changed');
     authorize();
+    return indexPath;
   };
-  await ensureTarget();
+  const index = await ensureTarget();
   // Prepare the new index privately. Hold Git's real lock only for the
   // compare-and-swap so unrelated staging during preparation is preserved.
-  const index = (await git(checkout, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).toString().trimEnd();
   const scratch = mkdtempSync(join(tmpdir(), 'octopus-index-'));
   try {
     const original = readFileSync(index);
     const next = join(scratch, 'index');
     writeFileSync(next, original);
+    const indexFor = await indexEntries(checkout, files.map(f => f.path), next);
     for (const f of files) {
-      const i = await indexEntry(checkout, f.path, next);
+      const i = indexFor(f.path);
       if (!equal(i, f.index) && !equal(i, f.target)) throw conflict([f.path]);
-      await checkIndexParents(checkout, f.path, next);
     }
     const records = files.map(f => (f.target ? f.target.mode + ' ' + f.target.blob : '0 ' + '0'.repeat(head.length)) + '\t' + f.path + '\0');
-    await git(checkout, ['update-index', '-z', '--index-info'], records.join(''), next);
-    await ensureTarget();
+    await git(checkout, ['update-index', '-z', '--index-info'], { input: records.join(''), index: next });
+    if (await ensureTarget() !== index) throw new Error('checkout_changed');
     const lock = index + '.lock';
     let fd;
     try { fd = openSync(lock, 'wx', lstatSync(index).mode); }
@@ -274,7 +269,7 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   catch (error) { if ((error as { code?: number }).code !== 1) throw error; }
 }
 
-async function writeFiles(repo: string, checkout: string, hashLength: number, files: CheckoutSyncFile[], check: () => Promise<void>) {
+async function writeFiles(repo: string, checkout: string, hashLength: number, files: CheckoutSyncFile[], check: () => Promise<unknown>) {
   for (const f of files) {
     const bytes = f.after && !equal(f.before, f.after) ? await git(repo, ['cat-file', 'blob', f.after.blob]) : null;
     await check();
@@ -297,6 +292,7 @@ async function writeFiles(repo: string, checkout: string, hashLength: number, fi
   }
 }
 
+/** Compatibility for receipts from the former dirty-file merge path. */
 export async function restoreCheckoutBackups(repo: string, plan: CheckoutSync, authorize: (path: string) => void) {
   const root = plan.checkout;
   if (!root) throw new Error('checkout_changed');
@@ -307,11 +303,12 @@ export async function restoreCheckoutBackups(repo: string, plan: CheckoutSync, a
     await checkIdle(root);
   };
   await check();
-  const restore = plan.files.filter(f => f.before && !equal(f.before, f.after))
+  const restore = plan.files.filter(f => f.result === 'merged' && f.before && !equal(f.before, f.after))
     .map(f => ({ ...f, before: f.after, after: f.before }));
+  const indexFor = await indexEntries(root, restore.map(f => f.path));
   for (const f of restore) {
     const w = working(root, f.path, plan.head.length).state;
-    if ((!equal(w, f.before) && !equal(w, f.after)) || !equal(await indexEntry(root, f.path), f.target)) throw conflict([f.path]);
+    if ((!equal(w, f.before) && !equal(w, f.after)) || !equal(indexFor(f.path), f.target)) throw conflict([f.path]);
   }
   await writeFiles(repo, root, plan.head.length, restore, check);
 }

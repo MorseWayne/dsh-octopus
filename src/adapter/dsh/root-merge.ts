@@ -3,7 +3,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { randomUUID } from 'node:crypto';
 import { isLocalAgentRunLive, type WorktreeAgentMerge, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 import { advanceMain, checkMainAvailable, finishCheckoutSync } from './checkout-sync.ts';
-import { inspectRootMerge, retainCoveredWorktree, MergeDecisionRequired, verifyRootMerge, removeIntegratedWorktree, commonGitDirectory, localMainHead, isPublishedOnMain } from './local-agent-worktree.ts';
+import { type RootMergeCandidate, inspectRootMerge, recheckRootMerge, retainCoveredWorktree, MergeDecisionRequired, verifyRootMerge, removeIntegratedWorktree, commonGitDirectory, localMainHead, isPublishedOnMain } from './local-agent-worktree.ts';
 import { assertNativePublicationSettled } from './opencode-native-worktree.ts';
 import { assertCheckoutOwner, assertWritable, eligible, type MergeHost } from './smart-merge.ts';
 
@@ -111,7 +111,7 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
     }
   }
   for (const e of entries) assertCheckoutOwner(host, e.run.runId, e.wt);
-  const common = await commonGitDirectory(repo);
+  const common = action === 'integrate' ? await commonGitDirectory(repo) : '';
   const roots = [...new Set(entries.map(e => e.wt.repoRoot))];
   for (const root of roots) {
     if (root !== repo && await commonGitDirectory(root) !== common) throw new Error('different_repositories');
@@ -151,13 +151,15 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
       latestCorrection: detail.latestDeliveredCorrection, report: detail.taskReport, repairRounds: receipt.repairRounds ?? 0,
       maxRepairs: host.maxRepairs() };
   }
-  async function checkPins() {
+  async function checkPins(publishing = false) {
     for (const e of entries) {
-      if (!e.member.snapshot || (await inspectRootMerge(e.wt)).snapshot !== e.member.snapshot) throw new Error('snapshot_changed');
+      if (!e.member.snapshot) throw new Error('snapshot_changed');
+      await recheckRootMerge(e.wt, e.member.snapshot, publishing);
     }
     authorize(true);
   }
-  await checkPins();
+  if (action !== 'integrate') await checkPins();
+  else if (entries.some(entry => !entry.member.snapshot)) throw new Error('snapshot_changed');
   if (action === 'covered') {
     retainCoveredWorktree(wt, host.baseDir!);
     save(host, run.runId, { ...wt, mergedAt: Date.now(), mergedVia: 'agent', status: 'merged', acknowledgedWithoutProof: true },
@@ -185,8 +187,11 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
     return { runId: run.runId, turn, round, handedBack: true };
   }
   if (action !== 'integrate') throw new Error('run_ineligible');
-  let result: Awaited<ReturnType<typeof verifyRootMerge>>;
-  try {
+  let result: RootMergeCandidate;
+  let validated = false;
+  async function beforePlan() {
+    authorize(true);
+    validated = true;
     // A previous process may have published main and stopped before installing its index and files.
     for (const other of host.tracker.list()) {
       const tree = other.worktree, journal = tree?.agentMerge;
@@ -194,31 +199,43 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
       if (roots.includes(tree.repoRoot) || await commonGitDirectory(tree.repoRoot) === common) throw new Error('checkout_sync_pending');
     }
     await checkMainAvailable(repo);
-    result = await verifyRootMerge(entries.map(e => ({ worktree: e.wt, snapshot: e.member.snapshot! })), host.signal, host.finalChecks);
+    authorize(true);
+  }
+  async function onChecked(candidate: RootMergeCandidate, env: NodeJS.ProcessEnv, persist: () => Promise<void>) {
     authorize();
-    const failed = result.checks.some(check => check.status !== 'passed');
+    const { blocked, checks, main, commit, plans } = candidate;
     for (const e of entries) {
-      e.receipt = { ...e.receipt, reason: failed ? 'final_checks_failed' : 'checking_candidate', status: failed ? 'needs_attention' : 'processing',
-        stage: failed ? 'awaiting_decision' : 'checking',
-        progress: [...(e.receipt.progress ?? []), { at: Date.now(), step: 'review', reason: 'checking_candidate', checks: result.checks }] };
+      e.receipt = { ...e.receipt, reason: blocked ?? 'checking_candidate', status: blocked ? 'needs_attention' : 'processing',
+        stage: blocked ? 'awaiting_decision' : 'checking',
+        progress: [...(e.receipt.progress ?? []), { at: Date.now(), step: 'review', reason: 'checking_candidate', checks }] };
       save(host, e.run.runId, e.wt, e.receipt);
     }
-    if (failed) return { ok: false, reason: 'final_checks_failed', checks: result.checks };
-    if (result.commit === result.main) await checkPins();
-    if (result.commit !== result.main) {
-      await advanceMain(repo, result.main, result.commit, authorize, {
-        beforePublish: checkPins, authorizeCheckout: path => assertWritable(host.ctx, owner, [path]),
-        record(plan) {
-          for (const [i, e] of entries.entries()) {
-            e.receipt = { ...e.receipt, stage: 'syncing_checkout', checkoutSync: plan, plannedCommit: result.commit,
-              ...(entries.length === 1 && !result.plans[i]!.external && { decisionToken: randomUUID() }),
-              outcome: result.plans[i]!.external ? 'already_integrated' : 'newly_merged' };
-            save(host, e.run.runId, e.wt, e.receipt);
-          }
-        },
-      });
-    }
+    if (blocked) return;
+    if (commit === main) return checkPins();
+    await advanceMain(repo, main, commit, authorize, {
+      candidateEnv: env,
+      authorizeCheckout: path => assertWritable(host.ctx, owner, [path]),
+      async beforePublish() {
+        await checkPins(true);
+        await persist();
+      },
+      record(plan) {
+        for (const [i, e] of entries.entries()) {
+          e.receipt = { ...e.receipt, stage: 'syncing_checkout', checkoutSync: plan, plannedCommit: commit,
+            ...(entries.length === 1 && !plans[i]!.external && { decisionToken: randomUUID() }),
+            outcome: plans[i]!.external ? 'already_integrated' : 'newly_merged' };
+          save(host, e.run.runId, e.wt, e.receipt);
+        }
+      },
+    });
+  }
+  try {
+    result = await verifyRootMerge(entries.map(e => ({ worktree: e.wt, snapshot: e.member.snapshot! })),
+      host.signal, host.finalChecks, beforePlan, onChecked);
+    if (result.blocked) return { ok: false, reason: result.blocked, checks: result.checks };
   } catch (error) {
+    // A stale request must not replace the current review receipt.
+    if (!validated) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     const head = await localMainHead(repo).catch(() => undefined);
     for (const e of entries) {

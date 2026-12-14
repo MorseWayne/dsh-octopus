@@ -68,6 +68,7 @@ AGY tracks 5-hour and 7-day quota windows by model group across accounts.
 ### 4. Kernel-level confinement and clean dirty-workspace Git worktrees
 - **Read-only tasks stay strictly read-only**: Discovery (`scout`) and `code-review` default to read-only execution; confined AGY read-only turns run inside a read-only sandbox that blocks out-of-workspace reads, symlink escapes, `.env` secrets, writes, and shell execution;
 - **Worktree baselines** start at committed HEAD. Compatible agents can also copy uncommitted edits when you enable that option.
+- **Merge protection** applies to both modes. Ordinary merges target the current checkout. Smart merge targets local `main`. Commit or stash edits on overlapping paths before retrying. Unrelated staging stays intact.
 - **Tight human-in-the-loop review**: Stream live thinking and tool calls over SSE, annotate specific diff lines to resume the exact session losslessly, then merge or discard with one click.
 
 ### 5. Lightweight native Web plugin—no heavy desktop app, no editor lock-in

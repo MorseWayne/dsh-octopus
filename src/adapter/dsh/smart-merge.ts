@@ -97,7 +97,7 @@ export async function decideSmartMerge(host: MergeHost, request: SmartMergeDecis
     };
     if (action === 'restore_backups') {
       if (prior.backupsRestored) return reply(prior);
-      if (!prior.checkoutSync || prior.stage !== 'complete' || prior.revertSync) return stale;
+      if (!prior.checkoutSync?.files.some(f => f.result === 'merged' && f.before) || prior.stage !== 'complete' || prior.revertSync) return stale;
       const common = await commonGitDirectory(wt.repoRoot);
       await restoreCheckoutBackups(wt.repoRoot, prior.checkoutSync, path => {
         authorize(common);

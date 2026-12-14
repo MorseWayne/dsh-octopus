@@ -2129,7 +2129,8 @@ function exceptionNextStep(
       : t('wtSmartMergeDivergedNotice');
   }
   if (reason === 'overlapping_changes') return t('wtSmartMergeNextOverlap');
-  if (reason === 'target_dirty') return t('wtSmartMergeNextTargetDirty');
+  if (reason === 'target_dirty' || reason?.startsWith('checkout_conflict:')) return t('wtSmartMergeNextTargetDirty');
+  if (reason === 'check_definition_changed') return t('checkdefinition_changed');
   if (reason === 'owner_unavailable' || reason === 'target_write_denied' || reason === 'resolver_authority_changed') {
     return t('wtSmartMergeNextOwner');
   }
@@ -2651,7 +2652,7 @@ export function buildSessionSmartMergeHistory(params: {
     entries.push({
       ...(info?.progress && { progress: info.progress, repairRounds: info.repairRounds ?? 0 }),
       ...(wt.agentMerge?.stage === 'complete' && !wt.agentMerge.backupsRestored && !wt.agentMerge.revertSync &&
-        wt.agentMerge.checkoutSync?.files.some(f => f.before && f.result !== 'contained') && { canRestoreBackups: true }),
+        wt.agentMerge.checkoutSync?.files.some(f => f.before && f.result === 'merged') && { canRestoreBackups: true }),
       ...(info?.outcome === 'newly_merged' && !wt.agentMerge?.revertedBy && info.decisionToken && { revertToken: info.decisionToken }),
       runId: run.runId,
       turn: info?.turn ?? runTurn,
@@ -2736,7 +2737,8 @@ export function needsMergeSpotCheck(events?: MergeProgress[]): boolean {
 }
 
 export function agentMergeReason(reason: string, t: Translate): string {
-  if (reason.startsWith('checkout_conflict: ')) return t('checkout_conflict') + ' · ' + reason.slice(19);
+  if (reason.startsWith('checkout_conflict: ')) return t('checkout_conflict') + ' · ' + reason.slice('checkout_conflict: '.length);
+  if (reason === 'check_definition_changed') return t('checkdefinition_changed');
   if (reason === 'target_covers_task') return t('wtSmartMergeReasonAiCoveredDefault');
   if (reason === 'coverage_uncertain' || reason === 'invalid_coverage') return t('wtSmartMergeCoverageUncertain');
   if (reason.startsWith('coverage_missing: ')) return t('wtSmartMergeCoverageMissing') + ' · ' + reason.slice(18);

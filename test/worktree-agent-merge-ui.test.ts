@@ -535,6 +535,13 @@ test('WorktreeAgentMergeNotice preserves existing result notices across processi
 
   for (const [lang, dict] of [['zh', zh], ['en', en]] as const) {
     const t = makeT(dict);
+    const blocked = renderToStaticMarkup(React.createElement(exports.WorktreeMergeNotice, {
+      t, preview: { status: 'error', targetBranch: 'feature/one', message: 'checkout_conflict: src/app.ts' },
+    }));
+    assert.match(blocked, /feature\/one/);
+    assert.match(blocked, /src\/app\.ts/);
+    assert.ok(blocked.includes(dict.checkout_conflict));
+    assert.doesNotMatch(blocked, /checkout_conflict/);
 
     const processingWt = makeWorktree({
       status: 'active',

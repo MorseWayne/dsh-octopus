@@ -37,6 +37,7 @@ export interface WorktreeMergePreflight {
   filesChanged: number;
   mode?: 'direct' | 'three-way' | 'working-tree-apply';
   mainDirty: boolean;
+  targetBranch?: string;
   conflicts?: WorktreeConflictSummary;
   message: string;
 }
@@ -244,7 +245,7 @@ export type FinalCheck = {
   durationMs: number;
   status: 'passed' | 'regression' | 'unverified';
   reason: 'success' | 'baseline_passed' | 'new_failures' | 'existing_failure' | 'inconclusive' |
-    'missing_baseline_script' | 'sandbox_unavailable' | 'timeout' | 'budget_exhausted' | 'baseline_unavailable';
+    'missing_baseline_script' | 'definition_changed' | 'sandbox_unavailable' | 'timeout' | 'budget_exhausted' | 'baseline_unavailable';
   output: string;
   baselineOutput?: string;
   baselineDurationMs?: number;

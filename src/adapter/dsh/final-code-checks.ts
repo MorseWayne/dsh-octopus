@@ -12,13 +12,31 @@ export const {
   worktreeCheckBudgetSeconds: defaultCheckBudgetSeconds,
 } = WORKTREE_CHECK_DEFAULTS;
 
-export function finalScripts(path: string) {
+function scriptsFromManifest(text: string): Record<string, unknown> {
+  if (Buffer.byteLength(text) > 1_048_576) throw new Error('invalid_project_manifest');
+  const scripts = JSON.parse(text)?.scripts;
+  return scripts && typeof scripts === 'object' && !Array.isArray(scripts) ? scripts : {};
+}
+
+function checkoutScripts(path: string) {
   const manifest = join(path, 'package.json');
   const stat = lstatSync(manifest, { throwIfNoEntry: false });
-  if (!stat) return [];
+  if (!stat) return {};
   if (!stat.isFile() || stat.size > 1_048_576) throw new Error('invalid_project_manifest');
-  const scripts = JSON.parse(readFileSync(manifest, 'utf8')).scripts;
-  return order.filter(name => typeof scripts?.[name] === 'string');
+  return scriptsFromManifest(readFileSync(manifest, 'utf8'));
+}
+
+export function finalScripts(path: string) {
+  const scripts = checkoutScripts(path);
+  return order.filter(name => typeof scripts[name] === 'string');
+}
+
+// A candidate cannot certify itself by deleting or replacing a check from
+// the pinned target. npm run also invokes the corresponding pre/post hooks.
+function changedChecks(required: Record<string, unknown>, current: Record<string, unknown>): FinalCheck[] {
+  return order.filter(name => typeof required[name] === 'string' &&
+    [name, 'pre' + name, 'post' + name].some(key => required[key] !== current[key]))
+    .map(script => ({ script, durationMs: 0, status: 'unverified', reason: 'definition_changed', output: '' }));
 }
 
 // Snapshot the mount plan once for the whole checkout. A bind destination may
@@ -133,24 +151,29 @@ export interface FinalCheckOptions {
 
 export async function checkFinalDirectory(checkout: string, repo: string, head: string, signal: AbortSignal,
   withBaseline: (fn: (path: string) => Promise<void>) => Promise<void>,
-  options: FinalCheckOptions = {}): Promise<FinalCheck[]> {
+  options: FinalCheckOptions = {}, targetManifest?: string): Promise<FinalCheck[]> {
   signal.throwIfAborted();
+  const original = checkoutScripts(checkout);
+  const changed = changedChecks(targetManifest === undefined ? {} : scriptsFromManifest(targetManifest), original);
+  if (changed.length) return changed;
   const budget = options.budgetSeconds ?? defaultCheckBudgetSeconds;
   if (!Number.isInteger(budget) || budget < 1 || budget > 7200) throw new Error('invalid_check_budget');
   const perScript = options.timeoutSeconds ?? defaultScriptSeconds;
   if (!Number.isInteger(perScript) || perScript < 1 || perScript > 7200) throw new Error('invalid_script_timeout');
   const deadline = performance.now() + budget * 1000;
   const run = options.run ?? runFinalScript;
-  async function runThrough(path: string, scripts: string[]): Promise<Results> {
+  async function runThrough(path: string, scripts: string[], expected?: Record<string, unknown>): Promise<Results> {
     if (!scripts.length) return new Map();
-    if (options.isolatedNative) return withNativeCheckWorkspace(path, signal, copy => runScripts(copy, scripts));
-    return runScripts(path, scripts);
+    if (options.isolatedNative) return withNativeCheckWorkspace(path, signal, copy => runScripts(copy, scripts, expected));
+    return runScripts(path, scripts, expected);
   }
-  async function runScripts(path: string, scripts: string[]) {
+  async function runScripts(path: string, scripts: string[], expected?: Record<string, unknown>) {
     const args = finalSandboxArgs(path, repo, options.isolatedNative);
     const results: Results = new Map();
     for (const script of scripts) {
       signal.throwIfAborted();
+      // An earlier build can rewrite package.json in the disposable checkout.
+      if (expected && changedChecks(expected, checkoutScripts(path)).length) throw new Error('check_definition_changed');
       const start = performance.now();
       const remaining = Math.floor(deadline - start);
       const result: ScriptResult = remaining <= 0 ? { status: 'budget_exhausted', output: '' } :
@@ -161,7 +184,7 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
     return results;
   }
 
-  const candidate = await runThrough(checkout, finalScripts(checkout));
+  const candidate = await runThrough(checkout, order.filter(name => typeof original[name] === 'string'), original);
   const failed = [...candidate.keys()].filter(name => candidate.get(name)!.status === 'failed');
   const key = JSON.stringify([repo, head, !!options.isolatedNative]);
   const baseline = new Map(options.cache?.get(key));

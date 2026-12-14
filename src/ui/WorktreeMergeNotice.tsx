@@ -89,12 +89,15 @@ export function ConflictFiles({ conflicts, t }: { conflicts: WorktreeConflictSum
 
 export function WorktreeMergeNotice({ preview, t }: { preview: WorktreeMergePreflight | null; t: Translate }) {
   if (!preview) return null;
-  let text = preview.message;
+  let text = preview.message ? agentMergeReason(preview.message, t) : '';
   if (preview.status === 'clean') {
     text = t(preview.mode === 'three-way' ? 'wtThreeWay' : preview.mode === 'working-tree-apply' ? 'wtApply' : 'wtReady');
   } else if (preview.status === 'already_merged') text = t('wtAlreadyMerged');
   else if (preview.status === 'no_changes') text = t('localAgentsWorktreeNoChanges');
-  return <div role="status">{preview.conflicts ? <ConflictFiles conflicts={preview.conflicts} t={t}/> : text}</div>;
+  return <div role="status">
+    {preview.targetBranch && <div>{t('wtMergeTarget', { branch: preview.targetBranch })}</div>}
+    {preview.conflicts ? <ConflictFiles conflicts={preview.conflicts} t={t}/> : text}
+  </div>;
 }
 
 export function MergeTimeline({ steps, rounds, t }: { steps: MergeProgress[] | undefined; rounds: number | undefined; t: Translate }) {
@@ -110,6 +113,7 @@ export function MergeTimeline({ steps, rounds, t }: { steps: MergeProgress[] | u
       {event.files?.length ? <ul>{event.files.map(file =>
         <li key={file.path}><code>{file.path}</code> · {t(`sync${file.result}`)}</li>)}</ul> : null}
       {event.modelText && <div>{event.modelText}</div>}
+      {event.checks?.length === 0 && <div>{t('gitChecksOnly')}</div>}
       {event.checks?.map(check => <div key={check.script}>
         <code>npm run {check.script}</code> · {t(`check${check.status}`)} · {check.durationMs} ms
         {check.status !== 'passed' && <> · {t(`check${check.reason}`)}</>}

@@ -11,7 +11,7 @@ import {
 } from './SessionSmartMergeControls.tsx';
 import type { Translate } from './settings-copy.ts';
 import {
-  dockIssueId, getSessionSmartMergeUiState, updateDockDisclosure, needsOpenCodeSmartMerge,
+  agentMergeReason, dockIssueId, getSessionSmartMergeUiState, updateDockDisclosure, needsOpenCodeSmartMerge,
   getActiveSmartMergeDecision, getActiveWorktreeAction, hasReviewOnlyWorktree, isOpenCodeEditWorktree, isSessionSmartMergeBusy, readWorktreeAgentMerge, releaseWorktreeAction,
   subscribeSessionSmartMerge, subscribeWorktreeAction, tryAcquireWorktreeAction, type SharedWorktreeAction,
   type SmartMergeWorkflowView,
@@ -194,7 +194,7 @@ export function WorktreeActions({ run, t, mergeLabel = 'wtMerge', discard = fals
       }
       const { conflicts } = result;
       const conflict = result.conflict === true;
-      const text = conflict ? `${t('wtConflict')} · ${result.error}` : result.error;
+      const text = conflict ? `${t('wtConflict')} · ${result.error}` : agentMergeReason(result.error, t);
       setFeedback({ text, error: true, conflict, ...(conflicts ? { conflicts } : {}) });
       onFeedback?.({ text, error: true });
       if (conflict) onConflict?.(dockIssueId(['manual', run.runId, run.turns, result.error, conflicts]));

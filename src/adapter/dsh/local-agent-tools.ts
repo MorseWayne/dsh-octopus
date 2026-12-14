@@ -2635,7 +2635,7 @@ export class LocalAgentTools {
       if (this.lifetime.signal.aborted) return;
       const run = this.tracker.get(runId, false);
       if (!run || isLocalAgentRunLive(run.phase) || run.worktree?.status !== 'active') return;
-      if (this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
+      if (rootPending(run) || this.pendingSteers.has(runId) || (run.phase === 'completed' && !run.queuePaused && run.queuedPrompts?.length)) return;
       void this.withWorktreeWrite(runId, () => this.reconcileSingleRunLocked(runId, { autoClean: !retainWorktree(run), preserveResumableEmpty: true })).catch(() => {});
     });
     handle.unref();
@@ -3138,7 +3138,7 @@ export class LocalAgentTools {
       if (!result.ok) {
         return {
           ok: false as const,
-          status: result.conflict ? 409 : 500,
+          status: result.conflict || result.message.startsWith('checkout_conflict:') ? 409 : 500,
           ...(result.conflict ? { conflict: true } : {}),
           ...(result.conflicts ? { conflicts: result.conflicts } : {}),
           error: result.message,
