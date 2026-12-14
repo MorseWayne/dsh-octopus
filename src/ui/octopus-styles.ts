@@ -1438,6 +1438,11 @@ export const workbenchStyles = `
 .oct-storage-confirm { border-color:var(--oct-warn); }
 .oct-storage [role=alert], .oct-storage .oct-danger { color:var(--oct-danger); }
 .oct-storage-confirm p { margin:0 0 8px; }
+.oct-storage-review { margin: 12px 0; padding: 12px; background: var(--oct-rail-bg); border-radius: 8px; }
+.oct-storage-review h3 { margin: 4px 0 8px; font-size: 14px; }
+.oct-storage-review ul { padding: 0; margin: 0 0 12px; list-style: none; }
+.oct-storage-review li { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; overflow-wrap: anywhere; }
+.oct-storage-review input { accent-color: var(--oct-accent); }
 .oct-storage-filters { flex-wrap: wrap; width: fit-content; max-width: 100%; box-sizing: border-box; margin: 14px 0 10px; }
 .oct-storage-filters button { flex: none; padding: 4px 9px; }
 .oct-storage-groups { display: flex; flex-direction: column; gap: 14px; }

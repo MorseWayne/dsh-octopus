@@ -748,10 +748,15 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
   assert.deepEqual(decision?.methods, ['POST']);
   assert.equal(routes.has('/api/octopus/runs/agent-merge'), false);
   const prefix = '/api/octopus/worktrees';
-  for (const suffix of ['', '/reconcile', '/cleanup']) {
+  for (const suffix of ['', '/reconcile', '/cleanup', '/smart-cleanup']) {
     const route = routes.get(`${prefix}${suffix}`);
     assert.ok(route, `missing route ${prefix}${suffix}`);
     assert.equal(route.auth, 'required');
+  }
+
+  const smartRoute = routes.get('/api/octopus/worktrees/smart-cleanup')!;
+  for (const body of ['{', '[]', '{"ids":["x"]}']) {
+    assert.equal((await smartRoute.fetch(new Request('http://localhost/x', { method: 'POST', body }))).status, 400);
   }
 
   const wtMerged = await createLocalAgentWorktree(repo, 'api-merged', baseDir);
@@ -1000,4 +1005,74 @@ test('maintenance retains the checkout for an incomplete writable turn until exp
   assert.ok(existsSync(wt.path));
   assert.ok((await tools.reconcileSingleRun(id, { autoClean: true })).ok);
   assert.equal(existsSync(wt.path), false);
+});
+
+test('selected cleanup reports a branch deletion failure after directory removal', async t => {
+  const { repo, baseDir, root } = makeFixture(t);
+  const wt = await createLocalAgentWorktree(repo, 'branch-busy', { worktreeBaseDir: baseDir });
+  const other = join(root, 'other-checkout');
+  git(repo, 'worktree', 'add', '--force', other, wt.branch);
+  const result = await cleanupWorktrees({ baseDir, runs: [], autoCleanDays: 0, mode: 'selected', ids: ['branch-busy'] });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.cleaned, []);
+  assert.match(result.skipped[0]?.reason ?? '', /Could not remove worktree branch/);
+  assert.equal(existsSync(wt.path), false);
+  assert.equal(branchExists(repo, wt.branch), true);
+});
+
+
+test('smart cleanup uses a read-only ownerless run and never sends live worktrees', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const tracker = new LocalAgentRunTracker();
+  const pending = await createLocalAgentWorktree(repo, 'review-settled', baseDir);
+  const active = await createLocalAgentWorktree(repo, 'review-live', baseDir);
+  const settledId = tracker.start({ ...baseRunInput, worktree: pending });
+  tracker.finish(settledId, { phase: 'completed' });
+  const liveId = tracker.start({ ...baseRunInput, worktree: active });
+  const config = createDefaultRoutingConfig();
+  config.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'read-only' };
+  const discovery = new LocalAgentDiscovery({ probeFn: async id => ({ id, label: id, enabled: true, available: id === 'codex',
+    command: 'codex', models: [{ id: 'fixture', label: 'fixture', efforts: [] }], probedAt: Date.now() }) });
+  const seen: { allowWrite: boolean; requiresStrictReadOnly?: boolean; prompt: string }[] = [];
+  let failReview = false;
+  const tools = new LocalAgentTools({ logger: { warn() {} }, get() { return undefined; } } as never,
+    { config: () => config, root: () => true }, { stateDir, tracker, discovery, runner: async request => {
+      seen.push(request);
+      if (failReview) throw new Error('fixture review failed');
+      return { response: JSON.stringify([{ id: 'review-settled', verdict: 'delete', reason: 'Already in main' },
+        { id: 'review-live', verdict: 'delete', reason: 'Invalid live item' }]), durationMs: 1 };
+    } });
+  const before = tracker.list().map(run => run.runId).sort();
+  const result = await tools.reviewStorageForCleanup(new AbortController().signal);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.allowWrite, false);
+  assert.equal(seen[0]?.requiresStrictReadOnly, true);
+  assert.match(seen[0]!.prompt, /review-settled/);
+  assert.doesNotMatch(seen[0]!.prompt, /review-live/);
+  assert.deepEqual(result.verdicts.map(entry => [entry.id, entry.verdict]), [['review-settled', 'delete']]);
+  assert.deepEqual(tracker.list().map(run => run.runId).sort(), before);
+  failReview = true;
+  const failed = await tools.reviewStorageForCleanup(new AbortController().signal);
+  assert.deepEqual(failed.verdicts.map(entry => [entry.id, entry.verdict]), [['review-settled', 'confirm']]);
+  assert.deepEqual(tracker.list().map(run => run.runId).sort(), before);
+  assert.equal(existsSync(pending.path), true);
+  tracker.finish(liveId, { phase: 'completed' });
+});
+
+test('selected cleanup records a removed merged directory without losing merge history', async t => {
+  const { repo, stateDir, baseDir } = makeFixture(t);
+  const tracker = new LocalAgentRunTracker();
+  const wt = await createLocalAgentWorktree(repo, 'merged-history', baseDir);
+  const id = tracker.start({ ...baseRunInput, worktree: wt });
+  tracker.finish(id, { phase: 'completed' });
+  tracker.updateWorktree(id, { ...wt, status: 'merged', mergedVia: 'external', mergedAt: 1 });
+  const result = await makeTools(stateDir, { tracker }).cleanupWorktreesAction({ mode: 'selected', ids: ['merged-history'] });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.cleaned, ['merged-history']);
+  assert.equal(tracker.get(id)?.worktree?.status, 'merged');
+  assert.equal(tracker.get(id)?.worktree?.mergedAt, 1);
+  assert.ok(tracker.get(id)?.worktree?.directoryRemovedAt);
+  assert.equal(branchExists(repo, wt.branch), false);
 });

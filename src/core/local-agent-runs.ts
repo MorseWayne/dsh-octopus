@@ -24,6 +24,7 @@ export const LOCAL_AGENT_HANDOFF_PATH = 'api/octopus/runs/handoff';
 export const LOCAL_AGENT_START_PATH = LOCAL_AGENT_RUNS_PATH + '/start';
 export const LOCAL_AGENT_PREVIEW_PATH = 'api/octopus/routing/preview';
 export const LOCAL_AGENT_WORKTREES_PATH = 'api/octopus/worktrees';
+export const LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH = 'api/octopus/worktrees/smart-cleanup';
 export const LOCAL_AGENT_WORKTREES_CLEANUP_PATH = 'api/octopus/worktrees/cleanup';
 export const LOCAL_AGENT_WORKTREES_RECONCILE_PATH = 'api/octopus/worktrees/reconcile';
 export interface WorktreeConflictSummary {
@@ -223,6 +224,12 @@ export interface WorktreeStorageSnapshot {
   scannedAt: number;
 }
 
+export interface SmartCleanupVerdict {
+  id: string;
+  verdict: 'delete' | 'confirm' | 'keep';
+  reason: string;
+}
+
 export type WorktreeCleanupResult =
   | {
     ok: true;
@@ -353,6 +360,8 @@ export interface LocalAgentWorktreeInfo {
   mergedAt?: number;
   mergedVia?: 'ui' | 'external' | 'agent' | undefined;
   discardedAt?: number;
+  /** Selected storage cleanup removed the directory, while preserving the task's merge status. */
+  directoryRemovedAt?: number;
   handedOffToRunId?: string;
   mergeCommit?: string;
   mergedSourceCommit?: string;

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_WORKTREE_AUTO_CLEAN_DAYS } from '../src/core/local-agents.ts';
 import type { WorktreeStorageItem, WorktreeStorageSnapshot } from '../src/core/local-agent-runs.ts';
-import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees } from '../src/ui/local-agent-runs-client.ts';
+import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees, reviewWorktreeCleanup } from '../src/ui/local-agent-runs-client.ts';
 import { routingConfigToDraft, routingDraftIssue, routingDraftToConfig } from '../src/ui/routing-editor.ts';
 import {
   formatStorageBytes, groupWorktreeStorageItems, matchesStorageFilter, needsDeleteConfirmation,
@@ -33,13 +33,16 @@ test('worktree clients use prefixed same-origin endpoints and preserve backend o
   response = Response.json(reconciliation);
   assert.deepEqual(await reconcileWorktrees(), reconciliation);
   assert.deepEqual(await reconcileWorktrees({ runId: 'run1', autoClean: true }), reconciliation);
+  const review = { ok: true, snapshot, verdicts: [] };
+  response = Response.json(review);
+  assert.deepEqual(await reviewWorktreeCleanup('en'), review);
   const cleaned = { ok: true, cleaned: ['one'], freedBytes: 123, skipped: [{ id: 'two', reason: 'live' }], snapshot };
   response = Response.json(cleaned);
   assert.deepEqual(await cleanupWorktrees({ mode: 'safe' }), cleaned);
   assert.deepEqual(await cleanupWorktrees({ mode: 'selected', ids: ['one', 'two'] }), cleaned);
   assert.deepEqual(requests, [
     [base, 'GET', undefined], [base + '/reconcile', 'POST', {}],
-    [base + '/reconcile', 'POST', { runId: 'run1', autoClean: true }], [base + '/cleanup', 'POST', { mode: 'safe' }],
+    [base + '/reconcile', 'POST', { runId: 'run1', autoClean: true }], [base + '/smart-cleanup', 'POST', { language: 'en' }], [base + '/cleanup', 'POST', { mode: 'safe' }],
     [base + '/cleanup', 'POST', { mode: 'selected', ids: ['one', 'two'] }],
   ]);
 

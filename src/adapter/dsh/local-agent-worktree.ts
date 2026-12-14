@@ -2654,7 +2654,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   };
 }
 
-function isStrictPhysicalChild(baseDir: string, targetPath: string): boolean {
+export function isStrictPhysicalChild(baseDir: string, targetPath: string): boolean {
   if (!baseDir) return false;
   const resolvedBase = resolve(baseDir);
   const resolvedTarget = resolve(targetPath);
@@ -2836,6 +2836,18 @@ export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, bas
     const insideBase = isStrictPhysicalChild(baseDir, resolvedTarget);
     if (!insideBase) throw new Error('Refusing cleanup outside managed storage');
     const repoExists = Boolean(entry.repoRoot && existsSync(entry.repoRoot));
+    let branch = entry.branch;
+    if (existsSync(join(resolvedTarget, '.git'))) {
+      if (!repoExists) throw new Error('Cannot verify the worktree branch: source repository unavailable');
+      try {
+        const head = (await runGit(resolvedTarget, ['--no-optional-locks', 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
+        if (branch && head && branch !== head) throw new Error('Worktree branch changed');
+        if (head) branch = head;
+      } catch (error) {
+        // Detached HEAD has no branch to delete. Other failures cannot prove that.
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 1) throw error;
+      }
+    }
 
     if (existsSync(resolvedTarget)) {
       const targetStat = lstatSync(resolvedTarget, { throwIfNoEntry: false });
@@ -2857,11 +2869,14 @@ export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, bas
       try {
         await runGit(entry.repoRoot, ['worktree', 'prune']);
       } catch { /* ignore prune failure */ }
-      if (entry.branch && entry.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
-        try {
-          await runGit(entry.repoRoot, ['branch', '-D', entry.branch]);
-        } catch { /* branch already deleted */ }
+      if (branch) {
+        let failure: unknown;
+        try { await runGit(entry.repoRoot, ['branch', '-D', '--', branch]); } catch (error) { failure = error; }
+        const ref = await runGit(entry.repoRoot, ['branch', '--list', branch]);
+        if (ref.stdout.trim()) throw new Error(`Could not remove worktree branch ${branch}: ${failure instanceof Error ? failure.message : 'branch still exists'}`);
       }
+    } else if (branch) {
+      throw new Error(`Cannot verify removal of branch ${branch}: source repository unavailable`);
     } else if (existsSync(resolvedTarget)) {
       if (!insideBase) {
         throw new Error(`Refusing to remove worktree outside baseDir without repository root: ${entry.path}`);
@@ -2930,13 +2945,21 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
         skipped.push({ id: rawId, reason: 'Worktree belongs to a live run' });
         continue;
       }
+      let native = false;
       try {
+        let info: LocalAgentWorktreeInfo | undefined;
         if (item.runId) {
           const run = readRuns().find(run => run.runId === item.runId);
           if (!run?.worktree || isLocalAgentRunLive(run.phase) || run.worktree.path !== item.path) throw new Error('run_changed');
+          info = run.worktree;
+          native = info.openCodeNative === true;
           if (existsSync(item.path)) await verifyManagedWorktree({ ...run.worktree, status: 'active' });
         }
-        await cleanupWorktreeEntry(
+        if (native && info) {
+          await discardLocalAgentWorktree(info, options.baseDir);
+          if ((await runGit(info.repoRoot, ['branch', '--list', info.branch])).stdout.trim())
+            throw new Error(`Could not remove worktree branch ${info.branch}`);
+        } else await cleanupWorktreeEntry(
           {
             path: item.path,
             branch: item.branch,
@@ -2949,6 +2972,7 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
         freedBytes += item.sizeBytes;
         options.onItemCleaned?.(item);
       } catch (err) {
+        if (!native && isStrictPhysicalChild(options.baseDir, item.path) && !existsSync(item.path)) options.onItemCleaned?.(item);
         skipped.push({ id: rawId, reason: err instanceof Error ? err.message : String(err) });
       }
     }

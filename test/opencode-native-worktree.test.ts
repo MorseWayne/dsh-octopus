@@ -493,6 +493,17 @@ test('native Git refusal leaves the registered checkout intact while a verified 
   });
 });
 
+test('selected storage cleanup uses the native quarantine and preserves task history', async t => {
+  const f = await newNativeRun(t);
+  const result = await f.local.cleanupWorktreesAction({ mode: 'selected', ids: [f.first.runId] });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.cleaned, [f.first.runId]);
+  assert.equal(existsSync(f.worktree.path), false);
+  assert.equal(existsSync(nativeJournalPath(f.worktree.path)), false);
+  assert.equal(f.local.tracker.get(f.first.runId)?.worktree?.status, 'discarded');
+});
+
 test('native resume and review refuse user-added files before the model receives another task', async t => {
   const f = await fixture(t);
   writeFileSync(join(f.project, '.gitignore'), 'local-cache.js\n');

@@ -16,8 +16,10 @@ import {
   LOCAL_AGENT_WORKTREES_PATH,
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
+  LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH,
   type WorktreeStorageSnapshot,
   type WorktreeCleanupResult,
+  type SmartCleanupVerdict,
   isLocalAgentRunLive,
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
@@ -738,6 +740,13 @@ export async function cleanupWorktrees(options: { mode: 'safe' } | { mode: 'sele
   const result = await worktreeRequest<Extract<WorktreeCleanupResult, { ok: true }>>(LOCAL_AGENT_WORKTREES_CLEANUP_PATH, options);
   if (!result.ok) return result;
   return Array.isArray(result.data.cleaned) && Array.isArray(result.data.skipped) && typeof result.data.freedBytes === 'number'
+    ? result.data : { ok: false, error: 'invalid_worktree_response' };
+}
+
+export async function reviewWorktreeCleanup(language: 'en' | 'zh'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] } | WorktreeError> {
+  const result = await worktreeRequest<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>(LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH, { language });
+  if (!result.ok) return result;
+  return result.data.ok === true && Array.isArray(result.data.verdicts) && Array.isArray(result.data.snapshot?.items)
     ? result.data : { ok: false, error: 'invalid_worktree_response' };
 }
 

@@ -36,6 +36,7 @@ const fullRoutes = [
   ['runs/discard', 'POST', 'buffered'],
   ['runs/delete', 'POST', 'buffered', 'required'],
   ['worktrees', 'GET', 'buffered', 'required'],
+  ['worktrees/smart-cleanup', 'POST', 'buffered', 'required'],
   ['worktrees/reconcile', 'POST', 'buffered', 'required'],
   ['worktrees/cleanup', 'POST', 'buffered', 'required'],
 ];

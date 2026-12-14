@@ -1,6 +1,6 @@
 import * as React from 'react';
-import type { WorktreeStorageSnapshot } from '../core/local-agent-runs.ts';
-import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees } from './local-agent-runs-client.ts';
+import type { SmartCleanupVerdict, WorktreeStorageItem, WorktreeStorageSnapshot } from '../core/local-agent-runs.ts';
+import { cleanupWorktrees, fetchWorktreeStorage, reconcileWorktrees, reviewWorktreeCleanup } from './local-agent-runs-client.ts';
 import { openWorkbench } from './octopus-navigation.ts';
 import type { Translate } from './settings-copy.ts';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
@@ -14,7 +14,9 @@ export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessio
   const [filter, setFilter] = React.useState<keyof typeof storageFilters>('all');
   const [selected, setSelected] = React.useState<string[]>([]);
   const [confirm, setConfirm] = React.useState(false);
-  const [busy, setBusy] = React.useState<'loading' | 'reconcile' | 'safe' | 'selected'>();
+  const [busy, setBusy] = React.useState<'loading' | 'reconcile' | 'safe' | 'selected' | 'smart'>();
+  const [reviewed, setReviewed] = React.useState<Array<SmartCleanupVerdict & { item: WorktreeStorageItem }>>([]);
+  const [reviewSelected, setReviewSelected] = React.useState<string[]>([]);
   const [notice, setNotice] = React.useState('');
   const [skipped, setSkipped] = React.useState<{ id: string; reason: string }[]>([]);
   const [error, setError] = React.useState('');
@@ -54,8 +56,53 @@ export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessio
         setSelected([]);
         setNotice(t('wtCleanupResult', { count: result.cleaned.length, size: formatStorageBytes(result.freedBytes) }));
         setSkipped(result.skipped);
+        const refreshed = await reconcileWorktrees({ autoClean: false });
+        if (refreshed.ok) setSnapshot(refreshed.snapshot);
+        else setError(refreshed.error);
       } else setError(result.error);
     }
+    setBusy(undefined);
+  };
+  const smartCleanup = async () => {
+    setBusy('smart'); setError(''); setNotice(''); setSkipped([]); setReviewed([]); setReviewSelected([]);
+    const review = await reviewWorktreeCleanup(t('language') === 'zh' ? 'zh' : 'en');
+    if (!review.ok) { setError(review.error); setBusy(undefined); return; }
+    const items = new Map(review.snapshot.items.filter(item => item.classification !== 'live').map(item => [item.id, item]));
+    const rows = review.verdicts.flatMap(verdict => {
+      const item = items.get(verdict.id);
+      return item ? [{ ...verdict, item }] : [];
+    });
+    const ids = rows.filter(row => row.verdict === 'delete').map(row => row.id);
+    let latest = review.snapshot, cleaned = 0, freed = 0;
+    const failures: { id: string; reason: string }[] = [];
+    for (let i = 0; i < ids.length; i += 500) {
+      const batch = ids.slice(i, i + 500);
+      const result = await cleanupWorktrees({ mode: 'selected', ids: batch });
+      if (!result.ok) { failures.push(...batch.map(id => ({ id, reason: result.error }))); continue; }
+      latest = result.snapshot; cleaned += result.cleaned.length; freed += result.freedBytes; failures.push(...result.skipped);
+    }
+    const failed = new Map(failures.map(item => [item.id, item.reason]));
+    setReviewed(rows.flatMap(row => row.verdict !== 'delete' ? [row] : failed.has(row.id)
+      ? [{ ...row, verdict: 'confirm' as const, reason: `${row.reason} · ${failed.get(row.id)}` }] : []));
+    setSnapshot(latest); setSkipped(failures);
+    setNotice(t('wtCleanupResult', { count: cleaned, size: formatStorageBytes(freed) }));
+    if (ids.length) {
+      const refreshed = await reconcileWorktrees({ autoClean: false });
+      if (refreshed.ok) setSnapshot(refreshed.snapshot); else setError(refreshed.error);
+    }
+    setBusy(undefined);
+  };
+  const deleteReviewed = async () => {
+    setBusy('smart'); setError(''); setSkipped([]);
+    const result = await cleanupWorktrees({ mode: 'selected', ids: reviewSelected });
+    if (result.ok) {
+      setSnapshot(result.snapshot); setSkipped(result.skipped);
+      setReviewed(rows => rows.filter(row => !result.cleaned.includes(row.id)));
+      setReviewSelected([]);
+      setNotice(t('wtCleanupResult', { count: result.cleaned.length, size: formatStorageBytes(result.freedBytes) }));
+      const refreshed = await reconcileWorktrees({ autoClean: false });
+      if (refreshed.ok) setSnapshot(refreshed.snapshot); else setError(refreshed.error);
+    } else setError(result.error);
     setBusy(undefined);
   };
   const rows = snapshot?.items.filter(item => matchesStorageFilter(item, filter)) ?? [];
@@ -71,6 +118,7 @@ export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessio
     <header className="oct-storage-head">
       <h2>{t('wtWorktrees')}</h2>
       <div className="oct-storage-actions">
+        <button type="button" className="oct-storage-clean" disabled={!!busy || !snapshot} onClick={() => void smartCleanup()}>{t(busy === 'smart' ? 'wtSmartCleaning' : 'wtSmartClean')}</button>
         <button type="button" disabled={!!busy} onClick={() => void act('reconcile')}>{t(busy === 'reconcile' ? 'localAgentsRefreshing' : 'wtRefresh')}</button>
         <button type="button" className="oct-storage-clean" disabled={!!busy || !snapshot?.safeCleanCount} onClick={() => void act('safe')}>{t('wtCleanSafe')}</button>
         <button type="button" className="oct-storage-delete" disabled={!!busy || !selected.length} onClick={deleteSelected}>{t('wtDeleteSelected', { count: selected.length })}</button>
@@ -94,6 +142,25 @@ export function WorktreeStoragePanel({ t, sessionsById }: { t: Translate; sessio
         <ul>{skipped.map(item => <li key={item.id}><code>{item.id}</code> · {item.reason}</li>)}</ul></details>}
     </div>}
     {busy === 'loading' && <p role="status">{t('localAgentsRefreshing')}</p>}
+    {busy === 'smart' && <p role="status">{t('wtSmartCleaning')}</p>}
+    {reviewed.length > 0 && <section className="oct-storage-review">
+      {(['confirm', 'keep'] as const).map(verdict => {
+        const entries = reviewed.filter(row => row.verdict === verdict);
+        return entries.length > 0 && <div key={verdict}>
+          <h3>{t(verdict === 'confirm' ? 'wtSmartConfirm' : 'wtSmartKeep')}</h3>
+          <ul>{entries.map(row => <li key={row.id}>
+            {verdict === 'confirm' && <input type="checkbox" aria-label={row.item.runDescription || row.item.dirName} disabled={!!busy}
+              checked={reviewSelected.includes(row.id)} onChange={event => {
+                const checked = event.currentTarget.checked;
+                setReviewSelected(ids => checked ? [...ids, row.id] : ids.filter(id => id !== row.id));
+              }} />}
+            <span><strong>{row.item.runDescription || row.item.dirName}</strong> · {row.reason}</span>
+          </li>)}</ul>
+        </div>;
+      })}
+      {reviewed.some(row => row.verdict === 'confirm') && <div className="oct-storage-actions"><button type="button" className="oct-storage-delete"
+        disabled={!!busy || !reviewSelected.length} onClick={() => void deleteReviewed()}>{t('wtSmartDeleteSelected', { count: reviewSelected.length })}</button></div>}
+    </section>}
     {snapshot && <>
       <div className="oct-filters oct-storage-filters">{(Object.keys(storageFilters) as (keyof typeof storageFilters)[]).map(key =>
         <button key={key} type="button" aria-pressed={filter === key} disabled={!!busy} onClick={() => {

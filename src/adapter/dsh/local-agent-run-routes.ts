@@ -16,6 +16,7 @@ import {
   LOCAL_AGENT_RUNS_PATH,
   LOCAL_AGENT_STREAM_PATH,
   LOCAL_AGENT_WORKTREES_CLEANUP_PATH,
+  LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH,
   LOCAL_AGENT_WORKTREES_PATH,
   LOCAL_AGENT_WORKTREES_RECONCILE_PATH,
   validateLocalAgentImages,
@@ -24,6 +25,7 @@ import {
   type LocalAgentDiffResponse,
   type LocalAgentFileDiffResponse,
   type WorktreeCleanupResult,
+  type SmartCleanupVerdict,
   type WorktreeStorageSnapshot,
 } from '../../core/local-agent-runs.ts';
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
@@ -94,6 +96,7 @@ export interface LocalAgentRouteActions {
     | { ok: false; status: number; error: string }
   >;
   cleanupWorktrees?: (options: { mode: 'safe' } | { mode: 'selected'; ids: string[] }) => Promise<WorktreeCleanupResult & { status?: number }>;
+  smartCleanup?: (signal: AbortSignal, language: 'en' | 'zh') => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>;
 }
 
 export function localAgentRunsRoute(tracker: RunRouteTracker) {
@@ -773,6 +776,24 @@ function localAgentWorktreesReconcileRoute(actions: LocalAgentRouteActions) {
   };
 }
 
+function localAgentSmartCleanupRoute(actions: LocalAgentRouteActions) {
+  return {
+    path: `/${LOCAL_AGENT_WORKTREES_SMART_CLEANUP_PATH}`,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    auth: 'required' as const,
+    async fetch(request: Request): Promise<Response> {
+      const body: unknown = await request.json().catch(() => null);
+      if (request.signal.aborted || request.method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(key => key !== 'language') || !('language' in body) || (body.language !== 'en' && body.language !== 'zh'))
+        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      if (!actions.smartCleanup) return Response.json({ ok: false, error: 'unavailable' }, { status: 400, headers: noStore });
+      try { return Response.json(await actions.smartCleanup(request.signal, body.language), { headers: noStore }); }
+      catch (error) { return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, { status: 500, headers: noStore }); }
+    },
+  };
+}
+
 function localAgentWorktreesCleanupRoute(actions: LocalAgentRouteActions) {
   return {
     path: `/${LOCAL_AGENT_WORKTREES_CLEANUP_PATH}`,
@@ -904,6 +925,7 @@ export function installLocalAgentRunRoutes(
       ...(actions.discard ? [localAgentDiscardRoute(actions)] : []),
       ...(actions.delete ? [localAgentDeleteRoute(actions)] : []),
       ...(actions.worktrees ? [localAgentWorktreesRoute(actions)] : []),
+      ...(actions.smartCleanup ? [localAgentSmartCleanupRoute(actions)] : []),
       ...(actions.reconcileWorktrees ? [localAgentWorktreesReconcileRoute(actions)] : []),
       ...(actions.cleanupWorktrees ? [localAgentWorktreesCleanupRoute(actions)] : []),
     ];
