@@ -20,11 +20,18 @@ export function loginModel(value: unknown): value is string {
 export function nativeLoginModel(row: LocalAgentModelEntry) {
   const meta = row.openCode;
   return meta?.origin === 'native' && meta.anonymous === false && meta.price === 'unknown' &&
-    !meta.nativeChat && !row.imageInput && !row.efforts.length &&
+    !meta.nativeChat &&
     row.cliModel === undefined && !row.cliModelByEffort && loginModel(row.id);
 }
 
+export interface LoginCapabilities {
+  model: string;
+  image: boolean;
+  efforts: string[];
+}
+
 export interface NativeLoginStatus {
+  capabilities?: LoginCapabilities[];
   enabled: boolean;
   providers: string[];
   models: string[];
@@ -44,20 +51,24 @@ export function mayUseNativeLogin(agent: string | undefined, model: string | und
 // Shared by the Host and owner UI. A native catalog cannot override a Zen
 // model, a legacy binding or a failed CLI handshake.
 export function withLoginModels(base: LocalAgentStatus, ids: Iterable<string>,
-  register?: (row: LocalAgentModelEntry) => void): LocalAgentStatus {
+  register?: (row: LocalAgentModelEntry) => void, capabilities?: readonly LoginCapabilities[]): LocalAgentStatus {
+  const details = new Map(capabilities?.map(row => [row.model, row]));
   const taken = new Set([...base.models.map(row => row.id), ...(base.accounts ?? []).flatMap(a => a.models ?? [])]);
   const models = base.models.slice();
   for (const id of ids) {
     if (taken.has(id) || !loginModel(id)) continue;
     taken.add(id);
-    const row: LocalAgentModelEntry = { id, label: id, efforts: [], imageInput: false, isDefault: false,
-      openCode: { origin: 'native', anonymous: false, price: 'unknown' } };
+    const detail = details.get(id);
+    const row: LocalAgentModelEntry = { id, label: id, efforts: detail?.efforts.slice() ?? [],
+      imageInput: !!(base.declared?.image && detail?.image), isDefault: false,
+      openCode: { origin: 'native', anonymous: false, price: 'unknown',
+        ...(base.declared?.httpMcp && { workspaceTool: true }) } };
     register?.(row);
     models.push(row);
   }
   if (models.length === base.models.length) return base;
   const { code, error, declared, ...status } = base;
   return { ...status, ...(declared && { declared: base.available ? declared : {
-    loadSession: declared.loadSession, resume: false, fork: false, httpMcp: false, image: false,
+    loadSession: declared.loadSession, resume: false, fork: false, httpMcp: declared.httpMcp, image: declared.image,
   } }), available: true, models };
 }

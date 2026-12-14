@@ -21,14 +21,16 @@ interface ImageRequest {
   cwd: string;
   stateDir: string | undefined;
   brief: string;
+  signedModel?: string;
   lifetime: AbortSignal;
   currentPolicy(): RoutingConfig;
 }
 
 /** This route never participates in ranking, probing, account lookup or resume. */
 export async function prepareOpenCodeImage(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
-  { args, category, cwd, stateDir, brief, lifetime, currentPolicy }: ImageRequest) {
-  if (!verifiedImageModel(args.model))
+  { args, category, cwd, stateDir, brief, lifetime, currentPolicy, signedModel }: ImageRequest) {
+  const signed = !!signedModel && signedModel === args.model;
+  if (typeof args.model !== 'string' || (!signed && !verifiedImageModel(args.model)))
     throw new PreparationRefused(openCodeMessage('opencode_image_model'));
   const model = args.model;
   if (args.agent !== 'opencode' || Object.keys(args).some(key => !fields.has(key)) || args.worktree ||
@@ -45,7 +47,7 @@ export async function prepareOpenCodeImage(ctx: Context, coverage: HostToolCover
   const { command } = resolveLocalAgentCommand('opencode', cfg.agents.opencode?.command);
   if (!command) throw new PreparationRefused(openCodeMessage('opencode_missing'));
   const grant = await approveOpenCodeImage(ctx, coverage, exec, model, args.image_paths, cwd, stateDir, brief, lifetime,
-    () => routingConfigFingerprint(currentPolicy()) === fingerprint);
+    () => routingConfigFingerprint(currentPolicy()) === fingerprint, signed);
   return { ...grant, model, command, timeoutMs: cfg.timeoutSeconds * 1000 };
 }
 
@@ -60,7 +62,7 @@ function containsImage(text: string, name: string) {
  * live Host authorization and selected inode bound until the ACP write. */
 async function approveOpenCodeImage(ctx: Context, coverage: HostToolCoverage | undefined, exec: ToolRunContext,
   model: string, selection: unknown, cwd: string, stateDir: string | undefined, brief: string,
-  lifetime: AbortSignal, permitted: () => boolean) {
+  lifetime: AbortSignal, permitted: () => boolean, signed: boolean) {
   const { agent, toolStep: step, definition, callId } = exec;
   const api: typeof import('@deepseek-ai/dsh-tools/pipeline') | undefined =
     verifiedToolsModule(ctx)?.('@deepseek-ai/dsh-tools/pipeline');
@@ -77,7 +79,7 @@ async function approveOpenCodeImage(ctx: Context, coverage: HostToolCoverage | u
   const signal = AbortSignal.any([lifetime, exec.signal, withdrawn.signal]);
   const check = () => {
     try {
-      if (!signal.aborted && verifiedImageModel(model) && permitted() && agent.session === session &&
+      if (!signal.aborted && (signed || verifiedImageModel(model)) && permitted() && agent.session === session &&
           session.id === agent.id && ctx.agents.get(agent.id) === agent &&
           coverage?.auditedRoot?.(agent)?.root === root.root && ctx.tools.get(definition.name, agent) === definition &&
           serviceIdentity(ctx.get('workingDirectory')) === serviceIdentity(wd) && wd.get(session) === cwd && !wd.host(session) &&
@@ -113,10 +115,10 @@ async function approveOpenCodeImage(ctx: Context, coverage: HostToolCoverage | u
     const file = selectOpenCodePng(cwd, selection, stateDir);
     const name = basename(file.path);
     if (containsImage(brief, name)) throw new OpenCodeFailure('opencode_image_file');
-    reason = `Send one PNG (${file.size} bytes) to ${model} via anonymous OpenCode 2.5.1 for this turn only? The provider may retain it. No folders or tools are shared.`;
+    reason = `Send one PNG (${file.size} bytes) to ${model} via OpenCode 2.5.1 for this turn only? OpenCode and the provider may retain it and charges may apply. No folders or tools are shared.`;
     const result = await approval.request({ agent, toolName: definition.name, callId, signal, reason,
       displayReason: { en: `${reason} Selected project file “${file.path}”.`,
-        'zh-CN': `仅本轮通过免密 OpenCode 2.5.1 向 ${model} 发送项目内的“${file.path}”（PNG，${file.size} 字节）？服务商可能留存图片。此次确认不共享目录或工具。` } });
+        'zh-CN': `仅本轮通过 OpenCode 2.5.1 向 ${model} 发送项目内的“${file.path}”（PNG，${file.size} 字节）？OpenCode 和服务商可能留存图片，并可能产生费用。此次确认不共享目录或工具。` } });
     if (result !== 'allowed-once' || !confirmed) throw refused();
     check();
     const data = file.read();

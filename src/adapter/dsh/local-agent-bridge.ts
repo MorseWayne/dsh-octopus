@@ -737,6 +737,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
   let configuredName = serverName;
   const active = new Map<string | number | symbol, AbortController>();
   let initialized = false;
+  let signedIn = false;
   const listedReply = Promise.withResolvers<void>();
   let ready = false;
   let admitted = false;
@@ -807,6 +808,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
     let result;
     switch (msg.method) {
       case 'initialize': {
+        if (signedIn) initialized = true;
         if (isolated) res.setHeader('x-octopus-mcp-handshake', 'initialize');
         const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
         const version = params.protocolVersion;
@@ -819,6 +821,7 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
         shared?.refresh();
         if (isolated && !allAuthorized())
           return reply(res, 200, rpcError(msg.id, -32603, 'DSH tool authorization withdrawn'));
+        if (signedIn && initialized && listed.length) res.once('finish', () => listedReply.resolve());
         if (isolated && listed.length) res.setHeader('x-octopus-mcp-handshake', 'tools/list');
         result = { tools: currentList() };
         break;
@@ -890,6 +893,12 @@ async function startBridge(options: LocalAgentCapabilityBridgeOptions, probe: bo
     serverName, toolNames: listed.map(tool => tool.name), revoke,
     ...(context && { context: { bind: context.bind, addFile: context.addFile } }),
     ...(options.workspaceIdentity && { workspaceIdentity: options.workspaceIdentity }),
+    openLogin() {
+      if (bound || !context || !allAuthorized() || lifetime.signal.aborted || !listed.length)
+        throw new Error('OpenCode shared context unavailable');
+      signedIn = bound = true;
+      return { type: 'http', name: serverName, url, headers: [{ name: 'Authorization', value: bearer.toString() }] };
+    },
     async openSocket(directory, signal) {
       if (bound || lifetime.signal.aborted || !listed.length) throw new Error('OpenCode MCP grant unavailable');
       bound = true;

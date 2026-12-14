@@ -1,5 +1,5 @@
 import { assertNativeMount, assertNativePublicationSettled, assertNoDirectPublication, hasNativeGuard,
-  initializeNativeCheckout, nativeJournalPath, nativeSealPath, validateNativeCheckout } from './opencode-native-worktree.ts';
+  copyNativeBaselineFile, nativeExcludedName, initializeNativeCheckout, nativeJournalPath, nativeSealPath, validateNativeCheckout } from './opencode-native-worktree.ts';
 import { advanceMain, assertResolverGitConfig, type SyncHooks } from './checkout-sync.ts';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
@@ -463,21 +463,22 @@ function hasNonDirectoryParent(root: string, path: string): boolean {
   return Boolean(stat && !stat.isDirectory());
 }
 
-async function syncWorkspace(repoRoot: string, path: string, base: string, runId: string, warnings: string[], sync: boolean) {
+async function syncWorkspace(repoRoot: string, path: string, base: string, runId: string, warnings: string[], sync: boolean, native = false) {
+  const git = native ? runNativeGit : runGit;
   const [tracked, untracked] = await Promise.all([
-    runGit(repoRoot, ['--no-optional-locks', 'diff', '--no-renames', '--name-only', '-z', base]),
-    runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z']),
+    git(repoRoot, ['--no-optional-locks', 'diff', '--no-renames', '--name-only', '-z', base]),
+    git(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z']),
   ]);
   const paths = [...new Set((tracked.stdout + untracked.stdout).split('\0').filter(Boolean))];
   if (!sync) {
-    const staged = (await runGit(repoRoot, ['diff', '--cached', '--no-renames', '--name-only', '-z', base])).stdout;
+    const staged = (await git(repoRoot, ['diff', '--cached', '--no-renames', '--name-only', '-z', base])).stdout;
     const count = new Set([...paths, ...staged.split('\0').filter(Boolean)]).size;
     return count ? { omittedDirtyFiles: count } : {};
   }
   if (!paths.length) return {};
   const gitlinks = new Set<string>();
   for (const cwd of [repoRoot, path]) {
-    const index = await runGit(cwd, ['ls-files', '--stage', '-z']);
+    const index = await git(cwd, ['ls-files', '--stage', '-z']);
     for (const entry of index.stdout.split('\0')) {
       if (entry.startsWith('160000 ')) gitlinks.add(entry.slice(entry.indexOf('\t') + 1));
     }
@@ -488,6 +489,10 @@ async function syncWorkspace(repoRoot: string, path: string, base: string, runId
   let syncedDirtyFiles = 0;
   // Process tracked removals before untracked replacements (including directory/file transitions).
   for (const rel of paths) {
+    if (native && rel.split('/').some(part => nativeExcludedName(part))) {
+      warnings.push('Skipped excluded OpenCode workspace path');
+      continue;
+    }
     const src = join(repoRoot, rel);
     const dst = join(path, rel);
     if (!isWithinRoot(repoRoot, src) || !isWithinRoot(path, dst) || rel.split('/').some(p => p.toLowerCase() === '.git')) continue;
@@ -529,7 +534,8 @@ async function syncWorkspace(repoRoot: string, path: string, base: string, runId
       }
       rmSync(dst, { recursive: true, force: true });
       mkdirSync(dirname(dst), { recursive: true });
-      if (stat.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
+      if (native) copyNativeBaselineFile(repoRoot, path, rel);
+      else if (stat.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
       else {
         copyFileSync(src, dst);
         chmodSync(dst, stat.mode);
@@ -540,15 +546,17 @@ async function syncWorkspace(repoRoot: string, path: string, base: string, runId
     syncedDirtyFiles++;
   }
   // A force-added file can be tracked in the source index but ignored in this checkout.
-  const ignored = await runGit(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
+  const ignored = await git(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
   for (const rel of ignored.stdout.split('\0')) {
     if (!rel || !trackedPaths.has(rel)) continue;
-    await runGit(path, ['--literal-pathspecs', 'add', '-f', '--', rel]);
+    await git(path, ['--literal-pathspecs', 'add', '-f', '--', rel]);
   }
-  if (!(await runGit(path, ['status', '--porcelain', '-uall'])).stdout) return {};
-  await runGit(path, ['add', '-A']);
-  await runGit(path, [...await ensureGitAuthorFlags(repoRoot), 'commit', '-m', `octopus: sync uncommitted workspace baseline (${runId})`]);
-  return { baselineCommit: (await runGit(path, ['rev-parse', 'HEAD'])).stdout.trim(), syncedDirtyFiles };
+  if (!(await git(path, ['status', '--porcelain', '-uall'])).stdout) return {};
+  await git(path, ['add', '-A']);
+  const flags = native ? ['-c','user.name=DSH Octopus','-c','user.email=octopus@local','-c','commit.gpgsign=false']
+    : await ensureGitAuthorFlags(repoRoot);
+  await git(path, [...flags, 'commit', '-m', `octopus: sync uncommitted workspace baseline (${runId})`]);
+  return { baselineCommit: (await git(path, ['rev-parse', 'HEAD'])).stdout.trim(), syncedDirtyFiles };
 }
 
 const nativeGitEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', HOME: '/nonexistent',
@@ -590,8 +598,8 @@ export async function createLocalAgentWorktree(
 
   const native = options.openCodeNative === true;
   if (native) {
-    if (!options.requireNewDirectory || options.worktreeSyncUncommitted || options.sharedDirs?.length || options.setupCommand)
-      throw new PreparationRefused('OpenCode native worktrees require a fresh, unshared checkout from HEAD.');
+    if (!options.requireNewDirectory)
+      throw new PreparationRefused('OpenCode native worktrees require a fresh managed checkout.');
     await checkNativeRepository(cwd);
   }
   const git = native ? runNativeGit : runGit;
@@ -646,6 +654,11 @@ export async function createLocalAgentWorktree(
         path: worktreePath, directoryIdentity: directoryIdentity(worktreePath), branch, baseCommit,
         baseBranch: baseBranch || 'HEAD', repoRoot, status: 'active', openCodeNative: true,
       };
+      await verifyManagedWorktree(info);
+      options.authorizeRepo?.(repoRoot);
+      Object.assign(info, await syncWorkspace(repoRoot, worktreePath, baseCommit, runId, warnings,
+        options.worktreeSyncUncommitted === true, true));
+      if (warnings.length) info.setup = { linked: [], copied: [], warnings };
       await verifyManagedWorktree(info);
       await initializeNativeCheckout(info);
       return info;

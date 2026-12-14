@@ -229,7 +229,7 @@ test('automatic OpenCode can choose signed-in models alongside a keyless default
   const off = settings(false);
   const choose = (config: typeof auto, extra = {}) => selectLocalAgentTarget(config, [mixed], { ...request, ...extra });
   assert.equal(choose(auto).model, free.id, 'Signing in does not replace the existing keyless default');
-  assert.equal(choose(auto, { constraints: { requireFreeOpenCode: true } }).model, free.id);
+  assert.throws(() => choose(auto, { constraints: { requireFreeOpenCode: true } }), /opencode_retired/);
   assert.equal(recommendScenarioRoutes([mixed], undefined, auto).engineering?.fallback?.model, first.id);
   const signedOnly = { ...mixed, models: [first, second] };
   assert.equal(selectLocalAgentTarget(auto, [signedOnly], request).nativeLogin, 'automatic');
@@ -447,7 +447,7 @@ test('OpenCode route picker shows model support separately from policy, identity
   assert.ok(render({...local,model:readonly.id}).includes(en.ocWriteModelMissing));
   assert.ok(render(local,'code-review').includes(en.ocReadOnlyTurn));
   cfg.worktreeSyncUncommitted=true;
-  assert.ok(render(local).includes(en.ocTreeSetup));
+  assert.ok(render(local).includes(en.ocTreeTurn));
   cfg.writePolicy='workspace-write';
   assert.ok(render(local).includes(en.ocDirectTurn));
   assert.ok(render(local,'scout').includes(en.ocReadOnlyTurn));

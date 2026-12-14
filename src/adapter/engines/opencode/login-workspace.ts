@@ -1,0 +1,199 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { realpath } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { basename, join } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync, rmdirSync } from 'node:fs';
+import { normalizeWorktreeRelativePath } from '../../../core/local-agents.ts';
+import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
+import { nativeExcludedName, nativeInventory, materializeNativeFiles, withNativeParent } from '../../dsh/opencode-native-worktree.ts';
+import { runNativeGit } from '../../dsh/local-agent-worktree.ts';
+import { z } from 'zod';
+import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
+
+const name = 'octopus';
+export const workspaceTool = name + '_workspace';
+const command = z.strictObject({ command: z.string().min(1).max(65536).refine(s => !s.includes('\0')) });
+const limit = 128 * 1024;
+const denied = () => new OpenCodeFailure('opencode_denied');
+
+// The authenticated ACP process never sees this writable mount. Commands have
+// no OpenCode binary, credential directory, repository metadata or network.
+async function commandRunner(checkout: string, shares: Map<string,string>) {
+  const bwrap = await trustedFile('/usr/bin/bwrap');
+  const args = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session',
+    '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv', '--proc', '/proc', '--dev', '/dev',
+    '--tmpfs', '/tmp', '--tmpfs', '/home/agent', '--setenv', 'HOME', '/home/agent',
+    '--setenv', 'PATH', '/bin', '--setenv', 'SHELL', '/bin/sh', '--setenv', 'TMPDIR', '/tmp',
+    '--bind', checkout, '/workspace'];
+  const lib = '/lib/x86_64-linux-gnu';
+  const libs = await realpath(lib);
+  await assertTrustedDirectory(libs, 0);
+  const loader = '/lib64/ld-linux-x86-64.so.2';
+  args.push('--ro-bind', libs, lib, '--ro-bind', await trustedFile(loader), loader);
+  for (const bin of ['bash', 'cat', 'ls', 'sed', 'grep', 'mkdir', 'rm', 'find', 'env', 'cp', 'mv', 'wc', 'head', 'tail', 'sort', 'diff']) {
+    args.push('--ro-bind', await trustedFile('/usr/bin/' + bin), '/bin/' + bin);
+  }
+  args.push('--symlink', '/bin/bash', '/bin/sh', '--symlink', '/bin/env', '/usr/bin/env');
+  const node = await trustedFile(process.execPath, process.getuid!()).catch(() => undefined);
+  if (node) args.push('--ro-bind', node, '/bin/node');
+  const python = await trustedFile('/usr/bin/python3').catch(() => undefined);
+  if (python) {
+    const library = '/usr/lib/' + basename(python);
+    await assertTrustedDirectory(library, 0);
+    args.push('--ro-bind', library, library, '--ro-bind', python, '/bin/python3');
+  }
+  for (const [path, snapshot] of shares) args.push('--ro-bind', snapshot, '/workspace/' + path);
+  args.push('--chdir', '/workspace', '--remount-ro', '/', '--', '/bin/bash', '-c');
+  return (script: string, signal: AbortSignal) => new Promise<string>((resolve, reject) => {
+    signal.throwIfAborted();
+    for (const path of shares.keys()) {
+      const dest = join(checkout, path);
+      if (realpathSync.native(dest) !== dest || !lstatSync(dest).isDirectory()) throw denied();
+    }
+    const child = execFile(bwrap, [...args, script], {
+      cwd: '/', env: {}, timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: limit, encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      signal.removeEventListener('abort', cancel);
+      if (signal.aborted || (error && typeof error.code !== 'number')) return reject(denied());
+      resolve(JSON.stringify({ exitCode: error?.code ?? 0, stdout, stderr }));
+    });
+    const cancel = () => { child.kill('SIGKILL'); };
+    signal.addEventListener('abort', cancel, { once: true });
+    child.stdin?.end();
+  });
+}
+
+// One authenticated loopback MCP endpoint per turn. Discovery is harmless
+// during session/load. No command can run until the exact model is confirmed.
+export interface WorkspaceSetup {
+  sharedDirs?: readonly string[];
+  command?: string;
+}
+
+export async function openLoginWorkspace(checkout: string, signal: AbortSignal, check: () => void,
+  source: string, temp: string, setup?: WorkspaceSetup) {
+  const shares = new Map<string,string>();
+  // Project only explicitly shared, ignored directories. Never give a shell a
+  // symlink to the user's checkout. Each turn gets a new read-only snapshot.
+  for (const raw of setup?.sharedDirs ?? []) {
+    const path = normalizeWorktreeRelativePath(raw);
+    if (!path || path.split('/').some(part => part !== 'node_modules' && part !== 'vendor' && nativeExcludedName(part)) ||
+        [...shares.keys()].some(p => p.startsWith(path + '/') || path.startsWith(p + '/'))) throw denied();
+    if (shares.has(path)) continue;
+    const dir = join(source, path);
+    if (!lstatSync(dir, {throwIfNoEntry:false})) continue;
+    if (realpathSync.native(dir) !== dir || !lstatSync(dir).isDirectory()) throw denied();
+    await runNativeGit(source, ['check-ignore', '--', path]).catch(() => {
+      throw new PreparationRefused('OpenCode shared directories must be ignored by Git.');
+    });
+    const snapshot = join(temp, 'shared-' + shares.size);
+    mkdirSync(snapshot,{mode:0o700});
+    materializeNativeFiles(snapshot, nativeInventory(dir, signal, false, false, new Map()));
+    withNativeParent(checkout, path, true, [], destination => mkdirSync(destination,{mode:0o700}));
+    shares.set(path,snapshot);
+  }
+  const run = await commandRunner(checkout, shares);
+  if (setup?.command) {
+    check();
+    const result = JSON.parse(await run(setup.command, signal));
+    check();
+    if (result.exitCode !== 0) throw new PreparationRefused('OpenCode isolated worktree setup failed.');
+  }
+  signal.throwIfAborted();
+  const token = 'Bearer ' + randomBytes(32).toString('hex');
+  const lifetime = new AbortController();
+  const active = AbortSignal.any([signal, lifetime.signal]);
+  let armed = false, initialized = false, listed = false, calls = 0;
+  const ready = Promise.withResolvers<void>();
+  let pending: Promise<string> | undefined;
+  const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, async (req, res) => {
+    const reply = (status: number, body?: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(body === undefined ? undefined : JSON.stringify(body));
+    };
+    if (active.aborted || req.headers.authorization !== token || req.url !== '/mcp' ||
+        req.headers.host !== '127.0.0.1:' + req.socket.localPort || req.headers.origin) return reply(403);
+    if (req.method !== 'POST') return reply(405);
+    try {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        if ((size += chunk.length) > limit) return reply(413);
+        chunks.push(chunk);
+      }
+      const { id, jsonrpc, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+      if (jsonrpc !== '2.0' || typeof method !== 'string') return reply(400);
+      if (id === undefined && method.startsWith('notifications/')) return reply(202);
+      if (typeof id !== 'string' && !Number.isSafeInteger(id)) return reply(400);
+      const ok = (result: unknown) => reply(200, { jsonrpc, id, result });
+      if (method === 'initialize') {
+        initialized = true;
+        const version = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(params?.protocolVersion)
+          ? params.protocolVersion : '2025-06-18';
+        return ok({ protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name, version: '1.0.0' } });
+      }
+      if (method === 'ping') return ok({});
+      if (!initialized && method === 'tools/list') return reply(403);
+      if (method === 'tools/list') {
+        res.once('finish', () => { listed = true; ready.resolve(); });
+        return ok({ tools: [{ name: 'workspace', description: 'Run one Bash command in the isolated writable /workspace. Use cat, find, sed, Python or Node to inspect, edit files and test. No network, Git or host credentials.',
+          inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } }] });
+      }
+      if (method !== 'tools/call' || params?.name !== 'workspace') return reply(200, { jsonrpc, id, error: { code: -32601, message: 'Unavailable' } });
+      if (!armed || pending || active.aborted || ++calls > 128) return reply(403);
+      const input = command.parse(params.arguments);
+      check();
+      pending = run(input.command, active);
+      try {
+        const text = await pending;
+        active.throwIfAborted();
+        check();
+        return ok({ content: [{ type: 'text', text }] });
+      } finally { pending = undefined; }
+    } catch { reply(400); }
+  });
+  server.maxConnections = 8;
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening', { signal: active });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw denied();
+    return {
+      descriptor: { type: 'http', name, url: 'http://127.0.0.1:' + address.port + '/mcp',
+        headers: [{ name: 'Authorization', value: token }] },
+      async waitUntilReady(disconnected: AbortSignal) {
+        const deadline = AbortSignal.any([active, disconnected, AbortSignal.timeout(6000)]);
+        const stopped = Promise.withResolvers<void>();
+        const abort = () => stopped.resolve();
+        deadline.addEventListener('abort', abort, {once:true});
+        try {
+          if (!deadline.aborted) await Promise.race([ready.promise, stopped.promise]);
+          if (deadline.aborted || !listed) throw new OpenCodeFailure('opencode_mcp_handshake');
+        } finally { deadline.removeEventListener('abort', abort); }
+      },
+      arm() {
+        if (!listed || armed || active.aborted) throw new OpenCodeFailure('opencode_mcp_handshake');
+        check();
+        armed = true;
+      },
+      finish() {
+        if (!armed || pending || active.aborted) throw denied();
+        armed = false;
+      },
+      async close() {
+        armed = false;
+        lifetime.abort();
+        server.close();
+        server.closeAllConnections();
+        await pending?.catch(() => {});
+        for (const path of shares.keys())
+          withNativeParent(checkout, path, false, [], destination => rmdirSync(destination));
+      },
+    };
+  } catch (error) { server.close(); throw error; }
+}
+
+export type LoginWorkspace = Awaited<ReturnType<typeof openLoginWorkspace>>;

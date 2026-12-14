@@ -68,19 +68,16 @@ test('a bounded static CLI response requires clean exit, independent of stderr, 
   }
 });
 
-test('pinned 2.5.1 CLI returns settled anonymous and Zen catalogs offline, without credentials', {
+test('pinned CLI suppresses public and legacy Zen models', {
   skip: !process.env.OPENCODE_SMOKE_BIN || process.platform !== 'linux', timeout: 30_000,
 }, async () => {
   const adapter = createOpenCodeAdapter('/unused-probe-state', undefined, {
     async run() { assert.fail('a discovery probe must not run an account turn'); },
   }, async () => [account]);
   const probe = await adapter.probe({ command: process.env.OPENCODE_SMOKE_BIN!, enabled: true });
-  assert.equal(probe.available, true, probe.code);
-  const free = probe.models.filter(m => openCodeModelAvailable(probe, m.id));
-  assert.ok(free.length > 2, 'the offline CLI catalog should contain models beyond the old pair');
-  assert.ok(free.every(m => openCodeModelAvailable(probe, m.id, accountId)));
-  const paid = probe.models.filter(m => 'openCode' in m && (m.openCode as { price: string }).price === 'paid');
-  assert.ok(paid.length > 0 && paid.every(m => !openCodeModelAvailable(probe, m.id) && !openCodeModelAvailable(probe, m.id, accountId)));
+  assert.equal(probe.available, false);
+  assert.equal(probe.code, 'opencode_model');
+  assert.deepEqual(probe.models, []);
   assert.doesNotMatch(JSON.stringify(probe), /octopus-offline-catalog|apiKey|baseURL/);
 });
 

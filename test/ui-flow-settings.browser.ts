@@ -465,11 +465,11 @@ export async function run(scenario: string) {
   };
   const openCodeCapture = scenario.startsWith('accounts-opencode-picker-') ? 'picker'
     : scenario === 'accounts-opencode-access-mobile-preview' ? 'access' : undefined;
-  const keyless = scenario === 'accounts-keyless';
+  const signedOnly = scenario === 'accounts-signed-only';
   const nativeText = scenario.startsWith('accounts-native-text') ? nativeTextService() : undefined;
   const nativeLogin = scenario.startsWith('accounts-native-login');
-  const first = keyless || scenario === 'accounts-first' || !!openCodeCapture;
-  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify' || nativeLogin, keyless, nativeLogin) : undefined;
+  const first = signedOnly || scenario === 'accounts-first' || !!openCodeCapture;
+  const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify' || nativeLogin, signedOnly, nativeLogin) : undefined;
   const layout = scenario === 'shared' || scenario === 'guard' || !!accounts;
   let probes = 0;
   Object.assign(window, {
@@ -545,13 +545,13 @@ export async function run(scenario: string) {
       check(!renderedText(page).includes('DSH subagents first'), 'No channel priority settings');
       if (layout) {
         if (accounts && first) {
-          await firstOpenCodeFlow(fixture, page, accounts, keyless ? 'keyless' : openCodeCapture);
+          await firstOpenCodeFlow(fixture, page, accounts, signedOnly ? 'signedOnly' : openCodeCapture);
           if (openCodeCapture === 'picker') {
             const menu = get('.oct-sel-menu').getBoundingClientRect();
             report.picker = {x:menu.x,y:menu.y,width:menu.width,height:menu.height};
             steps.push('Visible model menu at ' + [menu.x,menu.y,menu.width,menu.height].map(Math.round).join(', '));
           }
-          steps.push(keyless ? 'Search native providers and save a keyless route without an account.'
+          steps.push(signedOnly ? 'Search providers and save a signed-in model without a separate account.'
             : openCodeCapture ? 'OpenCode ' + openCodeCapture + ' with synthetic text-only models.'
             : 'Enabled OpenCode from empty routes, refreshed, filtered, saved a model with its legacy binding. Verified reload and revocation.');
         } else if (nativeText) {
@@ -564,7 +564,7 @@ export async function run(scenario: string) {
         } else if (accounts) {
           await until(() => page.querySelector('[data-agent-tab=opencode][data-tab-tone=ready]'), 'saved OpenCode probe');
           await accountFlow(fixture, page, scenario, accounts);
-          if (scenario === 'accounts-verify') steps.push('Automatic native provider viewing, local binding revocation, and account-specific Zen authorization and revocation.');
+          if (scenario === 'accounts-verify') steps.push('Automatic native provider viewing and absence of legacy account controls.');
           steps.push('Production account components with offline host transport, safe submission and account state checks.');
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
@@ -650,7 +650,7 @@ const localScope: OpenCodeLocalProvider = {
   provider:'studio', source:'config', baseURL:'https://models.example.test/v1', models:['studio/org/model:variant'],
 };
 const fakeKey = 'fixture-only-opaque-value';
-export function accountService(writePreview = false, verify = false, keyless = false, nativeLogin = false) {
+export function accountService(writePreview = false, verify = false, signedOnly = false, nativeLogin = false) {
   const state = {
     enabled: () => true, revoked: false,
     actions: [] as string[], loginActions: [] as string[],
@@ -665,7 +665,7 @@ export function accountService(writePreview = false, verify = false, keyless = f
         {accountId:localId,label:'studio',enabled:true,busy:false,explicitOnly:true,local:localScope}]
         : [{accountId:'oc-' + '5'.repeat(32),label:'Extra',enabled:true,busy:false}])] as OpenCodeAccountList['accounts'],
   };
-  if (keyless) rows.opencode.length = 0;
+  if (signedOnly) rows.opencode.length = 0;
   const operationId = '3'.repeat(32);
   function inventory() {
     const now = Date.now();
@@ -681,6 +681,8 @@ export function accountService(writePreview = false, verify = false, keyless = f
       { id: 'agy', label: 'AGY', enabled: true, available: false, accounts: [], models: [], probedAt: now,
         manifest: BUILTIN_AGENT_MANIFESTS.agy },
       !state.enabled() ? {id:'opencode', label:'OpenCode', enabled:false, available:false, models:[], probedAt:now}
+      : signedOnly ? {id:'opencode',label:'OpenCode',enabled:true,command:'/fixture/opencode',version:'2.5.1',
+        available:false,code:'opencode_model',models:[],probedAt:now,declared:{loadSession:true,httpMcp:true}}
       : projectProbeStatus({ ...BUILTIN_AGENT_MANIFESTS.opencode, multiAccount: true }, {
         id: 'opencode', label: 'OpenCode', command: '/fixture/opencode', version: '2.5.1', enabled: true, available: true, verifiedMcpBridge: 'http',
         declared: { loadSession: true, resume: true, httpMcp: true, image: !writePreview, fork: true },
@@ -691,7 +693,7 @@ export function accountService(writePreview = false, verify = false, keyless = f
             models:r.local?.models ?? [ocModel,...paid.map(g=>g.model),...(writePreview ? [editModel] : [])],
             ...(!r.local && {zenPaidUntil:Object.fromEntries(paid.map(g=>[g.model,g.expiresAt]))})};
         }),
-          ...(verify || keyless ? [] : [{accountId:localId,label:'Studio',origin:'local' as const,explicitOnly:true as const,
+          ...(verify || signedOnly ? [] : [{accountId:localId,label:'Studio',origin:'local' as const,explicitOnly:true as const,
             modelsComplete:true,models:['studio/alpha','studio/second']}])],
         models: [
           { id: ocModel, label: 'Big Pickle', efforts: [], openCode:{anonymous:true,price:'free'} },
@@ -702,7 +704,7 @@ export function accountService(writePreview = false, verify = false, keyless = f
               openCode:{anonymous:true,price:'free'} as const})),
           ] : []),
           { id: privateModel, label: 'Review Pro', efforts: [], openCode:{anonymous:false,price:'paid',origin:'zen'} },
-          ...(verify || keyless ? rows.opencode.flatMap(r => r.local?.models.map(id=>({id,label:id,efforts:[],
+          ...(verify || signedOnly ? rows.opencode.flatMap(r => r.local?.models.map(id=>({id,label:id,efforts:[],
             openCode:{anonymous:false,price:'unknown',origin:'local'} as const})) ?? []) : [
             { id: 'studio/alpha', label: 'Alpha', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
             { id: 'studio/second', label: 'Second', efforts: [], openCode:{anonymous:false,price:'unknown',origin:'local'} as const },
@@ -761,7 +763,7 @@ export function accountService(writePreview = false, verify = false, keyless = f
           init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
       check(body.action === 'status' || body.action === 'refresh', 'Only query the current OpenCode login');
       if (state.rejectLogin) return Response.json({ error: fakeKey }, { status: 500 });
-      const enabled = state.enabled() && nativeLogin;
+      const enabled = state.enabled() && (nativeLogin || signedOnly);
       return Response.json({ enabled,
         providers: enabled ? ['google-ai-plan', 'google', 'anthropic'] : [],
         models: enabled ? ['google-ai-plan/gemini-4-neon', 'google/gemini-4-neon', 'anthropic/claude-sonnet'] : [],
@@ -873,11 +875,12 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   check(!openCode().querySelector('[data-auto-agent], [data-write-grant]') && openCode().querySelector('.dtr-agent-advanced'),
     'Agents and accounts has advanced controls without duplicate permissions');
   click(openCode(), t('agentViewProviders'));
-  await until(() => openCode().querySelector('[data-existing-bindings]'), 'Existing bindings');
+  check(!openCode().querySelector('[data-existing-bindings]'), 'No legacy binding panel');
+  await until(() => openCode().querySelector('.dtr-providers'), 'Provider panel mounted');
   let panel = get('.dtr-providers', openCode());
   check(!openCode().querySelector('input[type=password]'), 'OpenCode owns login');
   await until(() => panel.textContent?.includes(nativeRef), 'full native model ID');
-  equal([...state.actions].sort(), ['opencode/hasBindings','readProviders'], 'Opening loads the catalog once');
+  equal([...state.actions].sort(), ['readProviders'], 'Opening loads the catalog once');
   equal(panel.querySelectorAll('input[type=checkbox]').length, 0, 'No extra provider permissions');
   check(!panel.querySelector('input:not([type=search]):not([type=checkbox]),select,[role=combobox]') && !fixture.writes.length, 'No implicit bindings');
   if (scenario === 'accounts-http') {
@@ -885,7 +888,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
     return;
   }
   await searchNative(panel);
-  equal([...state.actions].sort(), ['opencode/hasBindings','readProviders'], 'Filtering stays local');
+  equal([...state.actions].sort(), ['readProviders'], 'Filtering stays local');
   get('summary', panel).click();
   if (scenario.includes('narrow') || scenario.includes('mobile') || scenario.includes('preview')) {
     panel.scrollIntoView({block:'center'});
@@ -895,101 +898,12 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   click(openCode(), t('agentCloseProviders'));
   await until(() => !panel.isConnected, 'Close provider results');
   click(openCode(), t('agentViewProviders'));
-  await until(() => openCode().querySelector('[data-existing-bindings]'), 'Reload existing bindings');
+  await until(() => openCode().querySelector('.dtr-providers'), 'Reload native providers');
   panel = get('.dtr-providers', openCode());
   await until(() => panel.textContent?.includes(nativeRef) && count('readProviders') === 2, 'Reopening refreshes the catalog');
   check(!openCode().querySelector('[data-accounts=opencode]'), 'No account data before opening legacy controls');
-  click(openCode(), 'Manage legacy bindings');
-  await until(() => openCode().querySelector('.dtr-account-row'), 'Read the existing bindings');
-  const oc = get('[data-accounts=opencode]', openCode());
-  check(!/Signed in|已登录|Quota available|额度正常/.test(renderedText(oc)), 'Stored key is not login or quota evidence');
-  if (scenario === 'accounts-verify') {
-    const waitForRefresh = async (before: number) => {
-      await settled(oc);
-      await until(() => state.refreshes > before && !button(t('routeRefresh'), page).disabled, 'account catalog refreshed');
-    };
-    let before = state.refreshes;
-    const group = (name:string) => get('[role=group][aria-label="' + name + '"]',oc);
-    check(renderedText(group('studio').parentElement!).includes(localScope.models[0]!), 'Bound nested model is visible');
-    click(group('studio'),'Revoke binding');
-    await until(() => oc.querySelector('.dtr-account-edit'), 'local revoke confirmation');
-    check(renderedText(oc).includes('Local configuration and login stay unchanged.'), 'Revocation explains local file retention');
-    before = state.refreshes;
-    click(oc,'Confirm removal');
-    await waitForRefresh(before);
-    check(!oc.querySelector('[aria-label=studio]') && !renderedText(oc).includes(localScope.models[0]!), 'Local binding removed');
-
-    click(group('Research'),'Paid models');
-    await until(() => oc.querySelector('.dtr-account-edit'), 'Zen consent editor');
-    const billing = get('.dtr-account-edit',oc);
-    const grant = () => button('Authorize for 24 hours',billing);
-    check(grant().disabled && !billing.querySelector('input[type=checkbox]'), 'No default model or grant');
-    const choice = get<HTMLElement>('[role=combobox]',billing);
-    equal(renderedText(choice),'Select a model','No preselected paid model');
-    choice.click();
-    const paidOption = () => Array.from(document.querySelectorAll<HTMLElement>('[role=option]'))
-      .find(option => visible(option) && renderedText(option) === privateModel);
-    await until(paidOption, 'matching Zen catalog option');
-    paidOption()!.click();
-    await until(() => billing.querySelector('input[type=checkbox]'), 'explicit paid model selected');
-    const consent = get<HTMLInputElement>('input[type=checkbox]',billing);
-    check(grant().disabled && !consent.checked && renderedText(billing).includes(privateModel + ' with Research')
-      && renderedText(billing).includes('without a spending cap'), 'Consent identifies account, model and scope');
-    equal(count('opencode/grantPaid'),0,'Choosing a model does not grant permission');
-    consent.click();
-    await until(() => !grant().disabled, 'grant explicitly enabled');
-    before = state.refreshes;
-    grant().click();
-    await waitForRefresh(before);
-    equal(renderedText(button('Paid models',group('Work'))),'Paid models','Other Zen account unchanged');
-    click(group('Research'),'Paid models (1)');
-    await until(() => oc.querySelector('.dtr-account-edit'), 'active Zen grant');
-    check(renderedText(oc).includes('Expires') && renderedText(oc).includes('Requests already sent may incur charges.'), 'Grant expiry and revoke warning visible');
-    before = state.refreshes;
-    click(oc,'Revoke ' + privateModel);
-    await waitForRefresh(before);
-    check(button('Paid models',group('Research')).isConnected,'Selected Zen grant revoked');
-    equal(state.actions.filter(action => action !== 'readProviders'),['opencode/hasBindings','opencode/hasBindings','opencode/list','opencode/remove','opencode/grantPaid','opencode/revokePaid'],
-      'Exactly one explicit action per change');
-    check(!state.invalid && !page.innerHTML.includes(fakeKey) && !fixture.writes.length,
-      'No credentials, tokens or implicit routing changes');
-    return;
-  }
-  const refresh = async () => {
-    const prev = count('opencode/list');
-    click(oc, 'Refresh legacy bindings');
-    await until(() => count('opencode/list') > prev, 'account reload requested');
-    await settled(oc);
-  };
-  const first = () => get('.dtr-account-row', oc);
-  const rename = await edit(oc, 'Rename');
-  get<HTMLInputElement>('input', rename).value = 'Named';
-  press(get('input', rename), 'Enter');
-  await settled(oc);
-  check(renderedText(first()).includes('Named'), 'Rename from keyboard');
-  const disable = await edit(oc, 'Disable');
-  check(renderedText(disable).includes('existing sessions') && renderedText(disable).includes(t('routeGlobal')), 'Show sessions and affected bindings');
-  click(disable, 'Confirm');
-  await settled(oc);
-  click(await edit(oc, 'Enable'), 'Confirm');
-  await settled(oc);
-  const remove = await edit(oc, 'Remove');
-  check(renderedText(remove).includes('cannot resume'), 'Removal warning');
-  click(remove, 'Cancel');
-  await settled(oc);
-  equal(count('opencode/remove'), 0, 'Cancellation has no side effects');
-  click(await edit(oc, 'Remove'), 'Confirm removal');
-  await settled(oc);
-  equal(count('opencode/remove'), 1, 'Remove is submitted once');
-  equal(Array.from(oc.querySelectorAll('.dtr-account-row strong'), node => node.textContent), ['Extra'],
-    'Only the other account remains after removing Named');
-  state.reject = true;
-  click(oc, 'Refresh legacy bindings');
-  await until(() => oc.querySelector('[role=alert]'), 'Account API unavailable');
-  check(openCode().dataset.agentState === 'ready' && !page.innerHTML.includes(fakeKey), 'Default still usable after management failure');
-  state.reject = false;
-  await refresh();
-  equal(count('readProviders'), 2, 'Refreshing legacy bindings does not reopen the provider list');
+  equal(state.actions,['readProviders','readProviders'],'Only the native provider endpoint is used');
+  if (scenario === 'accounts-verify') return;
   await selectTab('codex');
   let cx = await manage(codex());
   const start = async () => {
@@ -1011,7 +925,7 @@ async function accountFlow(fixture: Fixture, page: HTMLElement, scenario: string
   await until(() => renderedText(cx).includes('Extra') && !cx.querySelector('.dtr-device-code'), 'Success reloads list and clears code');
   equal(count('codex/start'), 3, 'No duplicate logins');
   equal(count('codex/status'), 1, 'No polling after cancel');
-  check(!state.invalid && state.refreshes >= 6, 'Validated transport and saved discovery refresh');
+  check(!state.invalid && state.refreshes > 0, 'Validated transport and saved discovery refresh');
   equal(fixture.writes, [], 'Account management never saves settings');
   check(!page.querySelector('[data-status=dirty]'), 'Account changes are separate from routing drafts');
   click(codex(), 'Close accounts');
@@ -1084,7 +998,7 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
   check(!renderedText(form).includes(cxId), 'No opaque identifier in simulation');
   await choose(button(t('octopusExecutor'), form), 'OpenCode');
   check(submit.disabled && form.querySelector('[role=alert]'), 'Switching executor cannot replace a pin');
-  await choose(button(t('routeLegacyBinding'), form), 'Default without a key');
+  await choose(button(t('routeLegacyBinding'), form), t('routeKeylessDefault'));
   check(!submit.disabled, 'Explicitly clearing restores default dispatch');
   await choose(button(t('octopusExecutor'), form), 'Codex');
   await choose(button(t('octopusAccount'), form), 'Codex · Work');
@@ -1109,7 +1023,7 @@ async function accountPickers(fixture: Fixture, page: HTMLElement, { state }: Re
 }
 
 async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }: ReturnType<typeof accountService>,
-  capture?: 'picker' | 'access' | 'keyless') {
+  capture?: 'picker' | 'access' | 'signedOnly') {
   const { t, saved } = fixture;
   const save = async () => {
     const next = fixture.writes.length + 1;
@@ -1138,35 +1052,36 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
     await until(() => state.refreshes > count && !button(t('routeRefresh'), page).disabled, 'fresh status');
   };
   await refresh();
-  if (capture === 'keyless') {
+  if (capture === 'signedOnly') {
     const card = get('[data-agent-id=opencode]', page);
     // The routing refresh button and the agent card subscribe separately.
-    await until(() => card.querySelector('.dtr-controlled-models summary'), 'Live keyless catalog on the agent card');
+    await until(() => card.querySelector('.dtr-controlled-models summary'), 'Live signed-in catalog on the agent card');
     const dispatch = get('.dtr-controlled-models', card);
     get('summary', dispatch).click();
-    check(renderedText(dispatch).includes(ocModel) && !dispatch.textContent?.includes(privateModel),
-      'Only eligible keyless models are listed before viewing native providers');
+    check(renderedText(dispatch).includes('anthropic/claude-sonnet') && !dispatch.textContent?.includes('opencode/'),
+      'Only eligible signed-in models are listed before viewing native providers');
     button(t('agentViewProviders'), card).click();
-    await until(() => state.actions.includes('opencode/hasBindings'), 'Check for legacy data');
+    check(!state.actions.includes('opencode/hasBindings'), 'No request to retired account endpoint');
+    await until(() => card.querySelector('.dtr-providers'), 'Provider panel mounted');
     const native = get('.dtr-providers', card);
     await until(() => native.querySelector('input[type=search]'), 'Native catalog loaded');
     await searchNative(native);
-    equal([...state.actions].sort(), ['opencode/hasBindings','readProviders'], 'One read with no account operations');
+    equal([...state.actions].sort(), ['readProviders'], 'One read with no account operations');
     check(!card.querySelector('[data-existing-bindings],[data-accounts],input[type=password]') &&
       !/Add account|Bind local|Select a compatible/.test(renderedText(card)), 'No account prompt without legacy records');
-    check(!dispatch.textContent?.includes(privateModel) && !dispatch.textContent?.includes(nativeRef),
+    check(!dispatch.textContent?.includes('opencode/') && !dispatch.textContent?.includes(nativeRef),
       'Same-name native models do not confer eligibility');
     button('Go to Scenario routing', dispatch).click();
     model().click();
-    await until(() => options().some(o => renderedText(o).includes(ocModel)), 'Keyless model in existing picker');
+    await until(() => options().some(o => renderedText(o).includes('anthropic/claude-sonnet')), 'Signed-in model in existing picker');
     check(!options().some(o => renderedText(o).includes(privateModel) || renderedText(o).includes(nativeRef)),
       'No native or unauthorized Zen option');
-    options().find(o => renderedText(o).includes(ocModel))!.click();
-    await until(() => renderedText(primary()).includes(ocModel), 'Selected full provider/model ID');
+    options().find(o => renderedText(o).includes('anthropic/claude-sonnet'))!.click();
+    await until(() => renderedText(primary()).includes('anthropic/claude-sonnet'), 'Selected full provider/model ID');
     equal(primary().querySelectorAll('[role=combobox]').length, 1, 'No account selector');
     await save();
-    equal(saved().scenarioRoutes, {'frontend-visual':{primary:{channel:'local',agent:'opencode',model:ocModel}}},
-      'Keyless route is saved without accountId');
+    equal(saved().scenarioRoutes, {'frontend-visual':{primary:{channel:'local',agent:'opencode',model:'anthropic/claude-sonnet'}}},
+      'Signed-in route is saved without accountId');
     check(!state.invalid && fixture.writes.length === 2 && !JSON.stringify(fixture.writes).includes(nativeRef),
       'No implicit writes or native data in settings');
     return;
@@ -1209,7 +1124,7 @@ async function firstOpenCodeFlow(fixture: Fixture, page: HTMLElement, { state }:
     await until(() => editOption(), 'synthetic OpenCode edit option');
     editOption()!.click();
     await until(() => renderedText(primary()).includes(t('ocTreeTurn')) && renderedText(primary()).includes(t('routeKeylessDefault')),
-      'keyless worktree selection with separate account control');
+      'signedOnly worktree selection with separate account control');
     await positionPicker();
     model().click();
     await until(() => editOption(), 'reopen selected model');
@@ -1490,7 +1405,7 @@ async function nativeLoginFlow(fixture: Fixture, page: HTMLElement, mock: Return
   Array.from(document.querySelectorAll<HTMLElement>('[role=option]')).find(o => renderedText(o).includes('anthropic/claude-sonnet'))!.click();
   await until(() => renderedText(simForm).includes(t('routeNativeLogin')) && !get<HTMLInputElement>('input[name=resume]', simForm).disabled,
     'TaskForm offers verified continuation and labels native login');
-  check(button(t('localAgentsFactMode'), simForm).disabled, 'Native workbench tasks cannot select a write mode');
+  check(!button(t('localAgentsFactMode'), simForm).disabled, 'Native models with workspace tools follow the saved write policy');
 
   if (innerWidth > 400) {
     const refresh = () => button(zh ? '刷新供应商' : 'Refresh providers', panel).click();

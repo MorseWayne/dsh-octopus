@@ -1,3 +1,4 @@
+import { openLoginWorkspace, workspaceTool, type WorkspaceSetup } from './login-workspace.ts';
 import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readlink, realpath, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
 import { exchange, type OpenCodeTurn } from './acp.ts';
 import { modelSettings } from './catalog.ts';
 import { openNativeDirectory } from './native-directory.ts';
+import type { OpenCodeMcpGrant } from './mcp.ts';
 import type { LoginSelection } from './native-login.ts';
 import type { LoginResult } from './login-history.ts';
 import { openCodeCliFingerprint, OPENCODE_ELF_SHA256, snapshotOpenCodeCli } from './pinned-cli.ts';
@@ -21,17 +23,23 @@ import { fdPath, projectWorkspace } from './workspace.ts';
 const readable = ['.', 'README*.md', 'LICENSE', 'package.json', 'tsconfig.json',
   ...['src', 'test', 'tests', 'docs'].flatMap(dir => [dir, dir + '/*'])];
 
-export function loginConfig(model: string, integration: string, mode: string, proposal = false) {
+export function loginConfig(model: string, integration: string, mode: string, proposal = false, write = false, context?: OpenCodeMcpGrant, image = false) {
   if (!loginModel(model) || !catalogId(integration)) throw new OpenCodeFailure('opencode_model');
   const provider = model.slice(0, model.indexOf('/'));
-  const paths = proposal ? [] : readable;
+  if (proposal && write) throw new OpenCodeFailure('opencode_denied');
+  if (context && (write || proposal || !context.context || !context.openLogin)) throw new OpenCodeFailure('opencode_denied');
+  const paths = proposal || write || context || image ? [] : readable;
+  const names = write ? [workspaceTool] : context?.toolNames.map(name => context.serverName + '_' + name) ?? [];
   const permissions = [{ action: '*', resource: '*', effect: 'deny' },
+    ...names.map(action => ({action, resource:'*', effect:'allow'})),
     ...paths.map(resource => ({ action: 'read', resource, effect: 'allow' }))];
   const settings = modelSettings(model);
   return {
     ...settings, enabled_providers: [provider], default_agent: mode,
     agents: { ...settings.agents, [mode]: { mode: 'primary', model, permissions,
-      system: proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
+      system: image ? 'Inspect only the attached image. Do not call tools or repeat encoded data.' : write ? 'Use octopus_workspace for all project access. Inspect the isolated copy, edit files and run checks using Bash, Python or Node. No network. Report the files changed and the results of checks.'
+        : context ? 'Inspect the approved DSH project sources with the supplied read-only tools. Summarize findings and cite paths or IDs. Never quote raw tool output.'
+        : proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
         : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.' } },
     update: 'disable', share: 'disabled', snapshots: false, automations: false, warming: false,
     permissions,
@@ -42,16 +50,22 @@ export function loginConfig(model: string, integration: string, mode: string, pr
       { action: 'provider.use', resource: provider, effect: 'allow' },
       { action: 'integration.use', resource: integration, effect: 'allow' },
       { action: 'integration.use', resource: integration + '#*', effect: 'allow' },
+      ...(names.length ? [{action:'mcp.use', resource:context?.serverName ?? 'octopus', effect:'allow'}] : []),
+      ...names.map(name => ({action:'tool.use', resource:name + ':*', effect:'allow'})),
       ...paths.map(path => ({ action: 'tool.use', resource: 'read:' + path, effect: 'allow' })),
     ],
   };
 }
 
-type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill'> & {
+type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image'> & {
   prompt: string;
   command: string; signal: AbortSignal; workspace: FileHandle; login: LoginSelection;
   checkWorkspace(completed?: boolean): void;
   submitProposal?: () => void;
+  checkout?: string;
+  context?: OpenCodeMcpGrant;
+  setup?: WorkspaceSetup;
+  direct?: boolean;
   requireLoad?: boolean;
 };
 
@@ -97,19 +111,21 @@ export async function loginSession(input: Input) {
   const tempRoot = await realpath(tmpdir());
   await assertTrustedDirectory(tempRoot, uid);
   const temp = await mkdtemp(join(tempRoot, 'octo-login-'));
+  let bridge: Awaited<ReturnType<typeof openLoginWorkspace>> | undefined;
   try {
+    if (input.checkout) bridge = await openLoginWorkspace(input.checkout, signal, () => check(true), source, temp, input.setup);
     const workspace = join(temp, 'workspace');
     const config = join(temp, 'opencode.json');
     const passwd = join(temp, 'passwd');
-    const mode = previous?.mode ?? 'octopus-read-' + randomBytes(12).toString('hex');
-    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal);
+    const mode = previous?.mode ?? (bridge ? 'octopus-edit-' : 'octopus-read-') + randomBytes(12).toString('hex');
+    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal, !!bridge, input.context, !!input.image);
     await writeFile(config, JSON.stringify(settings), { flag: 'wx', mode: 0o400 });
     await writeFile(passwd, 'root:x:0:0:Octopus:/home/agent:/bin/false\n', { flag: 'wx', mode: 0o400 });
     await mkdir(workspace);
     // For a proposal the approved bytes are already in the prompt. No
     // checkout, repository metadata or sibling file enters the sandbox.
-    if (!input.submitProposal)
-      await projectWorkspace(input.workspace, workspace, signal).catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
+    if (!input.submitProposal && !bridge && !input.image)
+      await projectWorkspace(input.workspace, workspace, signal, input.context?.context?.addFile).catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
     const args = ['--unshare-all', '--share-net', '--unshare-user', '--disable-userns', '--die-with-parent',
       '--new-session', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
       '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home/agent',
@@ -144,19 +160,22 @@ export async function loginSession(input: Input) {
       try {
         let completed: LoginResult | undefined;
         const result = await exchange(child, signal, {
-          model: login.model, prompt: input.prompt, checkWorkspace() { check(); input.submitProposal?.(); },
-          ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
+          model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { check(); input.submitProposal?.(); },
+          ...(input.context && { mcp: input.context }), ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
           ...(input.onEvent && { onEvent: input.onEvent }),
         }, undefined, undefined, { mode, model: login.model, revalidate: login.revalidate,
-          ...(previous && { previous }), ...(input.submitProposal && { proposal: true }),
+          ...(previous && { previous }), ...(bridge && { bridge }), ...(input.submitProposal && { proposal: true }),
           ...(input.requireLoad && { requireLoad: true }), completed(value) { completed = value; } });
         check(true);
-        const bound = !input.submitProposal && result.declared.loadSession && !!completed &&
+        const bound = !input.image && !input.submitProposal && result.declared.loadSession && !!completed &&
           await login.bind(signal, result.thread, mode, identity, completed);
         check(true);
         if (!bound && (previous || input.requireLoad)) throw new OpenCodeFailure('opencode_session_mismatch');
         return { ...result, bound };
       } finally { stop(); await closed; }
     } finally { await cli.close(); }
-  } finally { await rm(temp, { recursive: true, force: true }); }
+  } finally {
+    try { await bridge?.close(); }
+    finally { await rm(temp, { recursive: true, force: true }); }
+  }
 }

@@ -182,7 +182,7 @@ try {
     { scenario: 'legacy', window: '960,850' },
     { scenario: 'shared', window: '1100,920' },
     { scenario: 'guard', window: '960,850' },
-    { scenario: 'accounts-keyless', window: '1100,940' },
+    { scenario: 'accounts-signed-only', window: '1100,940' },
     { scenario: 'accounts-native-text', window: '1100,940' },
     { scenario: 'accounts-native-text-narrow', window: '960,920' },
     { scenario: 'accounts-native-login', window: '1100,940' },

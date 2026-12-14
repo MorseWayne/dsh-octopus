@@ -7,7 +7,7 @@ import { modelLimit, providerLimit, publicSnapshot, type ProviderSnapshot } from
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
 import { lockService } from './service-peer.ts';
-import { loginCatalog, projectProviders, serviceRows } from './service-catalog.ts';
+import { loginCatalog, projectProviders, serviceRows, type LoginCatalog } from './service-catalog.ts';
 import { nativeTextTargets } from './native-text-targets.ts';
 import { loginHeader, loginHistory, type LoginHistory, type LoginResult } from './login-history.ts';
 
@@ -119,22 +119,22 @@ export async function readLoginCatalog(caller: AbortSignal) {
 // Only a thread created by the pinned ACP process may reach this
 // reader. Never list sessions, fetch a different thread or return native rows.
 export async function readLoginHistory(caller: AbortSignal, thread: string, mode: string, model: string,
-  previous?: LoginHistory, result?: LoginResult) {
+  previous?: LoginHistory, result?: LoginResult, effort?: string) {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
   const service = await lockService(signal);
   try {
     const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
     if (info?.version !== OPEN_CODE_VERSION || info.pid !== service.pid) throw new Error();
     const get = (part: SessionRead['part']) => exchange(service, { thread, part }, signal);
-    const identity = loginHeader(thread, mode, model, await get('info'));
+    const identity = loginHeader(thread, mode, model, await get('info'), effort);
     const [messages, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
     signal.throwIfAborted();
-    return loginHistory(identity, mode, model, messages, inbox, instructions, previous, result);
+    return loginHistory(identity, mode, model, messages, inbox, instructions, previous, result, effort);
   } finally { await service.close(); }
 }
 
 export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void,
-  observeLogin?: (models: Map<string, string>) => void): Promise<ProviderSnapshot> {
+  observeLogin?: (models: LoginCatalog) => void): Promise<ProviderSnapshot> {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
   try {
     const service = await lockService(signal);

@@ -102,7 +102,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   const count = matches.reduce((total, s) => total + s.models.length, 0);
   const googleHasOffers = snapshot?.sources.find(s => s.integration === 'google')?.models.some(m => !!m.textOffer);
   const names = nativeTextProviders.map(p => p.name).join(zh ? '、' : ', ');
-  const eligible = new Set(statusModels?.filter(nativeLoginModel).map(m => m.id));
+  const eligible = new Map(statusModels?.filter(nativeLoginModel).map(m => [m.id, m.openCode?.workspaceTool]));
   const loginError = savedEnabled && !loginState.busy && loginState.error;
 
   return <section className="dtr-accounts dtr-providers" aria-label={text('OpenCode 供应商', 'OpenCode providers')}>
@@ -113,16 +113,14 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         {view === 'loading' ? text('正在读取…', 'Loading…') : text('刷新供应商', 'Refresh providers')}
       </button>}
     </div>
-    <span>{text('在 OpenCode 中登录或切换账号。启用并保存后，已登录且可用的模型可接只读任务。任务可能发送相关代码、保留历史，消耗订阅额度或按次计费，重试可能额外计费。',
-      'Sign in or switch accounts in OpenCode. Once enabled and saved, eligible signed-in models can receive read-only tasks. Tasks may send relevant code, retain history, use subscription quota or incur charges, including retries.')}</span>
+    <span>{text('在 OpenCode 中登录或切换账号。启用并保存后，已登录的模型按全局策略和工具能力接单。任务可能发送相关代码、保留历史，消耗订阅额度或按次计费，重试可能额外计费。',
+      'Sign in or switch accounts in OpenCode. Once enabled and saved, signed-in models follow the global write policy and their tool capabilities. Tasks may send relevant code, retain history, use subscription quota or incur charges, including retries.')}</span>
     {(!sameOrigin || view === 'denied' || loginError === 'denied') && <span role="alert" className="dtr-error">
       {text('请以所有者身份登录 DSH，并从同源的设置页面重试。',
         'Sign in as the DSH owner and retry from the settings page on the same origin.')}
     </span>}
     {(view === 'opencode_state_directory' || loginError === 'opencode_state_directory') &&
       <span role="alert" className="dtr-error">{openCodeDescription('opencode_state_directory', zh)}</span>}
-    {(view === 'opencode_binding_index' || loginError === 'opencode_binding_index') &&
-      <span role="alert" className="dtr-error">{openCodeDescription('opencode_binding_index', zh)}</span>}
     {snapshot && loginError === 'failed' && <span role="alert" className="dtr-error">
       {text('无法核对可派单模型。请检查 OpenCode 的连接后刷新供应商。',
         'Cannot verify models for dispatch. Check the OpenCode connection and refresh providers.')}
@@ -188,7 +186,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
             {!models.length && <div>{text('模型暂未就绪', 'Models not ready')}</div>}
             {models.map(m => <div key={m.ref}>
               <bdi>{m.ref}</bdi>
-              <span>{[savedEnabled && eligible.has(m.ref) && text('可派单 · 只读', 'Ready for read-only tasks'),
+              <span>{[savedEnabled && eligible.has(m.ref) && (eligible.get(m.ref)
+                ? text('可派单 · 支持写入', 'Ready · Supports edits') : text('可派单 · 只读', 'Ready for read-only tasks')),
                 !m.enabled && text('已停用', 'Disabled'), m.text && text('文本', 'Text'),
                 m.image && text('图片输入', 'Image input'), m.tools && text('工具', 'Tools'),
                 m.reasoning && text('推理', 'Reasoning'), google && offers > 0 && !m.textOffer && viewOnly]

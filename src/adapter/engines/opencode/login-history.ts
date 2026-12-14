@@ -12,12 +12,12 @@ function verify(ok: unknown): asserts ok {
 export type LoginHistory = { digest: string; count: number; replay: string; output: string };
 export type LoginResult = { prompt: string; messageId: string; answer: string; output: string; visible: string };
 
-function sameModel(value: unknown, model: string) {
+function sameModel(value: unknown, model: string, effort?: string) {
   return row(value) && value.providerID === model.slice(0, model.indexOf('/')) &&
-    value.id === model.slice(model.indexOf('/') + 1) && (value.variant === undefined || value.variant === 'default');
+    value.id === model.slice(model.indexOf('/') + 1) && (effort ? value.variant === effort : value.variant === undefined || value.variant === 'default');
 }
 
-export function loginHeader(thread: string, mode: string, model: string, info: unknown) {
+export function loginHeader(thread: string, mode: string, model: string, info: unknown, effort?: string) {
   verify(row(info) && row(info.data));
   const s = info.data;
   verify(s.id === thread && s.parentID === undefined && s.fork === undefined && s.revert === undefined && empty(s.permissions) &&
@@ -25,7 +25,7 @@ export function loginHeader(thread: string, mode: string, model: string, info: u
     row(s.location) && s.location.directory === '/workspace' && Object.keys(s.location).length === 1 &&
     row(s.time) && Number.isSafeInteger(s.time.created) && s.time.archived === undefined && s.outcome === 'succeeded' &&
     (s.time.busy === undefined || (typeof s.time.busy === 'number' && typeof s.time.idle === 'number' && s.time.busy <= s.time.idle)) &&
-    s.agent === mode && sameModel(s.model, model));
+    s.agent === mode && sameModel(s.model, model, effort));
   return hash([thread, mode, model, s.projectID, s.time.created, s.agent, s.model]);
 }
 
@@ -33,7 +33,7 @@ export function loginHeader(thread: string, mode: string, model: string, info: u
 // messages and provider data). Seal the complete bounded page, and separately
 // verify the ACP text, read inputs and read results that actually replay.
 export function loginHistory(identity: string, mode: string, model: string, page: unknown,
-  inbox: unknown, instructions: unknown, previous?: LoginHistory, result?: LoginResult): LoginHistory {
+  inbox: unknown, instructions: unknown, previous?: LoginHistory, result?: LoginResult, effort?: string): LoginHistory {
   verify(row(inbox) && Array.isArray(inbox.data) && !inbox.data.length &&
     row(instructions) && Array.isArray(instructions.data) && !instructions.data.length);
   // 2.5.1 returns a next cursor even on the last non-empty page. Never
@@ -47,6 +47,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
     verify(previous && digest === previous.digest);
     return previous;
   }
+  const tool = mode.startsWith('octopus-edit-') ? 'octopus_workspace' : 'read';
   const replay: string[] = [];
   const ids = new Set<string>();
   const visible = new Map<string, string>();
@@ -63,7 +64,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
     }
     if (msg.type === 'model-switched' || msg.type === 'agent-switched') {
       verify(!user && (!previous || !current));
-      verify(msg.type === 'model-switched' ? sameModel(msg.model, model) : msg.agent === mode);
+      verify(msg.type === 'model-switched' ? (sameModel(msg.model, model) || sameModel(msg.model, model, effort)) : msg.agent === mode);
       continue;
     }
     if (msg.type === 'user') {
@@ -75,17 +76,18 @@ export function loginHistory(identity: string, mode: string, model: string, page
       replay.push(hash(['user_message_chunk', msg.id, msg.text]));
       continue;
     }
-    verify(msg.type === 'assistant' && msg.agent === mode && sameModel(msg.model, model) && !msg.error &&
+    verify(msg.type === 'assistant' && msg.agent === mode && sameModel(msg.model, model, effort) && !msg.error &&
       Array.isArray(msg.content) && (!current || user));
     let reasoning = 0;
     last = '';
     for (const part of msg.content) {
       verify(row(part));
       if (part.type === 'tool') {
-        verify(typeof part.name === 'string' && part.name.toLowerCase() === 'read' && row(part.state) &&
+        const name = typeof part.name === 'string' ? part.name.toLowerCase() : '';
+        verify((name === tool || tool === 'read' && name.startsWith('dsh_octopus_')) && row(part.state) &&
           part.state.status === 'completed' && row(part.state.input));
-        replay.push(hash(['read', part.id, part.state.input]));
-        if (current) visible.set('read:' + part.id, hash(part.state.input));
+        replay.push(hash([name, part.id, part.state.input]));
+        if (current) visible.set(name + ':' + part.id, hash(part.state.input));
         last = '';
       } else {
         verify(typeof part.text === 'string' && (part.type === 'text' || part.type === 'reasoning'));
@@ -104,12 +106,14 @@ export function loginHistory(identity: string, mode: string, model: string, page
 
 // Do not retain any transcript, skill, tool argument or file content between
 // turns. A load is a verification window, never an active tool invocation.
-export function loginReplay(previous?: LoginHistory) {
+export function loginReplay(previous?: LoginHistory, write = false) {
+  const tool = write ? 'octopus_workspace' : 'read';
   const replay: string[] = [];
   let output = '';
   let prompt = '';
   let size = 0;
   const oldTools = new Set<string>();
+  const currentTools = new Map<string,string>();
   const visible = new Map<string, string>();
   const completed = (update: Row) => {
     output = hash([output, update.toolCallId, update.locations, update.content, update.rawOutput]);
@@ -118,11 +122,12 @@ export function loginReplay(previous?: LoginHistory) {
     load(update: Row) {
       verify(previous && replay.length < 32768);
       if (update.sessionUpdate === 'tool_call') {
+        const name = typeof update.name === 'string' ? update.name.toLowerCase() : '';
         verify(typeof update.toolCallId === 'string' && !!update.toolCallId && !oldTools.has(update.toolCallId) &&
-          update.kind === 'read' && typeof update.name === 'string' && update.name.toLowerCase() === 'read' &&
+          update.kind === (name === 'read' ? 'read' : 'other') && (name === tool || !write && name.startsWith('dsh_octopus_')) &&
           update.status === 'pending' && row(update.rawInput));
         oldTools.add(update.toolCallId);
-        replay.push(hash(['read', update.toolCallId, update.rawInput]));
+        replay.push(hash([name, update.toolCallId, update.rawInput]));
       } else if (update.sessionUpdate === 'tool_call_update') {
         verify(update.status === 'completed');
         completed(update);
@@ -141,7 +146,9 @@ export function loginReplay(previous?: LoginHistory) {
     },
     tool(update: Row) {
       verify(!oldTools.has(String(update.toolCallId)) && visible.size < 32768);
-      if (update.status === 'in_progress' && row(update.rawInput)) visible.set('read:' + update.toolCallId, hash(update.rawInput));
+      const id = String(update.toolCallId);
+      if (update.sessionUpdate === 'tool_call') currentTools.set(id, String(update.name).toLowerCase());
+      if (update.status === 'in_progress' && row(update.rawInput)) visible.set(currentTools.get(id) + ':' + id, hash(update.rawInput));
       if (update.status === 'completed') completed(update);
     },
     result(messageId: string, answer: string): LoginResult { return { prompt, messageId, answer, output, visible: hash([...visible].sort()) }; },

@@ -76,10 +76,6 @@ export interface LocalAgentEntryConfig {
   command?: string;
 }
 
-export function openCodeWorktreeSetupBlocked(config: LocalAgentsConfig) {
-  return Boolean(config.worktreeSyncUncommitted || config.worktreeSharedDirs?.length || config.worktreeSetupCommand);
-}
-
 export function openCodeWriteAllowed(config: LocalAgentsConfig, boundary: LocalAgentWritePolicy) {
   return boundary !== 'read-only' && config.writePolicy === boundary;
 }
@@ -128,6 +124,7 @@ export interface LocalAgentModelEntry {
     declared?: OpenCodeDeclaredCapabilities;
     zenDeclared?: OpenCodeDeclaredCapabilities;
     nativeChat?: true;
+    workspaceTool?: true;
   };
   defaultEffort?: string;
   /** Adapter-defined key in the account's modelGroupQuotas. */
@@ -1120,6 +1117,7 @@ export class LocalCandidatesUnavailable extends PreparationRefused {}
 function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalAgentStatus[],
   request: LocalAgentSelectionRequest): LocalAgentSelectionResult[] {
   const { category, requestedModel, requestedEffort, constraints } = request;
+  if (constraints?.requireFreeOpenCode) throw new PreparationRefused(openCodeMessage('opencode_retired'));
   const boundary = request.writeBoundary ?? constraints?.writeMode ?? localTurnWriteBoundary(config.writePolicy, category);
   const rule = scenarioRule(request.scenarioRoutes, category);
   if (rule?.needsLocalTarget && !request.agent && !requestedModel)
@@ -1178,6 +1176,11 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     if (seen.has(key)) continue;
     seen.add(key);
     const status = byId.get(agent);
+    // Never let an obsolete Zen target activate a potentially billable fallback.
+    if (agent === 'opencode' && (!requestedModel || requestedModel === endpoint.model) &&
+        (isOpenCodeModelId(endpoint.model) || account !== undefined) &&
+        !status?.models.some(m => m.id === endpoint.model && m.openCode?.origin !== 'native'))
+      throw new PreparationRefused(openCodeMessage('opencode_retired'));
     const reject = (reason: Exclusion['reason'], detail: string) => excluded.push({agent, reason, detail});
     if (mode === 'scenario-primary' && rule?.fallback?.channel === 'local' && rule.fallback.agent === 'opencode' &&
         !requestedModel && status?.enabled && localAgentEnabled(config, agent, manifestFor(status)) &&
@@ -1208,10 +1211,12 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       nativeLogin = constraints?.requireAutomaticNativeOpenCode || (!named && !configured) ? 'automatic' : 'explicit';
       if (account !== undefined || constraints?.requireFreeOpenCode ||
           (nativeLogin === 'automatic' && !automaticParticipation('opencode', config)) ||
-          boundary !== 'read-only' || request.openCodeUse === 'context' || (request.openCodeUse && !named) ||
-          requestedEffort || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
+          (boundary !== 'read-only' && (!openCodeWriteAllowed(config, boundary) || !model.openCode?.workspaceTool ||
+            !status.declared?.httpMcp || (request.openCodeUse && request.openCodeUse !== 'resume'))) ||
+          (request.openCodeUse === 'context' && !model.openCode?.workspaceTool) || (request.openCodeUse && !named) ||
+          (requestedEffort && !model.efforts.includes(requestedEffort)) || constraints?.requiresMcpBridge || (constraints?.requiresResume && !status.declared?.loadSession) ||
           constraints?.requiresImage || constraints?.requiresImageAttachment ||
-          constraints?.requiresAdditionalReadRoots || constraints?.requiresWorktree || request.scenario.image) {
+          constraints?.requiresAdditionalReadRoots || (constraints?.requiresWorktree && boundary !== 'worktree') || request.scenario.image) {
         reject('missing-capability', openCodeMessage('opencode_denied')); continue;
       }
     } else if (agent === 'opencode') {
@@ -1244,12 +1249,12 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     const advertised = request.manifests?.[agent] ?? status.manifest;
     const manifest = manifestFor(status);
     const native = agent === 'opencode' && openCodeWriteAllowed(config, boundary);
-    if (native && (!automaticOpenCodeModel(model) || !model.openCode?.nativeChat)) {
-      reject('missing-capability', 'OpenCode native edits need a verified free model with chat tool support.'); continue;
+    if (native && !login && (!automaticOpenCodeModel(model) || !model.openCode?.nativeChat)) {
+      reject('missing-capability', 'OpenCode edits require a signed-in model with tools.'); continue;
     }
     if (native && (account !== undefined || constraints?.requiresMcpBridge || constraints?.requiresImage ||
-        (boundary === 'workspace-write' && constraints?.requiresResume))) {
-      reject('missing-capability', 'OpenCode native writes require an anonymous text turn without host tools.'); continue;
+        (!login && boundary === 'workspace-write' && constraints?.requiresResume))) {
+      reject('missing-capability', 'OpenCode native writes require a text turn without external tools.'); continue;
     }
     const routeManifest = native ? openCodeNativeManifest(manifest) : manifest;
     const missing = executorRefusal(agent, routeManifest, boundary, constraints, native)
@@ -1263,7 +1268,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       rule?.effort, request.implicitOnly, !!(constraints?.requiresImageAttachment || constraints?.requiresImage || request.scenario.image));
     if (!choice) continue;
     if (native && choice.accountId !== undefined) {
-      reject('account-mismatch', 'OpenCode native writes require an anonymous model.'); continue;
+      reject('account-mismatch', 'OpenCode writes cannot use an account binding.'); continue;
     }
     if (choice.quotaState === 'exhausted') { reject('account-exhausted', agent + '/' + model.id + ' is exhausted.'); continue; }
     const accountEfforts = status.accounts?.find(a => choice.accountId === undefined ? a.implicit : a.accountId === choice.accountId)?.modelEfforts?.[model.id];
@@ -1271,7 +1276,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     if (override && !efforts.includes(override)) { reject('model-mismatch', 'Requested effort "' + override + '" is not supported by ' + model.id); continue; }
     // A legacy continuation or tool grant may have no selected variant.
     // Do not invent one on those paths. Explicit tiers still require ACP confirmation.
-    const keepDefault = agent === 'opencode' && !override && (request.openCodeUse === 'edit' ||
+    const keepDefault = agent === 'opencode' && !override && ((login && !request.difficulty && (!lock || lock === 'auto')) || request.openCodeUse === 'edit' ||
       ((request.openCodeUse || constraints?.requiresMcpBridge) && !request.difficulty && (!lock || lock === 'auto')));
     let effort;
     try {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { loginModel } from '../../../core/opencode-login.ts';
 import { resemblesNativeSecret } from '../../../core/opencode-native-text.ts';
+import type { LoginWorkspace } from './login-workspace.ts';
 import { loginReplay, type LoginHistory, type LoginResult } from './login-history.ts';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_VERSION, openCodeAbort, OpenCodeFailure, openCodeResumeMethod,
@@ -144,6 +145,7 @@ function isObject(value: unknown) {
 }
 
 interface LoginExchange {
+  bridge?: LoginWorkspace;
   mode: string;
   model: string;
   previous?: { thread: string; history: LoginHistory };
@@ -162,14 +164,14 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   const model = turn.model;
   const effort = turn.effort;
   if (login && (!loginModel(model) || login.model !== model || !turn.prompt || turn.prompt.trimStart().startsWith('/') ||
-      !turn.checkWorkspace || !login.mode || secret !== undefined || local || image || turn.thread !== login.previous?.thread ||
+      !turn.checkWorkspace || !login.mode || secret !== undefined || local || turn.thread !== login.previous?.thread ||
       (login.proposal && (turn.thread !== undefined || turn.turnSkill)) ||
-      effort !== undefined || turn.mcp || turn.forkStage || turn.nativeTurn || turn.selection))
+      (turn.mcp && (!turn.mcp.context || !turn.mcp.openLogin || login.bridge || login.proposal)) || turn.forkStage || turn.nativeTurn || turn.selection))
     throw new OpenCodeFailure('opencode_denied');
   if (local && (local.model !== model || !secret || effort !== undefined || turn.forkStage || turn.turnSkill || turn.mcp || image || !turn.prompt))
     throw new OpenCodeFailure('opencode_denied');
   if (image) {
-    if (!verifiedImageModel(model)) throw new OpenCodeFailure('opencode_image_model');
+    if (!login && !verifiedImageModel(model)) throw new OpenCodeFailure('opencode_image_model');
     if (turn.thread !== undefined || turn.forkStage || turn.mcp || turn.turnSkill || secret !== undefined ||
         effort !== undefined || !turn.prompt || !turn.checkWorkspace)
       throw new OpenCodeFailure('opencode_image_scope');
@@ -224,11 +226,13 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   // 2.5.1 load can replay user, assistant and tool history before its reply.
   // Remember only identifiers for this connection, including across model selection.
   const replay = new Set<string>();
-  const history = login && loginReplay(login.previous?.history);
+  const history = login && loginReplay(login.previous?.history, !!login.bridge);
   const priorSkills: ReturnType<typeof skillEcho>[] = [];
   let replayedUser = false;
   let replayedAnswer = false;
   const nativeTools = new Map<string, { startedAt: number; title: string; toolName: string }>();
+  const sharedNames = new Set(turn.mcp?.toolNames.map(n => turn.mcp!.serverName + '_' + n));
+  const sharedCalls = new Set<string>();
   const reads = new Set<string>();
   function checkRead(update: Fields) {
     const id = update.toolCallId;
@@ -308,7 +312,31 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         }
         if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
           if (login.proposal || (!loading && pending?.method !== 'session/prompt')) throw new OpenCodeFailure('opencode_denied');
-          checkRead(update);
+          const shared = typeof update.toolCallId === 'string' && (sharedCalls.has(update.toolCallId) ||
+            (typeof update.name === 'string' && (loading ? update.name.startsWith('dsh_octopus_') : sharedNames.has(update.name))));
+          if (shared && !login.bridge) {
+            const id = String(update.toolCallId);
+            if (update.status === 'failed' || update.kind !== undefined && update.kind !== 'other') throw new OpenCodeFailure('opencode_denied');
+            if (update.sessionUpdate === 'tool_call') {
+              if (sharedCalls.has(id) || reads.has(id)) throw new OpenCodeFailure('opencode_denied');
+              sharedCalls.add(id);
+              reads.add(id);
+            }
+            if (update.status === 'completed') { sharedCalls.delete(id); reads.delete(id); }
+          } else if (!login.bridge) {
+            if (!loading && turn.mcp) throw new OpenCodeFailure('opencode_denied');
+            checkRead(update);
+          }
+          else {
+            const id = update.toolCallId;
+            const start = update.sessionUpdate === 'tool_call';
+            if (typeof id !== 'string' || !id || id.length > 256 || update.status === 'failed' ||
+                (start ? reads.has(id) || reads.size >= 128 || update.name !== 'octopus_workspace' : !reads.has(id)) ||
+                (update.name !== undefined && update.name !== 'octopus_workspace') ||
+                (update.kind !== undefined && update.kind !== 'other')) throw new OpenCodeFailure('opencode_denied');
+            if (start) reads.add(id);
+            if (update.status === 'completed') reads.delete(id);
+          }
           if (loading) history!.load(update);
           else history!.tool(update);
         } else if (loading && message) {
@@ -416,9 +444,9 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       loadSession: caps.loadSession === true, resume: isObject(sessions.resume), fork: isObject(sessions.fork),
       httpMcp: object(caps.mcpCapabilities).http === true, image: object(caps.promptCapabilities).image === true,
     };
-    if (turn.mcp && !declared.httpMcp) throw new OpenCodeFailure('opencode_mcp_handshake');
+    if ((turn.mcp || login?.bridge) && !declared.httpMcp) throw new OpenCodeFailure('opencode_mcp_handshake');
     if (image && !declared.image) throw new OpenCodeFailure('opencode_handshake');
-    const mcpServers = turn.mcp ? [{ type: 'http', name: turn.mcp.serverName, url: sandboxMcpUrl, headers: [] }] : [];
+    const mcpServers = login?.bridge ? [login.bridge.descriptor] : login && turn.mcp ? [turn.mcp.openLogin!()] : turn.mcp ? [{ type: 'http', name: turn.mcp.serverName, url: sandboxMcpUrl, headers: [] }] : [];
     const resumedVia = thread !== undefined ? openCodeResumeMethod(declared) : undefined;
     const validThread = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,160}$/.test(id) && !id.startsWith('sk-') && !(secret && id.includes(secret));
     if (turn.forkStage) {
@@ -470,6 +498,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       catch { throw new OpenCodeFailure('opencode_mcp_handshake'); }
     }
     check();
+    await login?.bridge?.waitUntilReady(disconnected.signal);
     if (login) loginMode(session, login.mode);
     const models = sessionModels(session, local?.model ?? login?.model, !!login);
     let usage;
@@ -489,7 +518,6 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       if (login) {
         loginMode(set, login.mode);
         if (!sessionModels(set, model, true).some(m => m.id === model)) throw new OpenCodeFailure('opencode_model');
-        await login.revalidate(AbortSignal.any([signal, disconnected.signal]));
       }
       if (effort !== undefined) {
         const effortSelect = effortOption(set);
@@ -497,9 +525,11 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           throw new OpenCodeFailure('opencode_model');
         selectingEffort = true;
         const setEffort = await rpc('session/set_config_option', { sessionId: thread, configId: 'effort', value: effort });
+        if (login) loginMode(setEffort, login.mode);
         if (!confirmsModel(setEffort, model) || !confirmsEffort(setEffort, effort))
           throw new OpenCodeFailure('opencode_model');
       }
+      if (login) await login.revalidate(AbortSignal.any([signal, disconnected.signal]));
       check();
       await turn.onSession?.(thread);
       check();
@@ -518,11 +548,12 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         const prompt: Fields[] = [{ type: 'text', text }];
         history?.submitted(text);
         if (image) {
-          if (model !== turn.model || !verifiedImageModel(model)) throw new OpenCodeFailure('opencode_image_model');
+          if (!model || model !== turn.model || (!login && !verifiedImageModel(model))) throw new OpenCodeFailure('opencode_image_model');
           const data = image.take(model);
           if (!data) throw new OpenCodeFailure('opencode_image_approval');
           prompt.push({ type: 'image', mimeType: 'image/png', data });
         }
+        login?.bridge?.arm();
         submitted = true;
         local?.submit();
         return rpc('session/prompt', { sessionId: thread, prompt });
@@ -537,6 +568,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       };
       const result = await (turn.turnSkill ? submitSkill(turn.turnSkill) : submit());
       check();
+      login?.bridge?.finish();
       if (result.stopReason === 'cancelled') throw new OpenCodeFailure('opencode_peer_cancelled');
       if (result.stopReason === 'refusal') throw new OpenCodeFailure('opencode_forbidden');
       try { turn.mcp?.assertSucceeded(answer); }

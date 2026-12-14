@@ -477,7 +477,7 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
     statusSnapshot: { agents: zhReadyStatuses, checkedAt: Date.now(), expiresAt: Date.now() + 60_000, fresh: true, busy: false },
     onChange: () => {},
   }));
-  assert.match(zhOpencodeHtml, /免密使用/);
+  assert.doesNotMatch(zhOpencodeHtml, /免密使用/);
   assert.doesNotMatch(zhOpencodeHtml, /仅严格只读沙箱/);
   assert.match(zhOpencodeHtml, /查看供应商.*Octopus 可派单模型.*OpenCode 高级参数/);
   assert.doesNotMatch(zhOpencodeHtml, /自动调度|写入策略|单文件编辑/);

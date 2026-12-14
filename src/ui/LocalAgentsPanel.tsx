@@ -21,7 +21,6 @@ import {
   effectiveHostCapabilitiesConfig,
   effectiveLocalAgentsConfig,
   localAgentEnabled,
-  openCodeAnonymous,
   localDiscoveryKey,
   normalizeWorktreeRelativePath, type LocalAgentEntryConfig, type LocalAgentId, type LocalAgentStatus,
   type LocalAgentWritePolicy,
@@ -734,13 +733,9 @@ export function LocalAgentsPanel({
         const readyChannel = summary.state === 'ready' || summary.state === 'quota-warning'
           ? codexReadyChannel(status) : undefined;
         const hasAccounts = managed || (id === 'agy' && !!renderAgyConsole);
-        const hasAnonymous = summary.models.some(openCodeAnonymous);
-        const hasNative = summary.models.some(nativeLoginModel);
-        const keyRequired = id === 'opencode' && summary.state === 'ready' && !hasAnonymous && !hasNative;
         const nativeProviders = [...new Set(summary.models.filter(nativeLoginModel).map(m => m.id.split('/', 1)[0]!).filter(Boolean))];
-        const accountText = keyRequired ? t('routeAccountOnly')
-          : id === 'opencode' && summary.state === 'ready' && hasNative
-            ? t(hasAnonymous ? 'localAgentsModeKeylessAndNative' : 'localAgentsModeNative', { providers: nativeProviders.join(zh ? '、' : ', ') })
+        const accountText = id === 'opencode' && nativeProviders.length
+          ? t('localAgentsModeNative', { providers: nativeProviders.join(zh ? '、' : ', ') })
           : readyChannel === 'local'
             ? (zh ? '沿用本机 CLI 登录，无需再添加' : 'Using your CLI sign-in. No additional account needed.')
             : readyChannel === 'managed'
@@ -886,8 +881,8 @@ export function LocalAgentsPanel({
             )}
 
             {id === 'opencode' && entry.enabled && !accountsOpen && <span className="dtr-muted">
-              {zh ? '保存后可直接使用 OpenCode 已登录的模型。只读任务可能消耗订阅额度或产生费用。'
-                : 'After saving, read-only tasks can use your signed-in OpenCode models and may consume subscription quota or incur charges.'}
+              {zh ? '保存后可直接使用 OpenCode 已登录的模型。任务可能消耗订阅额度或产生费用。'
+                : 'After saving, tasks can use your signed-in OpenCode models and may consume subscription quota or incur charges.'}
             </span>}
             {modelsDisclosure}
             {id === 'opencode' && (accountsOpen || summary.state === 'ready') &&
@@ -905,12 +900,12 @@ export function LocalAgentsPanel({
               {id === 'opencode' && <OpenCodeProviders zh={zh} disabled={disabled}
                 savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
                 statusModels={status?.models}/>}
-              {managed ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
+              {id === 'codex' ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
                 initialAdd={offerLogin}
                 status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
                 bindings={accountId => bindingLabels(id, accountId)}
                 refresh={() => void store.refreshAfterChange()} />
-                : renderAgyConsole?.({
+                : id === 'agy' && renderAgyConsole?.({
                   // The embedded console already checked its draft before handing off navigation.
                   onOpenDelegationSharedTools: () => {
                     commitToolTab('shared');

@@ -1,18 +1,18 @@
 # OpenCode 直接写入
 
-适合范围明确、希望修改直接出现在当前检出区的新任务。每次使用一次性副本，成功发布后请检查当前项目的未暂存差异。若要先审后合或在原任务中续改，选[受管工作树](opencode-native-worktree.md)。只想看一份单文件建议时，仍用[单次审批入口](../opencode-worktree.zh.md)。
+适合希望在当前检出区查看未暂存修改的任务。每轮使用新的隔离副本。续聊会复核前序输出的路径、内容和模式，发生外部修改时停止。
 
-1. [启用 OpenCode 并刷新模型](../opencode.zh.md#启用和选模)。选当前目录中已确认免费、免密且支持 Chat Completions 与工具调用的官方模型（`openCode.nativeChat: true`）。Responses 模型不适用。
+1. [启用 OpenCode](../opencode.zh.md#启用和选模)，选择支持写入的登录模型。
 2. 在 **调度中心 → 工作方式** 选择「直接修改当前目录」（`writePolicy: "workspace-write"`）并保存。
-3. 在拥有项目写权限的本地主会话新建开发任务，例如「请让 OpenCode 直接修正当前项目中已提交的错误提示，完成后列出修改路径」。可通过点名、已保存场景或已开启的自动调度选中符合条件的模型。只读请求仍保持只读。直接写入不能在原任务续聊，也不通过智能合入发布。
+3. 从对仓库有写权限的本地主会话发起任务，检查返回的未暂存差异。
 
 ## 范围
 
-- 仅支持可信 OpenCode 2.5.1、免密模型和物理的 Git 主检出区根目录。需要支持用户、PID 和网络命名空间的 Linux bwrap，以及系统 Python 3 检查 ACL 和扩展属性。不能组合具名账号、图片、额外读取路径、宿主工具或技能。
+- 仅支持可信 OpenCode 2.5.1、登录模型和物理的 Git 主检出区根目录。需要支持用户、PID 和网络命名空间的 Linux bwrap，以及系统 Python 3 检查 ACL 和扩展属性。不能组合具名账号、图片、额外读取路径、宿主工具或技能。
 - 直接写入要求目录由当前用户拥有，且组和其他用户都没有写权限。若团队共享目录允许组写入（例如 `775`），请选择隔离工作树，不必为插件修改项目权限。
-- CLI 在一次性副本中运行。复制候选必须是 Git HEAD 与暂存区一致、工作文件字节与 HEAD 一致的安全文本文件。脏文件、未跟踪文件、忽略文件、Git 元数据、隐藏项、配置和已识别的凭据不会进入副本。凭据识别覆盖常见命名和内容特征，含敏感文本的提交仍需用户判断是否适宜派单。
+- 命令在一次性副本中运行。首轮复制候选必须是 Git HEAD 与暂存区一致、工作文件字节与 HEAD 一致的安全文本文件。脏文件、未跟踪文件、忽略文件、Git 元数据、隐藏项、配置和已识别的凭据不会进入副本。凭据识别覆盖常见命名和内容特征，含敏感文本的提交仍需用户判断是否适宜派单。
 - 修改限投影中的普通文件。新文件限 `src/`、`test/`、`tests/`、`docs/` 下已有投影文件的目录，且必须是符合路径规则的非可执行文本。删除、权限变化、扩展属性、链接、配置改动、大小写碰撞和仓库忽略规则命中的新路径均会被拒。忽略检查使用仓库内的规则，不读取用户级 Git 配置。
-- CLI 保持空 HOME、独立 PID 和网络命名空间以及固定目标的免密聊天补全中继。它可以在副本内执行可用的本地检查。主检出区和 Git 索引的写入能力没有授予 CLI。
+- 命令使用空 HOME、独立 PID 和网络命名空间。登录进程通过单轮工具请求本地检查。主检出区和 Git 索引的写入能力没有授予 CLI。
 
 ## 发布与恢复
 
@@ -24,27 +24,4 @@
 
 ## 定向验证
 
-```bash
-node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit
-direct_test_home=$(mktemp -d)
-(
-  trap 'rmdir "$direct_test_home"' EXIT
-  env -i HOME="$direct_test_home" PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    node --experimental-strip-types --test --test-isolation=none test/opencode-native-worktree.test.ts
-)
-```
-
-下列验收需要支持 bwrap 的隔离环境。先将 `OPENCODE_SMOKE_BIN` 指向官方 2.5.1 程序的绝对路径。固定版本二进制经过生产摘要校验，模型由本地夹具提供。
-
-```bash
-direct_test_home=$(mktemp -d)
-(
-  trap 'rmdir "$direct_test_home"' EXIT
-  env -i HOME="$direct_test_home" PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    OPENCODE_SMOKE_BIN="${OPENCODE_SMOKE_BIN:?Set the absolute path to OpenCode 2.5.1}" OCTOPUS_NATIVE_REAL_OFFLINE=1 \
-    node --experimental-strip-types --test --test-isolation=none \
-      --test-name-pattern='real 2.5.1 direct production sandbox' test/opencode-native-worktree.test.ts
-)
-```
-
-本轮用合成仓库和模拟模型上游验证了真实 CLI 的两次编辑、一次命令检查和宿主发布。两份工作文件按预期改变，Git 索引保持原样。没有验证线上推理、真实账号或部署。
+见[登录态验证步骤](../opencode.zh.md#开发与验收)。

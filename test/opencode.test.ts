@@ -318,8 +318,7 @@ while IFS= read -r line; do :; done
   await writeFile(join(dir, '.env'), 'private');
   const workspace = await open(dir);
   try {
-    const answer = await sandboxSession({ ...options, workspace, model, prompt: 'offline witness', instructions: 'turn-specific rule' });
-    assert.equal(answer.answer, 'isolated');
+    await assert.rejects(sandboxSession({ ...options, workspace, model, prompt: 'offline witness' }), /opencode_denied/);
     assert.equal(await readFile(join(dir, 'README.md'), 'utf8'), 'projected\n');
   } finally { await workspace.close(); }
 });

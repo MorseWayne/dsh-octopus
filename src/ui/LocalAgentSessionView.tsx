@@ -2095,7 +2095,7 @@ export function LocalAgentSessionInner({
 
   const live = run ? isLocalAgentRunLive(run.phase) : false;
   const reviewOnlyWorktree = isOpenCodeEditWorktree(run?.worktree);
-  const directOpenCode = openCode && !run?.worktree &&
+  const directOpenCode = openCode && !run?.evidence?.openCodeGrant?.nativeLogin && !run?.worktree &&
     (run?.evidence?.writeBoundary === 'workspace-write' || (!run?.evidence?.writeBoundary && run?.readOnly === false));
   const nativeOpenCodeRun = openCode && run?.evidence?.openCodeGrant?.nativeLogin === true;
   const nativeAllowed = sameOrigin && !!run?.model && !!loginState.status?.models.includes(run.model);
@@ -2251,14 +2251,15 @@ export function LocalAgentSessionInner({
 
   const currentAgentStatus = run?.agent ? agentStatuses.find(s => s.id === run.agent) : undefined;
   // Handoff does not export a native session to another task.
-  const handoffTargetStatus = rawAgentStatuses.find(s => s.id === handoffTarget);
+  const handoffTargetStatus = agentStatuses.find(s => s.id === handoffTarget);
   const handoffOpenCode = handoffTargetStatus?.id === 'opencode' ? handoffTargetStatus : undefined;
   useZenGrantExpiry(openCode ? currentAgentStatus : handoffOpen ? handoffOpenCode : undefined);
   const handoffKeys = handoffOpenCode && handoffModel ? namedOptions(handoffOpenCode, t('language') === 'zh', handoffModel) : [];
-  const requiresKey = !!handoffOpenCode?.models.some(m => m.id === handoffModel && !openCodeAnonymous(m));
-  const invalidKey = handoffAccount ? !handoffKeys.some(k => k.value === handoffAccount) : requiresKey;
-  const canTransferWorktree = run?.worktree?.status === 'active' && !needsOpenCodeSmartMerge(run.worktree) &&
-    handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true;
+  const requiresKey = !!handoffOpenCode?.models.some(m => m.id === handoffModel && !nativeLoginModel(m) && !openCodeAnonymous(m));
+  const invalidKey = handoffOpenCode && !handoffModel ? true : handoffAccount ? !handoffKeys.some(k => k.value === handoffAccount) : requiresKey;
+  const canTransferWorktree = run?.worktree?.status === 'active' && !reviewOnlyWorktree &&
+    (handoffOpenCode ? handoffOpenCode.models.some(m => m.id === handoffModel && m.openCode?.workspaceTool)
+      : handoffTargetStatus?.manifest?.supportsWorktreeConfinement === true);
   const handleConfirmHandoff = async () => {
     if (!run || live || handoffBusy || !handoffTarget || invalidKey || isOpenCodeEditWorktree(run.worktree)) return;
     setHandoffBusy(true);
@@ -2325,8 +2326,8 @@ export function LocalAgentSessionInner({
   const activeModelEntry = currentAgentModels.find(m => m.id === activeModelId);
   const currentEfforts = activeModelEntry?.efforts ?? [];
 
-  const readyHandoffAgents = rawAgentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
-  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || (!nativeLoginModel(m) && openCodeAccess(handoffOpenCode, m))) ?? [];
+  const readyHandoffAgents = agentStatuses.filter(s => s.enabled && s.available && s.models.length > 0);
+  const handoffModels = handoffTargetStatus?.models.filter(m => !handoffOpenCode || (nativeLoginModel(m) && openCodeAccess(handoffOpenCode, m))) ?? [];
   const handoffModelEntry = handoffModels.find(m => m.id === handoffModel);
   const handoffEfforts = handoffModelEntry?.efforts ?? [];
   const queuedPrompts = run.queuedPrompts ?? [];

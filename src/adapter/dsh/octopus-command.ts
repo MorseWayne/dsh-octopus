@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { availableModelEfforts, effectiveLocalAgentsConfig, openCodeAnonymous, openCodeWorktreeSetupBlocked,
+import { availableModelEfforts, effectiveLocalAgentsConfig,
   type LocalAgentsConfig, type LocalAgentStatus } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import type { LocalAgentTools } from './local-agent-tools.ts';
@@ -9,12 +9,10 @@ import type { LocalAgentTools } from './local-agent-tools.ts';
 function openCodeAccess(local: LocalAgentsConfig, status: LocalAgentStatus) {
   const mode = local.writePolicy;
   if (mode === 'read-only') return 'read-only policy';
-  if (mode === 'worktree' && openCodeWorktreeSetupBlocked(local))
-    return 'worktree edits unavailable with shared directories, setup commands or uncommitted sync';
-  if (!status.models.some(m => m.openCode?.nativeChat && openCodeAnonymous(m) && availableModelEfforts(status, m)))
-    return 'no eligible free keyless edit model';
-  return (mode === 'worktree' ? 'worktree edits' : 'single-turn direct writes') +
-    ' require a writable main session and a free keyless model with editing support';
+  if (!status.models.some(m => m.openCode?.workspaceTool && availableModelEfforts(status, m)))
+    return 'no eligible signed-in edit model';
+  return (mode === 'worktree' ? 'worktree edits' : 'direct writes') +
+    ' require a writable main session and a signed-in model with editing support';
 }
 
 export function installOctopusCommand(
@@ -85,12 +83,11 @@ export function installOctopusCommand(
             s.label,
             !s.enabled ? 'disabled' : s.available ? 'ready' : s.error || 'unavailable',
             ...(s.enabled && s.autoParticipate !== undefined ? [s.autoParticipate
-              ? (s.id === 'opencode' ? 'auto routing includes free keyless and signed-in models (subscription or charges may apply)' : 'auto routing enabled')
+              ? (s.id === 'opencode' ? 'auto routing includes signed-in models (subscription or charges may apply)' : 'auto routing enabled')
               : 'explicit routes only'] : []),
             ...(s.id === 'opencode' && s.available ? [
-              openCodeAccess(local, s), 'named accounts are read-only',
-              s.manifest?.supportsNativeResume ? 'native resume except direct writes' : 'native resume unavailable',
-              s.verifiedMcpBridge ? 'HTTP tools/list verified, authorize each turn' : 'HTTP tools/list unverified',
+              openCodeAccess(local, s),
+              s.manifest?.supportsNativeResume ? 'native resume available' : 'native resume unavailable',
             ] : []),
             ...(s.accounts?.map(
               (a) => a.accountId + ' (' + (a.signedIn === undefined ? 'login unverified' : a.signedIn ? (a.quotaState ?? 'unknown quota') : 'signed out') + ')',

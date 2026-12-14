@@ -135,6 +135,7 @@ export function openCodeModelAvailable(
   const entry = matches[0]!;
   if (!selectable(status, entry, accountId)) return false;
   if (effort === undefined) return true;
+  if (nativeLoginModel(entry)) return isOpenCodeEffortId(effort) && entry.efforts.includes(effort);
   if (entry.openCode?.price !== 'free' || !isOpenCodeEffortId(effort) || !entry.efforts.includes(effort)) return false;
   if (accountId === undefined) return true;
   const account = status.accounts?.find(a => a.accountId === accountId);
@@ -147,6 +148,7 @@ export function openCodeSupportsMcp(status: LocalAgentStatus, model: string, acc
   if (!openCodeReady(status) || !openCodeModelAvailable(status, model, accountId, effort)) return false;
   const { openCode } = status.models.find(m => m.id === model)!;
   if (!openCode) return allowedOpenCodeModel(model);
+  if (openCode.origin === 'native') return openCode.workspaceTool === true && status.declared?.httpMcp === true;
   if (openCode.price !== 'free') return false;
   if (accountId === undefined) return openCode.anonymous && openCode.declared?.tools === true;
   // Preserve the historical named skill scope. A public declaration
@@ -183,6 +185,8 @@ export function openCodeResumeMethod(caps?: OpenCodeDeclarations): 'load' | 'res
 // Only these host-authored messages may cross the ACP / credential boundary.
 // Keep the code in text too for DSH surfaces that expose only an error message.
 const failures = {
+  opencode_retired: ['host_policy', 'OpenCode requires a signed-in model. Free models and old bindings are unavailable. Select a new model.',
+    'OpenCode 仅支持已登录模型。免费模型和旧绑定已停用，请重新选模。'],
   opencode_missing: ['host', 'OpenCode executable unavailable. Check the saved command path and refresh detection.',
     '找不到 OpenCode。请检查已保存的命令路径，再刷新检测。'],
   opencode_sandbox: ['host', 'OpenCode sandbox unavailable. Check Linux x86-64, bwrap, socat, user namespaces and file permissions.',
@@ -195,18 +199,16 @@ const failures = {
     'OpenCode 握手失败。请核对 2.5.1 程序和 ACP 协议 1，再刷新检测。'],
   opencode_model: ['host', 'OpenCode model unavailable or CLI did not confirm selection. Refresh detection and check the requested model.',
     '模型不可用或 OpenCode 未确认选模。请刷新检测并核对所选模型。'],
-  opencode_image_model: ['host_policy', 'OpenCode image attachments require an explicitly named anonymous model with current approved visual verification for 2.5.1. No matching verification.',
-    'OpenCode 图片需明确指定已获批准、通过当期 2.5.1 识图实测的免密模型。没有匹配的验证记录。'],
+  opencode_image_model: ['host_policy', 'Select a signed-in OpenCode model that advertises image input.',
+    '请选择支持图片输入的 OpenCode 已登录模型。'],
   opencode_image_approval: ['host_policy', 'OpenCode image export requires one-time approval in the original native tool step. Approval missing, disabled or withdrawn.',
     'OpenCode 传图需原生工具步骤的单次确认。审批缺失、已关闭或授权已撤回。'],
   opencode_image_file: ['host_policy', 'Select one unchanged, non-linked project PNG via image_paths. Use a relative path, RGB/RGBA without metadata, up to 1 MiB and 1024 × 1024.',
     '请用 image_paths 选择项目内未变化、无链接的单张 PNG。需相对路径、无元数据的 RGB/RGBA，最多 1 MiB 和 1024 × 1024。'],
-  opencode_image_scope: ['host_policy', 'OpenCode image attachments require a new, anonymous read-only turn without tools, skills, additional paths or continuation.',
-    'OpenCode 图片仅限全新免密只读轮次，不能组合工具、技能、额外路径或续聊。'],
+  opencode_image_scope: ['host_policy', 'OpenCode image attachments require a new read-only turn without tools, skills, additional paths or continuation.',
+    'OpenCode 图片仅限全新只读轮次，不能组合工具、技能、额外路径或续聊。'],
   opencode_account: ['host', 'Legacy OpenCode binding unavailable or executable changed. Check the original binding and saved CLI.',
     'OpenCode 旧绑定不可用或程序已更换。请检查原绑定和已保存的程序。'],
-  opencode_binding_index: ['host', 'DSH could not check existing OpenCode account bindings. Check the DSH credentials service and refresh models.',
-    'DSH 无法核对 OpenCode 旧账号绑定。请检查 DSH 凭据服务后刷新模型。'],
   opencode_local_changed: ['host', 'The bound OpenCode configuration or login changed or became unreadable. Check the existing binding and update affected routes.',
     '已绑定的 OpenCode 配置或登录已变化或无法读取。请检查原绑定并更新受影响的路由。'],
   opencode_auth: ['upstream', 'OpenCode authentication failed. Check the selected provider login without sharing a key in chat.',
@@ -278,7 +280,7 @@ export function isOpenCodeStateDirectoryError(error: unknown) {
 // Only these fixed diagnostics may cross the native catalog HTTP boundary.
 export function nativeCatalogDiagnostic(error: unknown) {
   if (error instanceof OpenCodeFailure &&
-      (error.code === 'opencode_state_directory' || error.code === 'opencode_binding_index')) return error.code;
+      error.code === 'opencode_state_directory') return error.code;
 }
 
 export function openCodeAbort(signal: AbortSignal) {

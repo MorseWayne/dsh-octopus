@@ -37,7 +37,7 @@ const pin = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 function reset() {
   return {
     models: new Map([[model, 'studio-auth']]), probes: 0, reads: 0, starts: 0, prompts: 0,
-    resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
+    image:false, effort:false, selectedEffort:'', editable: false, resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
     sent: [] as string[], loads: 0, proposals: 0, afterPrompt: undefined as (() => void) | undefined,
     failure: '', duringRead: undefined as (() => Promise<void>) | undefined, projected: '',
     afterSubmit: undefined as (() => void) | undefined,
@@ -92,12 +92,16 @@ const stubs = {
     signal.throwIfAborted();
     if (peer.failure === 'state-directory') throw new OpenCodeFailure('opencode_state_directory');
     if (peer.failure === 'service') throw new Error('private-service-body');
-    return new Map(peer.models);
+    const rows = new Map(peer.models);
+    if (peer.image || peer.effort) Object.assign(rows, {capabilities:new Map([[model,{
+      model,image:peer.image,efforts:peer.effort?['high']:[],
+    }]])});
+    return rows;
   },
   async sandboxSession(input: { catalogProbe?: boolean }) {
     assert.equal(input.catalogProbe, true);
     peer.probes++;
-    return { models: [], version: '2.5.1', declared: { httpMcp: false, loadSession: peer.resumable } };
+    return { models: [], version: '2.5.1', declared: { httpMcp: peer.editable, image:peer.image, loadSession: peer.resumable } };
   },
   async trustedFile(path: string) { return path; },
   async openCodeCliFingerprint(_command: string, digest: string) { assert.equal(digest, pin); return 'binding'; },
@@ -124,11 +128,14 @@ const stubs = {
     for (const p of ['.env', 'AGENTS.md', 'src/link.ts', '.opencode', 'sessions']) assert.equal(existsSync(join(root,p)), false);
     const config = JSON.parse(args[args.indexOf('OPENCODE_CONFIG_CONTENT') + 1]!);
     const mode = config.default_agent;
-    assert.match(mode, /^octopus-read-[a-f0-9]+$/);
+    const editing = mode.startsWith('octopus-edit-');
+    const sharing = config.permissions.some((p:any)=>p.action==='dsh_octopus_workspace_list');
+    let rpc: (method:string, params?:object) => Promise<any>;
+    assert.match(mode, /^octopus-(read|edit)-[a-f0-9]+$/);
     assert.deepEqual(config.enabled_providers, [provider]);
     assert.ok(Object.values(config.agents).every((a: any) => a.model === model));
     assert.equal(config.small_model, model);
-    assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || p.action === 'read'));
+    assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || (sharing ? p.action.startsWith('dsh_octopus_') : p.action === (editing ? 'octopus_workspace' : 'read'))));
     assert.ok(config.policies.some((p: any) => p.action === 'tool.use' && p.effect === 'deny' && p.resource === '*'));
     assert.deepEqual(config.policies.filter((p: any) => p.action === 'provider.use' && p.effect === 'allow')
       .map((p: any) => p.resource), [provider]);
@@ -140,14 +147,28 @@ const stubs = {
       { id: 'model', type: 'select', currentValue: selected, options: peer.failure === 'missing' ? [] : [
         { value: model }, ...(peer.failure === 'conflict' ? [{ value: model }] : []),
         ...(peer.failure === 'other-provider' ? [{ value: 'other/free' }] : [])] },
+      ...(peer.effort ? [{id:'effort',type:'select',currentValue:peer.selectedEffort,options:[{value:'high'}]}] : []),
       { id: 'mode', type: 'select', currentValue: peer.failure === 'mode' ? 'build' : mode, options: [{ value: mode }] },
     ];
-    child.stdin.on('data', chunk => {
+    child.stdin.on('data', async chunk => {
       const { id, method, params } = JSON.parse(chunk.toString());
       if (!method || method === 'session/cancel') return;
       const reply = (result: object) => send({ id, result });
       if (method === 'initialize') return reply({ protocolVersion: 1, agentInfo: { name: 'OpenCode', version: '2.5.1' },
-        agentCapabilities: { loadSession: peer.resumable && peer.failure !== 'no-load', sessionCapabilities: { resume: {} } } });
+        agentCapabilities: { promptCapabilities:{image:peer.image}, mcpCapabilities:{http:peer.editable}, loadSession: peer.resumable && peer.failure !== 'no-load', sessionCapabilities: { resume: {} } } });
+      if ((editing || sharing) && (method === 'session/new' || method === 'session/load')) {
+        const [bridge] = params.mcpServers;
+        assert.equal(bridge.name, sharing ? 'dsh_octopus' : 'octopus');
+        rpc = async (method, data={}) => {
+          const r = await fetch(bridge.url, {method:'POST',headers:{authorization:bridge.headers[0].value,'content-type':'application/json'},
+            body:JSON.stringify({ jsonrpc:'2.0',id:1,method,params:data })});
+          return r.ok ? (await r.json()).result : r.status;
+        };
+        await rpc('initialize',{protocolVersion:'2025-06-18'});
+        if (!sharing) assert.equal(await rpc('tools/call',{name:'workspace',arguments:{command:'exit 0'}}),403);
+        assert.equal((await rpc('tools/list')).tools[0].name,sharing ? 'workspace_list' : 'workspace');
+        params.mcpServers=[];
+      }
       if (method === 'session/new') {
         assert.deepEqual(params, { cwd: '/workspace', mcpServers: [] });
         peer.sessions.set(sessionId, { mode, messages: [] });
@@ -169,10 +190,10 @@ const stubs = {
           }
           for (const part of msg.content) {
             if (part.type === 'tool') {
-              update({ sessionUpdate: 'tool_call', kind: 'read', name: 'read', toolCallId: part.id,
+              update({ sessionUpdate: 'tool_call', kind: editing ? 'other' : 'read', name: part.name, toolCallId: part.id,
                 status: 'pending', rawInput: part.state.input });
               update({ sessionUpdate: 'tool_call_update', toolCallId: part.id, status: 'completed',
-                locations: [{ path: part.state.input.path }], ...(peer.failure === 'changed-tool' && { content: ['foreign'] }) });
+                locations: editing ? [] : [{ path: part.state.input.path }], ...(peer.failure === 'changed-tool' && { content: ['foreign'] }) });
             } else update({ sessionUpdate: 'agent_message_chunk', messageId: msg.id, content: part });
           }
         }
@@ -185,6 +206,11 @@ const stubs = {
           assert.equal(params.value, mode);
           peer.sessions.get(sessionId)!.messages.push({ type: 'agent-switched', agent: mode, id: 'switch' });
           return reply({ configOptions: optionsFor(model) });
+        }
+        if (params.configId === 'effort') {
+          assert.equal(params.value,'high');
+          peer.selectedEffort = peer.failure === 'effort' ? 'low' : params.value;
+          return reply({configOptions:optionsFor(model)});
         }
         assert.deepEqual(params, { sessionId, configId: 'model', value: model });
         if (peer.failure === 'permission') return send({ method: 'session/request_permission', id: 99, params: { sessionId } });
@@ -199,6 +225,41 @@ const stubs = {
       assert.match(params.prompt[0].text, /Inspect src\/sample.ts/);
       const messageId = 'msg' + peer.prompts;
       const message = (text: string) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+      if (params.prompt[1]?.type==='image') {
+        assert.equal(params.prompt[1].mimeType,'image/png');
+        assert.deepEqual(readdirSync(root),[]);
+        assert.ok(config.permissions.every((p:any)=>p.effect==='deny'));
+        update(message('Picture inspected'));
+        return reply({stopReason:'end_turn'});
+      }
+      if (sharing) {
+        const call='shared-'+peer.prompts;
+        const name='dsh_octopus_workspace_list';
+        update({sessionUpdate:'tool_call',name,kind:'other',status:'pending',toolCallId:call,rawInput:{}});
+        const result=await rpc!('tools/call',{name:'workspace_list',arguments:{}});
+        assert.match(result.content[0].text,/sample.ts/);
+        update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
+        update(message('Approved context verified'));
+        return reply({stopReason:'end_turn'});
+      }
+      if (editing) {
+        assert.deepEqual(readdirSync(root), []);
+        const call = 'workspace-' + peer.prompts;
+        const input = {command: 'set -e; test ! -e /native; test ! -e .git; test ! -e /bin/opencode; ' +
+          'printf revised > src/sample.ts; printf added > src/new.ts; grep revised src/sample.ts'};
+        update({sessionUpdate:'tool_call',name:'octopus_workspace',kind:'other',status:'pending',toolCallId:call,rawInput:input});
+        update({sessionUpdate:'tool_call_update',kind:'other',status:'in_progress',toolCallId:call,rawInput:input});
+        const result = await rpc!('tools/call',{name:'workspace', arguments:input});
+        assert.equal(JSON.parse(result.content[0].text).exitCode,0,result.content[0].text);
+        update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
+        update(message('Checked edits'));
+        peer.sessions.get(sessionId)!.messages.push({ type:'user', id:'user'+peer.prompts, text:params.prompt[0].text },
+          {type:'assistant',id:messageId,agent:mode,model:modelRef,content:[
+            { type:'tool',id:call,name:'octopus_workspace',state:{input,status:'completed'} },
+            {type:'text',text:'Checked edits'}]}, {type:'idle',outcome:'succeeded',id:'idle'+peer.prompts});
+        peer.afterPrompt?.();
+        return reply({stopReason:'end_turn'});
+      }
       if (!config.permissions.some((p: any) => p.effect === 'allow')) {
         peer.proposals++;
         assert.deepEqual(readdirSync(root), []);
@@ -444,11 +505,10 @@ for (const page of [lan, https]) test('workbench preview and start discover on c
   assert.equal(peer.prompts, 1);
 });
 
-test('unreadable legacy index blocks discovery and submission, disabled scopes cannot revive a preview', async t => {
+test('native login ignores the retired binding index and invalidates a disabled preview', async t => {
   const f = await fixture(t);
   peer.failure = 'index';
-  assert.deepEqual(await f.post(status, 409), { error: 'opencode_binding_index' });
-  peer.failure = '';
+  assert.deepEqual((await f.post(status)).models, [model]);
   const preview = await f.router.localAgents.previewRoute({ ...target, category: 'code-review' }, undefined, f.owner);
   assert.ok(preview.ok && preview.loginCurrent?.());
   await f.post(refresh);
@@ -457,10 +517,19 @@ test('unreadable legacy index blocks discovery and submission, disabled scopes c
   f.setEnabled(true);
   assert.deepEqual((await f.post(status)).models, [model]);
   assert.equal(preview.loginCurrent?.(), false);
-  peer.failure = 'index';
-  await assert.rejects(f.delegate(target));
   assert.equal(peer.prompts, 0);
-  await f.post(status, 409);
+});
+
+test('retired OpenCode routes and free-only requests never spend a signed-in fallback', async t => {
+  const f = await fixture(t);
+  const old = { channel: 'local', agent: 'opencode', model: 'opencode/big-pickle' };
+  f.update({primary: old, fallback: primary});
+  await assert.rejects(f.delegate({}), /opencode_retired/);
+  await assert.rejects(f.delegate({agent:'opencode', model:old.model}));
+  await assert.rejects(f.delegate({...target, constraints:{requireFreeOpenCode:true}}), /opencode_retired/);
+  f.update({primary:{...primary,accountId:'oc-'+'1'.repeat(32)},fallback:primary});
+  await assert.rejects(f.delegate({}));
+  assert.equal(peer.prompts, 0);
 });
 
 test('an expired probe cannot discard an answer already submitted while enabled', async t => {
@@ -856,6 +925,82 @@ test('native resume refuses another run, a replaced directory and a history edit
   assert.equal(peer.prompts, 3);
 });
 
+test('signed-in reasoning effort must be advertised and echoed before submission', async t=>{
+  const f=await fixture(t);
+  peer.effort=true;
+  await assert.rejects(f.delegate({...target,effort:'low'}));
+  peer.failure='effort';
+  await assert.rejects(f.delegate({...target,effort:'high'}));
+  assert.equal(peer.prompts,0);
+  peer.failure='';
+  assert.equal((await f.delegate({...target,effort:'high'})).response, marker);
+  assert.equal(peer.selectedEffort,'high');
+});
+
+test('signed-in image needs capability and one-time approval and uses an empty projection',async t=>{
+  const f=await fixture(t,'skill');
+  peer.image=true;
+  const {crc32,deflateSync}=await import('node:zlib');
+  const chunk=(name:string,data:Buffer)=>{
+    const bytes=Buffer.alloc(data.length+12);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(name,4);
+    data.copy(bytes,8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4,-4)),bytes.length-4);
+    return bytes;
+  };
+  const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',Buffer.from('00000001000000010802000000','hex')),
+    chunk('IDAT',deflateSync(Buffer.from([0,1,2,3]))),chunk('IEND',Buffer.alloc(0))]);
+  await writeFile(join(f.directory,'sample.png'),png);
+  const request={...target,image_paths:['sample.png'],run_in_background:false};
+  f.hooks.decide=()=> 'denied';
+  await assert.rejects(f.dispatch(request));
+  assert.equal(peer.prompts,0);
+  f.hooks.decide=()=> 'allowed-once';
+  const result=await f.dispatch(request);
+  assert.equal(result.response,'Picture inspected');
+  assert.equal(result.threadId,undefined);
+  assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(result.runId)),/iVBORw0KGgo/);
+});
+
+test('signed-in model uses only the approved shared context over HTTP MCP',async t=>{
+  const f = await fixture(t,'skill');
+  peer.editable = true;
+  f.local.hostCapabilities = {enabled:true,skills:true,allowedTools:[],allowWhitelistInReadOnly:false,
+    mnemonReadOnly:false,readOnlyHelpers:true};
+  f.update();
+  f.settingsChanged();
+  f.hooks.decide=()=> 'denied';
+  await assert.rejects(f.dispatch({...target,sharedContext:true}));
+  assert.equal(peer.prompts,0);
+  f.hooks.decide=()=> 'allowed-once';
+  const result=await f.dispatch({...target,sharedContext:true,run_in_background:false});
+  assert.equal(result.response,'Approved context verified');
+  assert.ok(f.router.localAgents.tracker.get(result.runId)?.evidence?.openCodeGrant?.contextTools?.includes('workspace_list'));
+});
+
+test('signed-in bindings survive host restart, but not disable or tampering', async t => {
+  const f = await fixture(t);
+  peer.resumable=true;
+  const first=await f.delegate(target);
+  const dir=join(f.directory,'state');
+  const stored=join(dir,'opencode-threads.json');
+  assert.doesNotMatch(readFileSync(stored,'utf8'),/SOURCE_WITNESS|Inspect src|private-history/);
+  assert.equal(statSync(stored).mode & 0o777,0o600);
+  let enabled=true;
+  const reopen=()=>createNativeLogin(()=>enabled ? process.execPath : undefined,()=>false,dir);
+  const restored=reopen();
+  assert.equal(restored.canResume(first.runId,1),true);
+  assert.equal(restored.canResume(first.runId,2),false);
+  await chmod(stored,0o644);
+  assert.equal(reopen().canResume(first.runId,1),false);
+  await chmod(stored,0o600);
+  enabled=false;
+  restored.checkSettings();
+  enabled=true;
+  assert.equal(reopen().canResume(first.runId,1),false);
+});
+
 test('one named native skill uses native approval on each export, including a loaded thread', async t => {
   const f = await fixture(t, 'skill');
   peer.resumable = true;
@@ -884,6 +1029,53 @@ test('one named native skill uses native approval on each export, including a lo
   peer.failure = 'skill-echo';
   await assert.rejects(f.dispatch(resume), /opencode_protocol/);
   assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(first.runId)), /SKILL-WITNESS/);
+});
+
+for (const mode of ['worktree','workspace-write'] as const) test('signed-in isolated edits and shell checks under ' + mode, {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1',
+}, async t => {
+  const f = await fixture(t,'edit');
+  peer.editable = true;
+  peer.resumable = true;
+  f.local.writePolicy = mode;
+  f.update();
+  if (mode === 'worktree') {
+    await writeFile(join(f.project, 'src/uncommitted.ts'), 'local only');
+    await mkdir(join(f.project, 'deps'));
+    await writeFile(join(f.project, 'deps/value'), 'shared');
+    await writeFile(join(f.project, '.gitignore'), 'deps/\n');
+    f.local.worktreeSyncUncommitted = true;
+    f.local.worktreeSharedDirs = ['deps'];
+    f.local.worktreeSetupCommand = 'test -f src/uncommitted.ts && grep shared deps/value && ! (echo changed > deps/value) && echo ready > setup.txt';
+    f.update();
+  }
+  const task = {...target, category:'deep'};
+  const { runId } = await f.delegate(task);
+  const run = f.router.localAgents.tracker.get(runId)!;
+  assert.equal(run.evidence?.openCodeGrant?.nativeLogin,true);
+  const root = run.worktree?.path ?? f.project;
+  assert.equal(readFileSync(join(root,'src/sample.ts'),'utf8'),'revised');
+  assert.equal(readFileSync(join(root,'src/new.ts'),'utf8'),'added');
+  if (mode === 'worktree') {
+    assert.equal(run.worktree?.openCodeNative,true);
+    assert.ok(run.worktree?.baselineCommit);
+    assert.equal(readFileSync(join(root,'setup.txt'),'utf8'),'ready\n');
+    assert.equal(readFileSync(join(f.project,'deps/value'),'utf8'),'shared');
+    assert.equal(existsSync(join(root,'deps')),false);
+    assert.equal(readFileSync(join(f.project,'src/sample.ts'),'utf8'),marker+'\n');
+    assert.ok(run.threadId);
+    await f.delegate({resume_run_id:runId});
+    assert.equal(peer.loads,1);
+  }
+  else {
+    assert.ok(run.threadId);
+    await f.delegate({resume_run_id:runId});
+    assert.equal(peer.loads,1);
+    await writeFile(join(f.project,'src/new.ts'),'user edit');
+    await assert.rejects(f.delegate({resume_run_id:runId}), /previous output changed/);
+    assert.equal(readFileSync(join(f.project,'src/new.ts'),'utf8'),'user edit');
+  }
+  assert.equal(peer.prompts,2);
 });
 
 test('native edit approval sends only approved bytes, host replaces one private file and supports review and discard', async t => {
@@ -1022,10 +1214,7 @@ test('mixed catalog refuses native-primary fallback when native discovery fails,
 test('concurrent cold-start status and providerReader coordinate without returning empty or stale catalogs', async t => {
   const f = await fixture(t);
   let enabled = true;
-  const login = createNativeLogin(() => enabled ? process.execPath : undefined, () => false, async () => {
-    if (peer.failure === 'index') throw new Error('private-index-error');
-    return new Set();
-  });
+  const login = createNativeLogin(() => enabled ? process.execPath : undefined, () => false);
   t.after(() => login.dispose());
 
   // Direction 1: status starts first (rev 1), providerReader starts second (rev 2), status read finishes first.
@@ -1098,25 +1287,8 @@ test('concurrent cold-start status and providerReader coordinate without returni
   assert.deepEqual((await s3).models, ['fast/newest']);
   assert.deepEqual((await login.status(false)).models, ['fast/newest']);
 
-  // Direction 4: providerReader legacy index failure keeps catalog view working, but status refuses instead of returning empty.
   login.invalidateCatalog();
   peer.duringRead = undefined;
-  peer.failure = 'index';
-  const indexGate = Promise.withResolvers<void>();
-  const indexStarted = Promise.withResolvers<void>();
-  const indexReader = login.providerReader((async (_signal, _observe, onModels) => {
-    indexStarted.resolve();
-    await indexGate.promise;
-    onModels?.(new Map([[model, 'studio-auth']]));
-    return { partial: false, textEnabled: false, sources: [] };
-  }) as any);
-  const r4 = indexReader(new AbortController().signal);
-  await indexStarted.promise;
-  const s4 = login.status(false);
-  indexGate.resolve();
-  assert.equal((await r4).partial, false);
-  await assert.rejects(s4, { code: 'opencode_binding_index' });
-
   // Direction 5: caller-aborted providerReader does not leave status empty; status recovers with its own live read.
   peer.failure = '';
   peer.models = new Map([[model, 'studio-auth']]);
@@ -1234,4 +1406,39 @@ test('workbench preview with multiple active root sessions requires on-demand ow
   assert.equal(nonNative.body.ok, true);
   assert.equal(nonNative.body.selection.model, zenFree);
   assert.equal(peer.starts, 0);
+});
+
+test('signed-in handoff retains worktree isolation across Codex and rejects a missing owner origin', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1',
+}, async t => {
+  const f = await fixture(t, 'edit');
+  peer.editable = true;
+  peer.resumable = true;
+  f.local.agents.codex = { enabled: true, command: process.execPath };
+  f.update();
+  const tools = f.router.localAgents;
+  const codex = tools.adapterRegistry.get('codex');
+  t.mock.method(codex,'probe', async () => ({id:'codex',label:'Codex',available:true,enabled:true,command:process.execPath,
+    probedAt:Date.now(),models:[{id:'test',label:'test',efforts:[]}]}));
+  t.mock.method(codex,'executeTurn',async req => {
+    assert.equal(req.allowWrite,true);
+    assert.equal(readFileSync(join(req.cwd,'src/new.ts'),'utf8'),'added');
+    await writeFile(join(req.cwd,'src/codex.ts'),'from Codex');
+    return {response:'success',durationMs:1,threadId:'test-codex'};
+  });
+  const first = await f.delegate({...target, category:'deep'});
+  const wt = tools.tracker.get(first.runId)!.worktree!;
+  const next=await tools.handoffRunFromUi(first.runId,{targetAgent:'codex',shareWorktree:true});
+  assert.ok(next.ok,JSON.stringify(next));
+  await t.waitFor(()=>assert.equal(tools.tracker.get(next.runId)?.phase,'completed'));
+  assert.equal(readFileSync(join(wt.path,'src/codex.ts'),'utf8'),'from Codex');
+  const options={targetAgent:'opencode',model,shareWorktree:true,prompt:'Inspect src/sample.ts'};
+  assert.equal((await tools.handoffRunFromUi(next.runId,options)).ok,false);
+  const request=new Request(origin+'/api/octopus/runs/handoff',{method:'POST',headers:{
+    origin,host:'127.0.0.1:3080','content-type':'application/json'}});
+  const last=await tools.handoffRunFromUi(next.runId,options,request);
+  assert.ok(last.ok,JSON.stringify(last));
+  await t.waitFor(()=>assert.equal(tools.tracker.get(last.runId)?.phase,'completed'));
+  assert.equal(tools.tracker.get(last.runId)?.worktree?.path,wt.path);
+  assert.equal(existsSync(join(f.project,'src/codex.ts')),false);
 });

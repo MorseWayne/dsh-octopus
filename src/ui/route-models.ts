@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { availableModelEfforts, hasAutomaticOpenCodeModel, isBuiltinLocalAgentId, participatesInRoute,
-  openCodeAnonymous, openCodeWorktreeSetupBlocked, type LocalAgentModelEntry,
+  openCodeAnonymous, type LocalAgentModelEntry,
   type LocalAgentsConfig, type LocalAgentStatus, type LocalAgentWritePolicy } from '../core/local-agents.ts';
 import { nativeLoginModel } from '../core/opencode-login.ts';
 import { isOpenCodeCode, liveZenGrant, openCodeMessage, openCodeReady } from '../core/opencode.ts';
@@ -27,7 +27,8 @@ export function modelOnly(e: RouteEndpoint): RouteEndpoint {
 type OpenCodeModelInfo = Pick<LocalAgentModelEntry, 'id' | 'openCode'>;
 
 function supportsOpenCodeWrite(m: OpenCodeModelInfo) {
-  return openCodeAnonymous(m) && m.openCode?.nativeChat === true;
+  return m.openCode?.origin === 'native' ? m.openCode.workspaceTool === true
+    : openCodeAnonymous(m) && m.openCode?.nativeChat === true;
 }
 
 export function openCodeModelDetail(m: OpenCodeModelInfo, t: Translate, named = false) {
@@ -40,7 +41,7 @@ export function openCodeModelDetail(m: OpenCodeModelInfo, t: Translate, named = 
   return [
     originLabel,
     native ? t('routeNativeCost') : t(price === 'free' ? 'routeFree' : price === 'paid' ? 'routePaid' : 'routeUnknownPrice'),
-    t(!named && !native && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag'),
+    t(!named && supportsOpenCodeWrite(m) ? 'ocWriteCapable' : 'localAgentsReadOnlyTag'),
   ].join(' · ');
 }
 
@@ -49,12 +50,11 @@ export function openCodeWriteHint(config: LocalAgentsConfig, boundary: LocalAgen
   status?: LocalAgentStatus, model?: LocalAgentModelEntry, named = false) {
   if (!config.agents.opencode?.enabled) return t('localAgentsStatusDisabled');
   if (boundary === 'read-only') return t('ocReadOnlyTurn');
-  if (!named && model && nativeLoginModel(model)) return t('ocNativeReadOnly');
-  if (named || (model && !openCodeAnonymous(model))) return t('ocNamedReadOnly');
+  const signed = model && nativeLoginModel(model);
+  if (signed && !supportsOpenCodeWrite(model)) return t('ocNativeReadOnly');
+  if (named || (model && !signed && !openCodeAnonymous(model))) return t('ocNamedReadOnly');
   const direct = boundary === 'workspace-write';
   if (config.writePolicy !== boundary) return t(direct ? 'ocDirectPolicy' : 'ocTreePolicy');
-  if (!direct && openCodeWorktreeSetupBlocked(config))
-    return t('ocTreeSetup');
   if (!status) return t('localAgentsUnconfirmed');
   const issue = openCodeIssue(status, t);
   if (issue) return issue;

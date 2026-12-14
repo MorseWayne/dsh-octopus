@@ -248,6 +248,12 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
   }
 }
 
+// The registered DSH adapter never takes a legacy account service or an
+// anonymous execution route. Inventory and submission both require login.
+export function signedInOpenCodeAdapter(stateDir: string, login: NativeLogin) {
+  return createOpenCodeAdapter(stateDir, sandboxSession, undefined, undefined, login);
+}
+
 export function createOpenCodeAdapter(stateDir: string, session = sandboxSession, identities?: OpenCodeIdentityService,
   routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>, login?: NativeLogin): AgentAdapter {
   const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode,
@@ -286,17 +292,35 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
   }
   async function executeLogin(run: LocalAgentExecutionRequest, caller: AbortSignal) {
     const turn = loginTurn(run);
+    const native = run.openCodeNative;
+    const direct = !!run.openCodeDirect;
+    const write = !!native || direct;
+    const context = run.capabilityBridge?.openCode;
+    if (run.requiresMcpBridge || run.capabilityBridge) {
+      if (!run.requiresMcpBridge || !context?.context || !context.openLogin || write || run.openCodeProposal)
+        throw new OpenCodeFailure('opencode_denied');
+    }
+    if (write && (!run.allowWrite || !!run.inWorktree !== !!native || run.requiresStrictReadOnly ||
+        run.turnSkill || run.openCodeProposal || (native && (!native.openCodeNative || native.status !== 'active' ||
+        native.path !== run.cwd || native.openCodeEdit)) || (direct && native) ||
+        (turn?.previous && direct !== !!turn.previous.directFiles)))
+      throw new OpenCodeFailure('opencode_denied');
     if (!login || !turn || run.agent !== 'opencode' || !run.runId || !run.ownerSessionId || !run.checkOpenCodeTurn ||
-        run.allowWrite !== false || run.inWorktree || run.accountId !== undefined ||
-        run.cliEffort !== undefined || run.fastMode !== undefined || run.openCodeNative || run.openCodeDirect ||
-        run.openCodeFork || run.openCodeImage || run.images?.length || run.requiresImage ||
-        run.additionalReadRoots?.length || run.requiresMcpBridge || run.capabilityBridge || !!run.turnSkill !== !!turn.skill ||
+        write !== turn.write || (!write && (run.allowWrite !== false || run.inWorktree)) || run.accountId !== undefined ||
+        run.fastMode !== undefined || !!run.openCodeImage !== turn.image || !!run.requiresImage !== turn.image ||
+        run.openCodeFork || run.images?.length ||
+        run.additionalReadRoots?.length || !!run.turnSkill !== !!turn.skill ||
         turn.proposal !== run.openCodeProposal?.path || (run.openCodeProposal &&
           (!turn.proposal || !run.requiresStrictReadOnly || turn.previous || run.turnSkill || run.turnIndex !== 1)) ||
         !!run.requireOriginalThread !== !!turn.previous || run.fallbackHistoryContext || run.fallbackHistoryPrompt ||
         (run.approvalPolicy && run.approvalPolicy !== 'auto')) throw new OpenCodeFailure('opencode_denied');
     const start = Date.now();
     const { path, dev, ino } = turn.workspace;
+    if (context?.context) {
+      if (context.workspaceIdentity?.path !== path || context.workspaceIdentity.dev !== dev || context.workspaceIdentity.ino !== ino)
+        throw new OpenCodeFailure('opencode_workspace');
+      context.context.bind(turn.model, undefined, run.ownerSessionId, path, run.checkOpenCodeTurn);
+    }
     const checkWorkspace = (completed = false) => {
       if (!run.openCodeProposal) run.checkOpenCodeTurn!();
       // Probe freshness gates submission. It is not a deadline for a billed turn.
@@ -305,8 +329,9 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         if (!latest || latest.command !== run.command || age < 0 || age >= LOCAL_AGENT_STATUS_TTL_MS ||
             latest.models.some(row => row.id === run.cliModel)) throw new OpenCodeFailure('opencode_model');
       }
-      const current = statSync(run.cwd, { bigint: true });
-      if (current.dev !== dev || current.ino !== ino || realpathSync.native(run.cwd) !== path)
+      const root = native?.repoRoot ?? run.cwd;
+      const current = statSync(root, { bigint: true });
+      if (current.dev !== dev || current.ino !== ino || realpathSync.native(root) !== path)
         throw new OpenCodeFailure('opencode_workspace');
     };
     checkWorkspace();
@@ -318,10 +343,26 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       const selection = login.select(run);
       try {
         const signal = AbortSignal.any([caller, selection.signal]);
-        const result = await loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
-          ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
+        const invoke = (checkout?: string) => loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
+          ...(run.openCodeImage && {image:run.openCodeImage}), ...(run.cliEffort && {effort:run.cliEffort}),
+          ...(checkout && { checkout, direct }), ...(context && {context}), ...(turn.setup && { setup: turn.setup }), ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
           ...(run.turnSkill && { turnSkill: run.turnSkill }), ...(turn.requireLoad && { requireLoad: true }),
           prompt: run.prompt, ...(run.onEvent && { onEvent: run.onEvent }) });
+        const verify = () => { selection.check(); checkWorkspace(true); };
+        if (write) {
+          await mkdir(stateDir, { recursive: true, mode: 0o700 });
+          await assertTrustedDirectory(stateDir, process.getuid!(), (await lstat('/')).uid);
+        }
+        if (direct) {
+          const { result, changed, outputs } = await withDirectWorkspace(path, stateDir, stateDir, signal, verify, invoke,
+            changedFiles => run.onEvent?.({ kind: 'phase', summary: 'OpenCode direct publication complete', changedFiles }),
+            turn.previous?.directFiles);
+          if (result.bound) selection.directPublished?.(outputs);
+          return { response: result.answer, changedFiles: changed, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
+            ...(result.bound && {threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
+              ...(result.resumedVia && {resumedVia:result.resumedVia})}) };
+        }
+        const result = native ? await withNativeWorkspace(native, stateDir, signal, verify, invoke) : await invoke();
         signal.throwIfAborted();
         return { response: result.answer, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
           ...(result.bound && { threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
@@ -335,7 +376,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
     } finally { await workspace.close(); }
   }
   return { manifest, requiresExecutable: true, requiresParent: true,
-    ...(login && { nativeLogin: { project: login.project, load: login.load } }),
+    ...(login && { nativeLogin: { project: login.project, load: login.load, forget: login.forget } }),
     async hasRoutingAccount(id, model) {
       if (!identities?.ownsAccount) return false;
       if (model && !isOpenCodeModelId(model)) return identities.localModel?.(id, model) ?? false;
@@ -356,9 +397,11 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         const { version, declared } = inventory;
         probeSignal.throwIfAborted();
         if (version !== OPEN_CODE_VERSION) throw new OpenCodeFailure('opencode_handshake');
-        const rows = identities && routingAccounts ? await routingAccounts(command) : [];
+        // A native login registration uses ACP only to verify the CLI and capabilities.
+        // Dispatch rows are populated separately from the authenticated service.
+        const rows = !login && identities && routingAccounts ? await routingAccounts(command) : [];
         probeSignal.throwIfAborted();
-        const { models, accounts } = openCodeInventory(inventory, rows, verifiedImageModel);
+        const { models, accounts } = login ? { models: [], accounts: [] } : openCodeInventory(inventory, rows, verifiedImageModel);
         const probeStatus: LocalAgentStatus = { ...base, command, version, declared, models, available: true,
           ...(accounts.length && { accounts }) };
         if (!openCodeReady(probeStatus)) {
@@ -400,6 +443,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         if (watcher) check();
         signal.throwIfAborted();
         if (loginTurn(run)) return await executeLogin(run, signal);
+        if (login) throw new OpenCodeFailure('opencode_denied');
         const result = await execute(stateDir, run, signal, session, select(run), identities);
         signal.throwIfAborted();
         return result;

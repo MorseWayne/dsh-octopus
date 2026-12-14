@@ -38,7 +38,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function parseVariants(raw: unknown): readonly string[] {
+export function parseVariants(raw: unknown): readonly string[] {
   if (!Array.isArray(raw) || raw.length > maxVariants) return [];
   const seen = new Set<string>();
   const valid = new Set<string>();

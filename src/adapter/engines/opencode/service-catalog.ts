@@ -1,4 +1,5 @@
-import { loginModel } from '../../../core/opencode-login.ts';
+import { parseVariants } from './catalog.ts';
+import { loginModel, type LoginCapabilities } from '../../../core/opencode-login.ts';
 import { catalogId, catalogModel, connectionLimit, modelLimit, providerLimit, type ProviderSnapshot } from '../../../core/opencode-providers.ts';
 
 type Row = Record<string, unknown>;
@@ -62,6 +63,8 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
       partial = true;
       continue;
     }
+    // Public Zen models are retired. Paid Zen choices come from the verified legacy binding inventory.
+    if (providerID === 'opencode' || source.integration === 'opencode') continue;
     // The catalog id (not the private upstream modelID) is scoped to its provider.
     const ref = providerID + '/' + id;
     requireShape(!refs.has(ref));
@@ -73,13 +76,15 @@ export function projectProviders(integrations: Row[], providers: Row[], models: 
   }
   const connected = (s: Source) => Number(s.oauth + s.keys + s.env > 0);
   // integration.list also advertises hundreds of unrelated sign-in options.
-  return { partial, sources: [...sources.values()].filter(s => connected(s) || s.providers.length)
+  return { partial, sources: [...sources.values()].filter(s => connected(s) || s.providers.some(id => id !== 'opencode'))
     .sort((a, b) => connected(b) - connected(a) || a.integration.localeCompare(b.integration)) };
 }
 
 // Called after projectProviders has checked the response bounds and uniqueness.
 // An env connection, an unmapped custom provider or an ambiguous login method
 // cannot establish which integration the isolated CLI will use.
+export type LoginCatalog = Map<string,string> & { capabilities?: Map<string,LoginCapabilities> };
+
 export function loginCatalog(integrations: Row[], providers: Row[], models: Row[]) {
   const saved = new Set(integrations.filter(({ connections }) => Array.isArray(connections) &&
     connections.length && connections.every(c => record(c) && c.type === 'credential' &&
@@ -93,15 +98,19 @@ export function loginCatalog(integrations: Row[], providers: Row[], models: Row[
     if (!catalogId(integrationID) || !saved.has(integrationID) || (enabled !== undefined && enabled !== true)) continue;
     mapped.set(id, integrationID);
   }
-  const result = new Map<string, string>();
-  for (const { id, providerID, modelID, enabled, type, status, capabilities } of models) {
+  const result: LoginCatalog = new Map();
+  for (const { id, providerID, modelID, enabled, type, status, capabilities, variants } of models) {
     const integration = catalogId(providerID) && mapped.get(providerID);
     if (!integration || !catalogModel(id) || typeof modelID !== 'string' || !modelID ||
         enabled !== true || type !== 'chat' || status !== 'active' || !record(capabilities) ||
         capabilities.tools !== true || !Array.isArray(capabilities.input) || !capabilities.input.includes('text') ||
         !Array.isArray(capabilities.output) || !capabilities.output.includes('text')) continue;
     const ref = providerID + '/' + id;
-    if (loginModel(ref)) result.set(ref, integration);
+    if (!loginModel(ref) || integration === 'opencode') continue;
+    result.set(ref, integration);
+    const image = capabilities.input.includes('image');
+    const efforts = [...parseVariants(variants)];
+    if (image || efforts.length) (result.capabilities ??= new Map()).set(ref, {model:ref,image,efforts});
   }
   return result;
 }

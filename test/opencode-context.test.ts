@@ -304,7 +304,7 @@ test('registered sharedContext drives workspace, skills and memory on demand, on
   assert.deepEqual(native, ['skill', 'mnemon_document_search', 'mnemon_recall']);
   assert.deepEqual(f.mnemon.calls, ['mnemon_document_search/index', 'mnemon_recall/index']);
   assert.equal(requests.length, 1);
-  for (const token of [model, 'keyless OpenCode Zen', 'history', '无法撤回', ...all]) assert.ok(requests[0]!.toLowerCase().includes(token.toLowerCase()));
+  for (const token of [model, 'via OpenCode', 'history', '无法撤回', ...all]) assert.ok(requests[0]!.toLowerCase().includes(token.toLowerCase()));
   hooks.query = async () => {};
   const replay = await dispatch({}, undefined, 'original');
   assert.equal(replay.runId, first.runId);

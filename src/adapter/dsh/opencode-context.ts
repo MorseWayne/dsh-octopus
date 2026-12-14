@@ -269,10 +269,10 @@ function capture(ctx: Context, coverage: HostToolCoverage | undefined, exec: Too
       ...(mnemon.has('mnemon_document_search') ? [['Mnemon project documents', 'Mnemon 项目文档']] : []),
       ...(mnemon.has('mnemon_recall') ? [['long-term project memories', '项目长期记忆']] : []),
     ];
-    const reason = `Allow this turn only to send ${sources.map(s => s[0]).join(', ')} to ${model} via keyless OpenCode Zen? Enabled queries (${names}) may send excerpts and text bodies on demand, up to 24 calls and 64 KiB in 10 minutes. History may retain and reuse them. Sent data cannot be recalled.`;
+    const reason = `Allow this turn only to send ${sources.map(s => s[0]).join(', ')} to ${model} via OpenCode? Enabled queries (${names}) may send excerpts and text bodies on demand, up to 24 calls and 64 KiB in 10 minutes. History may retain and reuse them. Sent data cannot be recalled.`;
     try {
       const outcome = await approval.request({ agent, toolName: delegate.name, callId: exec.callId, reason, signal,
-        displayReason: { en: reason, 'zh-CN': `仅本轮允许通过免密 OpenCode Zen 向 ${model} 按需发送${sources.map(s => s[1]).join('、')}的只读片段或正文吗？已开放 ${names}。10 分钟内最多 24 次、合计 64 KiB。历史可能保留并在续聊时使用，发出后无法撤回。` } });
+        displayReason: { en: reason, 'zh-CN': `仅本轮允许通过 OpenCode 向 ${model} 按需发送${sources.map(s => s[1]).join('、')}的只读片段或正文吗？已开放 ${names}。10 分钟内最多 24 次、合计 64 KiB。历史可能保留并在续聊时使用，发出后无法撤回。` } });
       if (outcome !== 'allowed-once') throw refused();
       check();
     } catch { dispose(); throw refused(); }

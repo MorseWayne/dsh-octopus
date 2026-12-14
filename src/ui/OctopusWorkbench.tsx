@@ -257,6 +257,7 @@ export function TaskForm({
   const modelValue = model ? JSON.stringify({ channel: 'local', agent, model }) : '';
   const ocModel = agent === 'opencode' ? ocStatus?.models.find(m => m.id === model && openCodeAccess(ocStatus, m)) : undefined;
   const isNativeModel = !!ocModel && nativeLoginModel(ocModel);
+  const nativeReadOnly = isNativeModel && !ocModel?.openCode?.workspaceTool;
   const modelIssue = agent === 'opencode' && (openCodeIssue(ocStatus, t) || (model && !ocModel && t('routeStaleModel')));
   const unavailable = !!pin && (!selected || agent !== pin.agent || !accountsReady);
   const accountLabel = t(agent === 'opencode' ? 'routeLegacyBinding' : 'octopusAccount');
@@ -311,12 +312,12 @@ export function TaskForm({
       if (unavailable || args.agent !== pin.agent || isNativeModel) { setError(chooseAgain); return; }
       args.accountId = pin.id;
     }
-    if (isNativeModel) delete args.effort;
+    if (isNativeModel && !ocModel?.efforts.length) delete args.effort;
     const depth = value('depth');
     if (depth === 'complex' || depth === 'routine') args.depth = depth;
     // Only an explicit selection overrides the saved policy. A disabled selector
     // has no FormData entry; the controlled value also covers that case.
-    const selectedMode = isNativeModel || fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
+    const selectedMode = nativeReadOnly || fields.has('strict') ? 'read-only' : (fields.get('writeMode') ?? mode);
     if (isLocalAgentWritePolicy(selectedMode)) args.writeMode = selectedMode;
     const approval = value('approvalPolicy');
     if (args.agent === 'agy' && (approval === 'auto' || approval === 'review' || approval === 'file-only')) args.approvalPolicy = approval;
@@ -341,8 +342,7 @@ export function TaskForm({
         // owner. A source run cannot supply a native thread or workspace.
         const targetCategory = args.category ?? selectedCategory;
         const targetRule = scenarioRule(config.scenarioRoutes, targetCategory);
-        const targetBoundary = args.writeMode ?? localTurnWriteBoundary(policy.writePolicy, targetCategory);
-        const signedIn = targetBoundary === 'read-only' && !args.accountId && !args.requiresImage &&
+        const signedIn = !args.accountId && !args.requiresImage &&
           mayUseNativeLogin(args.agent, args.model, targetRule, automaticOpenCode);
         const autoOpenCode = !agent && !preferred && automaticOpenCode;
         const direct = boundary === 'workspace-write' && openCodeWriteAllowed(policy, boundary) && (showOpenCode || autoOpenCode);
@@ -412,7 +412,7 @@ export function TaskForm({
                 const chosen = endpoint.agent === 'opencode' ? ocStatus?.models.find(m => m.id === endpoint.model) : undefined;
                 if (chosen && nativeLoginModel(chosen)) {
                   if (pin?.agent === 'opencode') setPin(undefined);
-                  setMode('read-only');
+                  if (!chosen.openCode?.workspaceTool) setMode('read-only');
                 }
               } else setModel('');
               clearFeedback();
@@ -448,14 +448,14 @@ export function TaskForm({
       </label>}
       <label>
         {t('localAgentsFactMode')}
-        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict || isNativeModel}
+        <OctopusSelect name="writeMode" aria-label={t('localAgentsFactMode')} disabled={busy || strict || nativeReadOnly}
           searchable={false} value={mode}
           onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
           options={[
             { value: '', label: strict ? t('octopusStrict') : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
             ...(['worktree', 'read-only', 'workspace-write'] as const).map(w => ({
               value:w, label:executionLabel(w,t), detail:modeHint(w),
-              disabled: (w === 'workspace-write' && policy.writePolicy !== w) || (isNativeModel && w !== 'read-only'),
+              disabled: (w === 'workspace-write' && policy.writePolicy !== w) || (isNativeModel && w !== 'read-only' && (nativeReadOnly || w !== policy.writePolicy)),
             })),
           ]}/>
         {showOpenCode && !modelIssue && <small>
@@ -575,7 +575,7 @@ export function TaskForm({
             {pins}
             <label>
               {t('octopusEffort')}
-              {isNativeModel
+              {isNativeModel && !ocModel?.efforts.length
                 ? <input key={`effort-native:${resetEpoch}`} disabled value="" placeholder={t('routeDefaultEffort')} />
                 : <input key={`effort-default:${resetEpoch}`} name="effort" placeholder={t('octopusAuto')} />}
             </label>

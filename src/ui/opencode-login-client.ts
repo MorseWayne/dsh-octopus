@@ -6,14 +6,14 @@ import {
   loginProvider,
   type NativeLoginStatus,
 } from '../core/opencode-login.ts';
-import { canProjectLogin, nativeCatalogDiagnostic, OpenCodeFailure } from '../core/opencode.ts';
+import { canProjectLogin, isOpenCodeEffortId, nativeCatalogDiagnostic, OpenCodeFailure } from '../core/opencode.ts';
 import { OPENCODE_PROVIDERS_PATH, modelLimit, providerLimit } from '../core/opencode-providers.ts';
 import { AccountRequestError } from './account-client.ts';
 
 const NATIVE_LOGIN_TIMEOUT_MS = 20_000;
 export type NativeLoginAction = { action: 'status' | 'refresh' };
 
-export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory' | 'opencode_binding_index';
+export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory';
 
 export interface NativeLoginState {
   status?: NativeLoginStatus;
@@ -82,7 +82,16 @@ export function publicNativeLoginStatus(value: unknown): NativeLoginStatus {
     models.push(ref);
   }
   if (!raw.enabled && (providers.length || models.length)) failInvalidStatus();
-  return { enabled: raw.enabled, providers, models };
+  const details = new Set<string>();
+  if (raw.capabilities !== undefined && (!Array.isArray(raw.capabilities) || raw.capabilities.length > models.length)) failInvalidStatus();
+  const capabilities = raw.capabilities?.map(row => {
+    if (!row || !modelSet.has(row.model) || details.has(row.model) || typeof row.image !== 'boolean' ||
+        !Array.isArray(row.efforts) || row.efforts.length > 64 || !row.efforts.every(isOpenCodeEffortId) ||
+        new Set(row.efforts).size !== row.efforts.length) failInvalidStatus();
+    details.add(row.model);
+    return {model:row.model,image:row.image,efforts:row.efforts.slice()};
+  });
+  return { enabled: raw.enabled, providers, models, ...(capabilities?.length && {capabilities}) };
 }
 
 // Never display the response text.
@@ -90,7 +99,7 @@ export async function nativeResponse(response: Response, json: boolean, deadline
   if (!response.ok || !json) {
     if (json && response.status === 409) {
       const body = await response.json().catch(() => undefined);
-      if (body?.error === 'opencode_state_directory' || body?.error === 'opencode_binding_index')
+      if (body?.error === 'opencode_state_directory')
         throw new OpenCodeFailure(body.error);
     }
     throw new AccountRequestError(response.status || 502);
@@ -239,7 +248,7 @@ export function mergeOpenCodeLoginStatus(
   if (!isTrustedOpenCodeStatus(openCode, options)) return agents;
   const providers = new Set(nativeLogin.providers.filter(loginProvider));
   const models = nativeLogin.models.filter(ref => loginModel(ref) && providers.has(ref.split('/', 1)[0]!));
-  const merged = withLoginModels(openCode!, models);
+  const merged = withLoginModels(openCode!, models, undefined, nativeLogin.capabilities);
   return merged === openCode ? agents : agents.map(agent => agent === openCode ? merged : agent);
 }
 

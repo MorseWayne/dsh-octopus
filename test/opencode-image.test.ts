@@ -241,7 +241,7 @@ test('native delegate and one-shot approval deliver fresh RGB pixels via ACP wit
   assert.equal((await f.dispatch()).response, second);
   assert.equal(f.prompts.length, 2);
   assert.equal(f.requests.length, 2);
-  for (const reason of f.requests) assert.ok(reason.includes(model) && reason.includes('2.5.1') && reason.includes('anonymous'));
+  for (const reason of f.requests) assert.ok(reason.includes(model) && reason.includes('2.5.1') && reason.includes('charges may apply'));
   const run = f.tools.tracker.get(first.runId, true)!;
   assert.deepEqual(run.evidence?.openCodeGrant, { skillSent: false, imageSent: true });
   assert.equal(run.canResume, false);

@@ -49,25 +49,18 @@ export interface SandboxSession extends OpenCodeTurn {
 }
 
 type SessionResult = Awaited<ReturnType<typeof exchange>>;
-type CatalogMode = 'keyless' | 'zen';
+type CatalogMode = 'zen';
 
 export async function sandboxSession(input: SandboxSession, createNativeRelay = nativeProviderRelay): Promise<SessionResult & OpenCodeCatalogs> {
-  if (!input.catalogProbe) return launch(input, 'acp', createNativeRelay);
-  const { command, signal } = input;
-  const result = await launch({ command, signal }, 'acp');
-  // Each pass has a new network namespace, empty home, DB and workspace.
-  // No account service, provider socket, prompt, tool bridge or prior state.
-  // Even if both price probes fail, emit unknown prices rather than legacy rows.
-  const catalogs: OpenCodeCatalogs = { keylessCatalog: new Map() };
-  for (const mode of ['keyless', 'zen'] as const) {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-    try {
-      const models = await launch({ command, signal: deadline }, mode);
-      if (mode === 'zen') catalogs.zenCatalog = models;
-      else catalogs.keylessCatalog = models;
-    } catch { signal.throwIfAborted(); } // One failed source cannot authorize the other.
+  if (!input.catalogProbe) {
+    // No anonymous submissions, including resumes and historical special entry points.
+    if (input.prompt !== undefined && !input.identity) throw new OpenCodeFailure('opencode_denied');
+    return launch(input, 'acp', createNativeRelay);
   }
-  return { ...result, ...catalogs };
+  const { command, signal } = input;
+  const handshake = await launch({ command, signal }, 'acp');
+  // ACP may list public models even with an empty HOME. Use only the handshake.
+  return { ...handshake, models: [] };
 }
 
 function launch(input: SandboxSession, mode: CatalogMode): ReturnType<typeof readModelMetadata>;

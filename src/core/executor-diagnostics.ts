@@ -514,7 +514,7 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     return make('ready', 'ready-multi-account', 'agy-manage-accounts');
   }
 
-  // 7. OpenCode diagnostics (passwordless built-in, strict read-only sandbox)
+  // 7. OpenCode diagnostics after owner-only model discovery
   if (isOpenCode && status) {
     if (!openCodeReady(status)) {
       if (status.code === 'opencode_model') return make('empty-catalog', 'empty-catalog', 'refresh-detection');

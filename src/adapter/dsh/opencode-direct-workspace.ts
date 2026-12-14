@@ -163,7 +163,9 @@ async function checkExtendedPermissions(paths: Iterable<string>, signal: AbortSi
   }
 }
 
-async function candidates(repo: string, signal: AbortSignal) {
+const outputHash = (file: NativeFile) => createHash('sha256').update(String(file.mode) + '\0').update(file.bytes).digest('hex');
+
+async function candidates(repo: string, signal: AbortSignal, previous: readonly [string,string][]) {
   const [head, index] = await Promise.all([
     runNativeGit(repo, ['ls-tree', '-r', '-z', 'HEAD']),
     runNativeGit(repo, ['ls-files', '--stage', '-z']),
@@ -201,6 +203,23 @@ async function candidates(repo: string, signal: AbortSignal) {
     scopes.set(path, pathGeneration(repo, path));
     selected.set(path, file);
   }
+  // Re-open only this run's own unchanged outputs. All other uncommitted
+  // paths remain outside the copy, including staged files and ignored files.
+  if (previous.length) {
+    const names = previous.map(([path]) => path);
+    if (!names.every(safePath) || (await ignored(repo, names)).size) refuse('previous output outside scope');
+    const head = new Map(scoped.map(row => [row.path, row.mode + ' ' + row.sha]));
+    for (const [path, expected] of previous) {
+      const file = workingFile(repo, path);
+      if (!file || indexed.get(path) !== head.get(path) || !safeText(file.bytes) || outputHash(file) !== expected ||
+          (!tracked.has(path) && !safeNew(path))) refuse('previous output changed: ' + path);
+      if (!selected.has(path)) {
+        if ((size += file.bytes.length) > maxBytes || selected.size >= maxEntries) refuse('snapshot size limit exceeded');
+        scopes.set(path, pathGeneration(repo, path));
+        selected.set(path, file);
+      }
+    }
+  }
   if (!selected.size) refuse('no eligible clean tracked text files');
   return { selected, scopes, tracked };
 }
@@ -236,7 +255,8 @@ async function changes(repo: string, stage: string, baseline: Awaited<ReturnType
 }
 
 export async function withDirectWorkspace<T>(repo: string, staging: string, storage: string, signal: AbortSignal,
-  authorize: () => void, execute: (path: string) => Promise<T>, onPublished: (paths: string[]) => void): Promise<{ result: T; changed: string[] }> {
+  authorize: () => void, execute: (path: string) => Promise<T>, onPublished: (paths: string[]) => void,
+  previous: readonly [string,string][] = []): Promise<{ result: T; changed: string[]; outputs: [string,string][] }> {
   signal.throwIfAborted();
   authorize();
   assertNoDirectPublication(repo);
@@ -262,7 +282,7 @@ export async function withDirectWorkspace<T>(repo: string, staging: string, stor
       if (directoryStamp(repo) !== identity || dotGit(repo) !== generation) refuse('repository, configuration or index changed');
     }
     current();
-    const baseline = await candidates(repo, signal);
+    const baseline = await candidates(repo, signal, previous);
     await checkExtendedPermissions([repo, ...[...baseline.selected.keys()].flatMap(path => {
       const full = join(repo, path);
       return [full, dirname(full)];
@@ -313,7 +333,9 @@ export async function withDirectWorkspace<T>(repo: string, staging: string, stor
       if (paths.length) publish(repo, paths, check, checkRecoveryParent);
       const changed = paths.map(entry => entry.path).sort();
       onPublished(changed);
-      return { result, changed };
+      const outputs = new Map(previous);
+      for (const entry of paths) outputs.set(entry.path, outputHash(entry.after));
+      return { result, changed, outputs: [...outputs] };
     } finally { rmSync(stage, { recursive: true, force: true }); }
   } finally { lease.close(); }
 }

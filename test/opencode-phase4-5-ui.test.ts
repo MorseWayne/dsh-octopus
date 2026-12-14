@@ -1560,27 +1560,21 @@ test('native directory errors explain the protection requirement, hide private d
   assert.equal(attempts, 2);
 });
 
-test('provider view distinguishes a failed DSH binding check from a failed OpenCode connection', async t => {
+test('OpenCode provider view shows writing support from the saved CLI handshake', async t => {
   const location = new URL('https://settings.test/');
-  let unavailable = true;
+  const ref = 'studio/chat';
   const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
     AbortSignal, location, document: { baseURI: location.href },
-    fetch: async (url: URL) => {
-      if (url.pathname.endsWith('/providers')) return Response.json({ partial: false, sources: [] });
-      assert.match(url.pathname, /native-login$/);
-      return unavailable
-        ? Response.json({ error: 'opencode_binding_index', message: 'private details' }, { status: 409 })
-        : Response.json({ enabled: true, providers: [], models: [] });
-    },
+    fetch: async (url: URL) => url.pathname.endsWith('/providers')
+      ? Response.json({partial:false,sources:[{integration:'studio',providers:['studio'],oauth:1,keys:0,env:0,
+          models:[{ref,enabled:true,tools:true,text:true,image:false,reasoning:false}]}]})
+      : Response.json({enabled:true,providers:['studio'],models:[ref]}),
   });
   t.after(h.resetHooks);
-  const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false, savedEnabled: true });
-  await t.waitFor(() => assert.match(render(true).html, /DSH 凭据服务/));
-  assert.doesNotMatch(render(true).html, /private|opencode_binding_index|检查 OpenCode 的连接/);
-  assert.match(render(false).html, /DSH credentials service/);
-  unavailable = false;
-  await render(true).controls.find(c => c.text === '刷新供应商')!.props.onClick();
-  await t.waitFor(() => assert.doesNotMatch(render(true).html, /role="alert"|正在读取/));
+  const render = (workspaceTool:boolean) => h.render(h.exports.OpenCodeProviders,{zh:true,disabled:false,savedEnabled:true,
+    statusModels:[{id:ref,efforts:[],openCode:{origin:'native',price:'unknown',anonymous:false,workspaceTool}}]});
+  await t.waitFor(() => assert.match(render(true).html,/可派单 · 支持写入/));
+  assert.match(render(false).html,/可派单 · 只读/);
 });
 
 test('a failed legacy binding check can recover without reading the native service or account details', async t => {
@@ -2109,11 +2103,11 @@ test('scenario page discovers signed-in providers without opening the panel or h
   await t.waitFor(() => assert.match(choices(), /google-ai-plan.*anthropic/));
   assert.deepEqual(calls, ['status']);
   assert.match(render().html, /subscription.*charges/);
-  assert.doesNotMatch(render().html, /No eligible keyless/);
+  assert.doesNotMatch(render().html, /No eligible signed-in/);
   models = [];
   await h.exports.nativeLoginStore().refresh();
   assert.doesNotMatch(choices(), /google-ai-plan|anthropic/);
-  assert.match(render().html, /No eligible keyless/);
+  assert.match(render().html, /No eligible signed-in/);
   assert.deepEqual(calls, ['status', 'refresh']);
 });
 

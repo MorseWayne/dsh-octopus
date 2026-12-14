@@ -3,15 +3,13 @@ import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-mi
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
-import { createOpenCodeAdapter } from '../agents/opencode-adapter.ts';
+import { signedInOpenCodeAdapter } from '../agents/opencode-adapter.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
-import { createOpenCodeIdentities } from '../engines/opencode/identities.ts';
 import { createNativeLogin } from '../engines/opencode/native-login.ts';
-import { OPENCODE_ELF_SHA256 } from '../engines/opencode/pinned-cli.ts';
-import { installOpenCodeAccounts, installOpenCodeProviders } from './opencode-account-route.ts';
+import { installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
 import { AgentAdapterRegistry, type AdapterOptions } from '../agents/registry.ts';
 /**
@@ -79,24 +77,11 @@ export class OctopusRouter {
       canIsolate: async signal => !this.agyEngine.active || !this.agyEngine.getConfig().enabled ||
         this.agyEngine.pool.canIsolateCodexAccounts(signal),
     });
-    const owner = Symbol('OpenCode account settings');
-    const identities = createOpenCodeIdentities<symbol>(ctx, {
-      trustedCliSha256: OPENCODE_ELF_SHA256,
-      isUser: caller => caller === owner && !this.stopped,
-      currentProbe: () => {
-        if (this.stopped) return;
-        const local = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents);
-        const entry = local.agents.opencode;
-        if (!entry?.enabled) return;
-        const status = this.localAgents.discovery.freshProbe(local, 'opencode');
-        if (status?.command && status.command === resolveLocalAgentCommand('opencode', entry.command).command) return status;
-      },
-    });
     const login = createNativeLogin(() => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
-    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true,
-      identities?.reservedLocalModels);
+    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir);
+    login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
     this.localAgents = new LocalAgentTools(ctx, {
@@ -105,7 +90,7 @@ export class OctopusRouter {
     }, {
       adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
         createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
-        createOpenCodeAdapter(stateDir, undefined, identities?.turns, identities?.routingAccounts, login),
+        signedInOpenCodeAdapter(stateDir, login),
       ]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,
@@ -121,19 +106,6 @@ export class OctopusRouter {
         return undefined;
       return configuration.routing.get();
     }, login);
-    if (identities) ctx.inject(['credentials'], child => {
-      if (!identities.turns.available?.()) return;
-      const changed = () => { login.invalidateCatalog(); this.localAgents.discovery.invalidate(); };
-      child.effect(() => {
-        changed();
-        return changed;
-      }, 'octopus.openCodeCredentials');
-      installOpenCodeAccounts(child, {
-        manage: action => identities.manage(owner, action),
-        busy: identities.busy,
-        changed,
-      });
-    });
   }
 
   private checkCodexLogin(store: string) {

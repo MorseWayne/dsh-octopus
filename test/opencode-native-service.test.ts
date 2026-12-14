@@ -197,7 +197,7 @@ nativeTest('explicit owner read verifies every peer before Basic auth and projec
 });
 
 nativeTest('one verified provider read updates all signed-in choices without another probe or exporting the join', async () => {
-  const login = createNativeLogin(() => 'fixture', () => false, async () => new Set(['second/reserved']));
+  const login = createNativeLogin(() => 'fixture', () => false);
   const handler = openCodeProviderRoute(lifetime, login.providerReader(readNativeProviders), enabled);
   const service = [info, scope([{ id: 'private-source', connections: [methods[0]] }]),
     scope(['first', 'second'].map(id => ({ id, integrationID: 'private-source' }))),
@@ -206,7 +206,7 @@ nativeTest('one verified provider read updates all signed-in choices without ano
     })))];
   mock.state.bodies = [...service, info, scope([]), scope([]), scope([])];
   assert.equal((await handler.fetch(post())).status, 200);
-  assert.deepEqual(await login.status(), { enabled: true, providers: ['first', 'second'], models: ['first/same', 'second/same'] });
+  assert.deepEqual(await login.status(), { enabled: true, providers: ['first', 'second'], models: ['first/same', 'second/same', 'second/reserved'] });
   assert.equal(mock.state.sent.length, 4);
   assert.equal((await handler.fetch(post())).status, 200);
   assert.deepEqual((await login.status()).models, []);
@@ -329,7 +329,7 @@ nativeTest('native state and data require a trusted path and a same-mount privat
 });
 
 nativeTest('catalog and login expose only a state directory code, then permit an explicit retry', async () => {
-  const login = createNativeLogin(() => 'fixture', () => false, async () => new Set());
+  const login = createNativeLogin(() => 'fixture', () => false);
   const access = openCodeLoginRoute(lifetime, login);
   const handler = route();
   mock.state.directories.set(stateRoot, { link: true });

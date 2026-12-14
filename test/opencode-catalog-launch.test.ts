@@ -44,7 +44,7 @@ export function spawnOwnedProcess(bin: string, args: string[], cwd: string, env:
   return { child, stop: () => child.kill() };
 }
 
-test('catalog launch uses three independent sandboxes, only static GETs and a Zen-only synthetic marker', {
+test('catalog checks only the ACP handshake, with no anonymous or synthetic Zen inventory', {
   skip: process.platform !== 'linux' || process.arch !== 'x64',
 }, async () => {
   const path = new URL('../src/adapter/engines/opencode/sandbox.ts?catalogFixture', import.meta.url).href;
@@ -54,15 +54,14 @@ test('catalog launch uses three independent sandboxes, only static GETs and a Ze
     return next(specifier, context);
   } });
   const { sandboxSession } = await import(path).finally(() => hooks.deregister());
-  const probe = await sandboxSession({ command: '/synthetic', signal: AbortSignal.timeout(5000), catalogProbe: true,
-    instructions: 'PRIVATE', dataDir: 'PRIVATE', prompt: 'PRIVATE',
-    identity: { async readKey() { assert.fail('probe read a credential'); } } });
-  assert.deepEqual([...probe.keylessCatalog], [['opencode/new-3.5', { price: 'free', efforts: ['high'],
-    capabilities: { imageInput: false, tools: true }, nativeChat: true }]]);
-  assert.deepEqual([...probe.zenCatalog], [['opencode/zen-only', { price: 'free', efforts: [] }],
-    ['opencode/premium', { price: 'paid', efforts: [] }]]);
-  assert.equal(launches.length, 3);
-  assert.deepEqual(pins, [OPENCODE_ELF_SHA256, OPENCODE_ELF_SHA256]);
+  const basic = await sandboxSession({ command: '/synthetic', signal: AbortSignal.timeout(5000), catalogProbe: true });
+  assert.deepEqual(basic.models, []);
+  assert.equal(basic.keylessCatalog, undefined);
+  assert.equal(launches.length, 1);
+  await assert.rejects(sandboxSession({command:'/synthetic',signal:AbortSignal.timeout(5000),
+    prompt:'PRIVATE',model:'opencode/big-pickle'}), /opencode_denied/);
+  assert.equal(launches.length, 1);
+  assert.deepEqual(pins, []);
   for (const [i, args] of launches.entries()) {
     const line = args.join(' ');
     assert.match(line, /--unshare-all .*--clearenv/);
@@ -71,14 +70,7 @@ test('catalog launch uses three independent sandboxes, only static GETs and a Ze
     assert.doesNotMatch(line, /--share-net|--ro-bind-data|provider\.sock|mcp\.sock|HTTPS_PROXY|PRIVATE/);
     assert.equal(disposed[i], '/scratch/octo-oc-' + i);
     assert.ok(line.includes('--ro-bind ' + disposed[i] + '/workspace /workspace'));
-    if (i === 0) assert.match(line, /exec \/bin\/opencode acp$/);
-    else {
-      assert.match(line, /--tmpfs \/data/);
-      assert.match(line, /OPENCODE_CONFIG_DIR=\/tmp\/runtime; \/bin\/opencode models >\/dev\/null && exec \/bin\/opencode api model\.list --param 'location\[directory\]=\/workspace'$/);
-    }
-    if (i < 2) assert.doesNotMatch(line, /OPENCODE_CONFIG_CONTENT|apiKey/);
-    else assert.deepEqual(JSON.parse(args[args.indexOf('OPENCODE_CONFIG_CONTENT') + 1]!), {
-      enabled_providers: ['opencode'], providers: { opencode: { settings: { apiKey: 'octopus-offline-catalog' } } },
-    });
+    assert.match(line, /exec \/bin\/opencode acp$/);
+    assert.doesNotMatch(line, /OPENCODE_CONFIG_CONTENT|apiKey|model.list/);
   }
 });

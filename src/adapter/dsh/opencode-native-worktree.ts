@@ -4,7 +4,7 @@ import { closeSync, linkSync, chmodSync, constants, fstatSync, lstatSync, mkdirS
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
-import { openCodeWorktreeSetupBlocked, type LocalAgentsConfig } from '../../core/local-agents.ts';
+import type { LocalAgentsConfig } from '../../core/local-agents.ts';
 import { sessionDirectory } from '../engines/opencode/session-state.ts';
 import { readStoredRunSnapshot } from './local-agent-run-store.ts';
 import { runNativeGit } from './local-agent-worktree.ts';
@@ -12,8 +12,8 @@ import type { BigIntStats } from 'node:fs';
 import type { LocalAgentWorktreeInfo } from '../../core/local-agent-runs.ts';
 
 export function checkNativeSetup(config: LocalAgentsConfig) {
-  if (config.writePolicy !== 'worktree' || openCodeWorktreeSetupBlocked(config))
-    throw new PreparationRefused('OpenCode native writes need the worktree policy, with shared paths, setup and uncommitted sync disabled.');
+  if (config.writePolicy !== 'worktree')
+    throw new PreparationRefused('OpenCode worktree edits require the global worktree policy.');
 }
 
 function reject(detail: string): never {
@@ -161,6 +161,9 @@ function assertLegacySessionSettled(info: LocalAgentWorktreeInfo, directory?: st
   if (!directory) {
     const run = readStoredRunSnapshot(join(dirname(root), 'local-agent-runs.json'), runId);
     const saved = run?.worktree;
+    // A regular checkout adopted on handoff has no old OpenCode session DB.
+    if (run && run.agent !== 'opencode' && saved?.path === info.path &&
+        saved.directoryIdentity === info.directoryIdentity && saved.status === 'handed_off') return;
     if (run?.runId !== runId || run.agent !== 'opencode' || !run.sessionId || !saved?.openCodeNative ||
         saved.path !== info.path || saved.directoryIdentity !== info.directoryIdentity || saved.branch !== info.branch ||
         saved.repoRoot !== info.repoRoot || saved.baseCommit !== info.baseCommit)
@@ -225,7 +228,7 @@ async function gitIdentity(info: LocalAgentWorktreeInfo, path = info.path) {
   assertNativeMount(admin, true);
   const adminIdentity = stamp(lstatSync(admin, { bigint: true }));
   const head = (await runNativeGit(path, ['rev-parse', 'HEAD'])).stdout.trim();
-  if (head !== info.baseCommit) reject('the worktree branch changed');
+  if (head !== (info.baselineCommit ?? info.baseCommit)) reject('the worktree branch changed');
   const index = (await runNativeGit(path, ['ls-files', '--stage', '-v', '-z'])).stdout;
   return createHash('sha256').update(adminIdentity + '\0' + head + '\0' + index).digest('hex');
 }
@@ -245,12 +248,19 @@ function sealData(info: LocalAgentWorktreeInfo, git: string, entries: Inventory)
   return JSON.stringify({ identity: info.directoryIdentity, branch: info.branch, git, entries: [...entries] });
 }
 
+export async function adoptNativeCheckout(info: LocalAgentWorktreeInfo) {
+  managedIdentity(info);
+  const git = await gitIdentity(info);
+  const {entries} = inventoryAt(info.path, new AbortController().signal);
+  writeFileSync(nativeSealPath(info.path), sealData(info, git, entries), {flag:'wx',mode:0o600});
+}
+
 export async function initializeNativeCheckout(info: LocalAgentWorktreeInfo) {
   managedIdentity(info);
   const git = await gitIdentity(info);
   if ((await runNativeGit(info.path, ['status', '--porcelain', '-z', '-uall', '--ignored=matching'])).stdout)
     reject('new managed worktree is not a clean committed baseline');
-  const { stdout } = await runNativeGit(info.path, ['ls-tree', '-r', '-z', info.baseCommit]);
+  const { stdout } = await runNativeGit(info.path, ['ls-tree', '-r', '-z', info.baselineCommit ?? info.baseCommit]);
   const tracked = new Map<string, string>();
   const paths = new Set<string>();
   for (const row of stdout.split('\0').filter(Boolean)) {
@@ -344,6 +354,16 @@ function inspectFile(path: string, mount: string) {
         stamp(fstatSync(fd, { bigint: true })) !== stamp(st)) reject('publication file changed');
     return { st, bytes };
   } finally { closeSync(fd); }
+}
+
+// Use the same pinned traversal and sensitive-file checks for an opted-in
+// workspace baseline as for a published native edit.
+export function copyNativeBaselineFile(source: string, checkout: string, rel: string) {
+  const file = withNativeParent(source, rel, false, [], inspectFile);
+  if (forbiddenText.test(file.bytes.toString('utf8'))) reject('sensitive file in uncommitted changes');
+  withNativeParent(checkout, rel, true, [], destination => {
+    writeFileSync(destination, file.bytes, { flag: 'wx', mode: file.st.mode & 0o111n ? 0o755 : 0o644 });
+  });
 }
 
 function publicationGitGeneration(info: LocalAgentWorktreeInfo) {

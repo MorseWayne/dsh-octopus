@@ -37,7 +37,7 @@ Every AI coding agent has its own sweet spot:
 
 - **Codex CLI** excels at deep engineering refactors, complex debugging, rigorous code reviews, and high-speed terminal execution;
 - **Antigravity (AGY)** shines across frontier multi-model workflows (Gemini / Claude), visual &amp; frontend tasks, broad repository discovery, and flexible multi-account scheduling;
-- **OpenCode** can use your current signed-in providers and free keyless models. Save scenario routes or enable isolated edits when needed.
+- **OpenCode** uses signed-in providers for code review, multi-file edits and isolated local checks.
 
 
 **Octopus delegates only to local agents.** DSH manages its own subagents and Teams independently.
@@ -67,7 +67,7 @@ AGY tracks 5-hour and 7-day quota windows by model group across accounts.
 
 ### 4. Kernel-level confinement and clean dirty-workspace Git worktrees
 - **Read-only tasks stay strictly read-only**: Discovery (`scout`) and `code-review` default to read-only execution; confined AGY read-only turns run inside a read-only sandbox that blocks out-of-workspace reads, symlink escapes, `.env` secrets, writes, and shell execution;
-- **Worktree baselines** start at committed HEAD. Compatible agents can also copy uncommitted edits when you enable that option. OpenCode native worktrees require it to stay off.
+- **Worktree baselines** start at committed HEAD. Compatible agents can also copy uncommitted edits when you enable that option.
 - **Tight human-in-the-loop review**: Stream live thinking and tool calls over SSE, annotate specific diff lines to resume the exact session losslessly, then merge or discard with one click.
 
 ### 5. Lightweight native Web plugin—no heavy desktop app, no editor lock-in
@@ -119,9 +119,9 @@ Check status or simulate routes without leaving your conversation:
 ### 3. Seamless Main-Session Delegation Tools
 Your lead assistant calls these automatically based on your delegation mode:
 - **`local_agent_delegate`**: Selects a local agent, model, effort and account. Scouting and review default to read-only; development tasks follow the write policy. On `resume_run_id`, request any extra `read_paths` again. Handoffs are read-only unless you explicitly transfer an eligible worktree to the next agent.
-- **OpenCode** supports one-off requests, saved routes and [opt-in automatic routing](#using-opencode). In the original chat, an approved keyless read-only turn can use `sharedContext: true` to look up projected code, repository docs, project Mnemon documents and memories, standalone skills. Only authorized sources are available.
-- **Separate approvals** apply to `fork_run_id`, which resends the original conversation, and `worktree: true` with one `editPaths` entry, which creates a single-file proposal for review or discard. Neither can be combined with shared context. No production image model has been approved.
-- **One DSH skill for OpenCode**. Keep the skill in DSH. With global sharing and **DSH skills** enabled, ask the lead to use `local_agent_delegate` with `"agent": "opencode"` and one exact `skillName`, or name it again on a bound `resume_run_id`. Choose a model-visible, standalone text guide up to 16 KiB. No folders, scripts, attachments or MCP access travel with it. Check the skill name and model before approving the one-time export to OpenCode Zen. Denial stops the task. Omitting the name skips injection, but text already in conversation history cannot be recalled and may be used again.
+- **OpenCode** supports signed-in models only. [Enable it and select a model](#using-opencode) for a specific task, saved scenario or automatic dispatch. A read-only task can request approved DSH context with `sharedContext: true` or a named skill with `skillName`.
+- For a one-off PNG request, use `image_paths` from the original chat and approve the exact file and model. A separately approved single-file proposal remains review-only.
+
 - Use **`local_agent_worktree`** to inspect and review isolated changes.
 
 - **`local_agent_status` / `local_agent_result` / `local_agent_cancel`**: Inspect live catalogs/quotas, read retained turn outputs, or stop background runs.
@@ -154,7 +154,7 @@ Open **Dispatch Center → Agents &amp; accounts**. You can keep your Codex CLI 
 
 #### Choose automatic routing and write permissions
 
-In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode defaults to off. Its single switch covers verified free keyless models and eligible signed-in models across providers. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
+In **Scenario routing → Agents in automatic routing**, check the enabled agents you want Octopus to choose from. Save to apply. Codex and AGY participate by default. OpenCode defaults to off. Its saved setting applies to signed-in models, which may use subscription quota or incur charges. The setting is `routing.localAgents.agents.<id>.autoParticipate` for `codex`, `agy` and `opencode`.
 
 Uncheck an agent to exclude it from automatic selection, automatic fallback and suggested scenario fills. Suggestions use the draft. You can still name the agent, choose it for a manual task or set it as a scenario primary or fallback. Saved routes and account pins stay in place. Third-party adapter policies are unchanged.
 
@@ -162,39 +162,17 @@ Codex, AGY and OpenCode follow the global file write policy in **Work style**. T
 
 #### Using OpenCode
 
-OpenCode starts disabled. These steps describe the current source tree. An older installation may lack some controls.
+1. Run the official Linux x64 OpenCode 2.5.1 service under the DSH user and sign in through OpenCode. Enable OpenCode in **Agents & accounts** and save.
+2. Choose the full `provider/model` in **Scenario routing**. The existing automatic dispatch setting still applies. Public models and old account bindings are disabled. Choose a signed-in model for any obsolete route. No automatic paid substitution is made.
+3. Select **Work style** to control writes. Models marked **Supports edits** can edit multiple files and run checks in an offline copy. Only verified changes reach the worktree or current checkout. Use Smart merge for a worktree. Direct follow-ups verify previous outputs before proceeding.
 
-1. On the DSH host, use the [official OpenCode 2.5.1 Linux x64 executable](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) with Bubblewrap and socat. Enable OpenCode in **Agents & accounts** and save. Leave the path blank if detected. For signed-in providers, run the official local service under the same OS user as DSH.
-2. Choose a full `provider/model` ID in chat, Workbench or **Scenario routing**. The lead can list available models with `local_agent_status`. Keyless and signed-in models omit `accountId`. Saved primary and fallback routes work with automatic routing off.
-3. For automatic selection, check **OpenCode** under **Scenario routing → Agents in automatic routing**, save and try `/octo preview code-review`. **An existing enabled switch also includes signed-in models.** Tasks may use subscription quota or incur charges, including retries. Saved routes still take precedence.
-
-**Signed-in providers.** Sign in and switch accounts in OpenCode. Octopus discovers eligible read-only models on demand, including after a restart. You can ask “Have OpenCode review the import logic using `google-ai-plan/gemini-4-neon`” if it appears in your catalog. The provider can receive relevant project code and retain history. Octopus checks the login and exact model before sending. If either is unavailable it rejects that target without substituting a similarly named model.
-
-The DSH owner can inspect connections in **Agents & accounts → OpenCode → View providers** on the same origin over HTTPS or HTTP on a trusted LAN. The list loads automatically. Refreshing preserves running tasks and thread bindings. Disabling OpenCode or restarting the host clears in-memory thread bindings. Start a new task if the original thread cannot be verified.
-
-**To send one text request**, enable and save OpenCode first. Search the native catalog for a full `provider/model` ID. Eligible built-in Google, DeepSeek, Groq and Mistral models show **One-time text** when OpenCode manages their API keys. Review the exact text and model, then explicitly accept internal retries and potential charges before sending. OpenCode chooses the current login. It may retry up to three times. Stopping cannot recall a sent request.
-
-One-time text sends no project files, tools or conversation history. Use a native task for Google AI Ultra. A Google API key with the same model name cannot replace a subscription.
-
-**To edit files**, use a local session with write access to the Git repository. The current catalog must confirm a free keyless Chat Completions model with tools (`openCode.nativeChat`). Responses models do not qualify. Choose the global policy in **Work style** and save.
-
-| Goal | Global write policy | Result |
-| --- | --- | --- |
-| Review changes first | **Isolated branch (Worktree)** | Review the diff, continue in the same worktree or use **Smart merge** for review and independent checks. |
-| Update the current checkout | **Direct workspace write** | The host publishes validated edits from a temporary copy as unstaged changes. Each turn needs a new task. |
-
-Project content may reach the selected provider. Read-only requests stay read-only. See the [OpenCode guide (中文)](docs/opencode.zh.md) for sandbox requirements and recovery.
+OpenCode and the selected provider may retain project content. Review the [OpenCode guide (中文)](docs/opencode.zh.md) before enabling automatic dispatch.
 
 <details>
-<summary>Codex accounts and legacy OpenCode bindings</summary>
+<summary>Codex accounts</summary>
 
 - **Codex** prefers your CLI when accounts are equally suitable. For a separate ChatGPT login, enter the device code only on OpenAI’s sign-in page. Codex stores the credentials separately. Your CLI login stays unchanged. Enabled accounts can take new tasks automatically. Wait until an account is idle before editing it. Removing it deletes its local credentials and Codex sessions.
 - **Can’t add a Codex account?** Keep managed storage outside project folders. When embedded AGY is enabled, the system must support Linux `bwrap` to isolate that storage. If an existing AGY session is using an unisolated environment, finish your work and close it before retrying. Using your existing Codex CLI does not require adding an account.
-- **Legacy OpenCode bindings** appear under **View providers → Manage legacy bindings**, including disabled entries. They keep the original CLI and credential checks, independent of the current OpenCode sign-in. Select the exact binding and full model ID for a task or scenario. For chat, use the `accountId` from `/octo doctor`. Never paste a key into chat. A resume keeps its original binding. Disabling or removing a binding stops active turns. Removal is permanent and leaves the provider’s own configuration and login intact.
-- **Paid Zen models** require explicit consent for each binding and model, up to 16 models for 24 hours with no spending cap. Each turn, including a resume, requires the exact pair or a matching saved route. You can revoke consent at any time. Unknown Zen prices block use. Legacy static providers keep their original scope and full IDs such as `studio/org/alpha`.
-
-One isolated 2.5.1 check found 13 keyless models and 74 additional paid entries in a synthetic Zen catalog. Counts vary. The additional entries are billing candidates only for enabled legacy Zen bindings. They do not establish access, quota or current prices.
-
 </details>
 
 Use **Work style** for delegation, writes and effort. Use **Scenario routing** for local agents and primary and fallback models. Both share one draft.
@@ -205,7 +183,7 @@ Use **Work style** for delegation, writes and effort. Use **Scenario routing** f
 - **Delegate naturally in chat**: Ask your lead assistant to investigate, build, refactor, or review—it automatically routes to the best-fit local agent and brings results back.
 - **Dispatch directly in Workbench** to start parallel tasks and review changes. To preview local execution first, open **Scenario routing**.
 
-**Workbench inputs.** Start, resume, enqueue and steer accept inline `images` on compatible executors. OpenCode accepts text only. Handoffs cannot carry images. Use the chat delegation tool for `image_paths` or extra `read_paths` on a supported executor. Workbench rejects both kinds of path. Start, resume and handoff accept `requireTaskReport`, `accountId` and AGY-only `approvalPolicy`, including their snake_case aliases. Resume keeps the original account and cannot relax approval. Queue actions reject these options.
+**Workbench inputs.** Start, resume, enqueue and steer accept inline `images` on compatible executors. Use the project PNG approval flow in chat for OpenCode. Handoffs cannot carry images. Use the chat delegation tool for `image_paths` or extra `read_paths` on a supported executor. Workbench rejects both kinds of path. Start, resume and handoff accept `requireTaskReport`, `accountId` and AGY-only `approvalPolicy`, including their snake_case aliases. Resume keeps the original account and cannot relax approval. Queue actions reject these options.
 
 <details>
 <summary><strong>Migrating from legacy <code>dsh-team-router</code> or standalone <code>@morsewayne/dsh-agy-acp</code></strong></summary>

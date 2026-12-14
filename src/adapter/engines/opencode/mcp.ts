@@ -67,6 +67,7 @@ export interface OpenCodeMcpGrant {
   revoke(): void;
   serverName: string;
   toolNames: readonly string[];
+  openLogin?(): { type: 'http'; name: string; url: string; headers: {name:string;value:string}[] };
   openSocket(directory: string, signal: AbortSignal): Promise<() => Promise<void>>;
   waitUntilReady(signal: AbortSignal): Promise<void>;
   beginPrompt(rejectArguments?: (json: string) => boolean, model?: string): void;
