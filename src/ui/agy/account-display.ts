@@ -1,6 +1,7 @@
 import {
   formatAccountVerificationQuotaError,
 } from '../../core/agy-account-verification.ts'
+import { isThirdPartyQuotaGroup } from '../../core/agy-quota-warnings.ts'
 import {
   LOW_QUOTA_THRESHOLD,
   type AccountAuthMethod,
@@ -80,6 +81,7 @@ export function lowQuotaWarnings(
 ): LowQuotaWarningItem[] {
   const out: LowQuotaWarningItem[] = []
   for (const group of quota?.groups ?? []) {
+    if (isThirdPartyQuotaGroup(group.name)) continue
     for (const [windowLabel, bucket] of [['5 小时', group.fiveHour], ['7 天', group.sevenDay]] as const) {
       if (!bucket) continue
       if (bucket.resetAt != null && bucket.resetAt <= now) continue

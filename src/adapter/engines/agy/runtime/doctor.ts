@@ -5,6 +5,7 @@ import {
   type EnvironmentCheckReport,
   type StatusSnapshot,
 } from '../../../../core/agy-types.ts'
+import { isThirdPartyQuotaGroup } from '../../../../core/agy-quota-warnings.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import { readCliVersion } from './account-quota.ts'
 import type { FilePolicy } from './permission-manager.ts'
@@ -62,6 +63,7 @@ function summarizeAccountLine(account: AccountHealthSnapshot, now: number): stri
 
   const lowGroups: string[] = []
   for (const g of account.quota?.groups ?? []) {
+    if (isThirdPartyQuotaGroup(g.name)) continue
     for (const [label, b] of [['5h', g.fiveHour], ['7d', g.sevenDay]] as const) {
       if (!b || (b.resetAt != null && b.resetAt <= now)) continue
       if (b.remainingFraction <= LOW_QUOTA_THRESHOLD) {
