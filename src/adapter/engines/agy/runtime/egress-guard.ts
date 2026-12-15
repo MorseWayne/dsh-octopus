@@ -1011,7 +1011,10 @@ export async function fetchViaEnvProxy(opts: {
   // Never allow an authenticated caller to forward the bearer to an arbitrary target.
   // The raw HTTP client does not follow redirects; verify TLS even if the host process relaxed it.
   const authenticated = Object.keys(opts.headers ?? {}).some(key => key.toLowerCase() === 'authorization')
-  if (authenticated && !/^https:\/\/(?:daily-)?cloudcode-pa\.googleapis\.com\/v1internal:(?:retrieveUserQuotaSummary|fetchAvailableModels)$/.test(opts.url)) {
+  const allowedAuthenticatedUrl =
+    /^https:\/\/(?:daily-)?cloudcode-pa\.googleapis\.com\/v1internal:(?:retrieveUserQuotaSummary|fetchAvailableModels)$/.test(opts.url) ||
+    ((opts.method ?? 'GET').toUpperCase() === 'GET' && opts.url === 'https://www.googleapis.com/oauth2/v2/userinfo')
+  if (authenticated && !allowedAuthenticatedUrl) {
     throw new Error('不允许向该地址发送配额认证请求')
   }
   if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') throw new Error('不支持的请求协议')

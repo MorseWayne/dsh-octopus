@@ -504,6 +504,10 @@ function tokenizeCodeLine(line: string, lang: 'ts' | 'js' | 'python' | 'go' | 'r
 
   let i = 0;
   let prevSignificant = '';
+  if (slashComment && /^\s*\*/.test(line)) {
+    pushToken(out, line, 'comment');
+    return out;
+  }
   while (i < line.length) {
     const ch = line[i]!;
     if (ch === ' ' || ch === '\t') {
@@ -523,10 +527,6 @@ function tokenizeCodeLine(line: string, lang: 'ts' | 'js' | 'python' | 'go' | 'r
       pushToken(out, line.slice(i, end), 'comment');
       i = end;
       continue;
-    }
-    if (slashComment && i === 0 && /^\s*\*/.test(line)) {
-      pushToken(out, line.slice(i), 'comment');
-      break;
     }
     if (hashComment && ch === '#') {
       pushToken(out, line.slice(i), 'comment');

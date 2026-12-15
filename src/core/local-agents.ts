@@ -984,7 +984,7 @@ function quotaForModel(manifest: AgentCapabilityManifest | undefined, model: Loc
 }
 
 function quotaTier(health: AgentQuotaHealth): number {
-  return health === 'ok' ? 0 : health === 'warning' ? 1 : 2;
+  return health === 'ok' ? 0 : health === 'unknown' ? 1 : health === 'warning' ? 2 : 3;
 }
 
 /** Legacy probes only advertised the original anonymous catalog. They cannot attest a price. */
@@ -1089,13 +1089,14 @@ export function chooseAccount(status: LocalAgentStatus, model: LocalAgentModelEn
     return !advertised ? 1 : advertised.includes(preference) ? 2 : 0;
   };
   available.sort((a, b) => effortRank(b.account) - effortRank(a.account)
+    || Number(!!b.account.preferredModels?.includes(model.id)) - Number(!!a.account.preferredModels?.includes(model.id))
     || Number(!!b.account.models?.includes(model.id)) - Number(!!a.account.models?.includes(model.id))
     || Number(!!b.account.preferred) - Number(!!a.account.preferred)
     || quotaTier(a.quotaState) - quotaTier(b.quotaState));
   const best = available[0];
   if (!best) return undefined;
   for (const other of available.slice(1)) {
-    if (quotaTier(other.quotaState) > quotaTier(best.quotaState)) excluded.push({ agent: status.id,
+    if (other.quotaState === 'warning' && quotaTier(other.quotaState) > quotaTier(best.quotaState)) excluded.push({ agent: status.id,
       accountId: other.account.accountId, reason: 'quota-avoided', detail: `Tighter quota for ${model.id}.` });
   }
   return { ...(!best.account.implicit && { accountId: best.account.accountId }), quotaState: best.quotaState };
@@ -1371,9 +1372,14 @@ export function scenarioPreviews(statuses: readonly LocalAgentStatus[], _legacyC
   routes?: Record<string,ScenarioRouteRule>, localError?:string): Record<string,ScenarioPreview> {
   const owner = (e: RouteEndpoint) => e.channel === 'local' ? 'local:' + e.agent : 'dsh:' + e.provider;
   function preview(group: typeof SCENARIO_GROUPS[number]): ScenarioPreview {
-    const category = group.categories[0]!;
-    const rule = scenarioRule(routes, category);
-    if (rule?.needsLocalTarget) return { blocked: 'Select a local agent for this legacy route in Scenario routing.' };
+    // For mixed groups like scout-quick (['scout', 'quick', 'unspecified']),
+    // check needsLocalTarget across all member categories and evaluate against a
+    // writable member if any exists so worktree policy doesn't recommend a read-only route.
+    const category = group.categories.find(cat => !(LOCAL_AGENT_READ_ONLY_CATEGORIES as readonly string[]).includes(cat)) ?? group.categories[0]!;
+    if (group.categories.some(cat => scenarioRule(routes, cat)?.needsLocalTarget)) {
+      return { blocked: 'Select a local agent for this legacy route in Scenario routing.' };
+    }
+    const rule = scenarioRule(routes, category) ?? scenarioRule(routes, group.categories[0]!);
     const lock = rule?.effort;
     const scenario:Scenario = {workload:previewWorkload(group.id),depth:'routine',focus:'none',image:false,minContextTokens:0};
     const ranked:PreviewCandidate[] = [];

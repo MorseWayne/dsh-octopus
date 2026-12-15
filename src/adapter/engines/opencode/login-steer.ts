@@ -29,7 +29,7 @@ def request(method, path, body=None):
         raw = reply.read(131073)
         if reply.status == 404 and method == 'GET':
             return None
-        if reply.status == 204 and method == 'DELETE':
+        if reply.status in (204, 404) and method == 'DELETE':
             return
         if reply.status != 200 or len(raw) > 131072:
             raise ValueError()
@@ -72,7 +72,8 @@ def main():
                 break
     finally:
         # A late item must not be silently delivered on some future resume.
-        request('DELETE',base+'/inbox/'+mid)
+        if not delivered():
+            request('DELETE',base+'/inbox/'+mid)
     if delivered():
         print('delivered',flush=True)
     elif request('GET',base+'/inbox') == []:

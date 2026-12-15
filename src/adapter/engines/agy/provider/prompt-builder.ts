@@ -256,7 +256,7 @@ function planPrompt(messages: readonly PromptMessage[], isFirstTurn: boolean, di
   } else if (!isFirstTurn) {
     const gap = buildConversationDigest(foreignHistoryGap(conversationMessages, tailStart), digestBudgetChars)
     if (gap) blocks.push({ type: 'text', text: 'Conversation history from another DSH provider, not a new request. '
-      + 'Tool calls and results below describe past actions; do not replay them.\n' + JSON.stringify(gap) })
+      + `Tool calls and results below describe past actions; do not replay them.\n<foreign_provider_history>\n${gap}\n</foreign_provider_history>` })
   }
 
   const parts: PromptPlan['parts'] = []
@@ -396,13 +396,23 @@ export async function buildPromptBlocksWithAttachments(messages: readonly Prompt
  * Format all messages into one-shot ACP PromptContentBlock[] for stateless auxiliary calls
  * such as `session-title` or `compaction`.
  */
-export function buildAuxiliaryPromptBlocks(messages: readonly PromptMessage[]): PromptContentBlock[] {
+export function buildAuxiliaryPromptBlocks(
+  messages: readonly PromptMessage[],
+  opts?: { purpose?: string | undefined },
+): PromptContentBlock[] {
+  const isAutoReview = opts?.purpose === 'auto-review'
+  const perMessageLimit = isAutoReview ? 64_000 : 12_000
+  const totalBudget = isAutoReview ? 160_000 : 48_000
   const blocks: PromptContentBlock[] = []
+  let usedChars = 0
   for (const msg of messages) {
     if (!msg || msg.role === 'system') continue
-    const formatted = formatMessageForDigest(msg)
+    const remaining = totalBudget - usedChars
+    if (remaining <= 0) break
+    const formatted = formatMessageForDigest(msg, Math.min(perMessageLimit, remaining))
     if (formatted) {
       blocks.push({ type: 'text', text: formatted })
+      usedChars += formatted.length
     }
   }
   if (blocks.length === 0) {

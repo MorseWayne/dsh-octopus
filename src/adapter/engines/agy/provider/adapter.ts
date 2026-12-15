@@ -303,6 +303,10 @@ export class AcpAdapter extends LlmAdapter {
       }
     } else if (rec) {
       this.logContinuation(rec, continuationSource(continuationMessages.at(-1)), 'fresh', 'none')
+      if (!rec.isReleased) {
+        if (!rec.isSettled) rec.requestCancel(new Error('Superseded by fresh turn'))
+        rec.releaseRecording()
+      }
     }
 
     // 2. Fresh turn over persistent ACP session (with automatic 429/geo failover + 1x pre-output crash recovery).
@@ -805,7 +809,7 @@ export class AcpAdapter extends LlmAdapter {
     const cfg = this.deps.getConfig()
     const auxMessages = options.messages as readonly PromptMessage[]
     const { append, fallbackBlock } = prepareAuxiliarySystemPrompt(options.purpose!, options.system, auxMessages)
-    const prompt = buildAuxiliaryPromptBlocks(auxMessages)
+    const prompt = buildAuxiliaryPromptBlocks(auxMessages, { purpose: options.purpose })
     const rec = new AcpRunRecording(undefined, options.sessionId)
     const ac = new AbortController()
     const onAbort = (): void => ac.abort(options.signal?.reason)
@@ -867,12 +871,17 @@ export class AcpAdapter extends LlmAdapter {
         options.signal?.removeEventListener('abort', onAbort)
       })
 
-    yield* this.driveRecording(
-      rec,
-      0,
-      { listMcpTools: () => [], canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false },
-      options.signal,
-    )
+    try {
+      yield* this.driveRecording(
+        rec,
+        0,
+        { listMcpTools: () => [], canMirrorNativeTools: false, canDelegateMcpTools: false, isCodeMode: false },
+        options.signal,
+      )
+    } finally {
+      ac.abort()
+      if (!rec.isReleased) rec.releaseRecording()
+    }
   }
 
   private async *driveRecording(
@@ -883,6 +892,8 @@ export class AcpAdapter extends LlmAdapter {
     blockStart = 0,
     canRetryExit?: () => boolean,
   ): AsyncGenerator<StreamChunk, number | void> {
+    let pausedForTools = false
+    try {
     const { canMirrorNativeTools, canDelegateMcpTools, isCodeMode } = mode
     let idx = Math.max(startIndex, rec.cursor)
     let blockIdx = blockStart
@@ -1024,6 +1035,7 @@ export class AcpAdapter extends LlmAdapter {
           }
           rec.cursor = Math.max(rec.cursor, idx)
           yield* emitSpanUsage(emittedBatchIds, false)
+          pausedForTools = true
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
@@ -1085,6 +1097,7 @@ export class AcpAdapter extends LlmAdapter {
             }
             rec.cursor = Math.max(rec.cursor, idx)
             yield* emitSpanUsage(emittedBatchIds, true)
+            pausedForTools = true
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
           }
@@ -1253,6 +1266,7 @@ export class AcpAdapter extends LlmAdapter {
 
         rec.cursor = Math.max(rec.cursor, idx + 1)
         yield* emitSpanUsage(emittedBatchIds, sawPostToolContent)
+        pausedForTools = true
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
@@ -1360,6 +1374,7 @@ export class AcpAdapter extends LlmAdapter {
 
             rec.cursor = Math.max(rec.cursor, idx + 1)
             yield* emitSpanUsage(emittedBatchIds, sawPostToolContent)
+            pausedForTools = true
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
           }
@@ -1368,6 +1383,12 @@ export class AcpAdapter extends LlmAdapter {
 
       idx++
       rec.cursor = Math.max(rec.cursor, idx)
+    }
+    } finally {
+      if (!pausedForTools && !rec.isReleased) {
+        if (!rec.isSettled) rec.requestCancel(new Error('Stream consumer closed early'))
+        rec.releaseRecording()
+      }
     }
   }
 }

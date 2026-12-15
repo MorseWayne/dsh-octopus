@@ -20,12 +20,21 @@ const nonce = () => randomBytes(24).toString('hex');
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const viewMs = 5 * 60_000;
 
-type SessionRead = { thread: string; part: 'info' | 'messages' | 'inbox' | 'instructions' };
-function sessionPath({ thread, part }: SessionRead) {
+type SessionRead = { thread: string; part: 'info' | 'messages' | 'inbox' | 'instructions'; cursor?: string };
+const MAX_HISTORY_PAGES = 10;
+const SAFE_CURSOR_RE = /^[a-zA-Z0-9_.:-]{1,256}$/;
+function sessionPath({ thread, part, cursor }: SessionRead) {
   if (!/^[a-zA-Z0-9_-]{1,160}$/.test(thread)) throw new Error();
   const path = '/session/' + thread;
   if (part === 'instructions') return '/api/experimental' + path + '/instructions/entries';
-  return '/api' + path + (part === 'messages' ? '/message?limit=200&order=asc' : part === 'inbox' ? '/inbox' : '');
+  if (part === 'messages') {
+    if (cursor !== undefined) {
+      if (!SAFE_CURSOR_RE.test(cursor)) throw new Error();
+      return '/api' + path + '/message?limit=200&order=asc&cursor=' + encodeURIComponent(cursor);
+    }
+    return '/api' + path + '/message?limit=200&order=asc';
+  }
+  return '/api' + path + (part === 'inbox' ? '/inbox' : '');
 }
 
 // One direct, verified socket per request. No pooling, proxy resolution,
@@ -126,11 +135,43 @@ export async function readLoginHistory(caller: AbortSignal, thread: string, mode
   try {
     const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
     if (info?.version !== service.version || info.pid !== service.pid) throw new Error();
-    const get = (part: SessionRead['part']) => exchange(service, { thread, part }, signal);
+    const get = (part: SessionRead['part'], cursor?: string) => exchange(service, { thread, part, ...(cursor !== undefined ? { cursor } : {}) }, signal);
     const identity = loginHeader(thread, mode, model, await get('info'), effort);
-    const [messages, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
+    const [firstPage, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
+    let messagesPage: unknown = firstPage;
+    if (firstPage && typeof firstPage === 'object' && !Array.isArray(firstPage) &&
+        Array.isArray((firstPage as { data?: unknown }).data) && (firstPage as { data: unknown[] }).data.length === 200) {
+      const combined = [...(firstPage as { data: unknown[] }).data];
+      const seenCursors = new Set<string>();
+      let current = firstPage as Record<string, unknown>;
+      for (let pageIndex = 1; pageIndex < MAX_HISTORY_PAGES; pageIndex++) {
+        const nextCursor = typeof current.nextCursor === 'string'
+          ? current.nextCursor
+          : typeof current.next_cursor === 'string'
+            ? current.next_cursor
+            : typeof current.cursor === 'string'
+              ? current.cursor
+              : undefined;
+        if (!nextCursor || !SAFE_CURSOR_RE.test(nextCursor) || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        const nextPage = await get('messages', nextCursor);
+        if (!nextPage || typeof nextPage !== 'object' || Array.isArray(nextPage) ||
+            !Array.isArray((nextPage as { data?: unknown }).data)) break;
+        const rows = (nextPage as { data: unknown[] }).data;
+        combined.push(...rows);
+        current = nextPage as Record<string, unknown>;
+        if (rows.length < 200) {
+          messagesPage = { data: combined };
+          break;
+        }
+      }
+      if (messagesPage === firstPage) {
+        // Still truncated after page limit or missing cursor — preserve fail-closed shape.
+        messagesPage = { data: combined, truncated: true };
+      }
+    }
     signal.throwIfAborted();
-    return loginHistory(identity, mode, model, messages, inbox, instructions, previous, result, effort);
+    return loginHistory(identity, mode, model, messagesPage, inbox, instructions, previous, result, effort);
   } finally { await service.close(); }
 }
 

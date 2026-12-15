@@ -25,7 +25,7 @@ import { fdPath, projectWorkspace } from './workspace.ts';
 const readable = ['.', 'README*.md', 'LICENSE', 'package.json', 'tsconfig.json',
   ...['src', 'test', 'tests', 'docs'].flatMap(dir => [dir, dir + '/*'])];
 
-export function loginConfig(model: string, integration: string, mode: string, proposal = false, write = false, context?: OpenCodeMcpGrant, image = false) {
+export function loginConfig(model: string, integration: string, mode: string, proposal = false, write = false, context?: OpenCodeMcpGrant, image = false, extraSystem?: string) {
   if (!loginModel(model) || !catalogId(integration)) throw new OpenCodeFailure('opencode_model');
   const provider = model.slice(0, model.indexOf('/'));
   if (proposal && write) throw new OpenCodeFailure('opencode_denied');
@@ -36,13 +36,15 @@ export function loginConfig(model: string, integration: string, mode: string, pr
     ...names.map(action => ({action, resource:'*', effect:'allow'})),
     ...paths.map(resource => ({ action: 'read', resource, effect: 'allow' }))];
   const settings = modelSettings(model);
+  const baseSystem = image ? 'Inspect only the attached image. Do not call tools or repeat encoded data.' : write ? 'Use octopus_workspace for all project access. Inspect the isolated copy, edit files and run checks using Bash, Python or Node. No network. Report the files changed and the results of checks.'
+    : context ? 'Inspect the approved DSH project sources with the supplied read-only tools. Summarize findings and cite paths or IDs. Never quote raw tool output.'
+    : proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
+    : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.';
+  const cleanedExtra = !image && !proposal && extraSystem ? extraSystem.trim().slice(0, 4000) : '';
+  const system = cleanedExtra && !cleanedExtra.includes(baseSystem) ? `${baseSystem}\n\n${cleanedExtra}` : (cleanedExtra || baseSystem);
   return {
     ...settings, enabled_providers: [provider], default_agent: mode,
-    agents: { ...settings.agents, [mode]: { mode: 'primary', model, permissions,
-      system: image ? 'Inspect only the attached image. Do not call tools or repeat encoded data.' : write ? 'Use octopus_workspace for all project access. Inspect the isolated copy, edit files and run checks using Bash, Python or Node. No network. Report the files changed and the results of checks.'
-        : context ? 'Inspect the approved DSH project sources with the supplied read-only tools. Summarize findings and cite paths or IDs. Never quote raw tool output.'
-        : proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
-        : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.' } },
+    agents: { ...settings.agents, [mode]: { mode: 'primary', model, permissions, system } },
     update: 'disable', share: 'disabled', snapshots: false, automations: false, warming: false,
     permissions,
     policies: [
@@ -59,8 +61,10 @@ export function loginConfig(model: string, integration: string, mode: string, pr
   };
 }
 
-type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image'> & {
+type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image' | 'turnIndex'> & {
   prompt: string;
+  systemInstructions?: string;
+  deferCommit?: boolean;
   command: string; signal: AbortSignal; workspace: FileHandle; login: LoginSelection;
   checkWorkspace(completed?: boolean): void;
   submitProposal?: () => void;
@@ -71,6 +75,42 @@ type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image'> & 
   requireLoad?: boolean;
   onLiveControl?: LocalAgentExecutionRequest['onLiveControl'];
 };
+
+const proxySchemes = new Set(['http:', 'https:', 'socks:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
+const loopbackNoProxy = ['localhost', '127.0.0.1', '::1'];
+
+function validProxyUrl(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    // Reject proxy URLs containing credentials to avoid exposing secrets via bwrap argv/env.
+    if (parsed.username || parsed.password) return undefined;
+    return proxySchemes.has(parsed.protocol) && parsed.hostname ? trimmed : undefined;
+  } catch { return undefined; }
+}
+
+export function loginProxyEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [upper, lower] of [['HTTP_PROXY', 'http_proxy'], ['HTTPS_PROXY', 'https_proxy'], ['ALL_PROXY', 'all_proxy']] as const) {
+    const u = validProxyUrl(source[upper]);
+    const l = validProxyUrl(source[lower]);
+    if (u || l) {
+      out[upper] = u ?? l!;
+      out[lower] = l ?? u!;
+    }
+  }
+  if (!Object.keys(out).length) return out;
+  const raw = [source.NO_PROXY, source.no_proxy]
+    .filter((v): v is string => !!v && !/[\r\n\0]/.test(v))
+    .flatMap(v => v.split(','))
+    .map(v => v.trim())
+    .filter(Boolean);
+  const merged = [...new Set([...raw, ...loopbackNoProxy])].join(',');
+  out.NO_PROXY = merged;
+  out.no_proxy = merged;
+  return out;
+}
 
 // systemd-resolved owns its generated stub. Never bind that service-writable
 // file or accept an arbitrary symlink target. This sandbox shares the host's
@@ -123,7 +163,7 @@ export async function loginSession(input: Input) {
     const config = join(temp, 'opencode.json');
     const passwd = join(temp, 'passwd');
     const mode = previous?.mode ?? (bridge ? 'octopus-edit-' : 'octopus-read-') + randomBytes(12).toString('hex');
-    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal, !!bridge, input.context, !!input.image);
+    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal, !!bridge, input.context, !!input.image, input.systemInstructions);
     await writeFile(config, JSON.stringify(settings), { flag: 'wx', mode: 0o400 });
     await writeFile(passwd, 'root:x:0:0:Octopus:/home/agent:/bin/false\n', { flag: 'wx', mode: 0o400 });
     await mkdir(workspace);
@@ -142,6 +182,7 @@ export async function loginSession(input: Input) {
       XDG_DATA_HOME: '/native', OPENCODE_CONFIG_CONTENT: JSON.stringify(settings),
       OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_LSP: '1',
       OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
+      ...loginProxyEnv(),
     };
     for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);
     const libs = ['libc.so.6', 'libpthread.so.0', 'libdl.so.2', 'libm.so.6', 'libssl.so.3', 'libcrypto.so.3'];
@@ -199,6 +240,7 @@ export async function loginSession(input: Input) {
         const result = await exchange(child, signal, {
           model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { check(); input.submitProposal?.(); },
           ...(input.context && { mcp: input.context }), ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
+          ...(input.turnIndex !== undefined && { turnIndex: input.turnIndex }),
           ...(input.onEvent && { onEvent: input.onEvent }),
         }, undefined, undefined, { mode, version: login.version, model: login.model, revalidate: login.revalidate, onPrompt,
           ...(previous && { previous }), ...(bridge && { bridge }), ...(input.submitProposal && { proposal: true }),
@@ -206,11 +248,14 @@ export async function loginSession(input: Input) {
         await finishSteering();
         if (completed && receipts.length) completed.steers = receipts;
         check(true);
-        const bound = !input.image && !input.submitProposal && result.declared.loadSession && !!completed &&
-          await login.bind(signal, result.thread, mode, identity, completed);
+        const bindOutcome = !input.image && !input.submitProposal && result.declared.loadSession && !!completed
+          ? await login.bind(signal, result.thread, mode, identity, completed, input.deferCommit ? { deferCommit: true } : undefined)
+          : false;
+        const bound = Boolean(bindOutcome);
+        const commitBinding = typeof bindOutcome === 'function' ? bindOutcome : undefined;
         check(true);
         if (!bound && (previous || input.requireLoad)) throw new OpenCodeFailure('opencode_session_mismatch');
-        return { ...result, bound };
+        return { ...result, bound, ...(commitBinding ? { commitBinding } : {}) };
       } finally { stop(); await finishSteering(); await closed; }
     } finally { await cli.close(); }
   } finally {

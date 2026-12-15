@@ -317,7 +317,19 @@ function findMatchingRun(
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+function ensureStyleTag(id: string, css: string): boolean {
+  if (typeof document === 'undefined' || !document.head) return false;
+  if (!document.getElementById(id)) {
+    const el = document.createElement('style');
+    el.id = id;
+    el.textContent = css;
+    document.head.appendChild(el);
+  }
+  return true;
+}
+
 export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
+  const toolStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   const { t, sessionId, phase, block, useDisclosure, openFile } = props;
   const { expanded, toggle } = useDisclosure();
   const { runs } = useLocalAgentRuns(sessionId);
@@ -412,7 +424,7 @@ export function LocalAgentDelegateToolView(props: ToolCallSlotProps) {
 
   return (
     <div className="dtr-tv">
-      <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>
+      {!toolStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
       <div className="dtr-tv-head">
         <button
           type="button"
@@ -558,9 +570,10 @@ export function LocalAgentStatusToolView(props: ToolCallSlotProps) {
       ? t('localAgentsChecking')
       : readyLabels.join(' · ');
 
+  const statusStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   return (
     <div className="dtr-tv">
-      <style>{TOOL_VIEW_STYLES}</style>
+      {!statusStylesMounted && <style>{TOOL_VIEW_STYLES}</style>}
       <div className="dtr-tv-head">
         <button
           type="button"
@@ -687,8 +700,9 @@ export function LocalAgentWorktreeToolView(props: ToolCallSlotProps) {
     : action === 'discard' ? t('localAgentsWorktreeDiscarded') : action === 'merge' ? t('wtMergedAgent') : t('wtReconciled');
   const detail = error ? (typeof data?.error === 'string' ? data.error : block.error?.message ?? raw)
     : typeof data?.reason === 'string' ? data.reason : typeof data?.commit === 'string' ? data.commit : rec?.detail ?? (data?.result as { message?: string } | undefined)?.message;
+  const wtStylesMounted = ensureStyleTag('dtr-tool-view-styles', TOOL_VIEW_STYLES + worktreeActionStyles);
   return <div className="dtr-tv">
-    <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>
+    {!wtStylesMounted && <style>{TOOL_VIEW_STYLES}{worktreeActionStyles}</style>}
     <div className="dtr-tv-card">
       <div className="dtr-tv-head"><span className="dtr-tv-dot" data-state={phase !== 'result' ? 'ongoing' : error ? 'error' : 'done'}/>
         <strong>{t(title)}</strong><span>{summary}</span>

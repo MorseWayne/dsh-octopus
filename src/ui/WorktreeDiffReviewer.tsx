@@ -1494,9 +1494,13 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [editingLine, jumpHunk, onClose]);
 
+  const dragCleanupRef = React.useRef<(() => void) | null>(null);
+  React.useEffect(() => () => { dragCleanupRef.current?.(); }, []);
+
   const startResizeTree = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    dragCleanupRef.current?.();
     const startX = event.clientX;
     const startWidth = treeWidth;
     let latest = startWidth;
@@ -1507,15 +1511,18 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       latest = clampDiffTreeWidth(startWidth + (moveEvent.clientX - startX));
       setTreeWidth(latest);
     };
-    const onUp = () => {
+    const cleanup = (persist: boolean) => {
+      dragCleanupRef.current = null;
       setDraggingTree(false);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
-      writeStoredNumber(STORAGE_DIFF_TREE_WIDTH, latest);
+      if (persist) writeStoredNumber(STORAGE_DIFF_TREE_WIDTH, latest);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
+    const onUp = () => cleanup(true);
+    dragCleanupRef.current = () => cleanup(false);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -1689,8 +1696,6 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
       data-mode={diffMode}
       data-wrap={wrapLines ? 'true' : 'false'}
     >
-      <style>{diffReviewerStyles}</style>
-
       <header className="oct-dv-bar">
         <div className="oct-dv-bar-left">
           <button type="button" className="oct-dv-btn oct-dv-btn-back" title={copy.backTitle} onClick={onClose}>

@@ -74,9 +74,10 @@ export function snapshotDependencies(path: string, destination: string, signal: 
 }
 
 function scanFiles(path: string, signal: AbortSignal, result: boolean, exactMode: boolean, inventory?: Inventory,
-  share?: { destination: string; links: Map<string, string> }): Files {
+  share?: { destination: string; links: Map<string, string> }, metadataOnly = false): Files {
   const root = openSync(path, directoryFlags);
   const files: Files = new Map();
+  const createdShareDirs = share ? new Set<string>() : undefined;
   let entries = 0;
   let total = 0;
   try {
@@ -120,6 +121,7 @@ function scanFiles(path: string, signal: AbortSignal, result: boolean, exactMode
           }
           if (excluded) continue;
           if (stat.size > (share ? 32 * 1024 * 1024 : maxFileBytes) || (total += stat.size) > (share ? 384 * 1024 * 1024 : maxBytes)) reject('snapshot size exceeded');
+          if (metadataOnly && !share && !result) continue;
           const bytes = Buffer.alloc(stat.size);
           let length = 0;
           while (length < bytes.length) {
@@ -134,15 +136,26 @@ function scanFiles(path: string, signal: AbortSignal, result: boolean, exactMode
             reject('file changed during inspection: ' + rel);
           // npm documents the literal placeholder below inside its executable
           // configuration definitions. Keep screening every other occurrence.
-          const text = (inventory || share) ? bytes.toString('utf8') : '';
-          const screened = share ? text.replaceAll(String.raw`-----BEGIN PRIVATE KEY-----\\nXXXX\\nXXXX\\n-----END PRIVATE KEY-----`, '') : text;
-          if (forbiddenText.test(screened)) {
-            if (result) reject('sensitive output: ' + rel);
-            continue;
+          const isBinary = share && bytes.includes(0);
+          if (!isBinary) {
+            const text = (inventory || share) ? bytes.toString('utf8') : '';
+            const screened = share ? text.replaceAll(String.raw`-----BEGIN PRIVATE KEY-----\\nXXXX\\nXXXX\\n-----END PRIVATE KEY-----`, '') : text;
+            if (forbiddenText.test(screened)) {
+              if (result) reject('sensitive output: ' + rel);
+              continue;
+            }
           }
           const file = { mode: exactMode ? stat.mode & 0o7777 : stat.mode & 0o111 ? 0o755 : 0o644, bytes };
-          if (share) materializeNativeFiles(share.destination, new Map([[rel, file]]));
-          else files.set(rel, file);
+          if (share) {
+            const target = join(share.destination, rel);
+            const targetDir = dirname(target);
+            if (!createdShareDirs!.has(targetDir)) {
+              mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+              createdShareDirs!.add(targetDir);
+            }
+            writeFileSync(target, file.bytes, { flag: 'wx', mode: file.mode });
+            chmodSync(target, file.mode);
+          } else files.set(rel, file);
         } finally { closeSync(fd); }
       }
     };
@@ -277,9 +290,9 @@ function sameInventory(expected: Inventory, current: Inventory) {
     reject('files outside the recorded task changes or a replaced file were found');
 }
 
-function inventoryAt(path: string, signal: AbortSignal) {
+function inventoryAt(path: string, signal: AbortSignal, metadataOnly = false) {
   const entries: Inventory = new Map();
-  const files = nativeInventory(path, signal, false, true, entries);
+  const files = scanFiles(path, signal, false, true, entries, undefined, metadataOnly);
   return { entries, files };
 }
 
@@ -290,7 +303,7 @@ function sealData(info: LocalAgentWorktreeInfo, git: string, entries: Inventory)
 export async function adoptNativeCheckout(info: LocalAgentWorktreeInfo) {
   managedIdentity(info);
   const git = await gitIdentity(info);
-  const {entries} = inventoryAt(info.path, new AbortController().signal);
+  const {entries} = inventoryAt(info.path, new AbortController().signal, true);
   writeFileSync(nativeSealPath(info.path), sealData(info, git, entries), {flag:'wx',mode:0o600});
 }
 
@@ -327,7 +340,7 @@ export async function validateNativeCheckout(info: LocalAgentWorktreeInfo, signa
   }
   const recorded = readSeal(info);
   if (recorded.git !== await gitIdentity(info, movedPath ?? info.path)) reject('Git index or branch changed');
-  sameInventory(new Map(recorded.entries), inventoryAt(movedPath ?? info.path, signal).entries);
+  sameInventory(new Map(recorded.entries), inventoryAt(movedPath ?? info.path, signal, true).entries);
   if (!movedPath) managedIdentity(info, recorded.generation);
 }
 

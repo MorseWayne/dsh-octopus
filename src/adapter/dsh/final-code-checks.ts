@@ -192,10 +192,10 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
   if (missing.length && performance.now() < deadline) {
     try {
       await withBaseline(async path => {
-        // Recreate build products in this one baseline checkout before testing,
-        // even when a previous checkout already supplied a cached build result.
-        const last = order.indexOf(missing.at(-1)!);
-        const scripts = finalScripts(path).filter(name => order.indexOf(name) <= last);
+        // Recreate build products in this one baseline checkout before testing.
+        const all = finalScripts(path);
+        const last = Math.max(...missing.map(name => all.indexOf(name)));
+        const scripts = last >= 0 ? all.slice(0, last + 1) : [];
         for (const name of missing) {
           if (!scripts.includes(name)) baseline.set(name, { status: 'missing_baseline_script', output: '', durationMs: 0 });
         }

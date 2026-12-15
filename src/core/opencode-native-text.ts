@@ -32,14 +32,18 @@ export function nativeTextModel(ref: string) {
 
 // Conservative screening, not a guarantee against transformed credentials.
 const field = /(?:\bkey|\baccess|\brefresh|authorization|cookie|password|client[_ -]?secret|api[_ -]?key|(?:access|refresh|id)[_ -]?token|secret|token|credential(?:[_ -]?id)?|ticket|textOffer|settings|baseURL|headers|\berror)["']?\s*[:=]/i;
-const key = /(?:\b(?:basic|bearer)\s+[\w+./=-]{6,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[\w-]{12,}|ya29\.[\w.-]{8,}|gsk_[\w-]{8,}|\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|[a-f0-9]{48})/i;
+const key = /(?:\b(?:basic|bearer)\s+[\w+./=-]{6,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[\w-]{12,}|ya29\.[\w.-]{8,}|gsk_[\w-]{8,}|\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|(?<![a-f0-9])[a-f0-9]{48}(?![a-f0-9]))/i;
 
 export function resemblesNativeSecret(text: string) {
   if (key.test(text)) return true;
   // Mistral API keys have no fixed prefix. Err on the side of withholding
-  // a high-diversity opaque identifier rather than returning a possible key.
+  // a high-diversity opaque identifier rather than returning a possible key,
+  // while sparing standard Git SHA-1/SHA-256 hex digests and ordinary code identifiers.
   for (const [word] of text.matchAll(/[A-Za-z0-9]{32,}|(?<![\w-])[\w-]{32}(?![\w-])/g)) {
-    if (new Set(word).size >= 12) return true;
+    if (new Set(word).size < 12) continue;
+    if (/^[a-f0-9]{40}$|^[a-f0-9]{64}$/.test(word)) continue;
+    if (/^[A-Za-z_]+$/.test(word) && !/[A-Z]{6,}/.test(word)) continue;
+    return true;
   }
   return false;
 }

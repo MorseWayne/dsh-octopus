@@ -247,7 +247,7 @@ export class AcpSessionPool extends EventEmitter {
   private disposed = false
   private traceSession = process.env.DSH_AGY_ACP_TRACE_SESSION
   private readonly quotaSamples = new Map<string, AccountQuotaSample>()
-  private readonly quotaReads = new Map<string, Promise<void>>()
+  private readonly quotaReads = new Map<string, { done: Promise<void>; controller: AbortController; waiters: number }>()
   private configQueue: Promise<void> = Promise.resolve()
   private catalogGeneration = 0
   private leaseRevision = 0
@@ -585,11 +585,28 @@ export class AcpSessionPool extends EventEmitter {
         if (!hasExpiredBucket) return
       }
     }
-    const pending = this.quotaReads.get(id)
-    if (pending) return pending
-    const task = this.probeAccountQuota(id, opts?.signal).finally(() => { if (this.quotaReads.get(id) === task) this.quotaReads.delete(id) })
-    this.quotaReads.set(id, task)
-    return task
+    let entry = this.quotaReads.get(id)
+    if (!entry) {
+      const controller = new AbortController()
+      const done = this.probeAccountQuota(id, controller.signal).finally(() => {
+        if (this.quotaReads.get(id)?.done === done) this.quotaReads.delete(id)
+      })
+      entry = { done, controller, waiters: 0 }
+      this.quotaReads.set(id, entry)
+    }
+    entry.waiters++
+    const signal = opts?.signal
+    const aborted = signal ? Promise.withResolvers<never>() : undefined
+    const listener = signal && aborted ? addAbortListener(signal, () => aborted.reject(signal.reason)) : undefined
+    try {
+      await (aborted ? Promise.race([entry.done, aborted.promise]) : entry.done)
+    } finally {
+      listener?.[Symbol.dispose]()
+      if (--entry.waiters === 0 && this.quotaReads.get(id) === entry) {
+        this.quotaReads.delete(id)
+        entry.controller.abort(signal?.reason)
+      }
+    }
   }
 
   private async probeAccountQuota(id: string, callerSignal?: AbortSignal): Promise<void> {
@@ -1650,6 +1667,7 @@ export class AcpSessionPool extends EventEmitter {
     let sessionId: string | undefined
     let client: AcpClient | undefined
     let closed: Promise<void> | undefined
+    let completedOk = false
     const stop = addAbortListener(signal, () => client?.dispose())
     try {
       validate()
@@ -1875,6 +1893,7 @@ export class AcpSessionPool extends EventEmitter {
       if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
       this.reportAccountSuccess(lease.accountId, model)
       validate()
+      completedOk = true
       return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(answer), ...(policyDenials ? { policyDenials } : {}), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(usage ? { usage } : {}) }
     } catch (err) {
       if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
@@ -1892,9 +1911,8 @@ export class AcpSessionPool extends EventEmitter {
       try { options.onPhase?.('teardown') } catch { /* Always release the client and lease. */ }
       stop[Symbol.dispose]()
       client?.dispose()
-      await closed
-      await lease.release()
-      if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
+      try { await closed } finally { await lease.release() }
+      if (!completedOk && signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
     }
   }
 
@@ -2138,6 +2156,12 @@ export class AcpSessionPool extends EventEmitter {
         }
         const resetAt = err instanceof Error && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
         this.reportAccountFailure(lease.accountId, usageModel, err, { resetAt })
+        if (isQuotaOrRateLimitError(err)) {
+          triedAccounts.add(lease.accountId)
+          if (triedAccounts.size < maxAccounts && !this.isStrictModelRoute(usageModel) && !runSignal.aborted) {
+            continue
+          }
+        }
         throw err
       } finally {
         genSignal.removeEventListener('abort',stopStale)
@@ -2675,7 +2699,13 @@ export class AcpSessionPool extends EventEmitter {
     this.accountCatalogs.delete(accountId)
     this.menuObservations.delete(accountId)
     this.restartCatalogProbe()
-    this.quotaSamples.delete(accountId); this.quotaReads.delete(accountId); this.accountProvider.clearQuotaSamples?.(accountId)
+    this.quotaSamples.delete(accountId)
+    const pendingQuota = this.quotaReads.get(accountId)
+    if (pendingQuota) {
+      this.quotaReads.delete(accountId)
+      pendingQuota.controller.abort()
+    }
+    this.accountProvider.clearQuotaSamples?.(accountId)
     this.publishMenu()
     let closed = 0
     for (const [key, session] of [...this.sessions.entries()]) {
@@ -2791,6 +2821,7 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   private emitStatus(): void {
+    if (this.listenerCount('statusDirty') > 0) this.emit('statusDirty')
     if (this.listenerCount('status') === 0) return
     this.emit('status', this.getStatus())
   }

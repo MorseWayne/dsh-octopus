@@ -29,9 +29,18 @@ try {
   process.exit(1)
 }
 
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+const shutdown = new AbortController()
+
 function writeOut(obj) {
+  if (process.stdout.destroyed || shutdown.signal.aborted) return
   process.stdout.write(JSON.stringify(obj) + '\n')
 }
+
+process.stdout.on('error', () => {
+  shutdown.abort()
+  process.exit(0)
+})
 
 function postJsonDirect(bodyStr, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -50,11 +59,19 @@ function postJsonDirect(bodyStr, timeoutMs) {
           'Content-Length': String(payload.length),
           Authorization: `Bearer ${BRIDGE_TOKEN}`,
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutMs)]),
       },
       (res) => {
         const chunks = []
-        res.on('data', (chunk) => chunks.push(chunk))
+        let total = 0
+        res.on('data', (chunk) => {
+          total += chunk.length
+          if (total > MAX_RESPONSE_BYTES) {
+            req.destroy(new Error('Bridge response exceeds size limit'))
+            return
+          }
+          chunks.push(chunk)
+        })
         res.once('end', () => {
           resolve({
             status: res.statusCode ?? 0,
@@ -74,7 +91,7 @@ async function forwardMessage(msg) {
   try {
     const res = await postJsonDirect(JSON.stringify(msg), BRIDGE_TIMEOUT_MS)
 
-    if (!hasId) return
+    if (!hasId || shutdown.signal.aborted) return
 
     if (res.status < 200 || res.status >= 300) {
       writeOut({
@@ -86,10 +103,10 @@ async function forwardMessage(msg) {
     }
 
     const text = res.text
-    if (!text.trim()) return
+    if (!text.trim() || process.stdout.destroyed) return
     process.stdout.write(text.trim() + '\n')
   } catch (err) {
-    if (!hasId) return
+    if (!hasId || shutdown.signal.aborted) return
     writeOut({
       jsonrpc: '2.0',
       id: msg.id,
@@ -99,6 +116,9 @@ async function forwardMessage(msg) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.once('close', () => {
+  shutdown.abort()
+})
 rl.on('line', (line) => {
   const trimmed = line.trim()
   if (!trimmed) return

@@ -35,7 +35,8 @@ export interface LoginSelection {
   directPublished?(outputs: [string,string][]): void;
   release(): void;
   preflight(signal: AbortSignal): Promise<void>;
-  bind(signal: AbortSignal, thread: string, mode: string, data: string, result: LoginResult): Promise<boolean>;
+  bind(signal: AbortSignal, thread: string, mode: string, data: string, result: LoginResult,
+    options?: { deferCommit?: boolean }): Promise<boolean | ((directFiles?: [string, string][]) => void)>;
   check(): void;
   invalidate(): void;
   revalidate(signal: AbortSignal): Promise<void>;
@@ -123,7 +124,8 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         }
         return models;
       } catch (error) {
-        if (revision === scope.revision) clearCatalog(scope);
+        const callerAborted = signal !== scope.controller.signal && signal.aborted && !scope.controller.signal.aborted;
+        if (revision === scope.revision && !callerAborted) clearCatalog(scope);
         if (nativeCatalogDiagnostic(error)) throw error;
         throw new OpenCodeFailure('opencode_auth');
       } finally {
@@ -255,7 +257,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
           store?.save(scope.command, scope.threads);
         },
         release() { scope.busy.delete(run); },
-        async bind(signal, thread, mode, data, result) {
+        async bind(signal, thread, mode, data, result, options) {
           check();
           if (turn.proposal || (previous && (previous.thread !== thread || previous.mode !== mode || previous.data !== data)) ||
               [...scope.threads.values()].some(b => b.thread === thread && b.run !== run))
@@ -269,9 +271,18 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
             if (previous) throw new OpenCodeFailure('opencode_session_mismatch');
             return false;
           }
-          if (scope.threads.size >= 512 && !previous) scope.threads.delete(scope.threads.keys().next().value!);
-          scope.threads.set(run, { run, owner, model, integration, write: turn.write, ...(effort && {effort}), turn: index, thread, mode, data, workspace: turn.workspace, history });
-          store?.save(scope.command, scope.threads);
+          const commit = (directFiles?: [string, string][]) => {
+            if (scope.threads.size >= 512 && !previous) scope.threads.delete(scope.threads.keys().next().value!);
+            scope.threads.set(run, {
+              run, owner, model, integration, write: turn.write,
+              ...(effort && { effort }),
+              ...(directFiles && { directFiles }),
+              turn: index, thread, mode, data, workspace: turn.workspace, history,
+            });
+            store?.save(scope.command, scope.threads);
+          };
+          if (options?.deferCommit) return commit;
+          commit();
           return true;
         },
         invalidate() { if (active === scope && scope.models.get(model) === integration) clearCatalog(scope); },

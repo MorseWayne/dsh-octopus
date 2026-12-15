@@ -148,18 +148,19 @@ async function ignored(repo: string, paths: string[]) {
 
 async function checkExtendedPermissions(paths: Iterable<string>, signal: AbortSignal) {
   const entries = [...new Set(paths)];
-  for (let i = 0; i < entries.length; i += 64) {
+  if (!entries.length) return;
+  signal.throwIfAborted();
+  try {
+    // Replacement cannot safely preserve unknown ACLs, labels or other xattrs.
+    // Inspect all paths in a single Python invocation via stdin instead of spawning per 64 paths.
+    const child = exec('/usr/bin/python3', ['-I', '-S', '-B', '-c',
+      'import os, sys; paths = [p for p in sys.stdin.read().split("\\0") if p]; sys.exit(any(os.listxattr(p, follow_symlinks=False) for p in paths))'],
+      { env: {}, cwd: '/', timeout: 10000, maxBuffer: 4096, signal });
+    child.child.stdin?.on('error', () => {}).end(entries.join('\0'));
+    await child;
+  } catch {
     signal.throwIfAborted();
-    try {
-      // Replacement cannot safely preserve unknown ACLs, labels or other xattrs.
-      // Inspect only their presence using the system Python, without loading site config.
-      await exec('/usr/bin/python3', ['-I', '-S', '-B', '-c',
-        'import os, sys; sys.exit(any(os.listxattr(p, follow_symlinks=False) for p in sys.argv[1:]))',
-        ...entries.slice(i, i + 64)], { env: {}, cwd: '/', timeout: 5000, maxBuffer: 4096, signal });
-    } catch {
-      signal.throwIfAborted();
-      refuse('extended permissions or attributes are present, or the system metadata check is unavailable');
-    }
+    refuse('extended permissions or attributes are present, or the system metadata check is unavailable');
   }
 }
 
@@ -322,7 +323,9 @@ export async function withDirectWorkspace<T>(repo: string, staging: string, stor
       const checkRecoveryParent = (path: string) => {
         if (pathGeneration(repo, path, false) !== recoveryParents.get(path)) refuse('rollback directory changed');
       };
-      for (const [path, before] of baseline.selected) assertFile(repo, path, before);
+      if (paths.length) {
+        for (const [path, before] of baseline.selected) assertFile(repo, path, before);
+      }
       for (const entry of paths) {
         if (entry.before) continue;
         const parts = entry.path.split('/');
@@ -389,7 +392,9 @@ function publish(repo: string, entries: Entry[], check: (path: string) => void, 
       try {
         checkRecoveryParent(entry.path);
         withNativeParent(repo, entry.path, false, [], destination => {
-          if (entry.placed && stat(destination)) {
+          if (entry.placed) {
+            const existing = stat(destination);
+            if (!existing) refuse('a competing deletion is preserved');
             const displaced = join(pinned, 'rollback-' + i);
             renameSync(destination, displaced);
             const current = stat(displaced)!;
@@ -397,10 +402,14 @@ function publish(repo: string, entries: Entry[], check: (path: string) => void, 
                 current.mtimeNs !== entry.placed.mtimeNs || current.size !== entry.placed.size ||
                 current.mode !== entry.placed.mode || !readFileSync(displaced).equals(entry.after.bytes)) {
               linkSync(displaced, destination);
+              unlinkSync(displaced);
               refuse('a competing edit is preserved');
             }
           }
-          if (entry.moved) linkSync(entry.moved, destination);
+          if (entry.moved) {
+            linkSync(entry.moved, destination);
+            unlinkSync(entry.moved);
+          }
         });
       } catch { conflicts.push(entry.path); }
     }

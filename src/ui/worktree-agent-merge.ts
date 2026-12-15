@@ -488,7 +488,12 @@ function writeSessionSmartMergeState(key: string, next: SessionSmartMergeState, 
 
 function writeSessionUiState(key: string, next: SessionSmartMergeUiState, notify = true): void {
   sessionSmartMergeUiStates.delete(key);
-  evictOldestIfNeeded(sessionSmartMergeUiStates, clearCompletionTimer);
+  evictOldestIfNeeded(sessionSmartMergeUiStates, evictedKey => {
+    clearCompletionTimer(evictedKey);
+    for (const [runId, entry] of activeDecisionByRun) {
+      if (normalizeSessionKey(entry.sessionId) === evictedKey) activeDecisionByRun.delete(runId);
+    }
+  });
   sessionSmartMergeUiStates.set(key, next);
   if (notify) notifySessionSmartMergeListeners();
 }

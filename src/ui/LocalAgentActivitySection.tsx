@@ -300,19 +300,31 @@ function useSidebarMerge(sessionId: string | undefined, rawRuns: readonly LocalA
   );
 }
 
+const LiveRunElapsed = React.memo(function LiveRunElapsed({
+  startedAt,
+  finishedAt,
+  durationMs,
+  live,
+}: {
+  startedAt: number;
+  finishedAt?: number | undefined;
+  durationMs?: number | undefined;
+  live: boolean;
+}) {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!live) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+  return <>{formatRunDuration(durationMs ?? Math.max(0, (finishedAt ?? now) - startedAt))}</>;
+});
+
 export function LocalAgentRunsCard({ t }: { t: Translate }) {
   const { runs: recent, loading, refresh, cancelRun } = useLocalAgentRuns(undefined);
   const runs = recent.filter(run => !run.sessionArchived);
   const { unreadIds, soundEnabled, setSoundEnabled, markRead } = useLocalAgentUnread();
-  const [now, setNow] = React.useState(() => Date.now());
-  const hasLive = runs.some(r => isLocalAgentRunLive(r.phase));
   const canOpen = canOpenLocalAgentRunInSidebar();
-
-  React.useEffect(() => {
-    if (!hasLive) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [hasLive]);
 
   return (
     <div className="dtr-la-card">
@@ -342,8 +354,6 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
         <div className="dtr-la-list" style={{ marginTop: 8 }}>
           {runs.slice(0, 10).map(run => {
             const live = isLocalAgentRunLive(run.phase);
-            const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
-            const duration = formatRunDuration(elapsedMs);
             const agent = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : '');
             const model = run.model ? `${run.model}${run.effort ? ` (${run.effort})` : ''}` : '';
             const tokens = summarizeRunTokens(run.usage);
@@ -371,7 +381,9 @@ export function LocalAgentRunsCard({ t }: { t: Translate }) {
                 {unreadIds.has(run.runId) && (
                   <span className="dtr-la-unread-tag">{t('localAgentsUnreadBadge')}</span>
                 )}
-                <span className="dtr-la-dur">{duration}</span>
+                <span className="dtr-la-dur">
+                  <LiveRunElapsed startedAt={run.startedAt} finishedAt={run.finishedAt} durationMs={run.durationMs} live={live} />
+                </span>
                 {live && run.canCancel && (
                   <button
                     type="button"

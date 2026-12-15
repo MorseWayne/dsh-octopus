@@ -259,7 +259,7 @@ export type FinalCheck = {
   newFailures?: string[];
 };
 
-export type CheckoutEntry = { blob: string; mode: '100644' | '100755' } | null;
+export type CheckoutEntry = { blob: string; mode: '100644' | '100755' | '120000' } | null;
 export type CheckoutSyncFile = {
   path: string;
   before: CheckoutEntry;

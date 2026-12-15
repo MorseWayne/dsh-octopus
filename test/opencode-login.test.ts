@@ -1561,3 +1561,75 @@ test('an approved service release cannot be paired with a different CLI release'
   await assert.rejects(f.delegate(target), /opencode_handshake/);
   assert.equal(peer.starts, 0);
 });
+
+test('loginProxyEnv forwards valid host proxy vars, mirrors casing, merges loopback NO_PROXY, and ignores secrets', async () => {
+  const { loginProxyEnv } = await import('../src/adapter/engines/opencode/login-session.ts');
+  assert.deepEqual(loginProxyEnv({ OPENAI_API_KEY: 'sk-secret', GEMINI_API_KEY: 'gk-secret' }), {});
+  assert.deepEqual(loginProxyEnv({
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    ALL_PROXY: 'socks5h://127.0.0.1:7891',
+    HTTP_PROXY: 'file:///etc/passwd',
+    NO_PROXY: 'example.internal, localhost',
+    OPENAI_API_KEY: 'sk-secret',
+  }), {
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    https_proxy: 'http://127.0.0.1:7890',
+    ALL_PROXY: 'socks5h://127.0.0.1:7891',
+    all_proxy: 'socks5h://127.0.0.1:7891',
+    NO_PROXY: 'example.internal,localhost,127.0.0.1,::1',
+    no_proxy: 'example.internal,localhost,127.0.0.1,::1',
+  });
+  assert.deepEqual(loginProxyEnv({ https_proxy: 'http://proxy.local:8080\ninjected=1' }), {});
+});
+
+test('createAcpTranscript translates standard ACP thinking, messageId splits, and incremental tool updates', async () => {
+  const { createAcpTranscript } = await import('../src/adapter/dsh/acp-transcript.ts');
+  const events: Array<{ kind: string; transcript?: Record<string, unknown> }> = [];
+  const t = createAcpTranscript({
+    turnIndex: 2,
+    onEvent: e => events.push({ kind: e.kind, ...(e.transcript ? { transcript: e.transcript as Record<string, unknown> } : {}) }),
+  });
+  t.update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: 'Inspecting ' } });
+  t.update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: 'config' } });
+  t.update({ sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'read', kind: 'read', status: 'pending' });
+  t.update({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress', rawInput: { path: '/workspace/package.json' } });
+  t.update({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', locations: [{ path: '/workspace/package.json', line: 3 }],
+    content: [{ type: 'content', content: { type: 'text', text: '{"version":"3.0.0"}' } }] });
+  t.update({ sessionUpdate: 'tool_call', toolCallId: 'c2', name: 'octopus_workspace', kind: 'other', status: 'in_progress', rawInput: { command: 'npm test' } });
+  t.update({ sessionUpdate: 'tool_call_update', toolCallId: 'c2', status: 'completed',
+    content: [{ type: 'content', content: { type: 'text', text: JSON.stringify({ exitCode: 0, stdout: 'ok', stderr: '' }) } }] });
+  t.update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'First ' } });
+  t.update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'part' } });
+  t.update({ sessionUpdate: 'agent_message_chunk', messageId: 'm3', content: { type: 'text', text: 'Second part' } });
+  t.finishText();
+
+  const settled = new Map<string, Record<string, unknown>>();
+  for (const e of events) if (e.transcript) settled.set(String(e.transcript.id), e.transcript);
+  assert.equal(settled.get('t2-thinking-1')?.text, 'Inspecting config');
+  assert.equal(settled.get('t2-thinking-1')?.streaming, false);
+  assert.equal(settled.get('t2-tool-c1')?.title, 'read package.json:3');
+  assert.equal(settled.get('t2-tool-c1')?.status, 'completed');
+  assert.equal(settled.get('t2-tool-c1')?.input, '{"path":"/workspace/package.json"}');
+  assert.equal(settled.get('t2-tool-c1')?.output, '{"version":"3.0.0"}');
+  assert.equal(settled.get('t2-tool-c2')?.command, 'npm test');
+  assert.equal(settled.get('t2-tool-c2')?.output, 'ok');
+  assert.equal(settled.get('t2-tool-c2')?.exitCode, 0);
+  assert.equal(settled.get('t2-message-2')?.text, 'First part');
+  assert.equal(settled.get('t2-message-3')?.text, 'Second part');
+  assert.equal(settled.get('t2-message-3')?.streaming, false);
+});
+
+test('native login runs record tool call details and streamed answers in transcript', async t => {
+  const f = await fixture(t);
+  const { runId } = await f.delegate(target);
+  const run = f.router.localAgents.tracker.get(runId, true)!;
+  const tool = run.transcript?.find(item => item.kind === 'tool');
+  assert.ok(tool && tool.kind === 'tool');
+  assert.equal(tool.toolName, 'read');
+  assert.equal(tool.title, 'read src/sample.ts');
+  assert.equal(tool.status, 'completed');
+  assert.equal(typeof tool.durationMs, 'number');
+  const messages = run.transcript?.filter(item => item.kind === 'message') ?? [];
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.text, 'SOURCE_WITNESS');
+});

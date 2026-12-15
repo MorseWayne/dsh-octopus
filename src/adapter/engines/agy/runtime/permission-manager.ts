@@ -1126,6 +1126,28 @@ export function isCodexAccountPath(target: string, stateDir?: string, includePar
  * store, system directory, or overly broad root (such as `/`, `~`, or `~/.dsh` itself).
  * Used for any read path outside `workspaceRoot`.
  */
+const STATIC_BLOCKED_SYSTEM_SUBTREES = ['/etc', '/private/etc', '/proc', '/sys', '/dev', '/root']
+const STATIC_BLOCKED_BROAD_DIRS = [
+  '/var', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt',
+  '/home', '/Users', '/tmp', '/var/tmp', '/private', '/private/var', '/private/tmp', '/System',
+]
+let cachedUnixProtectedPaths: { subtrees: string[]; broad: Set<string>; tmpNorm: string } | undefined
+
+function getUnixProtectedPaths() {
+  if (!cachedUnixProtectedPaths) {
+    const subtrees = [...new Set(STATIC_BLOCKED_SYSTEM_SUBTREES.flatMap(d => [d, canonicalOrLexical(d)]))]
+    const broad = new Set<string>()
+    for (const d of STATIC_BLOCKED_BROAD_DIRS) {
+      broad.add(normalizePathCase(d))
+      broad.add(normalizePathCase(canonicalOrLexical(d)))
+    }
+    const osTmp = os.tmpdir()
+    const tmpNorm = osTmp ? normalizePathCase(canonicalOrLexical(osTmp)) : ''
+    cachedUnixProtectedPaths = { subtrees, broad, tmpNorm }
+  }
+  return cachedUnixProtectedPaths
+}
+
 export function isProtectedExternalReadPath(realPath: string, stateDir?: string): boolean {
   if (!realPath || realPath.includes('\0') || !path.isAbsolute(realPath)) return true
   const normalized = normalizePathCase(realPath)
@@ -1187,22 +1209,12 @@ export function isProtectedExternalReadPath(realPath: string, stateDir?: string)
   }
 
   if (process.platform !== 'win32') {
-    const blockedSystemSubtrees = ['/etc', '/private/etc', '/proc', '/sys', '/dev', '/root']
-    for (const sysDir of blockedSystemSubtrees) {
-      const resolvedSys = canonicalOrLexical(sysDir)
-      if (isSubpathOf(realPath, resolvedSys) || isSubpathOf(realPath, sysDir)) return true
+    const unix = getUnixProtectedPaths()
+    for (const sysDir of unix.subtrees) {
+      if (isSubpathOf(realPath, sysDir)) return true
     }
-    const blockedExactBroadDirs = [
-      '/var', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt',
-      '/home', '/Users', '/tmp', '/var/tmp', '/private', '/private/var', '/private/tmp', '/System',
-    ]
-    for (const broad of blockedExactBroadDirs) {
-      if (normalized === normalizePathCase(broad) || normalized === normalizePathCase(canonicalOrLexical(broad))) {
-        return true
-      }
-    }
-    const osTmp = os.tmpdir()
-    if (osTmp && normalized === normalizePathCase(canonicalOrLexical(osTmp))) return true
+    if (unix.broad.has(normalized)) return true
+    if (unix.tmpNorm && normalized === unix.tmpNorm) return true
   }
 
   return false

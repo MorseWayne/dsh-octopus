@@ -67,7 +67,7 @@ async function checkPeer(proc: string, uid: number, port: number, socket: Socket
   const server = address(port), client = address(socket.localPort);
   // OpenCode 2.5.1 may defer accept for about one second when the client
   // hasn't sent data. Wait locally; never probe with a partial HTTP request.
-  for (const wait of [0, 20, 100, 1000, 400]) {
+  for (const wait of [0, 20, 50, 100, 200, 300, 500, 400]) {
     if (wait) await delay(wait, undefined, { signal });
     const table = await boundedRead('/proc/net/tcp', 4 * 1024 * 1024, signal);
     let inode: string | undefined;

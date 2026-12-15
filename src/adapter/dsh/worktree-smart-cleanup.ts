@@ -2,6 +2,29 @@ import type { SmartCleanupVerdict, WorktreeStorageItem } from '../../core/local-
 
 const fallback = (id: string): SmartCleanupVerdict => ({ id, verdict: 'confirm', reason: 'AI review was incomplete or invalid; inspect manually. / AI 核查未完成或结果无效，请手动检查。' });
 
+/** Count JSON object keys outside string literals to detect duplicate keys safely. */
+function countJsonObjectKeys(text: string): number {
+  let count = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') {
+        inString = false;
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j]!)) j++;
+        if (text[j] === ':') count++;
+      }
+    } else if (ch === '"') {
+      inString = true;
+    }
+  }
+  return count;
+}
+
 /** Treat incomplete, ambiguous or foreign model output as requiring confirmation. */
 export function parseSmartCleanupVerdicts(items: readonly WorktreeStorageItem[], text: string): SmartCleanupVerdict[] {
   const eligible = items.filter(item => item.classification !== 'live');
@@ -11,7 +34,7 @@ export function parseSmartCleanupVerdicts(items: readonly WorktreeStorageItem[],
   const fields = parsed.reduce((count: number, value: unknown) => count +
     (value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).length : 0), 0);
   // JSON.parse otherwise silently accepts duplicate object keys.
-  if (Array.from(text.matchAll(/"\s*:/g)).length !== fields) return eligible.map(item => fallback(item.id));
+  if (countJsonObjectKeys(text) !== fields) return eligible.map(item => fallback(item.id));
   const ids = new Set(eligible.map(item => item.id));
   const found = new Map<string, SmartCleanupVerdict | null>();
   for (const value of parsed) {

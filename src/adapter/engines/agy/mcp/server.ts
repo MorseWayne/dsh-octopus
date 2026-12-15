@@ -596,7 +596,7 @@ export class ReverseMcpBridge {
         notFound.push(reqName)
       }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ tools: found, ...(notFound.length ? { notFound } : {}) }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify({ tools: found, ...(notFound.length ? { notFound } : {}) }) }],
         isError: false,
       }
     }
@@ -641,7 +641,7 @@ export class ReverseMcpBridge {
     }
 
     return {
-      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
       isError: false,
     }
   }
@@ -657,19 +657,36 @@ export class ReverseMcpBridge {
     const now = Date.now()
     const path = join(directory, `dsh-${safeName}-${now}-${randomBytes(6).toString('hex')}.txt`)
     const full = Buffer.from(texts.join(''))
+    let spilled = false
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       const stat = await lstat(directory)
-      if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
-        return result
-      }
-      await writeFile(path, full, { flag: 'wx', mode: 0o600 })
-      if (now >= this.nextSpillCleanupAt) {
-        this.nextSpillCleanupAt = now + SPILL_TTL_MS
-        await pruneExpiredSpills(directory, now).catch(() => {})
+      if (stat.isDirectory() && (!process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o077) === 0))) {
+        await writeFile(path, full, { flag: 'wx', mode: 0o600 })
+        spilled = true
+        if (now >= this.nextSpillCleanupAt) {
+          this.nextSpillCleanupAt = now + SPILL_TTL_MS
+          await pruneExpiredSpills(directory, now).catch(() => {})
+        }
       }
     } catch {
-      return result
+      spilled = false
+    }
+    if (!spilled) {
+      // Preserve normal host results when spillover is unavailable (no spill file exists to read back),
+      // while still protecting ACP RPC / context windows from extreme multi-hundred-KiB payloads.
+      const HARD_FALLBACK_BYTES = 256 * 1024
+      if (full.length <= HARD_FALLBACK_BYTES) return result
+      const text = texts.join('')
+      const keepHead = 32_000
+      const keepTail = 16_000
+      const first = result.content.findIndex(block => block.type === 'text')
+      const content = result.content.filter((block, index) => block.type !== 'text' || index === first)
+      content[first] = {
+        type: 'text',
+        text: `${text.slice(0, keepHead)}\n\n... [output truncated in memory: ${full.length} bytes total; spillover unavailable] ...\n\n${text.slice(-keepTail)}`,
+      }
+      return { ...result, content }
     }
     const first = result.content.findIndex(block => block.type === 'text')
     const content = result.content.filter((block, index) => block.type !== 'text' || index === first)

@@ -398,9 +398,19 @@ export function SimpleMarkdown({ text, onOpenFile, className }: SimpleMarkdownPr
     return out;
   }, [text, onOpenFile]);
 
+  const mdStylesMounted = typeof document !== 'undefined' && Boolean(document.head) && (() => {
+    if (!document.getElementById('dtr-markdown-styles')) {
+      const el = document.createElement('style');
+      el.id = 'dtr-markdown-styles';
+      el.textContent = MARKDOWN_STYLES;
+      document.head.appendChild(el);
+    }
+    return true;
+  })();
+
   return (
     <>
-      <style>{MARKDOWN_STYLES}</style>
+      {!mdStylesMounted && <style>{MARKDOWN_STYLES}</style>}
       <div className={className ? `dtr-md ${className}` : 'dtr-md'}>{blocks}</div>
     </>
   );

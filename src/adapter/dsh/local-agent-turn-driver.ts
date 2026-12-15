@@ -60,6 +60,17 @@ export function resultPage(result: LocalAgentTurnResult, offset: number) {
   }
   const text = safeSlice(body.slice(offset), RESULT_PAGE_CHARS);
   const next = offset + text.length;
+  // Continuation pages carry only the slice and cursor; heavy metadata (taskReport,
+  // evidence, agentMerge, receipt) was already returned on page 0.
+  if (offset > 0) {
+    return {
+      runId: result.runId,
+      turn: result.turn,
+      status: result.status,
+      [field]: text,
+      ...(next < body.length ? { nextOffset: next } : {}),
+    };
+  }
   return { ...result, [field]: text, ...(next < body.length ? { nextOffset: next } : {}) };
 }
 
@@ -175,6 +186,13 @@ export class LocalAgentTurnDriver {
       if (saved.taskReport) payload.taskReport = saved.taskReport;
       if (saved.receipt) payload.receipt = saved.receipt;
       if (saved.persistenceWarning) payload.persistenceWarning = saved.persistenceWarning;
+      // Cap inline foreground responses to one result page so huge replies cannot
+      // flood the parent LLM context window; callers read more via local_agent_result.
+      if (typeof payload.response === 'string' && payload.response.length > RESULT_PAGE_CHARS) {
+        const sliced = safeSlice(payload.response, RESULT_PAGE_CHARS);
+        payload.response = sliced;
+        payload.nextOffset = sliced.length;
+      }
       return payload;
     }).finally(() => {
       entry.settled = true;
@@ -249,6 +267,7 @@ export class LocalAgentTurnDriver {
   noteActivity(runId: string, activity?: LocalTurnActivity): void {
     const entry = this.active.get(runId);
     if (!entry || entry.settled) return;
+    const prevLimit = this.stallLimitMs(entry);
     entry.lastActivityAt = Date.now();
     if (activity?.kind === 'tool') {
       if (activity.toolStatus === 'running') {
@@ -259,6 +278,7 @@ export class LocalAgentTurnDriver {
     } else if (activity?.kind === 'phase') {
       entry.activeTool = undefined;
     }
+    const resumedFromStall = entry.stallReported;
     if (entry.stallReported) {
       entry.stallReported = false;
       this.tracker.upsertTranscript(runId, {
@@ -269,7 +289,12 @@ export class LocalAgentTurnDriver {
         tone: 'info',
       });
     }
-    if (entry.notify) this.armStallTimer(entry);
+    const nextLimit = this.stallLimitMs(entry);
+    // Avoid clearing/re-creating the timer on every streamed delta: onStallTimeout
+    // already checks `elapsed < limit` and re-arms lazily when the deadline arrives.
+    if (entry.notify && (resumedFromStall || entry.stallTimer === undefined || nextLimit < prevLimit)) {
+      this.armStallTimer(entry);
+    }
   }
 
   private stallLimitMs(entry: ActiveTurn): number {

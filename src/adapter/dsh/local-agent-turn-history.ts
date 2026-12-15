@@ -25,14 +25,31 @@ export interface LocalAgentTurnResult {
 export type TurnReference = Pick<LocalAgentTurnResult, 'turn' | 'status' | 'agentMerge' | 'receipt' | 'callId' | 'persistenceWarning'>;
 const MAX_RETAINED_TURNS = 32;
 
+const ensuredDirs = new Set<string>();
+
 export function writePrivateJson(path: string, data: unknown): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const dir = dirname(path);
+  if (!ensuredDirs.has(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensuredDirs.add(dir);
+  }
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    try {
+      writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+      } else {
+        throw err;
+      }
+    }
     renameSync(temp, path);
-  } finally {
-    rmSync(temp, { force: true });
+  } catch (err) {
+    ensuredDirs.delete(dir);
+    try { rmSync(temp, { force: true }); } catch { /* ignore cleanup error */ }
+    throw err;
   }
 }
 

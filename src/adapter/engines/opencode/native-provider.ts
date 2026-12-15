@@ -97,7 +97,10 @@ export async function nativeProviderRelay(directory: string, model: string, sign
       });
       outgoing.on('close', () => outbound.destroy());
       outbound.end(bytes);
-    } catch { if (!outgoing.destroyed) outgoing.writeHead(400).end(); }
+    } catch {
+      if (!outgoing.headersSent && !outgoing.destroyed) outgoing.writeHead(400).end();
+      else if (!outgoing.destroyed) outgoing.destroy();
+    }
   });
   server.maxConnections = 8;
   server.on('connect', (_request, client) => client.destroy());

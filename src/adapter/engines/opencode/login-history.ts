@@ -40,7 +40,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
     row(instructions) && Array.isArray(instructions.data) && !instructions.data.length);
   // 2.5.1 returns a next cursor even on the last non-empty page. Never
   // authorize from a possibly truncated page or follow a peer-supplied URL.
-  verify(row(page) && Array.isArray(page.data) && page.data.length > 0 && page.data.length < 200);
+  verify(row(page) && !page.truncated && Array.isArray(page.data) && page.data.length > 0 && page.data.length <= 2000);
   const messages: unknown[] = page.data;
   const seal = (count: number) => hash([identity, messages.slice(0, count)]);
   const digest = seal(messages.length);

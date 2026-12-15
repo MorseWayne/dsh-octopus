@@ -154,6 +154,7 @@ async function execute(stateDir: string, run: LocalAgentExecutionRequest, signal
         run.onEvent?.({ kind: 'phase', summary: 'OpenCode session ready', threadId: thread });
       };
       const input: SandboxSession = { command: run.command, workspace, dataDir, signal, prompt: run.prompt, model: run.cliModel, selection,
+        ...(run.turnIndex !== undefined && { turnIndex: run.turnIndex }),
         ...(run.cliEffort !== undefined && { effort: run.cliEffort }),
         ...(run.openCodeProposal && { proposal: run.openCodeProposal }),
         ...(run.turnSkill && { turnSkill: run.turnSkill }),
@@ -344,7 +345,9 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       try {
         const signal = AbortSignal.any([caller, selection.signal]);
         const invoke = (checkout?: string) => loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
-          onLiveControl: run.onLiveControl,
+          onLiveControl: run.onLiveControl, ...(run.turnIndex !== undefined && { turnIndex: run.turnIndex }),
+          ...(run.systemInstructions && { systemInstructions: run.systemInstructions }),
+          ...(write && { deferCommit: true }),
           ...(run.openCodeImage && {image:run.openCodeImage}), ...(run.cliEffort && {effort:run.cliEffort}),
           ...(checkout && { checkout, direct }), ...(context && {context}), ...(turn.setup && { setup: turn.setup }), ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
           ...(run.turnSkill && { turnSkill: run.turnSkill }), ...(turn.requireLoad && { requireLoad: true }),
@@ -358,13 +361,17 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
           const { result, changed, outputs } = await withDirectWorkspace(path, stateDir, stateDir, signal, verify, invoke,
             changedFiles => run.onEvent?.({ kind: 'phase', summary: 'OpenCode direct publication complete', changedFiles }),
             turn.previous?.directFiles);
-          if (result.bound) selection.directPublished?.(outputs);
+          if (result.bound) {
+            if (result.commitBinding) result.commitBinding(outputs);
+            else selection.directPublished?.(outputs);
+          }
           return { response: result.answer, changedFiles: changed, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
             ...(result.bound && {threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
               ...(result.resumedVia && {resumedVia:result.resumedVia})}) };
         }
         const result = native ? await withNativeWorkspace(native, stateDir, signal, verify, invoke) : await invoke();
         signal.throwIfAborted();
+        if (result.bound) result.commitBinding?.();
         return { response: result.answer, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
           ...(result.bound && { threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
             ...(result.resumedVia && { resumedVia: result.resumedVia }) }) };
@@ -438,7 +445,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         try { run.checkOpenCodeTurn?.(); }
         catch (error) { revocation.abort(error); }
       };
-      const watcher = run.openCodeNative || run.openCodeDirect ? setInterval(check, 100) : undefined;
+      const watcher = run.openCodeNative || run.openCodeDirect ? setInterval(check, 500) : undefined;
       watcher?.unref();
       try {
         if (watcher) check();

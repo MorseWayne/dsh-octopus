@@ -378,9 +378,9 @@ function buildReviewMessages(
   const history = extractSessionHistory(agent.session)
   const pending = buildPendingNativeActionPayload(req, policy)
   const texts = [
-    `ENVIRONMENT\n${JSON.stringify(env, null, 2)}`,
+    `ENVIRONMENT\n${JSON.stringify(env)}`,
     ...history.map((entry) => JSON.stringify(entry)),
-    `PENDING_ACTION\n${JSON.stringify(pending, null, 2)}`,
+    `PENDING_ACTION\n${JSON.stringify(pending)}`,
   ]
   return texts.map((text) => ({
     role: 'user' as const,

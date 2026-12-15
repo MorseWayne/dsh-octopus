@@ -161,7 +161,8 @@ export async function runRootReview(host: MergeHost, owner: Agent, action: strin
   if (action !== 'integrate') await checkPins();
   else if (entries.some(entry => !entry.member.snapshot)) throw new Error('snapshot_changed');
   if (action === 'covered') {
-    retainCoveredWorktree(wt, host.baseDir!);
+    if (!host.baseDir) throw new Error('worktree_storage_unavailable');
+    retainCoveredWorktree(wt, host.baseDir);
     save(host, run.runId, { ...wt, mergedAt: Date.now(), mergedVia: 'agent', status: 'merged', acknowledgedWithoutProof: true },
       { ...receipt, stage: 'complete', status: 'merged', outcome: 'ai_covered', verified: false, evidence: reason!, reason: 'target_covers_task', cleanup: 'retained' });
     return { covered: true, verified: false, retained: true, reason };

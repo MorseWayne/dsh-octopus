@@ -752,9 +752,12 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeTab, fullDiffOpen, newTaskOpen, target, toggleRail]);
+  const railDragCleanupRef = React.useRef<(() => void) | null>(null);
+  React.useEffect(() => () => { railDragCleanupRef.current?.(); }, []);
   const startRailResize = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || railCollapsed) return;
     event.preventDefault();
+    railDragCleanupRef.current?.();
     const startX = event.clientX;
     const startWidth = railWidth;
     let latest = startWidth;
@@ -765,15 +768,18 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
       latest = clampRailWidth(startWidth + (moveEvent.clientX - startX));
       setRailWidth(latest);
     };
-    const onUp = () => {
+    const cleanup = (persist: boolean) => {
+      railDragCleanupRef.current = null;
       setDraggingRail(false);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
-      writeStoredNumber(STORAGE_RAIL_WIDTH, latest);
+      if (persist) writeStoredNumber(STORAGE_RAIL_WIDTH, latest);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
+    const onUp = () => cleanup(true);
+    railDragCleanupRef.current = () => cleanup(false);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -792,13 +798,29 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
     setFullDiffFocusFile(null);
   }, []);
   React.useSyncExternalStore(subscribeSessionSmartMerge, getSessionSmartMergeVersion, getSessionSmartMergeVersion);
-  const currentRuns = list.runs.filter(run => !run.sessionArchived);
-  const counts = { all: currentRuns.length, live: currentRuns.filter(r => isLocalAgentRunLive(r.phase)).length, changes: currentRuns.filter(r => isRunPendingMerge(r)).length };
-  const filteredRuns = currentRuns.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : isRunPendingMerge(r)));
-  const options = { locale: t('language'), unreadIds: unread.unreadIds };
-  const allGroups = groupWorkbenchRuns(currentRuns, sessionsById, options);
-  const groups = groupWorkbenchRuns(filteredRuns, sessionsById, { ...options, query });
-  const recentGroups = new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key));
+  const locale = t('language');
+  const currentRuns = React.useMemo(() => list.runs.filter(run => !run.sessionArchived), [list.runs]);
+  const counts = React.useMemo(() => ({
+    all: currentRuns.length,
+    live: currentRuns.filter(r => isLocalAgentRunLive(r.phase)).length,
+    changes: currentRuns.filter(r => isRunPendingMerge(r)).length,
+  }), [currentRuns]);
+  const filteredRuns = React.useMemo(
+    () => currentRuns.filter(r => filter === 'all' || (filter === 'live' ? isLocalAgentRunLive(r.phase) : isRunPendingMerge(r))),
+    [currentRuns, filter],
+  );
+  const allGroups = React.useMemo(
+    () => groupWorkbenchRuns(currentRuns, sessionsById, { locale, unreadIds: unread.unreadIds }),
+    [currentRuns, sessionsById, locale, unread.unreadIds],
+  );
+  const groups = React.useMemo(
+    () => groupWorkbenchRuns(filteredRuns, sessionsById, { locale, unreadIds: unread.unreadIds, query }),
+    [filteredRuns, sessionsById, locale, unread.unreadIds, query],
+  );
+  const recentGroups = React.useMemo(
+    () => new Set([...allGroups].sort((a, b) => b.latestActivityAt - a.latestActivityAt).slice(0, 3).map(group => group.key)),
+    [allGroups],
+  );
   const currentSessions = Object.entries(sessionsById ?? {}).filter(([, session]) => (session.retainedBy?.mainView ?? 0) > 0);
   const currentSession = currentSessions.length === 1 ? currentSessions[0]![0] : undefined;
   const selected = selectedRunId ?? (currentSession && currentRuns.find(run => run.sessionId === currentSession)?.runId) ?? currentRuns[0]?.runId;

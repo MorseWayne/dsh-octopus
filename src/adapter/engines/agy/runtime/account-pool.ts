@@ -644,7 +644,9 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     }
 
     // Neither an explicit preference nor stickiness can override the health/exclusion filter.
-    const stickyId = this.sessionSticky.get(sessionKey)
+    // Stateless synthetic keys (e.g. __auxiliary__, __catalog__) should balance across accounts rather than pin one.
+    const isSyntheticKey = sessionKey.startsWith('__')
+    const stickyId = isSyntheticKey ? undefined : this.sessionSticky.get(sessionKey)
     let chosen = candidates.find(c => c.profile.id === targetId)
       ?? candidates.find(c => c.profile.id === stickyId)
 
@@ -671,7 +673,7 @@ export class MultiAccountPool extends EventEmitter implements AccountProvider {
     }
     chosen.activeLeases += 1
     chosen.lastUsedAt = now
-    this.sessionSticky.set(sessionKey, chosen.profile.id)
+    if (!isSyntheticKey) this.sessionSticky.set(sessionKey, chosen.profile.id)
     this.emit('change')
 
     let released = false

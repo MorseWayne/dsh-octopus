@@ -80,11 +80,14 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       const accounts = engine.pool.getAccountHealthSnapshots().map(a => {
         const catalog = engine.pool.getAccountCatalogSnapshot(a.id);
         const unsupported = new Set(catalog?.unsupportedModels);
+        const preferredModels: string[] = [];
         for (const id of new Set([...models.map(m => m.id), ...(catalog?.models ?? [])])) {
           const rule = resolveModelAccountRoute(routing, id)?.rule;
           if (rule?.fallback === 'strict' && rule.accountId !== a.id) unsupported.add(id);
+          else if (rule && rule.accountId === a.id) preferredModels.push(id);
         }
         return { ...accountStatus(a, Date.now()),
+          ...(preferredModels.length ? { preferredModels } : {}),
           ...(catalog?.image !== undefined && { supportsImageAttachments: catalog.image }),
           ...(catalog ? { models: catalog.models.filter(id => !unsupported.has(id)), modelsComplete: catalog.complete } : {}),
           ...(unsupported.size ? { unsupportedModels: [...unsupported] } : {}),
@@ -101,13 +104,18 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       if (!engine.getConfig().enabled) throw new Error('Embedded AGY ACP unavailable');
       const profiles = engine.pool.getAccountHealthSnapshots();
       const id = request.accountId ?? (profiles.length === 1 ? profiles[0]?.id : undefined);
-      const check = () => {
+      const checkInitial = () => {
         const profile = engine.pool.getAccountHealthSnapshots().find(a => a.id === id);
         const account = profile && accountStatus(profile, Date.now());
         if (!id || !account?.signedIn || account.modelGroupQuotas?.[classifyModelFamily(request.cliModel)] === 'exhausted' ||
           !engine.accounts.isAccountEligible(id, request.cliModel)) throw new Error('Selected AGY account unavailable for this model');
       };
-      check();
+      const checkLive = () => {
+        if (!id || !engine.accounts.isAccountEligible(id, request.cliModel)) {
+          throw new Error('Selected AGY account unavailable for this model');
+        }
+      };
+      checkInitial();
       if (!id) throw new Error('Missing delegated account');
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]);
       const events = agyTranscript(request);
@@ -125,7 +133,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         },
         timeoutMs: request.timeoutMs,
         validate() {
-          check();
+          checkLive();
           const live = request.agyLiveTerminalPolicy?.();
           if (live && (!live.active || (request.allowWrite && !live.allowWrite))) throw new Error('AGY delegation authority expired');
         },

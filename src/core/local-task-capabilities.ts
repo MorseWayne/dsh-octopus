@@ -69,7 +69,7 @@ export function unavailableOperations(
   return `${agent} has no verified path for ${missing.join(', ')} in this ${readOnly ? 'read-only' : 'writable'} turn. Supply known workspace file paths or excerpts if sufficient, or select an executor supporting the required operation.`;
 }
 
-export const agyDispatchGuidance = 'For read-only AGY, confined runs support read-only terminal listing and search; supply known workspace file paths when running file-only, pass external reference files/dirs in read_paths (readPaths), and screenshots in image_paths (imagePaths). Declare required shell, directory listing or workspace search in constraints.';
+export const agyDispatchGuidance = 'For read-only AGY, confined runs support read-only terminal listing and search; supply known workspace file paths when running file-only, pass external reference files/dirs in read_paths, and screenshots in image_paths. Declare required shell, directory listing or workspace search in constraints.';
 
 export function agyReadOnlyGuidance(
   cwd: string,

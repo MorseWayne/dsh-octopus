@@ -155,10 +155,11 @@ export function registerAcpRoutes(
 ): () => void {
   const disposers: Array<() => void> = []
   const sseClients = new Set<ServerResponse>()
+  const sseCleanups = new Map<ServerResponse, () => void>()
   const throttleMs = Math.max(0, opts?.sseThrottleMs ?? 180)
   let listeningPoolStatus = false
   let lastPushAt = 0
-  let pendingSnapshot: StatusSnapshot | null = null
+  let dirtyPending = false
   let flushTimer: ReturnType<typeof setTimeout> | null = null
 
   const clearPendingBroadcast = (): void => {
@@ -166,58 +167,63 @@ export function registerAcpRoutes(
       clearTimeout(flushTimer)
       flushTimer = null
     }
-    pendingSnapshot = null
+    dirtyPending = false
   }
 
   const detachStatusListenerIfIdle = (): void => {
     if (sseClients.size > 0 || !listeningPoolStatus) return
-    pool.off('status', pushSnapshot)
+    pool.off('statusDirty', markStatusDirty)
     listeningPoolStatus = false
     clearPendingBroadcast()
   }
 
   const attachStatusListener = (): void => {
     if (listeningPoolStatus) return
-    pool.on('status', pushSnapshot)
+    pool.on('statusDirty', markStatusDirty)
     listeningPoolStatus = true
   }
 
-  const broadcastNow = (snap: StatusSnapshot): void => {
+  const broadcastNow = (): void => {
     if (sseClients.size === 0) return
     lastPushAt = Date.now()
-    const payload = `event: status\ndata: ${JSON.stringify(snap)}\n\n`
-    for (const res of sseClients) {
+    const payload = `event: status\ndata: ${JSON.stringify(pool.getStatus())}\n\n`
+    for (const res of [...sseClients]) {
+      if (res.writableEnded || res.destroyed) {
+        sseCleanups.get(res)?.()
+        continue
+      }
       try {
         res.write(payload)
       } catch {
-        sseClients.delete(res)
+        sseCleanups.get(res)?.()
       }
     }
     detachStatusListenerIfIdle()
   }
 
-  const pushSnapshot = (snap: StatusSnapshot): void => {
+  const markStatusDirty = (): void => {
     if (sseClients.size === 0) {
       detachStatusListenerIfIdle()
       return
     }
     if (throttleMs <= 0) {
-      broadcastNow(snap)
+      broadcastNow()
       return
     }
     const elapsed = Date.now() - lastPushAt
     if (flushTimer === null && elapsed >= throttleMs) {
-      broadcastNow(snap)
+      broadcastNow()
       return
     }
-    pendingSnapshot = snap
+    dirtyPending = true
     if (flushTimer === null) {
       const delay = Math.max(1, throttleMs - elapsed)
       flushTimer = setTimeout(() => {
         flushTimer = null
-        const next = pendingSnapshot
-        pendingSnapshot = null
-        if (next) broadcastNow(next)
+        if (dirtyPending) {
+          dirtyPending = false
+          broadcastNow()
+        }
       }, delay)
       flushTimer.unref?.()
     }
@@ -288,29 +294,55 @@ export function registerAcpRoutes(
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     })
-    res.write(`event: status\ndata: ${JSON.stringify(pool.getStatus())}\n\n`)
+    let cleaned = false
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      signal?.removeEventListener('abort', revoke)
+      if (heartbeat) {
+        clearInterval(heartbeat)
+        heartbeat = undefined
+      }
+      sseClients.delete(res)
+      sseCleanups.delete(res)
+      detachStatusListenerIfIdle()
+    }
+    const revoke = () => {
+      cleanup()
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.end() } catch { /* ignore */ }
+      }
+    }
+    sseCleanups.set(res, cleanup)
     sseClients.add(res)
     attachStatusListener()
+    res.once('close', cleanup)
+    res.on('error', cleanup)
+    req.once('close', cleanup)
+    signal?.addEventListener('abort', revoke, { once: true })
 
-    const heartbeat = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.write(`event: status\ndata: ${JSON.stringify(pool.getStatus())}\n\n`)
+      } catch {
+        cleanup()
+        return
+      }
+    }
+
+    heartbeat = setInterval(() => {
+      if (cleaned || res.writableEnded || res.destroyed) {
+        cleanup()
+        return
+      }
       try {
         res.write(': keepalive\n\n')
       } catch {
-        clearInterval(heartbeat)
-        sseClients.delete(res)
-        detachStatusListenerIfIdle()
+        cleanup()
       }
     }, 25_000)
     heartbeat.unref?.()
-
-    const revoke = () => { res.end() }
-    signal?.addEventListener('abort', revoke, { once: true })
-    req.on('close', () => {
-      signal?.removeEventListener('abort', revoke)
-      clearInterval(heartbeat)
-      sseClients.delete(res)
-      detachStatusListenerIfIdle()
-    })
   })
 
   addRoute('POST', '/config', async (req, res) => {
@@ -748,18 +780,22 @@ export function registerAcpRoutes(
 
   return () => {
     if (listeningPoolStatus) {
-      pool.off('status', pushSnapshot)
+      pool.off('statusDirty', markStatusDirty)
       listeningPoolStatus = false
     }
     clearPendingBroadcast()
-    for (const res of sseClients) {
-      try {
-        res.end()
-      } catch {
-        // ignore
+    for (const res of [...sseClients]) {
+      sseCleanups.get(res)?.()
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end()
+        } catch {
+          // ignore
+        }
       }
     }
     sseClients.clear()
+    sseCleanups.clear()
     for (const d of disposers) d()
   }
 }

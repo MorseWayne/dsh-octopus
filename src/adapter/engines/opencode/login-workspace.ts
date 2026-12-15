@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFile, realpath } from 'node:fs/promises';
@@ -17,7 +17,50 @@ const name = 'octopus';
 export const workspaceTool = name + '_workspace';
 const command = z.strictObject({ command: z.string().min(1).max(65536).refine(s => !s.includes('\0')) });
 const limit = 128 * 1024;
+const maxOutputBytes = 16 * 1024;
+const maxOutputKeepHead = 8 * 1024;
+const maxOutputKeepTail = 6 * 1024;
+const commandTimeoutMs = 60_000;
 const denied = () => new OpenCodeFailure('opencode_denied');
+
+function createBoundedStreamCollector(maxBytes = maxOutputBytes) {
+  const headChunks: Buffer[] = [];
+  let headBytes = 0;
+  let tail = Buffer.alloc(0);
+  let totalBytes = 0;
+  let truncated = false;
+  return {
+    push(chunk: Buffer) {
+      totalBytes += chunk.length;
+      if (!truncated && headBytes + chunk.length <= maxBytes) {
+        headChunks.push(chunk);
+        headBytes += chunk.length;
+        return;
+      }
+      if (!truncated) {
+        const joined = Buffer.concat([...headChunks, chunk]);
+        headChunks.length = 0;
+        headChunks.push(joined.subarray(0, maxOutputKeepHead));
+        headBytes = headChunks[0]!.length;
+        tail = joined.subarray(Math.max(headBytes, joined.length - maxOutputKeepTail));
+        truncated = true;
+        return;
+      }
+      if (chunk.length >= maxOutputKeepTail) {
+        tail = Buffer.from(chunk.subarray(chunk.length - maxOutputKeepTail));
+      } else {
+        const combined = Buffer.concat([tail, chunk]);
+        tail = combined.subarray(Math.max(0, combined.length - maxOutputKeepTail));
+      }
+    },
+    finish() {
+      if (!truncated) return { text: Buffer.concat(headChunks).toString('utf8'), truncated: false };
+      const omitted = Math.max(0, totalBytes - headBytes - tail.length);
+      const text = `${Buffer.concat(headChunks).toString('utf8')}\n...[truncated ${omitted} bytes]...\n${tail.toString('utf8')}`;
+      return { text, truncated: true };
+    },
+  };
+}
 
 // The authenticated ACP process never sees this writable mount. Commands have
 // no OpenCode binary, credential directory, repository metadata or network.
@@ -66,16 +109,44 @@ async function commandRunner(checkout: string, shares: Map<string,string>, temp:
       const dest = join(checkout, path);
       if (realpathSync.native(dest) !== dest || !lstatSync(dest).isDirectory()) throw denied();
     }
-    const child = execFile(bwrap, [...args, script], {
-      cwd: '/', env: {}, timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: limit, encoding: 'utf8',
-    }, (error, stdout, stderr) => {
-      signal.removeEventListener('abort', cancel);
-      if (signal.aborted || (error && typeof error.code !== 'number')) return reject(denied());
-      resolve(JSON.stringify({ exitCode: error?.code ?? 0, stdout, stderr }));
+    const child = spawn(bwrap, [...args, script], {
+      cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const stdout = createBoundedStreamCollector();
+    const stderr = createBoundedStreamCollector();
+    let timedOut = false;
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      fn();
+    };
     const cancel = () => { child.kill('SIGKILL'); };
     signal.addEventListener('abort', cancel, { once: true });
-    child.stdin?.end();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, commandTimeoutMs);
+    timer.unref?.();
+    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    child.once('error', () => finish(() => reject(denied())));
+    child.once('close', (code) => finish(() => {
+      if (signal.aborted) return reject(denied());
+      const out = stdout.finish();
+      const err = stderr.finish();
+      const exitCode = timedOut ? 124 : (typeof code === 'number' ? code : 1);
+      resolve(JSON.stringify({
+        exitCode,
+        stdout: out.text,
+        stderr: err.text,
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(out.truncated || err.truncated ? { truncated: true } : {}),
+      }));
+    }));
+    child.stdin.end();
   });
 }
 
@@ -126,6 +197,7 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
   let pending: Promise<string> | undefined;
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, async (req, res) => {
     const reply = (status: number, body?: unknown) => {
+      if (res.headersSent || res.destroyed) return;
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(body === undefined ? undefined : JSON.stringify(body));
     };

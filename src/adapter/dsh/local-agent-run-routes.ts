@@ -142,29 +142,36 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
         return Response.json({ error: 'not_found' }, { status: 404, headers: noStore });
       }
 
+      const deltaMode = params.get('delta') === '1';
       const encoder = new TextEncoder();
       let unsubscribe: (() => void) | undefined;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let onAbort: (() => void) | undefined;
       let closed = false;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = undefined;
+        }
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = undefined;
+        }
+        if (onAbort) {
+          request.signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const cleanup = () => {
+          const send = (event: string, data: unknown, essential = false) => {
             if (closed) return;
-            closed = true;
-            if (unsubscribe) {
-              unsubscribe();
-              unsubscribe = undefined;
-            }
-            if (heartbeat) {
-              clearInterval(heartbeat);
-              heartbeat = undefined;
-            }
-            request.signal.removeEventListener('abort', onAbort);
-          };
-
-          const send = (event: string, data: unknown) => {
-            if (closed) return;
+            // Drop non-essential intermediate streaming frames when client backpressure builds up.
+            if (!essential && controller.desiredSize !== null && controller.desiredSize <= 0) return;
             try {
               const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
               controller.enqueue(encoder.encode(payload));
@@ -173,7 +180,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
             }
           };
 
-          const onAbort = () => {
+          onAbort = () => {
             cleanup();
             try { controller.close(); } catch { /* already closed */ }
           };
@@ -184,13 +191,13 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
           if (runId) {
             const run = tracker.get(runId, true);
             if (!run) {
-              send('not_found', { runId });
+              send('not_found', { runId }, true);
               onAbort();
               return;
             }
-            send('snapshot', { run });
+            send('snapshot', { run }, true);
           } else {
-            send('snapshot', { runs: tracker.list(sessionId) });
+            send('snapshot', { runs: tracker.list(sessionId) }, true);
           }
 
           unsubscribe = tracker.subscribe((change) => {
@@ -198,19 +205,29 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
             if (runId) {
               if (change.runId !== runId) return;
               if (change.type === 'delete') {
-                send('not_found', { runId });
+                send('not_found', { runId }, true);
                 return;
               }
               const run = tracker.get(runId, true);
               if (run) send('update', { run });
               return;
             }
-            if (sessionId && change.sessionId && change.sessionId !== sessionId) return;
-            send('snapshot', { runs: tracker.list(sessionId) });
+            if (sessionId && change.sessionId !== sessionId) return;
+            if (deltaMode) {
+              if (change.type === 'delete') {
+                send('delete', { runId: change.runId }, true);
+              } else {
+                const run = tracker.get(change.runId, false);
+                if (run) send('upsert', { run });
+              }
+              return;
+            }
+            send('snapshot', { runs: tracker.list(sessionId) }, change.type === 'delete');
           });
 
           heartbeat = setInterval(() => {
             if (closed) return;
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) return;
             try {
               controller.enqueue(encoder.encode(': ping\n\n'));
             } catch {
@@ -220,15 +237,7 @@ export function localAgentStreamRoute(tracker: RunRouteTracker) {
           heartbeat.unref();
         },
         cancel() {
-          closed = true;
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = undefined;
-          }
-          if (heartbeat) {
-            clearInterval(heartbeat);
-            heartbeat = undefined;
-          }
+          cleanup();
         },
       });
 

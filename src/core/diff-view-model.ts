@@ -450,7 +450,7 @@ export function buildDiffFileViewModel(
     const line = lines[i]!;
     if (line.kind === 'meta') {
       if (line.text.startsWith('rename from ')) {
-        renamedFrom = line.text.slice('rename from '.length).trim();
+        if (!renamedFrom) renamedFrom = line.text.slice('rename from '.length).trim();
       } else if (line.text.startsWith('Binary files ') || line.text.startsWith('Binary file ')) {
         isBinary = true;
         binaryText = line.text;

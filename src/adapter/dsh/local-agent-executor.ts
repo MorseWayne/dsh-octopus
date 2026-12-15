@@ -29,6 +29,8 @@ export interface LocalAgentStreamEvent {
   detail?: string;
   threadId?: string;
   usage?: Record<string, unknown>;
+  /** When true, updates token usage metadata only without appending to events or clearing activeTool. */
+  usageOnly?: true;
   /** Optional rich transcript block (created or updated in place by `id`). */
   transcript?: LocalAgentTranscriptItem;
 }

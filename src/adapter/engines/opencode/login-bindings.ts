@@ -16,7 +16,7 @@ const binding = z.strictObject({
   mode: z.string().regex(/^octopus-(read|edit)-[a-f0-9]{24}$/),
   workspace: z.strictObject({ path: z.string().startsWith('/'), dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/) }),
   data: z.string().startsWith('/'),
-  history: z.strictObject({ digest, count: z.number().int().positive().lt(200), replay: digest, output: z.union([digest,z.literal('')]) }),
+  history: z.strictObject({ digest, count: z.number().int().positive().lte(2000), replay: digest, output: z.union([digest,z.literal('')]) }),
 });
 const document = z.strictObject({ version: z.literal(1), command: digest, threads: z.array(binding).max(512) });
 type Stored = z.infer<typeof binding>;

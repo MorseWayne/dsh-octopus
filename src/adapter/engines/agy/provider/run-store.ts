@@ -853,7 +853,17 @@ export class AcpRunStore {
 
   create(owner?: string, preEdit?: (tc: AcpToolCallUpdate) => NormalizedLocation[] | undefined): AcpRunRecording {
     const rec = new AcpRunRecording(undefined, owner, preEdit)
-    for (const run of this.runs.values()) if (run.owner === owner) this.superseded.add(run)
+    if (owner) {
+      for (const run of this.runs.values()) {
+        if (run.owner === owner) {
+          this.superseded.add(run)
+          if (!run.isReleased) {
+            if (!run.isSettled) run.requestCancel(new Error('Superseded by new turn'))
+            run.releaseRecording()
+          }
+        }
+      }
+    }
     this.runs.set(rec.id, rec)
     if (owner) {
       this.latestByOwner.set(owner, rec)
@@ -864,7 +874,7 @@ export class AcpRunStore {
     // ACP producer does not mean DSH has consumed the remaining continuation.
     const history = [...this.runs.values()].filter(run => run.canEvict)
     for (const old of history.slice(0, Math.max(0, history.length - MAX_FULL_SETTLED_RUNS))) old.compactSettled()
-    for (const old of history.slice(0, Math.max(0, this.runs.size - MAX_RETAINED_RUNS))) {
+    for (const old of history.slice(0, Math.max(0, history.length - MAX_RETAINED_RUNS))) {
       this.runs.delete(old.id)
       if (old.owner && this.latestByOwner.get(old.owner) === old) this.latestByOwner.delete(old.owner)
     }

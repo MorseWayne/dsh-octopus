@@ -181,6 +181,8 @@ export interface AgentAccountStatus {
   /** A selector for the original CLI channel. Never persist it as a managed identity. */
   implicit?: true;
   preferred?: boolean;
+  /** Models explicitly routed to this account (e.g. AGY per-model/family routing rules with fallback: 'auto'). */
+  preferredModels?: readonly string[];
   quota?: LocalAgentQuotaInfo;
   quotaState?: AgentQuotaHealth;
   modelGroupQuotas?: Readonly<Record<string, AgentQuotaHealth>>;

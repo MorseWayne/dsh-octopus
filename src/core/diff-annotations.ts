@@ -31,14 +31,47 @@ export interface DiffAnnotation {
 }
 
 const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+const DIFF_GIT_QUOTED_RE = /^diff --git "a\/((?:\\.|[^"\\])+)"\s+"b\/((?:\\.|[^"\\])+)"$/;
 const DIFF_GIT_RE = /^diff --git a\/(.+?)\s+b\/(.+)$/;
+
+function decodeGitQuotedPath(raw: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '\\' && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      if (/[0-7]/.test(next) && i + 3 < raw.length && /^[0-7]{3}$/.test(raw.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(raw.slice(i + 1, i + 4), 8));
+        i += 3;
+        continue;
+      }
+      const map: Record<string, number> = { n: 10, r: 13, t: 9, '\\': 92, '"': 34, a: 7, b: 8, f: 12, v: 11 };
+      if (next in map) {
+        bytes.push(map[next]!);
+        i += 1;
+        continue;
+      }
+    }
+    const encoded = new TextEncoder().encode(ch);
+    for (const b of encoded) bytes.push(b);
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
+}
 
 function stripQuotedPath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    return trimmed.slice(1, -1);
+    return decodeGitQuotedPath(trimmed.slice(1, -1));
   }
   return trimmed;
+}
+
+function matchDiffGitHeader(line: string): string | null {
+  const quoted = DIFF_GIT_QUOTED_RE.exec(line);
+  if (quoted) return decodeGitQuotedPath(quoted[2] || quoted[1] || 'unknown');
+  const plain = DIFF_GIT_RE.exec(line);
+  if (plain) return stripQuotedPath(plain[2] || plain[1] || 'unknown');
+  return null;
 }
 
 export function parseUnifiedDiff(diffText: string, filePath?: string): ParsedDiffFile[] {
@@ -69,9 +102,8 @@ export function parseUnifiedDiff(diffText: string, filePath?: string): ParsedDif
   for (const line of rawLines) {
     const index = lineIndex++;
     const idx = filePath ? `${filePath}:${index}` : index;
-    const diffMatch = DIFF_GIT_RE.exec(line);
-    if (diffMatch) {
-      const nextPath = stripQuotedPath(diffMatch[2] || diffMatch[1] || 'unknown');
+    const nextPath = matchDiffGitHeader(line);
+    if (nextPath !== null) {
       const file = ensureFile(nextPath);
       file.lines.push({
         id: `d-${idx}`,

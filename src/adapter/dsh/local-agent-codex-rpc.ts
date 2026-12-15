@@ -150,7 +150,10 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
     } catch (err) { stop(new Error(`Invalid Codex RPC frame: ${err}`)); }
   });
   child.stderr.setEncoding('utf8').on('data', (s: string) => { if (!home) stderr = (stderr + s).slice(-4096); });
-  child.on('error', stop);
+  child.on('error', err => {
+    if (!child.pid) closed.resolve();
+    stop(err);
+  });
   for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', stop);
   child.once('close', (code, signal) => {
     closed.resolve();
@@ -191,14 +194,23 @@ export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cw
       stop(new Error('Codex turn settled'));
       child.stdin.end();
       kill('SIGTERM');
+      const graceMs = req.killGraceMs ?? 1000;
       const grace = setTimeout(() => {
         kill('SIGKILL');
         child.stdin.destroy();
         child.stdout.destroy();
         child.stderr.destroy();
-      }, req.killGraceMs ?? 1000);
+      }, graceMs);
+      grace.unref?.();
+      const killClose = setTimeout(() => {
+        kill('SIGKILL');
+        child.unref?.();
+        closed.resolve();
+      }, graceMs + 1000);
+      killClose.unref?.();
       try { await closed.promise; } finally {
         clearTimeout(grace);
+        clearTimeout(killClose);
         // The leader may have exited while descendants still own the process group.
         if (process.platform !== 'win32') kill('SIGKILL');
       }
@@ -216,7 +228,49 @@ function display(value: unknown): string {
 function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
   const messages = new Map<string, string>();
   const items = new Map<string, LocalAgentTranscriptItem>();
+  const pendingEmit = new Map<string, LocalAgentTranscriptItem>();
+  const lastEmitById = new Map<string, number>();
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let messageLength = 0;
+
+  function flush() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+    if (!pendingEmit.size) return;
+    const now = Date.now();
+    const batch = [...pendingEmit.entries()];
+    pendingEmit.clear();
+    for (const [id, item] of batch) {
+      lastEmitById.set(id, now);
+      emit(item);
+    }
+  }
+
+  function scheduleEmit(id: string, next: LocalAgentTranscriptItem, immediate: boolean) {
+    if (immediate) {
+      pendingEmit.delete(id);
+      flush();
+      lastEmitById.set(id, Date.now());
+      emit(next);
+      return;
+    }
+    const now = Date.now();
+    const last = lastEmitById.get(id) ?? 0;
+    if (now - last >= 120) {
+      pendingEmit.delete(id);
+      lastEmitById.set(id, now);
+      emit(next);
+      return;
+    }
+    pendingEmit.set(id, next);
+    if (!flushTimer) {
+      flushTimer = setTimeout(flush, Math.max(20, 120 - (now - last)));
+      flushTimer.unref?.();
+    }
+  }
+
   function update(method: string, p: Fields) {
     const item = fields(p.item);
     const id = string(item.id ?? p.itemId);
@@ -229,6 +283,7 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
       'item/commandExecution/outputDelta': 'commandExecution',
     } as Record<string, string>)[method];
     const done = method === 'item/completed';
+    const isDelta = method.endsWith('Delta') || method.endsWith('/delta');
     const old = items.get(id);
     const now = Date.now();
     const base = { id: `codex-${id}`, startedAt: old && 'startedAt' in old ? old.startedAt : now, updatedAt: now };
@@ -274,10 +329,11 @@ function createTranscript(emit: (item: LocalAgentTranscriptItem) => void) {
         ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
       };
     }
+    const firstOutputDelta = type === 'commandExecution' && isDelta && !(old?.kind === 'tool' && old.output);
     items.set(id, next);
-    emit(next);
+    scheduleEmit(id, next, done || !isDelta || firstOutputDelta);
   }
-  return { update, response: () => [...messages.values()].filter(Boolean).join('\n\n') };
+  return { update, flush, response: () => [...messages.values()].filter(Boolean).join('\n\n') };
 }
 
 function requiredId(value: unknown, kind: string): string {
@@ -321,6 +377,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
       const turn = fields(p.turn);
       if (turn.id && turn.id !== turnId) return;
       active = false;
+      transcript.flush();
       if (turn.status === 'completed') completed.resolve();
       else completed.reject(new Error(string(fields(turn.error).message) || `Codex turn ${turn.status ?? 'failed'}`));
     } else if (method === 'thread/tokenUsage/updated') {
@@ -333,7 +390,7 @@ export async function runCodexRpcTask(req: CodexRpcExecutionRequest): Promise<Co
         const count = counts[source];
         if (typeof count === 'number') usage[key] = count;
       }
-      event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage });
+      event({ kind: 'phase', summary: 'Codex token usage updated', threadId, usage, usageOnly: true });
     } else if (method.startsWith('item/')) transcript.update(method, p);
   }
   const rpc = connectCodex(req, notify, req.managed?.home);

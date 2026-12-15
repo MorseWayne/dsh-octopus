@@ -141,15 +141,22 @@ export class LazyToolRegistry implements ToolRegistry {
     return buildDirectLazyCatalog(lazy)
   }
 
+  private hasLazyTools(scope?: ScopeKey): boolean {
+    for (const def of this.entries.getAll(scope)) {
+      if (resolveDirectToolExposure(def.name, this.policy) === 'lazy') return true
+    }
+    return false
+  }
+
   get(toolName: string, scope?: ScopeKey): ToolDefinition | undefined {
     if (this.isPassthrough(scope)) {
       return this.entries.get(toolName, scope)
     }
     if (toolName === DSH_DISCOVER_TOOLS_NAME) {
-      return this.partition(scope).lazy.length > 0 ? this.discoverTool : undefined
+      return this.hasLazyTools(scope) ? this.discoverTool : undefined
     }
     if (toolName === DSH_CALL_TOOL_NAME) {
-      return this.partition(scope).lazy.length > 0 ? this.callTool : undefined
+      return this.hasLazyTools(scope) ? this.callTool : undefined
     }
     if (resolveDirectToolExposure(toolName, this.policy) !== 'eager') {
       return undefined
@@ -257,7 +264,17 @@ export class LazyToolRegistry implements ToolRegistry {
         render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
       },
       projectContent: (exec) => this.projectedContent.get(exec.token),
-      isConcurrencySafe: () => false,
+      isConcurrencySafe: (args: Record<string, unknown>, exec?: { agent?: ScopeKey }) => {
+        const targetName = typeof args?.name === 'string' ? args.name.trim() : ''
+        if (!targetName || targetName === DSH_DISCOVER_TOOLS_NAME || targetName === DSH_CALL_TOOL_NAME) return false
+        if (resolveDirectToolExposure(targetName, this.policy) === 'off') return false
+        const targetDef = this.entries.get(targetName, exec?.agent)
+        if (!targetDef || typeof targetDef.isConcurrencySafe !== 'function') return false
+        const targetArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+          ? args.arguments
+          : {}
+        return Boolean(targetDef.isConcurrencySafe(targetArgs))
+      },
       execute: async (args, exec) => {
         const targetName = typeof args.name === 'string' ? args.name.trim() : ''
         if (!targetName || targetName === DSH_DISCOVER_TOOLS_NAME || targetName === DSH_CALL_TOOL_NAME) {

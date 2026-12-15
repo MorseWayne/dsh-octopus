@@ -621,13 +621,17 @@ export function OctopusSelect({
     }
   }, []);
 
+  const optionsRef = React.useRef(options);
+  optionsRef.current = options;
+
   const updatePosition = React.useCallback(() => {
     if (typeof window === 'undefined') return;
     const btn = buttonElRef.current;
     if (!btn) return;
+    const currentOptions = optionsRef.current;
     const rect = btn.getBoundingClientRect();
-    const estimatedRows = Math.min(options.length, 8);
-    const hasDetails = options.some((opt) => Boolean(opt.detail));
+    const estimatedRows = Math.min(currentOptions.length, 8);
+    const hasDetails = currentOptions.some((opt) => Boolean(opt.detail));
     const estimatedHeight = estimatedRows * (hasDetails ? 44 : 31) + (showSearch ? 42 : 12);
     setPosition(
       computeSelectPopoverPosition(
@@ -641,7 +645,7 @@ export function OctopusSelect({
         },
       ),
     );
-  }, [align, maxMenuWidth, minMenuWidth, options, showSearch]);
+  }, [align, maxMenuWidth, minMenuWidth, showSearch]);
 
   const closeMenu = React.useCallback((restoreFocus = false) => {
     setOpen(false);
@@ -679,14 +683,16 @@ export function OctopusSelect({
   }, [closeMenu, currentValue, isControlled, onChange]);
 
   React.useEffect(() => {
+    if (!open || !showSearch || typeof window === 'undefined') return;
+    const raf = requestAnimationFrame(() => {
+      searchElRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, showSearch]);
+
+  React.useEffect(() => {
     if (!open || typeof window === 'undefined' || typeof document === 'undefined') return;
     updatePosition();
-
-    if (showSearch) {
-      requestAnimationFrame(() => {
-        searchElRef.current?.focus({preventScroll:true});
-      });
-    }
 
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;

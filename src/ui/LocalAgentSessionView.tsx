@@ -2039,6 +2039,41 @@ export interface LocalAgentSessionInnerProps {
   onFullDiffFocusHandled?: () => void;
 }
 
+function ensureSessionViewStyles(): boolean {
+  if (typeof document === 'undefined' || !document.head) return false;
+  if (!document.getElementById('dtr-session-view-styles')) {
+    const el = document.createElement('style');
+    el.id = 'dtr-session-view-styles';
+    el.textContent = SESSION_VIEW_STYLES;
+    document.head.appendChild(el);
+  }
+  return true;
+}
+
+const LiveDuration = React.memo(function LiveDuration({
+  startedAt,
+  finishedAt,
+  durationMs,
+  live,
+}: {
+  startedAt: number;
+  finishedAt?: number | undefined;
+  durationMs?: number | undefined;
+  live: boolean;
+}) {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!live) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+  const elapsedMs = durationMs ?? Math.max(0, (finishedAt ?? now) - startedAt);
+  return <>{formatRunDuration(elapsedMs)}</>;
+});
+
+let cachedSessionStatuses: { agents: LocalAgentStatus[]; at: number } | undefined;
+const SESSION_STATUS_CACHE_MS = 30_000;
+
 export function LocalAgentSessionInner({
   runId,
   initialDiffOpen = false,
@@ -2052,15 +2087,17 @@ export function LocalAgentSessionInner({
   onCloseFullDiff,
   onFullDiffFocusHandled,
 }: LocalAgentSessionInnerProps) {
+  const stylesMounted = ensureSessionViewStyles();
   const { run, loading, notFound, error, refresh, cancel, resume, queueAction, handoff } = useLocalAgentRunDetail(runId);
-  const [now, setNow] = React.useState(() => Date.now());
   const [stopping, setStopping] = React.useState(false);
   const { draft, setDraft, sendDraft, pending, error: draftError } = useRunDraft(runId);
   const [steeringQueued, setSteeringQueued] = React.useState(false);
   const sending = pending === 'send';
   const openCode = run?.agent === 'opencode';
   const steering = pending === 'steer' || steeringQueued;
-  const sizeDraftInput = React.useCallback((node: HTMLTextAreaElement | null) => {
+  const draftInputRef = React.useRef<HTMLTextAreaElement | null>(null);
+  React.useLayoutEffect(() => {
+    const node = draftInputRef.current;
     if (!node) return;
     node.style.height = 'auto';
     if (draft) node.style.height = `${node.scrollHeight}px`;
@@ -2069,7 +2106,11 @@ export function LocalAgentSessionInner({
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = React.useState<string | null>(null);
-  const [rawAgentStatuses, setRawAgentStatuses] = React.useState<LocalAgentStatus[]>([]);
+  const [rawAgentStatuses, setRawAgentStatuses] = React.useState<LocalAgentStatus[]>(() =>
+    cachedSessionStatuses && Date.now() - cachedSessionStatuses.at < SESSION_STATUS_CACHE_MS
+      ? cachedSessionStatuses.agents
+      : [],
+  );
   const savedOpenCodeEnabled = rawAgentStatuses.find(s => s.id === 'opencode')?.enabled;
   const { agents: mergedStatuses, loginState, sameOrigin } = useMergedLocalStatuses(rawAgentStatuses, savedOpenCodeEnabled);
   const agentStatuses = mergedStatuses ?? rawAgentStatuses;
@@ -2152,9 +2193,14 @@ export function LocalAgentSessionInner({
   }, [run, live]);
 
   React.useEffect(() => {
+    if (cachedSessionStatuses && Date.now() - cachedSessionStatuses.at < SESSION_STATUS_CACHE_MS) {
+      setRawAgentStatuses(cachedSessionStatuses.agents);
+      return;
+    }
     const controller = new AbortController();
     void fetchLocalAgentStatuses({ refresh: false, signal: controller.signal }).then(res => {
       if (!controller.signal.aborted && res.ok) {
+        cachedSessionStatuses = { agents: res.agents, at: Date.now() };
         setRawAgentStatuses(res.agents);
       }
     });
@@ -2175,10 +2221,7 @@ export function LocalAgentSessionInner({
     if (!live) {
       setStopping(false);
       setSteeringQueued(false);
-      return;
     }
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
   }, [live]);
 
   const transcriptCount = run?.transcript?.length ?? 0;
@@ -2297,7 +2340,7 @@ export function LocalAgentSessionInner({
   if (loading && !run) {
     return (
       <div className="dtr-sv">
-        <style>{SESSION_VIEW_STYLES}</style>
+        {!stylesMounted && <style>{SESSION_VIEW_STYLES}</style>}
         <div className="dtr-sv-empty">{t('localAgentsSessionLoading')}</div>
       </div>
     );
@@ -2306,7 +2349,7 @@ export function LocalAgentSessionInner({
   if (notFound || !run) {
     return (
       <div className="dtr-sv">
-        <style>{SESSION_VIEW_STYLES}</style>
+        {!stylesMounted && <style>{SESSION_VIEW_STYLES}</style>}
         <div className="dtr-sv-empty">{error ? `${t('localAgentsSessionNotFound')} (${error})` : t('localAgentsSessionNotFound')}</div>
       </div>
     );
@@ -2314,7 +2357,7 @@ export function LocalAgentSessionInner({
 
   const agentName = run.agentLabel ?? (run.agent ? formatLocalAgentLabel(run.agent) : t('localAgentsPanelSectionTitle'));
   const modelSpec = run.model ? `${run.model}${run.effort ? ` · ${run.effort}` : ''}` : undefined;
-  const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? now) - run.startedAt);
+  const elapsedMs = run.durationMs ?? Math.max(0, (run.finishedAt ?? run.updatedAt) - run.startedAt);
   const tokens = summarizeRunTokens(run.usage);
   const reviewVerdict = run.review?.status === 'reviewed'
     ? (typeof (run.review.decision as { decision?: unknown } | undefined)?.decision === 'string'
@@ -2371,7 +2414,7 @@ export function LocalAgentSessionInner({
 
   const session = (
     <div className="dtr-sv">
-      <style>{SESSION_VIEW_STYLES}</style>
+      {!stylesMounted && <style>{SESSION_VIEW_STYLES}</style>}
 
       <div className="dtr-sv-header">
         <div className="dtr-sv-top">
@@ -2412,7 +2455,7 @@ export function LocalAgentSessionInner({
               {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}
             </button>}
             <details className="oct-routing-details"><summary>{t('octopusRoutingDetails')}</summary><div className="oct-routing-tray oct-session-meta">
-              <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? (reviewOnlyWorktree ? t('wtReviewOnlyLabel') : t('localAgentsWorktreeTag')) : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag'), formatRunDuration(elapsedMs), tokens].filter(Boolean).join(' · ')}</p>
+              <p>{[phaseLabel(run.phase, t, run.receipt), agentName, modelSpec, isBuiltinId(run.category) ? BUILTINS[run.category][t('language') === 'zh' ? 'zh' : 'en'].name : run.category, run.worktree ? (reviewOnlyWorktree ? t('wtReviewOnlyLabel') : t('localAgentsWorktreeTag')) : run.readOnly ? t('localAgentsReadOnlyTag') : t('localAgentsWriteTag')].filter(Boolean).join(' · ')} · <LiveDuration startedAt={run.startedAt} finishedAt={run.finishedAt} durationMs={run.durationMs} live={live} />{tokens ? ` · ${tokens}` : ''}</p>
               {parentSessionTitle && <p>{t('octopusParentSession')}: {parentSessionTitle}</p>}
               {run.accountId && <p>{t(openCode ? 'routeLegacyBinding' : 'octopusAccount')}: {displayAccount(run.accountId, currentAgentStatus?.accounts, t('octopusAccount'))}</p>}
               {run.evidence?.approvalPolicy && <p>{t('octopusApproval')}: {executionLabel(run.evidence.approvalPolicy, t)}</p>}
@@ -2739,7 +2782,7 @@ export function LocalAgentSessionInner({
             <textarea
               className="dtr-sv-textarea"
               rows={2}
-              ref={sizeDraftInput}
+              ref={draftInputRef}
               value={draft}
               disabled={sending || steering}
               placeholder={live ? t('localAgentsQueuePlaceholder') : t('localAgentsResumePlaceholder')}

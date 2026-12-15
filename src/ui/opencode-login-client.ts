@@ -263,12 +263,17 @@ export function useMergedLocalStatuses(
   const eligibleToQuery = sameOrigin && savedOpenCodeEnabled === true &&
     isTrustedOpenCodeStatus(openCode, { savedEnabled: savedOpenCodeEnabled });
 
+  const loadedProbedAtRef = React.useRef<number | undefined>(undefined);
   React.useEffect(() => {
     if (!sameOrigin || savedOpenCodeEnabled === false) {
+      loadedProbedAtRef.current = undefined;
       store.reset();
       return;
     }
     if (eligibleToQuery) {
+      const snap = store.snapshot();
+      if (snap.loaded && !snap.error && loadedProbedAtRef.current === openCode?.probedAt) return;
+      loadedProbedAtRef.current = openCode?.probedAt;
       void store.loadStatus();
     }
   }, [store, sameOrigin, savedOpenCodeEnabled, eligibleToQuery, openCode?.probedAt]);

@@ -326,6 +326,7 @@ async function runSetupCommand(
         OCTOPUS_WORKTREE_BRANCH: branch,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: !isWin,
       windowsHide: true,
     });
     let outputTail = '';
@@ -333,10 +334,23 @@ async function runSetupCommand(
     const appendTail = (chunk: Buffer | string) => {
       outputTail = (outputTail + String(chunk)).slice(-1200);
     };
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        if (isWin) child.kill(sig);
+        else process.kill(-child.pid, sig);
+      } catch { /* process group already exited */ }
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      killGroup('SIGTERM');
+      const escalate = setTimeout(() => {
+        killGroup('SIGKILL');
+        child.unref?.();
+      }, 1000);
+      escalate.unref?.();
+      child.once('close', () => clearTimeout(escalate));
       resolveCmd({ ok: false, error: `Worktree setup command timed out after ${Math.round(SETUP_COMMAND_TIMEOUT_MS / 1000)}s` });
     }, SETUP_COMMAND_TIMEOUT_MS);
     child.stdout?.on('data', appendTail);
@@ -551,9 +565,9 @@ async function syncWorkspace(repoRoot: string, path: string, base: string, runId
   }
   // A force-added file can be tracked in the source index but ignored in this checkout.
   const ignored = await git(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
-  for (const rel of ignored.stdout.split('\0')) {
-    if (!rel || !trackedPaths.has(rel)) continue;
-    await git(path, ['--literal-pathspecs', 'add', '-f', '--', rel]);
+  const forceAdd = ignored.stdout.split('\0').filter(rel => rel && trackedPaths.has(rel));
+  for (let i = 0; i < forceAdd.length; i += 128) {
+    await git(path, ['--literal-pathspecs', 'add', '-f', '--', ...forceAdd.slice(i, i + 128)]);
   }
   if (!(await git(path, ['status', '--porcelain', '-uall'])).stdout) return {};
   await git(path, ['add', '-A']);
@@ -678,7 +692,13 @@ export async function createLocalAgentWorktree(
     }
   } catch (err) {
     if (native) {
-      mkdirSync(nativeJournalPath(worktreePath), { mode: 0o700, recursive: true });
+      let cleaned = false;
+      try {
+        await runNativeGit(repoRoot, ['worktree', 'remove', '--force', worktreePath]);
+        await runNativeGit(repoRoot, ['branch', '-D', '--', branch]).catch(() => {});
+        cleaned = !lstatSync(worktreePath, { throwIfNoEntry: false });
+      } catch { /* fall through to safety guard */ }
+      if (!cleaned) mkdirSync(nativeJournalPath(worktreePath), { mode: 0o700, recursive: true });
     } else await discardLocalAgentWorktree({ path: worktreePath, branch, repoRoot, baseCommit, baseBranch, status: 'active' });
     throw err;
   }
@@ -813,14 +833,14 @@ function applyNumstat(files: Map<string, LocalAgentDiffFile>, output: string): v
   }
 }
 
-function inspectUntracked(root: string, path: string, byteLimit: number, patch: boolean) {
+function inspectUntracked(root: string, path: string, byteLimit: number, patch: boolean, cachedRealRoot?: string) {
   const full = join(root, path);
   const file: LocalAgentDiffFile = { path, status: 'untracked', additions: 0, deletions: 0, generated: isGeneratedDiffPath(path) };
   let diff = '';
   let tooLarge = false;
   let missing = false;
   try {
-    if (!isWithinRoot(realpathSync(root), realpathSync(dirname(full)))) throw new InvalidDiffPath('File path leaves the worktree');
+    if (!isWithinRoot(cachedRealRoot ?? realpathSync(root), realpathSync(dirname(full)))) throw new InvalidDiffPath('File path leaves the worktree');
     const stat = lstatSync(full);
     file.sizeBytes = stat.size;
     const quote = (name: string) => /[\t\n\r"\\]/.test(name) ? JSON.stringify(name) : name;
@@ -843,7 +863,7 @@ function inspectUntracked(root: string, path: string, byteLimit: number, patch: 
       if (file.binary) {
         if (patch) diff = header + `Binary file ${path} added (${stat.size} bytes)\n`;
       } else if (!tooLarge) {
-        for (const byte of bytes) if (byte === 10) file.additions++;
+        for (let pos = bytes.indexOf(10); pos !== -1; pos = bytes.indexOf(10, pos + 1)) file.additions++;
         if (bytes.length && bytes.at(-1) !== 10) file.additions++;
         if (patch) {
           const content = bytes.toString('utf8').replace(/\r\n/g, '\n');
@@ -865,11 +885,11 @@ function inspectUntracked(root: string, path: string, byteLimit: number, patch: 
 }
 
 async function trackedPatch(root: string, base: string, paths: string[], limit: number, native = false) {
-  const args = ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', base, '--', ...paths];
+  const args = ['-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', base, '--', ...paths];
   let patch: string;
   try {
     patch = (await execFileAsync(native ? '/usr/bin/git' : 'git',
-      native ? [...nativeGitFlags, ...args.slice(0, 2), '--no-textconv', ...args.slice(2)] : args,
+      native ? [...nativeGitFlags, ...args.slice(0, 4), '--no-textconv', ...args.slice(4)] : args,
       { cwd: root, ...(native && { env: nativeGitEnv }), timeout: GIT_TIMEOUT_MS,
       encoding: 'utf8', maxBuffer: 4 * (limit + 1) })).stdout;
   } catch (err) {
@@ -894,9 +914,10 @@ async function collectChangeManifest(
   const files = trackedChanges(names.stdout);
   applyNumstat(files, stats.stdout);
   const excludedSymlinks = getExcludedSymlinks();
+  const realRoot = realpathSync(worktreePath);
   for (const rel of others.stdout.split('\0')) {
     if (!rel || excludedSymlinks.has(rel)) continue;
-    const { file, missing } = inspectUntracked(worktreePath, rel, MAX_UNTRACKED_FILE_BYTES, false);
+    const { file, missing } = inspectUntracked(worktreePath, rel, MAX_UNTRACKED_FILE_BYTES, false, realRoot);
     if (!missing) files.set(rel, file);
   }
   for (const rel of excludedSymlinks) files.delete(rel);
@@ -1098,8 +1119,9 @@ async function snapshotTree(repo: string, head: string, specs: string[], opts: S
   // Keep force-added ignored files that are tracked only in the real index.
   if (staged) {
     const added = await workspaceGit(repo, ['diff', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', head, ...specs], opts.env);
-    for (const path of added.stdout.split('\0').filter(Boolean)) {
-      if (lstatSync(join(repo, path), { throwIfNoEntry: false })) await indexGit(['--literal-pathspecs', 'add', '-f', '--', path]);
+    const present = added.stdout.split('\0').filter(p => p && lstatSync(join(repo, p), { throwIfNoEntry: false }));
+    for (let i = 0; i < present.length; i += 128) {
+      await indexGit(['--literal-pathspecs', 'add', '-f', '--', ...present.slice(i, i + 128)]);
     }
   }
   await indexGit(['add', '-A', ...specs]);
@@ -1164,8 +1186,10 @@ async function commitAgentChanges(info: LocalAgentWorktreeInfo, message: string)
 
 async function remainingConflictMarkers(repo: string, tree: string, paths: string[], env: NodeJS.ProcessEnv) {
   try {
+    // Only match actual Git conflict boundaries (<<<<<<< / >>>>>>> / |||||||) so
+    // standalone Markdown Setext headings ("=======") are never misclassified as conflicts.
     const result = await workspaceGit(repo, ['--literal-pathspecs', 'grep', '--no-color', '-I', '-l', '-z', '-E',
-      '-e', '^<{7,}( |$)', '-e', '^>{7,}( |$)', '-e', '^={7,}$', '-e', '^[|]{7,}( |$)', tree, '--', ...paths], env);
+      '-e', '^<{7,}( |$)', '-e', '^>{7,}( |$)', '-e', '^[|]{7,}( |$)', tree, '--', ...paths], env);
     return result.stdout.split('\0').filter(Boolean).map(path => path.slice(tree.length + 1));
   } catch (err) {
     if ((err as { code?: number }).code === 1) return [];
@@ -1667,8 +1691,9 @@ function backupPatchPaths(root: string, paths: string[], dir: string) {
     for (const path of [...absent, ...files.keys()].sort((a, b) => b.length - a.length)) {
       if (inspectParentChain(repo, path) !== 'ok') continue;
       const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat?.isDirectory()) rmdirSync(path);
-      else if (stat) rmSync(path);
+      if (stat?.isDirectory()) {
+        try { rmdirSync(path); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw err; }
+      } else if (stat) rmSync(path);
     }
     for (const path of directories) {
       const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -1736,20 +1761,36 @@ export async function mergeLocalAgentWorktree(runId: string, info: LocalAgentWor
           const index = !main.dirty ? resolve(repo, (await runGit(repo, ['rev-parse', '--git-path', 'index'])).stdout.trim()) : undefined;
           if (index) copyFileSync(index, savedIndex);
           if (shouldCommit) writeFileSync(pathFile, paths.join('\0') + '\0');
-          await runGit(repo, ['apply', ...args]);
-          if (shouldCommit) {
-            try {
+          try {
+            await runGit(repo, ['apply', ...args]);
+            if (shouldCommit) {
               // A squash may coexist with unrelated staged edits. Never include
               // the rest of the user's index in the task commit.
               await runGit(repo, [...author, '--literal-pathspecs', 'commit', '--only', '-m', message, ...selection]);
-            } catch (err) {
-              try { restoreFiles(); }
-              finally {
-                if (index) copyFileSync(savedIndex, index);
-                else await runGit(repo, ['--literal-pathspecs', 'restore', '--staged', '--source=' + main.head, ...selection]);
-              }
-              throw err;
             }
+          } catch (err) {
+            try { restoreFiles(); }
+            finally {
+              if (index) {
+                const lock = index + '.lock';
+                let fd: number | undefined;
+                let replaced = false;
+                try {
+                  fd = openSync(lock, 'wx', 0o600);
+                  writeFileSync(fd, readFileSync(savedIndex));
+                  closeSync(fd);
+                  fd = undefined;
+                  renameSync(lock, index);
+                  replaced = true;
+                } finally {
+                  if (fd !== undefined) closeSync(fd);
+                  if (!replaced) rmSync(lock, { force: true });
+                }
+              } else {
+                await runGit(repo, ['--literal-pathspecs', 'restore', '--staged', '--source=' + main.head, ...selection]);
+              }
+            }
+            throw err;
           }
         }
         if (!main.dirty || strategy === 'squash') commit = (await runGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
@@ -1835,7 +1876,7 @@ async function removeNativeCheckout(info: LocalAgentWorktreeInfo, baseDir: strin
   check();
   await runNativeGit(info.repoRoot, ['worktree', 'remove', '--force', quarantined]);
   if (lstatSync(quarantined, { throwIfNoEntry: false })) throw new Error('Native Git removal did not remove the quarantined worktree.');
-  await runNativeGit(info.repoRoot, ['update-ref', '-d', 'refs/heads/' + info.branch, info.baseCommit]);
+  await runNativeGit(info.repoRoot, ['update-ref', '-d', 'refs/heads/' + info.branch, info.baselineCommit ?? info.baseCommit]);
   unlinkSync(nativeSealPath(info.path));
   unlinkSync(recovery);
   rmdirSync(journal);
@@ -1863,13 +1904,14 @@ export async function discardLocalAgentWorktree(info: LocalAgentWorktreeInfo, ba
       try { await runGit(info.repoRoot, ['worktree', 'prune']); } catch { /* ignore */ }
     }
     try {
-      await runGit(info.repoRoot, ['branch', '-D', info.branch]);
+      await runGit(info.repoRoot, ['branch', '-D', '--', info.branch]);
     } catch { /* branch already deleted or never created */ }
     // A failed best-effort removal must not be reported as successful to callers
     // that may subsequently remove the only record pointing to this worktree.
     if (existsSync(info.path)) throw new Error(`Could not remove worktree directory: ${info.path}`);
-    const branches = await runGit(info.repoRoot, ['branch', '--list', info.branch]);
-    if (branches.stdout.trim()) throw new Error(`Could not remove worktree branch: ${info.branch}`);
+    if (await runGitOk(info.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + info.branch])) {
+      throw new Error(`Could not remove worktree branch: ${info.branch}`);
+    }
     const worktrees = await runGit(info.repoRoot, ['worktree', 'list', '--porcelain', '-z']);
     if (worktrees.stdout.split('\0\0').some(record => record.split('\0').includes('worktree ' + info.path)))
       throw new Error(`Could not unregister worktree: ${info.path}`);
@@ -2753,14 +2795,17 @@ async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: 
   if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) || !isStrictPhysicalChild(baseDir, info.path) ||
       info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('unverified_directory');
   const { head } = await verifyIntegrationCheckout(info);
-  const destination = 'refs/heads/' + info.baseBranch;
+  const targetRef = info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
   const extra = await assertOrdinaryIndex(info.path, process.env, true);
   const ref = 'refs/heads/' + info.branch;
-  const [worker, main, rootRef] = await checkoutFields(info.repoRoot, [[ref], ['HEAD'], ['--symbolic-full-name', 'HEAD']]);
-  if (!main || rootRef !== destination) throw new Error('checkout_changed');
+  const [worker, main] = await checkoutFields(info.repoRoot, [[ref], [targetRef]]);
+  if (!main) throw new Error('checkout_changed');
   const integrated = info.mergeCommit || main;
+  const verifiedSquashOrAgentMerge = info.status === 'merged' && Boolean(info.mergeCommit) &&
+    info.mergedSourceCommit === head &&
+    (info.mergedVia === 'agent' || info.mergedVia === 'ui');
   if (head !== worker ||
-      (head !== integrated && !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', head, integrated])) ||
+      (!verifiedSquashOrAgentMerge && head !== integrated && !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', head, integrated])) ||
       (integrated !== main && !await runGitOk(info.repoRoot, ['merge-base', '--is-ancestor', integrated, main])))
     throw new Error('unmerged_commits');
   if (info.mergedSourceCommit && info.mergedSourceCommit !== head) throw new Error('source_changed');
@@ -2905,8 +2950,7 @@ export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, bas
     if (!insideBase) throw new Error('Refusing cleanup outside managed storage');
     const repoExists = Boolean(entry.repoRoot && existsSync(entry.repoRoot));
     let branch = entry.branch;
-    if (existsSync(join(resolvedTarget, '.git'))) {
-      if (!repoExists) throw new Error('Cannot verify the worktree branch: source repository unavailable');
+    if (existsSync(join(resolvedTarget, '.git')) && repoExists) {
       try {
         const head = (await runGit(resolvedTarget, ['--no-optional-locks', 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim();
         if (branch && head && branch !== head) throw new Error('Worktree branch changed');
@@ -2940,11 +2984,10 @@ export async function cleanupWorktreeEntry(entry: WorktreeCleanupEntryInput, bas
       if (branch) {
         let failure: unknown;
         try { await runGit(entry.repoRoot, ['branch', '-D', '--', branch]); } catch (error) { failure = error; }
-        const ref = await runGit(entry.repoRoot, ['branch', '--list', branch]);
-        if (ref.stdout.trim()) throw new Error(`Could not remove worktree branch ${branch}: ${failure instanceof Error ? failure.message : 'branch still exists'}`);
+        if (await runGitOk(entry.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + branch])) {
+          throw new Error(`Could not remove worktree branch ${branch}: ${failure instanceof Error ? failure.message : 'branch still exists'}`);
+        }
       }
-    } else if (branch) {
-      throw new Error(`Cannot verify removal of branch ${branch}: source repository unavailable`);
     } else if (existsSync(resolvedTarget)) {
       if (!insideBase) {
         throw new Error(`Refusing to remove worktree outside baseDir without repository root: ${entry.path}`);
@@ -3021,11 +3064,11 @@ export async function cleanupWorktrees(options: WorktreeCleanupOptions): Promise
           if (!run?.worktree || isLocalAgentRunLive(run.phase) || run.worktree.path !== item.path) throw new Error('run_changed');
           info = run.worktree;
           native = info.openCodeNative === true;
-          if (existsSync(item.path)) await verifyManagedWorktree({ ...run.worktree, status: 'active' });
+          if (existsSync(item.path) && existsSync(run.worktree.repoRoot)) await verifyManagedWorktree({ ...run.worktree, status: 'active' });
         }
         if (native && info) {
           await discardLocalAgentWorktree(info, options.baseDir);
-          if ((await runGit(info.repoRoot, ['branch', '--list', info.branch])).stdout.trim())
+          if (await runGitOk(info.repoRoot, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + info.branch]))
             throw new Error(`Could not remove worktree branch ${info.branch}`);
         } else await cleanupWorktreeEntry(
           {

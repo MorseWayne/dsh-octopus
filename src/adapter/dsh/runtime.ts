@@ -162,13 +162,16 @@ export class OctopusRouter {
           const active = registry.entries.filter(entry => !scenarioRule(config.scenarioRoutes, entry.id)?.needsLocalTarget);
           const proactive = active.filter(entry => entry.proactive);
           const custom = active.filter(entry => entry.origin === 'custom');
+          const proactiveIds = new Set(proactive.map(row => row.id));
+          const otherActive = active.filter(row => !proactiveIds.has(row.id));
           return [
             'Use local_agent_delegate for delegated tasks. Provide category, prompt and description. Report blockers without switching to a native subagent.',
-            mode === 'passive' || !proactive.length ? 'Delegate only when requested.' :
-              (mode === 'orchestrator' ? 'Scope independent tasks, delegate them and verify the results.' :
+            mode === 'passive' || !proactive.length
+              ? 'Delegate only when requested. Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.'
+              : (mode === 'orchestrator' ? 'Scope independent tasks, delegate them and verify the results.' :
                 'Delegate specialist work proactively. Handle simple work directly.') +
-              ' Proactive categories: ' + proactive.map(row => row.id).join(', ') + '.',
-            'Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none'),
+                ' Proactive categories: ' + proactive.map(row => row.id).join(', ') +
+                (otherActive.length ? '; on-request automatic categories: ' + otherActive.map(row => row.id).join(', ') : '') + '.',
             ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),
             ...(custom.length ? [CATEGORY_METADATA_BOUNDARY, ...custom.map(row =>
               JSON.stringify(row.id) + ' ' + promptString(row.purposeEn))] : []),

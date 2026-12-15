@@ -10,6 +10,7 @@ import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_
   type OpenCodeCode, type OpenCodeDeclarations } from '../../../core/opencode.ts';
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent, TurnSkill } from '../../dsh/local-agent-executor.ts';
+import { createAcpTranscript } from '../../dsh/acp-transcript.ts';
 
 import { sandboxMcpUrl, type OpenCodeMcpGrant } from './mcp.ts';
 import { verifiedImageModel, type OpenCodeImage } from './image.ts';
@@ -110,6 +111,7 @@ function skillEcho(body: string) {
 
 export interface OpenCodeTurn {
   image?: OpenCodeImage;
+  turnIndex?: number;
   nativeTurn?: number;
   /** Three separate sandboxes. Only the last one may send a prompt. */
   forkStage?: 'schema' | 'fork' | 'load';
@@ -232,9 +234,24 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   const replay = new Set<string>();
   const history = login && loginReplay(login.previous?.history, !!login.bridge);
   const priorSkills: ReturnType<typeof skillEcho>[] = [];
+  let echoesSkill: ReturnType<typeof skillEcho> | undefined;
   let replayedUser = false;
   let replayedAnswer = false;
-  const nativeTools = new Map<string, { startedAt: number; title: string; toolName: string }>();
+  const turnNum = turn.turnIndex ?? turn.nativeTurn ?? 1;
+  const isSafeDisplayText = (value: string) =>
+    !(secret && value.includes(secret)) &&
+    !echoesSkill?.(value) &&
+    !priorSkills.some(echo => echo(value)) &&
+    !image?.echoes(value) &&
+    !resemblesNativeSecret(value.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g, ''));
+  const hasSensitiveGuard = () => Boolean(secret || turn.turnSkill || priorSkills.length || image || turn.mcp);
+  const transcript = createAcpTranscript({
+    turnIndex: turnNum,
+    ...(turn.onEvent ? { onEvent: turn.onEvent } : {}),
+    formatToolId: (toolCallId) => 'opencode-t' + turnNum + '-' + createHash('sha256').update(toolCallId).digest('hex').slice(0, 24),
+    filterText: (_kind, accumulated) => (!hasSensitiveGuard() && isSafeDisplayText(accumulated) ? accumulated : undefined),
+    sanitizeToolText: value => (!hasSensitiveGuard() && isSafeDisplayText(value) ? value : undefined),
+  });
   const sharedNames = new Set(turn.mcp?.toolNames.map(n => turn.mcp!.serverName + '_' + n));
   const sharedCalls = new Set<string>();
   const reads = new Set<string>();
@@ -253,23 +270,6 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           update.locations.some(loc => !inside(object(loc).path))))) throw new OpenCodeFailure('opencode_denied');
     if (start) reads.add(id);
     if (update.status === 'completed') reads.delete(id);
-  }
-
-  function nativeTool(update: Fields) {
-    if (!turn.nativeTurn || typeof update.toolCallId !== 'string' || update.toolCallId.length > 256) return;
-    const id = 'opencode-t' + turn.nativeTurn + '-' + createHash('sha256').update(update.toolCallId).digest('hex').slice(0, 24);
-    const now = Date.now();
-    const prior = nativeTools.get(id);
-    if (!prior && nativeTools.size >= 256) return;
-    const toolName = typeof update.kind === 'string' && /^[a-z_]{1,32}$/.test(update.kind)
-      ? update.kind : prior?.toolName ?? 'other';
-    const title = typeof update.title === 'string' && update.title.trim()
-      ? update.title.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 160)
-      : prior?.title ?? 'OpenCode tool';
-    const details = { startedAt: prior?.startedAt ?? now, title, toolName };
-    nativeTools.set(id, details);
-    const status = update.status === 'completed' || update.status === 'failed' ? update.status : 'running';
-    turn.onEvent?.({ kind: 'tool', summary: title, transcript: { id, kind: 'tool', ...details, updatedAt: now, status } });
   }
   function receive(msg: Fields) {
     if (msg.jsonrpc !== '2.0') throw new OpenCodeFailure('opencode_protocol');
@@ -392,11 +392,10 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         if (answer.length + content.text.length > 2_000_000) throw new OpenCodeFailure('opencode_protocol');
         if (id) history?.chunk(id, content.text);
         answer += content.text;
-        turn.onEvent?.({ kind: 'message', summary: 'OpenCode is responding' });
+        transcript.update(update);
       } else if (kind === 'tool_call' || kind === 'tool_call_update' || kind === 'agent_thought_chunk') {
         answer = '';
-        if (turn.nativeTurn && kind !== 'agent_thought_chunk') nativeTool(update);
-        else turn.onEvent?.({ kind: kind === 'agent_thought_chunk' ? 'thinking' : 'tool', summary: 'OpenCode ' + kind });
+        transcript.update(update);
       }
     }
   }
@@ -540,7 +539,6 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
       check();
       await turn.onSession?.(thread);
       check();
-      let echoesSkill: ReturnType<typeof skillEcho> | undefined;
       const submit = (body?: string) => {
         check();
         if (submitted) throw new OpenCodeFailure('opencode_protocol');
@@ -589,6 +587,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           resemblesNativeSecret(answer.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g, ''))))
         throw new OpenCodeFailure('opencode_protocol');
       if (result.stopReason !== 'end_turn' || !answer.trim()) throw new OpenCodeFailure('opencode_incomplete');
+      transcript.finishText();
       if (login && messageId) login.completed?.(history!.result(messageId, answer));
       usage = turnUsage(result.usage);
     }

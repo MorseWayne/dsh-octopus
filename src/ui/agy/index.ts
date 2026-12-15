@@ -399,7 +399,11 @@ export function SettingsView({
       setBusyBlocked(true)
       return
     }
-    if (!status) {
+    const onResetSessions = React.useCallback((target: SessionResetTarget) => {
+    void handleResetSessions(target)
+  }, [handleResetSessions])
+
+  if (!status) {
       pendingTargetRef.current = target
       return
     }
@@ -490,6 +494,10 @@ export function SettingsView({
     },
     [applyStatus],
   )
+
+  const onResetSessions = React.useCallback((target: SessionResetTarget) => {
+    void handleResetSessions(target)
+  }, [handleResetSessions])
 
   if (!status) {
     return h('p', { role: 'status', className: 'agy-acp-muted' },
@@ -696,7 +704,7 @@ export function SettingsView({
                 busy,
                 resettingSessions: operation === 'resetSessions',
                 sessionMsg,
-                onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
+                onResetSessions,
                 locale: activeLocale,
                 onOpenDelegationSharedTools: guardedDelegationJump,
               }),
@@ -783,7 +791,7 @@ export function SettingsView({
                     refreshingModels,
                     setOperation,
                     onRefreshModels: canRefreshModels ? handleRefreshModels : undefined,
-                    onResetSessions: (target: SessionResetTarget) => void handleResetSessions(target),
+                    onResetSessions,
                     applyStatus,
                     onDirtyChange,
                     locale: activeLocale,

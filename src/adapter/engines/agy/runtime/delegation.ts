@@ -156,23 +156,25 @@ export function registerDelegation(ctx: Context, pool: AcpSessionPool) {
       return { ...p, additionalWritableRoots: [] }
     }
     const fd = openSync(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-    const identity = fstatSync(fd, { bigint: true })
-    const checkParent = () => {
-      const current = statSync(cwd, { bigint: true })
-      if (policyKey(policy(parent)) !== original || current.dev !== identity.dev || current.ino !== identity.ino)
-        throw new Error('Delegation authority changed')
-    }
-    const childId = randomUUID() as Agent['session']['id']
+    let watcher: ReturnType<typeof watch> | undefined
+    let timer: ReturnType<typeof setInterval> | undefined
     const owners = new Set<string>([parentId])
     active.set(controller, owners)
-    let verify = checkParent
-    const recheck = () => { try { verify() } catch { controller.abort() } }
-    let watcher: ReturnType<typeof watch> | undefined
-    const timer = setInterval(recheck, 100).unref()
     try {
+      const identity = fstatSync(fd, { bigint: true })
+      const checkParent = () => {
+        const current = statSync(cwd, { bigint: true })
+        if (policyKey(policy(parent)) !== original || current.dev !== identity.dev || current.ino !== identity.ino)
+          throw new Error('Delegation authority changed')
+      }
+      const childId = randomUUID() as Agent['session']['id']
+      let verify = checkParent
+      const recheck = () => { try { verify() } catch { controller.abort() } }
+      timer = setInterval(recheck, 1000).unref()
+      const cwdBase = basename(cwd)
       watcher = watch(dirname(cwd), { persistent: false }, (event, name) => {
-        if (event === 'rename' && name === basename(cwd)) controller.abort()
-        else recheck()
+        if (event === 'rename' && name === cwdBase) controller.abort()
+        else if (!name || name === cwdBase) recheck()
       })
       watcher.on('error', () => controller.abort())
       checkParent()

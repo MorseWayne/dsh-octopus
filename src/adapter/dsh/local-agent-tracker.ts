@@ -37,13 +37,14 @@ const MAX_RESPONSE_CHARS = 16 * 1024; // UI detail only; never used for turn res
 const MAX_RESPONSE_PREVIEW_CHARS = 1200;
 const MAX_EVENT_SUMMARY_CHARS = 180;
 const MAX_EVENT_DETAIL_CHARS = 500;
-const PERSIST_DEBOUNCE_MS = 350;
+const PERSIST_DEBOUNCE_MS = 750;
 const STREAM_NOTIFY_THROTTLE_MS = 80;
 
 interface MutableRunRecord {
   snapshot: LocalAgentRunSnapshot;
   history: LocalAgentTurnHistory;
   transcript: LocalAgentTranscriptItem[];
+  transcriptIndexById?: Map<string, number>;
   prompt?: string;
   response?: string;
   latestDeliveredCorrection?: string;
@@ -474,7 +475,7 @@ export class LocalAgentRunTracker {
     const runId = `lar-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const clippedPrompt = input.prompt ? clipBounded(input.prompt, MAX_PROMPT_CHARS) : undefined;
     const images = input.images?.length ? this.storeImages(runId, input.images) : [];
-    try { if (images.length) this.resolveImages(runId, images, input.agent === 'agy'); }
+    try { if (images.length) this.resolveImages(runId, images, false); }
     catch (error) { try { this.deleteImages(runId); } catch { /* preserve resolution error */ } throw error; }
     const snapshot: LocalAgentRunSnapshot = {
       runId,
@@ -791,7 +792,11 @@ export class LocalAgentRunTracker {
 
     if (item.kind === 'user' && /^steer-\d+$/.test(item.id) && item.text.trim())
       rec.latestDeliveredCorrection = clipBounded(item.text, MAX_PROMPT_CHARS);
-    const idx = rec.transcript.findIndex(existing => existing.id === normalizedItem.id);
+    if (!rec.transcriptIndexById) {
+      rec.transcriptIndexById = new Map();
+      for (let i = 0; i < rec.transcript.length; i++) rec.transcriptIndexById.set(rec.transcript[i]!.id, i);
+    }
+    const idx = rec.transcriptIndexById.get(normalizedItem.id) ?? -1;
     if (idx >= 0) {
       const prev = rec.transcript[idx]!;
       if (prev.kind === 'tool' && normalizedItem.kind === 'tool') {
@@ -822,9 +827,12 @@ export class LocalAgentRunTracker {
         rec.transcript[idx] = normalizedItem;
       }
     } else {
+      rec.transcriptIndexById.set(normalizedItem.id, rec.transcript.length);
       rec.transcript.push(normalizedItem);
       if (rec.transcript.length > MAX_TRANSCRIPT_ITEMS) {
         rec.transcript.splice(0, rec.transcript.length - MAX_TRANSCRIPT_ITEMS);
+        rec.transcriptIndexById.clear();
+        for (let i = 0; i < rec.transcript.length; i++) rec.transcriptIndexById.set(rec.transcript[i]!.id, i);
         if (this.store) this.pendingImagePrunes.add(runId);
       }
     }
@@ -845,7 +853,11 @@ export class LocalAgentRunTracker {
     const now = Date.now();
     const cleanDetail = detail ? truncateRunText(detail, MAX_EVENT_DETAIL_CHARS) : undefined;
     const last = rec.snapshot.events[rec.snapshot.events.length - 1];
-    if (last && kind === 'message' && last.kind === 'message') {
+    if (last && (
+      (kind === 'message' && last.kind === 'message') ||
+      (kind === 'thinking' && last.kind === 'thinking') ||
+      (kind === 'tool' && last.kind === 'tool' && last.summary === cleanSummary)
+    )) {
       last.at = now;
       last.summary = cleanSummary;
       if (cleanDetail !== undefined) last.detail = cleanDetail;
@@ -1273,24 +1285,41 @@ export class LocalAgentRunTracker {
         !isLocalAgentRunLive(rec.snapshot.phase) && rec.snapshot.worktree?.agentMerge?.status !== 'processing' &&
         !(rec.snapshot.worktree?.agentMerge?.rootReview && rec.snapshot.worktree.status === 'active' && rec.snapshot.worktree.agentMerge.stage !== 'complete') && !this.imagePins.has(rec.snapshot.runId))
       .sort((a, b) => (a.snapshot.finishedAt ?? a.snapshot.updatedAt) - (b.snapshot.finishedAt ?? b.snapshot.updatedAt));
-    while (this.records.size > MAX_RETAINED_RUNS && settled.length > 0) {
+    const toEvict: MutableRunRecord[] = [];
+    const keepBatch = new Map<string, MutableRunRecord>();
+    while (this.records.size - toEvict.length > MAX_RETAINED_RUNS && settled.length > 0) {
       const oldest = settled.shift()!;
       const id = oldest.snapshot.runId;
       if (this.store && this.keepSession(oldest.snapshot)) {
         if (this.loadFailed || oldest.history.hasPendingWrites()) continue;
-        try {
-          this.store.commit(new Set([id]), () => ({
-            snapshot: cloneSnapshot(oldest, true), turnIndex: oldest.history.index(),
-          }), true);
-        } catch (err) {
-          console.warn(persistenceWarning('Could not save session', err));
-          continue;
+        keepBatch.set(id, oldest);
+      }
+      toEvict.push(oldest);
+    }
+    if (this.store && keepBatch.size > 0) {
+      try {
+        this.store.commit(new Set(keepBatch.keys()), id => {
+          const rec = keepBatch.get(id);
+          return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
+        }, true);
+        for (const [id, rec] of keepBatch) {
+          rec.history.discardExpired();
+          this.dirty.delete(id);
+          this.pendingImagePrunes.delete(id);
+          this.retryTurns.delete(id);
         }
-        oldest.history.discardExpired();
-        this.dirty.delete(id);
-        this.pendingImagePrunes.delete(id);
-        this.retryTurns.delete(id);
-      } else if (this.store) this.dirty.add(id);
+      } catch (err) {
+        console.warn(persistenceWarning('Could not save session', err));
+        // Fall back to keeping un-persisted session records in memory.
+        for (const id of keepBatch.keys()) {
+          const idx = toEvict.findIndex(r => r.snapshot.runId === id);
+          if (idx >= 0) toEvict.splice(idx, 1);
+        }
+      }
+    }
+    for (const oldest of toEvict) {
+      const id = oldest.snapshot.runId;
+      if (this.store && !keepBatch.has(id)) this.dirty.add(id);
       this.records.delete(id);
       this.emitChange({
         type: 'delete',

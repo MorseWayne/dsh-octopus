@@ -143,9 +143,11 @@ export class LocalAgentDiscovery {
     } else if (!route && target) {
       route = target === 'auto' ? {} : { agent: target };
     }
-    const ids = this.adapterRegistry.ids().filter(id => options?.boundAgent ? id === options.boundAgent
-      : !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
-        id === 'opencode' && options?.includeOpenCode === false ? undefined : config));
+    const ids = this.adapterRegistry.ids().filter(id => {
+      if (options?.boundAgent) return id === options.boundAgent;
+      return !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
+        id === 'opencode' && options?.includeOpenCode === false ? undefined : config);
+    });
     const automatic = target === 'auto' && !route?.rule?.primary && !route?.rule?.fallback;
     const includeLogin = options?.includeNativeLogin === true;
     const retry = target && !ids.some(id => {

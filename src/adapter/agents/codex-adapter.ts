@@ -28,6 +28,7 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     const child = spawn(command, ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: envForLocalAgent('codex', command),
+      detached: process.platform !== 'win32',
       windowsHide: true,
     });
     let settled = false;
@@ -45,6 +46,13 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
     let accountTimer: ReturnType<typeof setTimeout> | undefined;
     let optionalTimer: ReturnType<typeof setTimeout> | undefined;
 
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        if (process.platform === 'win32') child.kill(sig);
+        else process.kill(-child.pid, sig);
+      } catch { /* process group already exited */ }
+    };
     const cleanup = () => {
       clearTimeout(deadline);
       clearTimeout(accountTimer);
@@ -52,7 +60,16 @@ async function probeCodexAppServer(command: string, signal?: AbortSignal): Promi
       signal?.removeEventListener('abort', onAbort);
       try { child.stdin.end(); } catch { /* ignore */ }
       if (!child.killed) {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        killGroup('SIGTERM');
+        const escalate = setTimeout(() => {
+          killGroup('SIGKILL');
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.unref?.();
+        }, 1000);
+        escalate.unref?.();
+        child.once('close', () => clearTimeout(escalate));
       }
     };
     const finish = (value: ProbeOutput) => {

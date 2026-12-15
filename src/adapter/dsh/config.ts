@@ -16,8 +16,24 @@ export const Config = Schema.object({
 });
 export type Config = ReturnType<typeof Config>;
 
+const settingsCache = new WeakMap<object, ReturnType<typeof resolveRoutingSettings>>();
+let defaultSettingsCache: ReturnType<typeof resolveRoutingSettings> | undefined;
+
 export function readRoutingSettings(config: Config) {
-  return resolveRoutingSettings(config.routing.get());
+  const raw: unknown = config.routing.get();
+  if (raw === undefined) {
+    defaultSettingsCache ??= resolveRoutingSettings(undefined);
+    return structuredClone(defaultSettingsCache);
+  }
+  if (raw !== null && typeof raw === 'object') {
+    let cached = settingsCache.get(raw);
+    if (!cached) {
+      cached = resolveRoutingSettings(raw);
+      settingsCache.set(raw, cached);
+    }
+    return structuredClone(cached);
+  }
+  return resolveRoutingSettings(raw);
 }
 
 export function readRoutingConfig(config: Config): RoutingConfig {

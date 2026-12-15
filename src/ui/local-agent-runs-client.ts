@@ -797,7 +797,7 @@ interface SseCallbacks {
 }
 
 async function consumeLocalAgentSse(
-  query: { sessionId?: string; runId?: string } | undefined,
+  query: { sessionId?: string; runId?: string; delta?: '1' } | undefined,
   signal: AbortSignal,
   callbacks: SseCallbacks,
 ): Promise<'not_found' | 'ended' | 'error'> {
@@ -888,23 +888,45 @@ export interface LocalAgentRunsState {
 
 const EMPTY_RUNS: readonly LocalAgentRunSnapshot[] = [];
 
+function sortRunsLikeServer(runs: LocalAgentRunSnapshot[]): LocalAgentRunSnapshot[] {
+  return [...runs].sort((a, b) => {
+    const aLive = a.phase === 'selecting' || a.phase === 'running';
+    const bLive = b.phase === 'selecting' || b.phase === 'running';
+    if (aLive !== bLive) return aLive ? -1 : 1;
+    const diff = aLive
+      ? b.startedAt - a.startedAt
+      : (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
+    return diff || a.runId.localeCompare(b.runId);
+  });
+}
+
 class RunsListChannel {
+  private readonly key: string;
   private readonly sessionId: string | undefined;
   private readonly listeners = new Set<() => void>();
   private state: LocalAgentRunsState = { runs: EMPTY_RUNS, loading: true };
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private evictTimer: ReturnType<typeof setTimeout> | undefined;
   private controller: AbortController | undefined;
+  private fetchController: AbortController | undefined;
   private visibilityListener: (() => void) | undefined;
   private active = false;
+  private generation = 0;
+  private sseSeq = 0;
   private consecutiveFailures = 0;
 
-  constructor(sessionId?: string) {
+  constructor(key: string, sessionId?: string) {
+    this.key = key;
     this.sessionId = sessionId;
   }
 
   getSnapshot = (): LocalAgentRunsState => this.state;
 
   subscribe = (listener: () => void): (() => void) => {
+    if (this.evictTimer) {
+      clearTimeout(this.evictTimer);
+      this.evictTimer = undefined;
+    }
     this.listeners.add(listener);
     if (!this.active) this.start();
     return () => {
@@ -917,6 +939,7 @@ class RunsListChannel {
     if (!this.active) return;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5_000);
+    (timeout as { unref?: () => void }).unref?.();
     try { await this.fetchOnce(controller.signal); }
     finally { clearTimeout(timeout); }
   };
@@ -934,6 +957,7 @@ class RunsListChannel {
 
   private start(): void {
     this.active = true;
+    this.generation++;
     this.consecutiveFailures = 0;
     if (typeof document !== 'undefined') {
       this.visibilityListener = () => {
@@ -943,11 +967,12 @@ class RunsListChannel {
       };
       document.addEventListener('visibilitychange', this.visibilityListener);
     }
-    void this.connectLoop();
+    void this.connectLoop(this.generation);
   }
 
   private stop(): void {
     this.active = false;
+    this.generation++;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
@@ -956,16 +981,48 @@ class RunsListChannel {
       this.controller.abort();
       this.controller = undefined;
     }
+    if (this.fetchController) {
+      this.fetchController.abort();
+      this.fetchController = undefined;
+    }
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = undefined;
+    }
+    if (this.key !== '__all__' && !this.evictTimer) {
+      this.evictTimer = setTimeout(() => {
+        this.evictTimer = undefined;
+        if (!this.active && this.listeners.size === 0 && listChannels.get(this.key) === this) {
+          listChannels.delete(this.key);
+          this.state = { runs: EMPTY_RUNS, loading: true };
+        }
+      }, 30_000);
+      (this.evictTimer as { unref?: () => void }).unref?.();
     }
   }
 
   private async fetchOnce(signal?: AbortSignal): Promise<void> {
     if (!this.active) return;
-    const res = await fetchLocalAgentRuns(this.sessionId, signal);
-    if (!this.active || signal?.aborted) return;
+    const gen = this.generation;
+    const seqAtStart = this.sseSeq;
+    this.fetchController?.abort();
+    const local = new AbortController();
+    this.fetchController = local;
+    const onAbort = signal ? () => local.abort() : undefined;
+    if (signal) {
+      if (signal.aborted) local.abort();
+      else signal.addEventListener('abort', onAbort!, { once: true });
+    }
+    let res: Awaited<ReturnType<typeof fetchLocalAgentRuns>>;
+    try {
+      res = await fetchLocalAgentRuns(this.sessionId, local.signal);
+    } finally {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+    if (this.fetchController === local) this.fetchController = undefined;
+    if (!this.active || gen !== this.generation || local.signal.aborted) return;
+    // Drop stale HTTP snapshot if a newer SSE update arrived while this fetch was in flight.
+    if (this.sseSeq !== seqAtStart) return;
     if (res.error) {
       this.emit({
         runs: this.state.runs,
@@ -977,8 +1034,8 @@ class RunsListChannel {
     this.emit({ runs: res.runs, loading: false });
   }
 
-  private async connectLoop(): Promise<void> {
-    if (!this.active) return;
+  private async connectLoop(gen: number): Promise<void> {
+    if (!this.active || gen !== this.generation) return;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
@@ -987,45 +1044,64 @@ class RunsListChannel {
     const ctrl = new AbortController();
     this.controller = ctrl;
 
+    const query: { sessionId?: string; delta: '1' } = this.sessionId
+      ? { sessionId: this.sessionId, delta: '1' }
+      : { delta: '1' };
+
     const outcome = await consumeLocalAgentSse(
-      this.sessionId ? { sessionId: this.sessionId } : undefined,
+      query,
       ctrl.signal,
       {
         onEvent: (event, data) => {
-          if (!this.active) return;
+          if (!this.active || gen !== this.generation) return;
           if (event === 'snapshot' && data && typeof data === 'object' && Array.isArray((data as { runs?: unknown }).runs)) {
             this.consecutiveFailures = 0;
+            this.sseSeq++;
             this.emit({
               runs: (data as { runs: LocalAgentRunSnapshot[] }).runs,
               loading: false,
             });
-          } else if (event === 'update' && data && typeof data === 'object') {
+          } else if ((event === 'update' || event === 'upsert') && data && typeof data === 'object') {
             const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
             if (nextRun && typeof nextRun.runId === 'string' && (!this.sessionId || nextRun.sessionId === this.sessionId)) {
               this.consecutiveFailures = 0;
+              this.sseSeq++;
               const prev = this.state.runs;
               const idx = prev.findIndex(r => r.runId === nextRun.runId);
-              const runs = idx >= 0 ? prev.map((r, i) => (i === idx ? nextRun : r)) : [nextRun, ...prev];
-              this.emit({ runs, loading: false });
+              const nextRuns = idx >= 0
+                ? prev.map((r, i) => (i === idx ? nextRun : r))
+                : [nextRun, ...prev];
+              this.emit({ runs: sortRunsLikeServer(nextRuns), loading: false });
+            }
+          } else if (event === 'delete' && data && typeof data === 'object') {
+            const deletedId = (data as { runId?: unknown }).runId;
+            if (typeof deletedId === 'string') {
+              this.consecutiveFailures = 0;
+              this.sseSeq++;
+              const nextRuns = this.state.runs.filter(r => r.runId !== deletedId);
+              if (nextRuns.length !== this.state.runs.length) {
+                this.emit({ runs: nextRuns, loading: false });
+              }
             }
           }
         },
       },
     );
 
-    if (!this.active || ctrl.signal.aborted) return;
+    if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
 
     // Stream closed or errored: fall back to a snapshot fetch, then reconnect with bounded backoff.
     this.consecutiveFailures = outcome === 'error' ? this.consecutiveFailures + 1 : 0;
-    await this.fetchOnce();
-    if (!this.active) return;
+    await this.fetchOnce(ctrl.signal);
+    if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
     const delayMs = outcome === 'error'
       ? Math.min(8_000, 1_000 * Math.pow(1.6, Math.min(this.consecutiveFailures, 5)))
       : 1_500;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      void this.connectLoop();
+      void this.connectLoop(gen);
     }, delayMs);
+    (this.retryTimer as { unref?: () => void }).unref?.();
   }
 }
 
@@ -1035,7 +1111,7 @@ function getListChannel(sessionId?: string): RunsListChannel {
   const key = sessionId ?? '__all__';
   let channel = listChannels.get(key);
   if (!channel) {
-    channel = new RunsListChannel(sessionId);
+    channel = new RunsListChannel(key, sessionId);
     listChannels.set(key, channel);
   }
   return channel;
@@ -1097,6 +1173,199 @@ export interface LocalAgentRunDetailState {
   error?: string;
 }
 
+const EMPTY_DETAIL_STATE: LocalAgentRunDetailState = { loading: false, notFound: true };
+
+/**
+ * Shared reference-counted SSE channel per `runId` so sidebar tab titles and
+ * session views share one SSE stream instead of opening duplicate connections
+ * and exhausting the browser's HTTP/1.1 per-origin 6-connection limit.
+ */
+class RunDetailChannel {
+  private readonly runId: string;
+  private readonly listeners = new Set<() => void>();
+  private state: LocalAgentRunDetailState = { loading: true, notFound: false };
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private evictTimer: ReturnType<typeof setTimeout> | undefined;
+  private controller: AbortController | undefined;
+  private fetchController: AbortController | undefined;
+  private active = false;
+  private generation = 0;
+  private sseSeq = 0;
+  private consecutiveFailures = 0;
+
+  constructor(runId: string) {
+    this.runId = runId;
+  }
+
+  getSnapshot = (): LocalAgentRunDetailState => this.state;
+
+  subscribe = (listener: () => void): (() => void) => {
+    if (this.evictTimer) {
+      clearTimeout(this.evictTimer);
+      this.evictTimer = undefined;
+    }
+    this.listeners.add(listener);
+    if (!this.active) this.start();
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) this.stop();
+    };
+  };
+
+  applyOptimistic = (updated: LocalAgentRunSnapshot): void => {
+    if (updated.runId !== this.runId) return;
+    this.sseSeq++;
+    this.emit({ run: updated, loading: false, notFound: false });
+  };
+
+  refresh = (): void => {
+    if (!this.active) return;
+    const gen = this.generation;
+    const seqAtStart = this.sseSeq;
+    this.fetchController?.abort();
+    const ctrl = new AbortController();
+    this.fetchController = ctrl;
+    void fetchLocalAgentRunDetail(this.runId, ctrl.signal).then(res => {
+      if (this.fetchController === ctrl) this.fetchController = undefined;
+      if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
+      if (res.notFound) {
+        this.stopStreams();
+        this.emit({ loading: false, notFound: true });
+        return;
+      }
+      if (this.sseSeq !== seqAtStart) return;
+      if (res.run) {
+        const prev = this.state.run;
+        if (!prev || (res.run.turns ?? 0) >= (prev.turns ?? 0) && res.run.updatedAt >= prev.updatedAt) {
+          this.emit({ run: res.run, loading: false, notFound: false });
+        }
+      }
+    });
+  };
+
+  private emit(next: LocalAgentRunDetailState): void {
+    this.state = next;
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* ignore subscriber errors */ }
+    }
+  }
+
+  private stopStreams(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.controller) {
+      this.controller.abort();
+      this.controller = undefined;
+    }
+  }
+
+  private start(): void {
+    this.active = true;
+    this.generation++;
+    this.consecutiveFailures = 0;
+    if (this.state.notFound) {
+      this.state = { loading: true, notFound: false };
+    }
+    void this.connect(this.generation);
+  }
+
+  private stop(): void {
+    this.active = false;
+    this.generation++;
+    this.stopStreams();
+    if (this.fetchController) {
+      this.fetchController.abort();
+      this.fetchController = undefined;
+    }
+    if (!this.evictTimer) {
+      this.evictTimer = setTimeout(() => {
+        this.evictTimer = undefined;
+        if (!this.active && this.listeners.size === 0 && detailChannels.get(this.runId) === this) {
+          detailChannels.delete(this.runId);
+        }
+      }, 15_000);
+      (this.evictTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  private async connect(gen: number): Promise<void> {
+    if (!this.active || gen !== this.generation) return;
+    this.stopStreams();
+    const ctrl = new AbortController();
+    this.controller = ctrl;
+
+    let sawNotFound = false;
+    const outcome = await consumeLocalAgentSse({ runId: this.runId }, ctrl.signal, {
+      onNotFound: () => {
+        sawNotFound = true;
+        if (!this.active || gen !== this.generation) return;
+        this.emit({ loading: false, notFound: true });
+      },
+      onEvent: (event, data) => {
+        if (!this.active || gen !== this.generation) return;
+        if (event === 'not_found') {
+          sawNotFound = true;
+          this.emit({ loading: false, notFound: true });
+          ctrl.abort();
+          return;
+        }
+        if ((event === 'snapshot' || event === 'update') && data && typeof data === 'object') {
+          const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
+          if (nextRun) {
+            this.consecutiveFailures = 0;
+            this.sseSeq++;
+            this.emit({ run: nextRun, loading: false, notFound: false });
+          }
+        }
+      },
+    });
+
+    if (!this.active || gen !== this.generation || sawNotFound || outcome === 'not_found' || ctrl.signal.aborted) return;
+
+    const seqAtStart = this.sseSeq;
+    const res = await fetchLocalAgentRunDetail(this.runId, ctrl.signal);
+    if (!this.active || gen !== this.generation || ctrl.signal.aborted) return;
+    if (res.notFound) {
+      this.emit({ loading: false, notFound: true });
+      return;
+    }
+    if (res.run && this.sseSeq === seqAtStart) {
+      this.emit({ run: res.run, loading: false, notFound: false });
+    } else if (res.error) {
+      this.emit({
+        ...(this.state.run ? { run: this.state.run } : {}),
+        loading: false,
+        notFound: false,
+        error: res.error,
+      });
+    }
+
+    this.consecutiveFailures = outcome === 'error' ? this.consecutiveFailures + 1 : 0;
+    const delayMs = Math.min(6_000, 900 * Math.pow(1.5, Math.min(this.consecutiveFailures, 5)));
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.connect(gen);
+    }, delayMs);
+    (this.retryTimer as { unref?: () => void }).unref?.();
+  }
+}
+
+const detailChannels = new Map<string, RunDetailChannel>();
+
+function getDetailChannel(runId: string): RunDetailChannel {
+  let channel = detailChannels.get(runId);
+  if (!channel) {
+    channel = new RunDetailChannel(runId);
+    detailChannels.set(runId, channel);
+  }
+  return channel;
+}
+
+const noopSubscribe = () => () => {};
+const getEmptyDetail = () => EMPTY_DETAIL_STATE;
+
 export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState & {
   refresh: (run?: LocalAgentRunSnapshot) => void;
   cancel: () => Promise<boolean>;
@@ -1112,136 +1381,38 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
   }) => Promise<{ ok: true; queued?: number; steered?: boolean; turn?: number } | { ok: false; error: string }>;
   handoff: (req: HandoffOptions) => Promise<{ ok: true; runId: string; turn: number } | { ok: false; error: string }>;
 } {
-  const [state, setState] = React.useState<LocalAgentRunDetailState>({
-    loading: Boolean(runId),
-    notFound: false,
-  });
-  const reconnectRef = React.useRef<(() => void) | null>(null);
-
+  const channel = React.useMemo(() => (runId ? getDetailChannel(runId) : undefined), [runId]);
+  const [state, setState] = React.useState<LocalAgentRunDetailState>(
+    () => (channel ? channel.getSnapshot() : EMPTY_DETAIL_STATE),
+  );
   React.useEffect(() => {
-    if (!runId) {
-      setState({ loading: false, notFound: true });
+    if (!channel) {
+      setState(EMPTY_DETAIL_STATE);
       return;
     }
-    let disposed = false;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let controller: AbortController | undefined;
-    let consecutiveFailures = 0;
-
-    setState(prev => (prev.run?.runId === runId ? prev : { loading: true, notFound: false }));
-
-    const stopTimers = () => {
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
-      }
-      if (controller) {
-        controller.abort();
-        controller = undefined;
-      }
-    };
-
-    const connect = async () => {
-      if (disposed) return;
-      stopTimers();
-      const ctrl = new AbortController();
-      controller = ctrl;
-
-      let sawNotFound = false;
-      const outcome = await consumeLocalAgentSse({ runId }, ctrl.signal, {
-        onNotFound: () => {
-          sawNotFound = true;
-          if (disposed) return;
-          // Confirmed 404: clear any cached snapshot and stop retrying immediately.
-          setState({ loading: false, notFound: true });
-        },
-        onEvent: (event, data) => {
-          if (disposed) return;
-          if (event === 'not_found') {
-            sawNotFound = true;
-            setState({ loading: false, notFound: true });
-            ctrl.abort();
-            return;
-          }
-          if ((event === 'snapshot' || event === 'update') && data && typeof data === 'object') {
-            const nextRun = (data as { run?: LocalAgentRunSnapshot }).run;
-            if (nextRun) {
-              consecutiveFailures = 0;
-              setState({ run: nextRun, loading: false, notFound: false });
-            }
-          }
-        },
-      });
-
-      if (disposed || sawNotFound || outcome === 'not_found') return;
-
-      // Fallback single fetch on disconnect; if 404 stop cleanly, else reconnect SSE.
-      const res = await fetchLocalAgentRunDetail(runId);
-      if (disposed) return;
-      if (res.notFound) {
-        setState({ loading: false, notFound: true });
-        return;
-      }
-      if (res.run) {
-        setState({ run: res.run, loading: false, notFound: false });
-      } else if (res.error) {
-        const errText = res.error;
-        setState(prev => ({
-          ...(prev.run ? { run: prev.run } : {}),
-          loading: false,
-          notFound: false,
-          error: errText,
-        }));
-      }
-
-      consecutiveFailures = outcome === 'error' ? consecutiveFailures + 1 : 0;
-      const delayMs = Math.min(6_000, 900 * Math.pow(1.5, Math.min(consecutiveFailures, 5)));
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined;
-        void connect();
-      }, delayMs);
-    };
-
-    reconnectRef.current = () => {
-      void fetchLocalAgentRunDetail(runId).then(res => {
-        if (disposed) return;
-        if (res.notFound) {
-          stopTimers();
-          setState({ loading: false, notFound: true });
-          return;
-        }
-        if (res.run) {
-          setState({ run: res.run, loading: false, notFound: false });
-        }
-      });
-    };
-
-    void connect();
-    return () => {
-      disposed = true;
-      reconnectRef.current = null;
-      stopTimers();
-    };
-  }, [runId]);
+    setState(channel.getSnapshot());
+    return channel.subscribe(() => setState(channel.getSnapshot()));
+  }, [channel]);
 
   const refresh = React.useCallback((updated?: LocalAgentRunSnapshot) => {
-    if (updated && updated.runId === runId) setState({ loading: false, notFound: false, run: updated });
-    reconnectRef.current?.();
-  }, [runId]);
+    if (!channel) return;
+    if (updated && updated.runId === runId) channel.applyOptimistic(updated);
+    channel.refresh();
+  }, [channel, runId]);
 
   const cancel = React.useCallback(async () => {
     if (!runId || state.run?.runId !== runId) return false;
     const ok = await cancelLocalAgentRun(runId, state.run.turns ?? 1);
-    if (ok) reconnectRef.current?.();
+    if (ok) channel?.refresh();
     return ok;
-  }, [runId, state.run]);
+  }, [channel, runId, state.run]);
 
   const resume = React.useCallback(async (prompt: string, options?: ResumeOptions) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await resumeLocalAgentRun(runId, prompt, options);
-    if (result.ok) reconnectRef.current?.();
+    if (result.ok) channel?.refresh();
     return result;
-  }, [runId]);
+  }, [channel, runId]);
 
   const queueAction = React.useCallback(async (req: {
     action: 'enqueue' | 'remove' | 'clear' | 'resume-queue' | 'steer';
@@ -1254,16 +1425,16 @@ export function useLocalAgentRunDetail(runId?: string): LocalAgentRunDetailState
   }) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await queueLocalAgentAction(runId, req);
-    if (result.ok) reconnectRef.current?.();
+    if (result.ok) channel?.refresh();
     return result;
-  }, [runId]);
+  }, [channel, runId]);
 
   const handoff = React.useCallback(async (req: HandoffOptions) => {
     if (!runId) return { ok: false as const, error: 'missing_run_id' };
     const result = await handoffLocalAgentRun(runId, req);
-    if (result.ok) reconnectRef.current?.();
+    if (result.ok) channel?.refresh();
     return result;
-  }, [runId]);
+  }, [channel, runId]);
 
   return {
     ...state,

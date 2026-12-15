@@ -47,7 +47,13 @@ function indexById(entries: readonly ActiveCategory[]): ReadonlyMap<string, Acti
   return view;
 }
 
+const frozenRegistryCache = new WeakMap<object, ActiveRegistry>();
+
 export function resolveActiveRegistry(input: unknown): ActiveRegistry {
+  if (input !== null && typeof input === 'object' && Object.isFrozen(input)) {
+    const cached = frozenRegistryCache.get(input);
+    if (cached) return cached;
+  }
   const config = freeze(resolveRoutingConfig(input));
   const entries: ActiveCategory[] = [];
   for (const { id, group, en, zh, proactive, defaultEnabled } of BUILTIN_LIST) {
@@ -68,7 +74,11 @@ export function resolveActiveRegistry(input: unknown): ActiveRegistry {
       ...(entry.avoid === undefined ? {} : { avoidEn: entry.avoid }), proactive: entry.proactive,
     }));
   }
-  return Object.freeze({ config, configDigest: sha256(fingerprintNormalized(config)), entries: Object.freeze(entries), byId: indexById(entries) });
+  const registry = Object.freeze({ config, configDigest: sha256(fingerprintNormalized(config)), entries: Object.freeze(entries), byId: indexById(entries) });
+  if (input !== null && typeof input === 'object' && Object.isFrozen(input)) {
+    frozenRegistryCache.set(input, registry);
+  }
+  return registry;
 }
 
 export function resolveActiveCategory(registry: ActiveRegistry, id: unknown): ActiveCategory | undefined {

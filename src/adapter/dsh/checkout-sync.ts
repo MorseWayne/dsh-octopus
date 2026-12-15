@@ -2,7 +2,7 @@ import { assertNoDirectPublication } from './opencode-native-worktree.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+  openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
@@ -31,7 +31,8 @@ function conflict(paths: string[]) { return new Error('checkout_conflict: ' + pa
 function equal(a: CheckoutEntry, b: CheckoutEntry) { return a?.blob === b?.blob && a?.mode === b?.mode; }
 function entry(mode: string, blob: string, path: string): CheckoutEntry {
   if (mode === '000000') return null;
-  if (mode !== '100644' && mode !== '100755') throw conflict([path]);
+  if (mode === '160000') throw new Error('checkout_unsupported_submodule: ' + path);
+  if (mode !== '100644' && mode !== '100755' && mode !== '120000') throw conflict([path]);
   return { mode, blob };
 }
 
@@ -77,6 +78,10 @@ function working(root: string, path: string, hashLength: number) {
   }
   const st = lstatSync(full, { throwIfNoEntry: false });
   if (!st) return { state: null, permissions: 0o644 };
+  if (st.isSymbolicLink()) {
+    const linkBytes = Buffer.from(readlinkSync(full), 'utf8');
+    return { state: entry('120000', blobId(linkBytes, hashLength), path), permissions: 0o777 };
+  }
   if (!st.isFile() || st.size > limit) throw conflict([path]);
   const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -92,15 +97,15 @@ function working(root: string, path: string, hashLength: number) {
 // staged file occupying an ancestor. Read a fresh index at each write boundary.
 async function indexEntries(repo: string, paths: string[], index?: string) {
   const wanted = new Set(paths);
-  const roots = new Set<string>();
   const parents = new Set<string>();
   for (const path of paths) {
     validatePath(path);
-    roots.add(path.split('/')[0]!);
     for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) parents.add(dir);
   }
   const entries = new Map<string, CheckoutEntry>();
-  const specs = [...roots];
+  // Query exact target paths and ancestor paths directly instead of dumping entire
+  // top-level subtrees (which overflows 16 MiB maxBuffer in large monorepos).
+  const specs = [...new Set([...wanted, ...parents])];
   for (let i = 0; i < specs.length; i += 64) {
     const result = await git(repo, ['ls-files', '-v', '--stage', '-z', '--', ...specs.slice(i, i + 64)], { index });
     for (const row of result.toString().split('\0')) {
@@ -233,32 +238,44 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   const index = await ensureTarget();
   // Prepare the new index privately. Hold Git's real lock only for the
   // compare-and-swap so unrelated staging during preparation is preserved.
+  // Retry briefly if an IDE or background `git status` refreshed the index stat cache mid-flight.
   const scratch = mkdtempSync(join(tmpdir(), 'octopus-index-'));
   try {
-    const original = readFileSync(index);
-    const next = join(scratch, 'index');
-    writeFileSync(next, original);
-    const indexFor = await indexEntries(checkout, files.map(f => f.path), next);
-    for (const f of files) {
-      const i = indexFor(f.path);
-      if (!equal(i, f.index) && !equal(i, f.target)) throw conflict([f.path]);
-    }
-    const records = files.map(f => (f.target ? f.target.mode + ' ' + f.target.blob : '0 ' + '0'.repeat(head.length)) + '\t' + f.path + '\0');
-    await git(checkout, ['update-index', '-z', '--index-info'], { input: records.join(''), index: next });
-    if (await ensureTarget() !== index) throw new Error('checkout_changed');
-    const lock = index + '.lock';
-    let fd;
-    try { fd = openSync(lock, 'wx', lstatSync(index).mode); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('git_lock_busy'); throw error; }
     let installed = false;
-    try {
-      if (!readFileSync(index).equals(original)) throw conflict(files.map(f => f.path));
-      writeFileSync(fd, readFileSync(next));
-      renameSync(lock, index);
-      installed = true;
-    } finally {
-      closeSync(fd);
-      if (!installed) rmSync(lock, { force: true });
+    for (let attempt = 0; attempt < 3 && !installed; attempt++) {
+      const original = readFileSync(index);
+      const next = join(scratch, `index-${attempt}`);
+      writeFileSync(next, original);
+      const indexFor = await indexEntries(checkout, files.map(f => f.path), next);
+      for (const f of files) {
+        const i = indexFor(f.path);
+        if (!equal(i, f.index) && !equal(i, f.target)) throw conflict([f.path]);
+      }
+      const records = files.map(f => (f.target ? f.target.mode + ' ' + f.target.blob : '0 ' + '0'.repeat(head.length)) + '\t' + f.path + '\0');
+      await git(checkout, ['update-index', '-z', '--index-info'], { input: records.join(''), index: next });
+      if (await ensureTarget() !== index) throw new Error('checkout_changed');
+      const lock = index + '.lock';
+      let fd;
+      try { fd = openSync(lock, 'wx', lstatSync(index).mode); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          if (attempt < 2) { await new Promise(r => setTimeout(r, 40 * (attempt + 1))); continue; }
+          throw new Error('git_lock_busy');
+        }
+        throw error;
+      }
+      try {
+        if (!readFileSync(index).equals(original)) {
+          if (attempt < 2) continue;
+          throw conflict(files.map(f => f.path));
+        }
+        writeFileSync(fd, readFileSync(next));
+        renameSync(lock, index);
+        installed = true;
+      } finally {
+        closeSync(fd);
+        if (!installed) rmSync(lock, { force: true });
+      }
     }
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 
@@ -269,10 +286,32 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
   catch (error) { if ((error as { code?: number }).code !== 1) throw error; }
 }
 
+async function batchCatBlobs(repo: string, oids: string[]): Promise<Map<string, Buffer>> {
+  const unique = [...new Set(oids)];
+  const blobs = new Map<string, Buffer>();
+  if (!unique.length) return blobs;
+  const out = await git(repo, ['cat-file', '--batch'], { input: unique.join('\n') + '\n' });
+  let offset = 0;
+  for (const oid of unique) {
+    const nl = out.indexOf(10, offset);
+    if (nl < 0) throw new Error('checkout_changed');
+    const header = out.subarray(offset, nl).toString('utf8');
+    const parts = header.split(' ');
+    if (parts[1] !== 'blob' || !parts[2]) throw new Error('checkout_changed');
+    const size = Number(parts[2]);
+    if (!Number.isSafeInteger(size) || size < 0 || nl + 1 + size > out.length) throw new Error('checkout_changed');
+    blobs.set(oid, out.subarray(nl + 1, nl + 1 + size));
+    offset = nl + 1 + size + 1; // skip trailing LF
+  }
+  return blobs;
+}
+
 async function writeFiles(repo: string, checkout: string, hashLength: number, files: CheckoutSyncFile[], check: () => Promise<unknown>) {
+  const neededOids = files.filter(f => f.after && !equal(f.before, f.after)).map(f => f.after!.blob);
+  const blobs = await batchCatBlobs(repo, neededOids);
+  await check();
   for (const f of files) {
-    const bytes = f.after && !equal(f.before, f.after) ? await git(repo, ['cat-file', 'blob', f.after.blob]) : null;
-    await check();
+    const bytes = f.after && !equal(f.before, f.after) ? blobs.get(f.after.blob) ?? null : null;
     const w = working(checkout, f.path, hashLength);
     if (equal(w.state, f.after)) continue;
     if (!equal(w.state, f.before)) throw conflict([f.path]);
@@ -282,10 +321,14 @@ async function writeFiles(repo: string, checkout: string, hashLength: number, fi
     mkdirSync(dirname(path), { recursive: true });
     const temp = join(dirname(path), '.octopus-sync-' + randomUUID());
     try {
-      writeFileSync(temp, bytes, { flag: 'wx', mode: 0o600 });
-      const mode = f.after.mode === w.state?.mode ? w.permissions :
-        (w.permissions & ~0o111) | (f.after.mode === '100755' ? 0o111 : 0);
-      chmodSync(temp, w.state ? mode : mode & ~process.umask());
+      if (f.after.mode === '120000') {
+        symlinkSync(bytes.toString('utf8'), temp);
+      } else {
+        const mode = f.after.mode === w.state?.mode ? w.permissions :
+          (w.permissions & ~0o111) | (f.after.mode === '100755' ? 0o111 : 0);
+        writeFileSync(temp, bytes, { flag: 'wx', mode: w.state ? 0o600 : (f.after.mode === '100755' ? 0o755 : 0o644) });
+        if (w.state) chmodSync(temp, mode);
+      }
       if (!equal(working(checkout, f.path, hashLength).state, f.before)) throw conflict([f.path]);
       renameSync(temp, path);
     } finally { rmSync(temp, { force: true }); }
