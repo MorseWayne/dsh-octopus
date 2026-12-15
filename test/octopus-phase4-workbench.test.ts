@@ -259,11 +259,17 @@ test(
       assert.equal(await git('status', '--porcelain'), '');
     }
     const root = await h.lead();
+    // The workbench-only runs above have no owner. A new chat must not see them.
+    const empty = await h.ctx.commands.execute(root, '/octo runs', [], h.signals.signal);
+    assert.equal(empty?.result.text, 'No recent runs.');
+    const owned = router.localAgents.tracker.start({ sessionId: root.id, category: 'scout',
+      description: 'Owned review', agent: 'fixture', background: true, readOnly: true });
+    router.localAgents.tracker.finish(owned, { phase: 'completed', response: 'Reviewed' });
     for (const [command, expected] of [
       ['/octo', /left sidebar/],
       ['/octo status', /full/],
       ['/octo doctor', /AGY|Antigravity/i],
-      ['/octo runs', /lar-.*completed/],
+      ['/octo runs', new RegExp(`^${owned} .*completed[^\\n]*$`)],
       ['/octo preview deep', /Fixture/],
       ['/agy-acp status', /AGY|Antigravity/i],
     ] as const) {

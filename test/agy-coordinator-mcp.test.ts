@@ -6,7 +6,7 @@ import {
 } from '../src/core/agy-mcp-tool-policy.ts'
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from '../src/core/agy-types.ts'
 import { createAgyAcpEngine } from '../src/adapter/engines/agy/engine.ts'
-import { ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts'
+import { prepareMcpDeclarations, ReverseMcpBridge, type BridgeToolResult } from '../src/adapter/engines/agy/mcp/server.ts'
 import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts'
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
@@ -96,6 +96,8 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
     configOptions: [{ id: 'mode', options: [{ value: 'auto' }] }] }
   const trace = { opens: 0, mode: '', prompt: '', tools: [] as string[], mirror: false, ptc: false, invalidated: false }
   const adapter = new AcpAdapter({
+    getMcpPolicy: () => sessionMcpPolicy(resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools), root),
+    prepareMcpDeclarations,
     getConfig: () => cfg, runs: new AcpRunStore(), hasMcpBridge: () => live,
     pool: {
       policy: () => ({ coordinator: root, preset: 'auto', mode: 'danger-full-access', workspaceRoot: process.cwd() }),

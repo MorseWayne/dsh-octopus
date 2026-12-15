@@ -29,7 +29,7 @@ import {
   type ReviewProviderOption,
 } from '../../../core/agy-types.ts'
 import { scopedToolView } from '../../../core/agy-mcp-step.ts'
-import { ReverseMcpBridge } from './mcp/server.ts'
+import { prepareMcpDeclarations, ReverseMcpBridge } from './mcp/server.ts'
 import { sessionMcpPolicy } from './mcp/session-policy.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
@@ -601,6 +601,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
   })
   const adapter = new AcpAdapter({
     getMcpPolicy,
+    prepareMcpDeclarations,
     hasMcpBridge: key => Boolean(cfg.mcpBridge && bridges.get(key)?.isRunning),
     scopeMcpTools(key, declared, codeMode) {
       const tools = bridgeTools

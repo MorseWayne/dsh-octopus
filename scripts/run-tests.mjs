@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, devNull } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 // Only promote measured, self-contained tests. New suites automatically run in integration.
@@ -52,9 +52,11 @@ if (args.includes('--list')) {
       !options.some(arg => /^--test-(concurrency|isolation)(=|$)/.test(arg))) {
     options.unshift('--test-concurrency=3');
   }
+  // Fixtures own their Git config. Runner-installed filters (notably Git LFS)
+  // must not change the behavior of an otherwise clean test repository.
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull };
   // Node keys compiled code by source and runtime version. Keep each suite's
   // process state isolated, and let npm ci clear this cache with node_modules.
-  const env = { ...process.env };
   env.NODE_COMPILE_CACHE ??= fileURLToPath(new URL('node_modules/.cache/octopus-tests/', root));
   const result = spawnSync(process.execPath, ['--experimental-strip-types', '--test', ...options, ...files],
     { cwd: fileURLToPath(root), stdio: 'inherit', env });

@@ -14,6 +14,7 @@ import {
 } from '../src/core/agy-mcp-tool-policy.ts'
 import {
   buildSystemPromptUpdateBlock,
+  computeSystemPromptBlockHashes,
   extractSystemPrompt,
 } from '../src/adapter/engines/agy/provider/prompt-builder.ts'
 import {
@@ -85,6 +86,11 @@ test('Phase 1: extractSystemPrompt deduplicates stacked section replacements and
   assert.ok(block.text.includes('[section-A: v2]'))
   assert.ok(!block.text.includes('Core system instructions paragraph 1.'), 'unchanged base instructions should not be resent')
   assert.ok(block.text.length < next.length * 0.45)
+  const hashes = computeSystemPromptBlockHashes(prev)
+  assert.equal(hashes.length, 2)
+  assert.deepEqual(buildSystemPromptUpdateBlock(null, next, hashes), block)
+  assert.deepEqual(computeSystemPromptBlockHashes(' abc\n\nabc '), ['ba7816bf8f01cfea'])
+  assert.equal(computeSystemPromptBlockHashes(Array.from({length: 70}, (_, i) => String(i)).join('\n\n')).length, 64)
 })
 
 test('Phase 2: LazyToolRegistry folds low-frequency tools for direct models, dispatches through pipeline, and passes through for AGY', async () => {

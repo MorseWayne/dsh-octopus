@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { copyBoundedText } from '../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../acp/protocol.ts'
+import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-hashes.ts'
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
@@ -206,21 +207,7 @@ export function buildSystemPromptBlock(append: string, updated: boolean): Prompt
   return { type: 'text', text: `<${tag}>\n${append}\n</${tag}>\n` }
 }
 
-/** Compute bounded SHA-256 paragraph fingerprints so persisted sessions can still send delta updates after restart. */
-export function computeSystemPromptBlockHashes(append: string): string[] {
-  const blocks = append.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
-  const hashes: string[] = []
-  const seen = new Set<string>()
-  for (const block of blocks) {
-    const h = createHash('sha256').update(block, 'utf8').digest('hex').slice(0, 16)
-    if (!seen.has(h)) {
-      seen.add(h)
-      hashes.push(h)
-      if (hashes.length >= 64) break
-    }
-  }
-  return hashes
-}
+export { computeSystemPromptBlockHashes } from '../runtime/prompt-hashes.ts'
 
 /**
  * Send only the changed paragraph blocks when a mid-session host system prompt update is small,
@@ -232,16 +219,14 @@ export function buildSystemPromptUpdateBlock(
   nextAppend: string,
   previousBlockHashes?: readonly string[] | null,
 ): PromptContentBlock {
-  const nextBlocks = nextAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
+  const nextBlocks = systemPromptBlocks(nextAppend)
   let changed: string[]
   if (previousAppend) {
-    const prevBlocks = new Set(previousAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean))
+    const prevBlocks = new Set(systemPromptBlocks(previousAppend))
     changed = nextBlocks.filter(block => !prevBlocks.has(block))
   } else if (previousBlockHashes && previousBlockHashes.length > 0) {
     const prevHashes = new Set(previousBlockHashes)
-    changed = nextBlocks.filter(
-      block => !prevHashes.has(createHash('sha256').update(block, 'utf8').digest('hex').slice(0, 16)),
-    )
+    changed = nextBlocks.filter(block => !prevHashes.has(systemPromptBlockHash(block)))
   } else {
     return buildSystemPromptBlock(nextAppend, true)
   }

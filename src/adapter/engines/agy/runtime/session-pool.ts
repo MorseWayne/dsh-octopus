@@ -78,7 +78,7 @@ import { buildDelegatedBwrapMaskArgs, maskCodexAccounts, isSystemBwrapCommand, p
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
-import { computeSystemPromptBlockHashes } from '../provider/prompt-builder.ts'
+import { computeSystemPromptBlockHashes } from './prompt-hashes.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'

@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -110,24 +110,27 @@ try {
   } } };
   try { await import(pathToFileURL(localRequire.resolve(`${pkg}/client`)).href); }
   finally { delete globalThis.window; }
-  const slots = new Map(), stops = [], requestedForms = [], optionalRemotes = [];
+  const slots = new Map(), stops = [], requestedForms = [], optionalServices = [];
   assert.ok(!client.inject.includes('remote.models'));
   client.apply({
     on: () => () => {}, effect: fn => stops.push(fn()), locale: { register: () => () => {}, bind: () => key => key },
     // A Host without the optional diagnostic remotes must still mount both editor slots.
-    inject: names => { optionalRemotes.push(...names); },
+    inject: names => { optionalServices.push(names.join(',')); },
     configForms: { get: ns => { requestedForms.push(ns); return { getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }), subscribe: () => () => {} }; }, whileServed: (ns, fn) => { assert.deepEqual(ns, ['octopus']); return fn(); } },
     slots: { inject: (_, fn) => fn(), register: (options, component) => { const key = options.name + '/' + (options.key ?? options.id);
       slots.set(key, { options, component }); return () => slots.delete(key); } },
   });
   assert.deepEqual(requestedForms.sort(), ['octopus']);
-  assert.deepEqual(optionalRemotes.sort(), [
+  // Verify each optional injection as a group, including the new preset controls.
+  assert.deepEqual(optionalServices.sort(), [
+    'connection',
+    'remote.agentPresets,remote.settings',
     'remote.settings',
-    'resources',
+    'resources,sidebarRight,sidebarRightTabs',
     'sessionPanelActivities',
     'sessions',
-    'sidebarRight',
-    'sidebarRightTabs',
+    'sessions,remote.agentPresets',
+    'uiWorkspace,workspaces',
   ]);
   const detail = slots.get('plugins.bundle.config/' + pkg), settings = slots.get('settings.section/octopus');
   assert.equal(detail.options.key, pkg); assert.equal(settings.options.id, 'octopus');
@@ -156,7 +159,8 @@ try {
   console.log(`Testing ${pkg}@${manifest.version} (${integrity}) against real DSH ${host}: ${tests.length} suites`);
   execFileSync(process.execPath, ['--experimental-strip-types', '--import', './packed-test-imports.mjs', '--test', ...tests.map(file => `test/${file}`)], {
     cwd: dir,
-    env: { ...process.env, DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home') },
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull,
+      DSH_INSTALL_DIR: dirname(localRequire.resolve('@deepseek-ai/dsh/package.json')), DSH_HOME: join(dir, 'test-home') },
     stdio: 'inherit',
   });
 } finally {

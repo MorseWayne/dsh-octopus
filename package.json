@@ -1,6 +1,6 @@
 {
   "name": "dsh-octopus",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "description": "Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode in DSH. Use Octopus Coordinator to split tasks across Git worktrees and review diffs before merging.",
   "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "smart-merge", "model-routing", "codex", "antigravity", "agy", "opencode", "acp", "mcp"],
   "type": "module",

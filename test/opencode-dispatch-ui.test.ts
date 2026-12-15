@@ -70,7 +70,15 @@ test('Workbench preview and new tasks use saved OpenCode policy unless explicitl
   choose(en.octopusExecutor,'opencode');
   render(false);
   choose(en.localAgentsFactModel,JSON.stringify({channel:'local',agent:'opencode',model:id}));
+  // The server resolves the saved policy against the owning session preset.
+  // Only an explicit override can claim a direct write before submission.
+  const implicit = render(false).html;
+  assert.match(implicit, /Direct writes are for standard sessions only/);
+  assert.ok(!implicit.includes(en.ocDirectTurn));
+  choose(en.localAgentsFactMode,'workspace-write');
   assert.ok(render(false).html.includes(en.ocDirectTurn));
+  choose(en.localAgentsFactMode,'');
+  render(false);
   await submit();
   assert.match(calls[2]!.path,/start$/);
   assert.equal(calls[2]!.body.sessionId,'owner');

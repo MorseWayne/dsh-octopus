@@ -9,6 +9,15 @@ import { createLocalAgentWorktree } from '../src/adapter/dsh/local-agent-worktre
 import type { SmartMergeItem } from '../src/core/local-agent-runs.ts';
 import { fixture, originalLines, taskLines, userEdit } from './fixtures/agent-merge.ts';
 
+test('review still rejects a repository-local filter even with system and global Git config isolated', async t => {
+  const f = fixture(t);
+  const { id } = await f.start();
+  f.finish(id);
+  await f.batch();
+  f.git(f.repo, 'config', '--local', 'filter.fixture.clean', 'false');
+  await assert.rejects(f.inspect(id), /resolution_requires_builtin_git/);
+});
+
 test('stale and partially staged worktrees cannot start candidate checks or overwrite the current review', async t => {
   let checks = 0;
   const f = fixture(t, undefined, async () => { checks++; return { status: 'passed', output: '' }; });

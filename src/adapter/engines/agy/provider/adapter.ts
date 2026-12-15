@@ -36,7 +36,6 @@ import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
 import {
   buildActiveReplacementGuidance,
   buildLazyToolCatalogGuidance,
-  resolveEffectiveMcpToolPolicy,
   resolveToolExposure,
   type EffectiveMcpToolPolicy,
 } from '../../../../core/agy-mcp-tool-policy.ts'
@@ -47,8 +46,6 @@ import {
   type AcpModelOption,
   type PluginConfig,
 } from '../../../../core/agy-types.ts'
-import { prepareMcpDeclarations } from '../mcp/server.ts'
-import { sessionMcpPolicy } from '../mcp/session-policy.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from '../runtime/account-pool.ts'
 import { policyKey, SessionPolicyChangedError } from '../runtime/permission-manager.ts'
 import { EgressBlockedError } from '../runtime/egress-guard.ts'
@@ -83,7 +80,10 @@ import {
 
 export interface AcpAdapterDeps {
   getConfig: () => PluginConfig
-  getMcpPolicy?: (key: string) => EffectiveMcpToolPolicy
+  getMcpPolicy: (key: string) => EffectiveMcpToolPolicy
+  // Preflight must use the same policy and schema budget as the live bridge.
+  prepareMcpDeclarations: (tools: readonly { name: string; description: string; inputSchema: Record<string, unknown> }[],
+    policy: EffectiveMcpToolPolicy) => void
   hasMcpBridge?: (key: string) => boolean
   pool: AcpSessionPool
   runs: AcpRunStore
@@ -251,9 +251,7 @@ export class AcpAdapter extends LlmAdapter {
     const initialPolicy = this.deps.pool.policy(sessionKey)
     const cwd = initialPolicy.workspaceRoot
     const coordinator = Boolean(initialPolicy.coordinator)
-    const mcpPolicy = this.deps.getMcpPolicy?.(sessionKey) ?? sessionMcpPolicy(
-      resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools), coordinator,
-    )
+    const mcpPolicy = this.deps.getMcpPolicy(sessionKey)
     if (Boolean(mcpPolicy.coordinatorTool) !== coordinator) throw new SessionPolicyChangedError()
     const requestedModel = options.model || cfg.defaultModel || ''
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
@@ -280,7 +278,7 @@ export class AcpAdapter extends LlmAdapter {
       }
       if (!session) {
         const schemas = tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters }))
-        prepareMcpDeclarations(schemas, mcpPolicy)
+        this.deps.prepareMcpDeclarations(schemas, mcpPolicy)
       }
     }
     const driveMode: DriveRecordingMode = {
