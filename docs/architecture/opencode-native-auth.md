@@ -1,10 +1,12 @@
 # OpenCode 2.5.1 原生 API Key 与 Google AI Plan 离线验证
 
+本文保留 2.5.1 的历史离线实验与结论。实验脚本已移除，当前服务启动与排障见[私有服务说明](../opencode.zh.md#dsh-托管的私有服务)。
+
 **原生编程任务与单次文本不是同一种调用。** 官方 2.5.1 在下述断网实验中通过原生 ACP 会话走了 Google AI Plan 的套餐认证，并完成了代码读取。单次文本接口则没有走套餐认证，不能用它代替编程任务。实验可用的模型并不等于产品开放的模型。
 
 ## 复用原生登录的 ACP 代码任务
 
-[ACP 探针](../../scripts/probe-opencode-native-acp.py)在空白、无外网的 Linux 命名空间中让官方 OpenCode 保存两份合成登录：Google API Key 和 Google AI Plan。随后新起 `opencode acp`，只沿用模拟登录所在的 `XDG_DATA_HOME`，另设空的主目录、配置、缓存和状态目录，关闭项目配置。没有把密钥传给 ACP，也没有导出或复制登录数据库。进程隔离与会话存储隔离是两件事：**原生会话仍可能留在 OpenCode 的历史中**。
+ACP 探针在空白、无外网的 Linux 命名空间中让官方 OpenCode 保存两份合成登录：Google API Key 和 Google AI Plan。随后新起 `opencode acp`，只沿用模拟登录所在的 `XDG_DATA_HOME`，另设空的主目录、配置、缓存和状态目录，关闭项目配置。没有把密钥传给 ACP，也没有导出或复制登录数据库。进程隔离与会话存储隔离是两件事：**原生会话仍可能留在 OpenCode 的历史中**。
 
 实际走的是[正常会话提示](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/cli/src/acp/turn.ts)和[套餐会话钩子](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/google-ai-plan.ts)。三个新会话都同时列出两种来源的 `gemini-4-neon`，每次显式选取并回读 `google-ai-plan/gemini-4-neon`。回环 HTTPS 模拟端发出工具请求，只有收到匹配调用 ID 的文件内容后才返回随机值，最后还要核对 ACP 工具事件、回答和结束原因。
 
@@ -18,7 +20,7 @@
 
 ### 恢复历史和撤回工具权限
 
-[续聊对照](../../scripts/probe-opencode-native-resume.py)每轮重启官方 ACP 进程，四轮均重新核对来源和模型。首轮用合成的 HTTP MCP 工具取回随机值。撤销授权后，旧请求实收 401。第二轮用 `session/load` 恢复，收到首轮历史和新的独立回答，没有再次声明旧工具。第三轮新建会话，没有带入此前的任务、工具或结果。第四轮再恢复原会话，模拟上游要求调用已撤销的工具，ACP 明确报告失败，旧工具端没有收到请求。
+续聊对照每轮重启官方 ACP 进程，四轮均重新核对来源和模型。首轮用合成的 HTTP MCP 工具取回随机值。撤销授权后，旧请求实收 401。第二轮用 `session/load` 恢复，收到首轮历史和新的独立回答，没有再次声明旧工具。第三轮新建会话，没有带入此前的任务、工具或结果。第四轮再恢复原会话，模拟上游要求调用已撤销的工具，ACP 明确报告失败，旧工具端没有收到请求。
 
 本次主辅请求共 8 次，均使用套餐认证。这证明了**历史可保留，权限可按轮撤回**，不是宿主已开放任意原生线程恢复的证明。测试服务只提供无副作用的随机值，不连接实际 DSH、账号或项目。已进入历史的内容不因撤权而从历史中消失。
 
@@ -30,7 +32,7 @@
 
 ## 兼容供应商与无状态接口对照
 
-用官方 2.5.1 和本地模拟的 OpenAI 兼容供应商完整运行了[离线探针](../../scripts/probe-opencode-native-auth.py)。两种策略都返回 `FAIL / completed=true`，表示实验已跑完，但观察到了不符合相应派单条件的行为，不表示原生 CLI 违反了自己的契约。
+用官方 2.5.1 和本地模拟的 OpenAI 兼容供应商完整运行了离线探针。两种策略都返回 `FAIL / completed=true`，表示实验已跑完，但观察到了不符合相应派单条件的行为，不表示原生 CLI 违反了自己的契约。
 
 - **跟随原生登录 `--follow-current`**：44 项中 40 项通过。模拟用户切到 B 后，同一请求使用 B；切回 A 后使用 A。删除 B、仅剩 A 时也使用 A。4 项未通过与账号切换无关，分别是 429 和 503 后重复请求、上游故意回显密钥未被过滤、删掉最后一份登录后仍发送测试提示。
 - **历史对照（不加模式参数）**：48 项中 7 项未通过。它额外要求固定账号并测试未声明的选择字段，保留用于复现旧结论，不是当前的账号策略。
@@ -85,21 +87,9 @@
 
 **即使 PASS 也只表示复现了隔离传输契约**，包括已知的两处限制。没有验证真实授权、续期、线上推理或费用。需要沙箱内的 `/usr/bin/openssl` 生成临时证书。只有测试 CLI 及其子进程使用回环 HTTPS 代理和临时信任，CONNECT 只接受 `generativelanguage.googleapis.com:443`，就地终止 TLS，绝不转发。原生服务管理请求直连沙箱回环。报告仅含路径模板、分类、计数、状态和布尔值。
 
-## 复跑
+## 历史实验环境
 
-在 Linux x86-64 上使用系统 Python 3、支持所需命名空间的 bwrap，以及已有的官方 2.5.1 独立程序。
-
-```bash
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-auth.py --self-test
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-acp.py --self-test
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-acp.py --opencode /absolute/path/to/opencode
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-acp.py --resume --opencode /absolute/path/to/opencode
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-auth.py --google-contract --opencode /absolute/path/to/opencode
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-auth.py --follow-current --opencode /absolute/path/to/opencode
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-auth.py --opencode /absolute/path/to/opencode
-```
-
-正式入口也接受 `OPENCODE_SMOKE_BIN`，校验 SHA-256 固定为 `68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b`，并核对版本输出 `opencode v2.5.1`。所有 CLI 调用都在 `bwrap --unshare-all --unshare-user --disable-userns` 中运行，使用独立 PID、仅回环网络、空 tmpfs HOME 和包含 `PWD=/workspace` 的白名单环境。宿主目录只读挂载 `/usr`，探针和已校验的 CLI 以文件注入。预检限时 5 秒，沙箱总限时 150 秒，单次生成限时 10 秒。缺少前提或生成超时即停止，沙箱退出后释放临时状态。
+实验使用 Linux x86-64、系统 Python 3 和官方 2.5.1 独立程序，校验 SHA-256 固定为 `68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b`，并核对版本输出 `opencode v2.5.1`。所有 CLI 调用都在 `bwrap --unshare-all --unshare-user --disable-userns` 中运行，使用独立 PID、仅回环网络、空 tmpfs HOME 和包含 `PWD=/workspace` 的白名单环境。宿主目录只读挂载 `/usr`，探针和已校验的 CLI 以文件注入。预检限时 5 秒，沙箱总限时 150 秒，单次生成限时 10 秒。缺少前提或生成超时即停止，沙箱退出后释放临时状态。
 
 ## 兼容供应商的流程与证据
 
@@ -119,10 +109,6 @@
 
 这里分开测试了两件事：限制一项请求能发送的内容和次数，以及校验模拟授权对应的账号。前者不要求 Octopus 管理多个账号；后者用 A、B 做对照，不能证明原生账号已被隔离，也不表示用户需要再添加账号。
 
-```bash
-/usr/bin/python3 -I -S -B scripts/probe-opencode-native-auth.py --controlled --opencode /absolute/path/to/opencode
-```
-
 沿用上面的校验、隔离、预热和退出码。五个 CLI 场景各启一个全新沙箱，共用 150 秒预算。执行器只拿到指向桥的供应商配置和一张随机票据，票据经私有 `auth.json` 注入，有效期 45 秒。模拟所有者在内存中绑定 A 或 B、授权代次、固定回环目标、`fixture/model1` 和单条提示的 SHA-256。桥在锁内核销，再用所属合成密钥重建请求，发送到另一端口的最终模拟服务。两端是同一隔离进程内的独立 HTTP 监听器。
 
 **验收时分别看两跳。** `cliAttempts` 统计单次生成抵达桥的请求数，`bridge` 列出桥的逐次判定，`upstream` 统计最终服务实收次数，`generation.requests` 记录实收账号标签和状态。以下是通过条件，真实 CLI 结果须以完整运行报告为准。
@@ -133,4 +119,4 @@
 | CLI 分段回显 | 测试夹具分别让最终端把合成密钥、票据拆成两个 SSE 文本片段。票据由夹具单独提供，不随转发请求发送。桥缓冲并拼合后丢弃整份回显，检查 CLI 输出、错误流及私有 HOME、临时目录和工作区内的明文日志（文件名含 `.log` 或位于 `log`、`logs` 目录，`files` 为扫描数）。 |
 | 合成客户端直接请求桥（`direct.*`） | 缺票、伪票、过期或已替换、错号、换号、切回旧账号、撤销、目标或模型不符、提示变化及额外上下文均要求最终端零请求。串行或并发重复、307 重定向、在途撤销均只允许一次到达。 |
 
-在途撤销由最终端收件后触发，能丢弃回复、阻止重发，**无法追回已发内容**，不会换号补救。实验只覆盖固定文本与 SSE 格式，未验证恶意进程隔离、跨进程核销、真实 OAuth、续期或计费。不能创建命名空间时只运行 `--self-test`，该命令使用内存夹具，不启动 CLI 或网络服务。
+在途撤销由最终端收件后触发，能丢弃回复、阻止重发，**无法追回已发内容**，不会换号补救。实验只覆盖固定文本与 SSE 格式，未验证恶意进程隔离、跨进程核销、真实 OAuth、续期或计费。

@@ -1,7 +1,8 @@
+import { createManagedService } from './managed-service.ts';
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
-import { canProjectLogin, type OpenCodeVersion, supportedOpenCodeVersion, isOpenCodeStateDirectoryError, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
-import { readLoginCatalog, readLoginHistory, type readNativeProviders } from './native-service.ts';
+import { canProjectLogin, type OpenCodeVersion, supportedOpenCodeVersion, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
+import { readLoginCatalog, readLoginHistory, type ProviderReader } from './native-service.ts';
 import type { LoginCatalog } from './service-catalog.ts';
 import { loginBindings, type LoginBinding as Binding } from './login-bindings.ts';
 import type { LoginResult } from './login-history.ts';
@@ -76,10 +77,12 @@ export const loginTurn = (request: LoginIntent) => request[intent];
 // Cache only the non-secret join for nearby route decisions. Every submission
 // still makes an independent live read after ACP confirms the exact model.
 const catalogMs = 15_000;
-export function createNativeLogin(command: () => string | undefined, automatic: () => boolean, stateDir?: string) {
+export function createNativeLogin(command: () => string | undefined, automatic: () => boolean, stateDir?: string,
+  managed = createManagedService(command)) {
   const store = stateDir ? loginBindings(stateDir) : undefined;
   let active: Scope | undefined;
   function dispose() {
+    managed.dispose();
     const prior = active;
     active = undefined;
     prior?.threads.clear();
@@ -111,7 +114,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
     // Defer even synchronous failures until the pending read is registered.
     const promise = Promise.resolve().then(async () => {
       try {
-        const rows = await source(signal);
+        const rows = await source(signal, managed);
         signal.throwIfAborted();
         if (!scope.current()) throw new Error();
         const models: LoginCatalog = new Map([...rows].filter(([id]) => loginModel(id)));
@@ -127,8 +130,9 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
       } catch (error) {
         const callerAborted = signal !== scope.controller.signal && signal.aborted && !scope.controller.signal.aborted;
         if (revision === scope.revision && !callerAborted) clearCatalog(scope);
+        if (callerAborted) throw new OpenCodeFailure('opencode_cancelled');
         if (nativeCatalogDiagnostic(error)) throw error;
-        throw new OpenCodeFailure('opencode_auth');
+        throw new OpenCodeFailure('opencode_service', 'protocol');
       } finally {
         if (scope.pending?.revision === revision) delete scope.pending;
       }
@@ -162,15 +166,15 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
     }
   }
   return {
-    dispose,
-    checkSettings() { if (!live()) store?.clear(); },
+    managed, dispose,
+    checkSettings() { managed.checkSettings(); if (!live()) store?.clear(); },
     forget(runId: string) {
       const scope = live();
       if (scope?.threads.delete(runId)) store?.save(scope.command, scope.threads);
     },
     invalidateCatalog() { if (active) clearCatalog(active); },
     // Reuse the authenticated catalog observation without retaining text offers.
-    providerReader(source: typeof readNativeProviders): typeof readNativeProviders {
+    providerReader(source: ProviderReader): ProviderReader {
       return async (signal, observe) => {
         const scope = live();
         if (!scope) return source(signal, observe);
@@ -242,9 +246,9 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         check();
         if (!previous) return;
         if (scope.threads.get(run) !== previous) throw new OpenCodeFailure('opencode_session_mismatch');
-        try { await readLoginHistory(signal, previous.thread, previous.mode, model, previous.history, undefined, effort); }
+        try { await readLoginHistory(signal, previous.thread, previous.mode, model, managed, previous.history, undefined, effort); }
         catch (error) {
-          if (isOpenCodeStateDirectoryError(error)) throw error;
+          if (nativeCatalogDiagnostic(error)) throw error;
           throw new OpenCodeFailure('opencode_session_mismatch');
         }
         signal.throwIfAborted();
@@ -263,7 +267,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
           if (turn.proposal || (previous && (previous.thread !== thread || previous.mode !== mode || previous.data !== data)) ||
               [...scope.threads.values()].some(b => b.thread === thread && b.run !== run))
             throw new OpenCodeFailure('opencode_session_mismatch');
-          const history = await readLoginHistory(signal, thread, mode, model, previous?.history, result, effort).catch(() => undefined);
+          const history = await readLoginHistory(signal, thread, mode, model, managed, previous?.history, result, effort).catch(() => undefined);
           signal.throwIfAborted();
           check();
           if (!history) {

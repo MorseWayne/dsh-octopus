@@ -381,7 +381,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
             ...(result.resumedVia && { resumedVia: result.resumedVia }) }) };
       } catch (error) {
         if (error instanceof OpenCodeFailure && (error.code === 'opencode_model' || error.code === 'opencode_auth' ||
-            error.code === 'opencode_state_directory'))
+            error.code === 'opencode_service' || error.code === 'opencode_data_directory'))
           selection.invalidate();
         throw error;
       } finally { selection.release(); }

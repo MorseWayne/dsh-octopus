@@ -1,14 +1,16 @@
+import { createManagedService } from '../engines/opencode/managed-service.ts';
+import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
 import { OPENCODE_PROVIDERS_PATH, publicSnapshot } from '../../core/opencode-providers.ts';
 import { nativeTextModel, nativeNonce, nativePromptLimit, safeNativeText } from '../../core/opencode-native-text.ts';
-import { createNativeProviderActions, readNativeProviders } from '../engines/opencode/native-service.ts';
+import { createNativeProviderActions, readNativeProviders, type ProviderReader } from '../engines/opencode/native-service.ts';
 import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAction,
   type OpenCodeAccountList } from '../../core/local-agent-accounts.ts';
 import { openCodeAccountAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
 import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { publicProvider } from '../../core/opencode-local.ts';
-import { isOpenCodeStateDirectoryError, isStateDirectoryReason } from '../../core/opencode.ts';
+import { nativeCatalogDiagnostic, OpenCodeFailure, isServiceDiagnosticReason } from '../../core/opencode.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import { OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
@@ -43,9 +45,10 @@ export function sameOriginLoginWorkbench(request: Request | undefined, path: str
 }
 
 function serviceUnavailable(error: unknown) {
-  if (!isOpenCodeStateDirectoryError(error)) return accountReply({ error: 'service_unavailable' }, 409);
-  const reason = error.stateReason;
-  return accountReply({ error: error.code, ...(isStateDirectoryReason(reason) && { reason }) }, 409);
+  const code = nativeCatalogDiagnostic(error);
+  const reason = error instanceof OpenCodeFailure ? error.serviceReason : undefined;
+  return accountReply({ error: code ?? 'service_unavailable',
+    ...(code === 'opencode_service' && isServiceDiagnosticReason(reason) && { reason }) }, 409);
 }
 
 const loginAction = z.discriminatedUnion('action', [
@@ -84,8 +87,10 @@ const providerAction = z.discriminatedUnion('action', [
 // textScope returns the current immutable saved revision while enabled, and
 // undefined otherwise. Omitting it leaves the endpoint read-only.
 export function openCodeProviderRoute(lifetime: AbortSignal,
-  read = readNativeProviders, textScope: () => object | undefined = () => undefined) {
-  const actions = createNativeProviderActions(read, textScope);
+  read?: ProviderReader, textScope: () => object | undefined = () => undefined, shared?: NativeLogin['managed']) {
+  const managed = shared ?? createManagedService(() => resolveLocalAgentCommand('opencode').command);
+  if (!shared) lifetime.addEventListener('abort', managed.dispose, { once: true });
+  const actions = createNativeProviderActions(read ?? readNativeProviders(managed), textScope, managed);
   lifetime.addEventListener('abort', actions.clear, { once: true });
   let active = false;
   return accountRoute('/' + OPENCODE_PROVIDERS_PATH, providerAction, async (action, request) => {
@@ -106,8 +111,8 @@ export function openCodeProviderRoute(lifetime: AbortSignal,
       if (action.action === 'prepareText')
         return actions.prepare(origin, action) ?? accountReply({ error: 'review_required' }, 409);
       const result = await actions.send(origin, action, signal, sameSource);
-      if (signal.aborted || result.error === 'outcome_unknown') return accountReply({ error: 'outcome_unknown' }, 502);
-      return result.error ? accountReply({ error: result.error }, 409) : result;
+      if (signal.aborted || ('error' in result && result.error === 'outcome_unknown')) return accountReply({ error: 'outcome_unknown' }, 502);
+      return 'error' in result ? accountReply({ error: result.error }, 409) : result;
     } catch (error) {
       return action.action === 'sendText' ? accountReply({ error: 'outcome_unknown' }, 502)
         : serviceUnavailable(error);
@@ -124,8 +129,8 @@ export function installOpenCodeProviders(ctx: Context, lifetime: AbortSignal, te
       const scope = new AbortController();
       child.effect(() => () => scope.abort(), 'octopus.openCodeProviders');
       const signal = AbortSignal.any([lifetime, scope.signal]);
-      const read = login?.providerReader(readNativeProviders) ?? readNativeProviders;
-      registry.register(openCodeProviderRoute(signal, read, textScope));
+      const read = login && login.providerReader(readNativeProviders(login.managed));
+      registry.register(openCodeProviderRoute(signal, read, textScope, login?.managed));
       if (login) registry.register(openCodeLoginRoute(signal, login));
     } catch { child.logger.warn('Octopus could not mount OpenCode provider viewing.'); }
   });

@@ -10,6 +10,7 @@ import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 import { CodexAccounts, CodexLoginBlocked } from './codex-accounts.ts';
+import { createManagedService } from '../engines/opencode/managed-service.ts';
 import { createNativeLogin } from '../engines/opencode/native-login.ts';
 import { installOpenCodeProviders } from './opencode-account-route.ts';
 import { installCodexAccounts } from './codex-account-route.ts';
@@ -90,10 +91,15 @@ export class OctopusRouter {
       canIsolate: async signal => !this.agyEngine.active || !this.agyEngine.getConfig().enabled ||
         this.agyEngine.pool.canIsolateCodexAccounts(signal),
     });
+    // Owner-only discovery also works before the user enables dispatch.
+    const managed = createManagedService(() => {
+      const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
+      if (!this.stopped) return resolveLocalAgentCommand('opencode', entry?.command).command;
+    }, { warn: event => ctx.logger.warn('OpenCode service %s', JSON.stringify(event)) });
     const login = createNativeLogin(() => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
-    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir);
+    }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir, managed);
     login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);

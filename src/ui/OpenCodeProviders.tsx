@@ -1,4 +1,4 @@
-import { openCodeDescription, openCodeVersions } from '../core/opencode.ts';
+import { openCodeDescription } from '../core/opencode.ts';
 import * as React from 'react';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agents.ts';
 import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type ProviderSnapshot } from '../core/opencode-providers.ts';
@@ -36,7 +36,7 @@ async function post(action: NativeTextRequest | {action:'readProviders' | 'readU
 }
 
 function Usage({zh, disabled}: {zh: boolean; disabled: boolean}) {
-  const [value, setValue] = React.useState<ConsoleUsage | null | 'loading' | 'failed'>();
+  const [value, setValue] = React.useState<ConsoleUsage | null | 'loading' | NativeRequestFailure>();
   const pending = React.useRef<AbortController | null>(null);
   React.useEffect(() => () => pending.current?.abort(), []);
   const read = async () => {
@@ -46,8 +46,8 @@ function Usage({zh, disabled}: {zh: boolean; disabled: boolean}) {
     try {
       const next = publicUsage(await post({action:'readUsage'}, controller.signal));
       if (!controller.signal.aborted) setValue(next);
-    } catch {
-      if (!controller.signal.aborted) setValue('failed');
+    } catch (error) {
+      if (!controller.signal.aborted) setValue(nativeRequestFailure(error));
     } finally { pending.current = null; }
   };
   const labels = zh ? {rolling:'滚动窗口', weekly:'本周', monthly:'本月'} : {rolling:'Rolling', weekly:'Weekly', monthly:'Monthly'};
@@ -56,9 +56,10 @@ function Usage({zh, disabled}: {zh: boolean; disabled: boolean}) {
       {value === 'loading' ? (zh ? '正在查询…' : 'Checking…') : zh ? '查询 OpenCode Go 和 Console 用量' : 'Check OpenCode Go and Console usage'}
     </button>
     <div role="status">
-      {value === 'failed' && (zh ? '暂时无法查询用量，请稍后重试。' : 'Usage unavailable. Try again later.')}
+      {value && typeof value === 'object' && 'error' in value && (value.error === 'failed' || value.error === 'denied'
+        ? zh ? '暂时无法查询用量，请稍后重试。' : 'Usage unavailable. Try again later.' : openCodeDescription(value.error, zh))}
       {value === null && (zh ? '当前没有可查询的 Console 工作区。' : 'No Console workspace available.')}
-      {value && typeof value === 'object' && <>
+      {value && typeof value === 'object' && !('error' in value) && <>
         {value.go && goWindows.map(key => {
           const meter = value.go![key];
           return <div key={key}>Go · {labels[key]} · {meter.percent}%
@@ -144,8 +145,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   const names = nativeTextProviders.map(p => p.name).join(zh ? '、' : ', ');
   const eligible = new Map(statusModels?.filter(nativeLoginModel).map(m => [m.id, m.openCode?.workspaceTool]));
   const loginError = savedEnabled && !loginState.busy && loginState.error;
-  const stateError = failure?.error === 'opencode_state_directory' ? failure
-    : loginError === 'opencode_state_directory' ? loginState : undefined;
+  const diagnostic = failure?.error ?? loginError;
 
   return <section className="dtr-accounts dtr-providers" aria-label={text('OpenCode 供应商', 'OpenCode providers')}>
     <div className="dtr-local-models-row">
@@ -161,15 +161,15 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
       {text('请以所有者身份登录 DSH，并从同源的设置页面重试。',
         'Sign in as the DSH owner and retry from the settings page on the same origin.')}
     </span>}
-    {stateError && <span role="alert" className="dtr-error">
-      {openCodeDescription('opencode_state_directory', zh, stateError.reason)}
+    {diagnostic && diagnostic !== 'failed' && diagnostic !== 'denied' && <span role="alert" className="dtr-error">
+      {openCodeDescription(diagnostic, zh)}
     </span>}
     {snapshot && loginError === 'failed' && <span role="alert" className="dtr-error">
       {text('无法核对可派单模型。请检查 OpenCode 的连接后刷新供应商。',
         'Cannot verify models for dispatch. Check the OpenCode connection and refresh providers.')}
     </span>}
-    {failure?.error === 'failed' && <span role="alert" className="dtr-error">{text(`服务不可用或未通过校验。请确认本机官方 Linux x64 OpenCode（${openCodeVersions}）服务已运行，且与命令行版本一致。`,
-      `Service unavailable or unverified. Use matching official Linux x64 OpenCode CLI and service builds (${openCodeVersions}).`)}</span>}
+    {failure?.error === 'failed' && <span role="alert" className="dtr-error">{text('无法读取供应商。请稍后刷新重试。',
+      'Cannot load providers. Refresh to retry.')}</span>}
     <span role="status">{view === 'loading' ? text('正在核对本机服务。', 'Checking the local service.')
       : snapshot && !ready ? text('目录暂未就绪。请稍后重试，空列表不能说明是否已登录。',
         'Catalog not ready. Try again shortly. An empty list says nothing about sign-in.')

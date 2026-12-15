@@ -241,7 +241,7 @@ test('opencode-login-client enforces origin checks, sanitizes responses, prevent
   const document = { baseURI: 'https://settings.test/' };
   const calls: Array<{ url: string; body: Record<string, unknown>; signal?: AbortSignal | null }> = [];
   const pending = Promise.withResolvers<Response>();
-  let mode: 'ok' | 'pending' | 'forged' | 'fail' = 'ok';
+  let mode: 'ok' | 'pending' | 'forged' | 'fail' | 'service' | 'data' = 'ok';
   const h = await loadStatefulUiBundle(`
     export {
       createNativeLoginStore,
@@ -259,6 +259,9 @@ test('opencode-login-client enforces origin checks, sanitizes responses, prevent
       calls.push({ url: url.href, body, signal: init.signal ?? null });
       if (mode === 'pending') return pending.promise;
       if (mode === 'fail') return Response.json({ error: 'private-detail' }, { status: 502 });
+      if (mode === 'service' || mode === 'data') return Response.json({
+        error: mode === 'service' ? 'opencode_service' : 'opencode_data_directory', reason: 'timeout', message: '/private'
+      }, { status: 409 });
       if (mode === 'forged') {
         return Response.json({
           enabled: true,
@@ -319,6 +322,15 @@ test('opencode-login-client enforces origin checks, sanitizes responses, prevent
   assert.equal(store.snapshot().status, undefined);
   assert.equal(store.snapshot().error, 'failed');
 
+  mode = 'service';
+  assert.equal(await store.refresh(), false);
+  assert.equal(store.snapshot().error, 'opencode_service');
+  assert.equal(store.snapshot().reason, 'timeout');
+  mode = 'data';
+  assert.equal(await store.refresh(), false);
+  assert.equal(store.snapshot().error, 'opencode_data_directory');
+  assert.equal(store.snapshot().reason, undefined);
+  assert.doesNotMatch(JSON.stringify(store.snapshot()), /private/);
   mode = 'forged';
   await assert.rejects(postNativeLogin({ action: 'status' }, signal), { status: 502 });
 

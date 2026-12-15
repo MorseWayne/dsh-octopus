@@ -45,6 +45,11 @@ let binds = 0;
 // Intercept the external service and process boundaries for this test module graph. The
 // runtime must pass its real pin before the fixture can use the inert binary.
 const fixtures = {
+  managed: undefined as import('../src/adapter/engines/opencode/managed-service.ts').ManagedService | undefined,
+  providerReader(managed: import('../src/adapter/engines/opencode/managed-service.ts').ManagedService) {
+    fixtures.managed = managed;
+    return fixtures.readNativeProviders;
+  },
   async readNativeProviders(_signal: AbortSignal, observe?: (targets: Map<string,string>) => void,
     observeLogin?: (models: Map<string,string>) => void) {
     nativeReads++;
@@ -91,7 +96,7 @@ const hooks = registerHooks({
       return { shortCircuit: true, url: 'data:text/javascript,export const readLoginCatalog=async()=>new Map();export function readLoginHistory(){throw new Error()}' };
     if (caller.endsWith('/opencode-account-route.ts') && specifier.endsWith('/native-service.ts'))
       return { shortCircuit: true, url: 'data:text/javascript,export {createNativeProviderActions} from "' +
-        new URL(specifier, caller) + '"; export const {readNativeProviders}=globalThis[Symbol.for("octopus.offline.providers")]' };
+        new URL(specifier, caller) + '"; export const {providerReader:readNativeProviders}=globalThis[Symbol.for("octopus.offline.providers")]' };
     if (caller.endsWith('/opencode/identities.ts') && specifier === './pinned-cli.ts')
       return { shortCircuit: true, url: 'data:text/javascript,export const {bindOpenCodeCli,openCodeCliFingerprint}=globalThis[Symbol.for("octopus.offline.providers")]' };
     if ((caller.endsWith('/opencode/identities.ts') || caller.endsWith('/agents/opencode-adapter.ts')) && specifier.endsWith('/sandbox.ts')) {
@@ -189,6 +194,19 @@ for (const credentials of [false, true]) test('only signed-in OpenCode models ar
     {constraints:{requireFreeOpenCode:true}}]) await assert.rejects(f.delegate({agent:'opencode', ...request}));
   assert.equal(read.mock.callCount(), 0);
   assert.equal(calls.length, 0);
+});
+
+test('disabled dispatch retains the saved executable for the owner-only provider view', async t => {
+  const f = await fixture(t);
+  const local = structuredClone(f.local);
+  local.agents.opencode!.enabled = false;
+  updateVolatile(f.routing, createVolatile({ ...f.config, localAgents: local }));
+  const managed = fixtures.managed!;
+  assert.equal(managed.checkSettings(), f.command);
+  assert.equal((await f.fetch(readProviders, 200, providersPath)).textEnabled, false);
+  assert.equal((await f.fetch({ action: 'status' }, 200, '/' + OPENCODE_LOGIN_PATH)).enabled, false);
+  f.router.stop();
+  assert.equal(managed.checkSettings(), undefined);
 });
 
 test('installed Connection authorizes only an owner and unregisters the exact route',

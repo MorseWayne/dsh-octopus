@@ -133,8 +133,8 @@ test('provider view loads on mount, handles stale responses, empty results and r
   assert.equal(calls.length, 1);
   assert.equal(render().controls[0]!.props.disabled,true);
   pending.resolve(Response.json({error:'private'}, {status:409}));
-  await t.waitFor(() => assert.match(render().html,/unverified/));
-  assert.match(render().html,/unverified/);
+  await t.waitFor(() => assert.match(render().html,/Cannot load providers/));
+  assert.match(render().html,/Cannot load providers/);
   assert.doesNotMatch(render().html,/private/);
   await click('Refresh providers');
   assert.match(render().html,/Catalog not ready/);
@@ -176,31 +176,31 @@ test('provider view loads on mount, handles stale responses, empty results and r
   assert.equal(calls.length,4);
 });
 
-test('native directory errors explain the protection requirement, hide private details and clear on retry', async t => {
+test('native service and data errors explain the remedy, hide private details and clear on retry', async t => {
   const location = new URL('http://192.168.1.50:3080/');
   let attempts = 0;
   const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
     AbortSignal, location, document: { baseURI: location.href },
     fetch: async () => ++attempts <= 2
-      ? Response.json({ error: 'opencode_state_directory', message: 'EACCES /private/secret',
-        ...(attempts === 2 && { reason: 'group' }) }, {status:409})
+      ? Response.json({ error: attempts === 1 ? 'opencode_service' : 'opencode_data_directory', message: 'EACCES /private/secret',
+        reason: '/private/secret' }, {status:409})
       : Response.json({ partial: false, sources: [] }),
   });
   t.after(h.resetHooks);
   const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false });
   await t.waitFor(() => assert.match(render(true).html, /无法验证/));
   const error = render(true);
-  assert.match(error.html, /role="alert"[^>]*>无法验证 OpenCode 状态目录.*0700、0750、0755 可直接使用/);
-  assert.match(render(false).html, /Cannot verify the OpenCode state directory.*0700, 0750 and 0755 work directly/);
-  assert.doesNotMatch(error.html, /EACCES|private|opencode_state_directory|服务不可用或未通过校验/);
+  assert.match(error.html, /role="alert"[^>]*>DSH 无法验证 OpenCode 私有服务.*重试/);
+  assert.match(render(false).html, /could not verify the private OpenCode service.*retry/);
+  assert.doesNotMatch(error.html, /EACCES|private|opencode_service|服务不可用或未通过校验/);
   assert.equal(attempts, 1);
   await error.controls.find(c => c.text === '刷新供应商')!.props.onClick();
-  assert.match(render(true).html, /移除状态目录的组写权限.*同一挂载点.*0700/);
-  assert.match(render(false).html, /Remove group write access.*0700.*same mount/);
-  assert.doesNotMatch(render(false).html, /EACCES|private\/secret|opencode_state_directory/);
+  assert.match(render(true).html, /数据目录.*同一挂载点.*重试/);
+  assert.match(render(false).html, /data directory.*0700.*same mount.*retry/);
+  assert.doesNotMatch(render(false).html, /EACCES|private\/secret|opencode_service/);
   await render(true).controls.find(c => c.text === '刷新供应商')!.props.onClick();
   assert.match(render(true).html, /目录暂未就绪/);
-  assert.doesNotMatch(render(true).html, /无法验证 OpenCode 状态目录/);
+  assert.doesNotMatch(render(true).html, /无法验证 OpenCode/);
   assert.equal(attempts, 3);
 });
 
@@ -210,13 +210,13 @@ test('the provider view also shows a sanitized directory hint from login status'
     AbortSignal, location, document: { baseURI: location.href },
     fetch: async (url: URL) => url.pathname.endsWith('/providers')
       ? Response.json({ partial: false, sources: [] })
-      : Response.json({ error: 'opencode_state_directory', reason: 'missing', message: 'ENOENT /private/secret' }, {status:409}),
+      : Response.json({ error: 'opencode_service', reason: 'timeout', message: 'ENOENT /private/secret' }, {status:409}),
   });
   t.after(h.resetHooks);
   const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false, savedEnabled: true }).html;
-  await t.waitFor(() => assert.match(render(true), /XDG_STATE_HOME.*已创建状态目录/));
-  assert.match(render(false), /XDG_STATE_HOME.*created its state directory/);
-  assert.doesNotMatch(render(false), /ENOENT|private\/secret|opencode_state_directory/);
+  await t.waitFor(() => assert.match(render(true), /OpenCode 私有服务.*重试/));
+  assert.match(render(false), /private OpenCode service.*retry/);
+  assert.doesNotMatch(render(false), /ENOENT|private\/secret|opencode_service/);
 });
 
 test('OpenCode provider view shows writing support from the saved CLI handshake', async t => {

@@ -27,7 +27,8 @@ export function spawnOwnedProcess(bin: string, args: string[], ...rest: Paramete
 
 // The offline provider has a catalog entry but no resumable history.
 let reads = 0;
-export async function readLoginCatalog(signal: AbortSignal) {
+export async function readLoginCatalog(signal: AbortSignal, managed: import('../src/adapter/engines/opencode/managed-service.ts').ManagedService) {
+  if (!managed?.use) throw new Error('Expected the runtime-owned OpenCode service');
   signal.throwIfAborted();
   reads++;
   return Object.assign(new Map([['studio/alpha', 'studio']]), { version });

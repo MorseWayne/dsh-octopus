@@ -202,10 +202,10 @@ const failures = {
     '找不到 OpenCode。请检查已保存的命令路径，再刷新检测。'],
   opencode_sandbox: ['host', 'OpenCode sandbox unavailable. Check Linux x86-64, bwrap, socat, user namespaces and file permissions.',
     'OpenCode 沙箱不可用。请检查 Linux x86-64、bwrap、socat、用户命名空间和文件权限。'],
-  opencode_state_directory: ['host', 'Cannot verify the OpenCode state directory. Check that it exists, belongs to you and has no symlinks in its path. Modes 0700, 0750 and 0755 work directly. Group write requires a private 0700 ancestor on the same mount.',
-    '无法验证 OpenCode 状态目录。请确认目录存在、归你所有，且路径中没有符号链接。0700、0750、0755 可直接使用。若同组用户可写，同一挂载点内须有归你所有的 0700 上级目录。'],
-  opencode_data_directory: ['host', 'Cannot verify the OpenCode data directory. Check ownership, symlinks and write permissions. A group-writable directory needs a private 0700 parent on the same mount.',
-    '无法验证 OpenCode 数据目录。请检查目录归属、符号链接和写入权限。如果同组用户可写，需要同一挂载点内有本人私有的上级目录（700）。'],
+  opencode_service: ['host', `DSH could not verify the private OpenCode service. Check the official Linux x64 CLI (${openCodeVersions}) and retry.`,
+    `DSH 无法验证 OpenCode 私有服务。请检查官方 Linux x64 命令行程序（${openCodeVersions}）后重试。`],
+  opencode_data_directory: ['host', 'Cannot verify the OpenCode data directory. A group-writable directory needs a private 0700 ancestor on the same mount. Check ownership, symlinks and write permissions, then retry.',
+    '无法验证 OpenCode 数据目录。请检查目录归属、符号链接和写入权限。如果同组用户可写，需要同一挂载点内有本人私有的上级目录（700）。核对后请重试。'],
   opencode_handshake: ['host', `OpenCode requires matching CLI and service versions (${openCodeVersions}) and ACP protocol 1. Refresh detection.`,
     `请确认 OpenCode 服务与命令行版本一致（${openCodeVersions}），支持 ACP 协议 1，再刷新检测。`],
   opencode_model: ['host', 'OpenCode model unavailable or CLI did not confirm selection. Refresh detection and check the requested model.',
@@ -275,55 +275,35 @@ export function isOpenCodeCode(code: unknown): code is OpenCodeCode {
   return typeof code === 'string' && Object.hasOwn(failures, code);
 }
 
-const stateHints = {
-  path: ['Check XDG_STATE_HOME. Use an absolute directory path without symlinks or .. components.',
-    '请检查 XDG_STATE_HOME，使用不含符号链接或 .. 的绝对目录路径。'],
-  missing: ['Check that OpenCode and DSH use the same XDG_STATE_HOME and that OpenCode has created its state directory.',
-    '请确认 OpenCode 和 DSH 使用相同的 XDG_STATE_HOME，且 OpenCode 已创建状态目录。'],
-  access: ['Check that the DSH user can traverse every directory in the state path.',
-    '请检查运行 DSH 的用户是否对路径中的每一级目录都有执行权限。'],
-  owner: ['Check that the DSH user owns the state directory and uses the same account for OpenCode.',
-    '请确认状态目录的所有者是运行 DSH 的用户，且 OpenCode 使用同一系统账号。'],
-  parent: ['Check that each parent belongs to you or root and disallows group and other writes.',
-    '请逐级检查上级目录，确保归你或 root 所有，且组和其他用户不可写。'],
-  mode: ['Check the state directory for public write access or special permission bits. Use 0700, 0750 or 0755.',
-    '请检查状态目录的其他用户写权限和特殊权限位，可使用 0700、0750 或 0755。'],
-  group: ['Remove group write access or verify that you own a 0700 ancestor on the same mount.',
-    '请移除状态目录的组写权限，或确认同一挂载点内有归你所有的 0700 上级目录。'],
-} as const;
-export type StateDirectoryReason = keyof typeof stateHints;
-export function isStateDirectoryReason(reason: unknown): reason is StateDirectoryReason {
-  return typeof reason === 'string' && Object.hasOwn(stateHints, reason);
+const serviceReasons = ['binary_unverified', 'spawn_failed', 'startup_timeout', 'process_exited',
+  'catalog_not_ready', 'timeout', 'http', 'protocol'] as const;
+export type ServiceDiagnosticReason = typeof serviceReasons[number];
+export function isServiceDiagnosticReason(reason: unknown): reason is ServiceDiagnosticReason {
+  return serviceReasons.some(value => value === reason);
 }
 
-export function openCodeDescription(code: OpenCodeCode, zh = false, reason?: StateDirectoryReason) {
-  if (code === 'opencode_state_directory' && isStateDirectoryReason(reason))
-    return (zh ? '无法验证 OpenCode 状态目录。' : 'Cannot verify the OpenCode state directory. ') + stateHints[reason][zh ? 1 : 0];
+export function openCodeDescription(code: OpenCodeCode, zh = false) {
   return failures[code][zh ? 2 : 1];
 }
 
-export function openCodeMessage(code: OpenCodeCode, zh = false, reason?: StateDirectoryReason) {
-  return `[${code}] ${openCodeDescription(code, zh, reason)}`;
+export function openCodeMessage(code: OpenCodeCode, zh = false) {
+  return `[${code}] ${openCodeDescription(code, zh)}`;
 }
 
 export class OpenCodeFailure extends LocalTurnFailure {
   readonly code: OpenCodeCode;
-  declare readonly stateReason?: StateDirectoryReason;
-  constructor(code: OpenCodeCode, reason?: StateDirectoryReason) {
-    const source = failures[code][0];
-    super(source, openCodeMessage(code, false, reason), code === 'opencode_denied' ? 1 : 0);
+  declare readonly serviceReason?: ServiceDiagnosticReason;
+  constructor(code: OpenCodeCode, reason?: ServiceDiagnosticReason) {
+    super(failures[code][0], openCodeMessage(code), code === 'opencode_denied' ? 1 : 0);
     this.code = code;
-    if (code === 'opencode_state_directory' && isStateDirectoryReason(reason)) this.stateReason = reason;
+    if (code === 'opencode_service' && isServiceDiagnosticReason(reason)) this.serviceReason = reason;
   }
-}
-
-export function isOpenCodeStateDirectoryError(error: unknown): error is OpenCodeFailure & { code: 'opencode_state_directory' } {
-  return error instanceof OpenCodeFailure && error.code === 'opencode_state_directory';
 }
 
 // Only these fixed diagnostics may cross the native catalog HTTP boundary.
 export function nativeCatalogDiagnostic(error: unknown) {
-  if (isOpenCodeStateDirectoryError(error)) return error.code;
+  if (error instanceof OpenCodeFailure && (error.code === 'opencode_service' || error.code === 'opencode_data_directory' ||
+      error.code === 'opencode_auth')) return error.code;
 }
 
 export function openCodeAbort(signal: AbortSignal) {

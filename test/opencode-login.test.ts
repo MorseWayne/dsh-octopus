@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Agent } from 'node:http';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -58,10 +59,14 @@ const stubs = {
     peer.steers.push({ type:'user', id, text });
     return id;
   },
-  async lockService() {
+  createManagedService() {
+    const agent = new Agent();
+    Object.assign(agent, { createConnection: stubs.connect });
     return {
-      pid: 4100, version: '2.5.1', port: 8192, async close() {},
-      async authorize() { return 'Basic synthetic'; },
+      checkSettings() {}, dispose() { agent.destroy(); },
+      use(signal: AbortSignal, run: Function) {
+        return run({ agent, authorization: 'Basic synthetic', port: 8192, checkOutput() {} }, signal);
+      },
     };
   },
   connect({ host, port }: { host: string; port: number }) {
@@ -100,8 +105,10 @@ const stubs = {
     peer.reads++;
     await peer.duringRead?.();
     signal.throwIfAborted();
-    if (peer.failure === 'state-directory') throw new OpenCodeFailure('opencode_state_directory');
-    if (peer.failure === 'service') throw new Error('private-service-body');
+    if (peer.failure === 'data-directory') throw new OpenCodeFailure('opencode_data_directory');
+    if (peer.failure === 'service') throw new OpenCodeFailure('opencode_service', 'catalog_not_ready');
+    if (peer.failure === 'auth') throw new OpenCodeFailure('opencode_auth');
+    if (peer.failure === 'unexpected') throw new Error('private-service-body');
     const rows = Object.assign(new Map(peer.models), { version: peer.serviceVersion });
     if (peer.image || peer.effort) Object.assign(rows, {capabilities:new Map([[model,{
       model,image:peer.image,efforts:peer.effort?['high']:[],
@@ -368,8 +375,8 @@ const hooks = registerHooks({
           return file;
         }
       `) };
-    if (caller.endsWith('/opencode/native-service.ts') && specifier === './service-peer.ts') return mock('lockService');
-    if (caller.endsWith('/opencode/native-service.ts') && specifier === 'node:net') return mock('connect');
+    if ((caller.endsWith('/opencode/native-login.ts') && specifier === './managed-service.ts') ||
+        (caller.endsWith('/dsh/runtime.ts') && specifier.endsWith('/managed-service.ts'))) return mock('createManagedService');
     if (caller.endsWith('/opencode/native-login.ts') && specifier === './native-service.ts')
       return mock('readLoginCatalog', 'export {readLoginHistory} from "' + new URL(specifier, caller) + '";');
     if (caller.endsWith('/agents/opencode-adapter.ts') && specifier.endsWith('/sandbox.ts'))
@@ -850,15 +857,17 @@ test('native login accepts protected 0775 data only, rechecks before launch and 
   assert.equal(peer.prompts, 2);
 });
 
-test('a state directory failure during revalidation drops stale rows before submitting a prompt', async t => {
+test('a data directory failure during revalidation drops stale rows before submitting a prompt', async t => {
   const f = await fixture(t);
   await f.post(status);
-  peer.failure = 'state-directory';
-  await assert.rejects(f.delegate(target), /opencode_state_directory/);
+  peer.failure = 'data-directory';
+  await assert.rejects(f.delegate(target), /opencode_data_directory/);
   assert.equal(peer.prompts, 0);
-  assert.deepEqual(await f.post(status, 409), { error: 'opencode_state_directory' });
+  assert.deepEqual(await f.post(status, 409), { error: 'opencode_data_directory' });
   peer.failure = 'service';
-  assert.deepEqual(await f.post(status, 409), { error: 'service_unavailable' });
+  assert.deepEqual(await f.post(status, 409), { error: 'opencode_service', reason: 'catalog_not_ready' });
+  peer.failure = 'unexpected';
+  assert.deepEqual(await f.post(status, 409), { error: 'opencode_service', reason: 'protocol' });
 });
 
 test('HTTPS owner, strict read-only under a worktree policy and overlap with native storage', async t => {
@@ -1332,13 +1341,14 @@ test('mixed catalog refuses native-primary fallback when native discovery fails,
 
   // 1. Native primary + Zen paid fallback: native failure must report unconfirmed, never fall back to paid Zen.
   f.update({ primary, fallback: paidFallback });
-  for (const failure of ['service', 'state-directory'] as const) {
+  for (const [failure, expected] of [['service', /opencode_service/], ['data-directory', /opencode_data_directory/],
+    ['auth', /opencode_auth/]] as const) {
     peer.failure = failure;
     const preview = await f.router.localAgents.previewRoute({ category: 'code-review', refresh: true }, undefined, f.owner);
     assert.equal(preview.ok, false, failure);
     assert.equal(preview.reason, undefined, 'must be unconfirmed refusal, not confirmed unavailable: ' + JSON.stringify(preview));
-    assert.match(preview.error, failure === 'state-directory' ? /opencode_state_directory/ : /opencode_auth/);
-    await assert.rejects(f.delegate({}), failure === 'state-directory' ? /opencode_state_directory/ : /opencode_auth/);
+    assert.match(preview.error, expected);
+    await assert.rejects(f.delegate({}), expected);
   }
   assert.equal(peer.starts, 0);
 

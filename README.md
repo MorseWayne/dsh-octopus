@@ -101,7 +101,7 @@ Open **Dispatch Center → Agents & accounts**. “Local” means the machine ru
 | --- | --- | --- |
 | **Codex CLI** | Keep your CLI login or custom provider. Add separate ChatGPT accounts under **Manage accounts**. | When accounts are equally suitable, Octopus prefers your CLI login. Enter device codes only on the OpenAI sign-in page. Removing a managed account deletes its local credentials and Codex sessions. |
 | **Embedded Antigravity (AGY)** | Sign in under **Manage accounts** and check the 5-hour and 7-day quota windows by model group. | AGY can run a delegated task or provide the main chat model. Using AGY as coordinator has additional requirements below. |
-| **OpenCode** | Run the official Linux x64 CLI and service as the DSH user, both on **2.5.0** or both on **2.5.1**. Sign in to the provider in OpenCode, enable the agent, save, and choose **View providers**. | Use a full `provider/model` ID. Similar model names can represent different accounts or billing arrangements. Only signed-in models are supported, not anonymous catalogs or legacy bindings. |
+| **OpenCode** | Install the official Linux x64 CLI **2.5.0** or **2.5.1** and sign in to OpenCode as the DSH user. DSH starts a private local service on demand and stops it after 60 seconds of inactivity. Owners can **View providers** before enabling and saving dispatch. | Use a full `provider/model` ID. Similar model names can represent different accounts or billing arrangements. Only signed-in models are supported, not anonymous catalogs or legacy bindings. |
 
 ### OpenCode: project search versus shared DSH tools
 

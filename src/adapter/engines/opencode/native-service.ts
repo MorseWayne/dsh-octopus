@@ -1,97 +1,26 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { request, type IncomingMessage } from 'node:http';
-import { connect } from 'node:net';
-import { isOpenCodeStateDirectoryError, OpenCodeFailure } from '../../../core/opencode.ts';
+import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { exchange, SAFE_CURSOR_RE, type Service, type SessionRead } from './service-http.ts';
+import type { ManagedService } from './managed-service.ts';
 import { modelLimit, providerLimit, publicSnapshot, publicUsage, type ProviderSnapshot, type ConsoleUsage } from '../../../core/opencode-providers.ts';
 import { nativeAnswerLimit, nativeReviewMs, nativeSendMs, nativeTextModel, safeNativeText,
   type NativeTextRequest } from '../../../core/opencode-native-text.ts';
-import { lockService } from './service-peer.ts';
 import { loginCatalog, projectProviders, serviceRows, type LoginCatalog } from './service-catalog.ts';
 import { nativeTextTargets } from './native-text-targets.ts';
 import { loginHeader, loginHistory, type LoginHistory, type LoginResult } from './login-history.ts';
 
-const limits = { info: 64 * 1024, integration: 1024 * 1024, provider: 2 * 1024 * 1024, model: 16 * 1024 * 1024,
-  'experimental/usage/limits': 512 * 1024 };
-type Service = Awaited<ReturnType<typeof lockService>>;
-type Send = { model: {providerID: string; id: string}; prompt: string; beforeSend(): void };
 type Targets = ReadonlyMap<string, string>;
 const nonce = () => randomBytes(24).toString('hex');
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const viewMs = 5 * 60_000;
 
-type SessionRead = { thread: string; part: 'info' | 'messages' | 'inbox' | 'instructions'; cursor?: string };
 const MAX_HISTORY_PAGES = 10;
-const SAFE_CURSOR_RE = /^[a-zA-Z0-9_.:-]{1,256}$/;
-function sessionPath({ thread, part, cursor }: SessionRead) {
-  if (!/^[a-zA-Z0-9_-]{1,160}$/.test(thread)) throw new Error();
-  const path = '/session/' + thread;
-  if (part === 'instructions') return '/api/experimental' + path + '/instructions/entries';
-  if (part === 'messages') {
-    if (cursor !== undefined) {
-      if (!SAFE_CURSOR_RE.test(cursor)) throw new Error();
-      return '/api' + path + '/message?limit=200&order=asc&cursor=' + encodeURIComponent(cursor);
-    }
-    return '/api' + path + '/message?limit=200&order=asc';
-  }
-  return '/api' + path + (part === 'inbox' ? '/inbox' : '');
-}
-
-// One direct, verified socket per request. No pooling, proxy resolution,
-// redirects, fallback dial or automatic resend after an ambiguous failure.
-async function exchange(service: Service, resource: keyof typeof limits | Send | SessionRead, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const host = '127.0.0.1';
-  const socket = connect({ host, port: service.port, family: 4, signal });
-  socket.on('error', () => socket.destroy());
-  try {
-    await once(socket, 'connect', { signal });
-    const authorization = await service.authorize(socket);
-    signal.throwIfAborted();
-    if (socket.destroyed || !socket.writable) throw new Error();
-    const send = typeof resource !== 'string' && 'prompt' in resource;
-    const limit = send ? 192 * 1024 : typeof resource === 'string' ? limits[resource]
-      : resource.part === 'messages' ? 8 * 1024 * 1024 : limits.info;
-    const path = send ? '/api/experimental/generate/text' : typeof resource === 'string' ? '/api/' + resource : sessionPath(resource);
-    const payload = send ? JSON.stringify({ model: resource.model, prompt: resource.prompt }) : undefined;
-    if (send) {
-      service.checkOutput(resource.prompt.replace(/[\s\u200b-\u200f\ufeff]/g, ''));
-      resource.beforeSend();
-    }
-    const req = request({ host, port: service.port, method: send ? 'POST' : 'GET', path, signal,
-      maxHeaderSize: 8192, createConnection: () => socket });
-    req.on('error', () => socket.destroy());
-    req.setHeader('Authorization', authorization);
-    req.setHeader('Accept', 'application/json');
-    req.setHeader('Connection', 'close');
-    if (payload) {
-      req.setHeader('Content-Type', 'application/json');
-      req.setHeader('Content-Length', Buffer.byteLength(payload));
-    }
-    const response = once(req, 'response', { signal });
-    req.end(payload);
-    const [res] = await response as [IncomingMessage];
-    if (res.statusCode !== 200 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(res.headers['content-type'] ?? '') ||
-        res.headers['content-encoding'] || Number(res.headers['content-length']) > limit) throw new Error();
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for await (const chunk of res) {
-      signal.throwIfAborted();
-      bytes += chunk.length;
-      if (bytes > limit) throw new Error();
-      chunks.push(chunk);
-    }
-    if (!res.complete) throw new Error();
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))) as unknown;
-  } finally { socket.destroy(); }
-}
 
 async function catalog(service: Service, signal: AbortSignal) {
-  const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-  if (info?.version !== service.version || info.pid !== service.pid) throw new Error();
   const rows = async (name: 'integration' | 'provider' | 'model', limit: number) =>
-    serviceRows(await exchange(service, name, signal), service.home, limit);
+    serviceRows(await exchange(service, name, signal), service.cwd, limit);
   const integrations = await rows('integration', providerLimit);
+  if (!integrations.length) throw new OpenCodeFailure('opencode_service', 'catalog_not_ready');
   const providers = await rows('provider', providerLimit);
   const models = await rows('model', modelLimit);
   const snapshot = projectProviders(integrations, providers, models);
@@ -107,34 +36,19 @@ async function inspect(service: Service, signal: AbortSignal) {
   return { snapshot, targets, integrations, providers, models };
 }
 
-// Only the host's fixed directory diagnostic can cross the service boundary.
-function serviceFailure(error: unknown) {
-  return isOpenCodeStateDirectoryError(error) ? new OpenCodeFailure(error.code, error.stateReason)
-    : new Error('OpenCode service unavailable');
-}
-
-/** Dispatch consumes only exact provider/model -> integration relationships.
- * The service never receives a project, a prompt or a credential query. */
-export async function readLoginCatalog(caller: AbortSignal): Promise<LoginCatalog> {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
-  try {
-    const service = await lockService(signal);
-    try {
-      const { integrations, providers, models } = await catalog(service, signal);
-      return Object.assign(loginCatalog(integrations, providers, models), { version: service.version });
-    } finally { await service.close(); }
-  } catch (error) { throw serviceFailure(error); }
+/** Dispatch consumes only exact provider/model -> integration relationships. */
+export async function readLoginCatalog(caller: AbortSignal, managed: ManagedService): Promise<LoginCatalog> {
+  return managed.use(caller, async (service, signal) => {
+    const { integrations, providers, models } = await catalog(service, signal);
+    return Object.assign(loginCatalog(integrations, providers, models), { version: service.version });
+  });
 }
 
 // Only a thread created by the pinned ACP process may reach this
 // reader. Never list sessions, fetch a different thread or return native rows.
 export async function readLoginHistory(caller: AbortSignal, thread: string, mode: string, model: string,
-  previous?: LoginHistory, result?: LoginResult, effort?: string) {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
-  const service = await lockService(signal);
-  try {
-    const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-    if (info?.version !== service.version || info.pid !== service.pid) throw new Error();
+  managed: ManagedService, previous?: LoginHistory, result?: LoginResult, effort?: string) {
+  return managed.use(caller, async (service, signal) => {
     const get = (part: SessionRead['part'], cursor?: string) => exchange(service, { thread, part, ...(cursor !== undefined ? { cursor } : {}) }, signal);
     const identity = loginHeader(thread, mode, model, await get('info'), effort);
     const [firstPage, inbox, instructions] = await Promise.all([get('messages'), get('inbox'), get('instructions')]);
@@ -172,21 +86,19 @@ export async function readLoginHistory(caller: AbortSignal, thread: string, mode
     }
     signal.throwIfAborted();
     return loginHistory(identity, mode, model, messagesPage, inbox, instructions, previous, result, effort);
-  } finally { await service.close(); }
+  });
 }
 
-export async function readNativeProviders(caller: AbortSignal, observe?: (targets: Targets) => void,
-  observeLogin?: (models: LoginCatalog) => void): Promise<ProviderSnapshot> {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
-  try {
-    const service = await lockService(signal);
-    try {
-      const { snapshot, targets, integrations, providers, models } = await inspect(service, signal);
-      observe?.(targets);
-      observeLogin?.(Object.assign(loginCatalog(integrations, providers, models), { version: service.version }));
-      return snapshot;
-    } finally { await service.close(); }
-  } catch (error) { throw serviceFailure(error); }
+export type ProviderReader = (caller: AbortSignal, observe?: (targets: Targets) => void,
+  observeLogin?: (models: LoginCatalog) => void) => Promise<ProviderSnapshot>;
+
+export function readNativeProviders(managed: ManagedService): ProviderReader {
+  return (caller, observe, observeLogin) => managed.use(caller, async (service, signal) => {
+    const { snapshot, targets, integrations, providers, models } = await inspect(service, signal);
+    observe?.(targets);
+    observeLogin?.(Object.assign(loginCatalog(integrations, providers, models), { version: service.version }));
+    return snapshot;
+  });
 }
 
 function answer(body: unknown, service: Service, integrations: Record<string, unknown>[]) {
@@ -217,7 +129,7 @@ const fresh = (issued: number, duration: number) => {
 
 // One owner route lifetime, one catalog and one pending review. No prompt,
 // answer, account identifier, connection object or credential is retained.
-export function createNativeProviderActions(read: typeof readNativeProviders, textScope: () => object | undefined) {
+export function createNativeProviderActions(read: ProviderReader, textScope: () => object | undefined, managed: ManagedService) {
   type Offer = { offer: string; target: string };
   type Scope = { origin: string; issued: number; revision: WeakRef<object> };
   let view: Scope & { offers: Map<string, Offer> } | undefined;
@@ -245,18 +157,15 @@ export function createNativeProviderActions(read: typeof readNativeProviders, te
     async usage(caller: AbortSignal) {
       const saved = currentScope();
       if (!saved) throw new Error();
-      const signal = AbortSignal.any([caller, AbortSignal.timeout(12_000)]);
-      const service = await lockService(signal);
-      try {
-        const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-        if (info?.version !== service.version || info.pid !== service.pid || currentScope() !== saved) throw new Error();
+      return managed.use(caller, async (service, signal) => {
+        if (currentScope() !== saved) throw new OpenCodeFailure('opencode_denied');
         const response = await exchange(service, 'experimental/usage/limits', signal) as {
           location: { directory: string };
           data: { budgets: { limit:number; spent:number }[]; go?: ConsoleUsage['go'] } | null;
         };
         signal.throwIfAborted();
-        if (currentScope() !== saved || response.location?.directory !== service.home ||
-            Object.keys(response.location).length !== 1) throw new Error();
+        if (currentScope() !== saved) throw new OpenCodeFailure('opencode_denied');
+        if (response.location?.directory !== service.cwd || Object.keys(response.location).length !== 1) throw new Error();
         if (response.data === null) return null;
         const { budgets, go } = response.data;
         if (!Array.isArray(budgets) || budgets.length > 1024) throw new Error();
@@ -265,7 +174,7 @@ export function createNativeProviderActions(read: typeof readNativeProviders, te
           return spent >= limit;
         }).length;
         return publicUsage({ budgets: budgets.length, reached, ...(go !== undefined && { go }) });
-      } finally { await service.close(); }
+      });
     },
     async discover(origin: string, signal: AbortSignal) {
       clear();
@@ -308,21 +217,20 @@ export function createNativeProviderActions(read: typeof readNativeProviders, te
           pending.promptHash !== digest(action.prompt) || action.confirmSend !== true ||
           action.allowRetries !== true || action.acceptMultipleCharges !== true) return { error: 'review_required' };
       let submitted = false;
-      const signal = AbortSignal.any([caller, AbortSignal.timeout(nativeSendMs)]);
       try {
-        const service = await lockService(signal);
-        try {
+        return await managed.use(caller, async (service, signal) => {
           const { targets, integrations } = await inspect(service, signal);
-          if (targets.get(action.model) !== pending.target) throw new Error();
+          if (targets.get(action.model) !== pending.target) throw new OpenCodeFailure('opencode_denied');
           const body = await exchange(service, { model: {providerID:model.provider.id, id:model.id}, prompt: action.prompt, beforeSend() {
             signal.throwIfAborted();
-            if (!fresh(pending.issued, nativeReviewMs) || !stillSecure() || !authorized(pending)) throw new Error();
+            if (!fresh(pending.issued, nativeReviewMs) || !stillSecure() || !authorized(pending))
+              throw new OpenCodeFailure('opencode_denied');
             submitted = true;
           } }, signal);
           signal.throwIfAborted();
-          if (!authorized(pending) || !stillSecure()) throw new Error();
+          if (!authorized(pending) || !stillSecure()) throw new OpenCodeFailure('opencode_denied');
           return { text: answer(body, service, integrations) };
-        } finally { await service.close(); }
+        }, nativeSendMs);
       } catch {
         return { error: submitted ? 'outcome_unknown' : 'text_unavailable' };
       }

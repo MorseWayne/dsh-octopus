@@ -15,6 +15,8 @@ import { createVolatile } from '@deepseek-ai/cosmokit';
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
 import { AgentAdapterRegistry } from '../src/adapter/agents/registry.ts';
 import type { LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
+import { snapshotServiceCli } from '../src/adapter/engines/opencode/pinned-cli.ts';
+import { OpenCodeFailure, openCodeDescription } from '../src/core/opencode.ts';
 import { candidateBinaryPaths } from '../src/adapter/agents/cli.ts';
 import { exchange } from '../src/adapter/engines/opencode/acp.ts';
 import { sandboxSession, type SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
@@ -509,4 +511,19 @@ test('abort during the final skill check releases the lease and a late provider 
   } finally { gate.resolve(); }
   await late.promise;
   assert.equal((await readFile(trace, 'utf8')).split('session/prompt').length - 1, 2);
+});
+
+test('managed service rejects an untrusted executable before it can run and emits fixed host diagnostics', linuxOnly, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'opencode-untrusted-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const command = join(root, 'untrusted-cli');
+  await writeFile(command, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  await assert.rejects(snapshotServiceCli(command, root, new AbortController().signal), /Unverified OpenCode build/);
+  const failure = new OpenCodeFailure('opencode_service', 'binary_unverified');
+  assert.equal(failure.source, 'host');
+  assert.equal(failure.serviceReason, 'binary_unverified');
+  assert.match(openCodeDescription(failure.code, true), /私有服务.*重试/);
+  assert.match(failure.message, /private OpenCode service.*retry/);
+  assert.equal(new OpenCodeFailure('opencode_service', command as never).serviceReason, undefined);
+  assert.equal(new OpenCodeFailure('opencode_auth', 'timeout').serviceReason, undefined);
 });

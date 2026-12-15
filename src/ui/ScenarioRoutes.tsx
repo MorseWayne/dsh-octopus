@@ -305,7 +305,7 @@ export function ScenarioRoutes({ t, draft, editor, disabled, savedAgents,
         {t('routeParticipationHint')}{config.agents.opencode?.enabled && ' ' + t('routeOpenCodeLimit')}
       </div>
       {savedOpenCodeEnabled && loginState.error && !busy && <span role="alert" className="dtr-text-warn">
-        {loginState.error === 'opencode_state_directory'
+        {loginState.error !== 'denied' && loginState.error !== 'failed'
           ? openCodeDescription(loginState.error, locale === 'zh')
           : locale === 'zh' ? '无法读取原生模型。请核对 DSH 所有者登录和 OpenCode 本机服务，再刷新模型。'
           : 'Cannot load signed-in models. Check DSH owner sign-in and the local OpenCode service, then refresh models.'}

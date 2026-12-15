@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { loginModel } from '../../core/opencode-login.ts';
-import { canProjectLogin, nativeCatalogDiagnostic, openCodeMessage, openCodeModelAvailable } from '../../core/opencode.ts';
+import { canProjectLogin, nativeCatalogDiagnostic, OpenCodeFailure, isServiceDiagnosticReason, openCodeMessage, openCodeModelAvailable } from '../../core/opencode.ts';
 import type { RouteEndpoint } from '../../core/scenario-routing.ts';
 import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
@@ -206,8 +206,10 @@ export class LocalAgentDiscovery {
             : route?.agent !== 'opencode' && !!primaryStatus?.available && !!findModelInAgent(primaryStatus, primary.model));
           const fallbackNative = !route?.model && nativeEndpoint(fallback) && !primaryUsable;
           if (!base.available || (route?.model ? nativeRef(route.model) : (primaryNative || fallbackNative))) {
-            const code = nativeCatalogDiagnostic(error) ?? 'opencode_auth';
-            statuses = statuses.map(s => s === base ? { ...base, available: false, code, error: openCodeMessage(code) } : s);
+            const code = nativeCatalogDiagnostic(error) ?? 'opencode_service';
+            const serviceReason = error instanceof OpenCodeFailure ? error.serviceReason : undefined;
+            statuses = statuses.map(s => s === base ? { ...base, available: false, code, error: openCodeMessage(code),
+              ...(code === 'opencode_service' && isServiceDiagnosticReason(serviceReason) && { serviceReason }) } : s);
           }
         }
       }

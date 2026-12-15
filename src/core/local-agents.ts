@@ -1,5 +1,5 @@
 import { allowedOpenCodeModel, isOpenCodeModelId, isOpenCodeModelRef, openCodeMessage, openCodeModelAvailable, openCodeReady,
-  openCodePairMatches, openCodeSupportsMcp, type OpenCodeCode, type OpenCodeDeclarations,
+  openCodePairMatches, openCodeSupportsMcp, type OpenCodeCode, type ServiceDiagnosticReason, type OpenCodeDeclarations,
   type OpenCodeDeclaredCapabilities, type OpenCodePrice } from './opencode.ts';
 import { nativeLoginModel } from './opencode-login.ts';
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
@@ -166,6 +166,7 @@ export interface LocalAgentStatus {
   autoParticipate?: boolean;
   declared?: OpenCodeDeclarations;
   code?: OpenCodeCode;
+  serviceReason?: ServiceDiagnosticReason;
   coInstallConflict?: { detected: true; owner: string; reason: string };
   manifest?: AgentCapabilityManifest;
   /** Probe evidence only. Dispatch must still obtain a turn-scoped grant. */

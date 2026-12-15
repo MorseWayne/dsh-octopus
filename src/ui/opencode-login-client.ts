@@ -6,22 +6,22 @@ import {
   loginProvider,
   type NativeLoginStatus,
 } from '../core/opencode-login.ts';
-import { canProjectLogin, isOpenCodeEffortId, nativeCatalogDiagnostic, isStateDirectoryReason,
-  OpenCodeFailure, type StateDirectoryReason } from '../core/opencode.ts';
+import { canProjectLogin, isOpenCodeEffortId, nativeCatalogDiagnostic, isServiceDiagnosticReason,
+  OpenCodeFailure, type ServiceDiagnosticReason } from '../core/opencode.ts';
 import { OPENCODE_PROVIDERS_PATH, modelLimit, providerLimit } from '../core/opencode-providers.ts';
 import { AccountRequestError } from './account-client.ts';
 
 const NATIVE_LOGIN_TIMEOUT_MS = 20_000;
 export type NativeLoginAction = { action: 'status' | 'refresh' };
 
-export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory';
-export type NativeRequestFailure = { error: NativeRequestError; reason?: StateDirectoryReason };
+export type NativeRequestError = 'denied' | 'failed' | 'opencode_service' | 'opencode_data_directory' | 'opencode_auth';
+export type NativeRequestFailure = { error: NativeRequestError; reason?: ServiceDiagnosticReason };
 
 export interface NativeLoginState {
   status?: NativeLoginStatus;
   busy: boolean;
   error?: NativeRequestError;
-  reason?: StateDirectoryReason;
+  reason?: ServiceDiagnosticReason;
   loaded: boolean;
 }
 
@@ -102,8 +102,8 @@ export async function nativeResponse(response: Response, json: boolean, deadline
   if (!response.ok || !json) {
     if (json && response.status === 409) {
       const body = await response.json().catch(() => undefined);
-      if (body?.error === 'opencode_state_directory')
-        throw new OpenCodeFailure(body.error, isStateDirectoryReason(body.reason) ? body.reason : undefined);
+      if (body?.error === 'opencode_service' || body?.error === 'opencode_data_directory' || body?.error === 'opencode_auth')
+        throw new OpenCodeFailure(body.error, isServiceDiagnosticReason(body.reason) ? body.reason : undefined);
     }
     throw new AccountRequestError(response.status || 502);
   }
@@ -119,8 +119,8 @@ export function nativeRequestError(error: unknown): NativeRequestError {
 
 export function nativeRequestFailure(cause: unknown): NativeRequestFailure {
   const error = nativeRequestError(cause);
-  const reason = cause instanceof OpenCodeFailure ? cause.stateReason : undefined;
-  return { error, ...(error === 'opencode_state_directory' && isStateDirectoryReason(reason) && { reason }) };
+  const reason = cause instanceof OpenCodeFailure ? cause.serviceReason : undefined;
+  return { error, ...(error === 'opencode_service' && isServiceDiagnosticReason(reason) && { reason }) };
 }
 
 async function requestLogin(payload: NativeLoginAction | { action: 'canResume'; runId: string; turn: number }, signal: AbortSignal) {

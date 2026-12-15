@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { spawn as spawnChild, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { Agent, request } from 'node:http';
+import { constants, existsSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { Duplex, Readable } from 'node:stream';
+import { Duplex, PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { verifyDigest, OPENCODE_ELF_SHA256 } from '../src/adapter/engines/opencode/pinned-cli.ts';
+import { loginReplay } from '../src/adapter/engines/opencode/login-history.ts';
 import { projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
 import { nativeSendMs } from '../src/core/opencode-native-text.ts';
 import { OpenCodeFailure, openCodeMessage } from '../src/core/opencode.ts';
@@ -12,12 +14,8 @@ import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
 import { publicSnapshot, OPENCODE_PROVIDERS_PATH } from '../src/core/opencode-providers.ts';
 
 const home = '/fixture';
-const stateRoot = home + '/.local/state';
-const stateDir = stateRoot + '/opencode';
 const secret = 'X'.repeat(43);
 const privateData = 'private-test-marker';
-const descriptor = { id: 'synthetic', pid: 123, password: secret, url: 'http://127.0.0.1:8192', version: '2.5.1' };
-const image = { isFile: () => true, size: 10n, dev: 1n, ino: 2n, ctimeNs: 3n, mode: 0o755n, uid: 0n };
 const model = (providerID: string, id = 'org/gemini:fast') => ({ id, providerID, modelID: id, enabled: true,
   capabilities: { input: ['text', 'image'], tools: true, reasoning: true, other: privateData },
   settings: { apiKey: privateData }, label: privateData });
@@ -44,58 +42,38 @@ function post(body: unknown = action, url = 'http://dsh.internal' + path, header
     'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 }
 
-// No process, state, network or CLI access. Node's actual HTTP parser reads a
-// synthetic Duplex. File hooks affect only the native service reader.
+// Only substitute the OS boundaries. Node's HTTP parser and keep-alive agent,
+// the private temporary directory and the full service lifetime are real.
 function fixture() {
   const uid = process.getuid?.() ?? 0;
-  const tcp = '  1: 0100007F:2000 0100007F:4000 01 0:0 00:0 0 ' + uid + ' 0 777';
   const state = {
-    file: { ...descriptor }, mode: 0o600, dirMode: 0o700, owner: uid, links: 1, symlink: false,
+    dirMode: 0o700, directoryOwner: uid,
     directories: new Map<string, { uid?: number; mode?: number; notDirectory?: boolean; link?: boolean; errno?: string }>(),
-    mounts: new Map<string, string>(), directoryOwner: uid,
-    exe: 'verified', current: image, procOwner: uid, tcp, peer: 'socket:[777]', verified: 0,
-    initialTcp: [] as string[],
-    sent: [] as string[], connects: 0, closeCount: 0, paths: [] as string[], failAt: -1,
-    bodies: [...payloads] as unknown[], status: 200, type: 'application/json', extraHeader: '', hang: false, hangAt: -1, postStatus: 200,
+    mounts: new Map<string, string>(), paths: [] as string[], sent: [] as string[], sockets: 0, closeCount: 0,
+    bodies: [...payloads] as unknown[], status: 200, type: 'application/json', extraHeader: '', hangAt: -1, postStatus: 200,
+    version: '2.5.1', realStdio: false, child: undefined as ChildProcess | undefined,
+    launches: 0, stops: 0, killed: 0, cwd: '', password: '', warm: 0, emptyPolls: 0, warming: false, postConnected: false,
+    command: '/fixture/bin/opencode', url: 'http://127.0.0.1:8192', failure: '', warnings: [] as any[],
+    beforePost: undefined as (() => void) | undefined, dirs: [] as string[],
   };
   let next = 50;
   const handles = new Map<number, string>();
-  const resolve = (p: string) => p.replace(/^\/proc\/self\/fd\/(\d+)/, (_, n) => handles.get(Number(n))!).replace(/^\/\//, '/');
   const fs = {
     async open(raw: string, flags: number) {
-      const p = resolve(raw);
+      assert.ok(flags & 0x200000 && flags & constants.O_NOFOLLOW && flags & constants.O_DIRECTORY);
+      const p = raw.replace(/^\/proc\/self\/fd\/(\d+)/, (_, n) => handles.get(Number(n))!).replace(/^\/\//, '/');
       state.paths.push(p);
-      const fd = next++;
-      const config = stateDir + '/service.json';
-      const directory = !!(flags & constants.O_DIRECTORY);
-      if (directory || flags & 0x200000) assert.ok(flags & constants.O_NOFOLLOW);
-      if (p === config) {
-        if (flags & 0x200000) assert.match(raw, /^\/proc\/self\/fd\/\d+\/service\.json$/);
-        else assert.match(raw, /^\/proc\/self\/fd\/\d+$/);
-      }
+      if (p !== '/') assert.match(raw, /^\/proc\/self\/fd\/\d+\/[^/]+$/);
       const entry = state.directories.get(p);
-      if (directory && p !== '/proc/123') {
-        assert.ok(flags & 0x200000);
-        if (p !== '/') assert.match(raw, /^\/proc\/self\/fd\/\d+\/[^/]+$/);
-        const code = entry?.link ? 'ENOTDIR' : entry?.errno;
-        if (code) throw Object.assign(new Error(code + ' ' + privateData + ' ' + p), { code });
-      }
-      const data = Buffer.from(p === config ? JSON.stringify(state.file) : p === '/proc/net/tcp' ? state.initialTcp.shift() ?? state.tcp :
-        p === '/proc/123/status' ? 'Uid:\t' + [uid,uid,uid,uid].join('\t') + '\n' : '');
+      if (entry?.link || entry?.errno) throw new Error(privateData + ' ' + p);
+      const fd = next++;
       handles.set(fd, p);
       return { fd, async close() { handles.delete(fd); },
         async stat() {
-          if (p === '/proc/123/exe') return image;
-          if (p === '/proc/123') return { uid: state.procOwner };
-          if (directory) return { uid: BigInt(entry?.uid ?? (p === '/' ? 0 : state.directoryOwner)), dev: 1n,
+          return { uid: BigInt(entry?.uid ?? (p === '/' ? 0 : state.directoryOwner)), dev: 1n, ino: 2n,
             mode: BigInt(entry?.mode ?? (p.endsWith('/opencode') ? state.dirMode : 0o755)),
             isDirectory: () => !entry?.notDirectory };
-          assert.equal(p, config);
-          return { uid: BigInt(state.owner), mode: BigInt(state.mode), nlink: BigInt(state.links),
-            isFile: () => !state.symlink, size: BigInt(data.length), ctimeNs: 1n };
         },
-        async read(buffer: Buffer, offset: number) { return { bytesRead: data.copy(buffer, offset, offset) }; },
-        createReadStream() { return Readable.from([state.exe]); },
       };
     },
     async readFile(path: string) {
@@ -104,60 +82,130 @@ function fixture() {
       assert.ok(target);
       return 'mnt_id:\t' + (state.mounts.get(target) ?? '10') + '\n';
     },
-    async stat(p: string) { assert.equal(resolve(p), '/proc/123/exe'); return state.current; },
-    async *opendir(p: string) { assert.equal(resolve(p), '/proc/123/fd'); yield { name: '10' }; },
-    async readlink(p: string) {
-      assert.equal(resolve(p), '/proc/123/fd/10');
-      state.verified++;
-      return state.connects === state.failAt ? 'socket:[1234]' : state.peer;
-    },
-    homedir: () => home,
-    OPENCODE_ELF_SHA256,
-    async verifyDigest(file: any, digest: string, signal: AbortSignal) {
-      assert.equal(digest, '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b');
-      await verifyDigest(file, createHash('sha256').update('verified').digest('hex'), signal);
-    },
-    connect({ host, port, family }: { host: string; port: number; family: number }) {
-      assert.deepEqual([host, port, family], ['127.0.0.1', 8192, 4]);
-      const index = state.connects++;
-      const socket = Object.assign(new Duplex({
-        read() {},
-        write(chunk, _, callback) {
-          assert.equal(state.verified, index + 1);
-          state.sent.push(String(chunk));
-          callback();
-          if (state.hang || index === state.hangAt) return;
-          const body = JSON.stringify(state.bodies[index]);
-          queueMicrotask(() => {
-            socket.push('HTTP/1.1 ' + (String(chunk).startsWith('POST ') ? state.postStatus : state.status) + ' fixture\r\nContent-Type: ' + state.type +
-              '\r\nConnection: close\r\n' + state.extraHeader + '\r\n' + body);
-            socket.push(null);
-          });
-        },
-      }), { localAddress: host, remoteAddress: host, remotePort: port, localPort: 16384 });
-      socket.on('close', () => state.closeCount++);
-      queueMicrotask(() => socket.emit('connect'));
-      return socket;
-    },
   };
-  return { fs, state, handles };
+  function spawn(file: string, args: string[], { cwd, env, stdio }: any) {
+    assert.equal(file, '/proc/self/fd/3');
+    assert.deepEqual(stdio, ['pipe','pipe','ignore',31]);
+    assert.deepEqual(args, ['serve','--stdio','--hostname','127.0.0.1','--port','0']);
+    assert.equal(statSync(cwd).mode & 0o777, 0o700);
+    state.dirs.push(cwd);
+    state.cwd = cwd;
+    state.password = env.OPENCODE_SERVER_PASSWORD;
+    assert.match(state.password, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual(env, { HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_SERVER_PASSWORD: state.password });
+    state.launches++;
+    state.warming = true;
+    if (state.failure === 'no-pid') {
+      writeFileSync(cwd + '/.service-bin', 'fixture');
+      const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+      queueMicrotask(() => child.emit('error', new Error(privateData)));
+      return child;
+    }
+    if (state.realStdio) {
+      const child = spawnChild('/bin/sh', ['-c', `echo '{"url":"http://127.0.0.1:8192"}'; read line || exit 0`],
+        { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
+      state.bodies[0] = { ...info, pid: child.pid };
+      state.child = child;
+      return child;
+    }
+    const child = Object.assign(new EventEmitter(), {
+      pid: info.pid, exitCode: null as number | null, signalCode: null, stdin: new PassThrough(), stdout: new PassThrough(),
+      kill(signal: string) { assert.equal(signal, 'SIGKILL'); state.killed++; exit(); },
+    });
+    function exit() {
+      if (child.exitCode !== null) return;
+      child.exitCode = 17;
+      child.emit('exit', 17);
+      child.emit('close', 17);
+    }
+    child.stdin.on('finish', () => { state.stops++; if (state.failure !== 'ignore-end') exit(); });
+    queueMicrotask(() => {
+      if (state.failure === 'spawn_failed') child.emit('error', new Error(privateData));
+      else if (state.failure === 'process_exited') exit();
+      else if (state.failure !== 'startup_timeout') {
+        child.stdout.write('{"url":');
+        child.stdout.write(JSON.stringify(state.url) + '}\nignored\n');
+      }
+    });
+    return child;
+  }
+  function connect(send: boolean) {
+    state.sockets++;
+    if (send) { state.postConnected = true; state.beforePost?.(); }
+    const socket = Object.assign(new Duplex({
+      read() {},
+      write(chunk, _, callback) {
+        const raw = String(chunk);
+        assert.equal(raw.startsWith('POST '), send);
+        assert.ok(raw.includes('Authorization: Basic ' + Buffer.from('opencode:' + state.password).toString('base64')));
+        const warm = state.warming && raw.startsWith('GET /api/integration ');
+        if (warm && ++state.warm > state.emptyPolls) state.warming = false;
+        const index = state.sent.length;
+        if (!warm) state.sent.push(raw);
+        callback();
+        if (index === state.hangAt) return;
+        const value = warm ? scope(state.warming ? [] : integrations) : state.bodies[index];
+        const body = JSON.stringify(value ?? null).replaceAll('"directory":"/fixture"', '"directory":' + JSON.stringify(state.cwd))
+          .replaceAll(secret, state.password).replaceAll(Buffer.from('opencode:' + secret).toString('base64'),
+            Buffer.from('opencode:' + state.password).toString('base64'));
+        queueMicrotask(() => {
+          socket.push('HTTP/1.1 ' + (send ? state.postStatus : state.status) + ' fixture\r\nContent-Type: ' + state.type +
+            '\r\nConnection: ' + (send ? 'close' : 'keep-alive') + '\r\n' + state.extraHeader +
+            'Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
+          if (send) socket.push(null);
+        });
+      },
+    }), { setKeepAlive() {}, setTimeout() {}, ref() {}, unref() {} });
+    socket.on('close', () => state.closeCount++);
+    return socket;
+  }
+  return { state, fs, handles, spawn, connect };
 }
 let mock = fixture();
 const slot = Symbol.for('octopus.synthetic.service');
-Reflect.set(globalThis, slot, new Proxy({}, { get: (_, name) => (...args: any[]) => (mock.fs as any)[name](...args) }));
+Reflect.set(globalThis, slot, {
+  open: (...args: Parameters<typeof mock.fs.open>) => mock.fs.open(...args),
+  readFile: (path: string) => mock.fs.readFile(path),
+  spawn: (...args: Parameters<typeof mock.spawn>) => mock.spawn(...args),
+  async snapshotServiceCli(command: string) {
+    assert.equal(command, mock.state.command);
+    if (mock.state.failure === 'binary_unverified') throw new Error(privateData);
+    if (mock.state.failure === 'swap-data') mock.state.dirMode = 0o777;
+    return { file: { fd: 31, async close() {} }, version: mock.state.version };
+  },
+  Agent: class extends Agent {
+    createConnection() { return mock.connect(false); }
+  },
+  request(options: any) {
+    assert.deepEqual([options.host, options.port, options.family], ['127.0.0.1',8192,4]);
+    if (options.method === 'GET') {
+      assert.equal(options.agent.maxSockets, 4);
+      assert.equal(options.agent.keepAliveMsecs, 4000);
+      return request(options);
+    }
+    assert.equal(options.agent, false);
+    return request({ ...options, agent: undefined, createConnection: () => mock.connect(true) });
+  },
+});
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const caller = context.parentURL ?? '';
+    const use = (names: string, extra = '') => ({ shortCircuit: true, url: 'data:text/javascript,' +
+      encodeURIComponent(extra + 'export const {' + names + '}=globalThis[Symbol.for("octopus.synthetic.service")]') });
     if (caller.endsWith('/opencode/workspace.ts') && specifier === 'node:fs/promises')
-      return { shortCircuit: true, url: 'data:text/javascript,export * from "node:fs/promises";export const {readFile}=globalThis[Symbol.for("octopus.synthetic.service")]' };
-    if ((caller.endsWith('/opencode/native-directory.ts') && specifier === 'node:fs/promises') ||
-        (caller.endsWith('/opencode/service-peer.ts') && ['node:fs/promises', 'node:os', './pinned-cli.ts'].includes(specifier)) ||
-        (caller.endsWith('/opencode/native-service.ts') && specifier === 'node:net'))
-      return { shortCircuit: true, url: 'data:text/javascript,export const {open,opendir,readlink,stat,connect,homedir,verifyDigest}=globalThis[Symbol.for("octopus.synthetic.service")];export const OPENCODE_ELF_SHA256="' + OPENCODE_ELF_SHA256 + '"' };
+      return use('readFile', 'export * from "node:fs/promises";');
+    if (caller.endsWith('/opencode/native-directory.ts') && specifier === 'node:fs/promises') return use('open');
+    if (caller.endsWith('/opencode/managed-service.ts') && specifier === './pinned-cli.ts') return use('snapshotServiceCli');
+    if (caller.endsWith('/opencode/managed-service.ts') && specifier === 'node:child_process') return use('spawn');
+    if (/opencode\/(managed-service|service-http)\.ts$/.test(caller) && specifier === 'node:http') return use('Agent,request');
     return next(specifier, context);
   },
 });
-const { readNativeProviders } = await import('../src/adapter/engines/opencode/native-service.ts');
+const { createManagedService } = await import('../src/adapter/engines/opencode/managed-service.ts');
+const { readNativeProviders, readLoginHistory } = await import('../src/adapter/engines/opencode/native-service.ts');
 const { openNativeDirectory } = await import('../src/adapter/engines/opencode/native-directory.ts');
 const { createNativeLogin } = await import('../src/adapter/engines/opencode/native-login.ts');
 const { openCodeLoginRoute, openCodeProviderRoute } = await import('../src/adapter/dsh/opencode-account-route.ts');
@@ -166,26 +214,43 @@ Reflect.deleteProperty(globalThis, slot);
 const linux = { skip: process.platform !== 'linux' || process.arch !== 'x64' };
 const saved = Object.freeze({ enabled:true });
 const enabled = () => saved;
-const route = () => openCodeProviderRoute(lifetime, undefined, enabled);
+const instances: { dispose(): void }[] = [];
+const directories: string[][] = [];
+function manager(options = {}) {
+  const { state } = mock;
+  const service = createManagedService(() => state.command, { warn: event => state.warnings.push(event), ...options });
+  instances.push(service);
+  directories.push(state.dirs);
+  return service;
+}
+const route = (service = manager(), policy: () => object | undefined = enabled, signal = lifetime) =>
+  openCodeProviderRoute(signal, undefined, policy, service);
 const nativeTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, linux, async t => {
-  const old = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = stateRoot;
-  t.after(() => { if (old === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = old; });
+  const old = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = '/fixture/.local/share';
+  // The in-memory streams, unlike child stdio, do not keep timeout tests alive.
+  const keepAlive = setInterval(() => {}, 5000);
+  t.after(async () => {
+    clearInterval(keepAlive);
+    if (old === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = old;
+    for (const service of instances.splice(0)) service.dispose();
+    const dirs = directories.splice(0).flat();
+    await t.waitFor(() => assert.ok(!dirs.some(path => existsSync(path))));
+  });
   mock = fixture();
   await run(t);
 });
 
-nativeTest('explicit owner read verifies every peer before Basic auth and projects just the provider catalog', async () => {
-  delete process.env.XDG_STATE_HOME;
+nativeTest('explicit owner read uses a single authenticated keep-alive connection and projects just the provider catalog', async () => {
   const { state, handles } = mock;
   const response = await route().fetch(post());
-  assert.equal(response.status, 200, JSON.stringify({ paths: state.paths, connects: state.connects, verified: state.verified }));
+  assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(handles.size, 0);
-  assert.equal(state.verified, 4);
+  assert.equal(state.sockets, 1);
   assert.deepEqual(state.sent.map(s => s.split('\r\n')[0]), ['info', 'integration', 'provider', 'model'].map(p => 'GET /api/' + p + ' HTTP/1.1'));
   for (const s of state.sent) {
-    assert.ok(s.includes('Authorization: Basic ' + Buffer.from('opencode:' + secret).toString('base64')));
+    assert.ok(s.includes('Authorization: Basic ' + Buffer.from('opencode:' + state.password).toString('base64')));
     assert.doesNotMatch(s, /directory|workspace|proxy|cookie/i);
   }
   const text = await response.text();
@@ -198,14 +263,14 @@ nativeTest('explicit owner read verifies every peer before Basic auth and projec
 });
 
 nativeTest('one verified provider read updates all signed-in choices without another probe or exporting the join', async () => {
-  const login = createNativeLogin(() => 'fixture', () => false);
-  const handler = openCodeProviderRoute(lifetime, login.providerReader(readNativeProviders), enabled);
+  const login = createNativeLogin(() => 'fixture', () => false, undefined, manager());
+  const handler = openCodeProviderRoute(lifetime, login.providerReader(readNativeProviders(login.managed)), enabled, login.managed);
   const service = [info, scope([{ id: 'private-source', connections: [methods[0]] }]),
     scope(['first', 'second'].map(id => ({ id, integrationID: 'private-source' }))),
     scope([['first', 'same'], ['second', 'same'], ['second', 'reserved']].map(([provider, id]) => ({
       ...model(provider!, id), type: 'chat', status: 'active', capabilities: { input: ['text'], output: ['text'], tools: true },
     })))];
-  mock.state.bodies = [...service, info, scope([]), scope([]), scope([])];
+  mock.state.bodies = [...service, info, scope([{ id: 'builtin', connections: [] }]), scope([]), scope([])];
   assert.equal((await handler.fetch(post())).status, 200);
   assert.deepEqual(await login.status(), { enabled: true, providers: ['first', 'second'], models: ['first/same', 'second/same', 'second/reserved'] });
   assert.equal(mock.state.sent.length, 4);
@@ -214,292 +279,106 @@ nativeTest('one verified provider read updates all signed-in choices without ano
   assert.equal(mock.state.sent.length, 8);
 });
 
-for (const mode of [0o750, 0o755, 0o775]) nativeTest(
-  `state mode ${mode.toString(8)} preserves service.json, process and peer checks`, async () => {
-  const protectedGroup = mode === 0o775;
-  for (const failure of ['mode', 'owner', 'links', 'symlink', 'size', 'process', 'peer', ...(protectedGroup ? ['mount'] : []), '']) {
-    mock = fixture();
-    const { state, handles } = mock;
-    if (protectedGroup) state.directories.set(stateRoot, { mode: 0o700 });
-    state.dirMode = mode;
-    if (failure === 'mode') state.mode = 0o640;
-    if (failure === 'owner') state.owner = -1;
-    if (failure === 'links') state.links = 2;
-    if (failure === 'symlink') state.symlink = true;
-    if (failure === 'size') state.file.id = 'x'.repeat(4096);
-    if (failure === 'mount') state.mounts.set(stateDir + '/service.json', '20');
-    if (failure === 'process') state.procOwner = -1;
-    if (failure === 'peer') state.peer = 'socket:[999]';
-    const response = await route().fetch(post());
-    assert.equal(response.status, failure ? 409 : 200, failure);
-    if (failure) assert.deepEqual(await response.json(), { error: 'service_unavailable' });
-    assert.deepEqual(state.paths.slice(0, 6), ['/', home, home + '/.local', stateRoot, stateDir, stateDir + '/service.json']);
-    assert.equal(state.connects, failure === 'peer' ? 1 : failure ? 0 : 4);
-    assert.equal(state.sent.length, failure ? 0 : 4);
-    assert.equal(handles.size, 0);
-  }
-});
-
-nativeTest('native state and data require a trusted path and a same-mount private ancestor for 0775', async t => {
-  const prior = process.env.XDG_DATA_HOME;
-  t.after(() => { if (prior === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = prior; });
+nativeTest('native data requires a trusted path and a same-mount private ancestor for 0775', async () => {
   const uid = 1234;
-  for (const kind of ['state', 'data'] as const) {
-    const key = kind === 'state' ? 'XDG_STATE_HOME' : 'XDG_DATA_HOME';
-    const root = kind === 'state' ? stateRoot : home + '/.local/share';
-    const leaf = root + '/opencode';
-    const code = kind === 'state' ? 'opencode_state_directory' : 'opencode_data_directory';
-    const check = async (allowed: boolean) => {
-      mock.state.directoryOwner = uid;
-      const opened = openNativeDirectory(kind, home, uid, lifetime);
-      if (allowed) {
-        const result = await opened;
-        await result.directory.close();
-        assert.equal(result.privateMount, mock.state.dirMode & 0o020 ? '10' : undefined);
-      } else await assert.rejects(opened, error => {
-        assert.ok(error instanceof OpenCodeFailure);
-        assert.equal(error.code, code);
-        assert.equal(!!error.stateReason, kind === 'state');
-        assert.equal(error.message, openCodeMessage(code, false, error.stateReason));
-        return true;
-      });
-      assert.equal(mock.handles.size, 0);
-    };
-    assert.match(openCodeMessage(code, true), kind === 'state' ? /状态目录/ : /数据目录/);
-    assert.match(openCodeMessage(code), new RegExp(kind + ' directory'));
-    delete process.env[key];
-    mock = fixture();
-    const { directories, mounts } = mock.state;
-    await check(true); // 0700 needs no private parent.
-    assert.equal(mock.state.paths.at(-1), leaf);
-    for (const mode of [0o711, 0o750, 0o751, 0o755]) {
-      mock.state.dirMode = mode;
-      await check(true);
-    }
-    for (const mode of [0o1700, 0o2750, 0o4755]) {
-      mock.state.dirMode = mode;
-      await check(kind === 'data');
-    }
-    for (const mode of [0o770, 0o775]) {
-      mock.state.dirMode = mode;
-      await check(false);
-    }
-    for (const entry of [{ mode: 0o750 }, { mode: 0o1700 }, { mode: 0o700, uid: 0 }]) {
-      directories.set(root, entry);
-      await check(false);
-    }
-    directories.set(root, { mode: 0o700 });
-    for (const mode of [0o750, 0o755, 0o770, 0o775]) {
-      mock.state.dirMode = mode;
-      await check(true);
-    }
-    directories.set(leaf, { uid: 0 });
-    await check(false);
-    for (const mode of [0o777, 0o772, 0o675, 0o1775, 0o2775, 0o4775]) {
-      directories.set(leaf, { mode });
-      await check(false);
-    }
-    directories.delete(leaf);
-    for (const path of ['/', home, home + '/.local', leaf]) {
-      for (const entry of [{ mode: 0o775 }, { uid: 999 }, { link: true }, { notDirectory: true }]) {
-        if (path === leaf && entry.mode === 0o775) continue;
-        directories.set(path, entry);
-        await check(false);
-        directories.delete(path);
-      }
-    }
-    for (const id of ['', '11']) {
-      mounts.set(leaf, id);
-      await check(false);
-    }
-    mounts.clear();
-    directories.clear();
-    directories.set(home, { mode: 0o700 });
-    await check(true); // A private ancestor need not be the immediate parent.
-    mounts.set(home + '/.local', '11');
-    await check(false);
-    directories.set(root, { mode: 0o700 });
-    await check(true); // A new barrier can establish protection again.
-    mounts.set(root, '');
-    await check(false);
-    for (const mode of [0o700, 0o750, 0o755]) {
-      mock.state.dirMode = mode;
-      await check(true); // No private mount evidence required.
-    }
-
-    mock = fixture();
-    mock.state.dirMode = 0o775;
-    mock.state.directories.set('/tmp', { uid: 0, mode: 0o1777 });
-    process.env[key] = '/tmp/tree';
-    await check(false);
-    mock.state.directories.set('/tmp/tree', { mode: 0o700 });
+  const key = 'XDG_DATA_HOME';
+  const root = home + '/.local/share';
+  const leaf = root + '/opencode';
+  const code = 'opencode_data_directory';
+  const check = async (allowed: boolean) => {
+    mock.state.directoryOwner = uid;
+    const opened = openNativeDirectory('data', home, uid, lifetime);
+    if (allowed) {
+      const result = await opened;
+      await result.directory.close();
+      assert.equal(result.privateMount, mock.state.dirMode & 0o020 ? '10' : undefined);
+    } else await assert.rejects(opened, error => {
+      assert.ok(error instanceof OpenCodeFailure);
+      assert.equal(error.code, code);
+      assert.equal(error.message, openCodeMessage(code));
+      return true;
+    });
+    assert.equal(mock.handles.size, 0);
+  };
+  assert.match(openCodeMessage(code, true), /数据目录/);
+  assert.match(openCodeMessage(code), /data directory/);
+  delete process.env[key];
+  mock = fixture();
+  const { directories, mounts } = mock.state;
+  await check(true); // 0700 needs no private parent.
+  assert.equal(mock.state.paths.at(-1), leaf);
+  for (const mode of [0o711, 0o750, 0o751, 0o755]) {
+    mock.state.dirMode = mode;
     await check(true);
-    mock.state.directories.set('/tmp', { uid: 0, mode: 0o777 });
+  }
+  for (const mode of [0o1700, 0o2750, 0o4755]) {
+    mock.state.dirMode = mode;
+    await check(true);
+  }
+  for (const mode of [0o770, 0o775]) {
+    mock.state.dirMode = mode;
     await check(false);
-    for (const bad of ['relative', '/a/../b', '/a/./b', '/a//b', '/a\nb', '/a'.repeat(65)]) {
-      process.env[key] = bad;
-      mock.state.paths.length = 0;
+  }
+  for (const entry of [{ mode: 0o750 }, { mode: 0o1700 }, { mode: 0o700, uid: 0 }]) {
+    directories.set(root, entry);
+    await check(false);
+  }
+  directories.set(root, { mode: 0o700 });
+  for (const mode of [0o750, 0o755, 0o770, 0o775]) {
+    mock.state.dirMode = mode;
+    await check(true);
+  }
+  directories.set(leaf, { uid: 0 });
+  await check(false);
+  for (const mode of [0o777, 0o772, 0o675, 0o1775, 0o2775, 0o4775]) {
+    directories.set(leaf, { mode });
+    await check(false);
+  }
+  directories.delete(leaf);
+  for (const path of ['/', home, home + '/.local', leaf]) {
+    for (const entry of [{ mode: 0o775 }, { uid: 999 }, { link: true }, { notDirectory: true }]) {
+      if (path === leaf && entry.mode === 0o775) continue;
+      directories.set(path, entry);
       await check(false);
-      assert.deepEqual(mock.state.paths, []);
+      directories.delete(path);
     }
-    delete process.env[key];
-    await assert.rejects(openNativeDirectory(kind, home + '/../escape', uid, lifetime), { code });
-    await assert.rejects(openNativeDirectory(kind, home + '\0suffix', uid, lifetime), { code });
   }
-});
-
-nativeTest('state errors identify the remedy without revealing the path or opening service.json', async () => {
-  const code = 'opencode_state_directory';
-  for (const [path, entry, reason, en, zh] of [
-    [stateRoot, { errno: 'ENOENT' }, 'missing', /created/, /创建/],
-    [stateRoot, { errno: 'EACCES' }, 'access', /traverse/, /执行权限/],
-    [stateRoot, { link: true }, 'path', /symlinks/, /符号链接/],
-    [stateRoot, { mode: 0o775 }, 'parent', /parent/, /上级目录/],
-    [stateDir, { uid: -1 }, 'owner', /owns/, /所有者/],
-    [stateDir, { mode: 0o757 }, 'mode', /public write/, /其他用户写权限/],
-    [stateDir, { mode: 0o2755 }, 'mode', /special permission bits/, /特殊权限位/],
-    [stateDir, { mode: 0o775 }, 'group', /group write.*0700.*same mount/, /组写权限.*同一挂载点.*0700/],
-    [stateRoot, { errno: 'EIO' }, undefined, /0700.*0750.*0755/, /0700.*0750.*0755/],
-  ] as const) {
-    mock = fixture();
-    mock.state.dirMode = 0o755;
-    mock.state.directories.set(path, entry);
-    const response = await route().fetch(post());
-    assert.equal(response.status, 409);
-    assert.deepEqual(await response.json(), { error: code, ...(reason && { reason }) });
-    assert.match(openCodeMessage(code, false, reason), en);
-    assert.match(openCodeMessage(code, true, reason), zh);
-    assert.ok(!mock.state.paths.includes(stateDir + '/service.json'));
-    assert.equal(mock.state.connects, 0);
-    assert.equal(mock.handles.size, 0);
+  for (const id of ['', '11']) {
+    mounts.set(leaf, id);
+    await check(false);
   }
-});
-
-nativeTest('catalog and login expose only fixed state directory diagnostics, then permit an explicit retry', async () => {
-  const login = createNativeLogin(() => 'fixture', () => false);
-  const access = openCodeLoginRoute(lifetime, login);
-  const handler = route();
-  mock.state.directories.set(stateRoot, { link: true });
-  const query = post({ action: 'status' }, 'http://dsh.internal/' + OPENCODE_LOGIN_PATH);
-  for (const response of [await handler.fetch(post()), await access.fetch(query)]) {
-    assert.equal(response.status, 409);
-    assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.deepEqual(await response.json(), { error: 'opencode_state_directory', reason: 'path' });
+  mounts.clear();
+  directories.clear();
+  directories.set(home, { mode: 0o700 });
+  await check(true); // A private ancestor need not be the immediate parent.
+  mounts.set(home + '/.local', '11');
+  await check(false);
+  directories.set(root, { mode: 0o700 });
+  await check(true); // A new barrier can establish protection again.
+  mounts.set(root, '');
+  await check(false);
+  for (const mode of [0o700, 0o750, 0o755]) {
+    mock.state.dirMode = mode;
+    await check(true); // No private mount evidence required.
   }
-  await assert.rejects(login.status(), { code: 'opencode_state_directory' });
-  assert.equal(mock.state.connects, 0);
-  assert.equal(mock.handles.size, 0);
-  mock.state.directories.clear();
-  assert.equal((await handler.fetch(post())).status, 200);
-});
-
-test('the native client recognizes only the fixed 409 directory code and clears it on retry', async () => {
-  const { createNativeLoginStore, nativeResponse } = await import('../src/ui/opencode-login-client.ts');
-  const code = 'opencode_state_directory';
-  const failure = (error: string, status = 409) => Response.json({ error, message: privateData }, { status });
-  let response = failure(code);
-  const store = createNativeLoginStore((_, signal) => nativeResponse(response, true, signal));
-  assert.equal(await store.refresh(), false);
-  assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: code });
-  for (const reason of ['group', privateData, '__proto__', { message: privateData }]) {
-    response = Response.json({ error: code, reason }, { status: 409 });
-    await store.refresh();
-    assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: code, ...(reason === 'group' && { reason }) });
-  }
-  for (const invalid of [failure(privateData), failure(code, 502), failure('opencode_data_directory')]) {
-    response = invalid;
-    await store.refresh();
-    assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: 'failed' });
-  }
-  response = failure(code, 403);
-  await store.refresh();
-  assert.equal(store.snapshot().error, 'denied');
-  response = Response.json({ enabled: false, providers: [], models: [] });
-  assert.equal(await store.loadStatus(), true);
-  assert.equal(store.snapshot().error, undefined);
-});
-
-nativeTest('server accept may lag connect but a half-open peer never authorizes a request', async () => {
-  const { state } = mock;
-  const pending = state.tcp.replace(' 01 ', ' 03 ').replace(/ 777$/, ' 0');
-  state.initialTcp.push(pending);
-  assert.equal((await route().fetch(post())).status, 200);
-  assert.equal(state.paths.filter(p => p === '/proc/net/tcp').length, 5);
-  assert.equal(state.verified, 4);
   mock = fixture();
-  mock.state.tcp = pending;
-  assert.equal((await route().fetch(post())).status, 409);
-  assert.equal(mock.state.sent.length, 0);
-});
-
-nativeTest('unsafe files, substituted executable, foreign server socket or a missing exact peer fail before credentials', async () => {
-  for (const patch of [{ mode: 0o644 }, { mode: 0o4600 }, { links: 2 }, { symlink: true },
-    { file: { ...descriptor, extra: 'a'.repeat(4096) } },
-    { owner: -1 }, { procOwner: -1 }, { exe: 'changed' }, { current: { ...image, ino: 99n } },
-    { peer: 'socket:[999]' }, { tcp: mock.state.tcp.replace(' 01 ', ' 0A ') },
-    { tcp: mock.state.tcp.replace(':4000', ':9999') }, { tcp: mock.state.tcp.replace(/ \d+ 0 777$/, ' 99999999 0 777') },
-    ...[{ version: '2.5.2' }, { pid: -1 }, { password: 'bad' }, { url: 'http://127.0.0.1:8192/' },
-      { url: 'http://192.168.31.130:8192' }, { url: 'http://localhost:8192' }, { url: 'http://127.0.0.1:8192@evil.test' }].map(p => ({ file: { ...descriptor, ...p } }))]) {
-    mock = fixture();
-    Object.assign(mock.state, patch);
-    await assert.rejects(readNativeProviders(lifetime), { message: 'OpenCode service unavailable' });
-    assert.deepEqual(mock.state.sent, []);
-    assert.equal(mock.handles.size, 0);
+  mock.state.dirMode = 0o775;
+  mock.state.directories.set('/tmp', { uid: 0, mode: 0o1777 });
+  process.env[key] = '/tmp/tree';
+  await check(false);
+  mock.state.directories.set('/tmp/tree', { mode: 0o700 });
+  await check(true);
+  mock.state.directories.set('/tmp', { uid: 0, mode: 0o777 });
+  await check(false);
+  for (const bad of ['relative', '/a/../b', '/a/./b', '/a//b', '/a\nb', '/a'.repeat(65)]) {
+    process.env[key] = bad;
+    mock.state.paths.length = 0;
+    await check(false);
+    assert.deepEqual(mock.state.paths, []);
   }
-});
-
-nativeTest('no redirects, replay, partial snapshot or private diagnostics on HTTP, protocol, scope or peer failure', async () => {
-  const reflected = 'abc-'.repeat(10) + 'xyz';
-  for (const [expected, patch] of [
-    [1, { status: 302, extraHeader: 'Location: https://example.test/\r\n' }], [1, { status: 401 }],
-    [1, { type: 'text/html' }], [1, { extraHeader: 'Content-Length: 65537\r\n' }],
-    [1, { bodies: [{ ...info, x: secret.repeat(1800) }] }], [1, { bodies: [{ ...info, version: '2.5.2' }] }],
-    [1, { bodies: [{ ...info, pid: 321 }] }], [2, { bodies: [info, { location: { directory: '/project' }, data: [] }] }],
-    [3, { bodies: [info, scope([]), { location: { directory: home, workspace: 'other' }, data: [] }] }],
-    [4, { bodies: [info, scope([]), scope([]), { data: [] }] }], [2, { failAt: 3 }],
-    [4, { file: { ...descriptor, password: reflected },
-      bodies: [info, scope(integrations), scope(providers), scope([model('google', reflected)])] }],
-  ] as const) {
-    mock = fixture();
-    Object.assign(mock.state, patch);
-    const response = await route().fetch(post());
-    assert.equal(response.status, 409);
-    assert.equal(mock.state.sent.length, expected);
-    assert.deepEqual(await response.json(), { error: 'service_unavailable' });
-    assert.equal(mock.handles.size, 0);
-  }
-});
-
-nativeTest('cancelling a stalled read drops its socket, releases the process pin and allows an explicit retry', async () => {
-  const controller = new AbortController();
-  const handler = route();
-  const { state, handles } = mock;
-  state.hang = true;
-  const task = handler.fetch(new Request(post(), { signal: controller.signal }));
-  for (let i = 0; i < 100 && !state.sent.length; i++) await new Promise(resolve => setImmediate(resolve));
-  assert.equal(state.sent.length, 1);
-  controller.abort();
-  assert.equal((await task).status, 409);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(handles.size, 0);
-  assert.equal(state.closeCount, 1);
-  mock = fixture();
-  mock.state.bodies = [info, scope([]), scope([]), scope([])];
-  assert.deepEqual(await (await handler.fetch(post())).json(), { partial: false, textEnabled: true, sources: [] });
-});
-
-nativeTest('one deadline covers all four responses and does not silently reconnect on timeout', async t => {
-  const timeout = new AbortController();
-  const timer = t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
-  mock.state.hang = true;
-  const task = readNativeProviders(lifetime);
-  await t.waitFor(() => assert.equal(mock.state.sent.length, 1));
-  timeout.abort();
-  await assert.rejects(task, { message: 'OpenCode service unavailable' });
-  assert.equal(timer.mock.callCount(), 1);
-  assert.equal(timer.mock.calls[0]!.arguments[0], 12_000);
-  assert.equal(mock.state.connects, 1);
-  assert.equal(mock.handles.size, 0);
+  delete process.env[key];
+  await assert.rejects(openNativeDirectory('data', home + '/../escape', uid, lifetime), { code });
+  await assert.rejects(openNativeDirectory('data', home + '\0suffix', uid, lifetime), { code });
 });
 
 test('providers require a same-origin owner POST over HTTP or HTTPS, independent of the DSH listener', async () => {
@@ -626,7 +505,7 @@ async function prepareTask(handler = route(), text = prompt, witness = witnesses
   assert.match(ticket, /^[a-f0-9]{48}$/);
   assert.notEqual(ticket, offer);
   assert.ok(expiresAt > Date.now() && expiresAt <= Date.now() + 60_000);
-  assert.equal(mock.state.connects, 4);
+  assert.equal(mock.state.sent.length, 4);
   const send = { action:'sendText', ticket, model:ref, prompt:text, confirmSend:true, allowRetries:true, acceptMultipleCharges:true };
   return { handler, review, send };
 }
@@ -642,7 +521,7 @@ nativeTest('LAN HTTP and HTTPS text tickets stay bound to the reviewing origin a
     const result = await handler.fetch(post(send, undefined, page));
     assert.equal(result.status, 200);
     assert.deepEqual(await result.json(), success.data);
-    assert.equal(mock.state.verified, 9);
+    assert.equal(mock.state.sockets, 2);
     assert.equal(outbound().length, 1);
   }
 });
@@ -659,7 +538,7 @@ nativeTest('a separate owner confirmation sends the exact text once through the 
   assert.equal(first.headers.get('cache-control'), 'no-store');
   assert.equal((await handler.fetch(post(send))).status, 409);
   assert.equal((await handler.fetch(post(review))).status, 409);
-  assert.equal(state.verified, 9);
+  assert.equal(state.sockets, 2);
   assert.equal(handles.size, 0);
   assert.equal(outbound().length, 1);
   const [header, body] = outbound()[0]!.split('\r\n\r\n');
@@ -691,7 +570,7 @@ nativeTest('no generation without a matching owner, fresh view, exact review and
   const now = Date.now();
   t.mock.method(Date,'now',()=>now+60_001);
   assert.equal((await handler.fetch(post(send))).status, 409);
-  assert.equal(mock.state.connects, 4);
+  assert.equal(mock.state.sent.length, 4);
   assert.deepEqual(outbound(), []);
 });
 
@@ -701,20 +580,20 @@ nativeTest('edited prompts or models consume the ticket and cannot be repaired i
     const {handler, send} = await prepareTask();
     assert.equal((await handler.fetch(post({...send,...patch}))).status, 409);
     assert.equal((await handler.fetch(post(send))).status, 409);
-    assert.equal(mock.state.connects, 4);
+    assert.equal(mock.state.sent.length, 4);
   }
 });
 
 nativeTest('a new review supersedes the previous ticket and expiry is checked again at the final socket', async t => {
   const now = Date.now();
-  t.mock.method(Date, 'now', () => mock.state.connects === 9 ? now + 60_000 : now);
+  t.mock.method(Date, 'now', () => mock.state.postConnected ? now + 60_000 : now);
   const {handler,review,send} = await prepareTask();
   const next = await (await handler.fetch(post(review))).json();
   assert.notEqual(next.ticket, send.ticket);
   assert.equal((await handler.fetch(post(send))).status, 409);
-  assert.equal(mock.state.connects, 4);
+  assert.equal(mock.state.sent.length, 4);
   assert.equal((await handler.fetch(post({...send, ticket:next.ticket}))).status, 409);
-  assert.equal(mock.state.verified, 9);
+  assert.equal(mock.state.sockets, 2);
   assert.equal(outbound().length, 0);
 });
 
@@ -724,7 +603,7 @@ nativeTest('a fresh catalog invalidates both the previous review and its offer',
   assert.notEqual(result.sources[0].models[0].textOffer, review.offer);
   assert.equal((await handler.fetch(post(review))).status, 409);
   assert.equal((await handler.fetch(post(send))).status, 409);
-  assert.equal(mock.state.connects, 8);
+  assert.equal(mock.state.sent.length, 8);
   assert.equal(outbound().length, 0);
 });
 
@@ -755,7 +634,7 @@ nativeTest('same-name AI Plan and Google key require an exact offer, including a
     const send = {action:'sendText', model:ref, prompt, ticket, confirmSend:true, allowRetries:true, acceptMultipleCharges:true};
     for (const body of [review, send])
       assert.equal((await handler.fetch(post({...body,model:plan+'/'+chat.id}))).status,400);
-    assert.equal(mock.state.connects,4);
+    assert.equal(mock.state.sent.length,4);
     const denied = await handler.fetch(post(send));
     assert.equal(denied.status,409);
     assert.deepEqual(await denied.json(),{error:'text_unavailable'});
@@ -807,23 +686,18 @@ nativeTest('custom, missing, disabled, needs_auth, OAuth, environment, plugin an
   }
 });
 
-nativeTest('service replacement, project scope, changed request origin or an unverified POST socket blocks the prompt', async () => {
-  for (const reason of ['instance','password','peer','scope','origin','echo']) {
+nativeTest('service replacement, project scope and changed request origin block the prompt', async () => {
+  for (const reason of ['instance','scope','origin']) {
     mock = fixture();
-    const {handler, send} = await prepareTask(route(), reason === 'echo' ? secret : prompt);
-    if (reason === 'instance') mock.state.file.id = 'different';
-    if (reason === 'password') mock.state.file.password = 'Y'.repeat(43);
-    if (reason === 'peer') mock.state.failAt = 9;
+    const managed = manager();
+    const {handler, send} = await prepareTask(route(managed));
+    if (reason === 'instance') managed.dispose();
     if (reason === 'scope') mock.state.bodies[7] = {location:{directory:'/project'}, data:[chat]};
     const request = post(send);
-    if (reason === 'origin') {
-      const connect = mock.fs.connect;
-      mock.fs.connect = options => {
-        request.headers.set('origin', lan.origin);
-        request.headers.set('host', lan.host);
-        return connect(options);
-      };
-    }
+    if (reason === 'origin') mock.state.beforePost = () => {
+      request.headers.set('origin', lan.origin);
+      request.headers.set('host', lan.host);
+    };
     assert.equal((await handler.fetch(request)).status, 409, reason);
     assert.equal(outbound().length, 0);
     assert.equal(mock.handles.size, 0);
@@ -853,7 +727,7 @@ nativeTest('cancellation, unload and timeouts close the outstanding POST without
   for (const reason of ['cancel','unload','deadline']) {
     mock = fixture();
     const controller = new AbortController();
-    const {handler,send} = await prepareTask(openCodeProviderRoute(reason === 'unload' ? controller.signal : lifetime, undefined, enabled));
+    const {handler,send} = await prepareTask(route(manager(), enabled, reason === 'unload' ? controller.signal : lifetime));
     mock.state.hangAt = 8;
     const signal = reason === 'cancel' ? controller.signal : lifetime;
     const timeout = AbortSignal.timeout;
@@ -866,7 +740,7 @@ nativeTest('cancellation, unload and timeouts close the outstanding POST without
     timer.mock.restore();
     assert.equal(reply.status, 502);
     assert.deepEqual(await reply.json(), {error:'outcome_unknown'});
-    await t.waitFor(() => assert.equal(mock.state.closeCount,9));
+    await t.waitFor(() => assert.equal(mock.state.closeCount,1));
     assert.equal((await handler.fetch(post(send))).status, 409);
     assert.equal(outbound().length,1);
     assert.equal(mock.handles.size,0);
@@ -938,9 +812,9 @@ nativeTest('only the 34 clean 2.5.1 provider/model pairs get offers, even with i
 
 nativeTest('missing, disabled or changed saved policy cannot create or reuse an offer or ticket', async () => {
   let current: object | undefined;
-  const handler = openCodeProviderRoute(lifetime, undefined, () => current);
-  for (const readOnly of [handler, openCodeProviderRoute(lifetime)]) {
+  for (const policy of [() => current, () => undefined]) {
     mock = fixture();
+    const readOnly = route(manager(), policy);
     mock.state.bodies = google;
     const result = await (await readOnly.fetch(post())).json();
     assert.equal(result.textEnabled,false);
@@ -950,21 +824,22 @@ nativeTest('missing, disabled or changed saved policy cannot create or reuse an 
   for (const change of ['disabled','re-enabled','before-prepare']) {
     mock = fixture();
     current = saved;
+    const handler = route(manager(), () => current);
     const {review,send} = await prepareTask(handler);
     current = change === 're-enabled' ? {...saved} : undefined;
     if (change === 'before-prepare') assert.equal((await handler.fetch(post(review))).status,409);
     assert.equal((await handler.fetch(post(send))).status,409);
     current = saved;
     assert.equal((await handler.fetch(post(send))).status,409);
-    assert.equal(mock.state.connects,4);
+    assert.equal(mock.state.sent.length,4);
   }
 });
 
 nativeTest('last-moment disable, change of model definition and removal of the last key block before POST', async () => {
   for (const change of ['disable','pricing','last-key','package','endpoint','activation','custom','sibling']) {
     mock = fixture();
-    const current = () => change === 'disable' && mock.state.connects === 9 ? undefined : saved;
-    const handler = openCodeProviderRoute(lifetime,undefined,current);
+    const current = () => change === 'disable' && mock.state.postConnected ? undefined : saved;
+    const handler = route(manager(), current);
     const {send} = await prepareTask(handler, prompt, witnesses[1]!);
     const source = catalog(witnesses[1]!);
     if (change === 'pricing') mock.state.bodies[7] = scope([{...source.chat,cost:[{input:2}]}]);
@@ -985,16 +860,16 @@ nativeTest('readProviders retains the 1 KiB cap, independent of the larger text 
   const handler = route();
   const padded = (length:number) => new Request(post(), {body:JSON.stringify(action).padEnd(length,' ')});
   assert.equal((await handler.fetch(padded(1025))).status,400);
-  assert.equal(mock.state.connects,0);
+  assert.equal(mock.state.sent.length,0);
   assert.equal((await handler.fetch(padded(1024))).status,200);
   mock = fixture();
-  const {send} = await prepareTask(handler, '文'.repeat(4000));
-  assert.equal((await handler.fetch(post(send))).status,200);
+  const {send, handler: next} = await prepareTask(route(), '文'.repeat(4000));
+  assert.equal((await next.fetch(post(send))).status,200);
   assert.equal(outbound().length,1);
 });
 
 nativeTest('withdrawal after submission withholds the answer and reports an unknown outcome', async () => {
-  const handler = openCodeProviderRoute(lifetime,undefined,() => outbound().length ? undefined : saved);
+  const handler = route(manager(), () => outbound().length ? undefined : saved);
   const {send} = await prepareTask(handler);
   const reply = await handler.fetch(post(send));
   assert.equal(reply.status,502);
@@ -1024,4 +899,228 @@ nativeTest('Console usage is owner-only, explicit and returns only bounded usage
   assert.deepEqual(mock.state.sent.map(s=>s.split('\r\n')[0]),['GET /api/info HTTP/1.1','GET /api/experimental/usage/limits HTTP/1.1']);
   assert.equal(await (await handler.fetch(post(request))).json(),null);
   for (let i=0;i<2;i++) assert.equal((await handler.fetch(post(request))).status,409);
+});
+
+nativeTest('cold callers share one warmup, cancellation cannot stop the surviving caller or a busy instance', async t => {
+  const { state } = mock;
+  state.emptyPolls = 2;
+  const service = manager({ idleMs: 20 });
+  const cancel = new AbortController();
+  const first = readNativeProviders(service)(cancel.signal);
+  const second = readNativeProviders(service)(lifetime);
+  await t.waitFor(() => assert.ok(state.warm >= 1));
+  cancel.abort(new Error(privateData));
+  await assert.rejects(first, { code: 'opencode_cancelled' });
+  assert.equal(state.stops, 0);
+  assert.ok((await second).sources.length);
+  assert.equal(state.launches, 1);
+  assert.equal(state.warm, 3);
+  assert.equal(state.stops, 0);
+  assert.deepEqual(state.warnings, []);
+  await t.waitFor(() => assert.equal(state.stops, 1));
+});
+
+nativeTest('idle restart invalidates old text tickets and changes the service password', async t => {
+  const { state } = mock;
+  const managed = manager({ idleMs: 25 });
+  const { handler, send } = await prepareTask(route(managed));
+  const { cwd, password } = state;
+  await t.waitFor(() => assert.equal(existsSync(cwd), false));
+  assert.equal((await handler.fetch(post(send))).status, 409);
+  assert.equal(outbound().length, 0);
+  assert.equal(state.launches, 2);
+  assert.notEqual(state.password, password);
+  assert.notEqual(state.cwd, cwd);
+  assert.deepEqual(state.warnings, []);
+});
+
+nativeTest('disabled dispatch still resolves a read-only service, settings changes and disposal close it immediately', async t => {
+  const { state } = mock;
+  const managed = manager();
+  const login = createNativeLogin(() => undefined, () => false, undefined, managed);
+  const handler = openCodeProviderRoute(lifetime, login.providerReader(readNativeProviders(managed)), undefined, managed);
+  assert.equal((await login.status()).enabled, false);
+  assert.equal((await (await handler.fetch(post())).json()).textEnabled, false);
+  const initial = state.cwd;
+  state.command += '-new';
+  login.checkSettings();
+  await t.waitFor(() => assert.ok(!existsSync(initial)));
+  state.bodies.push(...payloads);
+  assert.equal((await handler.fetch(post())).status, 200);
+  assert.equal(state.launches, 2);
+  login.dispose();
+  await t.waitFor(() => assert.ok(!existsSync(state.cwd)));
+  assert.equal(state.stops, 2);
+  assert.equal(state.killed, 0);
+});
+
+nativeTest('a child ignoring EOF is killed after the grace period and its directory is removed', async t => {
+  mock.state.failure = 'ignore-end';
+  const managed = manager();
+  await readNativeProviders(managed)(lifetime);
+  managed.dispose();
+  assert.equal(mock.state.killed, 0);
+  await t.waitFor(() => assert.ok(!existsSync(mock.state.cwd)), { timeout: 3500 });
+  assert.equal(mock.state.killed, 1);
+});
+
+nativeTest('history uses the same authenticated service and returns only a verified replay seal', async () => {
+  const managed = manager();
+  const replay = loginReplay();
+  replay.submitted('question');
+  replay.chunk('a', 'response');
+  const model = { providerID: 'studio', id: 'chat' };
+  const session = { id: 'session1', agent: 'read', model, location: { directory: '/workspace' },
+    time: { created: 1 }, outcome: 'succeeded' };
+  const history = [info, { data: session }, { data: [
+    { id: 'u', type: 'user', text: 'question' },
+    { id: 'a', type: 'assistant', model, agent: 'read', content: [{ type: 'text', text: 'response' }] },
+  ] }, { data: [] }, { data: [] }];
+  mock.state.bodies = [...history, ...history];
+  const seal = await readLoginHistory(lifetime, 'session1', 'read', 'studio/chat', managed, undefined, replay.result('a', 'response'));
+  assert.equal(seal.count, 2);
+  assert.doesNotMatch(JSON.stringify(seal), /response|question/);
+  assert.deepEqual(await readLoginHistory(lifetime, 'session1', 'read', 'studio/chat', managed, seal), seal);
+  assert.equal(mock.state.launches, 1);
+  assert.ok(mock.state.sockets <= 4);
+});
+
+nativeTest('spawn error without PID or close removes the private directory before rejection', async () => {
+  mock.state.failure = 'no-pid';
+  await assert.rejects(readNativeProviders(manager())(lifetime), { code: 'opencode_service', serviceReason: 'spawn_failed' });
+  assert.ok(mock.state.cwd);
+  assert.equal(existsSync(mock.state.cwd), false);
+});
+
+nativeTest('service diagnostics use only fixed fields and numeric counters, including failed startup and delayed catalog', async () => {
+  for (const reason of ['binary_unverified', 'spawn_failed', 'startup_timeout', 'process_exited',
+    'catalog_not_ready', 'timeout', 'http', 'protocol']) {
+    mock = fixture();
+    const { state } = mock;
+    state.failure = reason;
+    const service = manager({ startupMs: reason === 'startup_timeout' ? 40 : 1000, warmupMs: 125 });
+    if (reason === 'catalog_not_ready') state.emptyPolls = Infinity;
+    if (reason === 'http') state.status = 503;
+    if (reason === 'protocol') state.bodies[0] = { ...info, pid: 456 };
+    if (reason === 'timeout') {
+      await readNativeProviders(service)(lifetime);
+      state.hangAt = 4;
+    }
+    const operation = reason === 'timeout' ? service.use(lifetime, async () => {}, 50) : readNativeProviders(service)(lifetime);
+    await assert.rejects(operation, { code: 'opencode_service', serviceReason: reason, source: 'host' });
+    assert.ok(state.warnings.some(event => event.reason === reason), reason);
+    for (const event of state.warnings) {
+      for (const [key, value] of Object.entries(event)) {
+        if (['stage', 'resource', 'reason'].includes(key)) continue;
+        assert.ok(['httpStatus', 'attempt', 'elapsedMs', 'exitCode'].includes(key));
+        assert.equal(typeof value, 'number');
+      }
+      const log = JSON.stringify(event);
+      assert.doesNotMatch(log, /private|fixture|Authorization|password|8192|pid|hostname|paths|stack|message/i);
+      if (state.password) {
+        assert.ok(!log.includes(state.password));
+        assert.ok(!log.includes(Buffer.from('opencode:' + state.password).toString('base64')));
+      }
+    }
+    if (reason === 'catalog_not_ready') {
+      assert.ok(state.warm >= 1);
+      assert.equal(state.sent.length, 1);
+    }
+    if (reason === 'http') assert.equal(state.warnings[0].httpStatus, 503);
+    if (reason === 'process_exited') assert.equal(state.warnings[0].exitCode, 17);
+    if (reason === 'binary_unverified') assert.equal(state.launches, 0);
+  }
+});
+
+nativeTest('only canonical loopback origins and the expected CLI version and PID are accepted', async () => {
+  for (const url of ['https://127.0.0.1:8192', 'http://localhost:8192', 'http://192.168.1.2:8192',
+    'http://127.0.0.1:8192@evil.test', 'http://127.0.0.1:8192/', 'http://127.0.0.1:0', 'http://127.0.0.1:65536']) {
+    mock = fixture();
+    mock.state.url = url;
+    await assert.rejects(readNativeProviders(manager())(lifetime), { serviceReason: 'protocol' });
+    assert.equal(mock.state.sockets, 0);
+  }
+  for (const patch of [{ version: '2.5.0' }, { version: '2.5.2' }, { pid: 321 }]) {
+    mock = fixture();
+    mock.state.bodies[0] = { ...info, ...patch };
+    await assert.rejects(readNativeProviders(manager())(lifetime), { serviceReason: 'protocol' });
+    assert.equal(mock.state.sent.length, 1);
+  }
+});
+
+nativeTest('no redirects, partial snapshots, scope substitution or credential echoes on malformed responses', async () => {
+  for (const patch of [{ status: 302, extraHeader: 'Location: https://example.test/\r\n' }, { status: 401 },
+    { type: 'text/html' }, { extraHeader: 'Content-Encoding: gzip\r\n' }, { bodies: [{ ...info, x: 'x'.repeat(65537) }] },
+    { bodies: [info, { location: { directory: '/project' }, data: [] }] },
+    { bodies: [info, scope(integrations), { location: { directory: home, workspace: 'other' }, data: [] }] },
+    { bodies: [info, scope(integrations), scope(providers), { data: [] }] },
+    { bodies: [info, scope(integrations), scope(providers), scope([model('google', secret)])] }]) {
+    mock = fixture();
+    Object.assign(mock.state, patch);
+    const response = await route().fetch(post());
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), patch.status === 401 ? { error: 'opencode_auth' } :
+      { error: 'opencode_service', reason: patch.status ? 'http' : 'protocol' });
+    assert.equal(mock.state.sockets, 1);
+  }
+});
+
+nativeTest('invalid data paths fail before spawn and reach both owner routes without private details', async () => {
+  const managed = manager();
+  mock.state.dirMode = 0o777;
+  const login = createNativeLogin(() => 'fixture', () => false, undefined, managed);
+  const status = post({ action: 'status' }, 'http://dsh.internal/' + OPENCODE_LOGIN_PATH);
+  for (const response of [await route(managed).fetch(post()), await openCodeLoginRoute(lifetime, login).fetch(status)]) {
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: 'opencode_data_directory' });
+  }
+  assert.equal(mock.state.launches, 0);
+});
+
+nativeTest('real child stdin is closed synchronously on disposal and the private directory follows its exit', async t => {
+  const { state } = mock;
+  state.realStdio = true;
+  const service = manager();
+  await readNativeProviders(service)(lifetime);
+  assert.equal(state.child!.stdin!.writableEnded, false);
+  service.dispose();
+  assert.equal(state.child!.stdin!.writableEnded, true);
+  await t.waitFor(() => assert.equal(state.child!.exitCode, 0));
+  await t.waitFor(() => assert.ok(!existsSync(state.cwd)));
+});
+
+nativeTest('revalidate data after digest verification and rotate the instance on an XDG change', async () => {
+  const { state } = mock;
+  const service = manager();
+  state.failure = 'swap-data';
+  await assert.rejects(readNativeProviders(service)(lifetime), { code: 'opencode_data_directory' });
+  assert.equal(state.launches, 0);
+  state.failure = '';
+  state.dirMode = 0o700;
+  state.version = '2.5.0';
+  state.bodies = [{ ...info, version: '2.5.0' }, ...payloads.slice(1), ...payloads];
+  await readNativeProviders(service)(lifetime);
+  state.version = '2.5.1';
+  process.env.XDG_DATA_HOME = '/fixture/other';
+  await readNativeProviders(service)(lifetime);
+  assert.equal(state.launches, 2);
+  assert.equal(state.stops, 1);
+});
+
+nativeTest('cancelling a stalled GET drops only that connection and permits an explicit retry', async t => {
+  const { state } = mock;
+  const service = manager();
+  const read = readNativeProviders(service);
+  await read(lifetime);
+  state.hangAt = 4;
+  const controller = new AbortController();
+  const pending = read(controller.signal);
+  await t.waitFor(() => assert.equal(state.sent.length, 5));
+  controller.abort();
+  await assert.rejects(pending, { code: 'opencode_cancelled' });
+  await t.waitFor(() => assert.equal(state.closeCount, 1));
+  state.bodies = [...payloads, null, ...payloads];
+  assert.ok((await read(lifetime)).sources.length);
+  assert.equal(state.launches, 1);
+  assert.equal(state.sockets, 2);
 });

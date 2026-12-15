@@ -5,7 +5,7 @@ import { createNativeUiLoader, makeT } from './native-ui-helpers.ts';
 import { createStatusView } from '../src/ui/local-agent-status.ts';
 import type { OctopusSelectProps } from '../src/ui/OctopusSelect.tsx';
 import {
-  BUILTIN_AGENT_MANIFESTS, LocalCandidatesUnavailable, availableModelEfforts, createDefaultLocalAgentsConfig,
+  BUILTIN_AGENT_MANIFESTS, LocalCandidatesUnavailable, confirmedUnavailable, availableModelEfforts, createDefaultLocalAgentsConfig,
   localDiscoveryKey, parseLocalAgentsConfig, recommendScenarioRoutes, scenarioPreviews, selectLocalAgentTarget,
   type LocalAgentModelEntry, type LocalAgentSelectionRequest, type LocalAgentStatus,
 } from '../src/core/local-agents.ts';
@@ -491,4 +491,13 @@ test('a paid grant or a local binding grants text only even with an injected too
       assert.throws(() => choose({ openCodeUse }), /opencode_denied/);
     assert.throws(() => choose({ constraints: { requiresMcpBridge: true } }), /opencode_denied/);
   }
+});
+
+test('native service, data and authentication failures cannot authorize cross-channel fallback', () => {
+  const status = { id: 'opencode', enabled: true, label: 'OpenCode', available: false, models: [], probedAt: 1 };
+  for (const code of ['opencode_service', 'opencode_data_directory', 'opencode_auth'] as const)
+    assert.equal(confirmedUnavailable({ ...status, code }), false);
+  for (const code of ['opencode_missing', 'opencode_model', 'opencode_sandbox'] as const)
+    assert.equal(confirmedUnavailable({ ...status, code }), true);
+  assert.equal(confirmedUnavailable({ ...status, unavailableReason: 'missing-executable' }), true);
 });

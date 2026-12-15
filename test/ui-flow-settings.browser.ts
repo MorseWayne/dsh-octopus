@@ -935,7 +935,7 @@ export function accountService(writePreview = false, verify = false, signedOnly 
       if (init?.method !== 'POST' || init.credentials !== 'same-origin' || init.mode !== 'same-origin' ||
           init.cache !== 'no-store' || init.redirect !== 'error' || target.search || target.hash) state.invalid = true;
       check(body.action === 'status' || body.action === 'refresh', 'Only query the current OpenCode login');
-      if (state.rejectLogin) return Response.json({ error: fakeKey }, { status: 500 });
+      if (state.rejectLogin) return Response.json({ error: 'opencode_service', reason: 'timeout', message: fakeKey }, { status: 409 });
       const enabled = state.enabled() && (nativeLogin || signedOnly);
       return Response.json({ enabled,
         ...(nativeLogin && enabled && { capabilities: [{ model: 'google-ai-plan/gemini-4-neon', image: true, efforts: [] }] }),
@@ -1588,6 +1588,8 @@ async function nativeLoginFlow(fixture: Fixture, page: HTMLElement, mock: Return
     await until(() => panel.querySelector('[role=alert]') && renderedText(primaryCell).includes(t('routeStaleModel')),
       'Failed refresh clears stale choices');
     check(!dispatch.textContent?.includes('anthropic/claude-sonnet'), 'Failed refresh drops old rows');
+    check(renderedText(panel).includes(zh ? 'OpenCode 私有服务' : 'private OpenCode service') &&
+      !renderedText(panel).includes(fakeKey), 'Managed service errors are localized and sanitized');
     state.rejectLogin = false;
     refresh();
     await until(() => dispatch.textContent?.includes('anthropic/claude-sonnet') && !renderedText(primaryCell).includes(t('routeStaleModel')),
