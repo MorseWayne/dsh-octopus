@@ -160,10 +160,10 @@ Add `requiresShell: true` only when commands are necessary. Inspect capabilities
 
 ## Installation and upgrades
 
-Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.0.2` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
+Search for **DSH Octopus** in the plugin market and check the version and host requirements. If the target version is available on [npm](https://www.npmjs.com/package/dsh-octopus), enter `dsh-octopus@3.0.3` in **Plugins → Add plugin**, or use the command below. If the version isn't available, follow the [quick start](#quick-start) to install the Git tag rather than substituting an older `latest` release.
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.0.2
+dsh plugin --profile web add dsh-octopus@3.0.3
 ```
 
 **Upgrading:** From 2.x, check paused DSH-native routes and replace legacy OpenCode bindings with signed-in local models. Older V3 preferences are retained but no longer select the assistant's role. The former package was `dsh-team-router`; the current package is `dsh-octopus`. State defaults to `~/.dsh/storages/octopus/`, with embedded AGY under `agy-acp/`. Eligible legacy directories migrate once if the destination doesn't exist. Octopus won't merge two existing stores. To use embedded AGY, disable standalone `@morsewayne/dsh-agy-acp` first; otherwise the standalone plugin can retain control of the integration.

@@ -1,8 +1,23 @@
 {
   "name": "dsh-octopus",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "Delegate to Codex CLI, embedded Antigravity (AGY), or OpenCode in DSH. Use Octopus Coordinator to split tasks across Git worktrees and review diffs before merging.",
-  "keywords": ["dsh-plugin", "dsh", "octopus", "orca", "multi-agent", "worktree", "smart-merge", "model-routing", "codex", "antigravity", "agy", "opencode", "acp", "mcp"],
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "octopus",
+    "orca",
+    "multi-agent",
+    "worktree",
+    "smart-merge",
+    "model-routing",
+    "codex",
+    "antigravity",
+    "agy",
+    "opencode",
+    "acp",
+    "mcp"
+  ],
   "type": "module",
   "repository": {
     "type": "git",
@@ -15,26 +30,67 @@
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
-    ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
-    "./coordinator": { "types": "./lib/adapter/dsh/coordinator-preset.d.ts", "default": "./lib/adapter/dsh/coordinator-preset.js" },
-    "./lazy-tools": { "types": "./lib/adapter/dsh/lazy-tool-registry.d.ts", "default": "./lib/adapter/dsh/lazy-tool-registry.js" },
-    "./active-registry": { "types": "./lib/core/active-registry.d.ts", "default": "./lib/core/active-registry.js" },
-    "./routing-policy": { "types": "./lib/core/routing-policy.d.ts", "default": "./lib/core/routing-policy.js" },
-    "./categories": { "types": "./lib/core/categories.d.ts", "default": "./lib/core/categories.js" },
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./coordinator": {
+      "types": "./lib/adapter/dsh/coordinator-preset.d.ts",
+      "default": "./lib/adapter/dsh/coordinator-preset.js"
+    },
+    "./lazy-tools": {
+      "types": "./lib/adapter/dsh/lazy-tool-registry.d.ts",
+      "default": "./lib/adapter/dsh/lazy-tool-registry.js"
+    },
+    "./active-registry": {
+      "types": "./lib/core/active-registry.d.ts",
+      "default": "./lib/core/active-registry.js"
+    },
+    "./routing-policy": {
+      "types": "./lib/core/routing-policy.d.ts",
+      "default": "./lib/core/routing-policy.js"
+    },
+    "./categories": {
+      "types": "./lib/core/categories.d.ts",
+      "default": "./lib/core/categories.js"
+    },
     "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["lib", "cordis.patch.yml", "README.md", "README.zh.md", "docs", "examples", "locale/*.json", "icon.svg", "scripts/agy-readonly-metrics.mjs"],
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
+    "docs",
+    "examples",
+    "locale/*.json",
+    "icon.svg",
+    "scripts/agy-readonly-metrics.mjs"
+  ],
   "icon": "./icon.svg",
-  "engines": { "node": ">=24", "dsh": "0.3.0-rc.2" },
+  "engines": {
+    "node": ">=24",
+    "dsh": "0.3.0-rc.2"
+  },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
-      "external": ["@deepseek-ai/dsh-client-ui-primitives/client"],
-      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar"]
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives/client"
+      ],
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
     }
   },
   "scripts": {
@@ -62,8 +118,12 @@
     "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.2"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-settings": { "optional": true },
-    "@deepseek-ai/dsh-system-prompt": { "optional": true }
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-system-prompt": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@deepseek-ai/cosmokit": "1.10.0",

@@ -160,10 +160,10 @@ dsh plugin --profile web add "link:$PWD"
 
 ## 安装与升级
 
-在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.0.2`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
+在插件市场搜索 **DSH Octopus**，安装前核对版本和宿主要求。如果 [npm](https://www.npmjs.com/package/dsh-octopus) 已提供目标版本，也可以在 **插件 → 添加插件** 输入 `dsh-octopus@3.0.3`，或使用以下命令。若提示版本不存在，请按[快速上手](#快速上手)从 Git 标签安装，不要用旧版 `latest` 代替。
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.0.2
+dsh plugin --profile web add dsh-octopus@3.0.3
 ```
 
 **升级说明**：从 2.x 升级时请核对暂停的旧 DSH 目标和 OpenCode 绑定，重新选择本地模型。旧 V3 委派偏好仍保留，但不决定主助手角色。旧包名为 `dsh-team-router`，当前包名为 `dsh-octopus`。默认数据目录为 `~/.dsh/storages/octopus/`，内置 AGY 使用其下的 `agy-acp/`。在目标目录尚不存在等条件满足时，插件会尝试一次性迁移旧目录，不会合并两份现有数据。切换到内置 AGY 前先停用独立的 `@morsewayne/dsh-agy-acp`，避免由独立插件继续接管入口。
