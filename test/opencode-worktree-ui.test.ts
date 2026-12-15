@@ -100,6 +100,10 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
           },
         }));
       }
+      if (init.method === 'GET' && parsed.pathname.endsWith('/runs/smart-merge')) {
+        assert.equal(parsed.searchParams.get('sessionId'), 'sess-mix');
+        return Response.json({ ok: true, targets: [{ repoRoot: '/repo', preferred: 'master', branches: ['master'] }] });
+      }
       if (init.method === 'POST') {
         const body = init.body ? JSON.parse(String(init.body)) : undefined;
         posts.push({ url: parsed.pathname, body });
@@ -216,9 +220,18 @@ test('LocalAgentWorktreeDock and WorktreeActions isolate openCodeEdit from smart
   assert.match(mixedDock.html, /智能合入（1）/);
   assert.doesNotMatch(mixedDock.html, /智能合入（2）/);
   assert.match(mixedDock.html, /仅审阅，不写回原项目/);
-  const smartBtn = mixedDock.controls.find(c => c.tag === 'button' && c.props['data-smart-merge-action'] === 'session')!;
-  await smartBtn.props.onClick({});
-  assert.equal(posts.some(p => p.url.endsWith('/smart-merge')), true);
+  const mixedButton = () => h.render(h.exports.LocalAgentWorktreeDock, { sessionId: 'sess-mix', t: tZh })
+    .controls.find(c => c.tag === 'button' && c.props['data-smart-merge-action'] === 'session')!;
+  await t.waitFor(() => assert.equal(mixedButton().props.disabled, false));
+  assert.equal(posts.some(p => p.url.endsWith('/smart-merge')), false);
+  mixedButton().props.onClick({});
+  await t.waitFor(() => assert.equal(posts.some(p => p.url.endsWith('/smart-merge')), true));
+  assert.deepEqual(posts.filter(p => p.url.endsWith('/smart-merge')), [{
+    url: '/dsh/api/octopus/runs/smart-merge',
+    body: { sessionId: 'sess-mix', selections: [
+      { runId: 'cx-pend', turn: 1, targetBranch: 'master', targetSource: 'default' },
+    ] },
+  }]);
 
   // 4. Activity Badge & Section + ToolView respect review-only isolation.
   const badge = h.render(h.exports.LocalAgentActivityBadge, { sessionId: 'sess-mix', t: tZh });
@@ -759,6 +772,11 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
         return Response.json({ok:true,items:[{runId:native.runId,turn:1,status:'processing',stage:'reviewing'}]});
       }
       reads.push(url.pathname);
+      if (url.pathname.endsWith('/runs/smart-merge')) {
+        assert.equal(init.method, 'GET');
+        assert.equal(url.searchParams.get('sessionId'), sessionId);
+        return Response.json({ok:true, targets:[{repoRoot:'/repo', preferred:'release/current', branches:['main','release/current']}]});
+      }
       if (url.pathname.endsWith('/stream')) {
         const data=url.searchParams.has('runId') ? {run:native} : {runs};
         return new Response(new ReadableStream({start(controller) {
@@ -826,11 +844,19 @@ test('native OpenCode worktrees open a scoped review before any Smart merge POST
   assert.doesNotMatch(scope.html,/Wrong session|Single-file proposal/);
   assert.equal(posts.length,0,'opening only inspects the session scope');
   assert.ok(!reads.some(path=>/preflight|conflict/.test(path)));
-  const start=scope.controls.find(c=>c.props['data-smart-merge-action']==='session')!;
+  const startButton=()=>render().controls.find(c=>c.props['data-smart-merge-action']==='session')!;
+  await t.waitFor(()=>assert.equal(startButton().props.disabled,false));
+  assert.ok(reads.includes('/api/octopus/runs/smart-merge'));
+  assert.match(render().html,/目标分支 release\/current/);
+  assert.equal(posts.length,0);
+  const start=startButton();
   assert.equal(start.props.disabled,false);
   start.props.onClick();
   start.props.onClick();
   await t.waitFor(()=>assert.equal(posts.length,1));
-  assert.deepEqual(posts,[{path:'/api/octopus/runs/smart-merge',body:{sessionId}}]);
+  assert.deepEqual(posts,[{path:'/api/octopus/runs/smart-merge',body:{sessionId,selections:[
+    {runId:'native',turn:1,targetBranch:'release/current',targetSource:'default'},
+    {runId:'other',turn:1,targetBranch:'release/current',targetSource:'default'},
+  ]}}]);
   assert.ok(!posts.some(p=>/decision|prepare|preflight/.test(p.path)));
 });

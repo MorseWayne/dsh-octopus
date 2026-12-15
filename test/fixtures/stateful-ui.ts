@@ -11,6 +11,7 @@ export interface RecordedControl {
 export async function loadStatefulUiBundle(
   entrySource: string,
   globals: Record<string, unknown> = {},
+  overrides: Record<string, unknown> = {},
 ): Promise<{
   exports: Record<string, any>;
   controls: RecordedControl[];
@@ -118,7 +119,7 @@ export async function loadStatefulUiBundle(
   };
 
   const exports = await loadUiModule({ source: entrySource }, globals, {
-    react: statefulReact, 'react/jsx-runtime': captureJsx(record),
+    ...overrides, react: statefulReact, 'react/jsx-runtime': captureJsx(record),
   });
 
   const expandTree = (node: unknown, path = 'root', slot = 0): unknown => {

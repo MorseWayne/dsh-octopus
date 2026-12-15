@@ -32,7 +32,7 @@ const fullRoutes = [
   ['runs/worktree/preflight', 'GET', 'buffered', 'required'],
   ['runs/worktree/prepare-conflict', 'POST', 'buffered', 'required'],
   ['runs/smart-merge/decision', 'POST', 'buffered', 'required'],
-  ['runs/smart-merge', 'POST', 'buffered', 'required'],
+  ['runs/smart-merge', 'GET,POST', 'buffered', 'required'],
   ['runs/merge', 'POST', 'buffered'],
   ['runs/discard', 'POST', 'buffered'],
   ['runs/delete', 'POST', 'buffered', 'required'],
@@ -57,7 +57,7 @@ for (const expected of [baseRoutes, fullRoutes]) {
     const actions = expected === baseRoutes ? undefined
       : new LocalAgentTools(ctx, { config: createDefaultRoutingConfig, root: () => true }, { tracker }).routeActions();
     const plugin = await ctx.plugin({ apply(scope: Context) { installLocalAgentRunRoutes(scope, tracker, actions); } });
-    assert.deepEqual(routes.map(r => [r.path, ...r.methods, r.requestBody, r.auth]),
+    assert.deepEqual(routes.map(r => [r.path, r.methods.join(','), r.requestBody, r.auth]),
       expected.map(([path, method, body, auth]) => ['/api/octopus/' + path, method, body, auth]));
     assert.deepEqual(teardown, []);
     await plugin.dispose();

@@ -1,6 +1,7 @@
+import { reviewTarget, targetHead } from './smart-merge-target.ts';
 import { assertNativeMount, assertNativePublicationSettled, assertNoDirectPublication, hasNativeGuard,
   copyNativeBaselineFile, nativeExcludedName, initializeNativeCheckout, nativeJournalPath, nativeSealPath, validateNativeCheckout } from './opencode-native-worktree.ts';
-import { advanceMain, assertResolverGitConfig, checkoutDelta, checkoutFields, type SyncHooks } from './checkout-sync.ts';
+import { advanceTarget, targetCheckout, assertResolverGitConfig, checkoutDelta, checkoutFields, type SyncHooks } from './checkout-sync.ts';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { execFile, spawn } from 'node:child_process';
@@ -1302,8 +1303,9 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
   }
   await assertResolverGitConfig(info.repoRoot);
   await assertResolverGitConfig(info.path);
+  const target = await reviewTarget(info);
   const { common, admin, indexPath, head, headTree, main, targetTree, hooks } =
-    await verifyIntegrationCheckout(info, 'refs/heads/main');
+    await verifyIntegrationCheckout(info, target.oid);
   if (mode !== 'plan') isolateObjects(opts, common);
   const git = (cwd: string, args: string[]) => workspaceGit(cwd, args, opts.env).then(r => r.stdout);
   if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some(p => existsSync(join(admin, p))))
@@ -1330,16 +1332,17 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
   const changedPaths = mode === 'recheck' ? [] : await paths(base, tree);
   if (changedPaths.some(p => p.includes('\uFFFD'))) throw new Error('unsupported_path_encoding');
 
+  const destination = await targetCheckout(info.repoRoot, target.ref);
   const snapshot = createHash('sha256').update(JSON.stringify([common, directoryIdentity(common), info.repoRoot, directoryIdentity(info.repoRoot), info.path, info.branch,
-    info.directoryIdentity, info.baseBranch, base, main, targetTree, head, tree, index])).digest('hex');
+    info.directoryIdentity, info.baseBranch, base, target.ref, destination, main, targetTree, head, tree, index])).digest('hex');
   assertNativePublicationSettled(info, publication);
-  return { common, git, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
+  return { common, git, targetBranch: target.name, targetRef: target.ref, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
 }
 
 export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
-    const { snapshot, main, base, head, changedPaths } = await integrationSource(info, opts, 'inspect');
-    return { snapshot, targetCommit: main, base, workerHead: head, changedPaths };
+    const { snapshot, targetBranch, targetRef, main, base, head, changedPaths } = await integrationSource(info, opts, 'inspect');
+    return { snapshot, targetBranch, targetRef, targetCommit: main, base, workerHead: head, changedPaths };
   });
 }
 
@@ -1347,9 +1350,9 @@ export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
  * unstaged and untracked files that only exist in the private object store. */
 export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, path?: string) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
-    const { snapshot, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
+    const { snapshot, targetBranch, targetRef, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
     if (snapshot !== expected) throw new Error('snapshot_changed');
-    const pin = { snapshot, targetBranch: 'main', targetCommit: main, base, workerHead: head };
+    const pin = { snapshot, targetBranch, targetRef, targetCommit: main, base, workerHead: head };
     const diff = ['diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short'];
     if (path === undefined) {
       const files = trackedChanges(await git(info.path, [...diff, '--name-status', '-z', base, tree]));
@@ -1546,6 +1549,7 @@ async function importCandidate(repo: string, env: NodeJS.ProcessEnv, main: strin
 }
 
 export interface RootMergeCandidate {
+  targetBranch: string;
   plans: Awaited<ReturnType<typeof reviewPlan>>[];
   main: string;
   commit: string;
@@ -1567,7 +1571,7 @@ export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInf
       const source = await integrationSource(member.worktree, opts);
       const first = sources[0];
       if (first && first.common !== source.common) throw new Error('different_repositories');
-      if (source.snapshot !== member.snapshot || (first && first.main !== source.main)) throw new Error('snapshot_changed');
+      if (source.snapshot !== member.snapshot || (first && (first.main !== source.main || first.targetRef !== source.targetRef))) throw new Error('snapshot_changed');
       sources.push(source);
     }
     await beforePlan?.();
@@ -1594,7 +1598,7 @@ export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInf
       ...options, isolatedNative: members.some(member => member.worktree.openCodeNative),
     }), opts.env);
     members.forEach((member, index) => assertNativePublicationSettled(member.worktree, publications[index]));
-    const result: RootMergeCandidate = { plans, main, commit: candidate, checks };
+    const result: RootMergeCandidate = { targetBranch: sources[0]!.targetBranch, plans, main, commit: candidate, checks };
     if (checks.some(check => check.status !== 'passed')) {
       result.blocked = checks.some(check => check.reason === 'definition_changed')
         ? 'check_definition_changed' : 'final_checks_failed';
@@ -1609,28 +1613,24 @@ export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInf
   });
 }
 
-export async function localMainHead(repo: string) {
-  return (await runGit(repo, ['rev-parse', '--verify', 'refs/heads/main'])).stdout.trim();
+export async function isPublishedOnTarget(repo: string, name: string, commit: string) {
+  return /^[a-f0-9]{40,64}$/.test(commit) && runGitOk(repo, ['merge-base', '--is-ancestor', commit, await targetHead(repo, name)]);
 }
 
-export async function isPublishedOnMain(repo: string, commit: string) {
-  return /^[a-f0-9]{40,64}$/.test(commit) && runGitOk(repo, ['merge-base', '--is-ancestor', commit, 'refs/heads/main']);
-}
-
-export async function revertSmartMerge(repo: string, commit: string, authorize: (common: string) => void, record: (revert: string) => void, sync?: SyncHooks) {
+export async function revertSmartMerge(repo: string, name: string, commit: string, authorize: (common: string) => void, record: (revert: string) => void, sync?: SyncHooks) {
   const common = (await runGit(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout.trim();
   if ((await runGit(repo, ['rev-parse', '--show-toplevel'])).stdout.trim() !== repo || realpathSync(common) !== common)
     throw new Error('checkout_changed');
   authorize(common);
   await assertResolverGitConfig(repo);
-  const head = (await runGit(repo, ['rev-parse', 'refs/heads/main'])).stdout.trim();
-  if (!await runGitOk(repo, ['merge-base', '--is-ancestor', commit, head])) throw new Error('commit_not_on_main');
+  const head = await targetHead(repo, name);
+  if (!/^[a-f0-9]{40,64}$/.test(commit) || !await runGitOk(repo, ['merge-base', '--is-ancestor', commit, head])) throw new Error('commit_not_on_target');
   return inDetachedCheckout(repo, head, async path => {
     await workspaceGit(path, [...snapshotAuthor, 'revert', '--no-edit', commit], process.env);
     const revert = (await runGit(path, ['rev-parse', 'HEAD'])).stdout.trim();
     authorize(common);
     record(revert);
-    await advanceMain(repo, head, revert, () => authorize(common), sync);
+    await advanceTarget(repo, name, head, revert, () => authorize(common), sync);
     return revert;
   });
 }
@@ -2139,7 +2139,13 @@ export async function reconcileLocalAgentWorktree(info: LocalAgentWorktreeInfo):
     await verifyManagedWorktree(info);
     await validateNativeCheckout(info);
   }
-  const outcome = await inspectWorktreeChanges(info);
+  let outcome: WorktreeReconcileOutcome;
+  try { outcome = await inspectWorktreeChanges(info); }
+  catch (error) {
+    // A missing historical target must not block scans or authorize cleanup.
+    if (!info.agentMerge || !(error instanceof Error) || !['target_changed', 'invalid_target'].includes(error.message)) throw error;
+    outcome = { state: 'pending_changes', hasChanges: true, detail: error.message };
+  }
   assertNativePublicationSettled(info, publication);
   if (outcome.state !== 'merged_external') return outcome;
   try {
@@ -2187,7 +2193,7 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
         detail: 'Worktree directory and branch ref are no longer present',
       };
     }
-    const baseBranchRef = await resolveBaseBranchRef(info.repoRoot, info.baseBranch);
+    const baseBranchRef = info.agentMerge ? (await reviewTarget(info)).oid : await resolveBaseBranchRef(info.repoRoot, info.baseBranch);
     let aheadCount = 0;
     try {
       aheadCount = Number((await runGit(info.repoRoot, ['--no-optional-locks', 'rev-list', '--count', `${baseRef}..${branchRef}`], RECONCILE_GIT_TIMEOUT_MS)).stdout.trim()) || 0;
@@ -2259,7 +2265,7 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
     };
   }
 
-  const baseBranchRef = await resolveBaseBranchRef(info.repoRoot, info.baseBranch);
+  const baseBranchRef = info.agentMerge ? (await reviewTarget(info)).oid : await resolveBaseBranchRef(info.repoRoot, info.baseBranch);
 
   // Ancestry & patch-equivalence checks when worktree has only clean commits ahead of baseRef.
   try {
@@ -2303,7 +2309,8 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
   try {
     mainCurrentBranch = (await runGit(info.repoRoot, ['--no-optional-locks', 'rev-parse', '--abbrev-ref', 'HEAD'], RECONCILE_GIT_TIMEOUT_MS)).stdout.trim();
   } catch { /* ignore */ }
-  const checkMainWorkingTree = !baseBranchRef || info.baseBranch === 'HEAD' || mainCurrentBranch === info.baseBranch;
+  const branch = info.agentMerge ? info.agentMerge.targetBranch ?? 'main' : info.baseBranch;
+  const checkMainWorkingTree = !baseBranchRef || branch === 'HEAD' || mainCurrentBranch === branch;
 
   const paths = [...targetPaths];
   let allAbsorbed = true;
@@ -2338,14 +2345,14 @@ async function inspectWorktreeChanges(info: LocalAgentWorktreeInfo): Promise<Wor
     return {
       state: 'merged_external',
       hasChanges: false,
-      detail: 'All changed files are already present on main',
+      detail: 'All changed files are already present on the target',
     };
   }
   return {
     state: 'diverged',
     hasChanges: true,
     ...summary,
-    detail: 'Main branch has newer changes in overlapping files',
+    detail: 'The target branch has newer changes in overlapping files',
   };
 }
 
@@ -2869,7 +2876,8 @@ async function inspectIntegratedWorktree(info: LocalAgentWorktreeInfo, baseDir: 
   if (!info.directoryIdentity || dirname(info.path) !== resolve(baseDir) || !isStrictPhysicalChild(baseDir, info.path) ||
       info.branch !== WORKTREE_BRANCH_PREFIX + basename(info.path)) throw new Error('unverified_directory');
   const { head } = await verifyIntegrationCheckout(info);
-  const targetRef = info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
+  const targetRef = info.agentMerge && info.mergedVia === 'agent' ? (await reviewTarget(info)).oid
+    : info.baseBranch && info.baseBranch !== 'HEAD' ? 'refs/heads/' + info.baseBranch : 'HEAD';
   const extra = await assertOrdinaryIndex(info.path, process.env, true);
   const ref = 'refs/heads/' + info.branch;
   const [worker, main] = await checkoutFields(info.repoRoot, [[ref], [targetRef]]);

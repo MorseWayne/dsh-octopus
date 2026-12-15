@@ -1,6 +1,6 @@
 import { isOpenCodeCode, isPaidZenModel, openCodeMessage } from '../core/opencode.ts';
 import { ConflictFiles, WorktreeAgentMergeNotice, WorktreeMergeNotice, worktreeAgentMergeStyles } from './WorktreeMergeNotice.tsx';
-import { OpenCodeSmartMergeEntry } from './SessionSmartMergeControls.tsx';
+import { OpenCodeSmartMergeEntry, SessionSmartMergeEntry } from './SessionSmartMergeControls.tsx';
 import type { WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import {
   agentMergeReason,
@@ -129,6 +129,9 @@ const SESSION_VIEW_STYLES = `
   gap: 6px;
   flex: none;
 }
+.oct-session .dtr-sv-top:has([data-smart-merge-open]),
+.oct-session .dtr-sv-actions:has([data-smart-merge-open]) { flex-wrap: wrap; max-width: 100%; }
+.oct-session .dtr-sv-top:has([data-smart-merge-open]) .dtr-sv-title { flex-basis: 8em; }
 .dtr-sv .oct-routing-details { position: relative; }
 .dtr-sv .oct-routing-details summary { cursor: pointer; white-space: nowrap; }
 .dtr-sv .oct-routing-tray { position: absolute; z-index: 5; right: 0; top: 100%; min-width: 220px; max-width: min(340px, 80vw); padding: 12px; border: 1px solid var(--dsw-alias-border-l2, #888); border-radius: 8px; background: var(--dsw-alias-bg-surface, Canvas); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
@@ -2503,6 +2506,10 @@ export function LocalAgentSessionInner({
                 {stopping ? t('localAgentsStopping') : t('localAgentsStop')}
               </button>
             )}
+            {workbench && !live && run.sessionId && run.worktree && !reviewOnlyWorktree && !needsOpenCodeSmartMerge(run.worktree) &&
+              (run.worktree.status === 'active' || run.worktree.agentMerge) &&
+              <SessionSmartMergeEntry runId={runId} sessionId={run.sessionId} t={t} className="dtr-sv-btn"
+                disabled={review.busyAction !== null || review.confirmAction !== null}/>}
             {workbench && <button type="button" className="dtr-sv-btn oct-inspector-toggle" aria-expanded={inspectorOpen} onClick={() => setInspectorChoice(!inspectorOpen)}>
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></svg>
               {t('octopusInspector')}{run.worktree?.status === 'active' && <span className="oct-inspector-indicator">{worktreeDiff?.files.length || '•'}</span>}

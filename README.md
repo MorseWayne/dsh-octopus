@@ -76,7 +76,7 @@ Send this to the coordinator:
 
 1. **Follow the work.** Open both task cards in the Workbench. Use **Steer now** on supported runs to correct course, or **Queue** a follow-up for the next turn. **Hand off** to another agent if needed. The next agent gets editing access to an eligible worktree only if you explicitly transfer it.
 2. **Review the diffs.** Each diff shows changes against that task's starting point. Leave a comment on a line, such as “If refresh fails, pending requests must also finish.” Continue with the original agent when supported. The test branch may fail without the fix, so verify both changes together.
-3. **Merge.** Check the parent session and the number of pending worktrees before choosing **Smart merge**. The parent chat reviews the batch, requests repairs when needed, and runs applicable checks on the combined result. A successful merge updates **local `main` only**. It never pushes to a remote. No applicable checks is not a passing test result.
+3. **Merge.** Check the parent session and the target branch for each repository before choosing **Smart merge**. The parent chat reviews the batch, requests repairs when needed, and runs applicable checks on the combined result. A successful merge updates **only the displayed local branch**. It never pushes to a remote. No applicable checks is not a passing test result.
 
 <details>
 <summary>Write policies, uncommitted changes, and merge scope</summary>
@@ -84,7 +84,9 @@ Send this to the coordinator:
 - **Read-only** is the default policy. `scout` and `code-review` default to read-only. In plan mode, the coordinator can delegate read-only research but cannot start edits or merge.
 - **Isolated branch (Worktree)** starts from `HEAD` by default. If the fix depends on local edits, enable **Copy uncommitted changes into new worktrees** before dispatch, or commit the baseline first. You can configure shared ignored directories and setup commands. OpenCode uses read-only dependency snapshots.
 - **Direct workspace write** is for eligible Standard sessions. Coordinator edits use isolated worktrees even when the global policy permits direct writes.
-- A regular merge targets the checked-out branch. Smart merge targets local `main` and is required for native OpenCode worktree edits. If you have uncommitted changes in a target file, even on different lines, preserve them before retrying.
+- Smart merge uses the local branch named by the cached symbolic `origin/HEAD` when available. Otherwise it uses `main` or `master` if exactly one exists. If both or neither exist, choose a local branch in Workbench. Automatic merge waits for your choice. Octopus worktree branches are excluded. No fetch, branch creation, checkout switch or push is required.
+- To retry a retained worktree after a missing `main` error, select **Retry review**, verify the target, then choose **Retry selected**. Only checked worktrees enter this review. Clear all selections to return to the regular batch. Checkout recovery and revert use the original publication branch.
+- A regular merge targets the checked-out branch. Smart merge is required for native OpenCode worktree edits. If you have uncommitted changes in a target file, even on different lines, preserve them before retrying.
 - Auto smart merge is off by default. Enabling it queues only newly completed worktrees with changes, for review when the parent chat is idle. It does not replay the backlog. The repair limit defaults to two rounds and can be set to 0–3. Post-merge cleanup is a separate switch.
 
 </details>

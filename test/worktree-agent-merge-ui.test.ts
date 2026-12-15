@@ -278,6 +278,11 @@ test('LocalAgentActivitySection end-to-end state machine: folded counts, mixed s
           },
         }));
       }
+      if (init.method === 'GET' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
+        const sid = parsed.searchParams.get('sessionId');
+        const roots = new Set((runsBySession.get(sid!) ?? []).filter(r => r.sessionId === sid).map(r => r.worktree?.repoRoot));
+        return Response.json({ ok: true, targets: [...roots].map(repoRoot => ({ repoRoot, preferred: 'main', branches: ['main'] })) });
+      }
       if (init.method === 'POST' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
         const body = JSON.parse(String(init.body));
         posts.push({ url, body });
@@ -322,6 +327,7 @@ test('LocalAgentActivitySection end-to-end state machine: folded counts, mixed s
     waitUpdates.set(sessionId, pending);
     ctrl.enqueue(new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ runs })}\n\n`));
     await pending.promise;
+    await exports.observeLocalAgentRunsList(sessionId).refreshTargets();
   };
 
   try {
@@ -393,7 +399,10 @@ test('LocalAgentActivitySection end-to-end state machine: folded counts, mixed s
     assert.equal(stopPropCalled, true, 'Header action button must stop propagation');
     assert.equal(posts.length, 1);
     assert.equal(posts[0]!.url, `https://example.test/dsh/${LOCAL_AGENT_SMART_MERGE_PATH}`);
-    assert.deepEqual(posts[0]!.body, { sessionId: 'sess-main' });
+    assert.deepEqual(posts[0]!.body, { sessionId: 'sess-main', selections: [
+      { runId: 'm-1', turn: 1, targetBranch: 'main', targetSource: 'default' },
+      { runId: 'm-2', turn: 2, targetBranch: 'main', targetSource: 'default' },
+    ] });
 
     // While in flight: header shows busy disabled state, duplicate click does NOT POST,
     // and another session ('sess-other') is NOT affected (no stale session leakage).
@@ -961,6 +970,11 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
           },
         }));
       }
+      if (init.method === 'GET' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
+        const sid = parsed.searchParams.get('sessionId');
+        const roots = new Set((runsBySession.get(sid!) ?? []).filter(r => r.sessionId === sid).map(r => r.worktree?.repoRoot));
+        return Response.json({ ok: true, targets: [...roots].map(repoRoot => ({ repoRoot, preferred: 'main', branches: ['main'] })) });
+      }
       if (init.method === 'POST' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
         const body = JSON.parse(String(init.body));
         smartPosts.push({ url, body });
@@ -1062,6 +1076,7 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     waitUpdates.set(sessionId, pending);
     ctrl.enqueue(new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify({ runs })}\n\n`));
     await pending.promise;
+    await exports.observeLocalAgentRunsList(sessionId).refreshTargets();
   };
 
   try {
@@ -1161,7 +1176,8 @@ test('LocalAgentWorktreeDock and LocalAgentActivitySection share smart-merge sta
     dockBtn.props.onClick();
     assert.equal(smartPosts.length, 1);
     assert.equal(smartPosts[0]!.url, `https://example.test/dsh/${LOCAL_AGENT_SMART_MERGE_PATH}`);
-    assert.deepEqual(smartPosts[0]!.body, { sessionId: 'sess-shared' });
+    assert.deepEqual(smartPosts[0]!.body, { sessionId: 'sess-shared',
+      selections: fourRuns.map(run => ({ runId: run.runId, turn: 1, targetBranch: 'main', targetSource: 'default' })) });
 
     // Both Dock (collapsed + expanded) and Sidebar immediately reflect busy/disabled state; isolated session unaffected.
     buttons.length = 0;

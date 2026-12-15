@@ -8,6 +8,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
+  isSmartMergeBranch, type SmartMergeTarget, type SmartMergeSelection,
   LOCAL_AGENT_SMART_MERGE_PATH, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
   type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
@@ -527,7 +528,7 @@ const inFlightSmartMerges = new Set<string>();
 const inFlightSmartMergeDecisions = new Set<string>();
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
-export async function requestSessionSmartMerge(sessionId: string): Promise<SessionSmartMergeResult> {
+export async function requestSessionSmartMerge(sessionId: string, selections?: SmartMergeSelection[]): Promise<SessionSmartMergeResult> {
   const trimmedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
   if (!trimmedSessionId) return { ok: false, error: 'missing_session_id' };
   if (inFlightSmartMerges.has(trimmedSessionId)) {
@@ -545,7 +546,7 @@ export async function requestSessionSmartMerge(sessionId: string): Promise<Sessi
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ sessionId: trimmedSessionId }),
+      body: JSON.stringify({ sessionId: trimmedSessionId, selections }),
       cache: 'no-store',
     });
     if (!res) return { ok: false, error: 'unavailable' };
@@ -922,6 +923,35 @@ class RunsListChannel {
 
   getSnapshot = (): LocalAgentRunsState => this.state;
 
+  private targets: SmartMergeTarget[] | null | undefined;
+  private targetRequest?: AbortController;
+  getTargets = () => this.targets;
+  refreshTargets = async () => {
+    if (!this.sessionId) return;
+    this.targetRequest?.abort();
+    const controller = this.targetRequest = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetchRoute(LOCAL_AGENT_SMART_MERGE_PATH, {
+        method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+      }, { sessionId: this.sessionId });
+      const data = await response?.json() as { ok: boolean; targets: SmartMergeTarget[] };
+      if (!response?.ok || data?.ok !== true || !Array.isArray(data.targets) ||
+          !data.targets.every(row => typeof row?.repoRoot === 'string' && Array.isArray(row.branches) &&
+            row.branches.every(isSmartMergeBranch) && (row.preferred === undefined || row.branches.includes(row.preferred))))
+        throw new Error('invalid_targets');
+      if (this.targetRequest === controller) this.targets = data.targets;
+    } catch {
+      if (this.targetRequest === controller) this.targets = null;
+    } finally {
+      clearTimeout(timer);
+      if (this.targetRequest === controller) {
+        delete this.targetRequest;
+        for (const notify of this.listeners) notify();
+      }
+    }
+  };
+
   subscribe = (listener: () => void): (() => void) => {
     if (this.evictTimer) {
       clearTimeout(this.evictTimer);
@@ -971,6 +1001,9 @@ class RunsListChannel {
   }
 
   private stop(): void {
+    this.targetRequest?.abort();
+    delete this.targetRequest;
+    this.targets = undefined;
     this.active = false;
     this.generation++;
     if (this.retryTimer) {
@@ -1119,12 +1152,16 @@ function getListChannel(sessionId?: string): RunsListChannel {
 
 export function observeLocalAgentRunsList(sessionId?: string): {
   getSnapshot: () => LocalAgentRunsState;
+  getTargets: RunsListChannel['getTargets'];
+  refreshTargets: RunsListChannel['refreshTargets'];
   refresh: () => Promise<void>;
   subscribe: (listener: () => void) => () => void;
 } {
   const channel = getListChannel(sessionId);
   return {
     getSnapshot: channel.getSnapshot,
+    getTargets: channel.getTargets,
+    refreshTargets: channel.refreshTargets,
     subscribe: channel.subscribe,
     refresh: channel.refresh,
   };

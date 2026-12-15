@@ -347,11 +347,11 @@ test('maintenance resumes journal after ref move with original index and bytes',
   const journal = join(f.stateDir, 'crash-receipt.json');
   const module = new URL('../src/adapter/dsh/checkout-sync.ts', import.meta.url).href;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { advanceMain } from ${JSON.stringify(module)};
+    import { advanceTarget } from ${JSON.stringify(module)};
     import { writeFileSync } from 'node:fs';
     import { execFileSync } from 'node:child_process';
     const [repo, head, commit, journal] = process.argv.slice(1);
-    await advanceMain(repo, head, commit, () => {
+    await advanceTarget(repo, 'main', head, commit, () => {
       const live = execFileSync('git', ['rev-parse', 'main'], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
       if (live.toString().trim() === commit) process.exit(71);
     }, { authorizeCheckout() {}, record(plan) { writeFileSync(journal, JSON.stringify(plan)); } });

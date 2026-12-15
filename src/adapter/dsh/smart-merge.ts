@@ -1,3 +1,4 @@
+import { recordedTarget } from './smart-merge-target.ts';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -6,7 +7,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { isLocalAgentRunLive, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo,
   type CheckoutSync, type MergeProgress, type SmartMergeDecision, type WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
-import { commonGitDirectory, revertSmartMerge, isPublishedOnMain, checkMergeDecision } from './local-agent-worktree.ts';
+import { commonGitDirectory, revertSmartMerge, isPublishedOnTarget, checkMergeDecision } from './local-agent-worktree.ts';
 import { finishCheckoutSync, restoreCheckoutBackups } from './checkout-sync.ts';
 import type { FinalCheckOptions } from './final-code-checks.ts';
 
@@ -88,11 +89,15 @@ export async function decideSmartMerge(host: MergeHost, request: SmartMergeDecis
   if (prior.turn !== turn || (run.turns ?? 1) !== turn || prior.decisionToken !== decisionToken) return stale;
   if (action === 'revert' || action === 'restore_backups') {
     if (prior.outcome !== 'newly_merged' || !prior.commit || wt.status !== 'merged' || wt.mergeCommit !== prior.commit) return stale;
+    const target = recordedTarget(prior);
     if (prior.revertedBy) return action === 'revert' ? reply(prior) : stale;
     const authorize = (common: string) => {
       host.signal.throwIfAborted();
-      if (host.ctx.agents.get(SessionId(sessionId)) !== owner || !host.isRoot(owner) || !host.allowed(runId) ||
-          tracker.get(runId, false)?.worktree?.agentMerge?.decisionToken !== decisionToken) throw new Error('decision_stale');
+      const live = tracker.get(runId, false)?.worktree;
+      if (!live || live.repoRoot !== wt.repoRoot || live.mergeCommit !== prior.commit ||
+          !live.agentMerge || recordedTarget(live.agentMerge) !== target || live.agentMerge.decisionToken !== decisionToken ||
+          host.ctx.agents.get(SessionId(sessionId)) !== owner || !host.isRoot(owner) || !host.allowed(runId))
+        throw new Error('decision_stale');
       assertWritable(host.ctx, owner, [wt.repoRoot, common]);
     };
     if (action === 'restore_backups') {
@@ -117,10 +122,10 @@ export async function decideSmartMerge(host: MergeHost, request: SmartMergeDecis
         const common = await commonGitDirectory(wt.repoRoot);
         await finishCheckoutSync(wt.repoRoot, sync, () => authorize(common), hooks.authorizeCheckout);
         revertedBy = sync.commit;
-      } else if (prior.plannedRevert && await isPublishedOnMain(wt.repoRoot, prior.plannedRevert)) {
+      } else if (prior.plannedRevert && await isPublishedOnTarget(wt.repoRoot, target, prior.plannedRevert)) {
         revertedBy = prior.plannedRevert;
       } else {
-        revertedBy = await revertSmartMerge(wt.repoRoot, prior.commit, authorize, () => {}, hooks);
+        revertedBy = await revertSmartMerge(wt.repoRoot, target, prior.commit, authorize, () => {}, hooks);
       }
     } catch (error) {
       let reason = error instanceof Error ? error.message : String(error);
@@ -156,7 +161,7 @@ export async function decideSmartMerge(host: MergeHost, request: SmartMergeDecis
         live?.sessionId !== sessionId || (live.turns ?? 1) !== expectedTurn || live.queuedPrompts?.length ||
         !tree || tree.status !== 'active' || tree.path !== wt!.path || tree.directoryIdentity !== wt!.directoryIdentity ||
         tree.repoRoot !== wt!.repoRoot || tree.branch !== wt!.branch || tree.baseBranch !== wt!.baseBranch ||
-        tree.baseCommit !== wt!.baseCommit || tree.baselineCommit !== wt!.baselineCommit || tree.agentMerge?.batchId !== batchId)
+        tree.baseCommit !== wt!.baseCommit || tree.baselineCommit !== wt!.baselineCommit || tree.agentMerge?.batchId !== batchId || tree.agentMerge.targetBranch !== prior!.targetBranch)
       throw new Error('decision_stale');
     if (prior!.outcome === 'conflict' || prior!.outcome === 'diverged') {
       assertCheckoutOwner(host, runId, wt!);

@@ -88,7 +88,7 @@ export const worktreeActionStyles = `
 .wt-actions:has(.wt-confirm-prompt) { flex: 1 1 16em; }
 .wt-actions:has([data-smart-merge-open]) { flex-wrap: wrap; }
 .smw-row .wt-actions { flex-wrap: wrap; }
-.smw-dock-bar { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; box-sizing: border-box; min-width: 0; }
+.smw-dock-bar { display: flex; align-items: center; gap: 6px; min-height: 36px; flex-wrap: wrap; padding: 4px 8px; box-sizing: border-box; min-width: 0; }
 .smw-dock-disclosure { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 4px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .smw-dock-disclosure:hover { color: var(--dsw-alias-brand-primary, LinkText); }
 .smw-dock-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

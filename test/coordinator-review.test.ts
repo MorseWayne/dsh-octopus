@@ -33,7 +33,7 @@ test('explicit admission selects one eligible turn, survives reload and cannot c
   for (const { id } of [old, mine, foreign]) f.finish(id);
   await assert.rejects(f.request(foreign.id), /decision_stale/);
   await assert.rejects(f.request(mine.id, 2), /decision_stale/);
-  assert.deepEqual(await f.request(mine.id), { ok: true, queued: true, runId: mine.id, turn: 1, stage: 'checking' });
+  assert.deepEqual(await f.request(mine.id), { ok: true, queued: true, targetBranch: 'main', runId: mine.id, turn: 1, stage: 'checking' });
   const receipt = f.host.tracker.get(mine.id)!.worktree!.agentMerge!;
   assert.equal(receipt.automatic, true);
   assert.deepEqual(f.build().tracker.get(mine.id)?.worktree?.agentMerge, receipt);

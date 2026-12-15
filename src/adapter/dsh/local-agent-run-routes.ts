@@ -10,7 +10,7 @@ import {
   LOCAL_AGENT_DIFF_PATH,
   LOCAL_AGENT_DISCARD_PATH,
   LOCAL_AGENT_HANDOFF_PATH,
-  LOCAL_AGENT_SMART_MERGE_PATH, type SmartMergeItem, type SmartMergeDecision, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
+  LOCAL_AGENT_SMART_MERGE_PATH, isSmartMergeBranch, type SmartMergeSelection, type SmartMergeTarget, type SmartMergeItem, type SmartMergeDecision, LOCAL_AGENT_MERGE_PATH, LOCAL_AGENT_PREFLIGHT_PATH, LOCAL_AGENT_PREPARE_CONFLICT_PATH,
   type WorktreeMergePreflight, type WorktreeConflictPreparation, type WorktreeConflictSummary,
   LOCAL_AGENT_QUEUE_PATH,
   LOCAL_AGENT_RESUME_PATH,
@@ -299,7 +299,8 @@ export interface LocalAgentRouteActions {
   preflight?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; preflight: WorktreeMergePreflight } | { ok: false; status: number; error: string }>;
   prepareConflict?: (runId: string) => Promise<(WorktreeConflictPreparation & { run: LocalAgentRunSnapshot }) | { ok: false; status: number; error: string }>;
   smartMergeDecision?: (request: SmartMergeDecision) => Promise<{ ok: true; item: SmartMergeItem } | { ok: false; error: string }>;
-  smartMerge?: (sessionId: string) => Promise<{ ok: true; items: SmartMergeItem[] }>;
+  smartMergeTargets?: (sessionId: string) => Promise<SmartMergeTarget[]>;
+  smartMerge?: (sessionId: string, selections?: SmartMergeSelection[]) => Promise<{ ok: true; items: SmartMergeItem[] }>;
   merge?: (runId: string, options?: WorktreeMergeOptions) => Promise<{ ok: true; result: WorktreeMergeResult; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string; conflict?: boolean; conflicts?: WorktreeConflictSummary; alreadyMerged?: boolean; code?: string; run?: LocalAgentRunSnapshot }>;
   discard?: (runId: string) => Promise<{ ok: true; run?: LocalAgentRunSnapshot } | { ok: false; status: number; error: string }>;
   worktrees?: () => Promise<{ ok: true; snapshot: WorktreeStorageSnapshot } | { ok: false; status: number; error: string }>;
@@ -805,20 +806,33 @@ export function localAgentSmartMergeDecisionRoute(actions: LocalAgentRouteAction
 }
 
 export function localAgentSmartMergeRoute(actions: LocalAgentRouteActions) {
+  const id = z.string().min(1).max(256).refine(value => value.trim() === value);
+  const selection = z.strictObject({ runId: id, turn: z.number().int().positive(), targetBranch: z.string().refine(isSmartMergeBranch),
+    targetSource: z.enum(['default', 'explicit']), batchId: id.optional(), retry: z.literal(true).optional() });
+  const schema = z.strictObject({ sessionId: id, selections: z.array(selection).min(1).optional() });
   return {
     path: '/' + LOCAL_AGENT_SMART_MERGE_PATH,
-    methods: ['POST'] as const,
+    methods: ['GET', 'POST'] as const,
     requestBody: 'buffered' as const,
     auth: 'required' as const,
     async fetch(request: Request) {
-      const body = await request.json().catch(() => null);
-      if (request.method !== 'POST' || request.signal.aborted || typeof body?.sessionId !== 'string' ||
-          !body.sessionId.trim() || body.sessionId !== body.sessionId.trim() || Object.keys(body).length !== 1 || !actions.smartMerge)
-        return Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
+      const invalid = () => Response.json({ ok: false, error: 'invalid_request' }, { status: 400, headers: noStore });
       try {
-        return Response.json(await actions.smartMerge(body.sessionId), { headers: noStore });
+        if (request.method === 'GET') {
+          const params = new URL(request.url).searchParams;
+          const session = id.safeParse(params.get('sessionId'));
+          if (!session.success || params.size !== 1 || request.signal.aborted || !actions.smartMergeTargets) return invalid();
+          return Response.json({ ok: true, targets: await actions.smartMergeTargets(session.data) }, { headers: noStore });
+        }
+        const body = schema.safeParse(await request.json().catch(() => null));
+        if (request.method !== 'POST' || request.signal.aborted || !body.success || !actions.smartMerge) return invalid();
+        const { sessionId, selections } = body.data;
+        if (selections && new Set(selections.map(s => s.runId)).size !== selections.length) return invalid();
+        return Response.json(await actions.smartMerge(sessionId, selections), { headers: noStore });
       } catch (error) {
-        return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, { status: 503, headers: noStore });
+        const reason = error instanceof Error ? error.message : String(error);
+        const status = ['decision_stale', 'target_changed', 'target_required'].includes(reason) ? 409 : 503;
+        return Response.json({ ok: false, error: reason }, { status, headers: noStore });
       }
     },
   };

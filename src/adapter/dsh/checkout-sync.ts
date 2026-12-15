@@ -1,3 +1,4 @@
+import { targetHead, targetRef } from './smart-merge-target.ts';
 import { assertNoDirectPublication } from './opencode-native-worktree.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9,13 +10,13 @@ import { promisify } from 'node:util';
 import type { CheckoutEntry, CheckoutSync, CheckoutSyncFile } from '../../core/local-agent-runs.ts';
 
 const exec = promisify(execFile);
-const ref = 'refs/heads/main';
 const limit = 16 * 1024 * 1024;
 export interface SyncHooks {
   candidateEnv?: NodeJS.ProcessEnv;
   authorizeCheckout(path: string): void;
   record(plan: CheckoutSync): void;
   beforePublish?(): Promise<void>;
+  onPublishStart?(): void;
 }
 
 async function git(repo: string, args: string[],
@@ -47,11 +48,16 @@ export async function checkoutFields(cwd: string, fields: string[][]) {
   return values;
 }
 
-async function target(repo: string) {
+async function target(repo: string, ref: string) {
   const listing = (await git(repo, ['worktree', 'list', '--porcelain', '-z'])).toString();
   const rows = listing.split('\0\0').filter(row => row.split('\0').includes('branch ' + ref));
   if (rows.length > 1) throw new Error('checkout_changed');
   return rows[0]?.split('\0')[0]!.slice('worktree '.length) ?? null;
+}
+
+export async function targetCheckout(repo: string, ref: string) {
+  const checkout = await target(repo, ref);
+  return { checkout, identity: checkout ? identity(checkout) : '' };
 }
 
 function identity(root: string) {
@@ -133,11 +139,11 @@ export async function assertResolverGitConfig(cwd: string) {
   throw new Error('resolution_requires_builtin_git');
 }
 
-async function checkIdle(repo: string, checkRef = false) {
+async function checkIdle(repo: string, ref?: string) {
   assertNoDirectPublication(repo);
   await assertResolverGitConfig(repo);
   const [dir, branch] = await checkoutFields(repo, [
-    ['--absolute-git-dir'], ...(checkRef ? [['--git-path', ref]] : []),
+    ['--absolute-git-dir'], ...(ref ? [['--git-path', ref]] : []),
   ]);
   if (!dir) throw new Error('checkout_changed');
   if (branch && existsSync(branch + '.lock')) throw new Error('git_lock_busy');
@@ -147,9 +153,10 @@ async function checkIdle(repo: string, checkRef = false) {
   if (existsSync(join(dir, 'index.lock'))) throw new Error('git_lock_busy');
 }
 
-export async function checkMainAvailable(repo: string) {
-  const checkout = await target(repo);
-  if (checkout === repo) return checkIdle(repo, true);
+export async function checkTargetAvailable(repo: string, name: string) {
+  const ref = targetRef(name);
+  const checkout = await target(repo, ref);
+  if (checkout === repo) return checkIdle(repo, ref);
   if (checkout) await checkIdle(checkout);
   const refPath = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-path', ref])).toString().trimEnd();
   if (existsSync(refPath + '.lock')) throw new Error('git_lock_busy');
@@ -180,29 +187,33 @@ export async function checkoutDelta(repo: string, head: string, commit: string, 
   return files;
 }
 
-export async function advanceMain(repo: string, head: string, commit: string, authorize: (publishing?: boolean) => void, hooks?: SyncHooks) {
+export async function advanceTarget(repo: string, name: string, head: string, commit: string, authorize: (publishing?: boolean) => void, hooks?: SyncHooks) {
   authorize();
-  const checkout = await target(repo);
-  const plan: CheckoutSync = { head, commit, checkout, identity: checkout ? identity(checkout) : '', files: [] };
+  const ref = targetRef(name);
+  const plan: CheckoutSync = { targetBranch: name, head, commit, ...await targetCheckout(repo, ref), files: [] };
+  const { checkout } = plan;
   if (checkout) {
     hooks?.authorizeCheckout(checkout);
     await checkIdle(checkout);
     plan.files = await checkoutDelta(repo, head, commit, checkout, hooks?.candidateEnv);
   }
+  if (await targetHead(repo, name) !== head) throw new Error('target_changed');
   authorize();
   hooks?.record(plan);
-  await finishCheckoutSync(repo, plan, authorize, hooks?.authorizeCheckout, false, hooks?.beforePublish);
+  await finishCheckoutSync(repo, plan, authorize, hooks?.authorizeCheckout, false, hooks?.beforePublish, hooks?.onPublishStart);
 }
 
 export async function finishCheckoutSync(repo: string, plan: CheckoutSync, authorize: (publishing?: boolean) => void,
-  authorizeCheckout?: (path: string) => void, resume: boolean | 'published' = true, beforePublish?: () => Promise<void>) {
-  const { checkout, head, commit, files } = plan;
-  const current = (await git(repo, ['rev-parse', ref])).toString().trim();
+  authorizeCheckout?: (path: string) => void, resume: boolean | 'published' = true,
+  beforePublish?: () => Promise<void>, onPublishStart?: () => void) {
+  const { checkout, head, commit, files, targetBranch = 'main' } = plan;
+  const ref = targetRef(targetBranch);
+  const current = await targetHead(repo, targetBranch);
   if (resume === 'published' && current !== commit) throw new Error('target_changed');
   const published = resume && current === commit;
   if (!published && current !== head) throw new Error(resume ? 'checkout_changed' : 'target_changed');
   if (!published) await beforePublish?.();
-  if (await target(repo) !== checkout || (checkout && identity(checkout) !== plan.identity)) throw new Error('checkout_changed');
+  if (await target(repo, ref) !== checkout || (checkout && identity(checkout) !== plan.identity)) throw new Error('checkout_changed');
   if (checkout) {
     authorizeCheckout?.(checkout);
     await checkIdle(checkout);
@@ -214,12 +225,14 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
           (!equal(i, f.index) && !(published && equal(i, f.target)))) throw conflict([f.path]);
     }
   }
+  if (await targetHead(repo, targetBranch) !== (published ? commit : head)) throw new Error('target_changed');
   authorize(!published);
   if (!published) {
-    try { await git(repo, ['update-ref', ref, commit, head]); }
+    onPublishStart?.();
+    try { await git(repo, ['update-ref', '--no-deref', ref, commit, head]); }
     catch (error) {
       if (String(error).includes('File exists')) throw new Error('git_lock_busy');
-      if ((await git(repo, ['rev-parse', ref])).toString().trim() !== head) throw new Error('target_changed');
+      if (await targetHead(repo, targetBranch) !== head) throw new Error('target_changed');
       throw error;
     }
   }
@@ -228,7 +241,7 @@ export async function finishCheckoutSync(repo: string, plan: CheckoutSync, autho
     authorizeCheckout?.(checkout);
     assertNoDirectPublication(checkout);
     const [current, branch, indexPath] = await checkoutFields(checkout, [
-      [ref], ['--symbolic-full-name', 'HEAD'], ['--git-path', 'index'],
+      ['HEAD'], ['--symbolic-full-name', 'HEAD'], ['--git-path', 'index'],
     ]);
     if (identity(checkout) !== plan.identity || branch !== ref || current !== commit || !indexPath)
       throw new Error('checkout_changed');
@@ -338,11 +351,13 @@ async function writeFiles(repo: string, checkout: string, hashLength: number, fi
 /** Compatibility for receipts from the former dirty-file merge path. */
 export async function restoreCheckoutBackups(repo: string, plan: CheckoutSync, authorize: (path: string) => void) {
   const root = plan.checkout;
+  const name = plan.targetBranch ?? 'main';
+  const ref = targetRef(name);
   if (!root) throw new Error('checkout_changed');
   const check = async () => {
     authorize(root);
-    if (await target(repo) !== root || identity(root) !== plan.identity ||
-        (await git(repo, ['rev-parse', ref])).toString().trim() !== plan.commit) throw new Error('checkout_changed');
+    if (await target(repo, ref) !== root || identity(root) !== plan.identity ||
+        await targetHead(repo, name) !== plan.commit) throw new Error('checkout_changed');
     await checkIdle(root);
   };
   await check();

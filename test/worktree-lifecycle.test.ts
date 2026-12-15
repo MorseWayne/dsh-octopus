@@ -742,7 +742,7 @@ test('REST routes expose owner-only worktree endpoints in the octopus namespace'
 
   const smartMerge = routes.get('/api/octopus/runs/smart-merge');
   assert.equal(smartMerge?.auth, 'required');
-  assert.deepEqual(smartMerge?.methods, ['POST']);
+  assert.deepEqual(smartMerge?.methods, ['GET', 'POST']);
   const decision = routes.get('/api/octopus/runs/smart-merge/decision');
   assert.equal(decision?.auth, 'required');
   assert.deepEqual(decision?.methods, ['POST']);

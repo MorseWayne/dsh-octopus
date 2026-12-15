@@ -120,6 +120,11 @@ async function createWorkflowHarness(options?: {
         if (deferred) return deferred.promise;
         return nextDecisionHandler(body);
       }
+      if (init.method === 'GET' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
+        const sid = parsed.searchParams.get('sessionId');
+        const roots = new Set((runsBySession.get(sid!) ?? []).filter(r => r.sessionId === sid).map(r => r.worktree?.repoRoot));
+        return Response.json({ ok: true, targets: [...roots].map(repoRoot => ({ repoRoot, preferred: 'main', branches: ['main'] })) });
+      }
       if (init.method === 'POST' && parsed.pathname.endsWith(`/${LOCAL_AGENT_SMART_MERGE_PATH}`)) {
         assert.equal(init.credentials, 'same-origin');
         assert.equal(init.cache, 'no-store');
@@ -159,6 +164,7 @@ async function createWorkflowHarness(options?: {
     waitUpdates.set(sessionId, pending);
     ctrl.enqueue(encoder.encode(`event: snapshot\ndata: ${JSON.stringify({ runs })}\n\n`));
     await pending.promise;
+    await exports.observeLocalAgentRunsList(sessionId).refreshTargets();
   };
 
   const publishUpdate = async (sessionId: string, run: LocalAgentRunSnapshot) => {
@@ -170,6 +176,7 @@ async function createWorkflowHarness(options?: {
     waitUpdates.set(sessionId, pending);
     ctrl.enqueue(encoder.encode(`event: update\ndata: ${JSON.stringify({ run })}\n\n`));
     await pending.promise;
+    await exports.observeLocalAgentRunsList(sessionId).refreshTargets();
   };
 
   const render = (Component: any, props: Record<string, unknown>) => {
@@ -1546,7 +1553,7 @@ test('expanded timeline translates host reasons and check results but preserves 
     { at: 3, step: 'passed', reason: 'review_approved', modelText: 'The patch preserves existing results.' },
   ];
   const render = (dict: typeof en | typeof zh) => h.render(h.exports.MergeTimeline, { steps, rounds: 0, t: makeT(dict) }).html;
-  for (const label of ['已排队，等待合入本地 main', '建议抽查', '未能验证', '命令超时', '91000 ms', 'The patch preserves existing results.'])
+  for (const label of ['已排队，等待合入本地目标分支', '建议抽查', '未能验证', '命令超时', '91000 ms', 'The patch preserves existing results.'])
     assert.ok(render(zh).includes(label), label);
   assert.match(render(en), /Spot check recommended/);
 });

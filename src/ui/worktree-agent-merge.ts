@@ -89,6 +89,7 @@ export interface SessionSmartMergeItem extends WorktreeAgentMergeInfo {
 }
 
 export interface SessionSmartMergeSeedItem {
+  targetBranch?: string;
   runId: string;
   turn: number;
   title: string;
@@ -1997,7 +1998,7 @@ function analyzeBatchEntries(
         ? outcome
         : 'blocked'
       : undefined;
-    const targetBranch = item.targetBranch ?? (!superseded ? liveWorktree?.baseBranch : undefined);
+    const targetBranch = item.targetBranch ?? (!superseded && liveWorktree?.agentMerge ? liveWorktree.agentMerge.targetBranch ?? 'main' : undefined);
     if (targetBranch && disposition !== 'superseded') targetBranches.add(targetBranch);
 
     if (disposition !== 'superseded') {
@@ -2280,7 +2281,7 @@ export function buildSessionSmartMergeWorkflow(params: {
       for (const seed of localState.seedItems ?? []) {
         if (seen.has(seed.runId)) continue;
         seen.add(seed.runId);
-        rawEntries.push({ item: { runId: seed.runId, turn: seed.turn, status: 'processing' }, queued: true, fromLiveSnapshot: false });
+        rawEntries.push({ item: { runId: seed.runId, turn: seed.turn, ...(seed.targetBranch && { targetBranch: seed.targetBranch }), status: 'processing' }, queued: true, fromLiveSnapshot: false });
       }
       batchKey = `submitting:${localState.updatedAt}`;
     } else {
@@ -2313,7 +2314,7 @@ export function buildSessionSmartMergeWorkflow(params: {
         rawEntries.push(
           liveItem
             ? { item: liveItem, queued: false, fromLiveSnapshot: true }
-            : { item: { runId: seed.runId, turn: seed.turn, status: 'processing', ...(activeBatchId ? { batchId: activeBatchId } : {}) }, queued: true, fromLiveSnapshot: false },
+            : { item: { runId: seed.runId, turn: seed.turn, ...(seed.targetBranch && { targetBranch: seed.targetBranch }), status: 'processing', ...(activeBatchId ? { batchId: activeBatchId } : {}) }, queued: true, fromLiveSnapshot: false },
         );
       }
     } else {
@@ -2645,7 +2646,7 @@ export function buildSessionSmartMergeHistory(params: {
     const citations = (Array.isArray(proof?.coverageEvidence) ? proof.coverageEvidence : []).slice(0, 24)
       .filter(e => e && typeof e.path === 'string' && !e.path.startsWith('/') && !e.path.includes('..') && Number.isSafeInteger(e.targetLine) && e.targetLine > 0)
       .map(e => ({ path: e.path.slice(0, 512), line: e.targetLine }));
-    const targetBranch = info?.targetBranch ?? cleanOptionalText(wt.baseBranch);
+    const targetBranch = info?.targetBranch ?? (info ? 'main' : cleanOptionalText(wt.baseBranch));
     const cleanupState: 'removed' | 'retained' = info?.cleanup === 'removed' || info?.cleaned === true || wt.status === 'discarded'
       ? 'removed'
       : 'retained';
@@ -2772,6 +2773,8 @@ export function agentMergeReason(reason: string, t: Translate): string {
     case 'owner_model_unavailable': case 'review_route_changed': case 'unsupported_reviewer': return t('wtAgentMergeNoModel');
     case 'overlapping_changes': return t('wtAgentMergeOverlap');
     case 'target_dirty': return t('wtAgentMergeTargetDirty');
+    case 'target_required': return t('wtChooseBranch');
+    case 'invalid_target': case 'commit_not_on_target': case 'different_targets':
     case 'snapshot_changed': case 'checkout_changed': case 'target_changed': case 'turn_changed': case 'run_changed': case 'task_context_changed': return t('wtAgentMergeChanged');
     case 'conflict': return t('wtConflict');
     case 'diverged': return t('wtAgentMergeDiverged');
@@ -2815,7 +2818,7 @@ export function formatWorktreeAgentMergeSummary(
 ): WorktreeAgentMergeSummary | undefined {
   const info = readWorktreeAgentMerge(worktree);
   if (!info) return undefined;
-  const targetBranch = info.targetBranch ?? cleanOptionalText(worktree?.baseBranch);
+  const targetBranch = info.targetBranch ?? 'main';
   const retainedWorktree = isWorktreeRetainedAfterAgentMerge(worktree, info);
 
   if (info.outcome === 'ai_covered') {

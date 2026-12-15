@@ -657,6 +657,10 @@ export function OctopusSelect({
     }
   }, []);
 
+  React.useEffect(() => {
+    if (disabled && open) closeMenu();
+  }, [disabled, open, closeMenu]);
+
   const openMenu = React.useCallback((focusEdge?: 'first' | 'last') => {
     if (disabled) return;
     ensureOctopusSelectStyles();
@@ -836,7 +840,7 @@ export function OctopusSelect({
 
   let lastGroup: string | undefined;
 
-  const popover = open && position && typeof document !== 'undefined' && document.body
+  const popover = open && !disabled && position && typeof document !== 'undefined' && document.body
     ? createPortal(
       <div
         ref={menuElRef}
@@ -962,7 +966,8 @@ export function OctopusSelect({
           )}
         </div>
       </div>,
-      document.body,
+      // A modal dialog makes portals outside its top layer inert.
+      buttonElRef.current?.closest('dialog[open]') ?? document.body,
     )
     : null;
 

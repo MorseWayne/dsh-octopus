@@ -238,12 +238,15 @@ test('only an explicit finding can resume the original thread within its repair 
     assert.equal(req.requireOriginalThread, true);
     assert.equal(req.fallbackHistoryContext, undefined);
     assert.match(req.prompt, /add the missing fixture assertion/);
+    assert.match(req.prompt, /release\/repairs/);
     assert.equal(req.cwd, path);
     writeFileSync(join(req.cwd, 'repair'), String(attempts));
     return { durationMs: 1, response: '```task-report\n' + JSON.stringify({ runId: id, turn: attempts + 1, outcome: 'completed',
       summary: 'Added assertion', evidence: ['Updated fixture'], changedFiles: ['repair'], gaps: [] }) + '\n```' };
   });
   f.local.writePolicy = 'worktree';
+  f.git(f.repo, 'branch', 'release/repairs');
+  f.git(f.repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/release/repairs');
   const a = await f.start();
   id = a.id; path = a.wt.path;
   f.tools.tracker.finish(id, { phase: 'completed', threadId: 'original-thread', response: 'Ready' });
@@ -257,6 +260,7 @@ test('only an explicit finding can resume the original thread within its repair 
     await returned;
     assert.equal(attempts, i + 1);
     assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.repairRounds, attempts);
+    assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.targetBranch, 'release/repairs');
     await assert.rejects(f.tools.reviewWorktrees(f.owner as never, 'repair', [pin], 'repeat'), /decision_stale/);
   }
   const restored = f.build();

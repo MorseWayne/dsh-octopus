@@ -64,7 +64,7 @@ export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<R
   const latestCorrection = run.latestDeliveredCorrection;
   const report = run.taskReport;
   const { changedPaths, ...identity } = pin;
-  const header = { runId: run.runId, turn: run.turns ?? 1, ...identity, targetBranch: 'main', repairRounds, maxRepairs,
+  const header = { runId: run.runId, turn: run.turns ?? 1, ...identity, repairRounds, maxRepairs,
     totalFiles: changedPaths.length,
     diffGuide: 'Use diff for the manifest, then file_diff with an exact path. Pass runId, turn and snapshot on every page. Continue with nextOffset as offset. Reinspect after changes.' };
   // Paths have their own paged manifest. Keep the request and report intact

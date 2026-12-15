@@ -269,6 +269,7 @@ export type CheckoutSyncFile = {
   result: 'updated' | 'contained' | 'merged';
 };
 export type CheckoutSync = {
+  targetBranch?: string;
   head: string;
   commit: string;
   checkout: string | null;
@@ -296,6 +297,7 @@ export type WorktreeAgentMerge = {
   policyVersion?: number;
   firstWaitAt?: number;
   targetAttempt?: number;
+  targetSource?: 'default' | 'explicit';
   checkoutSync?: CheckoutSync;
   revertSync?: CheckoutSync;
   plannedCommit?: string;
@@ -330,6 +332,47 @@ export type WorktreeAgentMerge = {
   cleanup?: 'removed' | 'retained';
   cleanupReason?: string;
 };
+
+// Only short, literal local branch names. Git's actual refs are the final allowlist.
+export function isSmartMergeBranch(name: string) {
+  return typeof name === 'string' && !!name && name !== 'HEAD' && name !== '@' && !name.startsWith('-') &&
+    !name.startsWith('refs/') && !name.startsWith('octopus/') && !name.includes('..') && !name.includes('@{') &&
+    !name.endsWith('.') && !/[\x00-\x20\x7f~^:?*\[\\\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(name) &&
+    name.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+export type SmartMergeSelection = {
+  runId: string;
+  turn: number;
+  targetBranch: string;
+  targetSource: 'default' | 'explicit';
+  retry?: true | undefined;
+  batchId?: string | undefined;
+};
+
+export type SmartMergeTarget = {
+  repoRoot: string;
+  branches: string[];
+  preferred?: string;
+};
+
+export function availableForSmartMerge(run: LocalAgentRunSnapshot) {
+  const wt = run.worktree;
+  return !!wt && wt.status === 'active' && !wt.openCodeEdit && !wt.acknowledgedWithoutProof && !wt.mergeCommit &&
+    !isLocalAgentRunLive(run.phase) && !run.queuedPrompts?.length;
+}
+
+export function canRetrySmartMerge(run: LocalAgentRunSnapshot) {
+  const prior = run.worktree?.agentMerge;
+  return availableForSmartMerge(run) && !!prior && prior.turn === (run.turns ?? 1) &&
+    prior.stage !== 'syncing_checkout' && prior.stage !== 'resolving' &&
+    !prior.commit && !prior.plannedCommit && !prior.checkoutSync && !prior.revertSync && !prior.plannedRevert && !prior.revertedBy &&
+    prior.status !== 'merged' && prior.actor !== 'user' && prior.reason !== 'user_skipped' &&
+    (!prior.outcome || ['skipped', 'blocked', 'conflict', 'diverged'].includes(prior.outcome)) &&
+    (prior.stage === 'complete' || prior.status === 'needs_attention' ||
+      (prior.rootReview === true && (prior.stage === 'checking' || prior.stage === 'reviewing') &&
+        !['integration_queued', 'checking_candidate'].includes(prior.reason ?? '')));
+}
 
 export type SmartMergeItem = WorktreeAgentMerge & { runId: string };
 

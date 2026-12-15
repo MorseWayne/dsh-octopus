@@ -1,6 +1,7 @@
 import * as React from 'react';
+import { OctopusSelect } from './OctopusSelect.tsx';
 import { MergeTimeline } from './WorktreeMergeNotice.tsx';
-import type { LocalAgentRunSnapshot, LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
+import { availableForSmartMerge, canRetrySmartMerge, type SmartMergeSelection, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import {
   canOpenLocalAgentRunInSidebar,
   observeLocalAgentRunsList,
@@ -67,6 +68,26 @@ export function resolveFocusIndexAfterRemoval(
 }
 
 export const sessionSmartMergeStyles = `
+.smw-targets, .smw-target, .smw-retry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.smw-targets { flex: 0 1 auto; }
+.smw-retry { flex: 1 0 100%; flex-wrap: nowrap; cursor: pointer; }
+.smw-target bdi { min-width: 0; }
+.smw-branch-menu .oct-sel-option-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.smw-target .oct-sel-trigger:focus-visible, .smw-retry input:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, LinkText);
+  outline-offset: 1px;
+}
 .smw-review-dialog {
   box-sizing: border-box;
   inline-size: min(32rem, calc(100vw - 2rem));
@@ -634,7 +655,21 @@ button[aria-expanded="true"] > .smw-chevron {
 }
 `;
 
+function retryKey(run: LocalAgentRunSnapshot) {
+  return JSON.stringify([run.sessionId, run.runId, run.turns, run.worktree?.agentMerge?.batchId]);
+}
+
 export interface SessionSmartMergeController {
+  retained: PendingWorktreeRun[];
+  ordinaryRuns: PendingWorktreeRun[];
+  retryOnly: boolean;
+  toggleRetry(run: PendingWorktreeRun): void;
+  targetGroups: { repo: string; label: string; branch: string; options?: string[] }[];
+  targetStatus: 'loading' | 'error' | 'ready';
+  selectTarget(repo: string, branch: string): void;
+  refreshTargets(): void;
+  ready: boolean;
+  restarting: boolean;
   scopedSessionId?: string;
   pendingRuns: readonly PendingWorktreeRun[];
   pendingCount: number;
@@ -708,11 +743,47 @@ export function useSessionSmartMergeController(
   );
 
   const historyOpen = uiState?.historyOpenByVariant[variant] === true;
-  const pendingRuns = React.useMemo(
-    () => runs.filter((run): run is PendingWorktreeRun => isRunPendingMerge(run, uiState)),
-    [runs, uiState],
-  );
+  const retained = runs.filter((run): run is PendingWorktreeRun =>
+    run.worktree?.agentMerge?.stage === 'complete' && canRetrySmartMerge(run));
+  const [checked, setChecked] = React.useState<string[]>([]);
+  const ordinaryRuns = runs.filter((run): run is PendingWorktreeRun =>
+    availableForSmartMerge(run) && run.worktree?.agentMerge?.stage !== 'complete' && isRunPendingMerge(run, uiState));
+  const retries = retained.filter(run => checked.includes(retryKey(run)));
+  const retryOnly = retries.length > 0;
+  const pendingRuns = retryOnly ? retries : ordinaryRuns;
+  const store = React.useMemo(() => observeLocalAgentRunsList(scopedSessionId), [scopedSessionId]);
+  const targets = React.useSyncExternalStore(store.subscribe, store.getTargets, store.getTargets);
+  const scope = JSON.stringify(pendingRuns.map(run => [scopedSessionId, run.runId, run.turns, run.worktree.repoRoot, run.worktree.agentMerge?.batchId]));
+  const [selection, setSelection] = React.useState<{ scope: string; names: Map<string, string> }>();
+  const choices = selection?.scope === scope ? selection.names : new Map<string, string>();
   const pendingCount = pendingRuns.length;
+  React.useEffect(() => {
+    if (scopedSessionId && pendingCount) void store.refreshTargets();
+  }, [store, scope, scopedSessionId, pendingCount]);
+  const groups = new Map<string, { repo: string; label: string; branch: string; options?: string[] }>();
+  const selections: SmartMergeSelection[] = [];
+  let targetError = false;
+  for (const run of pendingRuns) {
+    const { repoRoot: repo, agentMerge: prior } = run.worktree;
+    const target = targets?.find(row => row.repoRoot === repo);
+    if (!target) { targetError = true; continue; }
+    const pinned = prior?.targetBranch ?? 'main';
+    const keep = prior?.targetSource === 'explicit';
+    if (keep && !target.branches.includes(pinned)) targetError = true;
+    const retry = canRetrySmartMerge(run) && (!prior?.rootReview || prior.status === 'needs_attention' ||
+      prior.stage === 'complete' || (!keep && target.preferred !== pinned));
+    const fixed = keep ? pinned : target.preferred;
+    const chosen = choices.get(repo);
+    const branch = fixed ?? (chosen && target.branches.includes(chosen) ? chosen : '');
+    const key = JSON.stringify([repo, fixed]);
+    const project = repo.split(/[\\/]/).at(-1);
+    const label = [project, run.worktree.branch].filter(Boolean).join(' · ');
+    if (!groups.has(key)) groups.set(key, { repo, label, branch, ...(!fixed && { options: target.branches }) });
+    if (target.branches.includes(branch)) selections.push({ runId: run.runId, turn: run.turns ?? 1, targetBranch: branch,
+      targetSource: keep || !fixed ? 'explicit' : 'default',
+      ...(prior?.batchId && { batchId: prior.batchId }), ...(retry && { retry: true }) });
+  }
+  const ready = pendingCount > 0 && selections.length === pendingCount;
   const manualBusyKey = () => pendingRuns.map(r => `${r.runId}:${getActiveWorktreeAction(r.runId) ?? ''}`).join(',');
   React.useSyncExternalStore(subscribeWorktreeAction, manualBusyKey, manualBusyKey);
   const manualBusy = pendingRuns.some(r => getActiveWorktreeAction(r.runId) !== undefined);
@@ -743,8 +814,11 @@ export function useSessionSmartMergeController(
   const serverProcessing = pendingRuns.some(r => readWorktreeAgentMerge(r.worktree)?.status === 'processing');
   const decisionInFlight = uiState ? Object.keys(uiState.activeDecisions).length > 0 : false;
   const canWakeRoot = pendingRuns.some(r => r.worktree?.agentMerge?.rootReview && !r.worktree.agentMerge.checkoutSync);
-  const busy = submitting || decisionInFlight || (!canWakeRoot && (serverProcessing || Boolean(workflow?.hasActiveItems)));
-  const showButton = Boolean(scopedSessionId && (pendingCount > 0 || submitting));
+  const publishing = pendingRuns.some(({ worktree: { agentMerge: prior } }) => prior &&
+    (prior.checkoutSync || prior.plannedCommit || prior.stage === 'syncing_checkout' ||
+      (prior.stage === 'checking' && ['integration_queued', 'checking_candidate'].includes(prior.reason ?? ''))));
+  const busy = submitting || decisionInFlight || publishing || (!canWakeRoot && (serverProcessing || Boolean(workflow?.hasActiveItems)));
+  const showButton = Boolean(scopedSessionId && (pendingCount > 0 || retained.length > 0 || submitting));
   const suppressedSecondaryToast = workflow?.kind === 'complete_notice' && !isPrimarySurface;
   const showWorkflow = Boolean(workflow && !workflow.dismissed && !suppressedSecondaryToast);
   const summary = showWorkflow && workflow && !submitting && workflow.summary.kind !== 'processing'
@@ -753,12 +827,13 @@ export function useSessionSmartMergeController(
   const historyId = `smw-history-${variant}-${domIdPart(scopedSessionId ?? 'none')}`;
 
   const trigger = React.useCallback(async () => {
-    if (!scopedSessionId || busy || !pendingCount || isSessionSmartMergeBusy(scopedSessionId)) return;
+    if (!scopedSessionId || busy || !ready || isSessionSmartMergeBusy(scopedSessionId)) return;
     if (pendingRuns.some(r => getActiveWorktreeAction(r.runId))) return;
     const previousStreamed = readLatestSmartMergeBatch(runs, scopedSessionId, uiState);
     const previousBatchId = previousStreamed?.batchId ?? smartMerge?.batchId;
     const previousBatchSignature = previousStreamed ? smartMergeBatchSignature(previousStreamed) : undefined;
-    const seedItems = pendingRuns.map(run => ({
+    const seedItems = pendingRuns.map((run, index) => ({
+      targetBranch: selections[index]!.targetBranch,
       runId: run.runId,
       turn: run.turns ?? 1,
       title: run.description.trim() || run.runId,
@@ -773,7 +848,11 @@ export function useSessionSmartMergeController(
     setSmartMergeHistoryOpen(scopedSessionId, variant, false);
     const targetSessionId = scopedSessionId;
     try {
-      const res = await requestSessionSmartMerge(targetSessionId);
+      const res = await requestSessionSmartMerge(targetSessionId, selections);
+      if (!res.ok && !res.alreadyProcessing) {
+        if (res.error === 'target_required' || res.error === 'target_changed') setSelection(undefined);
+        void store.refreshTargets();
+      }
       await observeLocalAgentRunsList(targetSessionId).refresh();
       const latestRuns = observeLocalAgentRunsList(targetSessionId).getSnapshot().runs;
       if (res.ok) {
@@ -795,7 +874,7 @@ export function useSessionSmartMergeController(
       } else {
         setSessionSmartMergeState(targetSessionId, {
           phase: 'error',
-          error: sanitizeSmartMergeErrorText(res.error),
+          error: sanitizeSmartMergeErrorText(agentMergeReason(res.error, t)),
           ...(previousBatchId ? { previousBatchId } : {}),
           ...(previousBatchSignature ? { previousBatchSignature } : {}),
         });
@@ -810,7 +889,7 @@ export function useSessionSmartMergeController(
     } finally {
       void observeLocalAgentRunsList().refresh();
     }
-  }, [busy, pendingCount, pendingRuns, runs, scopedSessionId, smartMerge?.batchId, uiState, variant]);
+  }, [busy, ready, selections, store, pendingRuns, runs, scopedSessionId, smartMerge?.batchId, uiState, variant, t]);
 
   const submitDecision = React.useCallback(async (row: SmartMergeWorkflowRow, action: SmartMergeDecisionAction) => {
     const targetSessionId = scopedSessionId;
@@ -943,6 +1022,15 @@ export function useSessionSmartMergeController(
 
   return {
     ...(scopedSessionId ? { scopedSessionId } : {}),
+    retained, ordinaryRuns, retryOnly, ready, restarting: selections.some(item => item.retry),
+    toggleRetry(run) {
+      const key = retryKey(run);
+      setChecked(previous => previous.includes(key) ? previous.filter(item => item !== key) : [...previous, key]);
+    },
+    targetGroups: [...groups.values()],
+    targetStatus: targets === undefined ? 'loading' : targetError ? 'error' : 'ready',
+    selectTarget(repo, branch) { setSelection({ scope, names: new Map(choices).set(repo, branch) }); },
+    refreshTargets: store.refreshTargets,
     pendingRuns,
     pendingCount,
     submitting,
@@ -970,24 +1058,31 @@ export function useSessionSmartMergeController(
   };
 }
 
-/** Opening a native worktree only displays the session scope. The existing
- * session button and decision controls own all review submissions. */
-export function OpenCodeSmartMergeEntry({ runId, sessionId, t, className }: {
-  runId: string; sessionId?: string | undefined; t: Translate; className: string;
+type EntryProps = { runId: string; sessionId?: string | undefined; t: Translate; className: string };
+
+export function OpenCodeSmartMergeEntry(props: EntryProps) {
+  return <SessionSmartMergeEntry {...props} native/>;
+}
+
+/** Opening the session scope is read-only. Only the batch button queues reviews. */
+export function SessionSmartMergeEntry({ runId, sessionId, t, className, native = false, disabled }: EntryProps & {
+  native?: boolean; disabled?: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
   const owner = sessionId?.trim();
   if (!owner) return <span role="status">{t('wtSmartMergeNextOwner')}</span>;
   return <>
-    <button type="button" className={className} aria-haspopup="dialog" title={t('wtNativeSmartRequired')}
+    <button type="button" className={className} aria-haspopup="dialog" disabled={disabled}
+      title={native ? t('wtNativeSmartRequired') : t('wtSmartMergeHeading')}
       data-smart-merge-open={runId} onClick={event => { event?.stopPropagation(); setOpen(true); }}>
       {t('wtNativeSmartOpen')}
     </button>
-    {open && <OpenCodeSmartMergeDialog key={owner} sessionId={owner} runId={runId} t={t} close={() => setOpen(false)}/>}
+    {open && <SessionSmartMergeDialog native={native} key={owner} sessionId={owner} runId={runId} t={t} close={() => setOpen(false)}/>}
   </>;
 }
 
-function OpenCodeSmartMergeDialog({ runId, sessionId, t, close }: {
+function SessionSmartMergeDialog({ runId, sessionId, t, close, native }: {
+  native: boolean;
   runId: string; sessionId: string; t: Translate; close: () => void;
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null);
@@ -998,7 +1093,8 @@ function OpenCodeSmartMergeDialog({ runId, sessionId, t, close }: {
       if (openLocalAgentRunInSidebar(id, 'diff')) close();
     }}),
   });
-  const pending = controller.pendingRuns.some(r => r.runId === runId && needsOpenCodeSmartMerge(r.worktree));
+  const pending = [...controller.ordinaryRuns, ...controller.retained].some(r =>
+    r.runId === runId && (!native || needsOpenCodeSmartMerge(r.worktree)));
   React.useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} className="smw-review-dialog" aria-label={t('wtSmartMergeHeading')}
     onClose={close} onKeyDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>
@@ -1006,19 +1102,22 @@ function OpenCodeSmartMergeDialog({ runId, sessionId, t, close }: {
     <header><strong>{t('wtSmartMergeHeading')}</strong>
       <button type="button" className="smw-history-trigger" onClick={close}>{t('octopusClose')}</button>
     </header>
-    <p>{t('wtNativeSmartRequired')}</p>
+    {native && <p>{t('wtNativeSmartRequired')}</p>}
     {loading ? <p role="status">{t('localAgentsSessionLoading')}</p>
+      : !error && !pending && controller.history.some(entry => entry.runId === runId) ? null
       : error || !pending ? <div role="status">
         {error ? t('localAgentsSessionNotFound') : t('wtNativeSmartMissing')}{' '}
         <button type="button" className="smw-history-trigger" onClick={() => void refresh()}>{t('localAgentsActionRefresh')}</button>
       </div> : <>
-        <p>{t('wtNativeSmartScope', { count: controller.pendingCount })}</p>
+        {!controller.retryOnly && controller.pendingCount > 0 && <p>{t('wtNativeSmartScope', { count: controller.pendingCount })}</p>}
         <ul>{controller.pendingRuns.map(r => <li key={r.runId} aria-current={r.runId === runId}>
           {r.description || r.runId} · <code>{r.worktree.branch}</code>
         </li>)}</ul>
-        <SessionSmartMergeButton controller={controller} t={t}/>
+        <div className="smw-head dtr-la-header-actions"><SessionSmartMergeButton controller={controller} t={t}/></div>
       </>}
-    <SessionSmartMergeWorkflow controller={controller} t={t} variant="sidebar"/>
+    <SessionSmartMergeHistoryButton controller={controller} t={t}/>
+    {controller.historyOpen ? <SessionSmartMergeHistory controller={controller} t={t} variant="sidebar"/>
+      : <SessionSmartMergeWorkflow controller={controller} t={t} variant="sidebar"/>}
   </dialog>;
 }
 
@@ -1032,10 +1131,39 @@ export function SessionSmartMergeButton({
   disabled?: boolean;
 }) {
   if (!controller.showButton) return null;
-  const isDisabled = controller.busy || controller.manualBusy || disabled;
-  const showTarget = controller.pendingRuns.some(run => run.worktree.baseBranch && run.worktree.baseBranch !== 'main');
+  const blocked = controller.busy || controller.manualBusy || disabled;
+  const isDisabled = blocked || !controller.ready;
   return (
-    <button
+    <>
+    {controller.retained.map(run => <label className="smw-retry" key={run.runId}>
+      <input type="checkbox" checked={controller.pendingRuns.includes(run)} disabled={blocked}
+        onChange={() => controller.toggleRetry(run)}/>
+      <span>{t('wtRetryReview', { task: run.description || run.runId })} <bdi>({run.worktree.branch})</bdi></span>
+    </label>)}
+    {controller.retryOnly && <span role="status">{t('wtRetryScope')}</span>}
+    {controller.pendingCount > 0 && <div className="smw-targets">
+      {controller.targetGroups.map(({ repo, label, branch, options }, index) => <div className="smw-target" key={index}>
+        {controller.targetGroups.length > 1 && <bdi>{label}</bdi>}
+        {options?.length ? <>
+          <span>{t('wtChooseTarget')}</span>
+          <OctopusSelect variant="inline" size="sm" menuClassName="smw-branch-menu"
+            aria-label={t('wtChooseTarget') + ' · ' + label} aria-required
+            disabled={blocked} value={branch} placeholder={t('wtChooseBranch')}
+            searchPlaceholder={t('wtSearchBranch')} emptyText={t('wtNoBranchMatch')}
+            options={options.map(name => ({ value: name, label: name }))}
+            onChange={name => controller.selectTarget(repo, name)}/>
+        </> : options ? <span role="status">{t('wtNoBranches')}</span> : null}
+        {branch && <bdi dir="ltr">{t('wtMergeTarget', { branch })}</bdi>}
+      </div>)}
+      {controller.restarting && <span>{t('wtFreshReview')}</span>}
+      {controller.targetStatus === 'loading' && <span role="status">{t('wtReadingTarget')}</span>}
+      {controller.targetStatus === 'error' && <span role="alert">{t('wtTargetError')}</span>}
+      {(controller.targetStatus === 'error' || controller.targetGroups.some(g => g.options)) &&
+        <button type="button" className="smw-history-trigger" disabled={blocked} onClick={controller.refreshTargets}>
+          {t('localAgentsActionRefresh')}
+        </button>}
+    </div>}
+    {controller.pendingCount > 0 && <button
       type="button"
       className="dtr-la-smart-merge-btn"
       data-smart-merge-action="session"
@@ -1055,9 +1183,9 @@ export function SessionSmartMergeButton({
         void controller.trigger();
       }}
     >
-      {controller.busy ? t('wtSmartMergeBusy') : t('wtSmartMerge', { count: controller.pendingCount })}
-      {showTarget && <span aria-label={t('wtMergeTarget', { branch: 'main' })}> → main</span>}
-    </button>
+      {controller.busy ? t('wtSmartMergeBusy') : t(controller.retryOnly ? 'wtRetrySelected' : 'wtSmartMerge', { count: controller.pendingCount })}
+    </button>}
+    </>
   );
 }
 

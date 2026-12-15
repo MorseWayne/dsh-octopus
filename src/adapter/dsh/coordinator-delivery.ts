@@ -75,7 +75,7 @@ export class CoordinatorPublications {
       const checks = receipt?.snapshot && receipt.progress?.findLast(event => event.checkedSnapshot === receipt.snapshot &&
         event.checkedTurn === turn && event.checks !== undefined)?.checks;
       return { runId, turn, running: current && this.active.has(runId), status: receipt?.status ?? run.worktree.status,
-        stage: receipt?.stage, commit: receipt?.commit ?? (current ? run.worktree.mergeCommit : undefined), plannedCommit: receipt?.plannedCommit,
+        stage: receipt?.stage, targetBranch: receipt && (receipt.targetBranch ?? 'main'), commit: receipt?.commit ?? (current ? run.worktree.mergeCommit : undefined), plannedCommit: receipt?.plannedCommit,
         outcome: receipt?.outcome, verified: receipt?.verified, reason: receipt?.reason?.slice(0, 300),
         ...(checks ? coordinatorChecks(checks) : { checksStatus: 'not_run' }) };
     });
