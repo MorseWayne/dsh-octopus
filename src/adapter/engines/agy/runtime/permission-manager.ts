@@ -1,6 +1,11 @@
 import { lstatSync, opendirSync, realpathSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
+import { isCoordinatorTool } from '../../../../core/coordinator.ts'
+import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../../../core/agy-mcp-tool-policy.ts'
+import { READ_HISTORY_TOOL_NAME } from '../../../../core/agy-types.ts'
+import { resolveManagedProfilePath } from '../acp/turn-outcome.ts'
 import type { AcpToolCallUpdate, PermissionOption, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
 
 /** Native Antigravity user questions share `session/request_permission`, identified by `interaction_` id prefix. */
@@ -68,6 +73,7 @@ export interface FilePolicy {
   sessionId: string
 }
 export interface SessionPolicy extends FilePolicy {
+  coordinator?: boolean
   preset: string
   approval: 'ask' | 'never'
 }
@@ -76,7 +82,8 @@ export interface SessionPolicy extends FilePolicy {
 export const cancelled = (): RequestPermissionResult => ({ outcome: { outcome: 'cancelled' } })
 
 export function policyKey(policy: SessionPolicy): string {
-  return JSON.stringify([policy.sessionId, policy.mode, policy.workspaceRoot, policy.additionalWritableRoots ?? [], policy.preset, policy.approval])
+  const key = JSON.stringify([policy.sessionId, policy.mode, policy.workspaceRoot, policy.additionalWritableRoots ?? [], policy.preset, policy.approval])
+  return policy.coordinator ? key + ':coordinator' : key
 }
 
 export class SessionPolicyChangedError extends Error {
@@ -88,6 +95,7 @@ export class SessionPolicyChangedError extends Error {
 /** A confined native turn can finish when the host widens its filesystem boundary.
  * Native permission callbacks must still satisfy both policies. */
 export function canFinishConfinedTurn(original: SessionPolicy, current: SessionPolicy): boolean {
+  if (original.coordinator || current.coordinator) return false
   if (original.sessionId !== current.sessionId || original.workspaceRoot !== current.workspaceRoot) return false
   if (original.mode === 'danger-full-access' || original.preset !== original.mode) return false
   return (current.mode === 'danger-full-access' && (current.preset === 'auto' || current.preset === 'danger-full-access')) ||
@@ -1378,6 +1386,55 @@ function isSafeAutoWorkspaceEdit(req: RequestPermissionParams, p: SessionPolicy)
 
 type PermissionDisposition = 'allow' | 'auto-review' | 'ask' | 'deny'
 
+// ACP executes relative paths in the coordinator's private directory. Require the same
+// absolute, physical workspace file in every supplied representation of the request.
+function coordinatorRead(call: AcpToolCallUpdate, root: string): boolean {
+  if (call.name !== 'read_file' || call.kind !== 'read') return false
+  let target: string | undefined
+  for (const raw of [call.rawInput, call.args]) {
+    if (raw === undefined) continue
+    const input = asRecord(raw)
+    if (!input) return false
+    const { Path, AbsolutePath, StartLine, EndLine, toolSummary, ...extra } = input
+    const file = Path === undefined ? AbsolutePath : Path
+    if (Object.keys(extra).length || (Path !== undefined && AbsolutePath !== undefined) ||
+        !isValidPathString(file) || !path.isAbsolute(file) || path.normalize(file) !== file ||
+        (target !== undefined && target !== file) || (toolSummary !== undefined && typeof toolSummary !== 'string') ||
+        [StartLine, EndLine].some(n => n !== undefined && !(typeof n === 'number' && Number.isSafeInteger(n) && n > 0))) return false
+    target = file
+  }
+  if (!target || (call.locations !== undefined && (!Array.isArray(call.locations) ||
+      call.locations.some(loc => loc?.path !== target)))) return false
+  const parts = path.relative(root, target).split(path.sep)
+  return !parts.some(part => part.startsWith('.') || isSensitivePathSegment(part)) &&
+    resolveManagedProfilePath(root, parts, 'file')?.path === target && !isCodexAccountPath(target)
+}
+
+export function coordinatorMcp(call: AcpToolCallUpdate): boolean {
+  // AGY 1.5.31 tags the authenticated proxy as execute, unlike the direct
+  // server entries. Only this exact proxy envelope can use that wire kind.
+  const proxy = call.name === 'call_mcp_tool'
+  if (terminalFrame({ ...call }) || (call.kind && call.kind !== 'other' && !(proxy && call.kind === 'execute')) || (call.locations !== undefined &&
+      (!Array.isArray(call.locations) || call.locations.length))) return false
+  // Display titles are never authority. Both wire encodings must agree on the server and tool.
+  const direct = call.name && DIRECT_DSH_MCP_NAME_RE.test(call.name) ? call.name.slice('mcp_dsh-tools_'.length) : undefined
+  if (!direct && !proxy) return false
+  let tool = direct
+  for (const raw of [call.rawInput, call.args]) {
+    if (raw === undefined) continue
+    const input = asRecord(raw)
+    if (!input || ((!direct || input.ServerName !== undefined) && input.ServerName !== 'dsh-tools')) return false
+    if (proxy && Object.keys(input).some(k => !['ServerName', 'ToolName', 'Arguments', 'toolSummary'].includes(k))) return false
+    if (call.kind === 'execute' && input.Arguments === undefined) return false
+    if (!direct || input.ToolName !== undefined) {
+      if (typeof input.ToolName !== 'string' || !/^[A-Za-z0-9_.:-]+$/.test(input.ToolName) ||
+          (tool && input.ToolName !== tool)) return false
+      tool = input.ToolName
+    }
+  }
+  return !!tool && (isCoordinatorTool(tool) || tool === DSH_DISCOVER_TOOLS_NAME || tool === DSH_CALL_TOOL_NAME || tool === READ_HISTORY_TOOL_NAME)
+}
+
 function disposition(
   p: SessionPolicy,
   req: RequestPermissionParams,
@@ -1460,6 +1517,25 @@ export async function decidePermission(
   try {
     const p = readPolicy()
     if (signal.aborted) return cancelled()
+    if (launchPolicy && Boolean(launchPolicy.coordinator) !== Boolean(p.coordinator)) return cancelled()
+    if (p.coordinator) {
+      const call = req.toolCall
+      if ((launchPolicy && policyKey(p) !== policyKey(launchPolicy)) ||
+          typeof call.toolCallId !== 'string' || !call.toolCallId.trim() || call._meta ||
+          !Array.isArray(req.options) || new Set(req.options.map(o => o.optionId)).size !== req.options.length ||
+          req.options.some(o => typeof o.optionId !== 'string' || !o.optionId.trim() || o._meta)) return cancelled()
+      if (!isInteractionQuestion(req)) {
+        const allowed = !terminalFrame({ ...call }) && (coordinatorRead(call, p.workspaceRoot) ||
+          (opts?.hasReverseMcpBridge === true && coordinatorMcp(call)))
+        const choice = req.options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'))
+        return choice.length === 1 && !signal.aborted && policyKey(readPolicy()) === policyKey(p)
+          ? { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } } : cancelled()
+      }
+      if (!call.toolCallId.slice('interaction_'.length).trim() || terminalFrame({ ...call }) ||
+          (call.name !== undefined && call.name !== 'ask_question') || !call.title?.trim() ||
+          (call.locations !== undefined && !Array.isArray(call.locations)) ||
+          req.options.some(o => o.kind === 'reject_always')) return cancelled()
+    }
 
     // Native Antigravity questions (`interaction_*`) are fixed-choice prompts, never auto-answered
     // even in full-access mode. Route through host ask when interactive; cancel when non-interactive.

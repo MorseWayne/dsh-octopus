@@ -1,4 +1,6 @@
 import { installOctopusCommand } from './octopus-command.ts';
+import { coordinatorEntry, sessionMode } from './coordinator-preset.ts';
+import { PROVIDER_ID as AGY_PROVIDER_ID } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
@@ -30,7 +32,7 @@ import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-
 import { installLocalAgentRunRoutes } from './local-agent-run-routes.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { buildLocalAgentsGuidance, effectiveLocalAgentsConfig } from '../../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, localAgentWritePolicySummary } from '../../core/local-agents.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
@@ -64,6 +66,14 @@ export class OctopusRouter {
       migrateLegacyOctopusState(dshHome, stateDir, ctx.logger);
     }
     this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
+      isCoordinator: owner => {
+        const agent = owner as Agent;
+        const mode = sessionMode(ctx, agent);
+        if (mode === 'standard') return false;
+        if (mode !== 'coordinator' || !this.isLiveRoot(agent))
+          throw new Error('Octopus coordinator ownership unavailable. Start a new root session.');
+        return true;
+      },
       ...(usingDefaultStateDir
         ? { prepareDefaultStorageDir: target => { migrateLegacyAgyStorage(join(dshHome, 'agy-acp'), target, ctx.logger); } }
         : {}),
@@ -87,6 +97,7 @@ export class OctopusRouter {
     this.localAgents = new LocalAgentTools(ctx, {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
+      mode: a => sessionMode(ctx, a),
     }, {
       adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
         createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
@@ -143,9 +154,22 @@ export class OctopusRouter {
   }
   async start(): Promise<void> {
     this.localAgents.install();
+    const agyReady = () => this.agyEngine.active && this.agyEngine.getConfig().enabled && this.agyEngine.getConfig().mcpBridge;
+    // A co-installed standalone AGY provider does not implement this session's
+    // restricted role. Refuse before invoking it, not after its first action.
+    this.ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
+      const mode = sessionMode(this.ctx, agent);
+      if (mode === 'unavailable') throw new Error('Octopus preset mismatch. Start a new coordinator session.');
+      if (mode === 'standard') return next();
+      if (!this.isLiveRoot(agent) || this.ctx.tools.getAll(agent).some(tool => !coordinatorEntry(tool.name)))
+        throw new Error('Octopus Coordinator requires a restricted root session. Check the preset and start a new session.');
+      if (modelSelection.provider === AGY_PROVIDER_ID && !agyReady())
+        throw new Error('AGY 总控需要启用 Octopus 内置 AGY 和主对话反向 MCP 桥，请检查主模型和桥接设置。');
+      return next();
+    }, { prepend: true });
     installOctopusCommand(this.ctx, this.localAgents, () => readRoutingConfig(this.configuration),
       () => this.agyEngine.active ? formatAgyStatusReport(this.agyEngine.pool.getStatus()) : this.agyEngine.getCoInstallConflict().reason,
-      agent => this.isLiveRoot(agent));
+      agent => this.isLiveRoot(agent), agyReady);
     this.ctx.inject(['systemPrompt'], child => {
       child.effect(() => child.systemPrompt.section({
         name: 'octopus:local-agents', order: child.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') - 1,
@@ -153,30 +177,29 @@ export class OctopusRouter {
         text: ({agent}) => {
           if (!agent || !this.isLiveRoot(agent)) return '';
           const config = readRoutingConfig(this.configuration);
-          if (!config.behavior.guidance) return '';
+          const mode = sessionMode(this.ctx, agent);
+          if (mode === 'unavailable') return 'Preset mismatch. Do not execute tasks; start a new Octopus Coordinator session.';
+          const coordinator = mode === 'coordinator';
           const registry = resolveActiveRegistry(config);
           const local = effectiveLocalAgentsConfig(config.localAgents);
           const enabled = this.localAgents.discovery.detectActiveAgents(local);
-          if (!enabled.length || !registry.entries.length) return '';
-          const mode = config.behavior.delegationMode;
+          if (!enabled.length || !registry.entries.length) return coordinator
+            ? 'Octopus Coordinator: no local agents or task categories enabled. Explain how to enable them. Never use a terminal or edit files.' : '';
           const active = registry.entries.filter(entry => !scenarioRule(config.scenarioRoutes, entry.id)?.needsLocalTarget);
-          const proactive = active.filter(entry => entry.proactive);
           const custom = active.filter(entry => entry.origin === 'custom');
-          const proactiveIds = new Set(proactive.map(row => row.id));
-          const otherActive = active.filter(row => !proactiveIds.has(row.id));
+          const categories = 'Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.';
+          if (!coordinator) return 'Delegate only when requested by the user. Use local_agent_delegate.' +
+            (config.behavior.guidance ? ' ' + localAgentWritePolicySummary(local.writePolicy) + ' ' + categories : '');
           return [
-            'Use local_agent_delegate (not native subagents) for delegated engineering, review, debugging and research tasks. Provide category, prompt and description; report blockers without switching to a native subagent.',
-            mode === 'passive' || !proactive.length
-              ? 'Delegate only when requested. Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.'
-              : (mode === 'orchestrator'
-                ? 'Act as lead coordinator by default: split multi-file (3+ files), multi-module, review, debugging or broad research work into independent tasks, launch them in parallel with local_agent_delegate, and verify the results before integrating. Include the planned delegation split when proposing multi-step plans. Handle only Q&A, tiny 1-2 file edits, user-requested direct edits, and final integration/verification directly.'
-                : 'Delegate specialist work proactively (parallelizing independent specialist tasks via local_agent_delegate); handle simple or small local edits directly.') +
-                ' Proactive categories: ' + proactive.map(row => row.id).join(', ') +
-                (otherActive.length ? '; on-request automatic categories: ' + otherActive.map(row => row.id).join(', ') : '') + '.',
+            'Octopus Coordinator: plan, delegate and verify. No shell, edits, bulk searches or native subagents. Only spot-check individual project files.',
+            'Use local_agent_delegate for research, code, review and checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
+            'Use local_agent_worktree request_review, inspect and paged diff/file_diff. Review the pinned snapshot, repair gaps or retain uncertain work. Only integrate authorized changes. Wait for completion; after interruption query status, never resubmit blindly.',
+            ...(!local.worktreeAutoAgentMerge ? ['Automatic merge is off: review only until the user starts Smart Merge in the workbench.'] : []),
+            categories,
             ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),
-            ...(custom.length ? [CATEGORY_METADATA_BOUNDARY, ...custom.map(row =>
+            ...(config.behavior.guidance && custom.length ? [CATEGORY_METADATA_BOUNDARY, ...custom.map(row =>
               JSON.stringify(row.id) + ' ' + promptString(row.purposeEn))] : []),
-            buildLocalAgentsGuidance(local, enabled),
+            ...(config.behavior.guidance ? ['Configured agents: ' + enabled.join(', ') + '. Omit agent/model for automatic routing. Resume via resume_run_id. Do not poll.'] : []),
           ].join('\n');
         },
       }), 'octopus.localAgentsPrompt');

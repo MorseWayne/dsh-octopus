@@ -7,6 +7,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import {
   finalWorktreeReceipt,
   canResumeLocalAgentRun,
+  isWorktreeClosedForResume,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
   validateLocalAgentImages,
@@ -466,6 +467,13 @@ export class LocalAgentRunTracker {
         if (committed?.response) snapshot.responsePreview = truncateRunText(committed.response, MAX_RESPONSE_PREVIEW_CHARS);
 
         const interrupted = snapshot.worktree?.agentMerge;
+        if (snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'checking' &&
+            !interrupted.checkoutSync && !interrupted.plannedCommit &&
+            ['integration_queued', 'checking_candidate'].includes(interrupted.reason ?? '')) {
+          snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
+            outcome: 'blocked', reason: 'integration_interrupted' };
+          this.dirty.add(item.runId);
+        }
         if (wasLive && !committed && snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'resolving') {
           snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
             outcome: 'blocked', reason: 'repair_interrupted', progress: [...(interrupted.progress ?? []),
@@ -666,6 +674,7 @@ export class LocalAgentRunTracker {
     if (!rec) return undefined;
     if (isLocalAgentRunLive(rec.snapshot.phase) || rec.snapshot.sessionArchived || this.sessionLocks.has(runId)) return undefined;
     const worktree = rec.snapshot.worktree;
+    if (worktree && isWorktreeClosedForResume(worktree)) return undefined;
     if (recreated) {
       if (!worktree || !isEmptyCleanedWorktree(worktree)) return undefined;
     } else if (worktree && worktree.status !== 'active') return undefined;

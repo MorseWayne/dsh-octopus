@@ -12,11 +12,9 @@ import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab }
 import { apply as registerAgyConsole } from './agy/index.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import { DELEGATION_MODES, type DelegationMode } from '../core/routing-policy.ts';
 import { createRevisionGuard } from './revision-guard.ts';
 import { CustomCategoryEditor } from './CustomCategoryEditor.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
-import { Icon } from './Icon.tsx';
 import {
   RoutingEditor, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
 } from './routing-editor.ts';
@@ -36,12 +34,6 @@ import {
   registerLocalAgentSidebarOpener,
 } from './local-agent-runs-client.ts';
 import { editorStyles } from './settings-styles.tsx';
-
-const DELEGATION_COPY = {
-  passive: { label: 'delegationPassive', note: 'delegationPassiveNote' },
-  'specialist-first': { label: 'delegationSpecialistFirst', note: 'delegationSpecialistNote' },
-  orchestrator: { label: 'delegationOrchestrator', note: 'delegationOrchestratorNote' },
-} as const;
 
 interface ClientServices {
   layout?: OctopusLayout;
@@ -93,37 +85,11 @@ function reasonLabel(t: Translate, reason: RoutingIssueReason): string {
   }
 }
 
-function DelegationSettings({t,id,mode,onMode}: {
-  t: Translate; id: string; mode: DelegationMode; onMode(mode: DelegationMode): void;
-}) {
+function DelegationSettings({ t, id }: { t: Translate; id: string }) {
   return <section className="dtr-section" aria-labelledby={`${id}-title`}>
     <h3 id={`${id}-title`}>{t('behaviorTitle')}</h3>
-    <span id={`${id}-mode`} className="dtr-sr-only">{t('delegationMode')}</span>
-    <div role="radiogroup" aria-labelledby={`${id}-mode`} className="dtr-mode-grid" onKeyDown={event => {
-      if (event.nativeEvent.isComposing) return;
-      const index = DELEGATION_MODES.indexOf(mode);
-      const rtl = getComputedStyle(event.currentTarget).direction === 'rtl';
-      const step = event.key === 'ArrowDown' || event.key === (rtl ? 'ArrowLeft' : 'ArrowRight') ? 1
-        : event.key === 'ArrowUp' || event.key === (rtl ? 'ArrowRight' : 'ArrowLeft') ? -1 : 0;
-      const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? DELEGATION_MODES.length - 1
-        : step !== 0 ? (index + step + DELEGATION_MODES.length) % DELEGATION_MODES.length : -1;
-      const next = DELEGATION_MODES[nextIndex];
-      if (next === undefined) return;
-      event.preventDefault();
-      onMode(next);
-      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
-    }}>
-      {DELEGATION_MODES.map(option => {
-        const active = mode === option;
-        const label = `${id}-${option}`;
-        return <button key={option} type="button" role="radio" aria-checked={active} aria-labelledby={label} aria-describedby={`${label}-note`} tabIndex={active ? 0 : -1} className="dtr-mode" onClick={() => { if (!active) onMode(option); }}>
-          <span className="dtr-mode-icon"><Icon name={option} /></span>
-          {active && <span className="dtr-mode-check"><Icon name="check" /></span>}
-          <span className="dtr-mode-title" id={label}>{t(DELEGATION_COPY[option].label)}</span>
-          <span className="dtr-mode-copy" id={`${label}-note`}>{t(DELEGATION_COPY[option].note)}</span>
-        </button>;
-      })}
-    </div>
+    <p><strong>{t('standardMode')}</strong> {t('standardModeNote')}</p>
+    <p><strong>{t('coordinatorMode')}</strong> {t('coordinatorModeNote')}</p>
   </section>;
 }
 
@@ -286,8 +252,7 @@ export function apply(ctx: Context): void {
     const settings = <div className="dtr-editor">{editorStyles}
       {(!view || view === 'basics') && <fieldset disabled={disabled} className="dtr-section">
         <h2>{t('workStyle')}</h2>
-        <DelegationSettings t={t} id={instance} mode={draft.behavior.delegationMode}
-          onMode={delegationMode=>editor.editBehavior({delegationMode})}/>
+        <DelegationSettings t={t} id={instance}/>
         {agents('basics')}
       </fieldset>}
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} disabled={disabled}
@@ -306,6 +271,7 @@ export function apply(ctx: Context): void {
       {(!view || view === 'routing') && <details className="dtr-section"><summary>{t('routingAdvanced')}</summary>
         <label className="dtr-check"><input type="checkbox" disabled={disabled} checked={draft.behavior.guidance}
           onChange={e=>editor.editBehavior({guidance:e.target.checked})}/>{t('guidanceToggle')}</label>
+        <p className="dtr-muted">{t('guidanceHint')}</p>
         {simulator}
       </details>}
       {state.issue && <p role="alert">{state.issue.section} · {fieldLabel(t,state.issue.field)} · {state.issue.detail ?? reasonLabel(t,state.issue.reason)}</p>}

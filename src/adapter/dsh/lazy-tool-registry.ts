@@ -15,6 +15,7 @@ import {
 } from '@deepseek-ai/dsh-tools'
 import { ToolEntries, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { PROVIDER_ID as AGY_PROVIDER_ID } from '../../core/agy-types.ts'
+import { sessionMode } from './coordinator-preset.ts'
 import {
   buildDirectLazyCatalog,
   compileDirectLazyPolicy,
@@ -339,7 +340,8 @@ export function apply(ctx: Context, config: Partial<LazyToolRegistryOptions> = {
       name: CATALOG_SECTION_NAME,
       order,
       interpolate: false,
-      text: ({ agent, modelSelection }) => registry.renderLazyCatalog(agent, modelSelection?.provider),
+      text: ({ agent, modelSelection }) => agent && sessionMode(child, agent) !== 'standard' ? ''
+        : registry.renderLazyCatalog(agent, modelSelection?.provider),
     }), 'octopus.lazyToolsCatalog')
   })
 }

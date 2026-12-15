@@ -65,7 +65,7 @@ export interface ReverseMcpBridgeOptions {
   callTimeoutMs?: number | (() => number)
   /** Maximum concurrent in-flight tool calls on this session bridge (default: 8). */
   maxConcurrentCalls?: number
-  /** Maximum estimated ACP eager MCP declaration bytes before compacting verbose descriptions (default: 52_000; 0/Infinity disables). */
+  /** Maximum estimated ACP eager MCP declaration bytes before compacting verbose descriptions (default: 20_000; 0/Infinity disables). */
   maxEstimatedSchemaBytes?: number
   /** Combined UTF-8 text budget per host result (default: 6_500; 0/non-finite disables). */
   maxInlineTextBytes?: number
@@ -92,13 +92,15 @@ async function pruneExpiredSpills(directory: string, now: number): Promise<void>
   }
 }
 
-function previewText(full: Buffer, path: string, limit: number): string {
+function previewText(full: Buffer, path: string | undefined, limit: number): string {
   const marker = (omitted: number) =>
-    `\n[Omitted ${omitted} of ${full.length} UTF-8 bytes. Read this file for full content or strict JSON parsing: ${path}]\n`
+    path === undefined
+      ? `\n[Omitted ${omitted} of ${full.length} UTF-8 bytes. Use the tool's pagination if available. Do not repeat a mutation.]\n`
+      : `\n[Omitted ${omitted} of ${full.length} UTF-8 bytes. Read this file for full content or strict JSON parsing: ${path}]\n`
   // Reserving the largest possible byte count avoids resizing the marker after slicing.
   const available = limit - Buffer.byteLength(marker(full.length))
   if (available < 0) {
-    return Buffer.byteLength(path) <= limit ? path : '...'.slice(0, limit)
+    return path && Buffer.byteLength(path) <= limit ? path : '...'.slice(0, limit)
   }
   let head = Math.floor(available * 0.58)
   let tail = full.length - (available - head)
@@ -107,7 +109,7 @@ function previewText(full: Buffer, path: string, limit: number): string {
   return full.toString('utf8', 0, head) + marker(tail - head) + full.toString('utf8', tail)
 }
 
-const META_GATEWAY_TOOLS: readonly NormalizedBridgeTool[] = [
+const gatewayTools = (coordinator: boolean): readonly NormalizedBridgeTool[] => [
   {
     name: DSH_DISCOVER_TOOLS_NAME,
     description:
@@ -141,7 +143,9 @@ const META_GATEWAY_TOOLS: readonly NormalizedBridgeTool[] = [
       properties: {
         name: {
           type: 'string',
-          description: 'Exact name of the DSH host tool to invoke (e.g. "workflow", "office_convert", "codex_image_generate").',
+          description: coordinator
+            ? 'Exact name of the DSH host tool returned by dsh_discover_tools.'
+            : 'Exact name of the DSH host tool to invoke (e.g. "workflow", "office_convert", "codex_image_generate").',
         },
         arguments: {
           type: 'object',
@@ -154,6 +158,38 @@ const META_GATEWAY_TOOLS: readonly NormalizedBridgeTool[] = [
     },
   },
 ]
+
+function partitionMcpTools(
+  tools: readonly BridgeToolSchema[],
+  policy: EffectiveMcpToolPolicy | null,
+  blocked: ReadonlySet<string>,
+) {
+  const eager: NormalizedBridgeTool[] = []
+  const lazy: NormalizedBridgeTool[] = []
+  for (const tool of tools) {
+    if (blocked.has(tool.name)) continue
+    const mode = policy ? resolveToolExposure(tool.name, policy).mode : 'eager'
+    if (mode === 'eager') eager.push(normalizeBridgeTool(tool))
+    if (mode === 'lazy') lazy.push(normalizeBridgeTool(tool))
+  }
+  return { eager, lazy }
+}
+
+// Preflight and tools/list must count the same declarations, including the synthetic gateways.
+export function prepareMcpDeclarations(
+  tools: readonly BridgeToolSchema[],
+  policy: EffectiveMcpToolPolicy | null,
+  maxBytes = DEFAULT_MAX_EAGER_SCHEMA_BYTES,
+  blocked: ReadonlySet<string> = DEFAULT_BLOCKED_TOOLS,
+) {
+  const { eager, lazy } = partitionMcpTools(tools, policy, blocked)
+  const exposed = lazy.length ? [...eager, ...gatewayTools(Boolean(policy?.coordinatorTool))] : eager
+  const budgeted = compactToolsForAgyBudget(exposed, maxBytes)
+  if (policy?.coordinatorTool && maxBytes > 0 && budgeted.finalEstimatedBytes > maxBytes) {
+    throw new Error(`AGY 总控 MCP 工具声明压缩后仍超出预算 (${budgeted.originalEstimatedBytes} -> ${budgeted.finalEstimatedBytes} bytes, limit ${maxBytes}). 请精简工具 schema。`)
+  }
+  return { eager, lazy, budgeted }
+}
 
 function isEffectivePolicy(
   p: McpToolPolicyConfig | EffectiveMcpToolPolicy,
@@ -470,9 +506,9 @@ export class ReverseMcpBridge {
     }
 
     if (method === 'tools/list') {
-      const { eager, lazy } = await this.partitionHostTools()
-      const exposed = lazy.length > 0 ? [...eager, ...META_GATEWAY_TOOLS] : eager
-      const budgeted = compactToolsForAgyBudget(exposed, this.maxEstimatedSchemaBytes)
+      this.publishedHistoryMode = undefined
+      const tools = await this.opts.listTools()
+      const { lazy, budgeted } = prepareMcpDeclarations(tools, this.readPolicy(), this.maxEstimatedSchemaBytes, this.blocked)
       this.publishedHistoryMode = budgeted.finalEstimatedBytes > this.maxEstimatedSchemaBytes ? undefined
         : budgeted.tools.some(t => t.name === READ_HISTORY_TOOL_NAME) ? 'eager'
         : lazy.some(t => t.name === READ_HISTORY_TOOL_NAME) && budgeted.tools.some(t => t.name === DSH_CALL_TOOL_NAME) ? 'lazy'
@@ -529,35 +565,13 @@ export class ReverseMcpBridge {
     throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 })
   }
 
-  private async partitionHostTools(): Promise<{
-    eager: NormalizedBridgeTool[]
-    lazy: NormalizedBridgeTool[]
-    off: NormalizedBridgeTool[]
-  }> {
-    const all = await this.opts.listTools()
-    const normalized = all
-      .filter((t) => !this.blocked.has(t.name) && t.name !== DSH_DISCOVER_TOOLS_NAME && t.name !== DSH_CALL_TOOL_NAME)
-      .map(normalizeBridgeTool)
-
-    const policy = this.readPolicy()
-    if (!policy) {
-      return { eager: normalized, lazy: [], off: [] }
-    }
-
-    const eager: NormalizedBridgeTool[] = []
-    const lazy: NormalizedBridgeTool[] = []
-    const off: NormalizedBridgeTool[] = []
-    for (const tool of normalized) {
-      const { mode } = resolveToolExposure(tool.name, policy)
-      if (mode === 'eager') eager.push(tool)
-      else if (mode === 'lazy') lazy.push(tool)
-      else off.push(tool)
-    }
-    return { eager, lazy, off }
-  }
-
   private async handleDiscoverTools(args: Record<string, unknown>): Promise<BridgeToolResult> {
-    const { eager, lazy } = await this.partitionHostTools()
+    const tools = await this.opts.listTools()
+    const policy = this.readPolicy()
+    const { eager, lazy } = partitionMcpTools(tools, policy, this.blocked)
+    const invokeVia = (name: string) => policy?.coordinatorTool
+      ? `call_mcp_tool (ServerName=dsh-tools, ToolName=${name})`
+      : `mcp_dsh-tools_${name}`
     const lazyByName = new Map(lazy.map((t) => [t.name, t]))
     const eagerByName = new Map(eager.map((t) => [t.name, t]))
 
@@ -575,7 +589,7 @@ export class ReverseMcpBridge {
             name: lazyTool.name,
             group: classifyDshTool(lazyTool.name).label,
             mode: 'on-demand',
-            invokeVia: `mcp_dsh-tools_${DSH_CALL_TOOL_NAME}`,
+            invokeVia: invokeVia(DSH_CALL_TOOL_NAME),
             description: lazyTool.description,
             inputSchema: lazyTool.inputSchema,
           })
@@ -587,7 +601,7 @@ export class ReverseMcpBridge {
             name: eagerTool.name,
             group: classifyDshTool(eagerTool.name).label,
             mode: 'eager',
-            invokeVia: `mcp_dsh-tools_${eagerTool.name}`,
+            invokeVia: invokeVia(eagerTool.name),
             description: eagerTool.description,
             inputSchema: eagerTool.inputSchema,
           })
@@ -617,7 +631,7 @@ export class ReverseMcpBridge {
     const payload = {
       totalOnDemand: lazy.length,
       matched: matched.length,
-      invokeVia: `mcp_dsh-tools_${DSH_CALL_TOOL_NAME}`,
+      invokeVia: invokeVia(DSH_CALL_TOOL_NAME),
       tools: capped.map((tool) => {
         const group = classifyDshTool(tool.name)
         return attachFullSchemas
@@ -634,7 +648,7 @@ export class ReverseMcpBridge {
             }
       }),
       ...(!attachFullSchemas
-        ? { hint: `Pass names: [...] to mcp_dsh-tools_${DSH_DISCOVER_TOOLS_NAME} to fetch full schemas before calling.` }
+        ? { hint: `Pass names: [...] to ${invokeVia(DSH_DISCOVER_TOOLS_NAME)} to fetch full schemas before calling.` }
         : matched.length > capped.length
           ? { truncated: true, hint: 'Narrow your query or pass specific tool names to inspect remaining schemas.' }
           : {}),
@@ -646,12 +660,22 @@ export class ReverseMcpBridge {
     }
   }
 
-  private async previewHostResult(name: string, result: BridgeToolResult): Promise<BridgeToolResult> {
-    const limit = Math.floor(this.opts.maxInlineTextBytes ?? 6_500)
+  private async previewHostResult(name: string, result: BridgeToolResult, coordinator: boolean): Promise<BridgeToolResult> {
+    // A history page contains up to 4096 UTF-16 units plus its offset marker.
+    const defaultLimit = coordinator && name === READ_HISTORY_TOOL_NAME ? 13_000 : 6_500
+    const limit = Math.floor(this.opts.maxInlineTextBytes ?? defaultLimit)
     if (!Number.isFinite(limit) || limit <= 0) return result
     const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])
     if (texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= limit) return result
 
+    // A coordinator cannot open a native spill file. Preserve complete host pages under the
+    // byte limit and make oversized responses explicit without directing it to a local path.
+    if (coordinator) {
+      const first = result.content.findIndex(block => block.type === 'text')
+      const content = result.content.filter((block, index) => block.type !== 'text' || index === first)
+      content[first] = { type: 'text', text: previewText(Buffer.from(texts.join('')), undefined, limit) }
+      return { ...result, content }
+    }
     const directory = resolve(this.opts.spilloverDir ?? join(tmpdir(), 'dsh-agy-mcp-output'))
     const safeName = name.replace(/[^\w-]/g, '_').slice(0, 64)
     const now = Date.now()
@@ -710,10 +734,15 @@ export class ReverseMcpBridge {
       const { mode } = resolveToolExposure(name, policy)
       if (mode === 'off') {
         return {
-          content: [{ type: 'text', text: `Tool "${name}" is disabled by the user's reverse MCP tool policy.` }],
+          content: [{ type: 'text', text: policy.coordinatorTool
+            ? `Tool "${name}" is outside the coordinator scope. Report the blocker without retrying.`
+            : `Tool "${name}" is disabled by the user's reverse MCP tool policy.` }],
           isError: true,
         }
       }
+    }
+    if (policy?.coordinatorTool && !(await this.opts.listTools()).some(tool => tool.name === name)) {
+      return { content: [{ type: 'text', text: `Tool "${name}" is unavailable in this DSH step. Report the blocker without retrying.` }], isError: true }
     }
     if (this.inFlightCalls >= this.maxConcurrentCalls) {
       this.totalCalls++
@@ -765,7 +794,7 @@ export class ReverseMcpBridge {
       } else {
         this.lastError = null
       }
-      return name === DSH_DISCOVER_TOOLS_NAME ? result : this.previewHostResult(name, result)
+      return name === DSH_DISCOVER_TOOLS_NAME ? result : this.previewHostResult(name, result, Boolean(policy?.coordinatorTool))
     } catch (err) {
       this.failedCalls++
       const code = (err as { code?: number }).code ?? -32603

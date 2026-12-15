@@ -5,6 +5,7 @@ import { availableModelEfforts, effectiveLocalAgentsConfig,
   type LocalAgentsConfig, type LocalAgentStatus } from '../../core/local-agents.ts';
 import type { RoutingConfig } from '../../core/routing-policy.ts';
 import type { LocalAgentTools } from './local-agent-tools.ts';
+import { sessionMode, coordinatorPlanning } from './coordinator-preset.ts';
 
 function openCodeAccess(local: LocalAgentsConfig, status: LocalAgentStatus) {
   const mode = local.writePolicy;
@@ -21,6 +22,7 @@ export function installOctopusCommand(
   config: () => RoutingConfig,
   agyStatus: () => string,
   isRoot: (agent: Agent) => boolean,
+  agyBridge?: () => boolean,
 ) {
   ctx.inject(['commands'], (scope) => {
     const commands = scope.get('commands') as
@@ -34,7 +36,7 @@ export function installOctopusCommand(
       async handler(invocation?: { rawInput?: string; signal?: AbortSignal; agent?: Agent }) {
         const [command, category] = (invocation?.rawInput?.trim() || 'status').split(/\s+/);
         const owner = invocation?.agent && isRoot(invocation.agent) ? invocation.agent : undefined;
-        const runs = tools.tracker.list();
+        const runs = tools.tracker.list(owner?.id);
         if (command === 'runs') {
           const lines = runs
             .slice(0, 10)
@@ -74,6 +76,7 @@ export function installOctopusCommand(
           return { kind: 'error', text: '/octo [status | runs | preview [category] | doctor]' };
         const routing = config();
         const local = effectiveLocalAgentsConfig(routing.localAgents);
+        const mode = owner && sessionMode(ctx, owner);
         const statuses = await tools.discovery.probeAll(local, {
           forceRefresh: command === 'doctor', includeNativeLogin: !!owner,
           ...(invocation?.signal ? { signal: invocation.signal } : {}),
@@ -98,6 +101,12 @@ export function installOctopusCommand(
           kind: 'success',
           text: [
             'DSH Octopus · local agents',
+            'Session: ' + (mode ?? 'no active root') + (ctx.get('agentPresets') ? '' : ' (presets unavailable)'),
+            ...(mode === 'coordinator' && owner ? [
+              coordinatorPlanning(ctx, owner) ? 'Planning: read-only dispatch' : 'Edits: isolated worktrees · delivery: Smart Merge to local main',
+              'Smart Merge: ' + (local.worktreeAutoAgentMerge ? 'automatic review enabled' : 'manual start required in the workbench'),
+              agyBridge?.() ? 'AGY bridge enabled. Strict launch requires Linux bwrap and a managed account with file credentials.' : 'AGY Coordinator unavailable: enable embedded AGY and its MCP bridge',
+            ] : []),
             ...lines,
             runs.filter((r) => isLocalAgentRunLive(r.phase)).length + ' active / ' + runs.length + ' recent',
             command === 'doctor' ? agyStatus() : 'Open Octopus in the left sidebar.',

@@ -208,6 +208,22 @@ describe('RoutingEditor V3 behaviors, presets, custom categories & recommendatio
     editor.dispose();
   });
 
+  it('preserves hidden legacy delegation and proactive fields across unrelated saves', async () => {
+    const form = new FakeForm();
+    const editor = new RoutingEditor(form);
+    editor.editBehavior({ delegationMode: 'specialist-first' });
+    const id = editor.addCustomCategory({ name: 'Legacy', purpose: 'Check results', proactive: true });
+    assert.ok(id);
+    assert.equal(await editor.save(), true);
+    editor.editBehavior({ guidance: false });
+    editor.updateCustomCategory(id, { name: 'Updated' });
+    assert.equal(await editor.save(), true);
+    assert.equal(form.state.value?.routing?.behavior.delegationMode, 'specialist-first');
+    assert.equal(form.state.value?.routing?.behavior.guidance, false);
+    assert.equal(form.state.value?.routing?.custom[0]?.proactive, true);
+    editor.dispose();
+  });
+
   it('edits behavior atomically in routing and allows behavior-only save without catalog loaded', async () => {
     const config = createDefaultRoutingConfig();
     config.builtins.writing = { binding: { mode: 'explicit', provider: 'openai', model: 'gpt-5-mini' } };

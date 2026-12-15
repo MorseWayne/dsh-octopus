@@ -399,11 +399,7 @@ export function SettingsView({
       setBusyBlocked(true)
       return
     }
-    const onResetSessions = React.useCallback((target: SessionResetTarget) => {
-    void handleResetSessions(target)
-  }, [handleResetSessions])
-
-  if (!status) {
+    if (!status) {
       pendingTargetRef.current = target
       return
     }

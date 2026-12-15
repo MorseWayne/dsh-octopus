@@ -132,10 +132,6 @@ export function WorkbenchLauncher({ t, config, editor, agyGuardRef, draftDirtySe
       <style>{workbenchStyles}</style>
       <h2>{t('title')}</h2>
       <p>
-        {t(config.behavior.delegationMode === 'passive' ? 'delegationPassive' :
-          config.behavior.delegationMode === 'orchestrator' ? 'delegationOrchestrator' : 'delegationSpecialistFirst')}
-      </p>
-      <p>
         {adapters.error ??
           (ready
             ? t('octopusReady', {
@@ -464,13 +460,17 @@ export function TaskForm({
           searchable={false} value={nativeReadOnly ? 'read-only' : mode}
           onChange={next => { setMode(isLocalAgentWritePolicy(next) ? next : ''); clearFeedback(); }}
           options={[
-            { value: '', label: strict ? t('octopusStrict') : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
+            { value: '', label: strict ? t('octopusStrict') : policy.writePolicy === 'workspace-write' ? t('octopusDefaultWrite')
+              : t('octopusDefaultWrite') + ' · ' + executionLabel(localTurnWriteBoundary(policy.writePolicy, selectedCategory), t) },
             ...(['worktree', 'read-only', 'workspace-write'] as const).map(w => ({
               value:w, label:executionLabel(w,t), detail:modeHint(w),
               disabled: (w === 'workspace-write' && policy.writePolicy !== w) || (isNativeModel && w !== 'read-only' && (nativeReadOnly || w !== policy.writePolicy)),
             })),
           ]}/>
-        {showOpenCode && !modelIssue && <small>
+        {policy.writePolicy === 'workspace-write' && <small>{zh
+          ? '直接写入仅适用于标准会话。总控会话请用隔离工作树。'
+          : 'Direct writes are for standard sessions only. Use a worktree with a coordinator.'}</small>}
+        {showOpenCode && !modelIssue && (boundary !== 'workspace-write' || mode) && <small>
           OpenCode · {modeHint(boundary)}
         </small>}
       </label>

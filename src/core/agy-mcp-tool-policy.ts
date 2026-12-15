@@ -1,4 +1,5 @@
 import { isNativeControlTool } from './host-tool-policy.ts'
+import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME, WRAPPER_TOOL_NAME } from './agy-types.ts'
 export const DSH_DISCOVER_TOOLS_NAME = 'dsh_discover_tools'
 export const DSH_CALL_TOOL_NAME = 'dsh_call_tool'
 
@@ -312,6 +313,8 @@ export function classifyDshTool(toolName: string): SupplementGroupMeta | Replace
 }
 
 export interface EffectiveMcpToolPolicy {
+  /** Runtime-only session boundary. Never persisted or taken from a config patch. */
+  readonly coordinatorTool?: (name: string) => boolean
   groups: Record<SupplementGroupId, SupplementGroupMode>
   replace: Record<ReplaceGroupId, ReplaceGroupMode>
   overrides: Record<string, ToolExposureMode>
@@ -358,6 +361,15 @@ export function resolveToolExposure(
   const group = classifyDshTool(toolName)
   if (isNativeControlTool(toolName))
     return {mode:'off', group, replacedNative:false, overridden:false}
+  if (effective.coordinatorTool) {
+    const allowed = toolName === READ_HISTORY_TOOL_NAME || (
+      toolName !== MIRROR_TOOL_NAME && toolName !== WRAPPER_TOOL_NAME &&
+      toolName !== DSH_CALL_TOOL_NAME && toolName !== DSH_DISCOVER_TOOLS_NAME &&
+      effective.coordinatorTool(toolName)
+    )
+    const mode = !allowed ? 'off' : group.id === 'subagents' ? 'eager' : 'lazy'
+    return { mode, group, replacedNative: false, overridden: false }
+  }
   const override = Object.hasOwn(effective.overrides, toolName) ? effective.overrides[toolName] : undefined
   if (override) {
     return {
@@ -511,6 +523,7 @@ export function buildActiveReplacementGuidance(
   effective: EffectiveMcpToolPolicy,
   availableToolNames?: ReadonlySet<string> | null,
 ): string[] {
+  if (effective.coordinatorTool) return []
   const lines: string[] = []
   for (const group of REPLACE_GROUPS) {
     if (effective.replace[group.id] !== 'replace') continue
@@ -534,7 +547,15 @@ export interface LazyCatalogBriefItem {
 export function buildLazyToolCatalogGuidance(
   lazyTools: readonly LazyCatalogBriefItem[],
   maxChars = 2_400,
+  policy?: EffectiveMcpToolPolicy,
 ): string | null {
+  if (policy?.coordinatorTool) {
+    const names = lazyTools.filter(t => resolveToolExposure(t.name, policy).mode === 'lazy').map(t => t.name)
+    if (!names.length) return null
+    const header = `Use call_mcp_tool on dsh-tools with ${DSH_DISCOVER_TOOLS_NAME} to inspect schemas and ${DSH_CALL_TOOL_NAME} to invoke on-demand tools by name and arguments.`
+    const list = names.join(', ')
+    return header.length + list.length + 1 <= maxChars ? `${header}\n${list}` : header
+  }
   if (lazyTools.length === 0) return null
   const header =
     `Additional DSH host tools (${lazyTools.length}) are available on demand via \`mcp_dsh-tools_${DSH_DISCOVER_TOOLS_NAME}\` (inspect full schema before calling) and \`mcp_dsh-tools_${DSH_CALL_TOOL_NAME}\` (invoke by exact name & arguments):`
@@ -573,6 +594,7 @@ export function estimateToolSchemaBytes(
 }
 
 export function equalEffectiveMcpToolPolicy(a: EffectiveMcpToolPolicy, b: EffectiveMcpToolPolicy): boolean {
+  if (a.coordinatorTool !== b.coordinatorTool) return false
   for (const g of SUPPLEMENT_GROUPS) {
     if (a.groups[g.id] !== b.groups[g.id]) return false
   }

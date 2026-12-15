@@ -111,11 +111,15 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
   return { ctx, entry, descriptor, live, save, editor, start, stop, patchPath, stateDir, staticValue, inherited };
 }
 
-it('uses clear lead coordinator copy in both locales', () => {
-  assert.equal(en.delegationOrchestrator, 'Lead coordinator');
-  assert.match(en.delegationOrchestratorNote, /local agents/);
-  assert.equal(zh.delegationOrchestrator, '主助手统筹（推荐）');
-  assert.match(zh.delegationOrchestratorNote, /本地代理/);
+it('explains the two session modes and optional guidance in both locales', () => {
+  assert.match(en.standardModeNote, /user requests/);
+  assert.match(en.coordinatorModeNote, /before its first message/);
+  assert.match(en.coordinatorModeNote, /does not operate the terminal/);
+  assert.match(zh.standardModeNote, /用户请求/);
+  assert.match(zh.coordinatorModeNote, /首条消息前/);
+  assert.match(zh.coordinatorModeNote, /不直接操作终端/);
+  assert.match(en.guidanceHint, /responsibilities remain unchanged/);
+  assert.match(zh.guidanceHint, /不影响总控职责/);
 });
 
 describe('native V3 Settings persistence and CAS', { concurrency: false, timeout: 30_000 }, () => {

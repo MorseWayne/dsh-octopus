@@ -5,6 +5,7 @@ import { types } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { LazyToolRegistry } from './lazy-tool-registry.ts';
+import { CoordinatorRegistry } from './coordinator-preset.ts';
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 
 // The probes below use non-public host details. Only accept the tested implementation.
@@ -126,7 +127,7 @@ export function hostToolCoverage(ctx: Context): HostToolCoverage {
   function auditedRoot(agent: Agent): AuditedRoot | undefined {
     const tools = ctx.tools as unknown as { selectRoot?(scope: Agent): object };
     const root = tools.selectRoot?.(agent);
-    if (root && directInstance(root, load().native)) return { kind: 'native', root };
+    if (root && (directInstance(root, load().native) || directInstance(root, new Set([CoordinatorRegistry.prototype])))) return { kind: 'native', root };
     if (root instanceof LazyToolRegistry && !types.isProxy(root)) return { kind: 'native', root };
     if (directInstance(root, load().ptc)) return { kind: 'ptc', root: root as VerifiedPtcRoot };
     return undefined;

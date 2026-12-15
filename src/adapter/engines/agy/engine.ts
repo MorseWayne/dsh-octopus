@@ -30,6 +30,7 @@ import {
 } from '../../../core/agy-types.ts'
 import { scopedToolView } from '../../../core/agy-mcp-step.ts'
 import { ReverseMcpBridge } from './mcp/server.ts'
+import { sessionMcpPolicy } from './mcp/session-policy.ts'
 import { AcpAdapter, resolveAutoReviewRedirectOptions } from './provider/adapter.ts'
 import { defineAgyAcpMirrorTool } from './provider/mirror-tool.ts'
 import { createReadHistoryGate } from './provider/read-history-gate.ts'
@@ -84,7 +85,10 @@ export function createAgyAcpEngine(
   ctx: Context,
   entryConfig: Record<string, unknown> = {},
   stateDir?: string,
-  options?: { prepareDefaultStorageDir?: (targetStorageDir: string) => void },
+  options?: {
+    prepareDefaultStorageDir?: (targetStorageDir: string) => void
+    isCoordinator?: (agent: SessionAgent) => boolean
+  },
 ) {
   const conflict = existingOwner(ctx)
   if (conflict) {
@@ -98,7 +102,7 @@ export function createAgyAcpEngine(
   if (!hasExplicitStorageDir && storageDir) {
     options?.prepareDefaultStorageDir?.(storageDir)
   }
-  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir, stateDir) }
+  return { active: true as const, getCoInstallConflict: () => undefined, ...startEngine(ctx, entryConfig, storageDir, stateDir, options?.isCoordinator) }
 }
 
 export type AgyAcpEngine = ReturnType<typeof createAgyAcpEngine>
@@ -135,7 +139,8 @@ function pendingLoginEnv(pendingId: string, homeDir: string, proxyUrl?: string):
   })!
 }
 
-function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string, stateDir?: string) {
+function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storageDir?: string, stateDir?: string,
+  isCoordinator?: (agent: SessionAgent) => boolean) {
   const storeOptions = (file: string) => ({ log, ...(storageDir ? { filePath: join(storageDir, file) } : {}) })
   const baseCfg = resolveConfig(entryConfig)
   const log = (msg: string): void => {
@@ -179,6 +184,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     },
     () => questions,
     nativeAutoReviewer,
+    isCoordinator,
   )
   let toolRevision = 0
   let bridgeTools: DshToolsServiceLike | undefined
@@ -244,6 +250,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
 
   let cachedMcpToolCatalog: McpToolCatalogSnapshot | null = null
   let effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
+  const getMcpPolicy = (key: string) => sessionMcpPolicy(effectivePolicy, permissions.readPolicy(key).coordinator)
 
   function invalidateMcpToolCatalog(): void {
     cachedMcpToolCatalog = null
@@ -262,9 +269,10 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       try {
         rawSchemas.push(...bridgeTools.getAll())
       } catch {
-        // Fallback: if the host requires a scope, try any active bridge session owner.
+        // The settings catalog is global. Never cache a coordinator's restricted step as the default.
         for (const key of bridges.keys()) {
           try {
+            if (getMcpPolicy(key).coordinatorTool) continue
             rawSchemas.push(...bridgeTools.getAll(permissions.agent(key)))
             break
           } catch {
@@ -477,6 +485,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       const tools = bridgeTools
       if (!cfg.mcpBridge || !tools?.getAll) return []
       const owner = permissions.agent(key)
+      const coordinator = getMcpPolicy(key).coordinatorTool
       const authority = (): AbortSignal => {
         const signal = pool.activeSignal(key)
         if (!signal || !cfg.mcpBridge || bridges.get(key) !== bridge || bridgeTools !== tools) throw new Error('Inactive ACP tool bridge')
@@ -484,13 +493,13 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
       }
       const sessionTools = () => {
         if (!cfg.mcpBridge || bridges.get(key) !== bridge || bridgeTools !== tools || permissions.agent(key) !== owner) return []
+        if (getMcpPolicy(key).coordinatorTool !== coordinator) return []
         const active = runs.getActiveForOwner(key)
         if (active) return pool.activeSignal(key) ? active.listMcpTools?.() ?? [] : []
-        permissions.readPolicy(key)
         return opts?.listMcpTools?.() ?? []
       }
       const bridge = new ReverseMcpBridge({
-        toolPolicy: () => effectivePolicy,
+        toolPolicy: () => getMcpPolicy(key),
         listTools: () => sessionTools().map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
         callTool: async (name, args, signal) => {
           const turn = authority()
@@ -557,7 +566,11 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
 
   const boundaryEvents = new Set(['sandbox/mode', 'approval/policy', 'permission/preset'])
   ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number } }) => {
-    if (event.type === 'workspace-root/change') {
+    if (event.type === 'agent-preset/selected') {
+      invalidateMcpToolCatalog()
+      pool.policyChanged(session.id)
+      runs.closeOwnerTurn(session.id)
+    } else if (event.type === 'workspace-root/change') {
       pool.workspaceChanged(session.id)
       runs.closeOwnerTurn(session.id)
     } else if (boundaryEvents.has(event.type)) pool.policyChanged(session.id)
@@ -587,6 +600,8 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
     return () => { readImage = undefined; readFileStream = undefined }
   })
   const adapter = new AcpAdapter({
+    getMcpPolicy,
+    hasMcpBridge: key => Boolean(cfg.mcpBridge && bridges.get(key)?.isRunning),
     scopeMcpTools(key, declared, codeMode) {
       const tools = bridgeTools
       const owner = permissions.agent(key)

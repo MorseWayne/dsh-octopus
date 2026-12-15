@@ -8,7 +8,10 @@ import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../co
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
 export interface PromptMessage {
   readonly role: string
-  readonly source?: { readonly kind?: string; readonly provider?: string; readonly form?: string; readonly compactionId?: string }
+  readonly source?: {
+    readonly kind?: string; readonly provider?: string; readonly form?: string; readonly compactionId?: string
+    readonly sections?: readonly { name: string; contentIndex?: number; noticeIndex?: readonly number[] }[]
+  }
   readonly toolCallId?: unknown
   readonly isError?: boolean
   readonly content: readonly HostBlock[]
@@ -67,6 +70,8 @@ export interface PromptBuildCapabilities {
 }
 
 export interface PrepareSystemPromptOptions {
+  /** Tools admitted by this coordinator step after DSH scoping. */
+  coordinatorTools?: ReadonlySet<string>
   /** Legacy flag: when true and `replacementGuidance` is omitted, injects DSH subagent routing guidance. */
   hasBridgedSubagentTools?: boolean
   /** Dynamic replacement guidance lines generated from active `'replace'` groups in `mcpToolPolicy`. */
@@ -82,6 +87,55 @@ const SYSTEM_BRIDGE_GUIDANCE = [
 ].join('\n')
 
 const SUBAGENT_BRIDGE_GUIDANCE = SUBAGENT_REPLACEMENT_GUIDANCE
+
+// Match only top-level ToolArgsMap members emitted by the DSH SDK renderer.
+export function ptcToolArguments(text: string): Map<string, string> {
+  const body = /^interface ToolArgsMap \{\n([\s\S]*?)^\}$/mu.exec(text)?.[1] ?? ''
+  const types = new Map<string, string>()
+  for (const member of body.split(/\n(?=  [\w$"/])/u)) {
+    const match = /^  (?:([a-zA-Z_]\w*)|"([a-zA-Z0-9_.:-]+)")\??: /u.exec(member)
+    if (match) types.set(match[1] ?? match[2]!, member.trimEnd())
+  }
+  return types
+}
+
+// PTC still executes the adapter's generated calls. AGY needs just the admitted argument
+// types, without the host's programming instructions, examples or other SDK bindings.
+export function coordinatorPromptMessages(messages: readonly PromptMessage[], tools: ReadonlySet<string>): PromptMessage[] {
+  return messages.map(msg => {
+    if (msg.role !== 'system' || msg.source?.kind !== 'system-prompt') return msg
+    const content = [...msg.content]
+    for (const section of msg.source.sections ?? []) {
+      if (section.name !== 'tools:ptc-only' && section.name !== 'tools:sdk') continue
+      for (const index of section.noticeIndex ?? []) content[index] = { type: 'text', text: '' }
+      const index = section.contentIndex
+      if (index === undefined) continue
+      const block = content[index]
+      let text = ''
+      if (section.name === 'tools:sdk' && block?.type === 'text') {
+        const members = [...ptcToolArguments(block.text)].filter(([name]) => tools.has(name)).map(([, type]) => type)
+        if (members.length) text = 'interface ToolArgsMap {\n' + members.join('\n') + '\n}'
+      }
+      content[index] = { type: 'text', text }
+    }
+    return { ...msg, content }
+  })
+}
+
+function coordinatorGuidance(names: ReadonlySet<string>): string {
+  return [
+    '[Octopus coordinator · AGY main role]',
+    'You are the user-facing coordinator. Answer from available evidence, scope tasks, delegate execution and verify results. Follow host rules and the user’s language.',
+    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. For a single project file use read_file with its absolute path. Never use commands, edits, other servers or native subagents.',
+    names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
+    'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
+    'Wait for background notifications. Use local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
+    names.has('local_agent_worktree') && 'Use local_agent_worktree to inspect pending changes and snapshots. Check the diff and tests before reporting integration. A worker finishing does not merge its work. Respect authorization for integration and destructive actions.',
+    names.has('local_agent_cancel') && 'Use local_agent_cancel only to stop a specific run and turn.',
+    names.has('local_agent_status') && 'Use local_agent_status for routing or availability questions. Avoid polling.',
+    'Keep routine decisions within granted authority. Batch essential questions. If permission is denied or a required tool is unavailable, report the blocker once and stop that action. Never retry through another route or ask for repeated approval.',
+  ].filter(Boolean).join('\n')
+}
 
 const SECTION_REPLACEMENT_HEADER_RE = /^The following replaces the earlier instructions from ([^\n.]+)\./
 
@@ -125,9 +179,11 @@ export function prepareSystemPrompt(
   opts?: PrepareSystemPromptOptions,
 ): PreparedSystemPrompt | null {
   const merged = extractSystemPrompt(system, messages)
-  if (!merged) return null
+  if (!merged && !opts?.coordinatorTools) return null
   const extraLines: string[] = []
-  if (opts?.replacementGuidance !== undefined) {
+  if (opts?.coordinatorTools) {
+    extraLines.push(coordinatorGuidance(opts.coordinatorTools))
+  } else if (opts?.replacementGuidance !== undefined) {
     for (const line of opts.replacementGuidance) {
       const trimmed = line.trim()
       if (trimmed) extraLines.push(trimmed)
@@ -138,10 +194,9 @@ export function prepareSystemPrompt(
   if (opts?.lazyToolCatalog?.trim()) {
     extraLines.push(opts.lazyToolCatalog.trim())
   }
-  const guidance = extraLines.length > 0
-    ? `${SYSTEM_BRIDGE_GUIDANCE}\n${extraLines.join('\n')}`
-    : SYSTEM_BRIDGE_GUIDANCE
-  const append = `${merged}\n\n${guidance}`
+  if (!opts?.coordinatorTools) extraLines.unshift(SYSTEM_BRIDGE_GUIDANCE)
+  const guidance = extraLines.join('\n')
+  const append = merged ? `${merged}\n\n${guidance}` : guidance
   const hash = createHash('sha256').update(append).digest('hex')
   return { append, hash }
 }

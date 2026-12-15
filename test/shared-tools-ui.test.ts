@@ -722,13 +722,15 @@ test('AGY standalone modal guards unsaved draft on shared-tools jump (ZH/EN), pr
     const cleanHtml = configMod.render(React.createElement(ConfigPanel, props));
     // Scope pill + accurate "supported local agents" wording (does NOT unconditionally list OpenCode).
     if (locale === 'zh') {
-      assert.match(cleanHtml, /仅用于 AGY 主对话，不影响派单/);
+      assert.match(cleanHtml, /AGY 担任总控时必须开启/);
+      assert.match(cleanHtml, /下方策略仅适用于标准模式/);
       assert.match(cleanHtml, /派单给支持的本机 Agent 时的共享工具/);
       assert.doesNotMatch(cleanHtml, /Codex \/ AGY \/ OpenCode/);
       assert.match(cleanHtml, /反向 MCP 工具策略/);
       assert.match(cleanHtml, /已覆写 1 项/);
     } else {
-      assert.match(cleanHtml, /AGY main chat only — does not affect delegations/);
+      assert.match(cleanHtml, /Required for AGY as coordinator/);
+      assert.match(cleanHtml, /applies only to standard mode/);
       assert.match(cleanHtml, /Shared tools for supported local-agent delegations/);
       assert.doesNotMatch(cleanHtml, /Codex \/ AGY \/ OpenCode/);
     }

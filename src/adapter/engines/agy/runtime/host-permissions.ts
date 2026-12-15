@@ -35,6 +35,7 @@ export function hostPermissions(
   host: PermissionHost,
   questions?: () => QuestionService | undefined,
   autoReview?: HostNativeAutoReviewer,
+  isCoordinator?: (agent: SessionAgent) => boolean,
 ) {
   function agent(key: string): SessionAgent {
     const owner = host.agents.get(key)
@@ -42,14 +43,19 @@ export function hostPermissions(
     return owner
   }
   function readPolicy(key: string): SessionPolicy {
-    const { session } = agent(key)
+    const owner = agent(key)
+    const { session } = owner
     const target = host.workingDirectory.host(session)
     if (target) throw new Error(`Antigravity ACP 仅支持本机执行。请将会话从远程主机 "${target.id}" 切回本机后重试。`)
     const file = host.sandboxPolicy.resolve({ session })
     const approval = host.approval.overrideOf(session) ?? host.approval.config.policy
     const preset = host.permissionPresets.current(session)
     if (!preset || file.sessionId !== key || !['read-only', 'workspace-write', 'danger-full-access'].includes(file.mode) || (approval !== 'ask' && approval !== 'never')) throw new Error('Incomplete DSH session policy; refusing ACP execution')
-    return { ...file, approval, preset }
+    // The host's sandbox and merge policy stays intact. Only the main ACP launch narrows it.
+    const policy: SessionPolicy = { ...file, approval, preset }
+    delete policy.coordinator
+    if (isCoordinator?.(owner) === true) policy.coordinator = true
+    return policy
   }
   return { agent, readPolicy,
     async prepareArgv(argv: string[], file: FilePolicy, signal?: AbortSignal) {

@@ -122,7 +122,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
             <h4 id={`${baseId}-title`}>{entry.name || entry.id}</h4>
             <code className="dtr-route-id">{entry.id}</code>
             {!entry.enabled && <span className="dtr-pill dtr-pill-muted">{t('disabledBadge')}</span>}
-            {entry.enabled && entry.proactive && <span className="dtr-pill dtr-pill-accent">{t('proactive')}</span>}
           </div>
           {entry.purpose && <p className="dtr-route-purpose">{entry.purpose}</p>}
         </div>
@@ -207,18 +206,6 @@ export const CustomCategoryEditor = React.memo(function CustomCategoryEditor({
             />
           </label>
 
-          <div className="dtr-toggle-row dtr-custom-proactive">
-            <div>
-              <strong id={`${baseId}-proactive`}>{t('customProactive')}</strong>
-              <p id={`${baseId}-proactive-hint`} className="dtr-muted">{t('customProactiveHint')}</p>
-            </div>
-            <button
-              type="button" role="switch" aria-checked={entry.proactive}
-              aria-labelledby={`${baseId}-proactive`} aria-describedby={`${baseId}-proactive-hint`}
-              className="dtr-switch" disabled={disabled}
-              onClick={() => onUpdate(entry.id, { proactive: !entry.proactive })}
-            />
-          </div>
         </div>}
       </div>;
     })}

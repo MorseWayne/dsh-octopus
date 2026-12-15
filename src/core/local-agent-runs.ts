@@ -279,6 +279,9 @@ export type CheckoutSync = {
 export type MergeProgress = {
   files?: Pick<CheckoutSyncFile, 'path' | 'result'>[];
   checks?: FinalCheck[];
+  /** Checks describe one inspected candidate, never a later repair or target. */
+  checkedSnapshot?: string;
+  checkedTurn?: number;
   modelText?: string;
   at: number;
   round?: number;
@@ -554,6 +557,9 @@ export function isEmptyCleanedWorktree(worktree: LocalAgentWorktreeInfo): boolea
 }
 
 export function isWorktreeClosedForResume(worktree: LocalAgentWorktreeInfo): boolean {
+  const journal = worktree.agentMerge;
+  if (journal && journal.stage !== 'complete' &&
+      (journal.checkoutSync || journal.revertSync || journal.plannedCommit || journal.plannedRevert)) return true;
   return worktree.status !== 'active' && !isEmptyCleanedWorktree(worktree);
 }
 

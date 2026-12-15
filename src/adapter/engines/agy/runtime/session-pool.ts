@@ -76,6 +76,7 @@ import {
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { buildDelegatedBwrapMaskArgs, maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, trustedBwrap, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
+import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
 import { computeSystemPromptBlockHashes } from '../provider/prompt-builder.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
@@ -241,6 +242,7 @@ export interface SessionPoolDeps {
  */
 export class AcpSessionPool extends EventEmitter {
   private readonly clients = new Map<string, AcpClient>()
+  private readonly coordinators = new WeakSet<AcpClient>()
   private readonly policies = new Map<string, string>()
   private readonly auxiliaryTargets = new Map<string, Set<AbortController>>()
   private readonly opening = new Map<string, AbortController>()
@@ -941,6 +943,9 @@ export class AcpSessionPool extends EventEmitter {
   hasReadHistoryBinding(key: string, model: string): boolean {
     const session = this.sessions.get(key)
     if (!session?.hasMcpServers || session.routingModel !== model || this.opening.has(key)) return false
+    try {
+      if (this.policies.get(key) !== policyKey(this.policy(key))) return false
+    } catch { return false }
     const route = session.modelRoutes.get(model)
     return session.currentModel === (route?.value ?? model) &&
       !(route?.effort && route.effort !== session.currentEffort)
@@ -1063,6 +1068,7 @@ export class AcpSessionPool extends EventEmitter {
     const key = session.dshSessionKey
     const launchPolicy = this.policy(key)
     this.assertAccountEnabled(session.accountId)
+    if (launchPolicy.coordinator && session.currentMode !== 'default') throw new Error('AGY coordinator requires confirmed default mode')
     if (this.sessions.get(key) !== session || this.active.has(key) || this.opening.has(key) || this.policies.get(key) !== policyKey(launchPolicy)) {
       throw new Error('ACP session policy changed or session is busy; retry the turn')
     }
@@ -1104,26 +1110,28 @@ export class AcpSessionPool extends EventEmitter {
 
   private async newClient(
     account: string | { pendingEnterpriseBin: string }, // a pending login has no scheduler identity
-    policy: FilePolicy,
+    policy: FilePolicy & { coordinator?: boolean },
     env: NodeJS.ProcessEnv | undefined,
     signal: AbortSignal,
     onPermission?: (r: RequestPermissionParams) => Promise<RequestPermissionResult>,
     onExit?: (code: number | null, signal: NodeJS.Signals | null, client: AcpClient) => void,
     source?: CatalogProbeSource,
     delegation?: { validate(): void; bin: string; additionalReadRoots?: readonly string[] | undefined },
-  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void> }> {
+  ): Promise<{ client: AcpClient; initResult: InitializeResult; closed: Promise<void>; isolated?: { cwd: string; env: NodeJS.ProcessEnv } }> {
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const bin = delegation?.bin ?? (typeof account === 'string' ? this.deps.resolveBin() : account.pendingEnterpriseBin)
     if (!bin) throw new Error('agy binary not found — install Antigravity CLI first')
+    const coordinator = !delegation && policy.coordinator === true ? coordinatorCommand(bin) : undefined
+    if (coordinator) policy = { sessionId: policy.sessionId, workspaceRoot: policy.workspaceRoot, mode: 'read-only' }
     // The host owns the writable roots. Never implicitly grant the credential or executable directory.
     // Global CLI flags precede the acp subcommand. Strict asks even for native reads and preserves deny rules.
     const command = delegation ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
-      'acp', '--include-default-customizations=false'] : [bin, 'acp']
+      'acp', '--include-default-customizations=false'] : coordinator?.command ?? [bin, 'acp']
     const home = typeof account === 'string' && delegation && policy.mode === 'workspace-write'
       ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
     const filePolicy = home && env?.HOME === resolve(home)
       ? { ...policy, additionalWritableRoots: delegatedStateRoots(env.HOME, policy.workspaceRoot) } : policy
-    let argv = await this.deps.prepareArgv(command, filePolicy, signal)
+    let argv = await this.deps.prepareArgv(coordinator ? [...command] : command, filePolicy, signal)
     // DSH's Linux Landlock fallback grants the host /tmp. Delegated writes require bwrap's private tmpfs,
     // and all delegated Linux bwrap launches receive mount-namespace masks for host credentials, sibling
     // AGY accounts, workspace sensitive files (e.g. `.env*`), and read-only `.git` protection on writes.
@@ -1185,8 +1193,11 @@ export class AcpSessionPool extends EventEmitter {
     signal.throwIfAborted()
     if (!argv[0] || this.disposed) throw new Error('ACP launch unavailable')
     if (typeof account === 'string') this.assertAccountEnabled(account)
+    const profile = typeof account === 'string' ? this.accountProvider.getProfile?.(account) : undefined
+    const isolated = coordinator ? prepareCoordinator(coordinator, argv, policy.workspaceRoot, profile, env) : undefined
+    if (isolated) argv = isolated.argv
     let [exe, ...args] = argv
-    if (process.platform === 'linux' && this.traceSession === policy.sessionId) {
+    if (!coordinator && process.platform === 'linux' && this.traceSession === policy.sessionId) {
       this.traceSession = undefined
       const trace = join(mkdtempSync(join(tmpdir(), 'dsh-acp-signal-')), 'signals.log')
       // Keep the sandbox runner as the direct child. Trace one launch, including its descendants.
@@ -1196,18 +1207,18 @@ export class AcpSessionPool extends EventEmitter {
       this.deps.log?.(`ACP signal trace for "${policy.sessionId}": ${trace}`)
     }
     const method = typeof account !== 'string' ? 'oauth-business' : this.accountProvider.getProfile
-      ? this.accountProvider.getProfile(account)?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
+      ? profile?.authMethod : this.accountProvider.getHealthSnapshots?.().find(a => a.id === account)?.authMethod
     const business = method === 'oauth-business'
-    const temp = createPrivateProcessTemp(env, { argv })
+    const temp = isolated ?? createPrivateProcessTemp(env, { argv })
     const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
     if (unmasked) {
       this.unmaskedClients++
       void closed.promise.then(() => { this.unmaskedClients-- })
     }
-    const client = new AcpClient({ bin: exe, args, env: childEnv, cwd: policy.workspaceRoot, privateAuthDiagnostics:business || !!delegation,
+    const client = new AcpClient({ bin: exe!, args, env: childEnv, cwd: isolated?.cwd ?? policy.workspaceRoot, privateAuthDiagnostics: business || !!delegation || !!coordinator,
       onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
-      defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation ? undefined : this.deps.log })
+      defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation || coordinator ? undefined : this.deps.log })
     const stop = () => client.dispose(signal.reason)
     signal.addEventListener('abort', stop, { once: true })
     try {
@@ -1216,11 +1227,12 @@ export class AcpSessionPool extends EventEmitter {
       const initResult = await client.initialize()
       if (business) await client.authenticate('oauth-business')
       signal.throwIfAborted()
-      return { client, initResult, closed: closed.promise }
+      return { client, initResult, closed: closed.promise, ...(isolated && { isolated }) }
     } catch (err) {
       client.dispose()
-      if (delegation) await closed.promise
+      if (delegation || coordinator) await closed.promise
       signal.throwIfAborted()
+      if (coordinator) throw new Error('AGY coordinator unavailable: isolated ACP startup failed', { cause: err })
       if (business) throw new Error('企业 ACP 身份核验未通过，请检查 CLI 版本、登录状态和网络')
       throw err
     } finally { signal.removeEventListener('abort', stop) }
@@ -1286,6 +1298,7 @@ export class AcpSessionPool extends EventEmitter {
       const existingEnv = this.accountEnvFor(existing)
       await this.assertEgressAllowed(existing.accountId, existingEnv, this.lifetime.signal)
       if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
+      if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
       if (!options?.checkReplacementModel) existing.routingModel = model || existing.currentModel
       existing.lastActiveAt = Date.now()
       this.deps.sessionIndex?.updateMeta(key, { touch: true })
@@ -1314,6 +1327,7 @@ export class AcpSessionPool extends EventEmitter {
       // Keep a scheduler-confirmed live session unless its selector itself needs a fresh handshake.
       if (preserve && lease.accountId === existing.accountId && !refreshLive) {
         if (!this.owns(existing)) throw new Error('Account session was evicted; retry')
+        if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
         return { client: current, session: existing, created: false }
       }
 
@@ -1373,6 +1387,18 @@ export class AcpSessionPool extends EventEmitter {
       const leaseEnv = lease.env
       const launched = await this.newClient(lease.accountId, policy, leaseEnv, opening.signal, makePermissionBridge(), makeExitHandler())
       client = launched.client
+      const acpCwd = launched.isolated?.cwd ?? cwd
+      if (policy.coordinator) {
+        const peer = client
+        this.coordinators.add(peer)
+        // Subscribe before session/new. Updates can arrive in the same packet as the RPC reply.
+        peer.onAnyUpdate(({ update }) => {
+          if (!coordinatorModeDrift(update)) return
+          const error = new Error('AGY coordinator lost confirmed default mode')
+          if (this.clients.get(key) === peer) this.invalidate(key, error)
+          else opening.abort(error)
+        })
+      }
       const supportsSystemPromptAppend = Boolean(launched.initResult.agentCapabilities?._meta?.antigravity?.systemPrompt?.append)
       opening.signal.throwIfAborted()
       let sessionResult: SessionNewResult | undefined
@@ -1380,8 +1406,10 @@ export class AcpSessionPool extends EventEmitter {
       if (preserve) {
         // No prompt, permission or MCP authority until the replacement has proven its model.
         // With no bridge this is the real session. A bridge must be reissued, not shared.
-        sessionResult = await client.sessionNew({ cwd, mcpServers: [] })
+        sessionResult = await client.sessionNew({ cwd: acpCwd, mcpServers: [] })
         try {
+          if (policy.coordinator && !confirmsDefault(sessionResult.configOptions, sessionResult.modes))
+            throw new Error('AGY coordinator requires confirmed default mode')
           selected = await this.selectAdvertisedModel(client, sessionResult, lease.accountId, model, undefined, effort)
           opening.signal.throwIfAborted()
           if (policyKey(this.policy(key)) !== fingerprint) throw new SessionPolicyChangedError()
@@ -1396,6 +1424,8 @@ export class AcpSessionPool extends EventEmitter {
         listMcpTools: () => this.opening.get(key) === opening && !opening.signal.aborted
           ? options?.listMcpTools?.() ?? [] : [],
       }) ?? []
+      if (policy.coordinator && mcpServers.length && (mcpServers.length !== 1 || mcpServers[0]?.name !== 'dsh-tools'))
+        throw new Error('AGY coordinator requires the bound dsh-tools bridge')
       opening.signal.throwIfAborted()
       if (sessionResult && mcpServers.length) {
         await this.finishHelperSession(client, launched.initResult, sessionResult.sessionId)
@@ -1432,7 +1462,8 @@ export class AcpSessionPool extends EventEmitter {
         bufferedLoadUpdates.set(u.sessionUpdate, u)
       }
 
-      if (!preserve && persistedMatches && persisted) {
+      // A restored conversation can override --agent. Coordinator definitions and homes are per process.
+      if (!policy.coordinator && !preserve && persistedMatches && persisted) {
         // Never inject DSH's host system prompt via `_meta.antigravity.systemPrompt.append`:
         // Google Cloud Code upstream returns HTTP 429 RESOURCE_EXHAUSTED (triggering ~2.5m silent
         // agy retries) when native `systemInstruction` contains third-party harness identity.
@@ -1488,12 +1519,14 @@ export class AcpSessionPool extends EventEmitter {
 
       if (!sessionResult) {
         sessionResult = await client.sessionNew({
-          cwd,
+          cwd: acpCwd,
           mcpServers,
         })
       }
 
       opening.signal.throwIfAborted()
+      if (policy.coordinator && !confirmsDefault(sessionResult.configOptions, sessionResult.modes))
+        throw new Error('AGY coordinator requires confirmed default mode')
       if (!selected && !resumedFromDisk && options?.checkReplacementModel && model && (preserve || persisted || effort)) {
         // A cold native binding (or the second, bridged handshake) is not replaced on rejection.
         try {
@@ -1561,10 +1594,11 @@ export class AcpSessionPool extends EventEmitter {
       }
       this.clients.set(key, client)
       this.sessions.set(key, session)
-      this.sessionEnvs.set(key, lease.env)
+      this.sessionEnvs.set(key, launched.isolated?.env ?? lease.env)
       this.policies.set(key, fingerprint)
       this.bindPersistentSessionUpdates(key, client, session)
-      this.deps.sessionIndex?.upsert({
+      if (policy.coordinator) this.deps.sessionIndex?.delete(key)
+      else this.deps.sessionIndex?.upsert({
         dshSessionKey: key,
         acpSessionId: session.acpSessionId,
         accountId: session.accountId,
@@ -1591,6 +1625,19 @@ export class AcpSessionPool extends EventEmitter {
     } finally { unlinkGeneration?.(); opening.signal.removeEventListener('abort', stopOpening); this.opening.delete(key); lease?.release() }
   }
 
+  private async setSelection(client: AcpClient, params: Parameters<AcpClient['sessionSetConfigOption']>[0], session?: ManagedAcpSession) {
+    if (!this.coordinators.has(client)) return client.sessionSetConfigOption(params)
+    try {
+      const result = await client.sessionSetConfigOption(params)
+      if (!confirmsDefault(result?.configOptions)) throw new Error('AGY coordinator lost confirmed default mode during option selection')
+      return result
+    } catch (error) {
+      // A timed-out config change could still have taken effect in the peer.
+      if (session && this.owns(session)) this.invalidate(session.dshSessionKey, error instanceof Error ? error : undefined)
+      throw error
+    }
+  }
+
   /** Select the requested identity on the actual peer; a stale echo is not evidence of missing entitlement. */
   private async selectAdvertisedModel(client: AcpClient, setup: SessionNewResult, accountId: string, model: string,
     configOptions = setup.configOptions ?? [], effort?: string, requireEcho = false) {
@@ -1603,7 +1650,7 @@ export class AcpSessionPool extends EventEmitter {
         this.recordUnsupportedModel(accountId, model)
         throw new UnsupportedModelError(accountId, model)
       }
-      const result = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
+      const result = await this.setSelection(client, { sessionId: setup.sessionId, configId: selector?.id ?? 'model', value: target })
       if (requireEcho && findCurrentOption(result.configOptions ?? [], 'model') !== target) throw new Error('Unconfirmed delegated model')
       currentModel = findCurrentOption(result.configOptions ?? [], 'model') ?? target
       if (currentModel !== target) {
@@ -1625,7 +1672,7 @@ export class AcpSessionPool extends EventEmitter {
         if (!thought || !values(thought).some(v => v.value === targetEffort)) {
           throw new UnsupportedModelError(accountId, model, `ACP account ${accountId} did not select reasoning effort ${targetEffort} for ${model}`)
         }
-        const res = await client.sessionSetConfigOption({ sessionId: setup.sessionId, configId: thought.id, value: targetEffort })
+        const res = await this.setSelection(client, { sessionId: setup.sessionId, configId: thought.id, value: targetEffort })
         if (requireEcho && findCurrentOption(res.configOptions ?? [], 'model') !== currentModel) throw new Error('Unconfirmed delegated model after effort selection')
         if (res.configOptions) {
           if (findCurrentOption(res.configOptions, 'thought_level') !== targetEffort ||
@@ -2197,6 +2244,8 @@ export class AcpSessionPool extends EventEmitter {
     session: ManagedAcpSession,
     desired: { model?: string | undefined; effort?: string | undefined; configuredEffort?: string; mode?: string; verifySelection?: boolean },
   ): Promise<void> {
+    if (this.coordinators.has(client) && (session.currentMode !== 'default' || (desired.mode !== undefined && desired.mode !== 'default')))
+      throw new Error('AGY coordinator requires confirmed default mode')
     const route = desired.model ? session.modelRoutes.get(desired.model) : undefined
     const model = route?.value ?? desired.model
     if (desired.verifySelection && model && model !== session.currentModel && !route &&
@@ -2211,10 +2260,10 @@ export class AcpSessionPool extends EventEmitter {
     if (model && model !== session.currentModel) {
       let catalogOptions: AcpConfigOption[] | undefined
       const modelOption = selectOption(session.configOptions, 'model')
-      const res = await client.sessionSetConfigOption({
+      const res = await this.setSelection(client, {
         sessionId: session.acpSessionId,
         configId: modelOption?.id ?? 'model', value: model,
-      })
+      }, session)
       if (res.configOptions) session.configOptions = res.configOptions
       session.currentModel = res.configOptions ? findCurrentOption(res.configOptions, 'model') ?? model : model
       session.currentEffort = findCurrentOption(res.configOptions ?? [], 'thought_level') ?? ''
@@ -2241,7 +2290,7 @@ export class AcpSessionPool extends EventEmitter {
     if (effort && effort !== session.currentEffort) {
       const option = selectOption(session.configOptions, 'thought_level')
       if (option && values(option).some(o => o.value === effort)) {
-        const res = await client.sessionSetConfigOption({ sessionId: session.acpSessionId, configId: option.id, value: effort })
+        const res = await this.setSelection(client, { sessionId: session.acpSessionId, configId: option.id, value: effort }, session)
         if (res.configOptions) session.configOptions = res.configOptions
         session.currentEffort = res.configOptions ? findCurrentOption(res.configOptions, 'thought_level') ?? '' : effort
         const retained = findCurrentOption(res.configOptions ?? [], 'model')

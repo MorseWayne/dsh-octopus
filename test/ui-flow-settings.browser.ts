@@ -272,17 +272,15 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => main.querySelector('.oct-sim-notice[data-dirty=true]'), 'saved-only simulator');
   check(get('.oct-sim-notice', main).textContent?.includes(t('simulatorSavedOnlyNotice')), 'Simulator scope missing');
   button(t('octopusBasics'), main).click();
-  await until(() => main.querySelector('.dtr-mode-grid'), 'work style tab');
-  const radio = get('.dtr-mode-grid [aria-checked=true]', main);
-  radio.focus();
-  press(radio, 'End');
-  await until(() => main.querySelector('.dtr-mode-grid [aria-checked=true]') !== radio, 'keyboard changes delegation');
+  await until(() => main.textContent?.includes(t('coordinatorModeNote')), 'work style explanation');
+  check(main.textContent?.includes(t('standardModeNote')), 'Standard mode explanation missing');
+  check(!main.querySelector('.dtr-mode-grid'), 'Legacy delegation choices should not be shown');
   button(t('octopusAgents'), main).click();
   await until(() => main.querySelector('[data-agent-tab=shared]'), 'shared tools tab');
   get('[data-agent-tab=shared]', main).click();
   await until(() => main.querySelector('.dtr-host-header [role=switch]'), 'shared tools tab panel');
   get('.dtr-host-header [role=switch]', main).click();
-  const sections = [t('octopusBasics'), t('octopusAgents'), t('octopusRouting')].join(', ');
+  const sections = [t('octopusAgents'), t('octopusRouting')].join(', ');
   await until(() => renderedText(get('.dtr-status', details)) === t('dirtySectionsPrefix', { sections }), 'all dirty sections');
   fixture.emit('connection/reset');
   await until(() => button(t('save'), details).disabled, 'reconnect suspends save');
@@ -298,7 +296,7 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   equal(fixture.saved().effortProfile, fixture.initial.effortProfile, 'Unrelated save preserves effort');
   equal(fixture.saved().scenarioRoutes?.engineering?.primary, { channel: 'local', agent: 'codex', model: 'gpt-6.2-sol' }, 'Confirmed local replacement');
   equal(fixture.saved().localAgents?.hostCapabilities?.enabled, false, 'Saved shared tools edit');
-  equal(fixture.saved().behavior.delegationMode, 'orchestrator', 'Saved work style');
+  equal(fixture.saved().behavior.delegationMode, fixture.initial.behavior.delegationMode, 'Unrelated save preserves legacy work style');
   equal(writes[0]!.revision, 7, 'Shared draft should save against the verified revision');
   unmount('workbench');
 }
@@ -323,6 +321,7 @@ async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
     const trigger = get('[data-agy-section=config] > button', page);
     if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
     await until(() => page.querySelector('[data-agy-section=main-chat-mcp-bridge]'), 'bridge settings');
+    check(get('[data-agy-section=main-chat-mcp-bridge]', page).textContent?.includes('AGY 担任总控时必须开启'), 'Coordinator bridge policy explanation missing');
     bridge(page).click();
     await until(() => page.querySelector('[data-agy-section=config] .agy-acp-collapse-meta')?.textContent?.includes('未保存'), 'dirty AGY');
   }
@@ -489,8 +488,14 @@ export async function run(scenario: string) {
         agy.writes.push(JSON.parse(String(init.body)));
         return agy.save.promise;
       }
-      if (layout && init?.method === 'GET' && String(url).endsWith('/octopus/runs/stream')) return new Response(null, { status: 503 });
-      if (layout && init?.method === 'GET' && String(url).endsWith('/octopus/runs')) return Response.json({ runs: [] });
+      const origin = (window as unknown as { dtrOrigin: string }).dtrOrigin;
+      const requestUrl = new URL(String(url), origin);
+      if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs/stream') return new Response(null, { status: 503 });
+      if (requestUrl.origin === origin && init?.method === 'GET' && requestUrl.pathname === '/api/octopus/runs') return Response.json({ runs: [] });
+      if (requestUrl.origin === origin && init?.method === 'POST' && requestUrl.pathname === '/api/octopus/sessions') {
+        equal(JSON.parse(String(init.body)), { action: 'list' }, 'Only session listing is allowed in this fixture');
+        return Response.json({ sessions: [] });
+      }
       if (String(url).includes('octopus/status')) {
         probes++;
         if (scenario === 'guard') {
@@ -509,7 +514,7 @@ export async function run(scenario: string) {
         }],fresh:true});
       }
       if (String(url).includes('octopus/host-tools')) return Response.json({tools:[]});
-      return deny('fetch')();
+      return deny(`fetch ${init?.method ?? 'GET'} ${String(url)}`)();
     },
     XMLHttpRequest:deny('XHR'), WebSocket:deny('WebSocket'), EventSource:undefined,
   });
@@ -609,14 +614,20 @@ export async function run(scenario: string) {
         await until(() => fixture.writes.length === 1 && page.querySelector('[data-status=saved]'), 'scenario rules saved once');
         check(button(t('save'), page).disabled, 'Clean draft must disable save');
         const saved=fixture.saved();
-        equal(Object.keys(saved.scenarioRoutes ?? {}).length,8,'seven local groups and the paused legacy category');
-        check(saved.scenarioRoutes?.engineering?.primary?.channel === 'local','local model selected');
+        equal(Object.keys(saved.scenarioRoutes ?? {}).sort(),
+          ['architecture', 'code-review', 'debugging-qa', 'engineering', 'frontend-visual', 'quick', 'writing-creative'],
+          'Six recommended groups and the paused legacy category are saved');
+        check(!saved.scenarioRoutes?.['scout-quick'], 'A paused member blocks recommendations for its group');
+        for (const id of ['architecture', 'code-review', 'debugging-qa', 'engineering', 'frontend-visual', 'writing-creative']) {
+          check(saved.scenarioRoutes?.[id]?.primary?.channel === 'local', `${id} has a local model`);
+        }
         check(saved.scenarioRoutes?.quick?.needsLocalTarget === true, 'Legacy target remains paused');
         check(!saved.smart, 'Legacy smart setting retired');
         check(!saved.reviewed && !saved.candidatePool && !saved.preference,'retired settings migrated');
         if (!capture) {
           const routingAdvanced = get<HTMLDetailsElement>('.dtr-editor > details.dtr-section', page);
           routingAdvanced.open = true;
+          check(routingAdvanced.textContent?.includes(t('guidanceHint')), 'Optional guidance scope missing');
           get<HTMLInputElement>('input[type=checkbox]', routingAdvanced).click();
           await until(() => !button(t('save'), page).disabled, 'guidance change can be saved');
           button(t('save'), page).click();
@@ -624,7 +635,7 @@ export async function run(scenario: string) {
           check(button(t('save'), page).disabled, 'Save must disable after unrelated changes');
         }
         if (capture === 'picker') get<HTMLButtonElement>('.dtr-scenario-row button',page).click();
-        steps.push('Seven editable routes, category overrides, staged fill, paused legacy rules and local dispatch verified.');
+        steps.push('Seven editable routes, category overrides, staged fill and the paused legacy group verified.');
       }
     } finally { if (!capture) fixture.dispose(); }
     equal(errors, [], 'Unexpected browser console/transport errors');

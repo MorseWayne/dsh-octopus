@@ -106,7 +106,7 @@ Several great open-source tools exist for multi-agent coding. Each optimizes for
 Open **Dispatch Center** for 5 focused views covering the full workflow:
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE thinking/tool calls/command outputs, **Steer** live turns or **Enqueue** follow-ups, hand off across agents, review pure Git worktree diffs with line-level feedback to resume losslessly, and merge, Smart Merge, or discard safely.
 - **Worktrees**: Inspect isolated checkouts, outstanding net changes, and cleanup eligibility.
-- **Work style**: Configure delegation mode, global write policy, agent write permissions, reasoning effort, and worktree automation.
+- **Work style**: Compare session roles and configure write policy, agent permissions, reasoning effort, and worktree automation.
 - **Agents &amp; accounts**: Enable Codex, AGY, and OpenCode; refresh detection; inspect models and connection health; manage accounts; edit advanced settings; and select shared DSH tools (AGY's main-chat tools are configured separately).
 - **Scenario routing**: Choose which agents participate in automatic routing, assign primary and fallback models per category, inspect FrontierCode / Terminal-Bench benchmarks, and preview routes locally with saved settings.
 
@@ -121,7 +121,7 @@ Check status or simulate routes without leaving your conversation:
 ```
 
 ### 3. Seamless Main-Session Delegation Tools
-Your lead assistant calls these automatically based on your delegation mode:
+Standard sessions delegate on request. Octopus Coordinator delegates proactively. Both use these tools:
 - **`local_agent_delegate`**: Selects a local agent, model, effort, and account. Scouting and review default to read-only; development tasks follow the global write policy. On `resume_run_id`, request any extra `read_paths` again; handoffs stay read-only unless you explicitly transfer an eligible worktree.
 - **OpenCode integration**: Signed-in models only, supporting [explicit dispatch, scenario routing, and automatic routing](#using-opencode). Read-only tasks can request `sharedContext: true` for scoped project/skills/Mnemon context and allowlisted MCP tools, or `skillName` for one standalone text skill; use `image_paths` in the original chat (with approval) or inline images in the Workbench for multimodal signed-in models.
 - **`local_agent_worktree`**: Inspect, review, and Smart Merge isolated worktree changes from the owning chat.
@@ -193,7 +193,7 @@ Codex, AGY, and OpenCode all follow the single global file write policy in **Wor
 
 ### Step 3: Start collaborating
 
-- **Delegate naturally in chat**: Ask your lead assistant to investigate, build, refactor, or review—it automatically routes to the best-fit local agent and brings results back.
+- **Delegate in chat**: Ask explicitly, for example “Delegate this investigation to a local agent.” For proactive delegation, select the Octopus Coordinator preset before sending a new session’s first message.
 - **Dispatch directly in Workbench**: Launch parallel tasks, steer live runs, review pure diffs, and land verified changes via **Smart merge**. Preview local routing anytime in **Scenario routing**.
 
 <details>
@@ -219,10 +219,14 @@ DSH Octopus ships with **13 built-in task categories** spanning product engineer
   <img src="docs/images/categories-overview.en.svg" alt="Overview of 13 built-in task categories and custom templates" width="100%" />
 </p>
 
-Switch freely between **3 delegation modes** depending on how proactive you want your lead assistant to be:
-- **Passive**: Waits for explicit delegation requests;
-- **Specialist-first**: Proactively delegates specialist work to the strongest local agent;
-- **Lead coordinator**: Splits independent tasks, delegates in parallel, and verifies delivered results.
+**Choose a preset before the first message in a new session.** Start another session to change roles. Legacy V3 delegation preferences round-trip but no longer select a role.
+
+- **Standard** keeps your development tools and delegates only on request by default. Automatic routing selects an executor once you delegate.
+- **Octopus Coordinator** plans, spot-checks, delegates and reviews. Agents do bulk research read-only and edits in isolated worktrees. Plan mode blocks write tasks and integration. An AGY lead requires reverse MCP and strict role checks. Use `/octo doctor` for diagnostics.
+
+Use `request_review`, then `inspect`, `diff` and `file_diff` to review pinned changes. **When automatic integration is off, review does not grant permission to publish.** Start Smart Merge in the workbench to authorize it. Use `integrate` to check and publish to local `main`. Long checks run in the background. After an interruption use `status` on the original tasks instead of resubmitting. No applicable checks does not mean tests passed. The coordinator cannot push to a remote.
+
+An AGY coordinator also requires the embedded engine, Linux `bwrap` and a separate managed account with file-backed credentials. It does not fall back to ordinary AGY if isolation is unavailable. This requirement does not apply to standard sessions or delegated workers.
 
 ### Benchmark board and open routing
 

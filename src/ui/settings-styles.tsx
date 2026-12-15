@@ -301,7 +301,6 @@ const CSS = `
 .dtr-sr-only { position: absolute; inline-size: 1px; block-size: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Delegation mode cards */
-.dtr-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .dtr-editor .dtr-mode {
   contain: layout style;
   display: grid;
@@ -315,7 +314,6 @@ const CSS = `
   text-align: start;
   background: var(--dtr-surface);
 }
-.dtr-mode-icon { display: grid; place-items: center; inline-size: 28px; block-size: 28px; border-radius: 8px; background: var(--dtr-subtle); color: var(--dtr-muted); }
 .dtr-mode-check { align-self: center; color: var(--dtr-brand); }
 .dtr-mode-title { grid-column: 1 / -1; font-weight: 620; font-size: 13.5px; color: var(--dtr-ink); }
 .dtr-editor .dtr-mode:not(:has(.dtr-mode-icon)) .dtr-mode-title { grid-column: 1 / 2; }
@@ -325,7 +323,6 @@ const CSS = `
   border-color: color-mix(in srgb, var(--dtr-brand) 55%, var(--dtr-border));
   background-color: var(--dtr-tint);
 }
-.dtr-mode[aria-checked=true] .dtr-mode-icon { color: var(--dtr-brand); }
 .dtr-summary-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-radius: 9px; background: var(--dtr-subtle); font-size: 12.5px; color: var(--dtr-muted); }
 .dtr-scope { display: flex; gap: 8px; align-items: start; padding-inline: 2px; }
 .dtr-scope svg { margin-block-start: 2px; }
@@ -400,7 +397,6 @@ const CSS = `
 .dtr-template-card { display: grid; gap: 10px; align-content: space-between; padding: 12px; background: var(--dtr-base); }
 .dtr-custom-form { grid-column: 1 / -1; display: grid; gap: 10px; padding-block-start: 10px; border-block-start: 1px solid var(--dtr-border-soft); }
 .dtr-custom-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.dtr-custom-proactive { padding: 8px 10px; border-radius: 8px; background: var(--dtr-subtle); }
 .dtr-custom-confirm { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--dtr-warn) 45%, var(--dtr-border)); background: color-mix(in srgb, var(--dtr-warn) 8%, var(--dtr-surface)); font-size: 13px; }
 
 /* ModelPicker dropdown */
@@ -1043,9 +1039,8 @@ const CSS = `
   .dtr-host-agent-detail { text-align: start; }
 }
 @container dtr-editor (max-width: 38rem) {
-  .dtr-mode-grid, .dtr-route, .dtr-template-grid, .dtr-custom-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .dtr-route, .dtr-template-grid, .dtr-custom-form-grid { grid-template-columns: minmax(0, 1fr); }
   .dtr-editor .dtr-mode { grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 9px; }
-  .dtr-mode-icon { grid-area: 1 / 1; }
   .dtr-mode-title { grid-area: 1 / 2; }
   .dtr-mode-check { grid-area: 1 / 3; }
   .dtr-mode-copy { grid-column: 2 / -1; }

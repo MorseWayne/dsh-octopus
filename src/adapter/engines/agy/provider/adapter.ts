@@ -38,6 +38,7 @@ import {
   buildLazyToolCatalogGuidance,
   resolveEffectiveMcpToolPolicy,
   resolveToolExposure,
+  type EffectiveMcpToolPolicy,
 } from '../../../../core/agy-mcp-tool-policy.ts'
 import {
   MIRROR_TOOL_NAME,
@@ -46,6 +47,8 @@ import {
   type AcpModelOption,
   type PluginConfig,
 } from '../../../../core/agy-types.ts'
+import { prepareMcpDeclarations } from '../mcp/server.ts'
+import { sessionMcpPolicy } from '../mcp/session-policy.ts'
 import { isQuotaOrRateLimitError, isTosViolationError } from '../runtime/account-pool.ts'
 import { policyKey, SessionPolicyChangedError } from '../runtime/permission-manager.ts'
 import { EgressBlockedError } from '../runtime/egress-guard.ts'
@@ -61,6 +64,8 @@ import {
   type ReadPromptFile,
   buildSystemPromptBlock,
   buildSystemPromptUpdateBlock,
+  coordinatorPromptMessages,
+  ptcToolArguments,
   latestCompactionId,
   prepareAuxiliarySystemPrompt,
   prepareSystemPrompt,
@@ -78,6 +83,8 @@ import {
 
 export interface AcpAdapterDeps {
   getConfig: () => PluginConfig
+  getMcpPolicy?: (key: string) => EffectiveMcpToolPolicy
+  hasMcpBridge?: (key: string) => boolean
   pool: AcpSessionPool
   runs: AcpRunStore
   scopeMcpTools?: (key: string, declared: readonly ToolSchema[], codeMode: boolean) => McpToolView
@@ -117,10 +124,7 @@ function ptcBindingNames(messages: GenerateOptions['messages']): ReadonlySet<str
   if (sdk?.state !== 'active') return new Set()
   const block = head.content[sdk.contentIndex]
   if (block?.type !== 'text') return new Set()
-  const members = /^interface ToolArgsMap \{\n([\s\S]*?)^\}$/mu.exec(block.text)?.[1] ?? ''
-  // Reverse MCP accepts ASCII tool identifiers. Match top-level members only.
-  return new Set(Array.from(members.matchAll(/^ {2}(?:([a-zA-Z_][\w]*)|"([a-zA-Z0-9_.:-]+)")\??: /gmu),
-    match => match[1] ?? match[2]!))
+  return new Set(ptcToolArguments(block.text).keys())
 }
 
 function acpError(message: string, code: string): LlmError {
@@ -244,9 +248,14 @@ export class AcpAdapter extends LlmAdapter {
       throw new Error('Antigravity requires an identified DSH conversation turn; auxiliary calls cannot execute native tools')
     }
 
-    const cwd = this.deps.pool.policy(sessionKey).workspaceRoot
+    const initialPolicy = this.deps.pool.policy(sessionKey)
+    const cwd = initialPolicy.workspaceRoot
+    const coordinator = Boolean(initialPolicy.coordinator)
+    const mcpPolicy = this.deps.getMcpPolicy?.(sessionKey) ?? sessionMcpPolicy(
+      resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools), coordinator,
+    )
+    if (Boolean(mcpPolicy.coordinatorTool) !== coordinator) throw new SessionPolicyChangedError()
     const requestedModel = options.model || cfg.defaultModel || ''
-    this.deps.pool.assertModelAccountAvailable(requestedModel)
     const hasMirrorTool = Boolean(options.tools?.some((t) => t.name === MIRROR_TOOL_NAME))
     const runCodeTool = options.tools?.find((t) => t.name === WRAPPER_TOOL_NAME)
     const isCodeMode = Boolean(runCodeTool) && !hasMirrorTool
@@ -254,7 +263,26 @@ export class AcpAdapter extends LlmAdapter {
     const canMirrorNativeTools = hasMirrorTool || bindings?.has(MIRROR_TOOL_NAME) === true
     const canDelegateMcpTools = Boolean(options.tools?.length)
     const declared = stepToolSchemas(options.tools ?? [], bindings)
-    const listMcpTools = this.deps.scopeMcpTools?.(sessionKey, declared, isCodeMode) ?? (() => declared)
+    const scoped = this.deps.scopeMcpTools?.(sessionKey, declared, isCodeMode) ?? (() => declared)
+    const listMcpTools = coordinator
+      ? () => scoped().filter(tool => resolveToolExposure(tool.name, mcpPolicy).mode !== 'off')
+      : scoped
+    const checkCoordinator = (session?: ManagedAcpSession) => {
+      if (!coordinator) return
+      if (!this.deps.getConfig().mcpBridge || (session && (!session.hasMcpServers || this.deps.hasMcpBridge?.(sessionKey) === false))) {
+        if (session && this.deps.pool.owns(session)) this.deps.pool.invalidate(sessionKey)
+        throw acpError('AGY 总控需要可用的 dsh-tools MCP 桥。桥已关闭或未连接，无法派单。', 'ACP_COORDINATOR_MCP')
+      }
+      const tools = listMcpTools()
+      const missing = ['local_agent_delegate', 'local_agent_result'].filter(name => !tools.some(t => t.name === name))
+      if (missing.length) {
+        throw acpError(`AGY 总控缺少 DSH 必要工具 ${missing.join(', ')}，无法派单或读取结果。`, 'ACP_COORDINATOR_MCP')
+      }
+      if (!session) {
+        const schemas = tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters }))
+        prepareMcpDeclarations(schemas, mcpPolicy)
+      }
+    }
     const driveMode: DriveRecordingMode = {
       listMcpTools,
       canMirrorNativeTools,
@@ -274,6 +302,15 @@ export class AcpAdapter extends LlmAdapter {
     }
     let messages = options.messages as readonly PromptMessage[]
     let recoveryPolicy: string | undefined
+    try {
+      const previous = rec && this.recordingSessions.get(rec)
+      if (previous && Boolean(previous.policy.coordinator) !== coordinator) throw new SessionPolicyChangedError()
+      checkCoordinator(continuation ? previous?.session : undefined)
+    } catch (error) {
+      if (rec) this.deps.runs.closeOwnerTurn(sessionKey)
+      throw error
+    }
+    this.deps.pool.assertModelAccountAvailable(requestedModel)
     if (rec && continuation) {
       rec.listMcpTools = listMcpTools
       rec.delegatesMcp = canDelegateMcpTools && Boolean(this.recordingSessions.get(rec)?.session.hasMcpServers)
@@ -417,11 +454,13 @@ export class AcpAdapter extends LlmAdapter {
 
       const targetModel = requestedModel || session.currentModel
       const policy = this.deps.pool.policy(sessionKey)
+      if (Boolean(policy.coordinator) !== coordinator) throw new SessionPolicyChangedError()
+      checkCoordinator(session)
       if (recoveryPolicy && (!created || session.hasMcpServers || recoveryPolicy !== policyKey(policy))) {
         throw new Error('恢复时会话或权限已变更，请重新发起请求。')
       }
       const nativeAuto = session.configOptions.find(o => o.id === 'mode')?.options?.some(o => 'value' in o ? o.value === 'auto' : o.options.some(v => v.value === 'auto'))
-      const targetMode = policy.preset === 'auto' && policy.mode === 'danger-full-access' && nativeAuto ? 'auto' : 'default'
+      const targetMode = !coordinator && policy.preset === 'auto' && policy.mode === 'danger-full-access' && nativeAuto ? 'auto' : 'default'
 
       try {
         await this.deps.pool.syncSessionOptions(client, session, {
@@ -449,23 +488,26 @@ export class AcpAdapter extends LlmAdapter {
 
       session.routingModel = targetModel
       this.deps.pool.notifyStatusChange()
-      const baseBlocks = await buildPromptBlocksWithAttachments(messages, created, undefined, session.promptCapabilities, this.deps.readImage, options.signal, this.deps.readFileStream)
       let replacementGuidance: string[] | undefined
       let lazyToolCatalog: string | null = null
+      let coordinatorTools: Set<string> | undefined
       if (session.hasMcpServers) {
-        const effectivePolicy = resolveEffectiveMcpToolPolicy(cfg.mcpToolPolicy, cfg.mcpExposeOverlappingTools)
         const sessionHostTools = listMcpTools()
         const scopedAvailableNames = new Set(sessionHostTools.map(t => t.name))
-        replacementGuidance = buildActiveReplacementGuidance(effectivePolicy, scopedAvailableNames)
+        if (coordinator) coordinatorTools = scopedAvailableNames
+        replacementGuidance = buildActiveReplacementGuidance(mcpPolicy, scopedAvailableNames)
         const lazyTools = sessionHostTools.filter(
           (t) =>
             t.name !== MIRROR_TOOL_NAME &&
             t.name !== WRAPPER_TOOL_NAME &&
-            resolveToolExposure(t.name, effectivePolicy).mode === 'lazy',
+            resolveToolExposure(t.name, mcpPolicy).mode === 'lazy',
         )
-        lazyToolCatalog = buildLazyToolCatalogGuidance(lazyTools)
+        lazyToolCatalog = buildLazyToolCatalogGuidance(lazyTools, undefined, mcpPolicy)
       }
-      const preparedSystem = prepareSystemPrompt(options.system, messages, {
+      const promptMessages = coordinatorTools ? coordinatorPromptMessages(messages, coordinatorTools) : messages
+      const baseBlocks = await buildPromptBlocksWithAttachments(promptMessages, created, undefined, session.promptCapabilities, this.deps.readImage, options.signal, this.deps.readFileStream)
+      const preparedSystem = prepareSystemPrompt(options.system, promptMessages, {
+        ...(coordinatorTools ? { coordinatorTools } : {}),
         ...(replacementGuidance !== undefined ? { replacementGuidance } : {}),
         lazyToolCatalog,
       })
@@ -488,6 +530,8 @@ export class AcpAdapter extends LlmAdapter {
       }
 
       if (session.currentMode !== targetMode) throw new Error(`Antigravity did not accept permission mode ${targetMode}`)
+      // The bridge or step can be withdrawn during option sync or attachment I/O.
+      checkCoordinator(session)
       const launch = { client, session, policy, targetModel, targetMode }
       const { rec, turn } = this.startRecording(launch, promptBlocks, driveMode, options.signal, pendingSystemHash,
         !crashRetried && !cfg.mcpBridge, pendingSystemText)
@@ -552,7 +596,7 @@ export class AcpAdapter extends LlmAdapter {
         session.acpSessionId,
         this.deps.pool.accountEnvFor(session),
       )
-      const rec = this.deps.runs.create(sessionKey, createPreEditLocator(policy.workspaceRoot, !mode.isCodeMode))
+      const rec = this.deps.runs.create(sessionKey, policy.coordinator ? undefined : createPreEditLocator(policy.workspaceRoot, !mode.isCodeMode))
       this.recordingSessions.set(rec, launch)
       rec.listMcpTools = mode.listMcpTools
       rec.delegatesMcp = mode.canDelegateMcpTools && Boolean(session.hasMcpServers)

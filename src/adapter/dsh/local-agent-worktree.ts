@@ -2,6 +2,7 @@ import { assertNativeMount, assertNativePublicationSettled, assertNoDirectPublic
   copyNativeBaselineFile, nativeExcludedName, initializeNativeCheckout, nativeJournalPath, nativeSealPath, validateNativeCheckout } from './opencode-native-worktree.ts';
 import { advanceMain, assertResolverGitConfig, checkoutDelta, checkoutFields, type SyncHooks } from './checkout-sync.ts';
 import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { pipeline } from 'node:stream/promises';
@@ -151,9 +152,10 @@ async function runGit(cwd: string, args: string[], timeout = GIT_TIMEOUT_MS, env
   };
 }
 
-async function runGitBuffer(cwd: string, args: string[], timeout = RECONCILE_GIT_TIMEOUT_MS): Promise<Buffer> {
+async function runGitBuffer(cwd: string, args: string[], timeout = RECONCILE_GIT_TIMEOUT_MS, env?: NodeJS.ProcessEnv): Promise<Buffer> {
   const result = await execFileAsync('git', args, {
     cwd,
+    env,
     timeout,
     encoding: 'buffer',
     maxBuffer: MAX_ABSORPTION_FILE_BYTES + 1024 * 1024,
@@ -1081,8 +1083,9 @@ async function withMergeWorkspace<T>(repo: string, isolatedObjects: boolean, tas
   }
 }
 
+const workspaceGitFlags = ['-c', 'core.hooksPath=' + devNull, '-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false'];
 function workspaceGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
-  return runGit(repo, ['-c', 'core.hooksPath=' + devNull, '-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false', ...args], GIT_TIMEOUT_MS, env);
+  return runGit(repo, [...workspaceGitFlags, ...args], GIT_TIMEOUT_MS, env);
 }
 
 const snapshotAuthor = ['-c', 'commit.gpgSign=false', '-c', 'user.name=DSH Octopus', '-c', 'user.email=octopus@local'];
@@ -1337,6 +1340,40 @@ export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
   return withMergeWorkspace(info.repoRoot, false, async opts => {
     const { snapshot, main, base, head, changedPaths } = await integrationSource(info, opts, 'inspect');
     return { snapshot, targetCommit: main, base, workerHead: head, changedPaths };
+  });
+}
+
+/** Read both sides from the very trees used to compute the pin, including
+ * unstaged and untracked files that only exist in the private object store. */
+export function rootReviewDiff(info: LocalAgentWorktreeInfo, expected: string, path?: string) {
+  return withMergeWorkspace(info.repoRoot, false, async opts => {
+    const { snapshot, main, base, head, tree, changedPaths, git } = await integrationSource(info, opts, 'inspect');
+    if (snapshot !== expected) throw new Error('snapshot_changed');
+    const pin = { snapshot, targetBranch: 'main', targetCommit: main, base, workerHead: head };
+    const diff = ['diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short'];
+    if (path === undefined) {
+      const files = trackedChanges(await git(info.path, [...diff, '--name-status', '-z', base, tree]));
+      applyNumstat(files, await git(info.path, [...diff, '--numstat', '-z', base, tree]));
+      return { pin, files: [...files.values()] };
+    }
+    if (typeof path !== 'string' || !changedPaths.includes(path) || win32.isAbsolute(path) || /^[A-Za-z]:/.test(path) ||
+        path.split(/[\\/]/).some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
+      throw new InvalidDiffPath('invalid_diff_path');
+
+    // A literal file path also matches descendants when one side is a directory.
+    const specs = [':(top,literal)' + path, ':(top,exclude,literal)' + path + '/'];
+    async function patch(to: string) {
+      try {
+        const bytes = await runGitBuffer(info.path, [...workspaceGitFlags, ...diff, '--full-index', base, to, '--', ...specs],
+          GIT_TIMEOUT_MS, opts.env);
+        if (bytes.includes(0) || !isUtf8(bytes)) return { bytes: Buffer.alloc(0), binary: true, tooLarge: false };
+        return { bytes, binary: bytes.includes('\nBinary files '), tooLarge: false };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+        return { bytes: Buffer.alloc(0), binary: false, tooLarge: true };
+      }
+    }
+    return { pin, path, target: await patch(main), worker: await patch(tree) };
   });
 }
 

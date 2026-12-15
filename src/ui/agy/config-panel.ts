@@ -862,7 +862,7 @@ export const ConfigPanel = React.memo(function ConfigPanel({
         h(
           'span',
           { className: 'agy-acp-pill agy-acp-pill--sm agy-acp-pill--info agy-acp-pill--wrap' },
-          isEn ? 'AGY main chat only — does not affect delegations' : '仅用于 AGY 主对话，不影响派单',
+          isEn ? 'Required for AGY as coordinator' : 'AGY 担任总控时必须开启',
         ),
       ),
       h(ToggleSwitch, {
@@ -870,9 +870,12 @@ export const ConfigPanel = React.memo(function ConfigPanel({
         onChange: setMcpBridge,
         title: isEn ? 'Reverse MCP bridge for AGY main chat' : '主对话模型的反向 MCP 桥接',
         description: isEn
-          ? 'Only for AGY main chat; does not affect delegations. Shares DSH tools when Antigravity is used as the main chat model.'
-          : '仅用于 AGY 主对话，不影响派单。当 Antigravity 作为主对话模型时，将 DSH 工具共享给该会话。',
+          ? 'Shares DSH tools with AGY as the main model. Does not change how AGY handles delegated tasks.'
+          : '将 DSH 工具共享给 AGY 主模型，不影响 AGY 作为执行代理接单。',
       }),
+      h('p', { className: 'agy-acp-muted' }, isEn
+        ? 'The policy below applies only to standard mode. Octopus Coordinator uses a dedicated tool set.'
+        : '下方策略仅适用于标准模式。Octopus 总控使用专属工具集。'),
       h(McpToolPolicyPanel, {
         enabled: mcpBridge,
         policy: mcpToolPolicy,

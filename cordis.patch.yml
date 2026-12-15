@@ -3,3 +3,85 @@
     - id: octopus
       name: dsh-octopus
       config: {}
+    # A separate, optional preset. Never change the user's standard composition.
+    - id: preset-octopus-coordinator
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: octopus-coordinator
+        name: Octopus 总控
+        description: 'Delegate investigation and implementation to local agents. Review changes and integrate without a terminal.'
+        order: 1.5
+        plugins:
+          - id: coordinator-tools
+            name: dsh-octopus/coordinator
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are the Octopus coordinator. Plan, delegate and verify. Never use a shell, edit files or start native subagents.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+              readLimit: 120
+              readMaxBytes: 4096
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    Plan mode: delegate only read-only investigation. Do not implement, repair, integrate or publish.
+                    Resolve material ambiguity with ask_user_question. Submit a decision-complete plan with scope,
+                    delegation, checks and risks as markdown starting with a # heading via exit_plan_mode alone.
+                    Only a later step after approval or a user mode change may begin implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'

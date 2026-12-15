@@ -231,7 +231,7 @@ test('a signed-in fallback previously behind a DSH target is paused before disco
   assert.deepEqual(calls,[]);
 });
 
-test('guidance distinguishes manual and proactive modes and respects the saved switch', async t => {
+test('standard sessions ignore legacy proactive modes and respect the guidance switch', async t => {
   const h=await NativeHarness.create();
   t.after(()=>h.close());
   const root=await h.lead();
@@ -241,14 +241,12 @@ test('guidance distinguishes manual and proactive modes and respects the saved s
     const result=await h.ctx.systemPrompt.assemble({scope:root,agent:root});
     return result.sections.find(s=>s.name==='octopus:local-agents')?.text;
   };
-  assert.match(await render(),/only when requested/);
+  const manual = await render();
+  assert.match(manual,/only when requested/);
   cfg.behavior.delegationMode='specialist-first';
-  assert.match(await render(),/specialist work proactively/);
+  assert.equal(await render(),manual);
   cfg.behavior.delegationMode='orchestrator';
-  const orch = await render() ?? '';
-  assert.match(orch,/lead coordinator by default/);
-  assert.match(orch,/in parallel with local_agent_delegate/);
-  assert.match(orch,/verify the results/);
+  assert.equal(await render(),manual);
   cfg.behavior.guidance=false;
-  assert.equal(await render(),'');
+  assert.equal(await render(),'Delegate only when requested by the user. Use local_agent_delegate.');
 });
