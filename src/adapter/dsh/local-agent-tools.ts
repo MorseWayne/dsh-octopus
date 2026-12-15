@@ -3693,7 +3693,7 @@ export class LocalAgentTools {
 
     const delegateTool = () => defineTool({
       name: LOCAL_AGENT_DELEGATE_TOOL,
-      description: 'Delegate to a local CLI agent or continue via resume_run_id. Omit unused options; runs in background by default.',
+      description: 'Delegate an independent task to a local CLI agent (supports parallel calls in one turn with isolated worktrees) or continue via resume_run_id. Omit unused options; runs in background by default.',
       parameters: {
         category: { type: 'string', required: true, description: 'Active task category ID.' },
         prompt: { type: 'string', required: true, description: 'Goal, scope, checks (or follow-up on resume).' },

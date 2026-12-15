@@ -147,9 +147,6 @@ export class LocalAgentDiscovery {
     const isDispatchRoute = Boolean(route || options?.boundAgent);
     const ids = this.adapterRegistry.ids().filter(id => {
       if (options?.boundAgent) return id === options.boundAgent;
-      if (route && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
-        return route.agent === id;
-      }
       return !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
         id === 'opencode' && options?.includeOpenCode === false ? undefined : config);
     });
@@ -164,9 +161,6 @@ export class LocalAgentDiscovery {
     });
     const generation = this.controller.signal;
     const run = Promise.all(ids.map(id => {
-      if (isDispatchRoute && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
-        return this.probe(id, config, generation, false);
-      }
       const pending = this.inflight.get(id);
       if (pending) return pending;
       const entry = this.cached.get(id);
@@ -175,6 +169,9 @@ export class LocalAgentDiscovery {
       if (entry && !options?.forceRefresh && entry.checkedAt + this.ttlMs > Date.now() &&
           (!retry || (includeLogin && id === 'opencode' && this.adapterRegistry.get(id).nativeLogin &&
             canProjectLogin(entry.status) && entry.status.code === 'opencode_model'))) return entry.status;
+      if (isDispatchRoute && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
+        return this.probe(id, config, generation, false);
+      }
       // Record the executable target privately. The same configured symlink can
       // resolve to a different binary by the time a user submits a key.
       const target = id === 'opencode' && config.agents[id]?.enabled

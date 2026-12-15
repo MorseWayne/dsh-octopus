@@ -165,11 +165,12 @@ export class OctopusRouter {
           const proactiveIds = new Set(proactive.map(row => row.id));
           const otherActive = active.filter(row => !proactiveIds.has(row.id));
           return [
-            'Use local_agent_delegate for delegated tasks. Provide category, prompt and description. Report blockers without switching to a native subagent.',
+            'Use local_agent_delegate (not native subagents) for delegated engineering, review, debugging and research tasks. Provide category, prompt and description; report blockers without switching to a native subagent.',
             mode === 'passive' || !proactive.length
               ? 'Delegate only when requested. Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.'
-              : (mode === 'orchestrator' ? 'Scope independent tasks, delegate them and verify the results.' :
-                'Delegate specialist work proactively. Handle simple work directly.') +
+              : (mode === 'orchestrator'
+                ? 'Act as lead coordinator by default: split multi-file (3+ files), multi-module, review, debugging or broad research work into independent tasks, launch them in parallel with local_agent_delegate, and verify the results before integrating. Include the planned delegation split when proposing multi-step plans. Handle only Q&A, tiny 1-2 file edits, user-requested direct edits, and final integration/verification directly.'
+                : 'Delegate specialist work proactively (parallelizing independent specialist tasks via local_agent_delegate); handle simple or small local edits directly.') +
                 ' Proactive categories: ' + proactive.map(row => row.id).join(', ') +
                 (otherActive.length ? '; on-request automatic categories: ' + otherActive.map(row => row.id).join(', ') : '') + '.',
             ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),

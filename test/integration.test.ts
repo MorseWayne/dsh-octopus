@@ -245,7 +245,10 @@ test('guidance distinguishes manual and proactive modes and respects the saved s
   cfg.behavior.delegationMode='specialist-first';
   assert.match(await render(),/specialist work proactively/);
   cfg.behavior.delegationMode='orchestrator';
-  assert.match(await render(),/verify the results/);
+  const orch = await render() ?? '';
+  assert.match(orch,/lead coordinator by default/);
+  assert.match(orch,/in parallel with local_agent_delegate/);
+  assert.match(orch,/verify the results/);
   cfg.behavior.guidance=false;
   assert.equal(await render(),'');
 });

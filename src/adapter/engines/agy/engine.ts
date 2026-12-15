@@ -633,9 +633,12 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
               Array.isArray(options.tools) &&
               options.tools.some((t) => t.name === MIRROR_TOOL_NAME || t.name === READ_HISTORY_TOOL_NAME)
             ) {
-              options.tools = options.tools.filter(
-                (t) => t.name !== MIRROR_TOOL_NAME && t.name !== READ_HISTORY_TOOL_NAME,
-              )
+              return llm.stream!({
+                ...options,
+                tools: options.tools.filter(
+                  (t) => t.name !== MIRROR_TOOL_NAME && t.name !== READ_HISTORY_TOOL_NAME,
+                ),
+              })
             }
             return next()
           }) as never,
