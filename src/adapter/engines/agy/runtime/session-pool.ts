@@ -65,6 +65,7 @@ import {
 
 import { delegatedPermission, describeDelegatedDenial, type DelegatedPermissions } from './delegated-permission.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
+import { inspectAccountAuthStatus } from './account-store.ts'
 import { UsageStore } from './usage-store.ts'
 import {
   AccountQuotaError,
@@ -635,15 +636,16 @@ export class AcpSessionPool extends EventEmitter {
         const versionArgv = await this.deps.prepareArgv([bin, '--version'], policy, signal)
         await requireFileCredentialMode(versionArgv, lease.env, cwd, signal)
       }
+      const profile = this.accountProvider.getProfile?.(id)
       let groups = lease.directQuotaHome
-        ? await readDirectAccountQuota(lease.env, signal, { accountHome: lease.directQuotaHome })
+        ? await readDirectAccountQuota(lease.env, signal, { accountHome: lease.directQuotaHome, profile })
         : null
       let source: 'direct' | 'cli' = 'direct'
       if (!groups?.length) {
         signal.throwIfAborted()
         source = 'cli'
         const argv = await this.deps.prepareArgv([bin, '-p', '/usage', '--output-format', 'stream-json'], policy, signal)
-        groups = await readAccountQuota(argv, lease.env, cwd, signal)
+        groups = await readAccountQuota(argv, lease.env, cwd, signal, lease.directQuotaHome, profile)
       }
       signal.throwIfAborted()
       const sample: AccountQuotaSample = { groups, sampledAt: Date.now(), source }
@@ -1194,6 +1196,11 @@ export class AcpSessionPool extends EventEmitter {
     if (!argv[0] || this.disposed) throw new Error('ACP launch unavailable')
     if (typeof account === 'string') this.assertAccountEnabled(account)
     const profile = typeof account === 'string' ? this.accountProvider.getProfile?.(account) : undefined
+    // Coordinator checks the same identity while resolving its mounts. For
+    // ordinary ACP, check just the leased HOME after asynchronous sandbox setup.
+    if (!coordinator && profile?.source === 'managed' && profile.homeDir &&
+        (env?.HOME !== resolve(profile.homeDir) || inspectAccountAuthStatus(profile) !== 'logged_in'))
+      throw new Error('无法确认托管账号登录身份，请重新登录或接管当前凭据')
     const isolated = coordinator ? prepareCoordinator(coordinator, argv, policy.workspaceRoot, profile, env) : undefined
     if (isolated) argv = isolated.argv
     let [exe, ...args] = argv

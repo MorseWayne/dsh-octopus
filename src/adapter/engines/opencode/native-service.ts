@@ -109,7 +109,7 @@ async function inspect(service: Service, signal: AbortSignal) {
 
 // Only the host's fixed directory diagnostic can cross the service boundary.
 function serviceFailure(error: unknown) {
-  return isOpenCodeStateDirectoryError(error) ? new OpenCodeFailure('opencode_state_directory')
+  return isOpenCodeStateDirectoryError(error) ? new OpenCodeFailure(error.code, error.stateReason)
     : new Error('OpenCode service unavailable');
 }
 

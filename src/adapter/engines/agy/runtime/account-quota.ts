@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -9,7 +8,9 @@ import {
   type AccountVerificationKind,
 } from '../../../../core/agy-account-verification.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import type { AccountAuthMethod, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../../../../core/agy-types.ts'
+import type { AccountAuthMethod, AccountProfileConfig, AccountQuotaGroup, ModelFamily, QuotaBucketState } from '../../../../core/agy-types.ts'
+import { readSelectedOAuth } from './account-credentials.ts'
+import { credentialEmail, matchesManagedIdentity } from './account-store.ts'
 import { fetchViaEnvProxy } from './egress-guard.ts'
 import { createPrivateProcessTemp } from './session-cleanup.ts'
 
@@ -194,9 +195,17 @@ export function parseDirectModelsQuota(payload: unknown): AccountQuotaGroup[] {
   return [...byName.values()].filter((g) => g.fiveHour || g.sevenDay)
 }
 
+function personalQuotaToken(home: string, purpose: 'direct' | 'usage', profile?: AccountProfileConfig) {
+  const selected = readSelectedOAuth(home, purpose)
+  if (!selected) return
+  if (profile?.authMethod === 'oauth-business' || selected.root.auth_method === 'gcp') throw new AccountQuotaError(BUSINESS_QUOTA_UNAVAILABLE, 409)
+  if (!matchesManagedIdentity(profile, { email: credentialEmail(selected) })) throw new AccountQuotaError('托管账号登录身份不匹配，未查询配额', 409)
+  if (selected.root.auth_method === undefined || selected.root.auth_method === 'consumer') return selected.token
+}
+
 // Only this exact CLI file under the leased account's HOME may authorize a direct probe.
 // Never inspect the keyring, ambient home, transcript directories or alternative sign-ins.
-function readAccountAccessToken(accountHome: string, env: NodeJS.ProcessEnv): { bearer: string; expiry: number } | null {
+function readAccountAccessToken(accountHome: string, env: NodeJS.ProcessEnv, account?: AccountProfileConfig): { bearer: string; expiry: number } | null {
   if (!path.isAbsolute(accountHome) || !env.SSH_CONNECTION?.trim()) return null
   const home = path.resolve(accountHome)
   const profile = path.join(home, '.gemini')
@@ -207,49 +216,13 @@ function readAccountAccessToken(accountHome: string, env: NodeJS.ProcessEnv): { 
   if (['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_GENAI_USE_VERTEXAI',
     'CLOUDSDK_AUTH_ACCESS_TOKEN', 'GOOGLE_OAUTH_ACCESS_TOKEN', 'AGY_ACP_CCPA_PROJECT',
     'ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_GEMINI_DIR', 'GEMINI_CLI_HOME'].some(k => env[k]?.trim())) return null
-  let fd: number | undefined
-  try {
-    const uid = process.getuid()
-    const safeDir = (dir: string, info = lstatSync(dir)) =>
-      info.isDirectory() && info.uid === uid && !(info.mode & 0o022) && realpathSync(dir) === dir
-    if (!safeDir(home) || !safeDir(profile)) return null
-    // Never open competing sign-ins. A missing store is fine; inaccessible or linked is not.
-    let tokenFile: string | undefined
-    for (const store of ['antigravity-acp', 'antigravity-cli']) {
-      const dir = path.join(profile, store)
-      const parent = lstatSync(dir, { throwIfNoEntry: false })
-      if (!parent) continue
-      if (!safeDir(dir, parent) || lstatSync(path.join(dir, 'acp_token.json'), { throwIfNoEntry: false })) return null
-      const file = path.join(dir, 'antigravity-oauth-token')
-      if (!lstatSync(file, { throwIfNoEntry: false })) continue
-      if (tokenFile) return null
-      tokenFile = file
-    }
-    if (!tokenFile) return null
-    const observed = lstatSync(tokenFile)
-    if (!observed.isFile() || observed.uid !== uid || observed.nlink !== 1 || (observed.mode & 0o077) ||
-        observed.size <= 0 || observed.size > 64 * 1024) return null
-    fd = openSync(tokenFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = fstatSync(fd)
-    if (info.dev !== observed.dev || info.ino !== observed.ino || info.size !== observed.size ||
-        info.mtimeMs !== observed.mtimeMs || info.uid !== uid || info.nlink !== 1 || (info.mode & 0o077) ||
-        realpathSync(tokenFile) !== tokenFile) return null
-    const buf = Buffer.alloc(info.size)
-    let parsed: unknown
-    try {
-      if (readSync(fd, buf, 0, buf.length, 0) !== buf.length || fstatSync(fd).mtimeMs !== info.mtimeMs) return null
-      parsed = JSON.parse(buf.toString('utf8'))
-    } finally { buf.fill(0) }
-    if (!object(parsed)) return null
-    if (parsed.auth_method === 'gcp') throw new AccountQuotaError(BUSINESS_QUOTA_UNAVAILABLE,409)
-    const token = parsed.token === undefined ? parsed : parsed.token
-    if (!object(token)) return null
-    const bearer = token.access_token
-    const expiry = typeof token.expiry === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(token.expiry)
-      ? Date.parse(token.expiry) : NaN
-    if (typeof bearer !== 'string' || !/^[A-Za-z0-9._~+/-]{1,8192}=*$/.test(bearer) || !(expiry > Date.now() + 60_000)) return null
-    return { bearer, expiry }
-  } catch (err) { if (err instanceof AccountQuotaError) throw err; return null } finally { if (fd !== undefined) closeSync(fd) }
+  const token = personalQuotaToken(home, 'direct', account)
+  if (!token) return null
+  const bearer = token.access_token
+  const expiry = typeof token.expiry === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(token.expiry)
+    ? Date.parse(token.expiry) : NaN
+  if (typeof bearer !== 'string' || !/^[A-Za-z0-9._~+/-]{1,8192}=*$/.test(bearer) || !(expiry > Date.now() + 60_000)) return null
+  return { bearer, expiry }
 }
 
 function buildDirectUserAgent(): string {
@@ -264,12 +237,12 @@ function buildDirectUserAgent(): string {
 export async function readDirectAccountQuota(
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
-  opts?: { authMethod?: AccountAuthMethod | undefined; accountHome?: string; fetcher?: typeof fetchViaEnvProxy },
+  opts?: { authMethod?: AccountAuthMethod | undefined; accountHome?: string; profile?: AccountProfileConfig | undefined; fetcher?: typeof fetchViaEnvProxy },
 ): Promise<AccountQuotaGroup[] | null> {
   signal.throwIfAborted()
   if (opts?.authMethod === 'oauth-business') throw new AccountQuotaError(BUSINESS_QUOTA_UNAVAILABLE,409)
   if (!opts?.accountHome || !env) return null
-  const token = readAccountAccessToken(opts.accountHome, env)
+  const token = readAccountAccessToken(opts.accountHome, env, opts.profile)
   if (!token) return null
   const fetcher = opts.fetcher ?? fetchViaEnvProxy
   const endpoints = [DAILY_QUOTA_ENDPOINT, PROD_QUOTA_ENDPOINT] as const
@@ -412,7 +385,10 @@ export async function readCliVersion(
   }
 }
 
-export async function readAccountQuota(argv: string[], env: NodeJS.ProcessEnv | undefined, cwd: string, signal: AbortSignal): Promise<AccountQuotaGroup[]> {
+export async function readAccountQuota(argv: string[], env: NodeJS.ProcessEnv | undefined, cwd: string, signal: AbortSignal, accountHome?: string, profile?: AccountProfileConfig): Promise<AccountQuotaGroup[]> {
+  // Recheck after the asynchronous direct probe. An older CLI may ignore a
+  // unified session and use a competing legacy identity for /usage.
+  if (accountHome && !personalQuotaToken(accountHome, 'usage', profile)) throw new AccountQuotaError('无法确认独立的个人登录凭据', 409)
   return parseQuotaOutput(await runCommand(argv, env, cwd, signal))
 }
 

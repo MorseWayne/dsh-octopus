@@ -5,8 +5,9 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { AccountProfileConfig } from '../../../../core/agy-types.ts'
 import type { AcpConfigOption, SessionNewResult, SessionUpdatePayload } from '../acp/protocol.ts'
 import { resolveManagedProfilePath } from '../acp/turn-outcome.ts'
-import { assertIndependentAccountHome } from './account-installation-id.ts'
-import { MANAGED_ACCOUNT_SSH_SENTINEL } from './account-store.ts'
+import { UNIFIED_SESSION, UNIFIED_TOKEN } from './account-credentials.ts'
+import { AGY_CLI_STORE, assertIndependentAccountHome } from './account-installation-id.ts'
+import { accountCredentialLayout, MANAGED_ACCOUNT_SSH_SENTINEL } from './account-store.ts'
 import { createPrivateProcessTemp, hasPrivateTmpMount, isSystemBwrapCommand, trustedBwrap } from './session-cleanup.ts'
 
 export function coordinatorCommand(bin: string) {
@@ -40,11 +41,14 @@ export function prepareCoordinator(
       !isAbsolute(command[0]!) || realpathSync.native(workspace) !== workspace ||
       contains(account, workspace) || contains(workspace, account)) throw unavailable('requires an independent account HOME and physical workspace')
   assertIndependentAccountHome(account)
-  const store = ['.gemini', 'antigravity-cli']
-  const tokenName = 'antigravity-oauth-token'
-  const token = resolveManagedProfilePath(account, [...store, tokenName], 'file')
-    ?? resolveManagedProfilePath(account, ['.gemini', 'antigravity-acp', tokenName], 'file')
-  if (!token || token.info.uid !== process.getuid?.()) throw unavailable('requires an isolated file credential')
+  const store = ['.gemini', AGY_CLI_STORE]
+  const layout = accountCredentialLayout(account, profile)
+  if (!layout) throw unavailable('requires an isolated file credential')
+  const source = ['.gemini', layout.store]
+  const token = resolveManagedProfilePath(account, [...source, layout.name], 'file')
+  const marker = layout.hasSession && resolveManagedProfilePath(account, [...source, UNIFIED_SESSION], 'file')
+  if (!token || token.info.uid !== process.getuid?.() || (layout.hasSession && (!marker || marker.info.uid !== process.getuid?.())))
+    throw unavailable('requires an isolated file credential')
   const installation = resolveManagedProfilePath(account, [...store, 'installation_id'], 'file')
   const parent = realpathSync.native(tmpdir())
   if (contains(workspace, parent) || contains(account, parent)) throw unavailable('private temp overlaps workspace or account')
@@ -82,11 +86,16 @@ Coordinate work through the attached DSH tools. Use absolute paths for single-fi
     }
     Object.assign(temp.env, {
       HOME: home, USERPROFILE: home, GEMINI_HOME: join(home, '.gemini'), XDG_CONFIG_HOME: join(home, '.config'),
-      AGY_ACP_FORCE_FILE_STORAGE: '1', SSH_CONNECTION: MANAGED_ACCOUNT_SSH_SENTINEL, BROWSER: 'none',
+      AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', SSH_CONNECTION: MANAGED_ACCOUNT_SSH_SENTINEL, BROWSER: 'none',
     })
     // Only this fresh process directory is writable. Bind the definition and auth leaves read-only.
     const mounts = ['--bind', root, root, '--ro-bind', cwd, cwd,
-      '--ro-bind', token.path, join(cli, tokenName)]
+      '--ro-bind', token.path, join(cli, layout.name)]
+    if (layout.name === UNIFIED_TOKEN) {
+      const session = join(cli, UNIFIED_SESSION)
+      if (!marker) writeFileSync(session, '', { flag: 'wx', mode: 0o600 })
+      mounts.push('--ro-bind', marker ? marker.path : session, session)
+    }
     if (installation) mounts.push('--ro-bind', installation.path, join(cli, 'installation_id'))
     return { ...temp, cwd, argv: [runner, ...sandboxArgs, ...mounts, '--chdir', cwd, '--', ...command] }
   } catch (error) {

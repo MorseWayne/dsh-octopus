@@ -181,22 +181,42 @@ test('native directory errors explain the protection requirement, hide private d
   let attempts = 0;
   const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
     AbortSignal, location, document: { baseURI: location.href },
-    fetch: async () => ++attempts === 1
-      ? Response.json({ error: 'opencode_state_directory', message: 'EACCES /private/secret' }, {status:409})
+    fetch: async () => ++attempts <= 2
+      ? Response.json({ error: 'opencode_state_directory', message: 'EACCES /private/secret',
+        ...(attempts === 2 && { reason: 'group' }) }, {status:409})
       : Response.json({ partial: false, sources: [] }),
   });
   t.after(h.resetHooks);
   const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false });
   await t.waitFor(() => assert.match(render(true).html, /无法验证/));
   const error = render(true);
-  assert.match(error.html, /role="alert"[^>]*>无法验证 OpenCode 状态目录.*700/);
-  assert.match(render(false).html, /Cannot verify the OpenCode state directory/);
+  assert.match(error.html, /role="alert"[^>]*>无法验证 OpenCode 状态目录.*0700、0750、0755 可直接使用/);
+  assert.match(render(false).html, /Cannot verify the OpenCode state directory.*0700, 0750 and 0755 work directly/);
   assert.doesNotMatch(error.html, /EACCES|private|opencode_state_directory|服务不可用或未通过校验/);
   assert.equal(attempts, 1);
   await error.controls.find(c => c.text === '刷新供应商')!.props.onClick();
+  assert.match(render(true).html, /移除状态目录的组写权限.*同一挂载点.*0700/);
+  assert.match(render(false).html, /Remove group write access.*0700.*same mount/);
+  assert.doesNotMatch(render(false).html, /EACCES|private\/secret|opencode_state_directory/);
+  await render(true).controls.find(c => c.text === '刷新供应商')!.props.onClick();
   assert.match(render(true).html, /目录暂未就绪/);
   assert.doesNotMatch(render(true).html, /无法验证 OpenCode 状态目录/);
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 3);
+});
+
+test('the provider view also shows a sanitized directory hint from login status', async t => {
+  const location = new URL('https://settings.test/');
+  const h = await loadStatefulUiBundle(`export { OpenCodeProviders } from './src/ui/OpenCodeProviders.tsx';`, {
+    AbortSignal, location, document: { baseURI: location.href },
+    fetch: async (url: URL) => url.pathname.endsWith('/providers')
+      ? Response.json({ partial: false, sources: [] })
+      : Response.json({ error: 'opencode_state_directory', reason: 'missing', message: 'ENOENT /private/secret' }, {status:409}),
+  });
+  t.after(h.resetHooks);
+  const render = (zh: boolean) => h.render(h.exports.OpenCodeProviders, { zh, disabled: false, savedEnabled: true }).html;
+  await t.waitFor(() => assert.match(render(true), /XDG_STATE_HOME.*已创建状态目录/));
+  assert.match(render(false), /XDG_STATE_HOME.*created its state directory/);
+  assert.doesNotMatch(render(false), /ENOENT|private\/secret|opencode_state_directory/);
 });
 
 test('OpenCode provider view shows writing support from the saved CLI handshake', async t => {

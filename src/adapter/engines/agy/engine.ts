@@ -37,6 +37,7 @@ import { createReadHistoryGate } from './provider/read-history-gate.ts'
 import { defineReadHistoryTool } from './provider/read-history-tool.ts'
 import type { ReadPromptFile, ReadPromptImage } from './provider/prompt-builder.ts'
 import { AcpRunStore } from './provider/run-store.ts'
+import { oauthRevision } from './runtime/account-credentials.ts'
 import { AccountLoginError, AccountLoginManager } from './runtime/account-login.ts'
 import { buildAccountEnv, MultiAccountPool } from './runtime/account-pool.ts'
 import {
@@ -875,6 +876,7 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
           }
           const cleanProxy = proxyChecked.value || undefined
           const pendingId = randomUUID().slice(0, 12)
+          const assertTargetUnchanged = accountId ? accountStore.guardManagedLogin(accountId) : undefined
           const pendingHome = accountStore.preparePendingAccountHome(pendingId)
           const pendingLogin = new AbortController()
           const env = pendingLoginEnv(pendingId, pendingHome, cleanProxy)
@@ -886,8 +888,11 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
             proxyDisplay: maskProxyUrlForDisplay(cleanProxy),
             bin, env, cwd,
             onBeforeSuccess: async ({ outputLog }) => {
+              const revision = oauthRevision(pendingHome)
               const identity = await detectAccountIdentityFromHome(pendingHome, { env, outputText: outputLog })
               pendingLogin.signal.throwIfAborted()
+              assertTargetUnchanged?.()
+              if (revision !== oauthRevision(pendingHome)) throw new AccountStoreError('登录凭据已更改，请重试', 409)
               const created = accountStore.commitPendingAccount({ pendingId, targetAccountId: accountId,
                 authMethod: 'oauth-personal', label, ...identity, proxyUrl: cleanProxy, reservedHostIds: hostAccountIds })
               syncManagedAccounts()

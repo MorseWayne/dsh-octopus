@@ -1,10 +1,23 @@
 import { constants } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
-import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { OpenCodeFailure, type StateDirectoryReason } from '../../../core/opencode.ts';
 import { fdPath, mountId } from './workspace.ts';
 
 export const pin = 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW;
 type Kind = 'state' | 'data';
+
+function directoryFailure(kind: Kind, reason?: StateDirectoryReason) {
+  return kind === 'state' ? new OpenCodeFailure('opencode_state_directory', reason)
+    : new OpenCodeFailure('opencode_data_directory');
+}
+
+function pathFailure(error: unknown) {
+  switch ((error as NodeJS.ErrnoException)?.code) {
+    case 'ENOENT': return 'missing';
+    case 'EPERM': case 'EACCES': return 'access';
+    case 'ELOOP': case 'ENOTDIR': return 'path';
+  }
+}
 
 // Validate the raw XDG path before any normalization can erase a traversal.
 function nativeDirectoryPath(kind: Kind, home: string) {
@@ -14,7 +27,7 @@ function nativeDirectoryPath(kind: Kind, home: string) {
   const parts = root.slice(1).split('/');
   if ((!xdg && !home.startsWith('/')) || !root.startsWith('/') || root.length >= 4096 || /[\0\r\n]/.test(root) ||
       parts.length > 64 || parts.some(p => !p || p === '.' || p === '..'))
-    throw new OpenCodeFailure(state ? 'opencode_state_directory' : 'opencode_data_directory');
+    throw directoryFailure(kind, 'path');
   return root + '/opencode';
 }
 
@@ -36,18 +49,19 @@ export async function openNativeDirectory(kind: Kind, home: string, uid: number,
       const st = await directory.stat({ bigint: true });
       const own = st.uid === BigInt(uid);
       const mode = Number(st.mode & 0o7777n);
-      if (!st.isDirectory() || (!own && st.uid !== 0n)) throw new Error();
+      if (!st.isDirectory()) throw directoryFailure(kind, 'path');
       if (index === parts.length - 1) {
-        if (!own) throw new Error();
-        if (kind === 'state' ? mode === 0o700 : !(mode & 0o022)) return { directory, path, st };
-        // Do not require a specific umask: 0750 and 0770 are no less private
-        // than 0775. Never extend this exception to special bits or public writes.
-        const ordinary = (mode & 0o700) === 0o700 && !(mode & 0o7002);
-        if (!ordinary || !privateMount || await mountId(directory) !== privateMount) throw new Error();
+        if (!own) throw directoryFailure(kind, 'owner');
+        // Keep the existing data policy. State leaves also reject special bits.
+        if (!(mode & 0o022) && (kind === 'data' || !(mode & 0o7000))) return { directory, path, st };
+        if ((mode & 0o700) !== 0o700 || (mode & 0o7002)) throw directoryFailure(kind, 'mode');
+        // Only group-writable leaves rely on the private ancestor.
+        if (!privateMount || await mountId(directory).catch(() => undefined) !== privateMount)
+          throw directoryFailure(kind, 'group');
         return { directory, path, st, privateMount };
       }
       const stickyTemp = index === 1 && part === 'tmp' && st.uid === 0n && (mode & 0o1000);
-      if (!stickyTemp && (mode & 0o022)) throw new Error();
+      if ((!own && st.uid !== 0n) || (!stickyTemp && (mode & 0o022))) throw directoryFailure(kind, 'parent');
       // A bind mount may have the same device number. Missing mount evidence
       // disables the exception without changing access to already safe leaves.
       const privateParent = own && mode === 0o700;
@@ -58,9 +72,10 @@ export async function openNativeDirectory(kind: Kind, home: string, uid: number,
       }
     }
     throw new Error();
-  } catch {
+  } catch (error) {
     await directory?.close();
     signal.throwIfAborted();
-    throw new OpenCodeFailure(kind === 'state' ? 'opencode_state_directory' : 'opencode_data_directory');
+    if (error instanceof OpenCodeFailure) throw error;
+    throw directoryFailure(kind, pathFailure(error));
   }
 }

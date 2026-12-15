@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import type { AccountProfileConfig } from '../src/core/agy-types.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import { AcpClient, type AcpClientOptions } from '../src/adapter/engines/agy/acp/client.ts'
 import type { RequestPermissionParams } from '../src/adapter/engines/agy/acp/protocol.ts'
@@ -156,10 +157,11 @@ function poolFixture(t: TestContext) {
   const { root, cwd, host } = f
   const home = join(root, 'account')
   const store = join(home, '.gemini', 'antigravity-cli')
-  mkdirSync(store, { recursive: true })
+  mkdirSync(store, { recursive: true, mode: 0o700 })
   const token = join(store, 'antigravity-oauth-token')
-  writeFileSync(token, 'offline')
+  writeFileSync(token, JSON.stringify({ token: { refresh_token: 'offline-fixture' } }), { mode: 0o600 })
   const env = { HOME: home, ANTIGRAVITY_APP_DATA_DIR: cwd, GEMINI_HOME: cwd, XDG_CONFIG_HOME: cwd, PATH: '/usr/bin:/bin' }
+  const profile: AccountProfileConfig = { id: 'account', homeDir: home, source: 'managed' }
   const lease = async () => ({ accountId: 'account', env, release() {} })
   const launch = { mode: 'default', sandbox: true, server: 'dsh-tools', collide: false, redirect: false }
   const calls: Array<{ argv: string[]; policy: FilePolicy }> = []
@@ -190,7 +192,7 @@ function poolFixture(t: TestContext) {
     ...host, getConfig: () => resolveConfig({ geoFenceMode: 'off', requestTimeoutMs: 3000 }), resolveBin: () => process.execPath,
     accountProvider: {
       acquire: lease, acquireQuotaLease: lease, getHealthSnapshots: () => [], isAccountEligible: () => true,
-      getAccountStates: () => [{ id: 'account', enabled: true }], getProfile: () => ({ id: 'account', homeDir: home, source: 'managed' }),
+      getAccountStates: () => [{ id: 'account', enabled: true }], getProfile: () => ({ ...profile }),
     },
     prepareArgv: async (argv, policy) => {
       calls.push({ argv, policy })
@@ -210,7 +212,7 @@ function poolFixture(t: TestContext) {
     await Promise.all(closes)
     for (const p of processes) assert.ok(!existsSync(p.env!.TMPDIR!))
   })
-  return { ...f, pool, launch, index, processes, home, calls, token, open: () => pool.getOrCreateSession('main', cwd, 'a') }
+  return { ...f, pool, launch, profile, index, processes, home, calls, token, open: () => pool.getOrCreateSession('main', cwd, 'a') }
 }
 
 test('no fallback when the sandbox cannot protect the coordinator definition', async t => {
@@ -239,6 +241,60 @@ test('workspace and account overrides cannot replace the definition, unsafe auth
   assert.match(readFileSync(join(proc.cwd!, '.agents', 'agents', file), 'utf8'), /excludeDefaultComponents: true/)
   assert.ok(!existsSync(join(proc.env!.HOME!, '.gemini', 'config', 'agents', file)))
 })
+
+for (const coordinator of [false, true]) {
+  test(`${coordinator ? 'coordinator' : 'ACP'} rejects a different selected personal identity before launch`,
+    coordinator ? sandbox : {}, async t => {
+      const { state, profile, token, processes, open } = poolFixture(t)
+      state.coordinator = coordinator
+      profile.authMethod = 'oauth-personal'
+      profile.email = 'first@example.test'
+      writeFileSync(token, JSON.stringify({ email: profile.email, refresh_token: 'offline-old' }))
+      const selected = token + '-unified'
+      writeFileSync(selected, JSON.stringify({ unified: true, email: 'second@example.test', refresh_token: 'offline-new' }), { mode: 0o600 })
+      writeFileSync(selected + '-session', '', { mode: 0o600 })
+      await assert.rejects(open(), coordinator ? /isolated file credential/ : /托管账号登录身份/)
+      assert.equal(processes.length, 0)
+      profile.email = 'SECOND@example.test'
+      await open()
+      assert.equal(processes.length, 1)
+      if (coordinator) {
+        assert.ok(processes[0]!.args!.includes(selected))
+        assert.ok(!processes[0]!.args!.includes(token))
+      }
+    })
+}
+
+for (const layout of ['legacy', 'unified', 'unified without marker']) {
+  test(`coordinator mounts ACP ${layout} read-only under the private CLI store`, sandbox, async t => {
+    const { open, home, token, processes } = poolFixture(t)
+    const source = join(home, '.gemini', 'antigravity-acp')
+    mkdirSync(source, { mode: 0o700 })
+    const unified = layout !== 'legacy'
+    const marked = layout === 'unified'
+    const name = unified ? 'antigravity-oauth-token-unified' : 'antigravity-oauth-token'
+    const session = 'antigravity-oauth-token-unified-session'
+    writeFileSync(join(source, name), JSON.stringify({ refresh_token: 'offline-new', ...(unified && { unified: true }) }), { mode: 0o600 })
+    if (marked) writeFileSync(join(source, session), '', { mode: 0o600 })
+    else rmSync(token)
+    await open()
+    const { args, env } = processes[0]!
+    assert.equal(env!.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1')
+    assert.equal(env!.AGY_ACP_FORCE_FILE_STORAGE, '1')
+    assert.ok(!args!.includes(token))
+    const destination = join(env!.HOME!, '.gemini', 'antigravity-cli')
+    for (const leaf of unified ? [name, session] : [name]) {
+      const src = join(leaf === session && !marked ? destination : source, leaf)
+      const i = args!.indexOf(src)
+      assert.deepEqual(args!.slice(i - 1, i + 2), ['--ro-bind', src, join(destination, leaf)])
+    }
+    assert.equal(existsSync(join(source, session)), marked)
+    assert.equal(args!.includes(join(destination, session)), unified)
+    if (unified && !marked) assert.equal(readFileSync(join(destination, session)).length, 0)
+    assert.ok(!existsSync(join(destination, name)))
+    assert.ok(!existsSync(join(env!.HOME!, '.gemini', 'antigravity-acp')))
+  })
+}
 
 test('only the main coordinator uses a private agent, strict CLI and a read-only policy across live and cold binds', sandbox, async t => {
   const { cwd, state, pool, host, file, index, home, calls, processes, token, open } = poolFixture(t)

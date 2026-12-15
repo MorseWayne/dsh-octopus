@@ -8,7 +8,7 @@ import { OPENCODE_ACCOUNTS_PATH, OPENCODE_ACCOUNT_LIMIT, type OpenCodeAccountAct
 import { openCodeAccountAction, type OpenCodeAccount } from '../engines/opencode/identities.ts';
 import { accountReply, accountRoute, sameOrigin } from './account-route.ts';
 import { publicProvider } from '../../core/opencode-local.ts';
-import { nativeCatalogDiagnostic } from '../../core/opencode.ts';
+import { isOpenCodeStateDirectoryError, isStateDirectoryReason } from '../../core/opencode.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 import { OPENCODE_LOGIN_PATH } from '../../core/opencode-login.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
@@ -42,8 +42,11 @@ export function sameOriginLoginWorkbench(request: Request | undefined, path: str
     /^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers.get('content-type') ?? '');
 }
 
-const serviceUnavailable = (error: unknown) =>
-  accountReply({ error: nativeCatalogDiagnostic(error) ?? 'service_unavailable' }, 409);
+function serviceUnavailable(error: unknown) {
+  if (!isOpenCodeStateDirectoryError(error)) return accountReply({ error: 'service_unavailable' }, 409);
+  const reason = error.stateReason;
+  return accountReply({ error: error.code, ...(isStateDirectoryReason(reason) && { reason }) }, 409);
+}
 
 const loginAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('status') }),

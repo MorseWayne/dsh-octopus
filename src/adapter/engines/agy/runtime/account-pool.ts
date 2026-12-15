@@ -25,6 +25,7 @@ import type {
   QuotaBucketState,
 } from '../../../../core/agy-types.ts'
 import { BUSINESS_QUOTA_UNAVAILABLE } from './account-quota.ts'
+import { SIGN_IN_FILES } from './account-credentials.ts'
 import { readAccountAuthFromHome } from './account-store.ts'
 import { detectLinuxCaBundle } from './session-cleanup.ts'
 import type { CredentialSlotLeaseManager } from './credential-lease.ts'
@@ -209,6 +210,7 @@ const STRIPPED_ISOLATED_ENV_KEYS = new Set([
   'BROWSER',
   'PYTHONUNBUFFERED',
   'AGY_ACP_FORCE_FILE_STORAGE',
+  'AGY_CLI_FORCE_FILE_TOKEN_STORAGE',
   'ELECTRON_RUN_AS_NODE',
   'CHROME_CRASHPAD_PIPE_NAME',
 ])
@@ -240,6 +242,7 @@ export function buildAccountEnv(profile: AccountProfileConfig): NodeJS.ProcessEn
     env.XDG_STATE_HOME = path.join(absHome, '.local', 'state')
     env.GEMINI_HOME = path.join(absHome, '.gemini')
     env.AGY_ACP_FORCE_FILE_STORAGE = '1'
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
     if (process.platform === 'win32') {
       env.APPDATA = path.join(absHome, 'AppData', 'Roaming')
       env.LOCALAPPDATA = path.join(absHome, 'AppData', 'Local')
@@ -325,7 +328,7 @@ function quotaUnavailable(profile: AccountProfileConfig, profiles: AccountProfil
     // token is not grounds for running the CLI under someone else's sign-in either.
     const gemini = env.GEMINI_HOME || path.join(home, '.gemini')
     for (const dir of new Set([path.join(gemini, 'antigravity-acp'), env.ANTIGRAVITY_APP_DATA_DIR || path.join(gemini, 'antigravity-cli')])) {
-      for (const entry of [dir, path.join(dir, 'antigravity-oauth-token'), path.join(dir, 'acp_token.json')]) {
+      for (const entry of [dir, ...SIGN_IN_FILES.map(name => path.join(dir, name))]) {
         try {
           const stat = lstatSync(entry)
           if (stat.isSymbolicLink() || (entry === dir ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1) ||

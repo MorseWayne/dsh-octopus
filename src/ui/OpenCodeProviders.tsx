@@ -1,4 +1,4 @@
-import { openCodeVersions } from '../core/opencode.ts';
+import { openCodeDescription, openCodeVersions } from '../core/opencode.ts';
 import * as React from 'react';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agents.ts';
 import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type ProviderSnapshot } from '../core/opencode-providers.ts';
@@ -8,14 +8,13 @@ import { AccountRequestError } from './account-client.ts';
 import { nativeSendMs, nativeTextProviders, type NativeTextRequest } from '../core/opencode-native-text.ts';
 import { OpenCodeTextTask } from './OpenCodeTextTask.tsx';
 import { nativeLoginModel } from '../core/opencode-login.ts';
-import { openCodeDescription } from '../core/opencode.ts';
 import {
   hasNativeOrigin,
   nativeOpenCodeURL,
   nativeLoginStore,
-  nativeRequestError,
+  nativeRequestFailure,
   nativeResponse,
-  type NativeRequestError,
+  type NativeRequestFailure,
 } from './opencode-login-client.ts';
 
 async function post(action: NativeTextRequest | {action:'readProviders' | 'readUsage'}, signal: AbortSignal) {
@@ -82,7 +81,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   statusModels?: readonly LocalAgentModelEntry[] | undefined;
 }) {
   const text = (cn: string, en: string) => zh ? cn : en;
-  const [view, setView] = React.useState<'idle' | 'loading' | NativeRequestError | ProviderSnapshot>('idle');
+  const [view, setView] = React.useState<'idle' | 'loading' | NativeRequestFailure | ProviderSnapshot>('idle');
   const [query, setQuery] = React.useState('');
   const [task, setTask] = React.useState<{ model:string; offer:string }>();
   const readButton = React.useRef<HTMLButtonElement>(null);
@@ -107,7 +106,7 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
     } catch (error) {
       if (!controller.signal.aborted) {
         if (savedEnabled) store.reset();
-        setView(nativeRequestError(error));
+        setView(nativeRequestFailure(error));
       }
     } finally {
       if (current.current === controller) current.current = null;
@@ -129,7 +128,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   if (task) return <OpenCodeTextTask {...task} post={post} zh={zh} disabled={blocked}
     close={() => { restore.current = true; setTask(undefined); setView('idle'); setQuery(''); }}/>;
 
-  const snapshot = sameOrigin && typeof view === 'object' ? view : undefined;
+  const snapshot = sameOrigin && typeof view === 'object' && 'sources' in view ? view : undefined;
+  const failure = typeof view === 'object' && 'error' in view ? view : undefined;
   const ready = snapshot?.sources.some(s => s.models.length > 0);
   const search = query.trim().toLowerCase();
   const matches = snapshot?.sources.flatMap(source => {
@@ -144,6 +144,8 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
   const names = nativeTextProviders.map(p => p.name).join(zh ? '、' : ', ');
   const eligible = new Map(statusModels?.filter(nativeLoginModel).map(m => [m.id, m.openCode?.workspaceTool]));
   const loginError = savedEnabled && !loginState.busy && loginState.error;
+  const stateError = failure?.error === 'opencode_state_directory' ? failure
+    : loginError === 'opencode_state_directory' ? loginState : undefined;
 
   return <section className="dtr-accounts dtr-providers" aria-label={text('OpenCode 供应商', 'OpenCode providers')}>
     <div className="dtr-local-models-row">
@@ -155,17 +157,18 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
     </div>
     <span>{text('在 OpenCode 中登录或切换账号。启用并保存后，已登录的模型按全局策略和工具能力接单。任务可能发送相关代码、保留历史，消耗订阅额度或按次计费，重试可能额外计费。',
       'Sign in or switch accounts in OpenCode. Once enabled and saved, signed-in models follow the global write policy and their tool capabilities. Tasks may send relevant code, retain history, use subscription quota or incur charges, including retries.')}</span>
-    {(!sameOrigin || view === 'denied' || loginError === 'denied') && <span role="alert" className="dtr-error">
+    {(!sameOrigin || failure?.error === 'denied' || loginError === 'denied') && <span role="alert" className="dtr-error">
       {text('请以所有者身份登录 DSH，并从同源的设置页面重试。',
         'Sign in as the DSH owner and retry from the settings page on the same origin.')}
     </span>}
-    {(view === 'opencode_state_directory' || loginError === 'opencode_state_directory') &&
-      <span role="alert" className="dtr-error">{openCodeDescription('opencode_state_directory', zh)}</span>}
+    {stateError && <span role="alert" className="dtr-error">
+      {openCodeDescription('opencode_state_directory', zh, stateError.reason)}
+    </span>}
     {snapshot && loginError === 'failed' && <span role="alert" className="dtr-error">
       {text('无法核对可派单模型。请检查 OpenCode 的连接后刷新供应商。',
         'Cannot verify models for dispatch. Check the OpenCode connection and refresh providers.')}
     </span>}
-    {view === 'failed' && <span role="alert" className="dtr-error">{text(`服务不可用或未通过校验。请确认本机官方 Linux x64 OpenCode（${openCodeVersions}）服务已运行，且与命令行版本一致。`,
+    {failure?.error === 'failed' && <span role="alert" className="dtr-error">{text(`服务不可用或未通过校验。请确认本机官方 Linux x64 OpenCode（${openCodeVersions}）服务已运行，且与命令行版本一致。`,
       `Service unavailable or unverified. Use matching official Linux x64 OpenCode CLI and service builds (${openCodeVersions}).`)}</span>}
     <span role="status">{view === 'loading' ? text('正在核对本机服务。', 'Checking the local service.')
       : snapshot && !ready ? text('目录暂未就绪。请稍后重试，空列表不能说明是否已登录。',

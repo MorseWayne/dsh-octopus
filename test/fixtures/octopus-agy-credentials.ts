@@ -55,8 +55,11 @@ export async function verifyNativeCredentialRouting(t: TestContext, source: 'hos
   }
   for (const id of ['acct-a', 'acct-b']) {
     const dir = join(storage, 'accounts', id, '.gemini', 'antigravity-cli');
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Both layouts need the original isolated /usage fallback (refresh-only fixtures).
+    const name = id === 'acct-a' ? 'antigravity-oauth-token' : 'antigravity-oauth-token-unified';
+    writeFileSync(join(dir, name), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }), { mode: 0o600 });
+    if (id === 'acct-b') writeFileSync(join(dir, name + '-session'), '', { mode: 0o600 });
   }
   writeFileSync(join(storage, 'accounts.json'), JSON.stringify({ version: 1, accounts:
     ['acct-a', 'acct-b'].map(id => ({ id, label: id, enabled: true, createdAt: 1, updatedAt: 1 })) }));

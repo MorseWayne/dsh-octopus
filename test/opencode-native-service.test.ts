@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { verifyDigest, OPENCODE_ELF_SHA256 } from '../src/adapter/engines/opencode/pinned-cli.ts';
 import { projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
 import { nativeSendMs } from '../src/core/opencode-native-text.ts';
-import { openCodeMessage } from '../src/core/opencode.ts';
+import { OpenCodeFailure, openCodeMessage } from '../src/core/opencode.ts';
 import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
 import { publicSnapshot, OPENCODE_PROVIDERS_PATH } from '../src/core/opencode-providers.ts';
 
@@ -51,7 +51,7 @@ function fixture() {
   const tcp = '  1: 0100007F:2000 0100007F:4000 01 0:0 00:0 0 ' + uid + ' 0 777';
   const state = {
     file: { ...descriptor }, mode: 0o600, dirMode: 0o700, owner: uid, links: 1, symlink: false,
-    directories: new Map<string, { uid?: number; mode?: number; notDirectory?: boolean; link?: boolean }>(),
+    directories: new Map<string, { uid?: number; mode?: number; notDirectory?: boolean; link?: boolean; errno?: string }>(),
     mounts: new Map<string, string>(), directoryOwner: uid,
     exe: 'verified', current: image, procOwner: uid, tcp, peer: 'socket:[777]', verified: 0,
     initialTcp: [] as string[],
@@ -77,7 +77,8 @@ function fixture() {
       if (directory && p !== '/proc/123') {
         assert.ok(flags & 0x200000);
         if (p !== '/') assert.match(raw, /^\/proc\/self\/fd\/\d+\/[^/]+$/);
-        if (entry?.link) throw new Error('ELOOP ' + privateData);
+        const code = entry?.link ? 'ENOTDIR' : entry?.errno;
+        if (code) throw Object.assign(new Error(code + ' ' + privateData + ' ' + p), { code });
       }
       const data = Buffer.from(p === config ? JSON.stringify(state.file) : p === '/proc/net/tcp' ? state.initialTcp.shift() ?? state.tcp :
         p === '/proc/123/status' ? 'Uid:\t' + [uid,uid,uid,uid].join('\t') + '\n' : '');
@@ -213,23 +214,27 @@ nativeTest('one verified provider read updates all signed-in choices without ano
   assert.equal(mock.state.sent.length, 8);
 });
 
-nativeTest('a private state parent permits an ordinary 0775 leaf but never relaxes service.json or peer checks', async () => {
-  for (const failure of ['mode', 'owner', 'links', 'symlink', 'size', 'mount', 'peer', '']) {
+for (const mode of [0o750, 0o755, 0o775]) nativeTest(
+  `state mode ${mode.toString(8)} preserves service.json, process and peer checks`, async () => {
+  const protectedGroup = mode === 0o775;
+  for (const failure of ['mode', 'owner', 'links', 'symlink', 'size', 'process', 'peer', ...(protectedGroup ? ['mount'] : []), '']) {
     mock = fixture();
     const { state, handles } = mock;
-    state.directories.set(stateRoot, { mode: 0o700 });
-    state.dirMode = 0o775;
+    if (protectedGroup) state.directories.set(stateRoot, { mode: 0o700 });
+    state.dirMode = mode;
     if (failure === 'mode') state.mode = 0o640;
     if (failure === 'owner') state.owner = -1;
     if (failure === 'links') state.links = 2;
     if (failure === 'symlink') state.symlink = true;
     if (failure === 'size') state.file.id = 'x'.repeat(4096);
     if (failure === 'mount') state.mounts.set(stateDir + '/service.json', '20');
+    if (failure === 'process') state.procOwner = -1;
     if (failure === 'peer') state.peer = 'socket:[999]';
     const response = await route().fetch(post());
     assert.equal(response.status, failure ? 409 : 200, failure);
     if (failure) assert.deepEqual(await response.json(), { error: 'service_unavailable' });
     assert.deepEqual(state.paths.slice(0, 6), ['/', home, home + '/.local', stateRoot, stateDir, stateDir + '/service.json']);
+    assert.equal(state.connects, failure === 'peer' ? 1 : failure ? 0 : 4);
     assert.equal(state.sent.length, failure ? 0 : 4);
     assert.equal(handles.size, 0);
   }
@@ -247,8 +252,17 @@ nativeTest('native state and data require a trusted path and a same-mount privat
     const check = async (allowed: boolean) => {
       mock.state.directoryOwner = uid;
       const opened = openNativeDirectory(kind, home, uid, lifetime);
-      if (allowed) await (await opened).directory.close();
-      else await assert.rejects(opened, { code, message: openCodeMessage(code) });
+      if (allowed) {
+        const result = await opened;
+        await result.directory.close();
+        assert.equal(result.privateMount, mock.state.dirMode & 0o020 ? '10' : undefined);
+      } else await assert.rejects(opened, error => {
+        assert.ok(error instanceof OpenCodeFailure);
+        assert.equal(error.code, code);
+        assert.equal(!!error.stateReason, kind === 'state');
+        assert.equal(error.message, openCodeMessage(code, false, error.stateReason));
+        return true;
+      });
       assert.equal(mock.handles.size, 0);
     };
     assert.match(openCodeMessage(code, true), kind === 'state' ? /状态目录/ : /数据目录/);
@@ -258,7 +272,11 @@ nativeTest('native state and data require a trusted path and a same-mount privat
     const { directories, mounts } = mock.state;
     await check(true); // 0700 needs no private parent.
     assert.equal(mock.state.paths.at(-1), leaf);
-    for (const mode of [0o750, 0o755]) {
+    for (const mode of [0o711, 0o750, 0o751, 0o755]) {
+      mock.state.dirMode = mode;
+      await check(true);
+    }
+    for (const mode of [0o1700, 0o2750, 0o4755]) {
       mock.state.dirMode = mode;
       await check(kind === 'data');
     }
@@ -304,8 +322,10 @@ nativeTest('native state and data require a trusted path and a same-mount privat
     await check(true); // A new barrier can establish protection again.
     mounts.set(root, '');
     await check(false);
-    mock.state.dirMode = 0o700;
-    await check(true);
+    for (const mode of [0o700, 0o750, 0o755]) {
+      mock.state.dirMode = mode;
+      await check(true); // No private mount evidence required.
+    }
 
     mock = fixture();
     mock.state.dirMode = 0o775;
@@ -328,7 +348,34 @@ nativeTest('native state and data require a trusted path and a same-mount privat
   }
 });
 
-nativeTest('catalog and login expose only a state directory code, then permit an explicit retry', async () => {
+nativeTest('state errors identify the remedy without revealing the path or opening service.json', async () => {
+  const code = 'opencode_state_directory';
+  for (const [path, entry, reason, en, zh] of [
+    [stateRoot, { errno: 'ENOENT' }, 'missing', /created/, /创建/],
+    [stateRoot, { errno: 'EACCES' }, 'access', /traverse/, /执行权限/],
+    [stateRoot, { link: true }, 'path', /symlinks/, /符号链接/],
+    [stateRoot, { mode: 0o775 }, 'parent', /parent/, /上级目录/],
+    [stateDir, { uid: -1 }, 'owner', /owns/, /所有者/],
+    [stateDir, { mode: 0o757 }, 'mode', /public write/, /其他用户写权限/],
+    [stateDir, { mode: 0o2755 }, 'mode', /special permission bits/, /特殊权限位/],
+    [stateDir, { mode: 0o775 }, 'group', /group write.*0700.*same mount/, /组写权限.*同一挂载点.*0700/],
+    [stateRoot, { errno: 'EIO' }, undefined, /0700.*0750.*0755/, /0700.*0750.*0755/],
+  ] as const) {
+    mock = fixture();
+    mock.state.dirMode = 0o755;
+    mock.state.directories.set(path, entry);
+    const response = await route().fetch(post());
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: code, ...(reason && { reason }) });
+    assert.match(openCodeMessage(code, false, reason), en);
+    assert.match(openCodeMessage(code, true, reason), zh);
+    assert.ok(!mock.state.paths.includes(stateDir + '/service.json'));
+    assert.equal(mock.state.connects, 0);
+    assert.equal(mock.handles.size, 0);
+  }
+});
+
+nativeTest('catalog and login expose only fixed state directory diagnostics, then permit an explicit retry', async () => {
   const login = createNativeLogin(() => 'fixture', () => false);
   const access = openCodeLoginRoute(lifetime, login);
   const handler = route();
@@ -337,7 +384,7 @@ nativeTest('catalog and login expose only a state directory code, then permit an
   for (const response of [await handler.fetch(post()), await access.fetch(query)]) {
     assert.equal(response.status, 409);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.deepEqual(await response.json(), { error: 'opencode_state_directory' });
+    assert.deepEqual(await response.json(), { error: 'opencode_state_directory', reason: 'path' });
   }
   await assert.rejects(login.status(), { code: 'opencode_state_directory' });
   assert.equal(mock.state.connects, 0);
@@ -354,6 +401,11 @@ test('the native client recognizes only the fixed 409 directory code and clears 
   const store = createNativeLoginStore((_, signal) => nativeResponse(response, true, signal));
   assert.equal(await store.refresh(), false);
   assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: code });
+  for (const reason of ['group', privateData, '__proto__', { message: privateData }]) {
+    response = Response.json({ error: code, reason }, { status: 409 });
+    await store.refresh();
+    assert.deepEqual(store.snapshot(), { loaded: true, busy: false, error: code, ...(reason === 'group' && { reason }) });
+  }
   for (const invalid of [failure(privateData), failure(code, 502), failure('opencode_data_directory')]) {
     response = invalid;
     await store.refresh();

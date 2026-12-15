@@ -1,16 +1,22 @@
 import { randomUUID } from 'node:crypto'
 import { linkSync, lstatSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { LEGACY_TOKEN, UNIFIED_SESSION, UNIFIED_TOKEN } from './account-credentials.ts'
 import { withManagedDirectory } from './account-installation-id.ts'
 
 /** Only explicit auth leaves may be replaced. Never move the managed HOME, settings tree or brain. */
-export interface AuthLeaf { dir: string; name: 'antigravity-oauth-token' | 'settings.json' | 'acp-auth-state.json'; json?: unknown }
+export type AuthLeaf = { dir: string } & (
+  | { name: typeof LEGACY_TOKEN | typeof UNIFIED_TOKEN | 'settings.json' | 'acp-auth-state.json'; json?: unknown }
+  | { name: typeof UNIFIED_SESSION; bytes?: Buffer }
+)
 
 export function replaceAuthLeaves(root: string, leaves: AuthLeaf[], publish: () => void): void {
   function install(i: number): void {
     const leaf = leaves[i]
     if (!leaf) { publish(); return }
-    const installed = withManagedDirectory(root, leaf.dir, leaf.json !== undefined, anchor => {
+    const content = leaf.name === UNIFIED_SESSION ? leaf.bytes
+      : leaf.json === undefined ? undefined : JSON.stringify(leaf.json) + '\n'
+    const installed = withManagedDirectory(root, leaf.dir, content !== undefined, anchor => {
       const dst = path.join(anchor, leaf.name)
       const old = lstatSync(dst, { throwIfNoEntry:false })
       if (old && (!old.isFile() || old.nlink !== 1 || (process.getuid && old.uid !== process.getuid()))) throw new Error('隔离账号认证文件不安全')
@@ -18,8 +24,8 @@ export function replaceAuthLeaves(root: string, leaves: AuthLeaf[], publish: () 
       const tmp = path.join(anchor, `.auth-new-${randomUUID()}`)
       let staged = false, backed = false, applied = false, rollbackFailed = false
       try {
-        if (leaf.json !== undefined) {
-          writeFileSync(tmp, JSON.stringify(leaf.json) + '\n', { flag:'wx', mode:0o600 }); staged = true
+        if (content !== undefined) {
+          writeFileSync(tmp, content, { flag:'wx', mode:0o600 }); staged = true
           if (old) { linkSync(dst, backup); backed = true }
           renameSync(tmp, dst); staged = false; applied = true
         } else if (old) { renameSync(dst, backup); backed = true; applied = true }

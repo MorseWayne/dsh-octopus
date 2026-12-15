@@ -1,15 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  closeSync,
-  constants,
-  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readdirSync,
   readFileSync,
-  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -34,6 +29,9 @@ import {
   AGY_CLI_STORE, InvalidInstallationIdError, assertIndependentAccountHome, ensureInstallationId, readInstallationId,
   withManagedDirectory, withPreservedInstallationId,
 } from './account-installation-id.ts'
+import {
+  OAUTH_TOKENS, OAUTH_STORES, UNIFIED_SESSION, UNIFIED_TOKEN, oauthRevision, readCliSettings, readSelectedOAuth,
+} from './account-credentials.ts'
 import { replaceAuthLeaves, type AuthLeaf } from './account-auth-transaction.ts'
 import { fetchViaEnvProxy } from './egress-guard.ts'
 
@@ -121,78 +119,81 @@ export function readAccountAuthFromHome(home: string, expected?: AccountAuthMeth
   return candidate.metadata
 }
 
+export function credentialEmail({ root, token }: NonNullable<ReturnType<typeof readSelectedOAuth>>) {
+  return cleanEmail(root.id_token_email) ?? cleanEmail(token.id_token_email) ?? cleanEmail(root.email) ?? cleanEmail(token.email)
+    ?? cleanEmail(decodeJwtPayload(token.id_token ?? root.id_token)?.email)
+}
+
+// Compare only known identity fields after native session selection. Explicit
+// login and takeover read the new identity without binding it to the old record.
+export function matchesManagedIdentity(profile: AccountProfileConfig | undefined, actual: Pick<AccountProfileConfig, 'email' | 'gcpProjectId'>) {
+  if (profile?.source !== 'managed') return true
+  const email = cleanEmail(profile.email)
+  if (email && actual.email && email.toLowerCase() !== actual.email.toLowerCase()) return false
+  const project = validateGcpProjectId(profile.gcpProjectId)
+  return !project.ok || !actual.gcpProjectId || project.value === actual.gcpProjectId
+}
+
 function firstValidCredential(home:string, expected?:AccountAuthMethod) {
-  for (const {root, token, store} of localOAuthFiles(home)) {
-    const business = root.auth_method === 'gcp'
-    if (!business && root.auth_method !== undefined && root.auth_method !== 'consumer') continue
-    const authMethod = business ? 'oauth-business' : 'oauth-personal'
-    if ((expected && expected !== authMethod) || !hasTokenMaterial({token})) continue
-    const settings = business ? readLocalOAuthFileAt(home, ['.gemini', AGY_CLI_STORE, 'settings.json'])?.root : undefined
-    const gcp = settings?.gcp as Record<string,unknown> | undefined
-    const project = validateGcpProjectId(root.project_id), userTier = cleanIdentityField(root.user_tier)
-    if (business && !project.ok && !userTier) continue
-    return {root, store, metadata:{ ...metadata({authMethod, gcpProjectId: business ? root.project_id || gcp?.project : undefined, gcpLocation:business ? root.region || gcp?.location : undefined,
-      userTier, tierDisplayName:root.tier_display_name}), email:cleanEmail(root.id_token_email) ?? cleanEmail(root.email) ?? cleanEmail(token.email),
-      authStatus:'logged_in' as const }}
+  const selected = readSelectedOAuth(home)
+  if (!selected) return
+  const {root} = selected
+  const business = root.auth_method === 'gcp'
+  if (!business && root.auth_method !== undefined && root.auth_method !== 'consumer') return undefined
+  const authMethod = business ? 'oauth-business' : 'oauth-personal'
+  if (expected && expected !== authMethod) return
+  const settings = business ? readCliSettings(home) : undefined
+  const gcp = settings?.gcp as Record<string,unknown> | undefined
+  const project = validateGcpProjectId(root.project_id), userTier = cleanIdentityField(root.user_tier)
+  if (business && !project.ok && !userTier) return undefined
+  return {...selected, metadata:{ ...metadata({authMethod, gcpProjectId: business ? root.project_id || gcp?.project : undefined, gcpLocation:business ? root.region || gcp?.location : undefined,
+    userTier, tierDisplayName:root.tier_display_name}), email:credentialEmail(selected),
+    authStatus:'logged_in' as const }}
+}
+
+type Credential = NonNullable<ReturnType<typeof firstValidCredential>>
+
+/** Return only the validated layout, never the credential material. */
+export function accountCredentialLayout(home: string, expected?: AccountProfileConfig | AccountAuthMethod) {
+  const profile = typeof expected === 'string' ? undefined : expected
+  const credential = firstValidCredential(home, typeof expected === 'string' ? expected : profile?.authMethod)
+  if (!credential || !matchesManagedIdentity(profile, credential.metadata)) return
+  const { store, name, session } = credential
+  return { store, name, hasSession: session !== undefined }
+}
+
+function missingSession(home: string, credential: Credential): AuthLeaf[] {
+  if (credential.name !== UNIFIED_TOKEN || credential.session !== undefined) return []
+  return [{ dir: path.join(home, '.gemini', credential.store), name: UNIFIED_SESSION, bytes: Buffer.alloc(0) }]
+}
+
+/** A fresh HOME already contains its selected files. For re-login, install the same
+ * names in the same store and retire stale auth leaves in both stores atomically. */
+function credentialLeaves(home: string, credential: Credential, fresh: boolean): AuthLeaf[] {
+  const leaves: AuthLeaf[] = []
+  for (const store of OAUTH_STORES) {
+    const dir = path.join(home, '.gemini', store)
+    for (const name of OAUTH_TOKENS) {
+      const selected = store === credential.store && name === credential.name
+      if (!fresh || !selected) leaves.push({ dir, name, json: selected ? credential.root : undefined })
+    }
+    if (store !== credential.store || credential.name !== UNIFIED_TOKEN) leaves.push({ dir, name: UNIFIED_SESSION })
+    else if (fresh) leaves.push(...missingSession(home, credential))
+    else leaves.push({ dir, name: UNIFIED_SESSION, bytes: credential.session ?? Buffer.alloc(0) })
+    const methodId = credential.metadata.authMethod
+    const active = store === (methodId === 'oauth-business' ? AGY_CLI_STORE : credential.store)
+    if (!fresh || !active) leaves.push({ dir: path.join(dir, 'cache'), name: 'acp-auth-state.json', json: active ? {methodId} : undefined })
   }
-  return undefined
+  return leaves
 }
 
 function credentialFingerprint(credential: ReturnType<typeof firstValidCredential>): string | undefined {
   return credential && createHash('sha256').update(JSON.stringify(credential)).digest('hex')
 }
 
-function* localOAuthFiles(accountHome: string) {
-  if (!accountHome || !path.isAbsolute(accountHome)) return
-  for (const store of ['antigravity-cli', 'antigravity-acp']) {
-    const parsed = readLocalOAuthFile(accountHome, store)
-    if (parsed) yield {...parsed,store}
-  }
-}
-
-function readLocalOAuthFileAt(baseDir: string, relativeParts: readonly string[]) {
-  if (!baseDir || !path.isAbsolute(baseDir)) return null
-  const tokenFile = path.join(baseDir, ...relativeParts)
-  let fd: number | undefined
-  try {
-    if (realpathSync(baseDir) !== path.resolve(baseDir) || realpathSync(tokenFile) !== tokenFile) return null
-    const info = lstatSync(tokenFile)
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size <= 0 || info.size > 64 * 1024) return null
-    if (process.getuid && info.uid !== process.getuid()) return null
-    fd = openSync(tokenFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const opened = fstatSync(fd)
-    if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size || opened.uid !== info.uid) return null
-    const buf = Buffer.alloc(opened.size)
-    try {
-      if (readSync(fd, buf, 0, buf.length, 0) !== buf.length || fstatSync(fd).mtimeMs !== opened.mtimeMs) return null
-      const parsed: unknown = JSON.parse(buf.toString('utf8'))
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-      const root = parsed as Record<string, unknown>
-      const nested = root.token
-      const token = nested && typeof nested === 'object' && !Array.isArray(nested) ? nested as Record<string, unknown> : root
-      return { root, token }
-    } finally {
-      buf.fill(0)
-    }
-  } catch {
-    return null
-  } finally {
-    if (fd !== undefined) closeSync(fd)
-  }
-}
-
-function readLocalOAuthFile(home: string, store: string) {
-  return readLocalOAuthFileAt(home, ['.gemini', store, 'antigravity-oauth-token'])
-}
-
-function hasTokenMaterial(parsed: { token: Record<string, unknown> } | null): boolean {
-  if (!parsed) return false
-  return [parsed.token.access_token, parsed.token.refresh_token].some(v => typeof v === 'string' && v.trim())
-}
-
 export function inspectAccountAuthStatus(profile: AccountProfileConfig): AccountAuthStatus {
   if (!profile.homeDir) return 'unknown'
-  return hasLocalOAuthTokenFile(profile.homeDir, profile.authMethod) ? 'logged_in' : 'not_logged_in'
+  return accountCredentialLayout(profile.homeDir, profile) ? 'logged_in' : 'not_logged_in'
 }
 
 export interface DetectedGoogleIdentity {
@@ -257,20 +258,13 @@ export async function detectAccountIdentityFromHome(
   let name: string | undefined
   let accessToken: string | undefined
 
-  for (const { root, token } of localOAuthFiles(accountHome)) {
-    email = cleanEmail(root.id_token_email) ?? cleanEmail(root.email) ?? cleanEmail(token.email)
-    name = cleanIdentityField(root.name) ?? cleanIdentityField(token.name)
-    if (!email) {
-      const claims = decodeJwtPayload(token.id_token ?? root.id_token)
-      email = cleanEmail(claims?.email)
-      name ??= cleanIdentityField(claims?.name)
-    }
-    if (email) break
-    if (typeof token.access_token === 'string' && token.access_token.trim()) {
-      accessToken = token.access_token.trim()
-      break
-    }
-  }
+  const selected = firstValidCredential(accountHome, 'oauth-personal')
+  if (!selected) return {}
+  const { root, token } = selected
+  email = selected.metadata.email
+  name = cleanIdentityField(root.name) ?? cleanIdentityField(token.name)
+  name ??= cleanIdentityField(decodeJwtPayload(token.id_token ?? root.id_token)?.name)
+  if (!email && typeof token.access_token === 'string') accessToken = token.access_token.trim()
 
   if (!email) {
     email = extractEmailFromCliOutput(opts?.outputText)
@@ -568,12 +562,16 @@ export class AccountStore {
     return this.commitPending(opts)
   }
 
+  guardManagedLogin(id: string) {
+    this.ensureLoaded()
+    return this.guardTargetRevision(() => this.accounts.find(a => a.id === id))
+  }
+
   private guardTargetRevision(lookup: () => ManagedAccountRecord | undefined) {
     const target = lookup()
     // Store mutations replace just the affected record. Also watch both on-disk token stores
     // for an external/native refresh that did not change the manifest. Unrelated accounts may proceed.
-    const credentials = () => target && createHash('sha256')
-      .update(JSON.stringify([...localOAuthFiles(this.resolveManagedAccountHome(target.id))])).digest('hex')
+    const credentials = () => target && oauthRevision(this.resolveManagedAccountHome(target.id))
     const before = credentials()
     return () => {
       if (lookup() !== target || credentials() !== before) throw new AccountStoreError('目标账号在登录或核验期间已更改，原账号未覆盖，请重试', 409)
@@ -587,10 +585,15 @@ export class AccountStore {
     signal.throwIfAborted()
     const home = this.resolvePendingAccountHome(opts.pendingId)
     assertIndependentAccountHome(home)
-    const local = readAccountAuthFromHome(home, 'oauth-business')
-    if (local.authStatus !== 'logged_in') throw new AccountStoreError('未找到完整的企业登录凭据，账号未保存', 409)
-    this.writeBusinessSettings(home, { ...local, gcpProjectId: local.gcpProjectId ?? opts.gcpProjectId,
-      gcpLocation: local.gcpLocation ?? opts.gcpLocation ?? 'global' })
+    const credential = firstValidCredential(home, 'oauth-business')
+    if (!credential) throw new AccountStoreError('未找到完整的企业登录凭据，账号未保存', 409)
+    const local = credential.metadata
+    replaceAuthLeaves(this.accountsRootDir, [
+      ...missingSession(home, credential),
+      ...this.businessSettings(home, { ...local, gcpProjectId: local.gcpProjectId ?? opts.gcpProjectId,
+        gcpLocation: local.gcpLocation ?? opts.gcpLocation ?? 'global' }),
+    ], () => {})
+    const revision = oauthRevision(home)
     const proof = credentialFingerprint(firstValidCredential(home, 'oauth-business'))
     if (!proof) throw new AccountStoreError('企业登录凭据已更改，请重试', 409)
     this.ensureLoaded()
@@ -600,6 +603,7 @@ export class AccountStore {
     const catalog = await verify(home, signal)
     signal.throwIfAborted()
     assertUnchanged()
+    if (revision !== oauthRevision(home)) throw new AccountStoreError('企业登录凭据在核验期间已更改，账号未保存', 409)
     return { account: this.commitPending({ ...opts, authMethod: 'oauth-business' }, proof), catalog }
   }
 
@@ -620,12 +624,12 @@ export class AccountStore {
     assertIndependentAccountHome(pendingHome)
     const credential = firstValidCredential(pendingHome, opts.authMethod)
     if (proof && proof !== credentialFingerprint(credential)) throw new AccountStoreError('企业登录凭据在核验期间已更改，账号未保存', 409)
-    const local: ReturnType<typeof readAccountAuthFromHome> = credential?.metadata ?? {authMethod:opts.authMethod,authStatus:'not_logged_in'}
+    if (!credential) throw new AccountStoreError('未找到对应登录方式的完整隔离凭据，原账号未更改',409)
+    const local = credential.metadata
     if (local.authMethod === 'oauth-business') {
       local.gcpProjectId ??= opts.gcpProjectId
       local.gcpLocation ??= opts.gcpLocation ?? 'global'
     }
-    if ((opts.authMethod || opts.targetAccountId) && local.authStatus !== 'logged_in') throw new AccountStoreError('未找到对应登录方式的完整隔离凭据，原账号未更改',409)
     const email = local.email ?? cleanEmail(opts.email)
     const authMethod = local.authMethod ?? opts.authMethod ?? 'oauth-personal'
     const existing = this.pendingTarget(opts.targetAccountId, email, authMethod, local.gcpProjectId)
@@ -667,13 +671,16 @@ export class AccountStore {
     const targetCliStore = path.join(targetHome, '.gemini', AGY_CLI_STORE)
     // The OAuth child has exited. Recheck both trees rather than trusting paths checked before login.
     assertIndependentAccountHome(pendingHome)
-    if (authMethod === 'oauth-business' && !existing && !proof) this.writeBusinessSettings(pendingHome, local)
+    if (authMethod === 'oauth-business' && !existing && !proof) {
+      replaceAuthLeaves(this.accountsRootDir, this.businessSettings(pendingHome, local), () => {})
+    }
+    const retainedHome = existing ? undefined : lstatSync(targetHome, { throwIfNoEntry: false })
     const previousId = withManagedDirectory(this.accountsRootDir, targetCliStore, false, readInstallationId)
     const now = Date.now()
     const proxyUrl = opts.proxyUrl === undefined ? existing?.proxyUrl : proxyChecked.value
     const record: ManagedAccountRecord = {
       id,
-      ...local, authMethod, authVerification: proof ? 'verified' : local.authStatus === 'logged_in' ? 'local_only' : 'unverified',
+      ...local, authMethod, authVerification: proof ? 'verified' : 'local_only',
       label: cleanIdentityField(opts.label) ?? existing?.label ?? label,
       ...(email ? { email } : {}),
       enabled: existing?.enabled ?? true,
@@ -682,14 +689,9 @@ export class AccountStore {
       updatedAt: now,
     }
     const nextList = existing ? this.accounts.map(a => a === existing ? record : a) : [...this.accounts, record]
-    if (existing && credential) {
-      const leaves: AuthLeaf[] = []
-      const canonicalStore = authMethod === 'oauth-business' ? AGY_CLI_STORE : credential.store
-      for (const name of [AGY_CLI_STORE, 'antigravity-acp']) {
-        const dir = path.join(targetHome,'.gemini',name)
-        leaves.push({dir, name:'antigravity-oauth-token', json:name === canonicalStore ? credential.root : undefined},
-          {dir:path.join(dir,'cache'), name:'acp-auth-state.json', json:name === canonicalStore ? {methodId:authMethod} : undefined})
-      }
+    if (existing) {
+      this.ensureManagedAccountHome(id)
+      const leaves = credentialLeaves(targetHome, credential, false)
       leaves.push({dir:targetCliStore,name:'settings.json',json:this.mergedAuthSettings(targetHome,local,authMethod,pendingHome)})
       replaceAuthLeaves(this.accountsRootDir,leaves,() => this.persist(nextList,opts.targetAccountId ? this.preferredAccountId : id))
       this.cleanupPendingAccountHome(opts.pendingId)
@@ -700,24 +702,22 @@ export class AccountStore {
         const source = path.join(root, path.basename(pendingHome))
         const target = path.join(root, path.basename(targetHome))
         return withPreservedInstallationId(store, root, previousId, () => {
-          // Stage the old (or orphaned) HOME until both renames and metadata write succeed.
-          let backup: string | undefined
-          if (lstatSync(target, { throwIfNoEntry: false })) {
-            backup = path.join(root, `.backup-${randomUUID()}`)
-            renameSync(target, backup)
-          }
+          // A removed account may have retained its data. Keep it separate from
+          // the new registration, even when both emails produce the same ID.
+          const current = lstatSync(target, { throwIfNoEntry: false })
+          if (current?.dev !== retainedHome?.dev || current?.ino !== retainedHome?.ino)
+            throw new AccountStoreError('目标账号目录已更改，请重试', 409)
+          const backup = retainedHome && path.join(root, `.backup-${randomUUID()}`)
+          if (backup) renameSync(target, backup)
           let installed = false
           try {
             renameSync(source, target)
             installed = true
-            this.persist(nextList, id)
+            replaceAuthLeaves(this.accountsRootDir, credentialLeaves(targetHome, credential, true), () => this.persist(nextList, id))
           } catch (err) {
             if (installed) renameSync(target, source)
             if (backup) renameSync(backup, target)
             throw err
-          }
-          if (backup) {
-            try { rmSync(backup, { recursive: true }) } catch { this.log?.('could not remove superseded managed account HOME backup') }
           }
           return { ...record }
         })
@@ -729,11 +729,11 @@ export class AccountStore {
 
   private mergedAuthSettings(home:string, meta:AccountAuthMetadata, method:AccountAuthMethod, stagedHome?:string) {
     const parts = ['.gemini', AGY_CLI_STORE, 'settings.json']
-    const parsed = readLocalOAuthFileAt(home,parts)
+    const parsed = readCliSettings(home)
     if (!parsed && lstatSync(path.join(home,...parts), {throwIfNoEntry:false})) throw new AccountStoreError('隔离设置文件不安全或无效',409)
     // Existing settings own every non-auth field. A brand-new manual target (no
     // settings yet) may adopt the settings its native terminal just initialized.
-    const settings = parsed?.root ?? (stagedHome ? readLocalOAuthFileAt(stagedHome,parts)?.root : undefined) ?? {}
+    const settings = parsed ?? (stagedHome ? readCliSettings(stagedHome) : undefined) ?? {}
     const obj = (v:unknown) => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,unknown> : {}
     settings.auth = {...obj(settings.auth),type:method}
     if (method === 'oauth-business') settings.gcp = {...obj(settings.gcp),project:meta.gcpProjectId,location:meta.gcpLocation ?? 'global'}
@@ -741,14 +741,12 @@ export class AccountStore {
     return settings
   }
 
-  private writeBusinessSettings(home: string, meta: AccountAuthMetadata): void {
-    const settings = this.mergedAuthSettings(home,meta,'oauth-business')
-    const write = (dir:string, name:string, value:unknown) => withManagedDirectory(this.accountsRootDir,dir,true,anchor => {
-      const tmp = path.join(anchor, `.settings-${randomUUID()}`)
-      writeFileSync(tmp,JSON.stringify(value)+'\n',{flag:'wx',mode:0o600}); renameSync(tmp,path.join(anchor,name))
-    })
-    const store = path.join(home,'.gemini',AGY_CLI_STORE)
-    write(store,'settings.json',settings); write(path.join(store,'cache'),'acp-auth-state.json',{methodId:'oauth-business'})
+  private businessSettings(home: string, meta: AccountAuthMetadata): AuthLeaf[] {
+    const dir = path.join(home, '.gemini', AGY_CLI_STORE)
+    return [
+      { dir, name: 'settings.json', json: this.mergedAuthSettings(home, meta, 'oauth-business') },
+      { dir: path.join(dir, 'cache'), name: 'acp-auth-state.json', json: {methodId:'oauth-business'} },
+    ]
   }
 
   setAuthVerification(id: string, authVerification: AccountVerificationStatus): void {
@@ -795,7 +793,7 @@ export class AccountStore {
     const proxyArgs = proxyUrl
       ? [...proxyKeys.map(key => `${key}=${safeProxy ? quote(safeProxy) : '"${AGY_MANUAL_PROXY:?请先在终端安全设置 AGY_MANUAL_PROXY}"'}`), 'NO_PROXY=localhost,127.0.0.1,::1']
       : [...proxyKeys,'NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy'].map(key => `\${${key}:+${key}="$${key}"}`)
-    const cmd = ['env -i', 'PATH="$PATH"', 'TERM="${TERM:-xterm}"', `HOME=${quote(home)}`, `XDG_CONFIG_HOME=${quote(path.join(home,'.config'))}`, `SSH_CONNECTION=${quote(MANAGED_ACCOUNT_SSH_SENTINEL)}`, 'AGY_ACP_FORCE_FILE_STORAGE=1', 'AGY_CLI_DISABLE_AUTO_UPDATE=1','BROWSER=none', ...proxyArgs, quote(opts.bin ?? 'agy')].join(' ')
+    const cmd = ['env -i', 'PATH="$PATH"', 'TERM="${TERM:-xterm}"', `HOME=${quote(home)}`, `XDG_CONFIG_HOME=${quote(path.join(home,'.config'))}`, `SSH_CONNECTION=${quote(MANAGED_ACCOUNT_SSH_SENTINEL)}`, 'AGY_ACP_FORCE_FILE_STORAGE=1', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1', 'AGY_CLI_DISABLE_AUTO_UPDATE=1','BROWSER=none', ...proxyArgs, quote(opts.bin ?? 'agy')].join(' ')
     return {accountId:account.id, manualCommand:cmd}
   }
 
@@ -808,12 +806,15 @@ export class AccountStore {
     if (!existing) throw new AccountStoreError('未找到托管账号',404)
     if (includeManualPending && this.hasManualPendingLogin(id)) return this.commitPendingAccount({pendingId: `manual-${id}`, targetAccountId:id, authMethod:'oauth-business'})
     const home = this.ensureManagedAccountHome(id)
-    const auth = readAccountAuthFromHome(home)
-    if (auth.authMethod === 'oauth-business' && auth.authStatus === 'logged_in') this.writeBusinessSettings(home,auth)
+    const credential = firstValidCredential(home)
+    const auth: ReturnType<typeof readAccountAuthFromHome> = credential?.metadata ?? { authStatus: 'not_logged_in' }
+    const leaves = credential ? missingSession(home, credential) : []
+    if (auth.authMethod === 'oauth-business') leaves.push(...this.businessSettings(home, auth))
     const updated: ManagedAccountRecord = {...existing, email:undefined, gcpProjectId:undefined, gcpLocation:undefined, userTier:undefined, tierDisplayName:undefined, ...auth,
       ...(auth.authStatus === 'logged_in' ? {pendingManualAdd:undefined} : {}),
       authMethod:auth.authMethod ?? existing.authMethod, authVerification: auth.authStatus === 'logged_in' ? 'local_only' : 'unverified', updatedAt:Date.now()}
-    this.persist(this.accounts.map(a => a.id === id ? updated : a)); return updated
+    replaceAuthLeaves(this.accountsRootDir, leaves, () => this.persist(this.accounts.map(a => a.id === id ? updated : a)))
+    return updated
   }
 
   addAccount(

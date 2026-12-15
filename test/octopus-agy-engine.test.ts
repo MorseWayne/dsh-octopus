@@ -167,8 +167,8 @@ test('confined read-only AGY delegation accepts default mode, downgrades auto mo
   const stateDir = join(h.directory, 'mode-state');
   const storage = join(stateDir, 'agy-acp');
   const homeA = join(storage, 'accounts', 'acct-a');
-  mkdirSync(join(homeA, '.gemini', 'antigravity-cli'), { recursive: true });
-  writeFileSync(join(homeA, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
+  mkdirSync(join(homeA, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(homeA, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }), { mode: 0o600 });
   writeFileSync(join(storage, 'accounts.json'), JSON.stringify({ version: 1, accounts: [
     { id: 'acct-a', label: 'A', enabled: true, createdAt: 1, updatedAt: 1 },
   ] }));

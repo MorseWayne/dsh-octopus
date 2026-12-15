@@ -6,7 +6,8 @@ import {
   loginProvider,
   type NativeLoginStatus,
 } from '../core/opencode-login.ts';
-import { canProjectLogin, isOpenCodeEffortId, nativeCatalogDiagnostic, OpenCodeFailure } from '../core/opencode.ts';
+import { canProjectLogin, isOpenCodeEffortId, nativeCatalogDiagnostic, isStateDirectoryReason,
+  OpenCodeFailure, type StateDirectoryReason } from '../core/opencode.ts';
 import { OPENCODE_PROVIDERS_PATH, modelLimit, providerLimit } from '../core/opencode-providers.ts';
 import { AccountRequestError } from './account-client.ts';
 
@@ -14,11 +15,13 @@ const NATIVE_LOGIN_TIMEOUT_MS = 20_000;
 export type NativeLoginAction = { action: 'status' | 'refresh' };
 
 export type NativeRequestError = 'denied' | 'failed' | 'opencode_state_directory';
+export type NativeRequestFailure = { error: NativeRequestError; reason?: StateDirectoryReason };
 
 export interface NativeLoginState {
   status?: NativeLoginStatus;
   busy: boolean;
   error?: NativeRequestError;
+  reason?: StateDirectoryReason;
   loaded: boolean;
 }
 
@@ -100,7 +103,7 @@ export async function nativeResponse(response: Response, json: boolean, deadline
     if (json && response.status === 409) {
       const body = await response.json().catch(() => undefined);
       if (body?.error === 'opencode_state_directory')
-        throw new OpenCodeFailure(body.error);
+        throw new OpenCodeFailure(body.error, isStateDirectoryReason(body.reason) ? body.reason : undefined);
     }
     throw new AccountRequestError(response.status || 502);
   }
@@ -112,6 +115,12 @@ export async function nativeResponse(response: Response, json: boolean, deadline
 export function nativeRequestError(error: unknown): NativeRequestError {
   return nativeCatalogDiagnostic(error) ??
     (error instanceof AccountRequestError && [401, 403].includes(error.status) ? 'denied' : 'failed');
+}
+
+export function nativeRequestFailure(cause: unknown): NativeRequestFailure {
+  const error = nativeRequestError(cause);
+  const reason = cause instanceof OpenCodeFailure ? cause.stateReason : undefined;
+  return { error, ...(error === 'opencode_state_directory' && isStateDirectoryReason(reason) && { reason }) };
 }
 
 async function requestLogin(payload: NativeLoginAction | { action: 'canResume'; runId: string; turn: number }, signal: AbortSignal) {
@@ -187,7 +196,7 @@ export function createNativeLoginStore(
       setState({
         busy: false,
         loaded: true,
-        error: nativeRequestError(error),
+        ...nativeRequestFailure(error),
       });
       return false;
     } finally {
