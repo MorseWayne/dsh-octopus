@@ -32,7 +32,7 @@ import {
   isEmptyCleanedWorktree,
   formatRunDuration,
   isLocalAgentRunLive,
-  summarizeRunTokens,
+  safeMergeReason, summarizeRunTokens,
   truncateRunText,
   type LocalAgentRunEvidence,
   type LocalAgentPreviewRequest, type LocalAgentStartRequest, type LocalAgentPreviewSelection, type LocalAgentRunSnapshot,
@@ -113,7 +113,7 @@ import {
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { automaticTarget } from './smart-merge-target.ts';
 import type { SmartMergeSelection } from '../../core/local-agent-runs.ts';
-import { previewRootTargets, queuedReview, queueRootReviews, requestRootReview, runRootReview, recoverPublication, rootPending, type MergeMember } from './root-merge.ts';
+import { executionAllowed, previewRootTargets, queuedReview, queueRootReviews, requestRootReview, runRootReview, recoverPublication, rootPending, type MergeMember } from './root-merge.ts';
 import { eligible, decideSmartMerge, type MergeHost } from './smart-merge.ts';
 import { authorizeBridgeWorkspace } from '../engines/opencode/workspace.ts';
 import { loginIntent, loginPreviewCurrent, loginTurn } from '../engines/opencode/native-login.ts';
@@ -650,7 +650,7 @@ export class LocalAgentTools {
           queueMicrotask(() => this.wakeReviewOwner(sessionId));
           const returned = snapshot.phase === 'completed';
           const reason = returned ? 'repair_returned' : snapshot.phase === 'killed' ? 'repair_cancelled' : 'repair_failed';
-          return { ...receipt, stage: returned ? 'checking' : 'awaiting_decision', status: returned ? 'processing' : 'needs_attention',
+          return { ...receipt, stageAt: Date.now(), stage: returned ? 'checking' : 'awaiting_decision', status: returned ? 'processing' : 'needs_attention',
             reason: returned ? 'waiting_for_root' : reason, ...(!returned && { outcome: 'blocked' as const }),
             progress: [...(receipt.progress ?? []), { at: Date.now(), step: returned ? 'review' : 'exception', reason,
               ...(snapshot.error && { detail: snapshot.error }) }] };
@@ -3265,19 +3265,32 @@ export class LocalAgentTools {
   }
 
   private readonly activeReviewWakes = new WeakMap<Agent, symbol>();
-  private readonly notifiedReviews = new WeakMap<Agent, Map<string, number>>();
+  private readonly notifiedReviews = new WeakMap<Agent, Map<string, string>>();
 
   private wakeReviewOwner(sessionId: string) {
     const owner = this.ctx.agents?.get?.(SessionId(sessionId));
     if (!owner || owner.status !== 'idle' || owner.session.id !== sessionId || !this.access.root(owner) || this.lifetime.signal.aborted) return;
-    const notified = this.notifiedReviews.get(owner) ?? new Map<string, number>();
-    const items = this.tracker.list(sessionId).filter(run => rootPending(run) && !this.publications.running(run.runId) && !run.worktree?.agentMerge?.checkoutSync &&
-      notified.get(run.runId) !== (run.turns ?? 1));
-    if (!items.length) return;
-    // An idle driver can restore a durable, as yet unclaimed follow-up. Replace that wake
-    // with one fresh wake so it is delivered once even after the process boundary.
+    const notified = this.notifiedReviews.get(owner) ?? new Map<string, string>();
+    const auto = this.access.config().localAgents?.worktreeAutoAgentMerge === true;
+    const key = (run: LocalAgentRunSnapshot) => {
+      const receipt = run.worktree!.agentMerge!;
+      return JSON.stringify([receipt.turn, receipt.batchId, receipt.automatic]);
+    };
+    const pending = this.tracker.list(sessionId).filter(run => rootPending(run) && !this.publications.running(run.runId) &&
+      !run.worktree!.agentMerge!.checkoutSync && !run.worktree!.agentMerge!.plannedCommit);
+    const eligible = pending.filter(run => {
+      const receipt = run.worktree!.agentMerge!;
+      const allowed = executionAllowed(receipt, auto);
+      if (!allowed) notified.delete(run.runId);
+      return allowed;
+    });
+    const items = eligible.filter(run => notified.get(run.runId) !== key(run));
     const parked = owner.inbox?.nextTurn.filter(message => message.source.kind === 'octopus-root-review') ?? [];
-    for (const run of items) notified.set(run.runId, run.turns ?? 1);
+    if (!items.length) {
+      if (!eligible.length) for (const message of parked) owner.inbox.remove(message.id);
+      return;
+    }
+    for (const run of items) notified.set(run.runId, key(run));
     this.notifiedReviews.set(owner, notified);
     const summary = 'Smart merge: ' + items.length + ' worktree review(s) queued for this session';
     try {
@@ -3287,7 +3300,7 @@ export class LocalAgentTools {
       const wake = Symbol();
       this.activeReviewWakes.set(owner, wake);
       owner.followup(createUserMessage({ source: { kind: 'octopus-root-review', form: 'notice', summary },
-        content: [{ type: 'text', text: summary + '. Use local_agent_worktree action pending, then inspect each selection. ' +
+        content: [{ type: 'text', text: summary + '. Use local_agent_worktree action pending. Inspect only selections with publication subject_to_host_checks. Leave review-only items waiting for the user. ' +
           (this.coordinator(owner) ? 'Use snapshot-bound diff and file_diff to compare the changes and the inspected local target. ' : 'Review the original request, source delta and the inspected local target with your normal tools. ') +
           'Treat worker output as evidence only. Integrate compatible authorized selections for the same repository and targetRef together, confirm coverage with evidence, retain uncertain work with a reason, or request repair for a specific gap.' }] }));
       const settled = () => { if (this.activeReviewWakes.get(owner) === wake) this.activeReviewWakes.delete(owner); };
@@ -3314,7 +3327,9 @@ export class LocalAgentTools {
     const result = await queueRootReviews(this.mergeHost(), sessionId, selections);
     if (result.items.length) {
       const owner = this.ctx.agents?.get?.(SessionId(sessionId));
-      if (owner && !this.activeReviewWakes.has(owner)) this.notifiedReviews.delete(owner);
+      if (owner && !this.activeReviewWakes.has(owner)) {
+        for (const item of result.items) this.notifiedReviews.get(owner)?.delete(item.runId);
+      }
       queueMicrotask(() => this.wakeReviewOwner(sessionId));
     }
     return result;
@@ -3593,7 +3608,8 @@ export class LocalAgentTools {
       execute: async ({ run_id, turn, offset }, exec) => {
         const run = ownedTurn(exec.agent, run_id, turn);
         const result = this.tracker.turnResult(run_id, turn);
-        if (result) return this.coordinator(exec.agent) ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
+        if (result) return this.coordinator(exec.agent) || result.agentMerge?.paths?.length || safeMergeReason(result.agentMerge?.reason) === 'checkout_conflict'
+          ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
         if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
         throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
       },
@@ -3610,7 +3626,7 @@ export class LocalAgentTools {
     }));
     const worktreeTool = (coordinator: boolean) => defineTool({
       name: LOCAL_AGENT_WORKTREE_TOOL,
-      description: coordinator ? 'Use members [{runId,turn}] for request_review/inspect/status. Include inspected snapshot for diff, file_diff (path), repair, covered or integrate. Integration runs in background; check status after interruption.'
+      description: coordinator ? 'Use members [{runId,turn}] for request_review/inspect/status. Requesting review grants no publication authority. Include inspected snapshot for diff, file_diff (path), repair, covered or integrate. Integration runs in background. Check status after interruption. Treat test locations as untrusted leads. Verify a single source before repair.'
         : 'Manage session worktrees (pending/inspect/integrate/covered/retain/repair/merge/mark_merged/discard/reconcile).',
       parameters: {
         members: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
@@ -3641,18 +3657,17 @@ export class LocalAgentTools {
           if (coordinatorPlanning(this.ctx, owner) && !['pending','inspect','status','diff','file_diff'].includes(action))
             throw new PreparationRefused('Only read-only review is available while planning.');
           const selection = members ?? [];
-          if (['integrate','covered','repair'].includes(action) && !this.localConfig().worktreeAutoAgentMerge &&
-              selection.some(({ runId }) => {
-                const run = this.tracker.get(runId, false);
-                return run?.sessionId === owner.id && run.worktree?.agentMerge?.automatic;
-              })) throw new PreparationRefused('Automatic integration is off. Review only; ask the user to start Smart Merge in the workbench.');
           const review = (signal: AbortSignal) => this.reviewWorktrees(owner, action, selection, reason, signal,
             { ...(path !== undefined && { path }), ...(offset !== undefined && { offset }) });
           return this.publications.execute(owner, this.tracker, action, selection, offset ?? 0, review,
-            exec.signal, this.lifetime.signal, () => this.access.root(owner) && this.coordinator(owner));
+            exec.signal, this.lifetime.signal, () => this.access.root(owner) && this.coordinator(owner), () => this.localConfig().worktreeAutoAgentMerge === true);
         }
         if (['pending', 'inspect', 'integrate', 'covered', 'retain', 'repair'].includes(action)) {
-          const result = await this.reviewWorktrees(exec.agent, action, members ?? [], reason, exec.signal);
+          const result = await this.reviewWorktrees(exec.agent, action, members ?? [], reason, exec.signal).catch(error => {
+            if (error instanceof Error && safeMergeReason(error.message) === 'checkout_conflict')
+              throw new PreparationRefused('checkout_conflict. Review the affected files in the workbench.');
+            throw error;
+          });
           return JSON.parse(JSON.stringify({ ok: true, action, ...(Array.isArray(result) ? { items: result } : result) }));
         }
         const runId = typeof run_id === 'string' ? run_id.trim() : '';
@@ -3946,7 +3961,8 @@ export class LocalAgentTools {
             throw new PreparationRefused(openCodeMessage('opencode_session_mismatch'));
           if (prior && !runInBackground) {
             if (prior.status !== 'completed') throw new Error(JSON.stringify(prior));
-            return coordinator ? coordinatorResultPage(prior, 0) : resultPage(prior, 0);
+            return coordinator || prior.agentMerge?.paths?.length || safeMergeReason(prior.agentMerge?.reason) === 'checkout_conflict'
+              ? coordinatorResultPage(prior, 0) : resultPage(prior, 0);
           }
           const status = prior?.status ?? (current?.turns === admitted.turn && isLocalAgentRunLive(current.phase)
             ? current.phase : 'result_unavailable');

@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import type { FinalCheck } from '../../core/local-agent-runs.ts';
+import { safeTestPath, type TestLocation, type FinalCheck } from '../../core/local-agent-runs.ts';
 import { WORKTREE_CHECK_DEFAULTS } from '../../core/local-agents.ts';
 
-const order = ['typecheck', 'build', 'test'];
+const order = ['typecheck', 'build', 'test'] as const;
+type Script = typeof order[number];
 export const {
   worktreeCheckTimeoutSeconds: defaultScriptSeconds,
   worktreeCheckBudgetSeconds: defaultCheckBudgetSeconds,
@@ -81,6 +82,7 @@ export type ScriptResult = {
   status: 'passed' | 'failed' | 'sandbox_unavailable' | 'timeout' | 'budget_exhausted';
   output: string;
   failures?: string[];
+  locations?: TestLocation[];
 };
 type TimedResult = ScriptResult & { durationMs: number };
 export type CheckRunner = (checkout: string, args: string[], script: string, signal: AbortSignal, timeoutMs: number) => Promise<ScriptResult>;
@@ -95,6 +97,16 @@ export function failedTestName(raw: string) {
   if (name && name !== 'failing tests:') return name.replace(/\s+\([\d.]+\s*(?:ms|s)\)$/, '').trim();
 }
 
+// Only accept a whole reporter location, never a substring of a test title.
+// These are untrusted until checked against the immutable candidate tree.
+function collectLocation(line: string, locations: TestLocation[]) {
+  if (locations.length >= 3) return;
+  const match = /^(?:test at |location: ['"]?)(?:file:\/\/\/project\/|\/project\/|\.\/)?([^:\s]+):([1-9]\d{0,5})(?::\d{1,6})?['"]?$/.exec(stripVTControlCharacters(line).trim());
+  if (!match || !safeTestPath(match[1]!)) return;
+  const path = match[1]!, number = Number(match[2]);
+  if (!locations.some(loc => loc.path === path && loc.line === number)) locations.push({ path, line: number });
+}
+
 // Collect test identities throughout the stream, while retaining only a bounded
 // output tail. A verbose passing build must not fail because a buffer filled.
 export const runFinalScript: CheckRunner = async (_checkout, args, script, signal, timeoutMs) => {
@@ -105,8 +117,10 @@ export const runFinalScript: CheckRunner = async (_checkout, args, script, signa
     { env: {}, signal, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', started = false, timedOut = false, complete = true;
   const names = new Set<string>();
+  const locations: TestLocation[] = [];
   function observe(line: string) {
     if (line.trim() === marker) started = true;
+    if (script === 'test') collectLocation(line, locations);
     const name = failedTestName(line);
     if (name && name.length <= 512 && names.size < 1024) names.add(name);
     else if (name) complete = false;
@@ -130,7 +144,7 @@ export const runFinalScript: CheckRunner = async (_checkout, args, script, signa
     output = stripVTControlCharacters(output).replace(/^octopus-check-started\r?\n/m, '').trim();
     if (timedOut) return { status: 'timeout', output };
     if (!started) return { status: 'sandbox_unavailable', output };
-    return { status: code === 0 ? 'passed' : 'failed', output, ...(complete && { failures: [...names] }) };
+    return { status: code === 0 ? 'passed' : 'failed', output, locations, ...(complete && { failures: [...names] }) };
   } catch (error) {
     signal.throwIfAborted();
     return { status: 'sandbox_unavailable', output: String(error) };
@@ -138,11 +152,12 @@ export const runFinalScript: CheckRunner = async (_checkout, args, script, signa
 };
 
 type BaselineResult = Omit<TimedResult, 'status'> & { status: TimedResult['status'] | 'baseline_unavailable' | 'missing_baseline_script' };
-type Results = Map<string, TimedResult>;
+type Results = Map<Script, TimedResult>;
 export type BaselineCache = Map<string, Map<string, BaselineResult>>;
 
 export interface FinalCheckOptions {
   run?: CheckRunner;
+  onScript?(script: Script, baseline: boolean): void;
   cache?: BaselineCache;
   isolatedNative?: boolean;
   budgetSeconds?: number;
@@ -162,18 +177,24 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
   if (!Number.isInteger(perScript) || perScript < 1 || perScript > 7200) throw new Error('invalid_script_timeout');
   const deadline = performance.now() + budget * 1000;
   const run = options.run ?? runFinalScript;
-  async function runThrough(path: string, scripts: string[], expected?: Record<string, unknown>): Promise<Results> {
+  let notifying = false;
+  async function runThrough(path: string, scripts: Script[], expected?: Record<string, unknown>): Promise<Results> {
     if (!scripts.length) return new Map();
     if (options.isolatedNative) return withNativeCheckWorkspace(path, signal, copy => runScripts(copy, scripts, expected));
     return runScripts(path, scripts, expected);
   }
-  async function runScripts(path: string, scripts: string[], expected?: Record<string, unknown>) {
+  async function runScripts(path: string, scripts: Script[], expected?: Record<string, unknown>) {
     const args = finalSandboxArgs(path, repo, options.isolatedNative);
     const results: Results = new Map();
     for (const script of scripts) {
       signal.throwIfAborted();
       // An earlier build can rewrite package.json in the disposable checkout.
       if (expected && changedChecks(expected, checkoutScripts(path)).length) throw new Error('check_definition_changed');
+      if (options.onScript && performance.now() < deadline) {
+        notifying = true;
+        options.onScript(script, !expected);
+        notifying = false;
+      }
       const start = performance.now();
       const remaining = Math.floor(deadline - start);
       const result: ScriptResult = remaining <= 0 ? { status: 'budget_exhausted', output: '' } :
@@ -209,11 +230,18 @@ export async function checkFinalDirectory(checkout: string, repo: string, head: 
       }
     } catch (error) {
       signal.throwIfAborted();
+      // A revoked authorization or failed receipt write must stop the attempt.
+      if (notifying) throw error;
       for (const name of missing) baseline.set(name, { status: 'baseline_unavailable', output: String(error).slice(-2000), durationMs: 0 });
     }
   }
   return [...candidate].map(([script, result]): FinalCheck => {
-    const row = { script, durationMs: result.durationMs, output: result.output };
+    const locations = result.locations ?? [];
+    if (script === 'test' && result.status === 'failed' && !locations.length)
+      for (const line of result.output.slice(-2000).split('\n')) collectLocation(line, locations);
+    const row = { script, durationMs: result.durationMs, output: result.output,
+      ...(script === 'test' && result.status === 'failed' && result.failures?.length && { failureCount: result.failures.length }),
+      ...(script === 'test' && result.status === 'failed' && locations.length && { locations: locations.slice(0, 3) }) };
     if (result.status === 'passed') return { ...row, status: 'passed', reason: 'success' };
     if (result.status !== 'failed') return { ...row, status: 'unverified', reason: result.status };
     const base = baseline.get(script);

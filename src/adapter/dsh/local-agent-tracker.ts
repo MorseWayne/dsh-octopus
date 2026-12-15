@@ -471,7 +471,14 @@ export class LocalAgentRunTracker {
             !interrupted.checkoutSync && !interrupted.plannedCommit &&
             ['integration_queued', 'checking_candidate'].includes(interrupted.reason ?? '')) {
           snapshot.worktree.agentMerge = { ...interrupted, status: 'needs_attention', stage: 'awaiting_decision',
-            outcome: 'blocked', reason: 'integration_interrupted' };
+            outcome: 'blocked', reason: 'integration_interrupted', stageAt: now,
+            ...(interrupted.attempt && { attempt: { ...interrupted.attempt, finishedAt: now } }) };
+          this.dirty.add(item.runId);
+        }
+        if (snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'syncing_checkout' &&
+            interrupted.attempt && !interrupted.attempt.finishedAt && (interrupted.checkoutSync || interrupted.plannedCommit)) {
+          // The process stopped. Keep the complete publication journal for Git recovery.
+          snapshot.worktree.agentMerge = { ...interrupted, attempt: { ...interrupted.attempt, finishedAt: now } };
           this.dirty.add(item.runId);
         }
         if (wasLive && !committed && snapshot.worktree && interrupted?.rootReview && interrupted.stage === 'resolving') {
@@ -704,8 +711,10 @@ export class LocalAgentRunTracker {
     delete rec.snapshot.readPaths;
     if (rec.snapshot.worktree) {
       if (resolution) {
-        rec.history.recordMerge({ ...resolution, status: 'needs_attention', stage: 'complete' });
-        rec.snapshot.worktree.agentMerge = { ...resolution, turn: nextTurn };
+        const prior = rec.snapshot.worktree.agentMerge;
+        rec.history.recordMerge({ ...resolution, status: 'needs_attention', stage: 'complete',
+          ...(prior?.attempt && prior.turn === resolution.turn && { attempt: prior.attempt }) });
+        rec.snapshot.worktree.agentMerge = { ...resolution, turn: nextTurn, stageAt: now };
       } else delete rec.snapshot.worktree.agentMerge;
     }
     if (requireTaskReport) rec.snapshot.requireTaskReport = true;

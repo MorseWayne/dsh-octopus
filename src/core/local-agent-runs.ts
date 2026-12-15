@@ -247,7 +247,20 @@ export interface LocalAgentWorktreeSetupSummary {
   warnings?: string[];
 }
 
+export type TestLocation = { path: string; line: number; changedBy?: string };
+export type MergeAttempt = {
+  id: string;
+  memberCount: number;
+  startedAt: number;
+  phase: 'queued' | 'preflight' | 'typecheck' | 'build' | 'test' | 'sync';
+  phaseAt: number;
+  baseline?: boolean;
+  finishedAt?: number;
+};
+
 export type FinalCheck = {
+  failureCount?: number;
+  locations?: TestLocation[];
   script: string;
   durationMs: number;
   status: 'passed' | 'regression' | 'unverified';
@@ -281,6 +294,7 @@ export type MergeProgress = {
   files?: Pick<CheckoutSyncFile, 'path' | 'result'>[];
   checks?: FinalCheck[];
   /** Checks describe one inspected candidate, never a later repair or target. */
+  attemptId?: string;
   checkedSnapshot?: string;
   checkedTurn?: number;
   modelText?: string;
@@ -293,6 +307,8 @@ export type MergeProgress = {
 
 export type WorktreeAgentMerge = {
   rootReview?: true;
+  attempt?: MergeAttempt;
+  stageAt?: number;
   progress?: MergeProgress[];
   policyVersion?: number;
   firstWaitAt?: number;
@@ -332,6 +348,67 @@ export type WorktreeAgentMerge = {
   cleanup?: 'removed' | 'retained';
   cleanupReason?: string;
 };
+
+/** Admission batches can be regrouped. Only a single attempt owns a check result. */
+export function currentMergeProgress(receipt: Pick<WorktreeAgentMerge, 'progress' | 'attempt' | 'turn' | 'snapshot' | 'stage'>) {
+  return receipt.progress?.filter(event => {
+    if (event.checks && receipt.stage === 'reviewing') return false;
+    if (event.checkedTurn !== undefined && event.checkedTurn !== receipt.turn) return false;
+    if (event.checkedSnapshot && receipt.snapshot && event.checkedSnapshot !== receipt.snapshot) return false;
+    if (event.attemptId || (receipt.attempt && event.checks)) return event.attemptId === receipt.attempt?.id;
+    return !event.checkedSnapshot || (event.checkedSnapshot === receipt.snapshot && event.checkedTurn === receipt.turn);
+  });
+}
+
+export function isMergeOid(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+}
+
+export function syncInProgress(receipt: Pick<WorktreeAgentMerge, 'stage' | 'attempt'>) {
+  return receipt.stage === 'syncing_checkout' && receipt.attempt?.phase === 'sync' && receipt.attempt.finishedAt === undefined;
+}
+
+export function safeCheckoutPath(path: string) {
+  return typeof path === 'string' && path.length <= 256 && !/[\\:\p{C}\u2028\u2029\uFFFD]/u.test(path) &&
+    path.split('/').every(part => part && part.trim() === part && !['.', '..', '.git'].includes(part.toLowerCase()));
+}
+
+export function safeMergeReason(reason?: string) {
+  if (typeof reason !== 'string' || !reason) return;
+  if (reason.startsWith('checkout_conflict:')) return 'checkout_conflict';
+  if (/^(Source conflicts:|Only generated outputs conflict)/.test(reason)) return 'conflict';
+  return ['waiting_for_root', 'waiting_for_authorization', 'root_reviewing', 'integration_queued', 'checking_candidate',
+    'syncing_checkout', 'checkout_sync_pending', 'integration_interrupted', 'target_changed', 'checkout_changed',
+    'snapshot_changed', 'checkout_conflict', 'conflict', 'diverged', 'auto_merge_disabled', 'target_write_denied',
+    'git_operation_in_progress', 'git_lock_busy', 'unsupported_index', 'partial_staging', 'invalid_project_manifest',
+    'repository_checks_required', 'target_required', 'owner_unavailable', 'decision_stale', 'run_ineligible',
+    'final_checks_failed', 'check_definition_changed', 'diff_check_failed', 'integration_verified', 'verified_external',
+    'recovered_commit', 'target_covers_task', 'user_skipped', 'repair_failed', 'repair_cancelled', 'repair_interrupted',
+    'resuming_agent', 'repair_returned'].includes(reason) ? reason : 'integration_failed';
+}
+
+export function safeTestPath(path: string) {
+  return typeof path === 'string' && path.length <= 144 && !path.includes('..') &&
+    !path.split('/').includes('node_modules') &&
+    /^(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path);
+}
+
+/** Re-project even restored checks. Never forward log text, test names or extra fields. */
+export function safeChecks(checks: FinalCheck[]) {
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  return checks.filter(c => c && ['typecheck', 'build', 'test'].includes(c.script) &&
+    ['passed', 'regression', 'unverified'].includes(c.status) &&
+    ['success', 'baseline_passed', 'new_failures', 'existing_failure', 'inconclusive', 'missing_baseline_script',
+      'definition_changed', 'sandbox_unavailable', 'timeout', 'budget_exhausted', 'baseline_unavailable'].includes(c.reason))
+    .slice(0, 3).map(({ script, status, reason, durationMs, baselineDurationMs, failureCount, locations }) => ({
+      script, status, reason, durationMs: valid(durationMs) ? durationMs : 0,
+      ...(baselineDurationMs !== undefined && valid(baselineDurationMs) && { baselineDurationMs }),
+      ...(script === 'test' && failureCount && valid(failureCount) && failureCount <= 1024 && { failureCount }),
+      ...(script === 'test' && status !== 'passed' && Array.isArray(locations) && { locations: locations.slice(0, 3)
+        .filter(loc => loc && safeTestPath(loc.path) && valid(loc.line) && loc.line > 0 && loc.line <= 1_000_000)
+        .map(({ path, line, changedBy }) => ({ path, line, ...(typeof changedBy === 'string' && /^lar-[a-f0-9]{12}$/.test(changedBy) && { changedBy }) })) }),
+    }));
+}
 
 // Only short, literal local branch names. Git's actual refs are the final allowlist.
 export function isSmartMergeBranch(name: string) {

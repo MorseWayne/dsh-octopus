@@ -1,4 +1,5 @@
-import { safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
+import { randomUUID } from 'node:crypto';
+import { isMergeOid, syncInProgress, safeMergeReason, currentMergeProgress, safeChecks, type WorktreeAgentMerge, type MergeAttempt, safeSlice, type FinalCheck, type LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
 import type { inspectRootMerge, rootReviewDiff } from './local-agent-worktree.ts';
 
 // Leave space for the tool envelope. Measure escaped JSON, including cursors.
@@ -80,8 +81,39 @@ export function coordinatorInspection(run: LocalAgentRunSnapshot, pin: Awaited<R
     ...((compact !== full || count < changedPaths.length) && { truncated: true }) };
 }
 
-export function coordinatorChecks(checks: FinalCheck[]) {
+export function startMergeAttempt(memberCount: number): MergeAttempt {
+  const startedAt = Date.now();
+  return { id: randomUUID(), memberCount, startedAt, phase: 'queued', phaseAt: startedAt };
+}
+
+export function coordinatorChecks(raw: FinalCheck[]) {
+  const checks = safeChecks(raw);
   const checksStatus = !checks.length ? 'not_run' : checks.every(c => c.status === 'passed') ? 'passed'
     : checks.some(c => c.status === 'regression') ? 'failed' : 'unverified';
-  return { checksStatus, checks: checks.map(({ script, status, reason, durationMs }) => ({ script, status, reason, durationMs })) };
+  return { checksStatus, checks, ...(checks.some(c => c.status !== 'passed') && { diagnosticsUntrusted: true }) };
+}
+
+export function reviewStatus(receipt: WorktreeAgentMerge) {
+  const { attempt, stage, status, outcome, verified, commit } = receipt;
+  const plannedCommit = receipt.plannedCommit ?? receipt.checkoutSync?.commit;
+  const plannedRevert = receipt.plannedRevert ?? receipt.revertSync?.commit;
+  const checks = currentMergeProgress(receipt)?.findLast(event => event.checks &&
+    (attempt || (receipt.snapshot && event.checkedSnapshot === receipt.snapshot && event.checkedTurn === receipt.turn)))?.checks;
+  const pending = stage === 'syncing_checkout' || (stage !== 'complete' &&
+    !!(plannedCommit || receipt.checkoutSync || receipt.plannedRevert || receipt.revertSync));
+  const revertedBy = isMergeOid(receipt.revertedBy) ? receipt.revertedBy : undefined;
+  const reason = pending ? (syncInProgress(receipt) ? 'syncing_checkout' : 'publication_unconfirmed')
+    : revertedBy ? 'reverted_by_user' : outcome === 'skipped' && receipt.actor === 'root' ? 'retained' : safeMergeReason(receipt.reason);
+  const checking = attempt && !checks && ['typecheck', 'build', 'test'].includes(attempt.phase);
+  return { status: revertedBy ? 'reverted' : status, ...(stage && { stage }),
+    ...(revertedBy ? { revertedBy, originalVerified: verified === true } : {
+      ...(!pending && outcome && { outcome }), ...(verified !== undefined && { verified }) }),
+    ...(isMergeOid(commit) && { commit }), ...(isMergeOid(plannedCommit) && { plannedCommit }),
+    ...(isMergeOid(plannedRevert) && { plannedRevert }), ...(reason && { reason }),
+    ...(attempt && { attemptId: attempt.id, memberCount: attempt.memberCount, phase: attempt.phase, baseline: !!attempt.baseline,
+      phaseAt: attempt.phaseAt, ...(attempt.finishedAt && { finishedAt: attempt.finishedAt }) }),
+    ...coordinatorChecks(checks ?? []),
+    ...(checking && { checksStatus: attempt.finishedAt ? 'unverified' : 'running' }),
+    ...(attempt && attempt.memberCount > 1 && status === 'needs_attention' &&
+      { scope: 'combined_candidate', individualFailuresConfirmed: false }) };
 }

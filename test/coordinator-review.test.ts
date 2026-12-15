@@ -24,7 +24,7 @@ function setup(t: TestContext, check?: Parameters<typeof fixture>[2]) {
     assert.doesNotMatch(result.diffGuide, /git |sourceCheckout/);
     return { runId, turn: result.turn, snapshot: result.snapshot };
   }
-  return { ...f, host, owner, request, review, inspect };
+  return { ...f, host, owner, requestSelection: f.request, request, review, inspect };
 }
 
 test('explicit admission selects one eligible turn, survives reload and cannot claim a manual publication grant', async t => {
@@ -33,7 +33,7 @@ test('explicit admission selects one eligible turn, survives reload and cannot c
   for (const { id } of [old, mine, foreign]) f.finish(id);
   await assert.rejects(f.request(foreign.id), /decision_stale/);
   await assert.rejects(f.request(mine.id, 2), /decision_stale/);
-  assert.deepEqual(await f.request(mine.id), { ok: true, queued: true, targetBranch: 'main', runId: mine.id, turn: 1, stage: 'checking' });
+  assert.deepEqual(await f.request(mine.id), { ok: true, queued: true, targetBranch: 'main', runId: mine.id, turn: 1, stage: 'checking', publication: 'manual_smart_merge_required' });
   const receipt = f.host.tracker.get(mine.id)!.worktree!.agentMerge!;
   assert.equal(receipt.automatic, true);
   assert.deepEqual(f.build().tracker.get(mine.id)?.worktree?.agentMerge, receipt);
@@ -284,4 +284,30 @@ for (const passed of [true, false]) test('coordinator reports candidate checks a
   assert.equal(result.checks[0]?.script, 'test');
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 5000);
   assert.equal(f.git(f.repo, 'rev-parse', 'main') === f.base, !passed);
+});
+
+test('review-only admissions stay silent and a manual selection wakes only its authorized turn', async t => {
+  const f = setup(t);
+  const a = await f.start('a', 'one'), b = await f.start('b', 'two');
+  f.finish(a.id); f.finish(b.id);
+  await f.request(a.id); await f.request(b.id);
+  const pins = await Promise.all([f.inspect(a.id), f.inspect(b.id)]);
+  for (let i = 0; i < 2; i++) await f.tools.runScheduledWorktreeMaintenance();
+  assert.deepEqual(f.notices, []);
+  const saved = f.host.tracker.get(a.id)!.worktree!.agentMerge!;
+  assert.equal(saved.reason, 'waiting_for_authorization');
+  const choice = { runId: a.id, turn: 1, batchId: saved.batchId, targetBranch: 'main', targetSource: 'default' };
+  assert.equal((await f.requestSelection({ sessionId: 'owner', selections: [choice] })).status, 200);
+  await f.tools.runScheduledWorktreeMaintenance();
+  assert.equal(f.notices.length, 1);
+  assert.match(JSON.stringify(f.notices), /1 worktree review/);
+  const pending = await runRootReview(f.host, f.owner, 'pending', []);
+  assert.ok(Array.isArray(pending));
+  assert.equal(pending.find(p => p.runId === a.id)?.publication, 'subject_to_host_checks');
+  assert.equal(pending.find(p => p.runId === b.id)?.publication, 'manual_smart_merge_required');
+  await assert.rejects(runRootReview(f.host, f.owner, 'integrate', pins), /auto_merge_disabled/);
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
+  await f.review('integrate', pins[0]!);
+  assert.equal(f.git(f.repo, 'show', 'main:one'), 'fixture text');
+  assert.throws(() => f.git(f.repo, 'show', 'main:two'));
 });

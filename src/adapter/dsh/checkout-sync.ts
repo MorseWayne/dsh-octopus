@@ -1,7 +1,8 @@
 import { targetHead, targetRef } from './smart-merge-target.ts';
 import { assertNoDirectPublication } from './opencode-native-worktree.ts';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import type { CheckoutEntry, CheckoutSync, CheckoutSyncFile } from '../../core/l
 
 const exec = promisify(execFile);
 const limit = 16 * 1024 * 1024;
+const indexRecordLimit = 1024 * 1024; // Bytes per ls-files record, excluding its NUL.
 export interface SyncHooks {
   candidateEnv?: NodeJS.ProcessEnv;
   authorizeCheckout(path: string): void;
@@ -19,11 +21,16 @@ export interface SyncHooks {
   onPublishStart?(): void;
 }
 
+const gitFlags = ['--literal-pathspecs', '-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false',
+  '-c', 'core.splitIndex=false'];
+function gitOptions(repo: string, index?: string, env = process.env) {
+  return { cwd: repo, timeout: 20_000,
+    env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...(index && { GIT_INDEX_FILE: index }) } };
+}
+
 async function git(repo: string, args: string[],
   { input, index, env = process.env }: { input?: string; index?: string | undefined; env?: NodeJS.ProcessEnv | undefined } = {}) {
-  const command = exec('git', ['--literal-pathspecs', '-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false',
-    '-c', 'core.splitIndex=false', ...args], { cwd: repo, encoding: 'buffer', timeout: 20_000, maxBuffer: limit,
-    env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...(index && { GIT_INDEX_FILE: index }) } });
+  const command = exec('git', [...gitFlags, ...args], { ...gitOptions(repo, index, env), encoding: 'buffer', maxBuffer: limit });
   command.child.stdin?.on('error', () => {}).end(input);
   return (await command).stdout;
 }
@@ -99,8 +106,50 @@ function working(root: string, path: string, hashLength: number) {
   } finally { closeSync(fd); }
 }
 
-// A literal top-level pathspec includes both the selected entries and any
-// staged file occupying an ancestor. Read a fresh index at each write boundary.
+// Even literal directory pathspecs recurse. Scan one index snapshot per
+// validation so overlapping paths cannot produce duplicates across batches.
+async function readIndex(repo: string, index: string | undefined, visit: (row: string) => void) {
+  const child = spawn('git', [...gitFlags, 'ls-files', '-v', '--stage', '-z'], {
+    ...gitOptions(repo, index), stdio: ['ignore', 'pipe', 'ignore'], killSignal: 'SIGKILL',
+  });
+  const closed = once(child, 'close');
+  async function readRows() {
+    const partial: Buffer[] = [];
+    let partialBytes = 0;
+    for await (const chunk of child.stdout) {
+      // Decode only complete records. A chunk may split a UTF-8 character.
+      let start = 0;
+      while (start < chunk.length) {
+        const end = chunk.indexOf(0, start);
+        const bytes = partialBytes + (end < 0 ? chunk.length : end) - start;
+        if (bytes > indexRecordLimit) throw new Error('unsupported_index: record too long');
+        if (end < 0) {
+          partial.push(chunk.subarray(start));
+          partialBytes = bytes;
+          break;
+        }
+        if (partial.length) {
+          partial.push(chunk.subarray(start, end));
+          visit(Buffer.concat(partial, bytes).toString());
+          partial.length = 0;
+          partialBytes = 0;
+        } else visit(chunk.toString('utf8', start, end));
+        start = end + 1;
+      }
+    }
+    if (partial.length) throw new Error('unsupported_index');
+  }
+  try {
+    const [[code, signal]] = await Promise.all([closed, readRows()]);
+    if (code !== 0) throw new Error('git ls-files failed: ' + (signal ?? code));
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await closed.catch(() => {});
+    }
+  }
+}
+
 async function indexEntries(repo: string, paths: string[], index?: string) {
   const wanted = new Set(paths);
   const parents = new Set<string>();
@@ -109,26 +158,27 @@ async function indexEntries(repo: string, paths: string[], index?: string) {
     for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) parents.add(dir);
   }
   const entries = new Map<string, CheckoutEntry>();
-  // Query exact target paths and ancestor paths directly instead of dumping entire
-  // top-level subtrees (which overflows 16 MiB maxBuffer in large monorepos).
-  const specs = [...new Set([...wanted, ...parents])];
-  for (let i = 0; i < specs.length; i += 64) {
-    const result = await git(repo, ['ls-files', '-v', '--stage', '-z', '--', ...specs.slice(i, i + 64)], { index });
-    for (const row of result.toString().split('\0')) {
-      if (!row) continue;
-      const tab = row.indexOf('\t');
-      const path = row.slice(tab + 1);
-      // Neither a staged parent nor a staged descendant can be overwritten.
-      if (tab < 0 || parents.has(path)) throw conflict([path]);
-      for (let dir = posix.dirname(path); dir !== '.'; dir = posix.dirname(dir)) {
-        if (wanted.has(dir)) throw conflict([dir]);
-      }
-      if (!wanted.has(path)) continue;
-      const m = /^H (\d{6}) ([a-f0-9]+) 0$/.exec(row.slice(0, tab));
-      if (!m || entries.has(path)) throw conflict([path]);
-      entries.set(path, entry(m[1]!, m[2]!, path));
+  if (wanted.size) await readIndex(repo, index, row => {
+    const tab = row.indexOf('\t');
+    if (tab <= 0 || tab === row.length - 1 || row[tab + 1] === '/') throw new Error('unsupported_index');
+    const path = row.slice(tab + 1);
+    // Check framing without applying the target's flag and stage policy to siblings.
+    if (!/^[A-Za-z?] [0-7]{6} [a-f0-9]{40}(?:[a-f0-9]{24})? [0-3]\t/.test(row)) {
+      if (wanted.has(path)) throw conflict([path]);
+      throw new Error('unsupported_index');
     }
-  }
+    // Neither a staged parent nor a staged descendant can be overwritten.
+    if (parents.has(path)) throw conflict([path]);
+    for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
+      const dir = path.slice(0, slash);
+      if (wanted.has(dir)) throw conflict([dir]);
+      if (!parents.has(dir)) return;
+    }
+    if (!wanted.has(path)) return;
+    const m = /^H (100644|100755|120000|160000) ([a-f0-9]{40}|[a-f0-9]{64}) 0$/.exec(row.slice(0, tab));
+    if (!m || entries.has(path)) throw conflict([path]);
+    entries.set(path, entry(m[1]!, m[2]!, path));
+  });
   return (path: string) => entries.get(path) ?? null;
 }
 

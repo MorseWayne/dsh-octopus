@@ -110,9 +110,10 @@ type Action = SharedWorktreeAction;
 
 export function dockWorkflowIssues(workflow: SmartMergeWorkflowView | undefined): string[] {
   if (!workflow || workflow.kind === 'error' || workflow.kind === 'complete_notice') return [];
-  return workflow.rows.filter(row => row.disposition === 'exception' && !row.active
+  return workflow.rows.filter(row => !row.sharedFailure && row.disposition === 'exception' && !row.active
     && (row.stage === 'awaiting_decision' || (row.outcome === 'conflict' && !row.stage)))
     .map(row => {
+      if (row.attempt) return dockIssueId(['attempt', row.attempt.id]);
       // The existing fingerprint contains the receipt token; digest it without exposing it in state or markup.
       let token = '';
       try { token = (JSON.parse(row.sourceFingerprint) as unknown[])[17] as string || ''; } catch { /* no receipt */ }

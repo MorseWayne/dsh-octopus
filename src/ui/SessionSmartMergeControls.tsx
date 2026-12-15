@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { OctopusSelect } from './OctopusSelect.tsx';
-import { MergeTimeline } from './WorktreeMergeNotice.tsx';
+import { MergeElapsed, MergeTimeline } from './WorktreeMergeNotice.tsx';
 import { availableForSmartMerge, canRetrySmartMerge, type SmartMergeSelection, type LocalAgentRunSnapshot, type LocalAgentWorktreeInfo } from '../core/local-agent-runs.ts';
 import {
   canOpenLocalAgentRunInSidebar,
@@ -279,6 +279,7 @@ export const sessionSmartMergeStyles = `
   color: var(--dsw-alias-label-secondary, GrayText);
   white-space: nowrap;
 }
+.smw-counter[data-smart-merge-state] { white-space: normal; overflow-wrap: anywhere; }
 .smw-progress-track {
   height: 2px;
   width: 100%;
@@ -415,6 +416,7 @@ button[aria-expanded="true"] > .smw-chevron {
 }
 .smw-row-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -442,7 +444,8 @@ button[aria-expanded="true"] > .smw-chevron {
   font-weight: 500;
   padding: 1px 6px;
   border-radius: 4px;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   color: var(--dsw-alias-label-secondary, GrayText);
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
@@ -532,6 +535,7 @@ button[aria-expanded="true"] > .smw-chevron {
   gap: 2px;
 }
 .smw-paths-list code {
+  white-space: pre-wrap;
   font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11px;
   line-height: 15px;
@@ -1006,7 +1010,7 @@ export function useSessionSmartMergeController(
 
   const togglePaths = React.useCallback((row: SmartMergeWorkflowRow) => {
     if (!scopedSessionId || !workflow) return;
-    toggleSmartMergeRowPaths(scopedSessionId, `${workflow.batchKey}:${row.runId}:${row.turn}`);
+    toggleSmartMergeRowPaths(scopedSessionId, `${workflow.batchKey}:${row.runId}:${row.turn}`, row.pathsExpanded);
   }, [scopedSessionId, workflow]);
 
   const inspectRun = React.useCallback((runId: string) => {
@@ -1446,7 +1450,7 @@ export function SessionSmartMergeWorkflow({
           {spotChecks > 0 && <span>{t('mergeBatchSpotChecks', { count: spotChecks })}</span>}
           {workflow.exceptionCount > 0 && (
             <span className="smw-chip" data-tone={summary.tone} data-smart-merge-state={summary.kind}>
-              {workflow.rows.some(row => row.progress) ? t('mergeBatch', { merged: workflow.gitVerifiedCount, covered: workflow.aiCoveredCount, exceptions: workflow.rows.filter(row => row.disposition === 'exception' && row.progress?.at(-1)?.step !== 'waiting').length }) : t('wtSmartMergeAwaitingCount', { count: workflow.exceptionCount })}
+              {workflow.rows.some(row => row.progress) ? t('mergeBatch', { merged: workflow.gitVerifiedCount, covered: workflow.aiCoveredCount, exceptions: workflow.rows.filter(row => !row.sharedFailure && row.disposition === 'exception' && row.progress?.at(-1)?.step !== 'waiting').length }) : t('wtSmartMergeAwaitingCount', { count: workflow.exceptionCount })}
             </span>
           )}
           {workflow.kind === 'active' && workflow.exceptionCount === 0 && (
@@ -1506,6 +1510,7 @@ export function SessionSmartMergeWorkflow({
       {(inlineDetails || workflow.detailsExpanded) && workflow.rows.length > 0 && (
         <ul id={listId} className="smw-list">
           {workflow.rows.map(row => {
+            const start = row.attempt?.finishedAt ? row.attempt.startedAt : row.attempt?.phaseAt ?? row.stageAt;
             const rowBusy = row.submittingAction !== undefined || controller.isRowManualBusy(row.runId);
             const pathsId = `smw-paths-${variant}-${domIdPart(row.runId)}-${row.turn}`;
             const showRowTargetBranch = Boolean(row.targetBranch && row.targetBranch !== workflow.targetBranch);
@@ -1556,6 +1561,8 @@ export function SessionSmartMergeWorkflow({
                   <span className="smw-title" title={row.title}>{row.title}</span>
                   {(row.outcomeLabel || row.stageLabel) && (
                     <span className="smw-badges">
+                      {!row.sharedFailure && start && (row.active || row.attempt?.finishedAt) ?
+                        <MergeElapsed start={start} end={row.attempt?.finishedAt} t={t}/> : null}
                       {row.outcomeLabel && (
                         <span className="smw-badge" data-outcome={row.outcome} data-tone={row.tone}>
                           {row.outcomeLabel}
@@ -1579,8 +1586,8 @@ export function SessionSmartMergeWorkflow({
                   </div>
                 )}
 
-                <MergeTimeline steps={row.progress} rounds={row.repairRounds} t={t}/>
-              {row.reasonText && <div className="smw-reason">{row.reasonText}</div>}
+                {!row.sharedFailure && <MergeTimeline steps={row.progress} rounds={row.repairRounds} t={t}/>}
+                {row.reasonText && <div className="smw-reason">{row.reasonText}</div>}
                 {row.nextStepText && <div className="smw-next-step">{row.nextStepText}</div>}
 
                 {row.paths.length > 0 && (
@@ -1605,7 +1612,7 @@ export function SessionSmartMergeWorkflow({
                     {row.pathsExpanded && (
                       <ul id={pathsId} className="smw-paths-list">
                         {row.paths.map(path => (
-                          <li key={path}><code>{path}</code></li>
+                          <li key={path}><bdi><code>{path}</code></bdi></li>
                         ))}
                       </ul>
                     )}
@@ -1771,7 +1778,8 @@ export function SessionSmartMergeHistory({
                 )}
               </div>
               {entry.batchSummary && <strong>{t('mergeBatch', entry.batchSummary)}{entry.batchSummary.spotChecks && <> · {t('mergeBatchSpotChecks', { count: entry.batchSummary.spotChecks })}</>}</strong>}
-              <div className="smw-reason" data-history-reason="">{entry.reasonText}</div>
+              {entry.reasonText && <div className="smw-reason" data-history-reason="">{entry.reasonText}</div>}
+              {entry.attempt?.finishedAt && entry.progress && <MergeElapsed start={entry.attempt.startedAt} end={entry.attempt.finishedAt} t={t}/>}
               <MergeTimeline steps={entry.progress} rounds={entry.repairRounds} t={t}/>
               {entry.revertToken && entry.canRestoreBackups && <button type="button" onClick={() => void historyAction(entry, 'restore_backups')}>{t('restoreBackups')}</button>}
               {entry.revertToken && <button type="button" onClick={() => void historyAction(entry, 'revert')}>{t('mergeRevert')}</button>}

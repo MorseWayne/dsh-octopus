@@ -1,7 +1,7 @@
 import * as React from 'react';
-import type { MergeProgress, LocalAgentWorktreeInfo, WorktreeConflictSummary, WorktreeMergePreflight } from '../core/local-agent-runs.ts';
+import { safeChecks, type MergeProgress, type LocalAgentWorktreeInfo, type WorktreeConflictSummary, type WorktreeMergePreflight } from '../core/local-agent-runs.ts';
 import type { Translate } from './settings-copy.ts';
-import { agentMergeReason, formatWorktreeAgentMergeSummary, needsMergeSpotCheck } from './worktree-agent-merge.ts';
+import { readWorktreeAgentMerge, agentMergeReason, formatWorktreeAgentMergeSummary, needsMergeSpotCheck } from './worktree-agent-merge.ts';
 
 export const worktreeAgentMergeStyles = `
 .wt-agent-merge-notice {
@@ -100,13 +100,24 @@ export function WorktreeMergeNotice({ preview, t }: { preview: WorktreeMergePref
   </div>;
 }
 
+export function MergeElapsed({ start, end, t }: { start: number; end: number | undefined; t: Translate }) {
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    if (end !== undefined) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [start, end]);
+  const seconds = Math.max(0, Math.floor(((end ?? now) - start) / 1000));
+  return <time aria-live="off" dateTime={`PT${seconds}S`} style={{ fontVariantNumeric: 'tabular-nums' }}>{t('mergeTime', { seconds })}</time>;
+}
+
 export function MergeTimeline({ steps, rounds, t }: { steps: MergeProgress[] | undefined; rounds: number | undefined; t: Translate }) {
   const last = steps?.at(-1);
   if (!steps || !last) return null;
   const label = (event: MergeProgress) => event.step === 'repair' && event.round
     ? t('mergeRepairRound', { round: event.round })
     : event.step === 'passed' && needsMergeSpotCheck(steps) ? t('mergeReviewApproved') : t(`merge${event.step}`);
-  return <details>
+  return <details style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
     <summary>{label(last)} · {t('mergeRounds')} {rounds ?? 0}{needsMergeSpotCheck(steps) && <> · {t('mergeSpotCheck')}</>}</summary>
     <ol>{steps.map((event, index) => <li key={index}>
       <time>{new Date(event.at).toLocaleTimeString()}</time> · <strong>{label(event)}</strong> {agentMergeReason(event.reason, t)}
@@ -114,13 +125,16 @@ export function MergeTimeline({ steps, rounds, t }: { steps: MergeProgress[] | u
         <li key={file.path}><code>{file.path}</code> · {t(`sync${file.result}`)}</li>)}</ul> : null}
       {event.modelText && <div>{event.modelText}</div>}
       {event.checks?.length === 0 && <div>{t('gitChecksOnly')}</div>}
-      {event.checks?.map(check => <div key={check.script}>
+      {Array.isArray(event.checks) && safeChecks(event.checks).map(check => <div key={check.script}>
         <code>npm run {check.script}</code> · {t(`check${check.status}`)} · {check.durationMs} ms
         {check.status !== 'passed' && <> · {t(`check${check.reason}`)}</>}
-        {check.newFailures?.length ? <ul>{check.newFailures.map(name => <li key={name}>{name}</li>)}</ul> : null}
-        {check.output && <pre style={{ whiteSpace: 'pre-wrap' }}>{check.output}</pre>}
-        {check.baselineDurationMs !== undefined && <details><summary>{t('checkBaseline')} · {check.baselineDurationMs} ms</summary>
-          <pre style={{ whiteSpace: 'pre-wrap' }}>{check.baselineOutput}</pre></details>}
+        {check.baselineDurationMs !== undefined && <> · {t('checkBaseline')} {check.baselineDurationMs} ms</>}
+        {(check.failureCount || check.locations?.length) ? <div>
+          {t('mergeUntrusted')}{check.failureCount ? <> · {t('mergeFailures', { count: check.failureCount })}</> : null}
+          {check.locations?.map(loc => <div key={loc.path + ':' + loc.line}>
+            <bdi><code>{loc.path}:{loc.line}</code></bdi>{loc.changedBy && <> · {t('mergeFileEdit', { run: loc.changedBy })}</>}
+          </div>)}
+        </div> : null}
       </div>)}
       {event.detail && <pre style={{ whiteSpace: 'pre-wrap' }}>{agentMergeReason(event.detail, t)}</pre>}
     </li>)}</ol>
@@ -138,6 +152,9 @@ export function WorktreeAgentMergeNotice({
 }) {
   const summary = formatWorktreeAgentMergeSummary(worktree, t);
   if (!summary) return null;
+  const info = readWorktreeAgentMerge(worktree);
+  const attempt = info?.attempt;
+  const start = attempt?.finishedAt ? attempt.startedAt : attempt?.phaseAt ?? info?.stageAt;
   return (
     <div
       className={className ? `wt-agent-merge-notice ${className}` : 'wt-agent-merge-notice'}
@@ -150,6 +167,8 @@ export function WorktreeAgentMergeNotice({
     >
       <div className="wt-agent-merge-head">
         <span className="wt-agent-merge-badge">{summary.badge}</span>
+        {start && (summary.status === 'processing' || attempt?.finishedAt) ?
+          <MergeElapsed start={start} end={attempt?.finishedAt} t={t}/> : null}
         {summary.actor && <span className="wt-agent-merge-actor">{summary.actor}</span>}
         {summary.targetBranch && (
           <code className="wt-agent-merge-commit" title={summary.targetBranch}>→ {summary.targetBranch}</code>
@@ -160,7 +179,7 @@ export function WorktreeAgentMergeNotice({
           </code>
         )}
       </div>
-      <MergeTimeline steps={worktree?.agentMerge?.progress} rounds={worktree?.agentMerge?.repairRounds} t={t}/>
+      <MergeTimeline steps={info?.progress} rounds={worktree?.agentMerge?.repairRounds} t={t}/>
       {summary.detail && <div className="wt-agent-merge-reason">{summary.detail}</div>}
     </div>
   );

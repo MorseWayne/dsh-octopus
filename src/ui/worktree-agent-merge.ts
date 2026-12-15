@@ -1,4 +1,5 @@
 import {
+  currentMergeProgress, isMergeOid, safeCheckoutPath, syncInProgress, safeMergeReason, safeChecks, type MergeAttempt,
   finalWorktreeReceipt,
   isEmptyCleanedWorktree,
   isLocalAgentRunLive,
@@ -39,6 +40,8 @@ export type SmartMergeSurfaceVariant = 'dock' | 'sidebar';
 export type SmartMergeTone = 'info' | 'success' | 'warning' | 'error' | 'neutral';
 
 export interface WorktreeAgentMergeInfo {
+  attempt?: MergeAttempt;
+  stageAt?: number;
   progress?: MergeProgress[];
   repairRounds?: number;
   status: WorktreeAgentMergeStatus;
@@ -176,6 +179,9 @@ export interface SessionSmartMergeUiState {
 }
 
 export interface SmartMergeWorkflowRow {
+  attempt?: MergeAttempt;
+  stageAt?: number;
+  sharedFailure?: boolean;
   progress?: MergeProgress[];
   repairRounds?: number;
   runId: string;
@@ -256,6 +262,7 @@ export type SmartMergeHistoryCategory =
   | 'discarded';
 
 export interface SmartMergeHistoryEntry {
+  attempt?: MergeAttempt;
   batchSummary?: { merged: number; covered: number; exceptions: number; spotChecks?: number };
   revertToken?: string;
   canRestoreBackups?: boolean;
@@ -1058,11 +1065,11 @@ export function dismissSmartMergeBatch(sessionId: string, batchKey: string): voi
   }));
 }
 
-export function toggleSmartMergeRowPaths(sessionId: string, rowKey: string): void {
+export function toggleSmartMergeRowPaths(sessionId: string, rowKey: string, initiallyOpen = false): void {
   if (!rowKey) return;
   updateSessionSmartMergeUiState(sessionId, prev => ({
     ...prev,
-    expandedPaths: { ...prev.expandedPaths, [rowKey]: !prev.expandedPaths[rowKey] },
+    expandedPaths: { ...prev.expandedPaths, [rowKey]: !(prev.expandedPaths[rowKey] ?? initiallyOpen) },
   }));
 }
 
@@ -1270,10 +1277,13 @@ function parseAgentMergeFields(
     : undefined;
   const stage = isSmartMergeStage(record.stage) ? record.stage : undefined;
   const outcome = isSmartMergeOutcome(record.outcome) ? record.outcome : undefined;
-  const reason = cleanOptionalText(record.reason) ?? (options.allowMessageAlias ? cleanOptionalText(record.message) : undefined);
+  const rawReason = cleanOptionalText(record.reason) ?? (options.allowMessageAlias ? cleanOptionalText(record.message) : undefined);
+  const reason = record.rootReview && stage === 'awaiting_decision' && safeMergeReason(rawReason) === 'checkout_conflict'
+    ? 'checkout_conflict' : rawReason;
   const commit = cleanOptionalText(record.commit) ?? cleanOptionalText(options.fallbackCommit);
   const targetBranch = cleanOptionalText(record.targetBranch);
-  const paths = cleanOptionalPaths(record.paths);
+  const paths = cleanOptionalPaths(safeMergeReason(reason) === 'checkout_conflict' && Array.isArray(record.paths)
+    ? record.paths.filter(safeCheckoutPath).slice(0, 16) : record.paths);
   const decisionToken = isOpaqueToken(record.decisionToken) ? record.decisionToken : undefined;
   const cleanup = record.cleanup === 'removed' || record.cleanup === 'retained' ? record.cleanup : undefined;
   const cleanupReason = cleanOptionalText(record.cleanupReason);
@@ -1292,10 +1302,18 @@ function parseAgentMergeFields(
     ? record.updatedAt
     : undefined;
 
+  const raw = record.attempt as MergeAttempt | undefined;
+  const attempt = raw && isOpaqueToken(raw.id) && Number.isSafeInteger(raw.memberCount) && raw.memberCount > 0 &&
+    Number.isFinite(raw.phaseAt) && Number.isFinite(raw.startedAt) &&
+    ['queued', 'preflight', 'typecheck', 'build', 'test', 'sync'].includes(raw.phase) ? raw : undefined;
+  const progress = Array.isArray(record.progress) ? record.progress.filter((p): p is MergeProgress =>
+    !!p && typeof p.at === 'number' && typeof p.step === 'string' && typeof p.reason === 'string' &&
+    (!p.detail || typeof p.detail === 'string')) : undefined;
+  const current = progress && currentMergeProgress({ progress, turn: turn ?? 1, ...(stage && { stage }), ...(attempt && { attempt }), ...(snapshot && { snapshot }) });
   return {
-    ...(Array.isArray(record.progress) && { progress: record.progress.filter((p): p is MergeProgress =>
-      !!p && typeof p.at === 'number' && typeof p.step === 'string' && typeof p.reason === 'string' &&
-      (!p.detail || typeof p.detail === 'string')) }),
+    ...(current && { progress: current }),
+    ...(attempt && { attempt }),
+    ...(typeof record.stageAt === 'number' && Number.isFinite(record.stageAt) && { stageAt: record.stageAt }),
     ...(typeof record.repairRounds === 'number' && { repairRounds: record.repairRounds }),
     ...(turn !== undefined ? { turn } : {}),
     ...(batchId !== undefined ? { batchId } : {}),
@@ -1528,6 +1546,7 @@ export function smartMergeReceiptFingerprint(
     info?.decisionToken ?? '',
     worktree?.status ?? '',
     worktree?.acknowledgedWithoutProof === true,
+    info?.attempt, info?.stageAt,
   ]);
 }
 
@@ -1647,6 +1666,35 @@ export function latestSmartMerge(
     return disposition === 'active' || disposition === 'exception';
   });
   return hasOpen ? raw : undefined;
+}
+
+function phaseLabel(info: WorktreeAgentMergeInfo, t: Translate) {
+  if (info.status !== 'processing') return;
+  const { reason, attempt } = info;
+  if (reason === 'waiting_for_authorization' || reason === 'root_reviewing' || reason === 'waiting_for_root') return t(reason);
+  if (info.stage === 'syncing_checkout') return t(syncInProgress(info) ? 'syncing_checkout' : 'mergeUnconfirmed');
+  if (!attempt) return;
+  switch (attempt.phase) {
+    case 'queued': return t('wtSmartMergeStageQueued');
+    case 'preflight': return t('mergePreflight');
+    case 'sync': return t('mergesync');
+    default: return [attempt.baseline && t('checkBaseline'), t(`mergeCheck${attempt.phase}`)].filter(Boolean).join(' · ');
+  }
+}
+
+function attemptDetail(info: WorktreeAgentMergeInfo, t: Translate, inlinePaths = true) {
+  if (info.reason === 'waiting_for_authorization') return t('mergeAuthorizeHint');
+  if (!info.attempt || info.stage !== 'awaiting_decision') return;
+  const { memberCount, phase } = info.attempt;
+  const checks = info.progress?.findLast(event => Array.isArray(event.checks))?.checks;
+  const failures = checks && safeChecks(checks);
+  const failure = failures?.find(check => check.status === 'regression') ?? failures?.find(check => check.status !== 'passed');
+  return [memberCount > 1 && t('mergeCombined', { count: memberCount }),
+    (phase === 'preflight' || phase === 'queued') && t('mergeNotRun'),
+    failure && info.reason === 'final_checks_failed' ? [failure.script, t(`check${failure.status}`), t(`check${failure.reason}`)].join(' · ')
+      : agentMergeReason(safeMergeReason(info.reason) ?? 'integration_failed', t),
+    inlinePaths && safeMergeReason(info.reason) === 'checkout_conflict' && info.paths?.map(path => JSON.stringify(path)).join(' · '),
+  ].filter(Boolean).join(' ');
 }
 
 export function smartMergeStageLabel(stage: SmartMergeStage | undefined, t: Translate): string | undefined {
@@ -1905,6 +1953,7 @@ function analyzeBatchEntries(
     actionableDecisionCount: 0,
   };
 
+  const exceptions = new Set<string>(), spotChecks = new Set<string>();
   for (const entry of rawEntries) {
     const liveRun = runById.get(entry.item.runId);
     const liveWorktree = liveRun?.worktree;
@@ -2003,16 +2052,21 @@ function analyzeBatchEntries(
 
     if (disposition !== 'superseded') {
       counts.totalCount++;
-      if (needsMergeSpotCheck(item.progress)) counts.spotCheckCount++;
+      const key = item.attempt?.id ?? item.runId;
+      if (needsMergeSpotCheck(item.progress)) spotChecks.add(key);
+      counts.spotCheckCount = spotChecks.size;
       if (disposition === 'active') {
         counts.activeCount++;
       } else if (disposition === 'exception') {
-        counts.exceptionCount++;
+        if (!exceptions.has(key)) {
+          exceptions.add(key);
+          counts.exceptionCount++;
+          if (outcome === 'conflict') counts.conflictCount++;
+          else if (outcome === 'diverged') counts.divergedCount++;
+          else counts.blockedCount++;
+        }
         if (isAwaitingDecision) counts.awaitingDecisionCount++;
         if (allowedActions.length > 0) counts.actionableDecisionCount++;
-        if (outcome === 'conflict') counts.conflictCount++;
-        else if (outcome === 'diverged') counts.divergedCount++;
-        else counts.blockedCount++;
       } else if (disposition === 'completed') {
         counts.disposedCount++;
         counts.completedCount++;
@@ -2134,6 +2188,8 @@ function exceptionNextStep(
       ? t('wtSmartMergeDivergedNoticeBranch', { branch: targetBranch })
       : t('wtSmartMergeDivergedNotice');
   }
+  if (reason === 'final_checks_failed') return t('mergeCheckNext');
+  if (reason === 'checkout_sync_pending') return t('mergeWaitSyncHint');
   if (reason === 'overlapping_changes') return t('wtSmartMergeNextOverlap');
   if (reason === 'target_dirty' || reason?.startsWith('checkout_conflict:')) return t('wtSmartMergeNextTargetDirty');
   if (reason === 'check_definition_changed') return t('checkdefinition_changed');
@@ -2381,11 +2437,13 @@ export function buildSessionSmartMergeWorkflow(params: {
   }
 
   const rows: SmartMergeWorkflowRow[] = [];
+  const shownFailures = new Set<string>();
   for (const entry of analyzed.resolved) {
     if (entry.disposition !== 'active' && entry.disposition !== 'exception') continue;
     const { item, liveRun, liveWorktree, itemBatchId, effectiveStage, outcome, queued, isAwaitingDecision } = entry;
     const isActive = entry.disposition === 'active';
     const title = liveRun?.description.trim() || seedById.get(item.runId)?.title || item.runId;
+    const checkoutConflict = safeMergeReason(item.reason) === 'checkout_conflict';
     const paths = item.paths ?? [];
     const pathKey = `${batchKey}:${item.runId}:${item.turn}`;
     const submittingAction = uiState?.activeDecisions[item.runId]?.action;
@@ -2399,14 +2457,18 @@ export function buildSessionSmartMergeWorkflow(params: {
       : undefined;
 
     const waiting = item.progress?.at(-1)?.step === 'waiting';
-    const stageLabel = item.reason === 'waiting_for_root' ? t('waiting_for_root') : waiting ? t('mergewaiting') : queued
+    const group = !isActive && item.attempt && item.attempt.memberCount > 1 ? item.attempt.id : undefined;
+    const sharedFailure = !!group && shownFailures.has(group);
+    if (group) shownFailures.add(group);
+    const phase = phaseLabel(item, t);
+    const stageLabel = phase ?? (waiting ? t('mergewaiting') : queued
       ? t('wtSmartMergeStageQueued')
       : isActive
         ? smartMergeStageLabel(effectiveStage, t) ?? t('wtSmartMergeStageProcessing')
         : isAwaitingDecision
           ? t('wtSmartMergeStageAwaitingDecision')
-          : undefined;
-    const outcomeLabel = !isActive && !waiting ? smartMergeOutcomeLabel(outcome, t) : undefined;
+          : undefined);
+    const outcomeLabel = group ? t('mergeParticipant') : !isActive && !waiting ? smartMergeOutcomeLabel(outcome, t) : undefined;
     const tone: SmartMergeTone = queued || waiting
       ? 'neutral'
       : isActive
@@ -2414,18 +2476,21 @@ export function buildSessionSmartMergeWorkflow(params: {
         : outcome === 'conflict' || outcome === 'diverged'
           ? 'warning'
           : 'error';
-    const reasonText = item.reason
+    const reasonText = attemptDetail(item, t, false) ?? (item.reason && !phase
       && !(outcome === 'conflict' && item.reason === 'conflict')
       && !(outcome === 'diverged' && item.reason === 'diverged')
       ? sanitizeSmartMergeErrorText(agentMergeReason(item.reason, t), entry.rawToken)
-      : undefined;
-    const nextStepText = !isActive && !waiting
+      : undefined);
+    const nextStepText = !isActive && !waiting && item.reason !== 'auto_merge_disabled' && !checkoutConflict
       ? needsOpenCodeSmartMerge(liveWorktree) && !entry.decisionKind
         ? t('wtNativeSmartRequired')
         : exceptionNextStep(outcome, item.reason, entry.decisionKind, entry.targetBranch, t)
       : undefined;
 
     rows.push({
+      ...(item.attempt && { attempt: item.attempt }),
+      ...(item.stageAt && { stageAt: item.stageAt }),
+      ...(sharedFailure && { sharedFailure }),
       ...(item.progress && { progress: item.progress, repairRounds: item.repairRounds ?? 0 }),
       runId: item.runId,
       turn: item.turn,
@@ -2442,12 +2507,12 @@ export function buildSessionSmartMergeWorkflow(params: {
       ...(outcomeLabel ? { outcomeLabel } : {}),
       tone,
       ...(item.reason ? { reason: item.reason } : {}),
-      ...(reasonText ? { reasonText } : {}),
-      ...(nextStepText ? { nextStepText } : {}),
+      ...(!sharedFailure && reasonText ? { reasonText } : {}),
+      ...(!sharedFailure && nextStepText ? { nextStepText } : {}),
       ...(item.commit ? { commit: item.commit } : {}),
       ...(entry.targetBranch ? { targetBranch: entry.targetBranch } : {}),
-      paths,
-      pathsExpanded: paths.length > 0 && uiState?.expandedPaths[pathKey] === true,
+      paths: sharedFailure ? [] : paths,
+      pathsExpanded: !sharedFailure && paths.length > 0 && (uiState?.expandedPaths[pathKey] ?? checkoutConflict),
       keptWorktree: !isActive && liveWorktree?.status !== 'discarded',
       extraChanges: item.extraChanges === true,
       canInspect: canInspectRun && liveRun !== undefined && liveWorktree !== undefined,
@@ -2483,14 +2548,18 @@ export function buildSessionSmartMergeWorkflow(params: {
     processingCount: counts.activeCount,
     awaitingDecisionCount: counts.awaitingDecisionCount,
   };
+  const activeRows = rows.filter(row => row.active);
+  const currentStage = activeRows[0]?.stageLabel;
+  const commonStage = currentStage && activeRows.every(row => row.stageLabel === currentStage) ? currentStage : undefined;
   const summary: SessionSmartMergeSummary = allQueued
     ? { kind: 'processing', tone: 'info', text: t('wtSmartMergeStarting'), ...summaryCounts }
     : hasActiveItems
-      ? { kind: 'processing', tone: 'info', text: t('wtSmartMergeRunning', { count: Math.max(counts.activeCount, 1) }), ...summaryCounts }
+      ? { kind: 'processing', tone: 'info', text: commonStage ?? t('wtSmartMergeRunning', { count: Math.max(counts.activeCount, 1) }), ...summaryCounts }
       : {
         kind: 'needs_attention',
         tone: counts.conflictCount > 0 || counts.divergedCount > 0 ? 'warning' : 'error',
-        text: t('wtSmartMergeAwaitingCount', { count: counts.exceptionCount }),
+        text: counts.exceptionCount === 1 && rows[0]?.attempt && rows[0].attempt.memberCount > 1
+          ? t('mergeCombined', { count: rows[0].attempt.memberCount }) : t('wtSmartMergeAwaitingCount', { count: counts.exceptionCount }),
         ...summaryCounts,
       };
 
@@ -2651,11 +2720,13 @@ export function buildSessionSmartMergeHistory(params: {
       ? 'removed'
       : 'retained';
     const timestamp = info?.updatedAt ?? wt.mergedAt ?? wt.reconciledAt ?? info?.batchStartedAt ?? run.finishedAt ?? run.updatedAt;
-    const outcomeLabel = outcome === 'discarded'
+    const reverted = isMergeOid(wt.agentMerge?.revertedBy);
+    const outcomeLabel = reverted ? t('mergereverted') : outcome === 'discarded'
       ? t('wtSmartMergeOutcomeDiscarded')
       : smartMergeOutcomeLabel(outcome, t) ?? outcome;
 
     entries.push({
+      ...(info?.attempt && { attempt: info.attempt }),
       ...(info?.progress && { progress: info.progress, repairRounds: info.repairRounds ?? 0 }),
       ...(wt.agentMerge?.stage === 'complete' && !wt.agentMerge.backupsRestored && !wt.agentMerge.revertSync &&
         wt.agentMerge.checkoutSync?.files.some(f => f.before && f.result === 'merged') && { canRestoreBackups: true }),
@@ -2671,10 +2742,10 @@ export function buildSessionSmartMergeHistory(params: {
       outcome,
       outcomeLabel,
       verified,
-      tone: verified ? 'success' : 'neutral',
+      tone: verified && !reverted ? 'success' : 'neutral',
       actorKind: actor.kind,
       actorLabel: actor.label,
-      reasonText,
+      reasonText: reverted ? t('reverted_by_user') : (info && attemptDetail(info, t)) || reasonText,
       ...(evidenceText ? { evidenceText } : {}),
       ...(commit ? { commit } : {}),
       ...(targetBranch ? { targetBranch } : {}),
@@ -2692,13 +2763,23 @@ export function buildSessionSmartMergeHistory(params: {
     if (group) group.push(entry);
     else groups.set(key, [entry]);
   }
+  const reported = new Set<string>();
   for (const group of groups.values()) {
+    const exceptions = group.filter(entry => {
+      if (entry.category !== 'exception') return false;
+      if (!entry.attempt || entry.attempt.memberCount === 1) return true;
+      entry.outcomeLabel = t('mergeParticipant');
+      if (!reported.has(entry.attempt.id)) { reported.add(entry.attempt.id); return true; }
+      delete entry.progress;
+      entry.reasonText = '';
+      return false;
+    });
     const spotChecks = group.filter(entry => needsMergeSpotCheck(entry.progress)).length;
     if (group.some(entry => entry.progress)) group[0]!.batchSummary = {
       merged: group.filter(entry => entry.verified).length,
       covered: group.filter(entry => entry.category === 'ai_covered').length,
       ...(spotChecks && { spotChecks }),
-      exceptions: group.filter(entry => entry.category === 'exception').length,
+      exceptions: exceptions.length,
     };
   }
   return [...groups.values()].flat();
@@ -2751,6 +2832,11 @@ export function agentMergeReason(reason: string, t: Translate): string {
   if (['coverage_scope_unsupported', 'coverage_target_missing_or_unsupported', 'coverage_mode_changed', 'coverage_input_too_large', 'target_history_requires_review'].includes(reason)) return t('wtSmartMergeCoverageUnsupported');
   if (reason.startsWith('CONFLICT_TEXT_')) return t('wtSmartMergeTextLimit');
   switch (reason) {
+    case 'waiting_for_authorization': case 'integration_interrupted': case 'integration_failed': case 'checkout_conflict': return t(reason);
+    case 'integration_queued': return t('wtSmartMergeStageQueued');
+    case 'unsupported_index': case 'partial_staging': return t('mergeIndex');
+    case 'invalid_project_manifest': return t('wtAgentMergeChecks');
+    case 'target_changed': return t('mergeTargetChanged');
     case 'checkout_sync_too_large': case 'syncing_checkout': case 'waiting_timeout': case 'policy_reevaluation': case 'worker_git_operation_in_progress': return t(reason);
     case 'git_lock_busy': case 'target_busy': case 'git_operation_in_progress': return t('mergewaiting');
     case 'repair_required': return t('repair_required');
@@ -2775,7 +2861,7 @@ export function agentMergeReason(reason: string, t: Translate): string {
     case 'target_dirty': return t('wtAgentMergeTargetDirty');
     case 'target_required': return t('wtChooseBranch');
     case 'invalid_target': case 'commit_not_on_target': case 'different_targets':
-    case 'snapshot_changed': case 'checkout_changed': case 'target_changed': case 'turn_changed': case 'run_changed': case 'task_context_changed': return t('wtAgentMergeChanged');
+    case 'snapshot_changed': case 'checkout_changed': case 'turn_changed': case 'run_changed': case 'task_context_changed': return t('wtAgentMergeChanged');
     case 'conflict': return t('wtConflict');
     case 'diverged': return t('wtAgentMergeDiverged');
     case 'confined_file_only_resolver_unavailable': case 'resolution_requires_builtin_git': case 'resolution_requires_text_markers': case 'resolution_scope_unsupported': return t('wtSmartMergeTextLimit');
@@ -2820,6 +2906,10 @@ export function formatWorktreeAgentMergeSummary(
   if (!info) return undefined;
   const targetBranch = info.targetBranch ?? 'main';
   const retainedWorktree = isWorktreeRetainedAfterAgentMerge(worktree, info);
+  if (isMergeOid(worktree?.agentMerge?.revertedBy)) {
+    return { status: info.status, tone: 'neutral', badge: t('mergereverted'), targetBranch, retainedWorktree,
+      detail: t('reverted_by_user'), commit: worktree.agentMerge.revertedBy };
+  }
 
   if (info.outcome === 'ai_covered') {
     const actor = actorForOutcome('ai_covered', worktree, info, t).label;
@@ -2875,15 +2965,18 @@ export function formatWorktreeAgentMergeSummary(
   const detailParts: string[] = [];
   if (info.verified === false) detailParts.push(t('wtAgentMergeUnverifiedKept'));
   if (info.extraChanges === true) detailParts.push(t('wtAgentMergeExtraChangesKept'));
-  if (info.reason) detailParts.push(sanitizeSmartMergeErrorText(agentMergeReason(info.reason, t), info.decisionToken));
+  const phase = phaseLabel(info, t);
+  const detail = attemptDetail(info, t);
+  if (detail) detailParts.push(detail);
+  else if (!phase && info.reason) detailParts.push(sanitizeSmartMergeErrorText(agentMergeReason(info.reason, t), info.decisionToken));
 
   if (info.status === 'processing') {
     const stageText = info.stage ? smartMergeStageLabel(info.stage, t) : undefined;
     return {
       status: 'processing',
       tone: 'info',
-      badge: info.reason === 'waiting_for_root' || info.reason === 'resuming_agent' ? t(info.reason) : stageText ? `${t('wtAgentMergeProcessing')} · ${stageText}` : t('wtAgentMergeProcessing'),
-      detail: detailParts.join(' · ') || t('wtAgentMergeProcessingHint'),
+      badge: phase ?? (info.reason === 'resuming_agent' ? t(info.reason) : stageText ? `${t('wtAgentMergeProcessing')} · ${stageText}` : t('wtAgentMergeProcessing')),
+      detail: detailParts.join(' · ') || (phase ? '' : t('wtAgentMergeProcessingHint')),
       ...(info.commit ? { commit: info.commit } : {}),
       ...(targetBranch ? { targetBranch } : {}),
       retainedWorktree: false,

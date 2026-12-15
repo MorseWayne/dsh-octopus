@@ -1,3 +1,4 @@
+import { requestRootReview } from '../src/adapter/dsh/root-merge.ts';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -475,4 +476,25 @@ test('an attempted update-ref keeps its journal and restart refuses a third head
   await restored.runScheduledWorktreeMaintenance();
   assert.deepEqual(restored.tracker.get(id)?.worktree?.agentMerge?.checkoutSync, pending.checkoutSync);
   assert.equal(f.git(f.repo, 'rev-parse', 'release'), third);
+});
+
+test('the workbench takes over a review-only snapshot in the same turn and wakes the idle owner once', async t => {
+  const f = fixture(t);
+  f.local.worktreeAutoAgentMerge = false;
+  const { id } = await f.start();
+  f.finish(id);
+  await requestRootReview(f.tools['mergeHost'](), f.owner as never, { runId: id, turn: 1 });
+  const pin = await f.inspect(id);
+  const batchId = f.tools.tracker.get(id)!.worktree!.agentMerge!.batchId;
+  const { posts, button, render, responses } = await openWorkbench(t, f, id);
+  await t.waitFor(() => assert.equal(button().props.disabled, false));
+  assert.match(render('zh').html, /等待授权合入/);
+  assert.deepEqual(f.notices, []);
+  button().props.onClick();
+  await t.waitFor(() => assert.deepEqual(responses, [200]));
+  assert.deepEqual(posts, [{ sessionId: 'owner', selections: [{ ...select(id, 'main', 'default'), batchId }] }]);
+  await f.tools.runScheduledWorktreeMaintenance();
+  assert.equal(f.notices.length, 1);
+  await f.tools.reviewWorktrees(f.owner as never, 'integrate', [pin]);
+  assert.equal(f.git(f.repo, 'show', 'main:fixture.txt'), 'fixture text');
 });

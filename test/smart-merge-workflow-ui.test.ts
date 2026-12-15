@@ -1571,3 +1571,74 @@ test('the batch completion notice counts unverified items directly from the resp
   ] });
   assert.equal(getSessionSmartMergeUiState(sessionId)?.completionNotice?.spotCheckCount, 1);
 });
+
+test('review, distinct attempts, shared failure and uncertain sync recover in the offline workbench', async t => {
+  const h = await createWorkflowHarness({ now: () => 12_000 });
+  t.after(h.dispose);
+  const sessionId = 'attempts';
+  h.subscribe(sessionId);
+  const show = (dict: typeof zh | typeof en) => h.render(h.exports.LocalAgentWorktreeDock, { sessionId, t: makeT(dict) });
+  const trigger = (view: ReturnType<typeof show>) => view.buttons.find(b => b.props['data-smart-merge-action'] === 'session')!;
+  const row = (runId: string, extra: Record<string, unknown>) => makeRun({ runId, sessionId, turns: 1,
+    description: runId + '中'.repeat(150), worktree: makeWorktree({ status: 'active', agentMerge: {
+      rootReview: true, automatic: true, turn: 1, batchId: 'batch-' + runId, batchStartedAt: 100, targetBranch: 'main',
+      stage: 'reviewing', status: 'processing', reason: 'waiting_for_authorization', ...extra,
+    } }) });
+  await h.publish(sessionId, [row('one', {})]);
+  const waiting = show(zh);
+  assert.match(waiting.html, /等待授权合入/);
+  assert.equal(trigger(waiting).props.disabled, false);
+  const progress = [{ step: 'review', at: 1000, reason: 'checking_candidate', attemptId: 'previous',
+    checks: [{ script: 'test', reason: 'baseline_passed', status: 'regression', durationMs: 3, output: '/private/log',
+      newFailures: ['SECRET'], failureCount: 1, locations: [{ path: 'feature.test.ts', line: 8 }] }] }];
+  const attempt = { id: 'current', phase: 'build', memberCount: 2, startedAt: 2000, phaseAt: 5000 };
+  await h.publish(sessionId, [row('one', { stage: 'checking', reason: 'checking_candidate', attempt, progress })]);
+  const building = show(en);
+  assert.equal(trigger(building).props.disabled, true);
+  assert.match(building.html, /Building/);
+  assert.match(building.html, /PT7S/);
+  assert.doesNotMatch(building.html, /feature.test|baseline_passed|SECRET|private/);
+  const failed = { attempt: { ...attempt, id: 'previous', phase: 'test', finishedAt: 11_000 },
+    stage: 'awaiting_decision', status: 'needs_attention', outcome: 'blocked', reason: 'final_checks_failed', progress };
+  await h.publish(sessionId, [row('one', failed), row('two', failed)]);
+  for (const dict of [zh, en]) {
+    const view = show(dict);
+    assert.equal(trigger(view).props.disabled, false);
+    assert.equal(view.html.split('feature.test.ts:8').length - 1, 1);
+    assert.ok(view.html.includes(dict.mergeUntrusted));
+    assert.match(view.html, /PT9S/);
+    assert.ok(view.html.includes(dict.mergeCombined.replace('{count}', '2')));
+    assert.doesNotMatch(view.html, /private|SECRET|<select/);
+  }
+  const conflict = { ...failed, attempt: { ...failed.attempt, phase: 'preflight', id: 'conflict' },
+    reason: 'checkout_conflict: PRIVATE', paths: ['src/one, two.ts', 'src/中文.ts', '/private', '../escape', 'bad\\file'] };
+  await h.publish(sessionId, [row('one', conflict), row('two', conflict)]);
+  for (const dict of [zh, en]) {
+    const { html } = show(dict);
+    assert.ok(html.includes(dict.mergeNotRun));
+    assert.equal(html.split('src/one, two.ts').length - 1, 1);
+    assert.equal(html.split('src/中文.ts').length - 1, 1);
+    assert.doesNotMatch(html, /private|escape|bad\\file|feature.test/i);
+  }
+  for (const script of ['build', 'typecheck']) {
+    const checks = [{ ...progress[0]!.checks[0], script, reason: 'new_failures' }];
+    await h.publish(sessionId, [row('one', { ...failed, progress: [{ ...progress[0], checks }] })]);
+    assert.ok(show(en).html.includes('npm run ' + script));
+    assert.doesNotMatch(show(zh).html, /测试|feature.test|SECRET/);
+  }
+  await h.publish(sessionId, [row('one', { ...conflict, reason: 'checkout_sync_pending' })]);
+  assert.ok(show(zh).html.includes(zh.mergeWaitSyncHint));
+  assert.doesNotMatch(show(en).html, /synchronization unconfirmed|Do not retry/);
+  await h.publish(sessionId, [row('one', { stage: 'syncing_checkout', reason: 'syncing_checkout',
+    plannedCommit: 'a'.repeat(40), attempt: { ...attempt, phase: 'sync' } })]);
+  assert.ok(show(en).html.includes(en.syncing_checkout));
+  assert.doesNotMatch(show(en).html, /synchronization unconfirmed|Do not retry/);
+  assert.equal(trigger(show(en)).props.disabled, true);
+  await h.publish(sessionId, [row('one', { stage: 'syncing_checkout', reason: 'git_lock_busy',
+    plannedCommit: 'a'.repeat(40), attempt: { ...attempt, phase: 'sync', finishedAt: 11_000 } })]);
+  const interrupted = show(en);
+  assert.equal(trigger(interrupted).props.disabled, true);
+  assert.match(interrupted.html, /Do not retry/);
+  assert.equal(h.batchPosts.length, 0);
+  assert.equal(h.decisionPosts.length, 0);
+});

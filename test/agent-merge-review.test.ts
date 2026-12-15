@@ -413,6 +413,10 @@ test('automatic admission recovers with the committed turn body when the index s
   assert.equal(restored.tracker.get(id)?.worktree?.agentMerge?.batchId, batchId);
   f.mock.ownerOpen = true;
   await restored.runScheduledWorktreeMaintenance();
+  assert.equal(f.notices.length, 0, 'the restored automatic grant is suspended while disabled');
+  f.local.worktreeAutoAgentMerge = true;
+  await restored.runScheduledWorktreeMaintenance();
+  await restored.runScheduledWorktreeMaintenance();
   assert.equal(f.notices.length, 1);
   assert.equal((await restored.routeActions().smartMerge!('owner')).items[0]?.batchId, batchId);
 });
@@ -532,4 +536,65 @@ test('turning auto merge off during final checks revokes publication until a man
   assert.equal(f.tools.tracker.get(a.id)?.worktree?.agentMerge?.automatic, false);
   await f.tools.reviewWorktrees(f.owner as never, 'integrate', [await f.inspect(a.id)]);
   assert.ok(existsSync(join(f.repo, 'fixture.txt')));
+});
+
+test('combined preflight authorizes the linked target first and stops before scripts on disk or index overlap', async t => {
+  let scripts = 0;
+  const f = fixture(t, undefined, async () => { scripts++; return { status: 'passed', output: '' }; });
+  const target = join(f.stateDir, 'linked-main');
+  f.git(f.repo, 'switch', '-qc', 'topic');
+  f.git(f.repo, 'worktree', 'add', target, 'main');
+  const a = await f.start('one', 'one'), b = await f.start('two', 'two');
+  writeFileSync(join(a.wt.path, 'package.json'), JSON.stringify({ scripts: { typecheck: 'x', build: 'x', test: 'x' } }));
+  f.finish(a.id); f.finish(b.id);
+  await f.batch();
+  const members = await Promise.all([f.inspect(a.id), f.inspect(b.id)]);
+  const integrate = () => f.tools.reviewWorktrees(f.owner as never, 'integrate', members);
+  const file = join(target, 'two');
+  writeFileSync(file, 'mine');
+  await assert.rejects(integrate(), /target_write_denied/);
+  f.mock.additionalWritableRoots.push(target);
+  await assert.rejects(integrate(), /checkout_conflict: two/);
+  assert.equal(readFileSync(file, 'utf8'), 'mine');
+  f.git(target, 'add', 'two');
+  unlinkSync(file);
+  await assert.rejects(integrate(), /checkout_conflict: two/);
+  assert.equal(scripts, 0);
+  assert.equal(f.git(target, 'show', ':two'), 'mine');
+  assert.equal(f.git(target, 'rev-parse', 'HEAD'), f.base);
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(join(target, 'one')), false);
+  assert.throws(() => f.git(target, 'cat-file', '-e', f.git(a.wt.path, 'hash-object', 'one')));
+  for (const { id } of [a, b]) {
+    const receipt = f.tools.tracker.get(id)!.worktree!.agentMerge!;
+    assert.equal(receipt.attempt?.phase, 'preflight');
+    assert.equal(receipt.stage, 'awaiting_decision');
+    assert.equal(receipt.checkoutSync, undefined);
+  }
+  f.git(target, 'restore', '--staged', 'two');
+  writeFileSync(join(target, 'other'), 'keep');
+  writeFileSync(join(f.repo, 'two'), 'different branch');
+  await integrate();
+  assert.equal(scripts, 3);
+  assert.equal(readFileSync(join(target, 'other'), 'utf8'), 'keep');
+  assert.equal(readFileSync(join(f.repo, 'two'), 'utf8'), 'different branch');
+});
+
+test('preflight verifies literal conflict paths and withholds ambiguous comma-separated names', async t => {
+  const f = fixture(t, undefined, async () => assert.fail('preflight must block scripts'));
+  const name = 'one, two.txt';
+  const { id, wt } = await f.start('commas', name);
+  writeFileSync(join(wt.path, 'package.json'), JSON.stringify({ scripts: { test: 'x' } }));
+  writeFileSync(join(f.repo, name), 'local');
+  f.finish(id);
+  assert.deepEqual((await f.post(id)).result.paths, [name]);
+  writeFileSync(join(wt.path, 'z.txt'), 'worker');
+  writeFileSync(join(f.repo, 'z.txt'), 'local');
+  assert.deepEqual((await f.post(id)).result.paths, [name, 'z.txt']);
+  for (const file of ['one', 'two.txt']) writeFileSync(join(wt.path, file), 'worker');
+  const blocked = (await f.post(id)).result;
+  assert.equal(blocked.paths, undefined);
+  assert.equal(blocked.reason, 'checkout_conflict');
+  assert.equal(f.git(f.repo, 'rev-parse', 'main'), f.base);
+  assert.equal(readFileSync(join(f.repo, name), 'utf8'), 'local');
 });

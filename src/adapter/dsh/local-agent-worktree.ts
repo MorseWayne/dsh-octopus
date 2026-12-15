@@ -39,6 +39,8 @@ import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import {
   isLocalAgentRunLive,
   safeSlice,
+  safeCheckoutPath,
+  safeTestPath,
   type FinalCheck,
   type LocalAgentDiffFile,
   type LocalAgentDiffResponse,
@@ -1336,7 +1338,7 @@ async function integrationSource(info: LocalAgentWorktreeInfo, opts: SnapshotOpt
   const snapshot = createHash('sha256').update(JSON.stringify([common, directoryIdentity(common), info.repoRoot, directoryIdentity(info.repoRoot), info.path, info.branch,
     info.directoryIdentity, info.baseBranch, base, target.ref, destination, main, targetTree, head, tree, index])).digest('hex');
   assertNativePublicationSettled(info, publication);
-  return { common, git, targetBranch: target.name, targetRef: target.ref, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
+  return { common, git, destination, targetBranch: target.name, targetRef: target.ref, main, base, head, headTree, tree, index, paths, changedPaths, targetTree, hooks, snapshot };
 }
 
 export function inspectRootMerge(info: LocalAgentWorktreeInfo) {
@@ -1548,6 +1550,30 @@ async function importCandidate(repo: string, env: NodeJS.ProcessEnv, main: strin
   }
 }
 
+export class CheckoutPreflightConflict extends Error {
+  readonly paths: string[];
+  constructor(paths: string[]) {
+    super(paths.length ? 'checkout_conflict: ' + paths.join(', ') : 'checkout_conflict');
+    this.paths = paths;
+  }
+}
+
+// The checkout error does not escape its separator. Accept only a unique
+// sequence of complete, literal names from the final Git delta. A staged
+// ancestor can also cause a conflict, so it must not masquerade as a list.
+function matchedConflicts(text: string, delta: string[]) {
+  const matches: string[] = [];
+  while (text && matches.length < 16) {
+    const possible = delta.filter(path => text === path || text.startsWith(path + ', '));
+    const path = possible[0];
+    if (possible.length !== 1 || !path || !safeCheckoutPath(path) || matches.includes(path)) return [];
+    matches.push(path);
+    if (text === path) return matches;
+    text = text.slice(path.length + 2);
+  }
+  return [];
+}
+
 export interface RootMergeCandidate {
   targetBranch: string;
   plans: Awaited<ReturnType<typeof reviewPlan>>[];
@@ -1558,15 +1584,16 @@ export interface RootMergeCandidate {
 }
 
 /** The publisher can only use the temporary objects while this callback runs. */
-export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInfo; snapshot: string }[],
-  signal: AbortSignal, options: FinalCheckOptions = {}, beforePlan?: () => Promise<void>,
-  onChecked?: (candidate: RootMergeCandidate, env: NodeJS.ProcessEnv, persist: () => Promise<void>) => Promise<void>) {
+export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInfo; snapshot: string; runId?: string }[],
+  signal: AbortSignal, options: FinalCheckOptions = {}, beforePlan?: (checkout: string | null) => Promise<void>,
+  onChecked?: (candidate: RootMergeCandidate, env: NodeJS.ProcessEnv, persist: () => Promise<void>) => Promise<void>,
+  authorizePreflight?: (checkout: string) => Promise<void>) {
   const publications = members.map(member => assertNativePublicationSettled(member.worktree));
   const repo = members[0]!.worktree.repoRoot;
   return withMergeWorkspace(repo, true, async opts => {
     // Validate the whole selection before creating a candidate or running any
     // project check. The publication boundary takes fresh snapshots again.
-    const sources = [];
+    const sources: Awaited<ReturnType<typeof integrationSource>>[] = [];
     for (const member of members) {
       const source = await integrationSource(member.worktree, opts);
       const first = sources[0];
@@ -1574,10 +1601,10 @@ export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInf
       if (source.snapshot !== member.snapshot || (first && (first.main !== source.main || first.targetRef !== source.targetRef))) throw new Error('snapshot_changed');
       sources.push(source);
     }
-    await beforePlan?.();
+    await beforePlan?.(sources[0]!.destination.checkout);
     const main = sources[0]!.main;
     let candidate = main;
-    const plans = [];
+    const plans: RootMergeCandidate['plans'] = [];
     const git = (args: string[]) => workspaceGit(repo, args, opts.env).then(r => r.stdout.trim());
     for (const [i, member] of members.entries()) {
       const plan = await reviewPlan(member.worktree, opts, sources[i]!);
@@ -1594,9 +1621,51 @@ export async function verifyRootMerge(members: { worktree: LocalAgentWorktreeInf
         'Integrate ' + members.map(m => m.worktree.branch).join(', ')]);
     }
     if (candidate !== main && plans.length > 1) await git(['diff', '--check', main, candidate]);
+    if (candidate !== main && sources[0]!.destination.checkout) {
+      // Only the final combined delta matters. The real publisher repeats this
+      // check after scripts and retains its own CAS and per-file guards.
+      const { targetRef, targetBranch, destination } = sources[0]!;
+      await authorizePreflight?.(destination.checkout!);
+      const { checkout, identity } = await targetCheckout(repo, targetRef);
+      if (!checkout || checkout !== destination.checkout || identity !== destination.identity) throw new Error('checkout_changed');
+      if (await targetHead(repo, targetBranch) !== main) throw new Error('target_changed');
+      try { await checkoutDelta(repo, main, candidate, checkout, opts.env); }
+      catch (error) {
+        const prefix = 'checkout_conflict: ';
+        if (!(error instanceof Error) || !error.message.startsWith(prefix)) throw error;
+        const text = error.message.slice(prefix.length);
+        const delta = text.length <= 4096 ? await sources[0]!.paths(main, candidate).catch(() => []) : [];
+        const paths = delta.some(path => path.startsWith(text + '/')) ? [] : matchedConflicts(text, delta);
+        throw new CheckoutPreflightConflict(paths);
+      }
+    }
     const checks = candidate === main ? [] : await inDetachedCheckout(repo, candidate, path => checkDirectoryAgainstCommit(path, repo, main, signal, {
       ...options, isolatedNative: members.some(member => member.worktree.openCodeNative),
     }), opts.env);
+    for (const check of checks) {
+      if (!check.locations) continue;
+      // A script can create files in its scratch checkout. Verify against Git
+      // objects instead, excluding symlinks, directories and generated paths.
+      const verified = [];
+      for (const { path, line } of check.locations) {
+        if (!safeTestPath(path)) continue;
+        const entry = await readGitTreeEntry(repo, candidate, path, opts.env);
+        if (typeof entry === 'string' || entry.kind !== 'file' || entry.content.includes(0)) continue;
+        let start = 0;
+        for (let n = 1; n < line && start >= 0; n++) {
+          const newline = entry.content.indexOf(10, start);
+          start = newline < 0 ? -1 : newline + 1;
+        }
+        if (start < 0 || start >= entry.content.length) continue;
+        const contributors = members.filter((_, i) => !plans[i]!.external && sources[i]!.changedPaths.includes(path));
+        // A changed worker path may already have been adopted on the target.
+        const changedBy = contributors.length === 1 && contributors[0]!.runId &&
+          await git(['--literal-pathspecs', 'diff', '--name-only', '--no-renames', main, candidate, '--', path]) === path
+          ? contributors[0]!.runId : undefined;
+        verified.push({ path, line, ...(changedBy && { changedBy }) });
+      }
+      check.locations = verified;
+    }
     members.forEach((member, index) => assertNativePublicationSettled(member.worktree, publications[index]));
     const result: RootMergeCandidate = { targetBranch: sources[0]!.targetBranch, plans, main, commit: candidate, checks };
     if (checks.some(check => check.status !== 'passed')) {
@@ -2017,12 +2086,12 @@ function readWorkingTreeEntry(root: string, relPath: string): TreeFileState {
   }
 }
 
-async function readGitTreeEntry(repoDir: string, ref: string, relPath: string): Promise<TreeFileState> {
+async function readGitTreeEntry(repoDir: string, ref: string, relPath: string, env?: NodeJS.ProcessEnv): Promise<TreeFileState> {
   try {
     const listed = await runGit(
       repoDir,
       ['--no-optional-locks', '--literal-pathspecs', 'ls-tree', '-l', '-z', ref, '--', relPath],
-      RECONCILE_GIT_TIMEOUT_MS,
+      RECONCILE_GIT_TIMEOUT_MS, env,
     );
     if (!listed.stdout) return 'missing';
     const first = listed.stdout.split('\0')[0];
@@ -2034,7 +2103,7 @@ async function readGitTreeEntry(repoDir: string, ref: string, relPath: string): 
     if (type !== 'blob' || !oid) return 'unreadable';
     const size = Number(sizeRaw);
     if (!Number.isFinite(size) || size < 0 || size > MAX_ABSORPTION_FILE_BYTES) return 'unreadable';
-    const content = await runGitBuffer(repoDir, ['--no-optional-locks', 'cat-file', 'blob', oid], RECONCILE_GIT_TIMEOUT_MS);
+    const content = await runGitBuffer(repoDir, ['--no-optional-locks', 'cat-file', 'blob', oid], RECONCILE_GIT_TIMEOUT_MS, env);
     return { kind: mode === '120000' ? 'symlink' : 'file', content };
   } catch {
     return 'unreadable';
