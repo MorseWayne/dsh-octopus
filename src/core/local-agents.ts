@@ -1256,6 +1256,10 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
         [rule?.primary, rule?.fallback].some(e => e?.channel === 'local' && e.agent === agent && e.accountId &&
           findModelInAgent(status, e.model)?.entry === model)) continue;
     const advertised = request.manifests?.[agent] ?? status.manifest;
+    // A read-only projection belongs to the authenticated workspace-capable
+    // model, not to every model sharing a CLI or a text/image-only grant.
+    const canQuery = agent !== 'opencode' || (login && status.declared?.httpMcp && model.openCode?.workspaceTool &&
+      request.openCodeUse !== 'image' && request.openCodeUse !== 'edit');
     const manifest = manifestFor(status);
     const native = agent === 'opencode' && openCodeWriteAllowed(config, boundary);
     if (native && !login && (!automaticOpenCodeModel(model) || !model.openCode?.nativeChat)) {
@@ -1267,7 +1271,7 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
     }
     const routeManifest = native ? openCodeNativeManifest(manifest) : manifest;
     const missing = executorRefusal(agent, routeManifest, boundary, constraints, native)
-      ?? unavailableOperations(agent, (native ? routeManifest : advertised)?.workspaceOperations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
+      ?? unavailableOperations(agent, (native ? routeManifest : canQuery ? advertised : undefined)?.workspaceOperations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
       ?? manifestRefusal(routeManifest, constraints, status);
     if (missing) { reject('missing-capability', missing); continue; }
     if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)

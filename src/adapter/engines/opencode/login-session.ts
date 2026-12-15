@@ -1,4 +1,5 @@
-import { openLoginWorkspace, workspaceTool, type WorkspaceSetup } from './login-workspace.ts';
+import { openLoginWorkspace, openProjectionWorkspace, workspaceTool, type WorkspaceSetup } from './login-workspace.ts';
+import { contextProjection, projectionToolNames } from '../../dsh/opencode-projection.ts';
 import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readlink, realpath, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -25,13 +26,16 @@ import { fdPath, projectWorkspace } from './workspace.ts';
 const readable = ['.', 'README*.md', 'LICENSE', 'package.json', 'tsconfig.json',
   ...['src', 'test', 'tests', 'docs'].flatMap(dir => [dir, dir + '/*'])];
 
-export function loginConfig(model: string, integration: string, mode: string, proposal = false, write = false, context?: OpenCodeMcpGrant, image = false, extraSystem?: string) {
+export function loginConfig(model: string, integration: string, mode: string,
+  input: Pick<Input, 'submitProposal' | 'checkout' | 'context' | 'image' | 'systemInstructions' | 'projection'> = {}) {
+  const { submitProposal: proposal, checkout: write, context, image, systemInstructions: extraSystem, projection } = input;
   if (!loginModel(model) || !catalogId(integration)) throw new OpenCodeFailure('opencode_model');
   const provider = model.slice(0, model.indexOf('/'));
   if (proposal && write) throw new OpenCodeFailure('opencode_denied');
+  if (projection && (proposal || write || context || image)) throw new OpenCodeFailure('opencode_denied');
   if (context && (write || proposal || !context.context || !context.openLogin)) throw new OpenCodeFailure('opencode_denied');
   const paths = proposal || write || context || image ? [] : readable;
-  const names = write ? [workspaceTool] : context?.toolNames.map(name => context.serverName + '_' + name) ?? [];
+  const names = write ? [workspaceTool] : projection ? projectionToolNames : context?.toolNames.map(name => context.serverName + '_' + name) ?? [];
   const permissions = [{ action: '*', resource: '*', effect: 'deny' },
     ...names.map(action => ({action, resource:'*', effect:'allow'})),
     ...paths.map(resource => ({ action: 'read', resource, effect: 'allow' }))];
@@ -39,6 +43,7 @@ export function loginConfig(model: string, integration: string, mode: string, pr
   const baseSystem = image ? 'Inspect only the attached image. Do not call tools or repeat encoded data.' : write ? 'Use octopus_workspace for all project access. Inspect the isolated copy, edit files and run checks using Bash, Python or Node. No network. Report the files changed and the results of checks.'
     : context ? 'Inspect the approved DSH project sources with the supplied read-only tools. Summarize findings and cite paths or IDs. Never quote raw tool output.'
     : proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
+    : projection ? 'Use octopus_workspace_list and octopus_workspace_search for paged path discovery and literal text search. Use read for details. Only filtered files in /workspace are available. No shell or writes.'
     : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.';
   const cleanedExtra = !image && !proposal && extraSystem ? extraSystem.trim().slice(0, 4000) : '';
   const system = cleanedExtra && !cleanedExtra.includes(baseSystem) ? `${baseSystem}\n\n${cleanedExtra}` : (cleanedExtra || baseSystem);
@@ -69,6 +74,7 @@ type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image' | '
   checkWorkspace(completed?: boolean): void;
   submitProposal?: () => void;
   checkout?: string;
+  projection?: boolean;
   context?: OpenCodeMcpGrant;
   setup?: WorkspaceSetup;
   direct?: boolean;
@@ -162,15 +168,19 @@ export async function loginSession(input: Input) {
     const workspace = join(temp, 'workspace');
     const config = join(temp, 'opencode.json');
     const passwd = join(temp, 'passwd');
-    const mode = previous?.mode ?? (bridge ? 'octopus-edit-' : 'octopus-read-') + randomBytes(12).toString('hex');
-    const settings = loginConfig(login.model, login.integration, mode, !!input.submitProposal, !!bridge, input.context, !!input.image, input.systemInstructions);
+    const mode = previous?.mode ?? (input.checkout ? 'octopus-edit-' : 'octopus-read-') + randomBytes(12).toString('hex');
+    const settings = loginConfig(login.model, login.integration, mode, input);
     await writeFile(config, JSON.stringify(settings), { flag: 'wx', mode: 0o400 });
     await writeFile(passwd, 'root:x:0:0:Octopus:/home/agent:/bin/false\n', { flag: 'wx', mode: 0o400 });
     await mkdir(workspace);
     // For a proposal the approved bytes are already in the prompt. No
     // checkout, repository metadata or sibling file enters the sandbox.
-    if (!input.submitProposal && !bridge && !input.image)
-      await projectWorkspace(input.workspace, workspace, signal, input.context?.context?.addFile).catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
+    if (!input.submitProposal && !bridge && !input.image) {
+      const index = input.projection ? contextProjection() : undefined;
+      await projectWorkspace(input.workspace, workspace, signal, index?.add ?? input.context?.context?.addFile)
+        .catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
+      if (index) bridge = await openProjectionWorkspace(index, signal, () => check(true));
+    }
     const args = ['--unshare-all', '--share-net', '--unshare-user', '--disable-userns', '--die-with-parent',
       '--new-session', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
       '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home/agent',

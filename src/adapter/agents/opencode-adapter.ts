@@ -258,6 +258,9 @@ export function signedInOpenCodeAdapter(stateDir: string, login: NativeLogin) {
 export function createOpenCodeAdapter(stateDir: string, session = sandboxSession, identities?: OpenCodeIdentityService,
   routingAccounts?: (probedCommand?: string) => Promise<OpenCodeAccount[]>, login?: NativeLogin): AgentAdapter {
   const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode,
+    ...(login && { workspaceOperations: {
+      readOnly: ['requiresDirectoryListing', 'requiresWorkspaceSearch'], writable: [],
+    } as const }),
     get multiAccount() { return !!identities && !!routingAccounts && (identities.available?.() ?? true); } };
   // Never authorize from a mutable public status or a caller's model metadata.
   // A failed or superseded refresh must not leave a previous selection live.
@@ -346,6 +349,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         const signal = AbortSignal.any([caller, selection.signal]);
         const invoke = (checkout?: string) => loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
           onLiveControl: run.onLiveControl, ...(run.turnIndex !== undefined && { turnIndex: run.turnIndex }),
+          ...(turn.projection && !context && { projection: true }),
           ...(run.systemInstructions && { systemInstructions: run.systemInstructions }),
           ...(write && { deferCommit: true }),
           ...(run.openCodeImage && {image:run.openCodeImage}), ...(run.cliEffort && {effort:run.cliEffort}),

@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { registerHooks } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
@@ -69,13 +69,19 @@ async function offlineProvider(t: TestContext, command: string, onCall?: (index:
     const tools = data.tools?.map((item:any)=>item.function?.name) ?? [];
     const images = data.messages.flatMap((m:any) => Array.isArray(m.content) ? m.content.filter((p:any) => p.type === 'image_url') : []);
     for (const image of images) pictures.push(image.image_url.url);
-    const main = tools.includes('octopus_workspace');
-    const useTool = main && !calls++;
-    if (main) await onCall?.(calls, data.messages);
+    const projection = tools.includes('octopus_workspace_search');
+    const main = projection || tools.includes('octopus_workspace');
     const output = data.messages.find((m:any)=>m.role==='tool');
+    const useTool = main && !output;
+    if (projection) {
+      assert.ok(tools.includes('octopus_workspace_list'));
+      assert.ok(!tools.includes('octopus_workspace') && !tools.includes('bash'));
+    }
+    if (main) await onCall?.(++calls, data.messages);
     if (main && output && JSON.stringify(output).includes('CHECK-PASSED')) completed = true;
     const answer = useTool ? {role:'assistant',tool_calls:[{index:0,id:'call_fixture',type:'function',
-      function:{name:'octopus_workspace',arguments:JSON.stringify({command})}}]}
+      function:projection ? {name:'octopus_workspace_search',arguments:JSON.stringify({query:'lookupMarker'})}
+        : {name:'octopus_workspace',arguments:JSON.stringify({command})}}]}
       : {role:'assistant',content:main ? 'Workspace verified' : images.length ? 'Images verified' : 'A test title'};
     const base = {id:'chatcmpl-fixture',model:'alpha',created:1700000000};
     if (data.stream) {
@@ -172,6 +178,52 @@ test('real ACP calls only the isolated workspace tool and receives the check res
   assert.equal(result.answer,'Workspace verified');
   assert.equal(await readFile(join(checkout,'a'),'utf8'),'hello\n');
   assert.equal(await readFile(join(checkout,'b'),'utf8'),'world\n');
+});
+
+test('real read-only OpenCode discovers projected text without a writable workspace or shared context', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 45000,
+}, async t => {
+  const { fixture } = await loadSignedCli();
+  const { check } = await offlineProvider(t, '');
+  const f = await fixture(t, process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode'));
+  await mkdir(join(f.project,'src'));
+  await writeFile(join(f.project,'src/marker.ts'), 'const lookupMarker = "CHECK-PASSED";');
+  const result = await f.dispatch({ agent:'opencode', model:'studio/alpha', category:'scout', prompt:'Find lookupMarker',
+    constraints:{writeMode:'read-only', requiresDirectoryListing:true, requiresWorkspaceSearch:true} });
+  assert.equal(result.status,'completed');
+  assert.equal(f.local.tracker.get(result.runId)?.readOnly,true);
+  check();
+});
+
+test('three concurrent signed-in worktrees can run their first workspace command independently', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout: 90000,
+}, async t => {
+  const { fixture } = await loadSignedCli();
+  const gate = Promise.withResolvers<void>();
+  let verified = 0;
+  await offlineProvider(t, `${isolated}; ls -la; echo CHECK-PASSED`, async (index, messages) => {
+    if (index === 3) gate.resolve();
+    if (index <= 3) await gate.promise;
+    if (JSON.stringify(messages).includes('CHECK-PASSED')) verified++;
+  });
+  const f = await fixture(t, process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode'));
+  // A signed-in user already has a database. Initialize the disposable one
+  // once, so concurrent CLI migrations don't race before the MCP handshake.
+  const initial = await f.dispatch({ agent:'opencode', model:'studio/alpha', category:'scout', worktree:false });
+  assert.equal(initial.status, 'completed');
+  const results = await Promise.allSettled([1,2,3].map(async n => {
+    try {
+      return await f.dispatch({ agent:'opencode', model:'studio/alpha', description:`List files ${n}`,
+        constraints:{ writeMode:'worktree', requiresShell:true } });
+    } finally { gate.resolve(); }
+  }));
+  const runs = results.map(r => {
+    if (r.status === 'rejected') throw r.reason;
+    assert.equal(r.value.status,'completed');
+    return r.value.runId;
+  });
+  assert.equal(new Set(runs).size, 3);
+  assert.equal(verified, 3);
 });
 
 for (const mode of ['worktree', 'workspace-write'] as const) {

@@ -9,8 +9,9 @@ import { normalizeWorktreeRelativePath } from '../../../core/local-agents.ts';
 import { PreparationRefused } from '../../../core/dispatch-receipt.ts';
 import { nativeExcludedName, snapshotDependencies, withNativeParent } from '../../dsh/opencode-native-worktree.ts';
 import { DEFAULT_WORKTREE_SHARED_DIRS, runNativeGit } from '../../dsh/local-agent-worktree.ts';
+import { type contextProjection, projectionTools, schema } from '../../dsh/opencode-projection.ts';
 import { z } from 'zod';
-import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { OpenCodeFailure, type OpenCodeCode } from '../../../core/opencode.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
 
 const name = 'octopus';
@@ -107,7 +108,7 @@ async function commandRunner(checkout: string, shares: Map<string,string>, temp:
     signal.throwIfAborted();
     for (const path of shares.keys()) {
       const dest = join(checkout, path);
-      if (realpathSync.native(dest) !== dest || !lstatSync(dest).isDirectory()) throw denied();
+      if (realpathSync.native(dest) !== dest || !lstatSync(dest).isDirectory()) throw new OpenCodeFailure('opencode_workspace');
     }
     const child = spawn(bwrap, [...args, script], {
       cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'],
@@ -130,9 +131,9 @@ async function commandRunner(checkout: string, shares: Map<string,string>, temp:
       child.kill('SIGKILL');
     }, commandTimeoutMs);
     timer.unref?.();
-    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
-    child.once('error', () => finish(() => reject(denied())));
+    child.once('error', () => finish(() => reject(new OpenCodeFailure('opencode_workspace_execution'))));
+    child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk));
     child.once('close', (code) => finish(() => {
       if (signal.aborted) return reject(denied());
       const out = stdout.finish();
@@ -146,7 +147,7 @@ async function commandRunner(checkout: string, shares: Map<string,string>, temp:
         ...(out.truncated || err.truncated ? { truncated: true } : {}),
       }));
     }));
-    child.stdin.end();
+    child.stdin?.end();
   });
 }
 
@@ -188,6 +189,29 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
     check();
     if (result.exitCode !== 0) throw new PreparationRefused('OpenCode isolated worktree setup failed.');
   }
+  const tools = [schema('workspace', 'Run one Bash command in the isolated writable /workspace. Use cat, find, sed, Python or Node to inspect, edit files and test. No network, Git or host credentials.',
+    { command: { type: 'string', minLength: 1, maxLength: 65536 } }, ['command'])];
+  return openWorkspaceServer(signal, check, tools, false, (_, args, active) => {
+    const input = command.safeParse(args);
+    if (!input.success) throw new OpenCodeFailure('opencode_workspace_request');
+    return run(input.data.command, active);
+  }, () => {
+    for (const path of shares.keys())
+      withNativeParent(checkout, path, false, [], destination => rmdirSync(destination));
+  });
+}
+
+export function openProjectionWorkspace(index: ReturnType<typeof contextProjection>, signal: AbortSignal, check: () => void) {
+  return openWorkspaceServer(signal, check, projectionTools, true, async (tool, args) => {
+    if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => k !== 'query' && k !== 'offset'))
+      throw new OpenCodeFailure('opencode_workspace_request');
+    try { return index.query(tool, args as Record<string, unknown>, () => {}); }
+    catch { throw new OpenCodeFailure('opencode_workspace_request'); }
+  }, index.clear);
+}
+
+async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools: ReturnType<typeof schema>[], readOnly: boolean,
+  run: (tool: string, args: unknown, signal: AbortSignal) => Promise<string>, cleanup: () => void) {
   signal.throwIfAborted();
   const token = 'Bearer ' + randomBytes(32).toString('hex');
   const lifetime = new AbortController();
@@ -195,6 +219,10 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
   let armed = false, initialized = false, listed = false, calls = 0;
   const ready = Promise.withResolvers<void>();
   let pending: Promise<string> | undefined;
+  // The client may collapse a local MCP error to an opaque failed ACP event.
+  // Preserve only the first host-authored code, never the request or exception.
+  let failure: OpenCodeFailure | undefined;
+  const record = (code: OpenCodeCode) => failure ??= new OpenCodeFailure(code);
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, async (req, res) => {
     const reply = (status: number, body?: unknown) => {
       if (res.headersSent || res.destroyed) return;
@@ -204,17 +232,23 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
     if (active.aborted || req.headers.authorization !== token || req.url !== '/mcp' ||
         req.headers.host !== '127.0.0.1:' + req.socket.localPort || req.headers.origin) return reply(403);
     if (req.method !== 'POST') return reply(405);
+    let stage: OpenCodeCode = 'opencode_workspace_request';
+    let requestId: string | number | undefined;
     try {
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of req) {
-        if ((size += chunk.length) > limit) return reply(413);
+        if ((size += chunk.length) > limit) {
+          if (armed) record('opencode_workspace_request');
+          return reply(413);
+        }
         chunks.push(chunk);
       }
       const { id, jsonrpc, method, params } = JSON.parse(Buffer.concat(chunks).toString());
-      if (jsonrpc !== '2.0' || typeof method !== 'string') return reply(400);
+      if (jsonrpc !== '2.0' || typeof method !== 'string') throw new Error();
       if (id === undefined && method.startsWith('notifications/')) return reply(202);
-      if (typeof id !== 'string' && !Number.isSafeInteger(id)) return reply(400);
+      if (typeof id !== 'string' && !Number.isSafeInteger(id)) throw new Error();
+      requestId = id;
       const ok = (result: unknown) => reply(200, { jsonrpc, id, result });
       if (method === 'initialize') {
         initialized = true;
@@ -226,21 +260,35 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
       if (!initialized && method === 'tools/list') return reply(403);
       if (method === 'tools/list') {
         res.once('finish', () => { listed = true; ready.resolve(); });
-        return ok({ tools: [{ name: 'workspace', description: 'Run one Bash command in the isolated writable /workspace. Use cat, find, sed, Python or Node to inspect, edit files and test. No network, Git or host credentials.',
-          inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } }] });
+        return ok({ tools });
       }
-      if (method !== 'tools/call' || params?.name !== 'workspace') return reply(200, { jsonrpc, id, error: { code: -32601, message: 'Unavailable' } });
-      if (!armed || pending || active.aborted || ++calls > 128) return reply(403);
-      const input = command.parse(params.arguments);
+      if (method !== 'tools/call') return reply(200, { jsonrpc, id, error: { code: -32601, message: 'Unavailable' } });
+      if (!armed || active.aborted || failure) return reply(403);
+      if (pending) { record('opencode_busy'); return reply(409); }
+      if (++calls > 128 || !tools.some(t => t.name === params?.name)) {
+        record('opencode_denied');
+        return reply(403);
+      }
+      stage = 'opencode_workspace_guard';
       check();
-      pending = run(input.command, active);
+      stage = 'opencode_workspace_execution';
+      pending = run(params.name, params.arguments === undefined ? {} : params.arguments, active);
       try {
         const text = await pending;
         active.throwIfAborted();
+        stage = 'opencode_workspace_guard';
         check();
         return ok({ content: [{ type: 'text', text }] });
       } finally { pending = undefined; }
-    } catch { reply(400); }
+    } catch (error) {
+      const code = error instanceof OpenCodeFailure ? error.code : stage;
+      if (armed && !active.aborted) record(code);
+      if (requestId === undefined) return reply(400);
+      const invalid = code === 'opencode_workspace_request';
+      reply(200, { jsonrpc: '2.0', id: requestId, error: {
+        code: invalid ? -32602 : -32603, message: invalid ? 'Invalid workspace tool arguments' : 'Workspace tool failed',
+      } });
+    }
   });
   server.maxConnections = 8;
   server.listen(0, '127.0.0.1');
@@ -249,6 +297,8 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
     const address = server.address();
     if (!address || typeof address === 'string') throw denied();
     return {
+      readOnly,
+      get failure() { return failure; },
       descriptor: { type: 'http', name, url: 'http://127.0.0.1:' + address.port + '/mcp',
         headers: [{ name: 'Authorization', value: token }] },
       async waitUntilReady(disconnected: AbortSignal) {
@@ -267,6 +317,7 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
         armed = true;
       },
       finish() {
+        if (failure) throw failure;
         if (!armed || pending || active.aborted) throw denied();
         armed = false;
       },
@@ -276,8 +327,7 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
         server.close();
         server.closeAllConnections();
         await pending?.catch(() => {});
-        for (const path of shares.keys())
-          withNativeParent(checkout, path, false, [], destination => rmdirSync(destination));
+        cleanup();
       },
     };
   } catch (error) { server.close(); throw error; }

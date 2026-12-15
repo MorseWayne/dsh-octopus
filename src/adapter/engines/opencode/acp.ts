@@ -11,6 +11,7 @@ import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent, TurnSkill } from '../../dsh/local-agent-executor.ts';
 import { createAcpTranscript } from '../../dsh/acp-transcript.ts';
+import { projectionToolNames } from '../../dsh/opencode-projection.ts';
 
 import { sandboxMcpUrl, type OpenCodeMcpGrant } from './mcp.ts';
 import { verifiedImageModel, type OpenCodeImage } from './image.ts';
@@ -199,6 +200,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   };
   const check = () => {
     if (signal.aborted) throw openCodeAbort(signal);
+    if (login?.bridge?.failure) throw login.bridge.failure;
     if (failure) throw failure;
   };
   const send = (body: Fields) => {
@@ -232,7 +234,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
   // 2.5.1 load can replay user, assistant and tool history before its reply.
   // Remember only identifiers for this connection, including across model selection.
   const replay = new Set<string>();
-  const history = login && loginReplay(login.previous?.history, !!login.bridge);
+  const editing = login?.bridge?.readOnly === false;
+  const history = login && loginReplay(login.previous?.history, editing);
   const priorSkills: ReturnType<typeof skillEcho>[] = [];
   let echoesSkill: ReturnType<typeof skillEcho> | undefined;
   let replayedUser = false;
@@ -253,7 +256,7 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
     sanitizeToolText: value => (!hasSensitiveGuard() && isSafeDisplayText(value) ? value : undefined),
   });
   const sharedNames = new Set(turn.mcp?.toolNames.map(n => turn.mcp!.serverName + '_' + n));
-  const sharedCalls = new Set<string>();
+  const sharedCalls = new Map<string, string>();
   const reads = new Set<string>();
   function checkRead(update: Fields) {
     const id = update.toolCallId;
@@ -316,30 +319,25 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
         }
         if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
           if (login.proposal || (!loading && pending?.method !== 'session/prompt')) throw new OpenCodeFailure('opencode_denied');
-          const shared = typeof update.toolCallId === 'string' && (sharedCalls.has(update.toolCallId) ||
-            (typeof update.name === 'string' && (loading ? update.name.startsWith('dsh_octopus_') : sharedNames.has(update.name))));
-          if (shared && !login.bridge) {
-            const id = String(update.toolCallId);
-            if (update.status === 'failed' || update.kind !== undefined && update.kind !== 'other') throw new OpenCodeFailure('opencode_denied');
-            if (update.sessionUpdate === 'tool_call') {
-              if (sharedCalls.has(id) || reads.has(id)) throw new OpenCodeFailure('opencode_denied');
-              sharedCalls.add(id);
-              reads.add(id);
-            }
+          const id = update.toolCallId;
+          const start = update.sessionUpdate === 'tool_call';
+          const name = typeof update.name === 'string' ? update.name : '';
+          // Replays are sealed separately. They must never grant another live tool.
+          const allowed = editing ? name === 'octopus_workspace' : loading
+            ? name.startsWith('dsh_octopus_') || projectionToolNames.includes(name)
+            : login.bridge?.readOnly ? projectionToolNames.includes(name) : sharedNames.has(name);
+          if (editing || allowed || (typeof id === 'string' && sharedCalls.has(id))) {
+            if (typeof id !== 'string' || !id || id.length > 256 ||
+                (start ? reads.has(id) || reads.size >= 128 || !allowed : !sharedCalls.has(id)) ||
+                (!start && update.name !== undefined && update.name !== sharedCalls.get(id)) ||
+                (update.kind !== undefined && update.kind !== 'other')) throw new OpenCodeFailure('opencode_denied');
+            if (update.status === 'failed') throw login.bridge?.failure ??
+              new OpenCodeFailure(login.bridge ? 'opencode_workspace_tool' : 'opencode_tool');
+            if (start) { sharedCalls.set(id, name); reads.add(id); }
             if (update.status === 'completed') { sharedCalls.delete(id); reads.delete(id); }
-          } else if (!login.bridge) {
+          } else {
             if (!loading && turn.mcp) throw new OpenCodeFailure('opencode_denied');
             checkRead(update);
-          }
-          else {
-            const id = update.toolCallId;
-            const start = update.sessionUpdate === 'tool_call';
-            if (typeof id !== 'string' || !id || id.length > 256 || update.status === 'failed' ||
-                (start ? reads.has(id) || reads.size >= 128 || update.name !== 'octopus_workspace' : !reads.has(id)) ||
-                (update.name !== undefined && update.name !== 'octopus_workspace') ||
-                (update.kind !== undefined && update.kind !== 'other')) throw new OpenCodeFailure('opencode_denied');
-            if (start) reads.add(id);
-            if (update.status === 'completed') reads.delete(id);
           }
           if (loading) history!.load(update);
           else history!.tool(update);

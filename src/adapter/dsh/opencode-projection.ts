@@ -38,6 +38,11 @@ export const workspaceTools = [
     { path: { type: 'string', maxLength: 320 }, line: { type: 'integer', minimum: 1 }, count: { type: 'integer', minimum: 1, maximum: 40 } }, ['path']),
 ];
 
+// The native read-only worker already has `read`. Its private index must not
+// implicitly grant shared context, arbitrary DSH tools, or a command runner.
+export const projectionTools = workspaceTools.filter(t => t.name === 'workspace_list' || t.name === 'workspace_search');
+export const projectionToolNames = projectionTools.map(t => 'octopus_' + t.name);
+
 export function contextProjection() {
   const files = new Map<string, string>();
   const discovered = new Set<string>();

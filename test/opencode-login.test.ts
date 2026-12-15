@@ -132,20 +132,22 @@ const stubs = {
     assert.ok(!args.includes('/bin/sh') && !args.includes('/bin/bash'));
     assert.deepEqual(args.slice(args.indexOf('--bind'), args.indexOf('--bind') + 3),
       ['--bind', join(process.env.XDG_DATA_HOME!, 'opencode'), '/native/opencode']);
-    const projection = args.indexOf('/workspace');
-    assert.equal(args[projection-2], '--ro-bind');
-    const root = peer.projected = args[projection-1]!;
+    const mountIndex = args.indexOf('/workspace');
+    assert.equal(args[mountIndex-2], '--ro-bind');
+    const root = peer.projected = args[mountIndex-1]!;
     for (const p of ['.env', 'AGENTS.md', 'src/link.ts', '.opencode', 'sessions']) assert.equal(existsSync(join(root,p)), false);
     const config = JSON.parse(args[args.indexOf('OPENCODE_CONFIG_CONTENT') + 1]!);
     const mode = config.default_agent;
     const editing = mode.startsWith('octopus-edit-');
     const sharing = config.permissions.some((p:any)=>p.action==='dsh_octopus_workspace_list');
+    const projection = config.permissions.some((p:any)=>p.action==='octopus_workspace_list');
     let rpc: (method:string, params?:object) => Promise<any>;
     assert.match(mode, /^octopus-(read|edit)-[a-f0-9]+$/);
     assert.deepEqual(config.enabled_providers, [provider]);
     assert.ok(Object.values(config.agents).every((a: any) => a.model === model));
     assert.equal(config.small_model, model);
-    assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || (sharing ? p.action.startsWith('dsh_octopus_') : p.action === (editing ? 'octopus_workspace' : 'read'))));
+    assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || (sharing ? p.action.startsWith('dsh_octopus_') :
+      projection ? ['read','octopus_workspace_list','octopus_workspace_search'].includes(p.action) : p.action === (editing ? 'octopus_workspace' : 'read'))));
     assert.ok(config.policies.some((p: any) => p.action === 'tool.use' && p.effect === 'deny' && p.resource === '*'));
     assert.deepEqual(config.policies.filter((p: any) => p.action === 'provider.use' && p.effect === 'allow')
       .map((p: any) => p.resource), [provider]);
@@ -166,7 +168,7 @@ const stubs = {
       const reply = (result: object) => send({ id, result });
       if (method === 'initialize') return reply({ protocolVersion: 1, agentInfo: { name: 'OpenCode', version: '2.5.1' },
         agentCapabilities: { promptCapabilities:{image:peer.image}, mcpCapabilities:{http:peer.editable}, loadSession: peer.resumable && peer.failure !== 'no-load', sessionCapabilities: { resume: {} } } });
-      if ((editing || sharing) && (method === 'session/new' || method === 'session/load')) {
+      if ((editing || sharing || projection) && (method === 'session/new' || method === 'session/load')) {
         const [bridge] = params.mcpServers;
         assert.equal(bridge.name, sharing ? 'dsh_octopus' : 'octopus');
         rpc = async (method, data={}) => {
@@ -176,7 +178,9 @@ const stubs = {
         };
         await rpc('initialize',{protocolVersion:'2025-06-18'});
         if (!sharing) assert.equal(await rpc('tools/call',{name:'workspace',arguments:{command:'exit 0'}}),403);
-        assert.equal((await rpc('tools/list')).tools[0].name,sharing ? 'workspace_list' : 'workspace');
+        const tools = (await rpc('tools/list')).tools;
+        if (projection) assert.deepEqual(tools.map((tool:any) => tool.name), ['workspace_list','workspace_search']);
+        else assert.equal(tools[0].name,sharing ? 'workspace_list' : 'workspace');
         params.mcpServers=[];
       }
       if (method === 'session/new') {
@@ -200,10 +204,10 @@ const stubs = {
           }
           for (const part of msg.content) {
             if (part.type === 'tool') {
-              update({ sessionUpdate: 'tool_call', kind: editing ? 'other' : 'read', name: part.name, toolCallId: part.id,
+              update({ sessionUpdate: 'tool_call', kind: part.name === 'read' ? 'read' : 'other', name: part.name, toolCallId: part.id,
                 status: 'pending', rawInput: part.state.input });
               update({ sessionUpdate: 'tool_call_update', toolCallId: part.id, status: 'completed',
-                locations: editing ? [] : [{ path: part.state.input.path }], ...(peer.failure === 'changed-tool' && { content: ['foreign'] }) });
+                locations: part.name === 'read' ? [{ path: part.state.input.path }] : [], ...(peer.failure === 'changed-tool' && { content: ['foreign'] }) });
             } else update({ sessionUpdate: 'agent_message_chunk', messageId: msg.id, content: part });
           }
         }
@@ -244,6 +248,32 @@ const stubs = {
         update(message('Picture inspected'));
         return reply({stopReason:'end_turn'});
       }
+      if (projection) {
+        const parts = [];
+        for (const tool of ['workspace_list','workspace_search']) {
+          const call = `${tool}-${peer.prompts}`;
+          const input = tool === 'workspace_list' ? {} : { query: marker };
+          const name = 'octopus_' + tool;
+          update({sessionUpdate:'tool_call',name,kind:'other',status:'pending',toolCallId:call,rawInput:input});
+          update({sessionUpdate:'tool_call_update',kind:'other',status:'in_progress',toolCallId:call,rawInput:input});
+          if (peer.failure === 'workspace-failed' || peer.failure === 'workspace-input') {
+            if (peer.failure === 'workspace-input') await rpc!('tools/call',{name:tool,arguments:{command:'never execute'}});
+            update({sessionUpdate:'tool_call_update',toolCallId:call,status:'failed',rawOutput:'PRIVATE-CONFIG'});
+            return;
+          }
+          const result = await rpc!('tools/call',{name:tool,arguments:input});
+          const {items} = JSON.parse(result.content[0].text);
+          assert.deepEqual(items.map((i:any) => i.path), ['src/sample.ts']);
+          if (tool === 'workspace_search') assert.deepEqual(items[0], { path:'src/sample.ts', line:1, excerpt:marker });
+          update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
+          parts.push({type:'tool',id:call,name,state:{input,status:'completed'}});
+        }
+        update(message('Projection verified'));
+        peer.sessions.get(sessionId)!.messages.push({type:'user',id:'user'+peer.prompts,text:params.prompt[0].text},
+          {type:'assistant',id:messageId,agent:mode,model:modelRef,content:[...parts,{type:'text',text:'Projection verified'}]},
+          {type:'idle',outcome:'succeeded',id:'idle'+peer.prompts});
+        return reply({stopReason:'end_turn'});
+      }
       if (sharing) {
         const call='shared-'+peer.prompts;
         const name='dsh_octopus_workspace_list';
@@ -261,6 +291,13 @@ const stubs = {
           'printf revised > src/sample.ts; printf added > src/new.ts; grep revised src/sample.ts'};
         update({sessionUpdate:'tool_call',name:'octopus_workspace',kind:'other',status:'pending',toolCallId:call,rawInput:input});
         update({sessionUpdate:'tool_call_update',kind:'other',status:'in_progress',toolCallId:call,rawInput:input});
+        if (peer.failure === 'invalid-command') {
+          await rpc!('tools/call',{name:'workspace', arguments:{...input,unexpected:'PRIVATE-CONFIG'}});
+          update({sessionUpdate:'tool_call_update',toolCallId:call,status:'failed',rawOutput:'PRIVATE-CONFIG'});
+          return;
+        }
+        const nonzero = await rpc!('tools/call',{name:'workspace', arguments:{command:'exit 7'}});
+        assert.equal(JSON.parse(nonzero.content[0].text).exitCode,7);
         const result = await rpc!('tools/call',{name:'workspace', arguments:input});
         assert.equal(JSON.parse(result.content[0].text).exitCode,0,result.content[0].text);
         update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
@@ -684,6 +721,87 @@ test('registered delegate reads only the projection in a new session, saved prim
   assert.equal(peer.probes, 1, 'native routes reuse the isolated CLI handshake');
 });
 
+test('projected listing and search are opt-in, read-only, resumable and isolated from shared context', async t => {
+  const f = await fixture(t);
+  peer.editable = peer.resumable = true;
+  f.update({ primary });
+  await writeFile(join(f.directory,'src/credentials.ts'),marker);
+  await writeFile(join(f.directory,'src/config.ts'),`const password = 'PRIVATE-CONFIG';`);
+  const constraints = { writeMode:'read-only', requiresDirectoryListing:true, requiresWorkspaceSearch:true };
+  const preview = await f.router.localAgents.previewRoute({category:'code-review', ...constraints}, t.signal, f.owner);
+  assert.ok(preview.ok, JSON.stringify(preview));
+  assert.deepEqual(preview.selection.workspaceOperations, ['requiresDirectoryListing','requiresWorkspaceSearch']);
+  await assert.rejects(f.delegate({ ...target, constraints:{...constraints,requiresShell:true} }), /requiresShell/);
+  assert.equal(peer.starts,0);
+  const first = await f.delegate({ constraints });
+  assert.equal(first.response, 'Projection verified',JSON.stringify(first));
+  assert.equal(first.readOnly, true);
+  assert.equal(first.evidence.openCodeGrant.contextTools, undefined);
+  assert.equal(first.threadId,'session-1');
+  const second = await f.delegate({resume_run_id:first.runId, constraints:{requiresWorkspaceSearch:true}});
+  assert.equal(second.response,'Projection verified');
+  assert.equal(second.threadId,first.threadId);
+  const plain = await f.delegate({resume_run_id:first.runId});
+  assert.equal(plain.response,marker);
+  assert.equal(plain.threadId,first.threadId);
+  assert.equal(peer.loads,2);
+});
+
+test('read-only workspace operations are rejected before submission without native HTTP MCP', async t => {
+  const f = await fixture(t);
+  for (const constraints of [{requiresWorkspaceSearch:true},{requiresDirectoryListing:true}])
+    await assert.rejects(f.delegate({...target,constraints}),/no verified path/);
+  assert.equal(peer.starts,0);
+});
+
+test('native workspace failures retain the host stage and never forward peer errors', async t => {
+  const f = await fixture(t);
+  peer.editable = true;
+  for (const [failure, code] of [['workspace-failed','opencode_workspace_tool'],['workspace-input','opencode_workspace_request']]) {
+    peer.failure = failure!;
+    await assert.rejects(f.delegate({...target,constraints:{requiresWorkspaceSearch:true}}), (error: Error) => {
+      const result = JSON.parse(error.message);
+      assert.equal(result.status,'failed');
+      assert.equal(result.receipt.code,code);
+      assert.doesNotMatch(error.message, /PRIVATE-CONFIG|never execute/);
+      return true;
+    });
+  }
+});
+
+test('read-only index validates the grant before and after each query, failing closed without leaking errors', async t => {
+  const {openProjectionWorkspace} = await import('../src/adapter/engines/opencode/login-workspace.ts');
+  const {contextProjection} = await import('../src/adapter/dsh/opencode-projection.ts');
+  for (const phase of ['before','after','invalid','forbidden']) {
+    const index = contextProjection();
+    index.add('src/a.ts', Buffer.from('SOURCE_WITNESS'));
+    let checks = 0;
+    const bridge = await openProjectionWorkspace(index,t.signal,() => {
+      checks++;
+      if ((phase === 'before' && checks === 2) || (phase === 'after' && checks === 3)) throw Error('PRIVATE-CONFIG');
+    });
+    try {
+      const rpc = async (method:string, params:object = {}) => fetch(bridge.descriptor.url, {
+        method:'POST', headers:{authorization:bridge.descriptor.headers[0]!.value,'content-type':'application/json'},
+        body:JSON.stringify({ jsonrpc:'2.0',id:1,method,params }),
+      });
+      await rpc('initialize');
+      await rpc('tools/list');
+      await bridge.waitUntilReady(t.signal);
+      bridge.arm();
+      const response = await rpc('tools/call', {name:phase === 'forbidden' ? 'workspace' : 'workspace_search',
+        arguments:phase === 'invalid' ? {query:'SOURCE',path:'/native'} : {query:'SOURCE'}});
+      const text = await response.text();
+      assert.doesNotMatch(text,/PRIVATE-CONFIG|SOURCE_WITNESS|src\/a.ts/);
+      if (phase === 'forbidden') assert.equal(response.status,403);
+      else assert.equal(JSON.parse(text).error.code,phase === 'invalid' ? -32602 : -32603);
+      assert.throws(() => bridge.finish(), {code: phase === 'forbidden' ? 'opencode_denied'
+        : phase === 'invalid' ? 'opencode_workspace_request' : 'opencode_workspace_guard'});
+    } finally { await bridge.close(); }
+    assert.deepEqual(JSON.parse(index.query('workspace_list',{},()=>{})).items,[]);
+  }
+});
+
 test('the single automatic switch covers multiple providers, survives local narrowing and cannot bypass free-only or capability constraints', async t => {
   const f = await fixture(t);
   peer.models.set('other/same', 'other-auth');
@@ -1057,6 +1175,24 @@ test('one named native skill uses native approval on each export, including a lo
   peer.failure = 'skill-echo';
   await assert.rejects(f.dispatch(resume), /opencode_protocol/);
   assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(first.runId)), /SKILL-WITNESS/);
+});
+
+test('a malformed workspace command is not executed, published or labeled permission denied', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1',
+}, async t => {
+  const f = await fixture(t,'edit');
+  peer.editable = true;
+  peer.failure = 'invalid-command';
+  await assert.rejects(f.delegate({...target,category:'deep',worktree:true}), (error:Error) => {
+    const failed = JSON.parse(error.message);
+    assert.equal(failed.receipt.code,'opencode_workspace_request');
+    assert.equal(failed.receipt.source,'host');
+    assert.deepEqual(failed.evidence.changedFiles,[]);
+    assert.doesNotMatch(error.message,/PRIVATE-CONFIG/);
+    return true;
+  });
+  assert.equal(readFileSync(join(f.project,'src/sample.ts'),'utf8'),marker+'\n');
+  assert.equal(peer.prompts,1);
 });
 
 for (const mode of ['worktree','workspace-write'] as const) test('signed-in isolated edits and shell checks under ' + mode, {

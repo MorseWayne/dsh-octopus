@@ -228,7 +228,7 @@ export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentC
 
 export function openCodeNativeManifest(manifest: AgentCapabilityManifest | undefined): AgentCapabilityManifest | undefined {
   return manifest && { ...manifest, supportsWorktreeConfinement: true,
-    workspaceOperations: { readOnly: [], writable: shellWorkspaceOperations } };
+    workspaceOperations: { readOnly: manifest.workspaceOperations?.readOnly ?? [], writable: shellWorkspaceOperations } };
 }
 
 /** Shared by ranking and admission. A live executor can lose confinement after discovery. */
@@ -255,6 +255,8 @@ export function executorInputRefusal(id: string, manifest: AgentCapabilityManife
 export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
   if (manifest.id === 'opencode') {
     const available = openCodeReady(status);
+    const projection = available && status.declared?.httpMcp && status.models.some(m =>
+      m.openCode?.origin === 'native' && m.openCode.workspaceTool);
     const transports = effectiveMcpTransports(manifest, status);
     const { verifiedMcpBridge, ...base } = status;
     return { ...base, available,
@@ -263,6 +265,7 @@ export function projectProbeStatus(manifest: AgentCapabilityManifest, status: Lo
       }),
       ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
       manifest: { ...manifest, supportsMcpBridge: transports,
+        ...(manifest.workspaceOperations && !projection && { workspaceOperations: { readOnly: [], writable: [] } }),
         supportsLiveSteer: available && status.models.some(row => row.openCode?.origin === 'native'),
         supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
   }

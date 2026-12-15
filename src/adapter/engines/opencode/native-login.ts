@@ -56,10 +56,11 @@ export function loginSignal(row: LocalAgentModelEntry) {
 }
 const intent = Symbol('OpenCode login turn');
 export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
-  workspace: Workspace, check: () => void, options: { image?: boolean; setup?: { sharedDirs?: readonly string[]; command?: string }; write?: boolean; resume?: Resume; skill?: boolean; proposal?: string; requireLoad?: boolean } = {}) {
+  workspace: Workspace, check: () => void, options: { image?: boolean; projection?: boolean; setup?: { sharedDirs?: readonly string[]; command?: string }; write?: boolean; resume?: Resume; skill?: boolean; proposal?: string; requireLoad?: boolean } = {}) {
   loginSignal(row);
   const { scope, integration, version } = leases.get(row)!;
   const { resume, skill, proposal, write = false, image = false } = options;
+  if (options.projection && (write || image || proposal || !row.openCode?.workspaceTool)) throw new OpenCodeFailure('opencode_denied');
   if (image && (!row.imageInput || write || skill || proposal || resume)) throw new OpenCodeFailure('opencode_image_scope');
   if (write && (!row.openCode?.workspaceTool || skill || proposal)) throw new OpenCodeFailure('opencode_denied');
   const previous = resume && scope.threads.get(resume.run);
@@ -67,7 +68,7 @@ export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
       previous.thread !== resume.thread || previous.model !== row.id || previous.integration !== integration || previous.workspace.path !== workspace.path ||
       previous.workspace.dev !== workspace.dev || previous.workspace.ino !== workspace.ino))
     throw new OpenCodeFailure('opencode_session_mismatch');
-  return { [intent]: { scope, integration, version, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, setup: options.setup, requireLoad: options.requireLoad } as const };
+  return { [intent]: { scope, integration, version, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, projection: options.projection, setup: options.setup, requireLoad: options.requireLoad } as const };
 }
 export type LoginIntent = Partial<ReturnType<typeof loginIntent>>;
 export const loginTurn = (request: LoginIntent) => request[intent];

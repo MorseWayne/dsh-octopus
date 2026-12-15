@@ -25,6 +25,8 @@ Octopus 只派单给本机 OpenCode 中已登录、已启用且支持文本和�
 
 普通只读任务只挂载筛选过的项目副本。根目录包括 README、LICENSE、package.json 和 tsconfig.json。递归目录为 src、test、tests 和 docs，跳过隐藏项、配置、链接、特殊文件、依赖目录和超过 1 MiB 的文件。快照总量上限为 32 MiB。未跟踪的源文件也可能进入副本。只读任务没有本地 Shell。
 
+需要查找代码时，在 `local_agent_delegate` 的 `constraints` 中按需声明 `requiresDirectoryListing` 或 `requiresWorkspaceSearch`。已登录模型须支持工作区工具，CLI 须支持 HTTP MCP。适配器只在本轮提供 `octopus_workspace_list` 和 `octopus_workspace_search`，从上述副本的内存索引分页返回文件路径或字面匹配的行号与摘录；疑似敏感内容不进入索引。这不需要 `sharedContext`，也不授予 DSH 工具或外部目录访问权。需要运行命令时仍应声明 `requiresShell`，此时只读 OpenCode 不参与选路。
+
 ## 让 OpenCode 改代码
 
 在 **工作方式** 选择全局策略。工作区工具只获得一次性副本，在独立的断网环境中运行 Bash 和可用的本地程序。命令不能读取 OpenCode 登录目录。登录进程不直接挂载可写的项目。模型可能看到命令输出。没有匹配的登录、模型或主会话权限时任务停止。
@@ -99,6 +101,8 @@ Octopus 在发送前重新检查已保存开关、服务、连接、模型和目
 | `opencode_retired` | 移除旧目标，明确选择已登录的模型。 |
 | `opencode_auth`、`opencode_forbidden`、`opencode_rate_limit` | 分别检查所选供应商的身份认证、模型使用权限和限流或额度。遇到 429 请等限制解除，勿把密钥发到聊天中。 |
 | `opencode_mcp_handshake`、`opencode_denied`、`opencode_tool`、`opencode_skill` | 分别核对桥的工具枚举、只读权限、原主会话可用的 Team 查询和本轮技能审批。 |
+| `opencode_workspace_request`、`opencode_workspace_guard` | 前者检查工作区工具请求和参数格式；后者检查所属会话、工作区策略或授权是否变化。 |
+| `opencode_workspace_execution`、`opencode_workspace_tool` | 前者是宿主执行工具时异常；后者是 OpenCode 报告工具失败、但宿主未记录更具体的原因。普通命令非零退出码仍作为命令结果返回，不等同于权限拒绝。 |
 | `opencode_cancelled`、`opencode_peer_cancelled` | 分别由宿主或 OpenCode 停止。取消请求回执 `requested` 之后，仍可按轮号查看终态。 |
 | `opencode_timeout`、`opencode_disconnected`、`opencode_upstream`、`opencode_protocol`、`opencode_incomplete` | 先取本轮记录，核对超时设置、进程、服务状态或 CLI 版本。已发出的请求可能到达上游，勿自动重发。 |
 | `opencode_workspace`、`opencode_busy` | 恢复原目录，或等该任务正在运行的一轮结束。仅在原路径重建同名文件夹无法恢复绑定。 |

@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
+import { projectionToolNames } from '../../dsh/opencode-projection.ts';
 
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === 'object' && !Array.isArray(v);
 const empty = (v: unknown) => v === undefined || (Array.isArray(v) && !v.length);
 const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const replayTool = (write: boolean, name: string) => write ? name === 'octopus_workspace'
+  : name === 'read' || projectionToolNames.includes(name) || name.startsWith('dsh_octopus_');
 function verify(ok: unknown): asserts ok {
   if (!ok) throw new OpenCodeFailure('opencode_session_mismatch');
 }
@@ -49,7 +52,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
     verify(previous && digest === previous.digest);
     return previous;
   }
-  const tool = mode.startsWith('octopus-edit-') ? 'octopus_workspace' : 'read';
+  const write = mode.startsWith('octopus-edit-');
   const replay: string[] = [];
   const ids = new Set<string>();
   const visible = new Map<string, string>();
@@ -91,7 +94,7 @@ export function loginHistory(identity: string, mode: string, model: string, page
       verify(row(part));
       if (part.type === 'tool') {
         const name = typeof part.name === 'string' ? part.name.toLowerCase() : '';
-        verify((name === tool || tool === 'read' && name.startsWith('dsh_octopus_')) && row(part.state) &&
+        verify(replayTool(write, name) && row(part.state) &&
           part.state.status === 'completed' && row(part.state.input));
         replay.push(hash([name, part.id, part.state.input]));
         if (current) visible.set(name + ':' + part.id, hash(part.state.input));
@@ -115,7 +118,6 @@ export function loginHistory(identity: string, mode: string, model: string, page
 // Do not retain any transcript, skill, tool argument or file content between
 // turns. A load is a verification window, never an active tool invocation.
 export function loginReplay(previous?: LoginHistory, write = false) {
-  const tool = write ? 'octopus_workspace' : 'read';
   const replay: string[] = [];
   let output = '';
   let prompt = '';
@@ -132,7 +134,7 @@ export function loginReplay(previous?: LoginHistory, write = false) {
       if (update.sessionUpdate === 'tool_call') {
         const name = typeof update.name === 'string' ? update.name.toLowerCase() : '';
         verify(typeof update.toolCallId === 'string' && !!update.toolCallId && !oldTools.has(update.toolCallId) &&
-          update.kind === (name === 'read' ? 'read' : 'other') && (name === tool || !write && name.startsWith('dsh_octopus_')) &&
+          update.kind === (name === 'read' ? 'read' : 'other') && replayTool(write, name) &&
           update.status === 'pending' && row(update.rawInput));
         oldTools.add(update.toolCallId);
         replay.push(hash([name, update.toolCallId, update.rawInput]));

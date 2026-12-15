@@ -226,7 +226,11 @@ async function registered(t: TestContext) {
   const router = new TeamRouter(h.ctx, { routing: createVolatile(cfg), stateDir: h.directory } as never);
   const registry = router.localAgents.discovery.adapterRegistry;
   const installed = registry.get('opencode');
-  assert.deepEqual(installed.manifest, adapter.manifest);
+  // Only the installed signed-in adapter implements the projection bridge.
+  assert.deepEqual(installed.manifest, { ...adapter.manifest, workspaceOperations: {
+    readOnly: ['requiresDirectoryListing', 'requiresWorkspaceSearch'], writable: [],
+  } });
+  assert.equal(adapter.manifest.workspaceOperations, undefined);
   t.mock.method(installed, 'probe', adapter.probe);
   t.mock.method(installed, 'executeTurn', adapter.executeTurn);
   for (const id of ['codex', 'agy']) {

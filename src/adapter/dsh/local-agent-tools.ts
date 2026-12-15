@@ -1405,6 +1405,7 @@ export class LocalAgentTools {
     if (selection?.accountId !== run.accountId) throw new PreparationRefused('Cannot change account on resume.');
     if (!!selection?.nativeLogin !== logged) throw new PreparationRefused(openCodeMessage('opencode_session_mismatch'));
     const login = logged && await this.prepareLogin(owner!, workspace!, status, model!, false, checkPolicy, {
+      projection: boundary === 'read-only' && !!(constraints.requiresDirectoryListing || constraints.requiresWorkspaceSearch),
       write: boundary !== 'read-only', skill, requireLoad: true, resume: { run: run.runId, owner: owner!.id, turn: run.turns!, thread: run.threadId! },
     });
     const billing = selection ? billingTarget(status, selection, options, scenarioRule(routing.scenarioRoutes, run.category),
@@ -2231,13 +2232,13 @@ export class LocalAgentTools {
       if (caller) this.checkParent(caller, route.writeBoundary, resolveWorkingDirectory(this.ctx, caller));
       const registered = this.adapterRegistry.get(selection.agent).manifest;
       const manifest = selection.agent === 'opencode' && route.writeBoundary !== 'read-only'
-        ? openCodeNativeManifest(registered)! : registered;
+        ? openCodeNativeManifest(registered)! : selection.agent === 'opencode' ? chosenStatus.manifest : registered;
       if (selection.agent === 'opencode' && route.writeBoundary === 'worktree')
         this.checkNativeParent(caller, route.localCfg, resolveWorkingDirectory(this.ctx, caller));
       if (selection.agent === 'opencode' && route.writeBoundary === 'workspace-write')
         this.checkDirectOpenCodeParent(caller, route.localCfg, resolveWorkingDirectory(this.ctx, caller));
       const result: LocalAgentPreviewSelection = { ...selection,
-        workspaceOperations: availableOperations(selection.agent, manifest.workspaceOperations, route.writeBoundary === 'read-only', route.approvalPolicy === 'file-only'),
+        workspaceOperations: image ? [] : availableOperations(selection.agent, manifest?.workspaceOperations, route.writeBoundary === 'read-only', route.approvalPolicy === 'file-only'),
         agentLabel: selection.explanation.chosen.label,
         writeBoundary: route.writeBoundary, approvalPolicy: selection.agent === 'agy' ? route.approvalPolicy : 'auto' };
       // Only in-process previews can check that the original login binding is still live.
@@ -2357,7 +2358,8 @@ export class LocalAgentTools {
           constraints.requireFreeOpenCode || (skill && (args.model !== finalModel || args.agent !== 'opencode')))
         throw new PreparationRefused(openCodeMessage('opencode_denied'));
       login = await this.prepareLogin(caller, baseCwd, chosenStatus, finalModel, selection.nativeLogin === 'automatic',
-        assertPolicy, { image: inline, write: initialAllowWrite, skill: !!skill, requireLoad: !!constraints.requiresResume });
+        assertPolicy, { image: inline, write: initialAllowWrite, skill: !!skill, requireLoad: !!constraints.requiresResume,
+          projection: !initialAllowWrite && !!(constraints.requiresDirectoryListing || constraints.requiresWorkspaceSearch) });
     }
     if (native || direct) {
       if (!this.worktreeBaseDir || selection.accountId !== undefined || skill || context ||
@@ -3797,7 +3799,7 @@ export class LocalAgentTools {
         difficulty: { type: 'string', enum: ['light','standard','heavy'] },
         depth: { type: 'string', enum: ['routine', 'complex'] },
         constraints: { type: 'object', additionalProperties: false,
-          description: 'Required capabilities.',
+          description: 'Required capabilities. For read-only OpenCode request directory listing or literal search here; require shell only for actual commands.',
           properties: {
             writeMode: { type: 'string', enum: coordinator ? ['read-only', 'worktree'] as const : ['read-only', 'worktree', 'workspace-write'] as const },
             requireFreeOpenCode: { type: 'boolean' },
