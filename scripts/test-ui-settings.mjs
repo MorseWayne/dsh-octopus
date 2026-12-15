@@ -107,7 +107,7 @@ const page = scenario => `<!doctype html><html><head><meta charset="utf-8">
     .oct-sel-menu { animation: none !important; }
   ` : ''}
   #result { display: none; }
-</style></head><body${['narrow', 'accounts-providers-preview', 'accounts-native-text-preview', 'accounts-native-login-narrow', 'accounts-native-login-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
+</style></head><body${['narrow', 'work-style-preview', 'accounts-providers-preview', 'accounts-native-text-preview', 'accounts-native-login-narrow', 'accounts-native-login-preview'].includes(scenario) ? ' data-ds-dark-theme' : ''}><div id="fixture"></div><pre id="result"></pre>
 <script>${inline(react)}</script>
 <script>${inline(fixture)}</script>
 <script>window.__ModuleLoader__ = { load(entry) { window.dtrTestClient = entry; } };</script>
@@ -207,6 +207,8 @@ try {
       { scenario: 'accounts-opencode-access-mobile-preview', window: '960,920', png: join(previews, 'opencode-access-mobile.png') },
       { scenario: 'routing-preview', window: '1300,1220', png: join(previews, 'routing-preview.png') },
       { scenario: 'picker-preview', window: '1120,1080', png: join(previews, 'picker-preview.png') },
+      { scenario: 'work-style-preview', window: '1100,940', png: join(previews, 'work-style.png') },
+      { scenario: 'work-style-mobile-preview', window: '960,920', png: join(previews, 'work-style-mobile.png') },
     ]),
   ];
   const version = spawnSync(chrome, ['--version'], { env: chromeEnv, encoding: 'utf8', timeout: 5_000 });

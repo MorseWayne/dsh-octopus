@@ -19,6 +19,9 @@ import {
   RoutingEditor, routingFormConfig, routingFormFingerprint, type RoutingDirtySection, type RoutingField, type RoutingForm, type RoutingFormValue, type RoutingIssueReason
 } from './routing-editor.ts';
 import { NS, en, zh, type Translate } from './settings-copy.ts';
+import { PresetModes } from './PresetModes.tsx';
+import { createPresetDefault } from './preset-default.ts';
+import { createPresetSession } from './preset-session.ts';
 import { LocalAgentsPanel } from './LocalAgentsPanel.tsx';
 import { LocalAgentActivitySection, LocalAgentActivityBadge, observeLocalAgentActivity } from './LocalAgentActivitySection.tsx';
 import { LocalAgentSessionTabTitle, LocalAgentSessionView } from './LocalAgentSessionView.tsx';
@@ -85,20 +88,15 @@ function reasonLabel(t: Translate, reason: RoutingIssueReason): string {
   }
 }
 
-function DelegationSettings({ t, id }: { t: Translate; id: string }) {
-  return <section className="dtr-section" aria-labelledby={`${id}-title`}>
-    <h3 id={`${id}-title`}>{t('behaviorTitle')}</h3>
-    <p><strong>{t('standardMode')}</strong> {t('standardModeNote')}</p>
-    <p><strong>{t('coordinatorMode')}</strong> {t('coordinatorModeNote')}</p>
-  </section>;
-}
-
 export const inject = ['slots', 'locale', 'configForms', 'remote'];
 export function apply(ctx: Context): void {
   registerAgyConsole(ctx as Parameters<typeof registerAgyConsole>[0]);
   const client = ctx as unknown as ClientServices;
   ctx.effect(() => client.locale.register(NS, { en, zh }), 'octopus: editor dictionaries');
   const form = client.configForms.get('octopus');
+  const defaults = createPresetDefault(ctx);
+  const conversation = createPresetSession(ctx);
+  ctx.effect(() => () => defaults.dispose(), 'octopus: preset defaults');
   const optional = ctx as unknown as { inject(keys: string[], callback: (child: Context) => void): void };
   type SessionSnapshot = { ids: string[]; byId: WorkbenchSessions };
   type SessionList = { getSnapshot(): SessionSnapshot; subscribe(listener: () => void): () => void };
@@ -250,11 +248,13 @@ export function apply(ctx: Context): void {
     const dirtyLabels = state.dirtySections.map(dirtySectionLabel);
     const dirtySeparator = locale === 'zh' ? '、' : ', ';
     const settings = <div className="dtr-editor">{editorStyles}
-      {(!view || view === 'basics') && <fieldset disabled={disabled} className="dtr-section">
+      {(!view || view === 'basics') && <div className="dtr-section dtr-work-style">
         <h2>{t('workStyle')}</h2>
-        <DelegationSettings t={t} id={instance}/>
-        {agents('basics')}
-      </fieldset>}
+        <PresetModes t={t} defaults={defaults} session={conversation} onStart={id => leaveAgy(effectiveAgyGuardRef.current, () => {
+          if (conversation.start(id)) close?.();
+        })}/>
+        <fieldset disabled={disabled}>{agents('basics')}</fieldset>
+      </div>}
       {(!view || view === 'routing') && <ScenarioRoutes headingId={instance + '-scenario-routing'} t={t} editor={editor} draft={draft} disabled={disabled}
         savedAgents={savedAgents}
         sourcesCurrent={sourcesCurrent}

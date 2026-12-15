@@ -112,12 +112,12 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
 }
 
 it('explains the two session modes and optional guidance in both locales', () => {
-  assert.match(en.standardModeNote, /user requests/);
-  assert.match(en.coordinatorModeNote, /before its first message/);
-  assert.match(en.coordinatorModeNote, /does not operate the terminal/);
-  assert.match(zh.standardModeNote, /用户请求/);
-  assert.match(zh.coordinatorModeNote, /首条消息前/);
-  assert.match(zh.coordinatorModeNote, /不直接操作终端/);
+  assert.match(en.standardModeNote, /on request/);
+  assert.match(en.coordinatorModeNote, /review/);
+  assert.match(zh.standardModeNote, /只在你要求时派单/);
+  assert.match(zh.coordinatorModeNote, /验收/);
+  assert.match(zh.presetScope, /立即保存.*不影响已有会话/);
+  assert.match(en.presetScope, /immediately.*Existing sessions stay unchanged/);
   assert.match(en.guidanceHint, /responsibilities remain unchanged/);
   assert.match(zh.guidanceHint, /不影响总控职责/);
 });

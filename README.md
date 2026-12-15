@@ -106,7 +106,7 @@ Several great open-source tools exist for multi-agent coding. Each optimizes for
 Open **Dispatch Center** for 5 focused views covering the full workflow:
 - **Workbench**: Launch parallel tasks directly, filter by *All / Running / Pending merge*, stream live SSE thinking/tool calls/command outputs, **Steer** live turns or **Enqueue** follow-ups, hand off across agents, review pure Git worktree diffs with line-level feedback to resume losslessly, and merge, Smart Merge, or discard safely.
 - **Worktrees**: Inspect isolated checkouts, outstanding net changes, and cleanup eligibility.
-- **Work style**: Compare session roles and configure write policy, agent permissions, reasoning effort, and worktree automation.
+- **Work style**: Choose the default mode for new sessions and configure write policy, agent permissions, reasoning effort, and worktree automation.
 - **Agents &amp; accounts**: Enable Codex, AGY, and OpenCode; refresh detection; inspect models and connection health; manage accounts; edit advanced settings; and select shared DSH tools (AGY's main-chat tools are configured separately).
 - **Scenario routing**: Choose which agents participate in automatic routing, assign primary and fallback models per category, inspect FrontierCode / Terminal-Bench benchmarks, and preview routes locally with saved settings.
 
@@ -219,7 +219,9 @@ DSH Octopus ships with **13 built-in task categories** spanning product engineer
   <img src="docs/images/categories-overview.en.svg" alt="Overview of 13 built-in task categories and custom templates" width="100%" />
 </p>
 
-**Choose a preset before the first message in a new session.** Start another session to change roles. Legacy V3 delegation preferences round-trip but no longer select a role.
+In **Dispatch Center → Work style → Default mode for new sessions**, select Standard or Octopus Coordinator. The choice saves immediately to DSH, independently of other unsaved settings. If another DSH preset is the default, Octopus displays its name without replacing it.
+
+Use **Switch only this session** to change a blank session without changing the default. Once a session starts, its mode is locked. Start a new session in the selected mode instead. Legacy V3 delegation preferences round-trip but no longer select a role.
 
 - **Standard** keeps your development tools and delegates only on request by default. Automatic routing selects an executor once you delegate.
 - **Octopus Coordinator** plans, spot-checks, delegates and reviews. Agents do bulk research read-only and edits in isolated worktrees. Plan mode blocks write tasks and integration. An AGY lead requires reverse MCP and strict role checks. Use `/octo doctor` for diagnostics.

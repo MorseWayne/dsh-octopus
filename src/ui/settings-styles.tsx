@@ -300,7 +300,37 @@ const CSS = `
 .dtr-editor .dtr-field :where(input, select, button) { color: var(--dtr-ink); }
 .dtr-sr-only { position: absolute; inline-size: 1px; block-size: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Delegation mode cards */
+/* Host presets save independently from the routing draft below. */
+.dtr-editor > .dtr-work-style { margin-block-start: 0; }
+.dtr-presets { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-block-start: 6px; overflow-wrap: anywhere; }
+.dtr-preset-heading, .dtr-preset-session, .dtr-preset-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.dtr-preset-heading { align-items: baseline; }
+.dtr-preset-session { justify-content: space-between; }
+.dtr-preset-feedback:empty { display: none; }
+.dtr-preset-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.dtr-preset-choice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px; padding: 13px 15px;
+  cursor: pointer; border-radius: 12px; border: 1px solid var(--dtr-border); background: var(--dtr-surface);
+  transition: background-color 140ms ease-out, border-color 140ms ease-out; }
+.dtr-preset-choice:hover:not(:has(:disabled)) { background: var(--dtr-hover); }
+.dtr-presets .dtr-preset-choice[data-selected=true] { background: var(--dtr-tint); border-color: color-mix(in srgb, var(--dtr-brand) 65%, var(--dtr-border)); }
+.dtr-preset-choice:has(:focus-visible) { outline: 2px solid var(--dtr-accent); outline-offset: 2px; }
+.dtr-preset-choice:has(:disabled) { cursor: default; }
+.dtr-preset-choice input[type=radio] { appearance: none; margin: 2px 0 0; inline-size: 16px; block-size: 16px;
+  border: 1px solid var(--dtr-muted); border-radius: 50%; background: transparent; cursor: inherit; }
+.dtr-preset-choice input[type=radio]:checked { border-color: var(--dtr-brand); background: var(--dtr-brand) content-box; padding: 3px; }
+@media (forced-colors: active) { .dtr-preset-choice input[type=radio] { appearance: auto; } }
+.dtr-preset-choice strong { display: block; margin-block-end: 4px; font-size: 14px; font-weight: 620; }
+.dtr-preset-heading > span, .dtr-preset-choice span span, .dtr-preset-session span, .dtr-preset-feedback {
+  font-size: 13px; color: color-mix(in srgb, var(--dtr-muted) 75%, var(--dtr-ink)); }
+.dtr-preset-warning { font-size: 13px; color: var(--dtr-warn); }
+@container dtr-editor (max-width: 36rem) {
+  .dtr-preset-options { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .dtr-preset-choice { padding: 11px 12px; }
+  .dtr-preset-session button, .dtr-preset-session .dtr-inline { inline-size: 100%; }
+  .dtr-preset-choice span span { text-wrap: balance; display: block; }
+}
+
+/* Local agent write policy */
 .dtr-editor .dtr-mode {
   contain: layout style;
   display: grid;

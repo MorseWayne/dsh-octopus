@@ -14,6 +14,11 @@ const legacyPolicy = {
   reviewer: { provider: 'openai', model: 'gpt-5-mini', allowScenarioData: true },
 } as const;
 const legacyPool = [{ provider: 'openai', model: 'gpt-5-mini', effort: 'low' }];
+const presetNamespace = 'agent-preset-registry';
+const presetRegion = 'section[data-octopus-presets]';
+const presetRadio = `${presetRegion} input[type=radio]`;
+const coordinatorPreset = 'octopus-coordinator';
+const outsidePreset = 'fixture-custom-preset';
 type Disposer = () => void;
 function deferred<T>() {
   return Promise.withResolvers<T>();
@@ -60,7 +65,7 @@ async function until(predicate: () => unknown, description: string) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
-function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false, first = false) {
+function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availability = false, layout = false, accounts = false, first = false, withPresets = false) {
   document.documentElement.lang = locale;
   const selections: Array<string | null> = [];
   const panels = { selectPanel(id: string | null) { selections.push(id); } };
@@ -86,7 +91,8 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     initial.builtins.quick = { enabled: true, binding: { ...retained, provider: acp, model: neon } };
   }
   const writes: { ops: readonly RoutingMutation[]; revision: number }[] = [];
-  const events = new Map<string, Set<Disposer>>();
+  type EventListener = (namespace?: string, revision?: number) => void;
+  const events = new Map<string, Set<EventListener>>();
   const unsubs = new Set<Disposer>();
   let refuseNextSave = false;
   const reconnectRevision = deferred<void>();
@@ -116,20 +122,90 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     check(typeof text === 'string', `Missing fixture locale key ${key}`);
     return text.replace(/\{(\w+)\}/g, (match, name) => String((params as Record<string, unknown> | undefined)?.[name] ?? match));
   };
-  const subscribeEvent = (name: string, listener: Disposer) => {
+  const subscribeEvent = (name: string, listener: EventListener) => {
     const handlers=events.get(name) ?? new Set();
     handlers.add(listener); events.set(name,handlers);
     const stop=()=>{handlers.delete(listener);unsubs.delete(stop);};
     unsubs.add(stop);return stop;
   };
-  const remoteSettings={describe:async()=>{
-    await reconnectRevision.promise;
-    return {ok:true,value:{writable:true,namespaces:[{ns:'octopus',revision:form.snapshot.revision,value:form.snapshot.value}]}};
-  }};
+  let reconnecting = false;
+  function emit(event: string, namespace?: string, revision?: number) {
+    if (event === 'connection/reset') reconnecting = true;
+    events.get(event)?.forEach(listener => listener(namespace, revision));
+  }
+  const presetRows = [
+    { id: 'standard' },
+    { id: coordinatorPreset },
+    { id: outsidePreset, name: 'Fixture custom preset' },
+  ];
+  const presetWrites: { ns: string; patch: { selectedDefault: string }; revision: number }[] = [];
+  const sessionWrites: string[][] = [];
+  const starts: unknown[] = [];
+  const sessionListeners = new Set<Disposer>();
+  const binding = {};
+  const mainSession = { id: 'primary', blank: true, running: false, retainedBy: { mainView: 1 }, projectionValues: { agentPreset: 'standard' } };
+  let listSnapshot = { phase: 'ready', ids: [mainSession.id], byId: { primary: mainSession } };
+  const updateSession = (preset: string, blank: boolean) => {
+    listSnapshot = { ...listSnapshot, byId: { primary: { ...mainSession, blank, projectionValues: { agentPreset: preset } } } };
+    sessionListeners.forEach(listener => listener());
+  };
+  const presetSubscriptions = new Set<Disposer>();
+  const unavailablePreset = { status: 'unavailable', writable: false };
+  let presetSnapshot = { status: 'ready', writable: true, revision: 12, value: { selectedDefault: 'standard' } };
+  const presetForm = {
+    getSnapshot: () => withPresets ? presetSnapshot : unavailablePreset,
+    subscribe(listener: Disposer) { presetSubscriptions.add(listener); return () => presetSubscriptions.delete(listener); },
+  };
+  function changeDefaultPreset(id: string) {
+    check(presetRows.some(row => row.id === id), `Unknown fixture preset ${id}`);
+    presetSnapshot = { ...presetSnapshot, revision: presetSnapshot.revision + 1, value: { selectedDefault: id } };
+    for (const listener of presetSubscriptions) listener();
+    emit('settings/document-updated', presetNamespace, presetSnapshot.revision);
+  }
+  const presetDescriptor = () => ({ ns: presetNamespace, revision: presetSnapshot.revision, value: presetSnapshot.value });
+  const remoteSettings = {
+    async describe() {
+      if (reconnecting) await reconnectRevision.promise;
+      const namespaces = [{ ns: 'octopus', revision: form.snapshot.revision, value: form.snapshot.value },
+        ...(withPresets ? [presetDescriptor()] : [])];
+      return { ok: true, value: { writable: true, namespaces } };
+    },
+    async update(ns: string, patch: { selectedDefault: string }, revision: number) {
+      presetWrites.push({ ns, patch: structuredClone(patch), revision });
+      check(withPresets && ns === presetNamespace, `Unexpected Settings update for ${ns}`);
+      equal(patch, { selectedDefault: patch.selectedDefault }, 'Only the default preset field may be updated');
+      equal(revision, presetSnapshot.revision, 'Default preset update must use its current revision');
+      changeDefaultPreset(patch.selectedDefault);
+      return { ok: true, value: presetDescriptor() };
+    },
+  };
+  const remote = {
+    $on: subscribeEvent,
+    models: { async catalog() { throw new Error('Native catalogs are not part of local routing'); } },
+    ...((paired || layout || withPresets) && { settings: remoteSettings }),
+    ...(withPresets && { agentPresets: {
+      async list() {
+        return { ok: true, value: { presets: presetRows.map(row => ({ ...row, isDefault: row.id === presetSnapshot.value.selectedDefault })) } };
+      },
+      async select(sessionId: string, id: string) {
+        sessionWrites.push([sessionId, id]);
+        check(sessionId === 'primary' && listSnapshot.byId.primary.blank, 'Only the current blank session can change preset');
+        updateSession(id, true);
+        return { ok: true, value: id };
+      },
+    } }),
+  };
   const context = {
+    sessions: { binding: (id: string) => id === 'primary' ? binding : undefined, list: {
+      getSnapshot: () => listSnapshot,
+      subscribe(listener: Disposer) { sessionListeners.add(listener); return () => sessionListeners.delete(listener); },
+    } },
+    uiWorkspace: { startSession(workspace: unknown, options: unknown) { starts.push([workspace, options]); } },
+    workspaces: { list: { getSnapshot: () => ({ phase: 'ready', items: [{ workspaceId: 'project', sessionIds: ['primary'] }] }) } },
     effect(start: () => Disposer) { stopEffects.push(start()); },
     inject(keys:string[], run:(child:unknown)=>void) {
-      if ((paired || layout) && keys.includes('remote.settings')) run({remote:{settings:remoteSettings},effect:context.effect});
+      if (keys.every(key => key === 'remote.settings' ? remote.settings
+        : withPresets && ['sessions','uiWorkspace','workspaces','remote.agentPresets'].includes(key))) run(context);
     },
     get(key: string) { return layout && key === 'layout' ? panels : undefined; }, on: subscribeEvent,
     locale: {
@@ -141,9 +217,13 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
     configForms: {
       get(id: string) {
         if (id === 'octopus') return form;
-        throw new Error(`Unexpected non-Octopus form: ${id}`);
+        if (id === presetNamespace) return presetForm;
+        throw new Error(`Unexpected configuration form: ${id}`);
       },
-      whileServed(ids: string[], register: () => Disposer) { equal(ids, ['octopus'], 'Expected routing namespace'); return register(); },
+      whileServed(ids: string[], register: () => Disposer) {
+        check(ids.every(id => id === 'octopus' || id === presetNamespace), 'Unexpected settings namespace');
+        return !withPresets && ids.includes(presetNamespace) ? () => {} : register();
+      },
     },
     slots: {
       inject(_key: string, register: () => Disposer) { return register(); },
@@ -152,10 +232,7 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
         slots.set(key, { options, component }); return () => slots.delete(key);
       },
     },
-    remote: {
-      $on: subscribeEvent,
-      models: { async catalog() { throw new Error('Native catalogs are not part of local routing'); } },
-    },
+    remote,
   };
   const { react, dom } = globals.dtrTestRuntime;
   check(globals.dtrTestClient.id === 'dsh-octopus', 'Unexpected browser module ID');
@@ -183,15 +260,16 @@ function setup(legacy: boolean, locale: 'zh' | 'en', paired = false, availabilit
   mount('fixture', 'settings.section');
   if (paired) mount('bundle-detail', 'plugins.bundle.config');
   return {
-    t, initial, writes, reconnectRevision, selections, mount, unmount,
-    emit:(event:string)=>events.get(event)?.forEach(listener=>listener()),
+    t, initial, writes, reconnectRevision, selections, mount, unmount, emit,
+    presetWrites, changeDefaultPreset, defaultPreset: () => presetSnapshot.value.selectedDefault, sessionWrites, starts, updateSession,
     refuse:()=>{refuseNextSave=true;},
 
     saved: (): ParsedRoutingConfig => form.snapshot.value.routing,
     dispose() {
       for (const root of roots.values()) root.unmount();
       for (const stop of stopEffects.reverse()) stop();
-      equal([subscriptions.size, unsubs.size, slots.size], [0, 0, 0], 'Slot unmount leaked fixture subscriptions');
+      equal(sessionListeners.size, 0, 'Session listeners released');
+      equal([subscriptions.size, presetSubscriptions.size, unsubs.size, slots.size], [0, 0, 0, 0], 'Slot unmount leaked fixture subscriptions');
     },
   };
 }
@@ -213,6 +291,63 @@ async function showPreview(page: HTMLElement, t: Translate) {
     return region && (region !== previous || !region.querySelector('[role=alert]')) && document.activeElement === region;
   }, 'preview receives keyboard focus');
   return get('.dtr-replace-preview', page);
+}
+
+function showsDefaultPreset(page: HTMLElement, selected: string | undefined) {
+  const radios = [...page.querySelectorAll<HTMLInputElement>(presetRadio)];
+  return radios.length === 2 && radios.some(radio => radio.value === 'standard') && radios.some(radio => radio.value === coordinatorPreset)
+    && radios.every(radio => !radio.matches(':disabled') && radio.checked === (radio.value === selected));
+}
+
+async function defaultPresetFlow(fixture: Fixture, inline: HTMLElement, main: HTMLElement) {
+  const { t, presetWrites } = fixture;
+  const views = [main, inline];
+  const shows = (selected: string | undefined) => views.every(view => showsDefaultPreset(view, selected));
+  await until(() => shows('standard'), 'both entries show Standard as the saved default');
+  const region = get(presetRegion, main);
+  check(region.textContent?.includes(t('standardModeNote')), 'Standard mode explanation missing');
+  check(region.textContent?.includes(t('coordinatorModeNote')), 'Coordinator mode explanation missing');
+  await until(() => region.textContent?.includes(t('presetAgyBridge')), 'AGY bridge warning while disabled');
+  equal(presetWrites, [], 'Reading the default preset must not write settings');
+
+  get<HTMLInputElement>(`${presetRadio}[value="${coordinatorPreset}"]`, main).click();
+  await until(() => fixture.defaultPreset() === coordinatorPreset && shows(coordinatorPreset), 'Coordinator saves immediately and both entries agree');
+  const coordinatorWrite = { ns: presetNamespace, patch: { selectedDefault: coordinatorPreset }, revision: 12 };
+  equal(presetWrites, [coordinatorWrite], 'Coordinator makes one revision-checked preset update');
+  equal(fixture.sessionWrites, [], 'Saving the default must not switch even a blank session');
+  const change = get<HTMLButtonElement>('[data-preset-action=switch]', main);
+  check(change.textContent?.includes(t('coordinatorMode')), 'Blank session switch names its target');
+  change.click();
+  await until(() => views.every(view => view.querySelector('[data-preset-action=switch]')?.textContent?.includes(t('standardMode'))), 'Blank session switch updates both entries');
+  equal(fixture.sessionWrites, [['primary', coordinatorPreset]], 'One explicit blank-session selection');
+  fixture.updateSession('standard', false);
+  await until(() => !main.querySelector('[data-preset-action=switch]') && main.querySelector('[data-preset-action=start]'), 'Started session offers only New session');
+  check(region.textContent?.includes(t('presetLocked')), 'Explain why the session cannot be switched');
+  get<HTMLButtonElement>('[data-preset-action=start]', main).click();
+  equal(fixture.starts, [['project', { agentPreset: coordinatorPreset, clearPreviousDraft: false }]], 'Native new session uses selected preset without replacing drafts');
+  equal(fixture.sessionWrites.length, 1, 'No locked session mutation');
+
+  fixture.changeDefaultPreset(outsidePreset);
+  await until(() => shows(undefined), 'both entries clear their selection for an external preset');
+  check(region.textContent?.includes('Fixture custom preset'), 'Show the actual external default');
+  equal(fixture.defaultPreset(), outsidePreset, 'External preset remains the native default');
+  fixture.updateSession(outsidePreset, true);
+  await until(() => region.querySelectorAll('[data-preset-action=switch]').length === 2, 'A blank third-party session can choose either mode');
+  get<HTMLButtonElement>('[data-preset-action=switch]', region).click();
+  await until(() => fixture.sessionWrites.length === 2, 'Select a mode for only this blank session');
+  equal(fixture.defaultPreset(), outsidePreset, 'Blank-session selection keeps the third-party default');
+  equal(presetWrites, [coordinatorWrite], 'External preset change does not write back');
+
+  get<HTMLInputElement>(`${presetRadio}[value="standard"]`, inline).click();
+  await until(() => fixture.defaultPreset() === 'standard' && shows('standard'), 'inline Standard selection saves and updates the Workbench');
+  equal(presetWrites, [coordinatorWrite, { ns: presetNamespace, patch: { selectedDefault: 'standard' }, revision: 14 }],
+    'Inline save uses the revision from the external preset change');
+
+  equal(fixture.writes, [], 'Default-mode saves leave routing uncommitted');
+  equal(fixture.saved(), fixture.initial, 'Default-mode saves preserve saved routing');
+  for (const view of views) {
+    equal(renderedText(get('.dtr-status', view)), t('dirtySectionsPrefix', { sections: t('octopusRouting') }), 'Default-mode saves preserve the routing draft');
+  }
 }
 
 async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
@@ -272,9 +407,7 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   await until(() => main.querySelector('.oct-sim-notice[data-dirty=true]'), 'saved-only simulator');
   check(get('.oct-sim-notice', main).textContent?.includes(t('simulatorSavedOnlyNotice')), 'Simulator scope missing');
   button(t('octopusBasics'), main).click();
-  await until(() => main.textContent?.includes(t('coordinatorModeNote')), 'work style explanation');
-  check(main.textContent?.includes(t('standardModeNote')), 'Standard mode explanation missing');
-  check(!main.querySelector('.dtr-mode-grid'), 'Legacy delegation choices should not be shown');
+  await defaultPresetFlow(fixture, inline, main);
   button(t('octopusAgents'), main).click();
   await until(() => main.querySelector('[data-agent-tab=shared]'), 'shared tools tab');
   get('[data-agent-tab=shared]', main).click();
@@ -298,7 +431,24 @@ async function sharedFlow(fixture: Fixture, inline: HTMLElement) {
   equal(fixture.saved().localAgents?.hostCapabilities?.enabled, false, 'Saved shared tools edit');
   equal(fixture.saved().behavior.delegationMode, fixture.initial.behavior.delegationMode, 'Unrelated save preserves legacy work style');
   equal(writes[0]!.revision, 7, 'Shared draft should save against the verified revision');
+  equal(fixture.presetWrites.length, 2, 'Saving routing leaves the default preset independent');
+  equal(fixture.defaultPreset(), 'standard', 'Routing save preserves the selected default preset');
   unmount('workbench');
+}
+
+async function previewDefaultPreset(fixture: Fixture, page: HTMLElement, narrow: boolean) {
+  fixture.updateSession(coordinatorPreset, false);
+  await until(() => showsDefaultPreset(page, 'standard'), 'default mode ready for preview');
+  if (narrow) equal(innerWidth, 360, 'Genuine narrow mode preview');
+  else check(innerWidth >= 960, 'Desktop mode preview viewport');
+  const region = get(presetRegion, page);
+  region.scrollIntoView({ block: 'start' });
+  const rect = region.getBoundingClientRect();
+  check(visible(region) && rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1,
+    'Default mode region must fit in the screenshot');
+  check(region.scrollWidth <= region.clientWidth + 1, 'Default mode content overflows its region');
+  equal(fixture.presetWrites, [], 'Preview leaves fixture presets untouched');
+  equal(fixture.writes, [], 'Preview leaves fixture routing untouched');
 }
 
 async function guardFlow(fixture: Fixture, inline: HTMLElement, agy: {
@@ -460,7 +610,7 @@ export async function run(scenario: string) {
     writes: [] as Record<string, unknown>[],
     save: deferred<Response>(),
     snapshot: { enabled: true, updatedAt: 1, sessions: [], accounts: [], models: [], reviewProviders: [],
-      config: { mcpBridge: true, sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
+      config: { mcpBridge: scenario !== 'shared', sessionIdleTtlMs: 1800000, requestTimeoutMs: 600000, geoFenceMode: 'block' } },
   };
   const openCodeCapture = scenario.startsWith('accounts-opencode-picker-') ? 'picker'
     : scenario === 'accounts-opencode-access-mobile-preview' ? 'access' : undefined;
@@ -469,7 +619,8 @@ export async function run(scenario: string) {
   const nativeLogin = scenario.startsWith('accounts-native-login');
   const first = signedOnly || scenario === 'accounts-first' || !!openCodeCapture;
   const accounts = scenario.startsWith('accounts') ? accountService(!!openCodeCapture, scenario === 'accounts-verify' || nativeLogin, signedOnly, nativeLogin) : undefined;
-  const layout = scenario === 'shared' || scenario === 'guard' || !!accounts;
+  const presetPreview = scenario === 'work-style-preview' || scenario === 'work-style-mobile-preview';
+  const layout = scenario === 'shared' || presetPreview || scenario === 'guard' || !!accounts;
   let probes = 0;
   Object.assign(window, {
     fetch: async (url: URL | string, init?: RequestInit) => {
@@ -520,11 +671,13 @@ export async function run(scenario: string) {
   });
   const report = { ok: false, react: globals.dtrTestRuntime?.react?.version, renderer: globals.dtrTestRuntime?.dom?.version, viewport: `${innerWidth}×${innerHeight}`, steps, error: '',
     picker: undefined as undefined | {x:number; y:number; width:number; height:number} };
-  const capture = scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker' : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
+  const capture = presetPreview ? 'presets' : scenario === 'routing-preview' ? 'routing' : scenario === 'picker-preview' ? 'picker'
+    : accounts && scenario.endsWith('preview') ? 'accounts' : undefined;
   try {
     const locale = scenario === 'narrow' || scenario === 'medium' || scenario === 'guard' || scenario === 'accounts-narrow' ||
       scenario === 'accounts-native-text-narrow' || scenario === 'accounts-native-login-narrow' || capture ? 'zh' : 'en';
-    const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first);
+    const fixture = setup(scenario === 'legacy', locale, scenario === 'paired', scenario === 'availability', layout, !!accounts, first,
+      scenario === 'shared' || presetPreview);
     if (accounts && first) accounts.state.enabled = () => fixture.saved().localAgents?.agents.opencode?.enabled === true;
     try {
       if (layout) {
@@ -549,7 +702,10 @@ export async function run(scenario: string) {
       check(!page.querySelector('.dtr-diagnostics'), 'Native grants are absent');
       check(!renderedText(page).includes('DSH subagents first'), 'No channel priority settings');
       if (layout) {
-        if (accounts && first) {
+        if (presetPreview) {
+          await previewDefaultPreset(fixture, page, scenario === 'work-style-mobile-preview');
+          steps.push('New-session default mode preview using the fixture preset registry.');
+        } else if (accounts && first) {
           await firstOpenCodeFlow(fixture, page, accounts, signedOnly ? 'signedOnly' : openCodeCapture);
           if (openCodeCapture === 'picker') {
             const menu = get('.oct-sel-menu').getBoundingClientRect();
@@ -574,6 +730,7 @@ export async function run(scenario: string) {
         } else if (scenario === 'shared') {
           await sharedFlow(fixture, page);
           steps.push('One draft across settings, details and Workbench. Efforts, preview invalidation, saved-only simulation and duplicate save checked.');
+          steps.push('New-session default mode saves independently, follows external preset changes and stays synchronized across Settings and Workbench.');
         } else {
           check(probes > 0, 'The guard must reach the mocked same-origin status endpoint');
           await guardFlow(fixture, page, agy);
