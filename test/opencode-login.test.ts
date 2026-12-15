@@ -353,7 +353,7 @@ const { NativeHarness } = await import('./helpers.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
 const { createNativeLogin } = await import('../src/adapter/engines/opencode/native-login.ts');
 const { workbenchRoute, localAgentResumeRoute, localAgentQueueRoute } = await import('../src/adapter/dsh/local-agent-run-routes.ts');
-const { hostPackageSources } = await import('../src/adapter/dsh/reviewed-coverage.ts');
+const { hostPackageSources, VERIFIED_DSH } = await import('../src/adapter/dsh/reviewed-coverage.ts');
 hooks.deregister();
 Reflect.deleteProperty(globalThis, key);
 
@@ -364,9 +364,9 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
   const hooks = { decide: () => 'allowed-once' };
   if (capability) {
     const source = hostPackageSources(h.ctx).find(req => {
-      try { return req('@deepseek-ai/dsh-' + (capability === 'edit' ? 'sandbox-policy' : 'tool-skill') + '/package.json').version === '0.3.0-rc.1'; } catch { return false; }
+      try { return req('@deepseek-ai/dsh-' + (capability === 'edit' ? 'sandbox-policy' : 'tool-skill') + '/package.json').version === VERIFIED_DSH; } catch { return false; }
     });
-    assert.ok(source, 'Provide the offline RC.1 DSH_INSTALL_DIR for approval tests');
+    assert.ok(source, 'Provide the offline RC.2 DSH_INSTALL_DIR for approval tests');
     if (capability === 'skill') {
       const url = import.meta.resolve('@deepseek-ai/dsh-scope');
       const link = registerHooks({ resolve(specifier, context, next) {

@@ -1,6 +1,6 @@
 # OpenCode 的 Mnemon 项目查询边界
 
-`src/adapter/dsh/opencode-mnemon.ts` 按主会话实测的 DSH `0.3.0-rc.1`、`dsh-mnemon@0.5.66` 和默认三层策略实现宿主侧绑定、限次与文本筛选。仅增加模块不会向 OpenCode 开放工具。模块不读取记忆文件，不安装贡献，不创建或更改配置。
+`src/adapter/dsh/opencode-mnemon.ts` 按主会话实测的 DSH `0.3.0-rc.2`、`dsh-mnemon@0.5.66` 和默认三层策略实现宿主侧绑定、限次与文本筛选。仅增加模块不会向 OpenCode 开放工具。模块不读取记忆文件，不安装贡献，不创建或更改配置。
 
 ## 桥的调用约定
 

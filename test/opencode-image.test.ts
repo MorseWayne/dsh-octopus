@@ -36,7 +36,7 @@ const { createOpenCodeAdapter } = await import('../src/adapter/agents/opencode-a
 const { openCodeInventory } = await import('../src/adapter/engines/opencode/catalog.ts');
 const { exchange } = await import('../src/adapter/engines/opencode/acp.ts');
 const { TeamRouter } = await import('../src/adapter/dsh/runtime.ts');
-const { hostPackageSources } = await import('../src/adapter/dsh/reviewed-coverage.ts');
+const { hostPackageSources, VERIFIED_DSH } = await import('../src/adapter/dsh/reviewed-coverage.ts');
 const { NativeHarness } = await import('./helpers.ts');
 const { createDefaultRoutingConfig } = await import('../src/core/routing-policy.ts');
 const { createDefaultLocalAgentsConfig } = await import('../src/core/local-agents.ts');
@@ -99,9 +99,9 @@ async function fixture(t: TestContext, installApproval = true) {
   const controls = { mode: 'ok', decide: async () => 'allowed-once', beforeSend: async () => {} };
   if (installApproval) {
     const source = hostPackageSources(ctx).find(req => {
-      try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.3.0-rc.1'; } catch { return false; }
+      try { return req('@deepseek-ai/dsh-user-approval/package.json').version === VERIFIED_DSH; } catch { return false; }
     });
-    assert.ok(source, 'DSH_INSTALL_DIR must point to the local RC.1 installation');
+    assert.ok(source, 'DSH_INSTALL_DIR must point to the local RC.2 installation');
     host.fibers.push(await ctx.plugin(source('@deepseek-ai/dsh-user-approval').default));
     ctx.on('approval/request', async request => {
       requests.push(request.reason!);

@@ -8,7 +8,7 @@ import { LazyToolRegistry } from './lazy-tool-registry.ts';
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools';
 
 // The probes below use non-public host details. Only accept the tested implementation.
-export const VERIFIED_DSH = '0.3.0-rc.1';
+export const VERIFIED_DSH = '0.3.0-rc.2';
 
 export interface VerifiedPtcRoot {
   bindings(scope?: Agent, toolStep?: ToolStep): readonly ToolDefinition[];
@@ -43,7 +43,7 @@ export function verifiedToolsModule(ctx: Context) {
   return undefined;
 }
 
-// RC.1 tags scoped contexts with a module-private Symbol('dsh.scope').
+// RC.2 tags scoped contexts with a module-private Symbol('dsh.scope').
 // A foreign tag cannot establish a scope; it can only disqualify a global mount.
 function hasScopeTag(context: Context): boolean {
   for (let current: object | null = context; current; current = Object.getPrototypeOf(current)) {
@@ -62,13 +62,13 @@ type RegistryLookup = { get(name: string, scope?: Agent): ToolDefinition | undef
 type Layer = { tools: RegistryLookup };
 type ToolLayers = {global: Layer; peek(scope: object): Layer | undefined};
 
-// RC.1 registers native tools directly in the fiber's scope. A root lookup
+// RC.2 registers native tools directly in the fiber's scope. A root lookup
 // by name alone can instead return an inherited or included tool.
 function toolLayers(context: Context): ToolLayers | undefined {
   return (context.tools as unknown as {layers?: ToolLayers}).layers;
 }
 
-/** RC.1 tool-skill registers one direct entry in the mount's own layer.
+/** RC.2 tool-skill registers one direct entry in the mount's own layer.
  * A same-name shadow, including one already present at step capture, is not it. */
 export function ownsNativeSkill(ctx: Context, agent: Agent, definition: ToolDefinition, name: string) {
   const host = verifiedToolsModule(ctx);

@@ -14,7 +14,7 @@ import { exchange } from '../src/adapter/engines/opencode/acp.ts';
 import { keylessMcpConfig } from '../src/adapter/engines/opencode/mcp.ts';
 import { projectWorkspace } from '../src/adapter/engines/opencode/workspace.ts';
 import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
-import { hostPackageSources } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { hostPackageSources, VERIFIED_DSH } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { summarizeRunTokens } from '../src/core/local-agent-runs.ts';
@@ -47,9 +47,9 @@ async function fixture(t: TestContext, catalog = false) {
   let router: InstanceType<typeof TeamRouter> | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });
   const source = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.3.0-rc.1'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === VERIFIED_DSH; } catch { return false; }
   });
-  if (!source) { t.skip('Requires DSH_INSTALL_DIR with native RC.1 plugins'); return; }
+  if (!source) { t.skip('Requires DSH_INSTALL_DIR with native RC.2 plugins'); return; }
   const dynamicModel = 'opencode/new-3.5';
   const noToolsModel = 'opencode/deepseek-v4.1-flash-free';
   const zenModel = 'opencode/zen-only';

@@ -1,5 +1,5 @@
 // Test the shipped bytes, not a rebuild or a workspace link. Usage:
-// node scripts/test-host-compat.mjs 0.3.0-rc.1 /path/to/dsh-octopus.tgz
+// node scripts/test-host-compat.mjs 0.3.0-rc.2 /path/to/dsh-octopus.tgz
 // node scripts/test-host-compat.mjs --canary 0.3.0 /path/to/dsh-octopus.tgz
 // Canary mode re-pins only the packed manifest to an undeclared host so the same
 // built code can be probed early. Its result is a warning, never a release gate.

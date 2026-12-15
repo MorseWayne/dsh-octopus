@@ -7,8 +7,8 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-3B8276?style=flat-square" alt="DSH Compatibility" />
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-3.0.1-547DAE?style=flat-square" alt="Version 3.0.1" /></a>
+  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.2-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -75,8 +75,8 @@ Maintaining separate prompts, Skills, web/image readers, and MCP servers across 
 - **Pure diffs &amp; lossless iteration**: Diff review isolates the agent's net changes from its baseline—annotate exact lines to resume the original session and worktree losslessly.
 - **Owning-chat Smart Merge**: Queue pending worktrees for automated review right inside the owning chat—the lead verifies requirement coverage and sends concrete findings back to the original agent (0–3 repair rounds, default 2), then builds a single candidate commit in a temporary Git object store and validates it in an offline Bubblewrap sandbox against pinned `main` `typecheck` / `build` / `test` scripts without touching overlapping local edits, advancing local `main` atomically only when all checks pass (never pushes remotely).
 
-### 6. Lightweight native Web plugin tuned for DSH 0.3.0-rc.1
-Lives directly in the DSH left sidebar as **Dispatch Center**—no heavy desktop app, no editor lock-in, monitor progress and review diffs from any browser. Tuned for DSH `0.3.0-rc.1` with native session activities, slimmed schemas, a lazy tool registry, and incremental AGY prompt updates for leaner context and snappier responsiveness.
+### 6. Lightweight native Web plugin tuned for DSH 0.3.0-rc.2
+Lives directly in the DSH left sidebar as **Dispatch Center**—no heavy desktop app, no editor lock-in, monitor progress and review diffs from any browser. Tuned for DSH `0.3.0-rc.2` with native session activities, slimmed schemas, a lazy tool registry, and incremental AGY prompt updates for leaner context and snappier responsiveness.
 
 ---
 
@@ -135,15 +135,15 @@ Your lead assistant calls these automatically based on your delegation mode:
 
 ### Step 1: Install the plugin
 
-Requires DSH **`0.3.0-rc.1`** and Node.js `>=24`.
+Requires DSH **`0.3.0-rc.2`** and Node.js `>=24`.
 
 **DSH Web (recommended)**  
-Go to **Plugins → Add plugin**, enter `dsh-octopus@3.0.0`, install and enable it. Restart DSH and refresh if prompted.
+Go to **Plugins → Add plugin**, enter `dsh-octopus@3.0.1`, install and enable it. Restart DSH and refresh if prompted.
 
 **CLI** (replace `web` with your target profile if needed)
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.0.0
+dsh plugin --profile web add dsh-octopus@3.0.1
 ```
 
 <details>

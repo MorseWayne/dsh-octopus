@@ -7,8 +7,8 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-3.0.0-547DAE?style=flat-square" alt="Version 3.0.0" /></a>
-  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-3B8276?style=flat-square" alt="DSH Compatibility" />
+  <a href="https://www.npmjs.com/package/dsh-octopus"><img src="https://img.shields.io/badge/version-3.0.1-547DAE?style=flat-square" alt="Version 3.0.1" /></a>
+  <img src="https://img.shields.io/badge/DSH-0.3.0--rc.2-3B8276?style=flat-square" alt="DSH Compatibility" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-6E9B90?style=flat-square" alt="Node.js >=24" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7889B6?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -75,8 +75,8 @@
 - **纯净 Diff 与无损续改**：审阅页只展示相对任务基线的净改动，直接在代码行上写批注即可打回原会话原工作树无损续跑。
 - **主会话「智能合入」自动验收**：在所属主会话中自动或手动排队审查待合并工作树——主助手先逐项核对需求覆盖与代码缺口（发现问题可打回原 Agent 原地修复，默认最多 2 轮，可设 0–3 轮），随后宿主在临时 Git 对象库与断网沙盒中执行锁定 `main` 版本的 `typecheck` / `build` / `test` 与检查脚本防篡改校验，**严格保护目标目录的本地未提交改动**，全部通过才原子推进本地 `main`（绝不擅自 push 远端）。
 
-### 6. 轻量原生 Web 插件 + 面向 DSH 0.3.0-rc.1 全面瘦身提速
-直接嵌在 DSH Web 左侧导航栏的 **调度中心**，无需重型桌面客户端、不绑定任何编辑器，电脑或手机打开 DSH Web 就能随时盯进度和审 Diff。配合 DSH `0.3.0-rc.1` 原生会话活动流、精简工具 Schema、懒加载工具注册表与增量 AGY 提示词更新，更省上下文、响应更轻快。
+### 6. 轻量原生 Web 插件 + 面向 DSH 0.3.0-rc.2 全面瘦身提速
+直接嵌在 DSH Web 左侧导航栏的 **调度中心**，无需重型桌面客户端、不绑定任何编辑器，电脑或手机打开 DSH Web 就能随时盯进度和审 Diff。配合 DSH `0.3.0-rc.2` 原生会话活动流、精简工具 Schema、懒加载工具注册表与增量 AGY 提示词更新，更省上下文、响应更轻快。
 
 ---
 
@@ -135,15 +135,15 @@
 
 ### 第 1 步：安装插件
 
-要求 DSH **`0.3.0-rc.1`** 与 Node.js `>=24`。
+要求 DSH **`0.3.0-rc.2`** 与 Node.js `>=24`。
 
 **方式一：DSH Web 界面（推荐）**  
-打开 **插件 → 添加插件**，输入 `dsh-octopus@3.0.0`，点击安装并启用；若 DSH 提示重启，重启后刷新页面即可。
+打开 **插件 → 添加插件**，输入 `dsh-octopus@3.0.1`，点击安装并启用；若 DSH 提示重启，重启后刷新页面即可。
 
 **方式二：命令行安装**（以 `web` profile 为例）
 
 ```bash
-dsh plugin --profile web add dsh-octopus@3.0.0
+dsh plugin --profile web add dsh-octopus@3.0.1
 ```
 
 <details>

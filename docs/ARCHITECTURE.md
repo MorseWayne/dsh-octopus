@@ -1,6 +1,6 @@
 # DSH Octopus 本地派单架构
 
-DSH 0.3.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
+DSH 0.3.0-rc.2 提供主会话、工具执行、权限和设置。Octopus 仅向本地适配器派单。DSH 自带 Team 模式由宿主管理，插件不会创建看板任务或改写宿主委派。
 
 ## 选路和迁移
 
@@ -36,7 +36,7 @@ DSH 0.3.0-rc.1 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 全量和集成测试按文件隔离进程。Node 编译缓存默认放在 `node_modules/.cache/octopus-tests/`，也可通过 `NODE_COMPILE_CACHE` 指定目录。缓存仅复用编译产物，每轮都重新执行测试。用 `npm run test:focus -- agent-merge` 检查合并和恢复，用 `npm run test:focus -- opencode-native-worktree opencode-signed-workspace` 检查工作树和登录态写入。设置下述环境变量后，真实 CLI 通过模拟登录目录和本机提供商运行两种写入模式。工作树验收还会在独立检出中执行项目检查。
 
-升级宿主或准备发布时，使用已安装的 RC.1、固定版本 OpenCode、可用的 bwrap 和 Chromium，在独立终端运行以下检查。检查 Node 测试摘要中的跳过数，确认本机可选测试已执行。
+升级宿主或准备发布时，使用已安装的 RC.2、固定版本 OpenCode、可用的 bwrap 和 Chromium，在独立终端运行以下检查。检查 Node 测试摘要中的跳过数，确认本机可选测试已执行。
 
 ```bash
 export DSH_HOME="$(mktemp -d)"
@@ -46,7 +46,7 @@ export OPENCODE_SMOKE_BIN="$(command -v opencode)"
 OCTOPUS_NATIVE_REAL_OFFLINE=1 npm run check
 npm run test:ui
 npm pack --ignore-scripts --pack-destination "$DSH_HOME"
-node scripts/test-host-compat.mjs 0.3.0-rc.1 "$DSH_HOME"/dsh-octopus-*.tgz
+node scripts/test-host-compat.mjs 0.3.0-rc.2 "$DSH_HOME"/dsh-octopus-*.tgz
 ```
 
 - **发布门禁**：[publish.yml](<../.github/workflows/publish.yml>) 先跑完整源码测试，再在 `engines.dsh` 列出的每个版本上安装同一个打包产物，检查宿主兼容性、客户端插槽与宿主集成用例。PR、发布标签和手动触发运行宿主兼容检查。

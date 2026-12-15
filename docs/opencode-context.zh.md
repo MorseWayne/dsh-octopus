@@ -26,7 +26,7 @@ local_agent_delegate({
 
 ## 可查范围
 
-沿用调度中心的共享工具设置。需要启用 OpenCode 和共享总开关，选择[当前目录](opencode.zh.md#启用和选模)中支持这一入口的免密模型，并从原主会话的 RC.1 原生工具步骤派单。允许自动调度或本地编辑不会授予 DSH 查询权限。普通文本轮不自动挂载共享桥。工具目录仅列本轮获准的查询，提示中没有资料目录或正文。
+沿用调度中心的共享工具设置。需要启用 OpenCode 和共享总开关，选择[当前目录](opencode.zh.md#启用和选模)中支持这一入口的免密模型，并从原主会话的 RC.2 原生工具步骤派单。允许自动调度或本地编辑不会授予 DSH 查询权限。普通文本轮不自动挂载共享桥。工具目录仅列本轮获准的查询，提示中没有资料目录或正文。
 
 | 来源 | 本轮工具 | 范围 |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ local_agent_delegate({
 
 ## 离线验证
 
-使用 Node 24，将 `DSH_INSTALL_DIR` 指向本机已安装的 DSH 0.3.0-rc.1 CLI 包目录。
+使用 Node 24，将 `DSH_INSTALL_DIR` 指向本机已安装的 DSH 0.3.0-rc.2 CLI 包目录。
 
 ```sh
 node --experimental-strip-types test/opencode-context.test.ts

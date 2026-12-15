@@ -12,7 +12,7 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
-import { hostPackageSources } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { hostPackageSources, VERIFIED_DSH } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { presentLocalAgentDelegateCall } from '../src/adapter/dsh/local-agent-tools.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { exchange } from '../src/adapter/engines/opencode/acp.ts';
@@ -37,15 +37,15 @@ async function fixture(t: TestContext, team = false, catalog = false) {
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await host.close(); });
   const source = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === '0.3.0-rc.1'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-tool-skill/package.json').version === VERIFIED_DSH; } catch { return false; }
   });
-  if (!source) { t.skip('Set DSH_INSTALL_DIR to exercise native RC.1 skill registration'); return; }
+  if (!source) { t.skip('Set DSH_INSTALL_DIR to exercise native RC.2 skill registration'); return; }
   const zenAccountId = 'oc-' + 'c'.repeat(32);
   const keylessModel = 'opencode/new-3.5';
   const zenModel = 'opencode/big-pickle';
   const accountCalls: string[] = [];
   // The isolated harness owns the scope tags. Link the installed skill plugins
-  // to this copy of dsh-scope, as in a single RC.1 installation.
+  // to this copy of dsh-scope, as in a single RC.2 installation.
   const scopeUrl = import.meta.resolve('@deepseek-ai/dsh-scope');
   const link = registerHooks({ resolve(specifier, context, next) {
     return specifier === '@deepseek-ai/dsh-scope' ? { url: scopeUrl, shortCircuit: true } : next(specifier, context);

@@ -15,7 +15,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
-import { hostPackageSources } from '../src/adapter/dsh/reviewed-coverage.ts';
+import { hostPackageSources, VERIFIED_DSH } from '../src/adapter/dsh/reviewed-coverage.ts';
 import { TeamRouter } from '../src/adapter/dsh/runtime.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import { exchange } from '../src/adapter/engines/opencode/acp.ts';
@@ -76,9 +76,9 @@ async function fixture(t: TestContext, cli?: { command: string; model: string; s
   let router: TeamRouter | undefined;
   t.after(async () => { await router?.stop(); await h.close(); });
   const installed = hostPackageSources(ctx).find(req => {
-    try { return req('@deepseek-ai/dsh-user-approval/package.json').version === '0.3.0-rc.1'; } catch { return false; }
+    try { return req('@deepseek-ai/dsh-user-approval/package.json').version === VERIFIED_DSH; } catch { return false; }
   });
-  if (!installed) { t.skip('Set DSH_INSTALL_DIR for RC.1 native approval'); return; }
+  if (!installed) { t.skip('Set DSH_INSTALL_DIR for RC.2 native approval'); return; }
   h.fibers.push(await ctx.plugin(installed('@deepseek-ai/dsh-user-approval').default));
   const requests: string[] = [], trace: string[] = [], prompts: string[] = [], dataDirs: string[] = [];
   const hooks = { mode: '', decide: async () => 'allowed-once', beforePrompt: () => {},

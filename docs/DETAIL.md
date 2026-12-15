@@ -27,7 +27,7 @@ No more duplicating prompts, Skills, and MCP servers across every CLI:
 - **Tight human-in-the-loop workflow**: Stream live SSE reasoning, tool calls, and command outputs; **Steer** live turns or **Enqueue** follow-ups; hand off tasks across agents; annotate specific diff lines to resume the exact session losslessly.
 - **Owning-chat Smart Merge**: Queue completed worktrees for review right inside the owning chat—the lead verifies requirement coverage and sends concrete gaps back to the original agent (0–3 repair rounds, default 2), then validates the combined candidate in a temporary Git object store and offline Bubblewrap sandbox against pinned `main` `typecheck` / `build` / `test` scripts without touching overlapping local edits, advancing local `main` atomically only when all checks pass (never pushes remotely).
 
-### 5. Lightweight native Web workbench built for DSH 0.3.0-rc.1
+### 5. Lightweight native Web workbench built for DSH 0.3.0-rc.2
 Lives right in the DSH sidebar with zero extra desktop app and zero editor lock-in, backed by native DSH session activities, slimmed schemas, and a lazy tool registry for faster startup and leaner context usage.
 
 ---
@@ -51,6 +51,6 @@ Lives right in the DSH sidebar with zero extra desktop app and zero editor lock-
 
 ## Compatibility & Defaults
 
-- **Target host**: DSH **`0.3.0-rc.1`** on Node.js `>=24`.
+- **Target host**: DSH **`0.3.0-rc.2`** on Node.js `>=24`.
 - **Safe defaults**: Global write policy defaults to read-only; OpenCode automatic participation defaults to off.
 - **Storage**: Config row `octopus`; run history in `~/.dsh/storages/octopus/`; embedded AGY reuses `~/.dsh/agy-acp/` (and automatically yields without conflict if standalone `@morsewayne/dsh-agy-acp` is also enabled).
