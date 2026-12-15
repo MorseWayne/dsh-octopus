@@ -259,6 +259,7 @@ test('only an explicit finding can resume the original thread within its repair 
       { runId: id, turn: pin.turn + 1, round: i + 1, handedBack: true });
     await returned;
     assert.equal(attempts, i + 1);
+    assert.equal(f.tools.tracker.get(id)?.background, false, 'repair does not inherit background notification mode');
     assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.repairRounds, attempts);
     assert.equal(f.tools.tracker.get(id)?.worktree?.agentMerge?.targetBranch, 'release/repairs');
     await assert.rejects(f.tools.reviewWorktrees(f.owner as never, 'repair', [pin], 'repeat'), /decision_stale/);

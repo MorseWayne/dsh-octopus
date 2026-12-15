@@ -149,6 +149,8 @@ dsh plugin --profile web add "link:$PWD"
 
 确实需要命令时再加 `requiresShell: true`。用 `local_agent_status` 查看能力；用 `local_agent_result` 按 `runId` 和 `turn` 核对回执，停止任务用 `local_agent_cancel`。续聊使用 `resume_run_id`，额外的 `read_paths` 需要重新申请。主助手用 `local_agent_worktree` 检查工作树和审阅快照。中断后先查看原任务状态，避免重复提交。
 
+**Octopus 总控**先做完能独立推进的工作。只剩等待后台任务时，才调用 `local_agent_wait({"turns":[{"run_id":"<runId>","turn":1}]})`，按回执指定本会话最多 16 个任务的当前轮次。每步只发起一次等待，同批有其他调用时等待会直接返回。单次最多等 90 秒，任一轮完成、失败或取消即返回。用户输入优先，需要处理的通知也会打断等待。正文仍通过原通知送达。超时或结果未知不代表任务失败。重新判断下一步，避免循环等待或轮询，已结束的轮次不再等待。需要确认时正常向用户提问，留待用户答复。
+
 </details>
 
 ## 常见问题

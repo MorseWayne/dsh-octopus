@@ -37,6 +37,7 @@ import { effectiveLocalAgentsConfig, localAgentWritePolicySummary } from '../../
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
+import { COORDINATOR_WAIT_GUIDANCE } from '../../core/coordinator.ts';
 import { resolveActiveRegistry } from '../../core/active-registry.ts';
 export { Config } from './config.ts';
 
@@ -107,6 +108,7 @@ export class OctopusRouter {
       config: () => readRoutingConfig(configuration),
       root: a => this.isLiveRoot(a),
       mode: a => sessionMode(ctx, a),
+      waitBinding: (owner, callId) => this.agyEngine.active ? this.agyEngine.waitBinding(owner.id, callId) : undefined,
     }, {
       adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
         createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
@@ -199,6 +201,7 @@ export class OctopusRouter {
             'Octopus Coordinator: plan, delegate and verify. ' + coordinatorGuidance,
             'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
             'Use local_agent_worktree request_review, inspect and paged diff/file_diff. Review the pinned snapshot, repair gaps or retain uncertain work. Only integrate authorized changes. Wait for completion; after interruption query status, never resubmit blindly.',
+            COORDINATOR_WAIT_GUIDANCE,
             ...(!local.worktreeAutoAgentMerge ? ['Automatic merge is off: review only until the user starts Smart Merge in the workbench.'] : []),
             categories,
             ...(active.length < registry.entries.length ? ['Other enabled categories require an explicit local target until reconfigured.'] : []),

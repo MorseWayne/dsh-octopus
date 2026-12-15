@@ -58,10 +58,11 @@ export interface PendingMcpCall {
   emitted: boolean
   settled: boolean
   outcomeOrder: number
-  receipt?: 'success' | 'failed'
+  receipt?: 'success' | 'failed' | 'cancelled'
   resolve: (result: DelegatedMcpResult) => void
   reject: (err: Error) => void
   cleanupAbort?: (() => void) | undefined
+  waitSignal?: AbortSignal
   /** Exists only while preparing an attachment for this exact MCP call. */
   receiptRead?: AbortController | undefined
 }
@@ -144,6 +145,7 @@ export class AcpRunRecording {
   private readonly stepToToolCallId = new Map<number, string>()
   private readonly emittedToolCallIds = new Set<string>()
   private readonly mcpCalls = new Map<number, PendingMcpCall>()
+  private pendingWait: AbortController | undefined
   private readonly suppressedMcpToolCallIds = new Set<string>()
   private readonly deferredNativeToolIds = new Set<string>()
   private readonly pendingToolResults = new Set<number>()
@@ -345,6 +347,13 @@ export class AcpRunRecording {
     return false
   }
 
+  hasPendingMcpSibling(itemIndex: number): boolean {
+    for (const call of this.mcpCalls.values()) {
+      if (call.itemIndex !== itemIndex && !call.settled) return true
+    }
+    return false
+  }
+
   deferNativeTool(toolCallId: string): void {
     if (!this.emittedToolCallIds.has(toolCallId) && !this.suppressedMcpToolCallIds.has(toolCallId)) {
       this.deferredNativeToolIds.add(toolCallId)
@@ -386,8 +395,14 @@ export class AcpRunRecording {
     this.diagnostics.reverseMcpCalls++
     this.flushUsage()
     const itemIndex = this.items.length
-    return new Promise<DelegatedMcpResult>((resolve, reject) => {
+    // A late sibling can arrive after ACP's coalescing window. Wake only the
+    // observer, never cancel the MCP request or another call's execution.
+    this.pendingWait?.abort()
+    const wait = name === 'local_agent_wait' ? new AbortController() : undefined
+    this.pendingWait = wait
+    const pending = new Promise<DelegatedMcpResult>((resolve, reject) => {
       const call: PendingMcpCall = {
+        ...(wait && { waitSignal: wait.signal }),
         itemIndex,
         name,
         args,
@@ -401,6 +416,9 @@ export class AcpRunRecording {
         const onAbort = (): void => {
           if (call.settled) return
           call.settled = true
+          // Only this observation is side-effect free. A confirmed abort
+          // accounts for its matching wrapper without claiming success.
+          if (wait) call.receipt = 'cancelled'
           call.receiptRead?.abort()
           call.receiptRead = undefined
           call.cleanupAbort = undefined
@@ -415,6 +433,12 @@ export class AcpRunRecording {
       this.items.push({ kind: 'mcp-call', call })
       this.wakeAll()
     })
+    // Covers disconnect, timeout, owner cancellation and recording release,
+    // including rejection after the host has already dispatched the tool.
+    return wait ? pending.finally(() => {
+      wait.abort()
+      if (this.pendingWait === wait) this.pendingWait = undefined
+    }) : pending
   }
 
   resolveMcpCall(itemIndex: number, result: DelegatedMcpResult): boolean {
@@ -888,6 +912,15 @@ export class AcpRunStore {
   getActiveForOwner(owner: string): AcpRunRecording | undefined {
     const rec = this.getContinuationForOwner(owner)
     return rec?.isSettled ? undefined : rec
+  }
+
+  localWait(owner: string, callId: string) {
+    const key = decodeMirrorCallId(callId)
+    const rec = this.getActiveForOwner(owner)
+    if (!key || !rec || encodeMirrorCallId(rec.id, key.itemIndex) !== callId || !rec.expectsToolResult(key.itemIndex)) return
+    const item = rec.items[key.itemIndex]
+    if (item?.kind !== 'mcp-call' || !item.call.waitSignal || !item.call.emitted) return
+    return { rec, index: key.itemIndex, signal: item.call.waitSignal }
   }
 
   /** A finished ACP producer may still have output to drain after a tool receipt in the same DSH turn. */

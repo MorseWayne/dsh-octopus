@@ -1429,7 +1429,7 @@ export function buildLocalAgentsGuidance(config: LocalAgentsConfig, agents: read
     'Configured local agents: ' + agents.join(', ') + '. Omit agent and model for automatic routing. Respect explicit choices.',
     localAgentWritePolicySummary(config.writePolicy),
     ...(agents.includes('agy') ? [agyDispatchGuidance] : []),
-    'Runs are background by default. Keep working independently or end the turn while waiting for completion. Do not poll.',
+    'Runs are background by default. Do independent work first. Rely on completion notices. Do not poll.',
     'Use runId and turn for local_agent_result or local_agent_cancel. Continue the same run via resume_run_id. Never retry an uncertain submission.',
   ].join('\n');
 }

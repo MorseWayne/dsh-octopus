@@ -149,6 +149,8 @@ No parameters are needed in ordinary chat. The assistant specifies requirements 
 
 Add `requiresShell: true` only when commands are necessary. Inspect capabilities with `local_agent_status`, retrieve a receipt by `runId` and `turn` with `local_agent_result`, or stop the task with `local_agent_cancel`. Continue with `resume_run_id` and request extra `read_paths` again. The assistant uses `local_agent_worktree` to inspect worktrees and review snapshots. After an interruption, check the original run before submitting another request.
 
+**Octopus Coordinator** does independent work first. When only background turns remain, it can call `local_agent_wait({"turns":[{"run_id":"<runId>","turn":1}]})` with up to 16 exact, current turns from this session. Send one wait as the only tool call in a step. Mixed batches return immediately from the wait. The call waits up to 90 seconds for any turn to finish, fail or be cancelled. User input takes priority and notices also interrupt the wait. Results still arrive through the usual notifications. A timeout or unknown outcome leaves the task unconfirmed. Reassess before waiting again, avoid polling and stop waiting on terminal turns. For confirmation, ask the user normally and yield.
+
 </details>
 
 ## Troubleshooting

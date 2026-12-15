@@ -194,7 +194,7 @@ export const REPLACE_GROUPS: readonly ReplaceGroupMeta[] = [
     description: '借助 Octopus 选择本地执行器',
     nativeLabel: 'invoke_subagent / manage_subagents',
     defaultMode: 'replace',
-    tools: ['local_agent_delegate','local_agent_status','local_agent_result','local_agent_cancel','local_agent_worktree'],
+    tools: ['local_agent_delegate','local_agent_status','local_agent_result','local_agent_wait','local_agent_cancel','local_agent_worktree'],
     defaultLazyTools: ['local_agent_status','local_agent_cancel','local_agent_worktree'],
     replacementGuidance: SUBAGENT_REPLACEMENT_GUIDANCE,
   },

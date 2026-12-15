@@ -13,7 +13,7 @@ DSH 0.3.0-rc.2 提供主会话、工具执行、权限和设置。Octopus 仅向
 
 ## 本机 CLI Agent 协同（Codex / AGY / OpenCode）
 
-`local_agent_status`、`local_agent_delegate`、`local_agent_result` 和 `local_agent_cancel` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。
+`local_agent_status`、`local_agent_delegate`、`local_agent_result` 和 `local_agent_cancel` 共用本机调度与任务记录，独立于 DSH 原生子助手及 `jobs`。总控专用的 [local_agent_wait](../src/adapter/dsh/local-agent-wait.ts) 订阅 tracker 和 DSH 的 `agent/inbox/inserted`，再复查当前轮次与 `nextStep`、`nextTurn`。仅在模型步骤中单独调用时等待。排队用户输入通过 `concludeTurn()` 让宿主接手，已有下一步消息仍由宿主正常处理。等待只返回状态，退出时解除订阅，不消费消息或取消任务。AGY 按会话、录制和调用索引关联等待，断连或取消会唤醒对应等待。
 
 - [检测](../src/adapter/dsh/local-agent-discovery.ts)读取已保存的配置。[诊断](../src/core/executor-diagnostics.ts)区分草稿、实际路径、身份和额度。Codex、OpenCode 使用通用命令路径。内置 [AGY 引擎](../src/adapter/engines/agy/engine.ts)只读取自身的 `agyBin`，按模型组检查额度。
 - [场景路由](../src/ui/ScenarioRoutes.tsx)统一编辑内置代理的 `autoParticipate`。Codex、AGY 缺省为真，OpenCode 缺省为假。派单探测、自动排序、例外规则和推荐填表都按参与范围过滤。点名和场景主备仍可选已退出的代理。手动检测保留完整目录，宿主返回状态时按当前配置补充参与设置，改变参与范围无需清空模型缓存。第三方适配器仍遵循清单。

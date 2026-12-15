@@ -85,6 +85,7 @@ import {
   type LocalAgentStreamEvent,
 } from './local-agent-executor.ts';
 import { LocalAgentTurnDriver, resultPage, type CompletedLocalTurn, type LocalExecutionPolicy } from './local-agent-turn-driver.ts';
+import { LOCAL_WAIT_MS, MAX_WAIT_TURNS, waitForLocalTurns } from './local-agent-wait.ts';
 import { LocalAgentRunTracker } from './local-agent-tracker.ts';
 import { parseSmartCleanupVerdicts } from './worktree-smart-cleanup.ts';
 import type {
@@ -192,6 +193,7 @@ async function coldRecoveryPrompt(run: LocalAgentRunSnapshot, turn: number, prev
 export const LOCAL_AGENT_DELEGATE_TOOL = 'local_agent_delegate';
 export const LOCAL_AGENT_STATUS_TOOL = 'local_agent_status';
 export const LOCAL_AGENT_RESULT_TOOL = 'local_agent_result';
+export const LOCAL_AGENT_WAIT_TOOL = 'local_agent_wait';
 export const LOCAL_AGENT_CANCEL_TOOL = 'local_agent_cancel';
 export const LOCAL_AGENT_WORKTREE_TOOL = 'local_agent_worktree';
 
@@ -208,6 +210,7 @@ interface LocalAgentAccess {
   config(): RoutingConfig;
   root(agent: Agent): boolean;
   mode?(agent: Agent): ReturnType<typeof sessionMode>;
+  waitBinding?(owner: Agent, callId: string): { signal: AbortSignal; hasPendingSibling(): boolean } | undefined;
 }
 
 // Preserve definition identity for step capture, MCP authorization and replay.
@@ -599,6 +602,7 @@ export class LocalAgentTools {
   private readonly worktreeBaseDir: string | undefined;
   private readonly registry = new LocalToolRegistry();
   private readonly publications = new CoordinatorPublications();
+  private readonly waitOwners = new WeakMap<Agent, AbortController>();
   private readonly lifetime = new AbortController();
   private readonly pendingForks = new Set<string>();
   private readonly driver: LocalAgentTurnDriver;
@@ -1607,8 +1611,10 @@ export class LocalAgentTools {
           throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
         const refs = options?.images?.length ? this.tracker.storeImages(runId, options.images) : [];
         const executionImages = refs.length ? this.tracker.resolveImages(runId, refs, run.agent !== 'codex') : undefined;
+        const notify = launch.notify ?? false;
         const prepared = this.tracker.prepareResume(runId, prompt, { recreated, queuedItemId, images: refs, callId: launch.callId,
           turnMeta: { evidence: plan.evidence, readOnly: plan.boundary === 'read-only',
+            background: notify,
             ...(readPaths.length && { readPaths }), ...(plan.route.routeSummary && { routeSummary: plan.route.routeSummary }),
             ...(plan.displayModel && { model: plan.displayModel, effort: plan.displayEffort, cliModel: plan.cliModel }),
             ...(plan.cliEffort && { cliEffort: plan.cliEffort }) },
@@ -1616,7 +1622,7 @@ export class LocalAgentTools {
         if (!prepared) throw new PreparationRefused('Run could not enter resumed state');
         const executionOptions = executionImages ? { ...options, images: executionImages } : options;
         recreated = undefined; // The tracker now owns the new checkout.
-        const done = this.launchManagedTurn(owner, runId, prepared.turn, launch.notify ?? false,
+        const done = this.launchManagedTurn(owner, runId, prepared.turn, notify,
           signal => this.executeResumedTurn(prepared.snapshot, executionPrompt, prepared.turn, signal,
             executionOptions, plan, capabilities, !!launch.repair, turnSkill), foreground);
         if (launch.skill) void done.then(launch.skill.dispose, launch.skill.dispose);
@@ -3526,6 +3532,7 @@ export class LocalAgentTools {
   }
 
   forget(agent: Agent): void {
+    this.waitOwners.get(agent)?.abort();
     this.notifiedReviews.delete(agent);
     this.publications.release(agent);
     this.registry.coordinators.delete(agent);
@@ -3554,6 +3561,7 @@ export class LocalAgentTools {
     const tools = (enabled ?? (this.activeAgents().length > 0)) ? [LOCAL_AGENT_DELEGATE_TOOL, LOCAL_AGENT_STATUS_TOOL] : [];
     if (tools.length || this.tracker.list(String(agent.id)).length) {
       tools.push(LOCAL_AGENT_RESULT_TOOL, LOCAL_AGENT_CANCEL_TOOL, LOCAL_AGENT_WORKTREE_TOOL);
+      if (this.registry.coordinators.has(agent)) tools.push(LOCAL_AGENT_WAIT_TOOL);
     }
     this.registry.set(agent, tools);
     if (recover) queueMicrotask(() => { void this.resumeMergeSession(String(agent.id)).catch(err => this.ctx.logger.warn(String(err))); });
@@ -3561,6 +3569,16 @@ export class LocalAgentTools {
 
   install(): void {
     this.stopMaintenanceTimers();
+    // DSH logs the whole model response before dispatch, even with a serial
+    // scheduler. A tool body alone cannot see its not-yet-started siblings.
+    const soloWait = new WeakMap<Agent['session'], string>();
+    this.ctx.on?.('session/event', (session, event) => {
+      if (event.type === 'assistant/message') {
+        const calls = event.data.message.content.filter(block => block.type === 'tool-call');
+        if (calls.length === 1 && calls[0]!.name === LOCAL_AGENT_WAIT_TOOL) soloWait.set(session, calls[0]!.id);
+        else soloWait.delete(session);
+      } else if (event.type === 'step/end' || event.type === 'turn/end') soloWait.delete(session);
+    });
     this.ctx.on?.('agent/status', ({ agent, status }) => {
       if (status === 'idle') queueMicrotask(() => this.wakeReviewOwner(String(agent.id)));
     });
@@ -3612,6 +3630,37 @@ export class LocalAgentTools {
           ? coordinatorResultPage(result, offset ?? 0) : resultPage(result, offset ?? 0);
         if (run.turns === turn && isLocalAgentRunLive(run.phase)) return { runId: run_id, turn, status: run.phase, ...(run.evidence ? { evidence: run.evidence } : {}) };
         throw new PreparationRefused('No retained result for that turn (unknown, legacy, or expired)');
+      },
+    }));
+    this.registry.register(defineTool({
+      name: LOCAL_AGENT_WAIT_TOOL,
+      description: `Call alone in a step after independent work is exhausted. Wait up to ${LOCAL_WAIT_MS / 1000}s for any selected background turn. User input or notices interrupt. Use notifications or local_agent_result for evidence. Timeout is inconclusive. Never poll or wait for user confirmation.`,
+      parameters: {
+        turns: { type: 'array', required: true, description: `1–${MAX_WAIT_TURNS} distinct current background turns from this session's receipts.`,
+          items: { type: 'object', additionalProperties: false, properties: turnKey } },
+      },
+      output: jsonOutput, isConcurrencySafe: () => true,
+      execute: async ({ turns }, exec) => {
+        const owner = exec.agent;
+        if (!owner || !this.access.root(owner) || !this.coordinator(owner) || owner.session.id !== owner.id)
+          throw new PreparationRefused('A live Octopus coordinator is required.');
+        const separate = { status: 'not_waiting', message: 'Finish other calls first. Use one local_agent_wait alone in a model step with all selected turns.' };
+        if (exec.callId !== undefined && soloWait.get(owner.session) !== exec.callId) return separate;
+        const controller = this.waitOwners.get(owner) ?? new AbortController();
+        this.waitOwners.set(owner, controller);
+        const signal = AbortSignal.any([exec.signal, this.lifetime.signal, controller.signal]);
+        const bridge = exec.callId ? this.access.waitBinding?.(owner, exec.callId) : undefined;
+        const result = await waitForLocalTurns(owner, this.tracker, turns, signal, bridge?.signal);
+        signal.throwIfAborted();
+        if (!this.access.root(owner) || !this.coordinator(owner)) throw new PreparationRefused('Coordinator is no longer available.');
+        if (result.status === 'interrupted') return { ...separate, message: 'Wait interrupted. No task was stopped. ' + separate.message };
+        if ('queued' in result && result.queued) {
+          // Ending the turn retires the recording. Let normal continuation
+          // deliver outstanding MCP calls before DSH claims the queued input.
+          if (bridge?.hasPendingSibling()) return { ...result, message: 'Input queued. Finish pending calls, then yield.' };
+          exec.concludeTurn?.();
+        }
+        return result;
       },
     }));
     this.registry.register(defineTool({

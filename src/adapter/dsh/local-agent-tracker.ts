@@ -675,7 +675,7 @@ export class LocalAgentRunTracker {
     recreated?: LocalAgentWorktreeInfo | undefined;
     queuedItemId?: string | undefined;
     images?: LocalAgentImageAttachment[] | undefined;
-    turnMeta?: Pick<LocalAgentRunSnapshot, 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'readPaths' | 'evidence' | 'routeSummary' | 'readOnly'>;
+    turnMeta?: Pick<LocalAgentRunSnapshot, 'model' | 'effort' | 'cliModel' | 'cliEffort' | 'readPaths' | 'evidence' | 'routeSummary' | 'readOnly'> & { background?: boolean };
   } = {}): { turn: number; snapshot: LocalAgentRunSnapshot } | undefined {
     const rec = this.records.get(runId);
     if (!rec) return undefined;
@@ -1091,6 +1091,14 @@ export class LocalAgentRunTracker {
   isLiveTurn(runId: string, turn: number): boolean {
     const run = this.records.get(runId)?.snapshot;
     return !!run && (run.turns ?? 1) === turn && isLocalAgentRunLive(run.phase);
+  }
+
+  /** Exact current turn only. Never load a result body or infer a legacy result. */
+  backgroundTurnPhase(sessionId: string, runId: string, turn: number): LocalAgentRunPhase | undefined {
+    const rec = this.records.get(runId);
+    if (!rec || rec.snapshot.sessionId !== sessionId || !rec.snapshot.background || rec.snapshot.turns !== turn) return;
+    if (isLocalAgentRunLive(rec.snapshot.phase)) return rec.snapshot.phase;
+    return rec.history.index().find(ref => ref.turn === turn)?.status;
   }
 
   turnResult(runId: string, turn: number): LocalAgentTurnResult | undefined {

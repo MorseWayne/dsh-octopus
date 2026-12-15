@@ -14,7 +14,7 @@ import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.
 import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
-const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
+const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_wait', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
 const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch', 'glob', 'grep',
   'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
 const standard = resolveEffectiveMcpToolPolicy({
@@ -191,6 +191,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   assert.equal(root.trace.mirror, true)
   assert.deepEqual(root.trace.tools, [...local, ...shells, READ_HISTORY_TOOL_NAME])
   assert.match(root.trace.prompt, /Octopus coordinator.*call_mcp_tool.*dsh-tools.*local_agent_delegate.*nextOffset.*local_agent_worktree/)
+  assert.match(root.trace.prompt, /local_agent_wait.*Never poll/)
   assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool/)
   assert.match(root.trace.prompt, /AGY native commands, direct edits, other MCP servers or native subagents/)
   assert.match(root.trace.prompt, /call native read_file directly with the exact absolute path supplied by the user or confirmed by evidence/)
@@ -229,7 +230,7 @@ test('PTC preserves declared bindings and internal Mirror without forwarding pro
   assert.deepEqual(trace.tools, [...shells, ...local.slice(0, 2)])
   assert.ok(trace.ptc && trace.mirror)
   assert.match(trace.prompt, /Host rule.*bash: .*command: string.*pwsh: .*command: string.*category: string.*turn: number/)
-  assert.doesNotMatch(trace.prompt, /run_code|unknown_plugin|agy_acp_tool|local_agent_worktree/)
+  assert.doesNotMatch(trace.prompt, /run_code|unknown_plugin|agy_acp_tool|local_agent_worktree|local_agent_wait/)
   assert.equal(head.content[2]!.text, sdk)
   await assert.rejects(run([schema(WRAPPER_TOOL_NAME)], [{ ...head, source: undefined }]), /local_agent_delegate/)
 })

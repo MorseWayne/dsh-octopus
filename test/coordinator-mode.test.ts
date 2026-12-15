@@ -11,6 +11,9 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { defineTool, type ToolExecutionToken } from '@deepseek-ai/dsh-tools';
 import { TeamRouter } from '../src/index.ts';
 import { COORDINATOR_PRESET } from '../src/core/coordinator.ts';
+import { resolveEffectiveMcpToolPolicy } from '../src/core/agy-mcp-tool-policy.ts';
+import { sessionMcpPolicy } from '../src/adapter/engines/agy/mcp/session-policy.ts';
+import { prepareMcpDeclarations } from '../src/adapter/engines/agy/mcp/server.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
 import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
 import { apply as mount, coordinatorPlanning, sessionMode } from '../src/adapter/dsh/coordinator-preset.ts';
@@ -65,7 +68,13 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   owner.ctx.tools.register(def('local_terminal'));
   assert.equal(ctx.tools.get('local_terminal', owner), undefined);
   const step = ctx.tools.getAll(owner);
-  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 5);
+  assert.equal(step.filter(t => t.name.startsWith('local_agent_')).length, 6);
+  assert.equal(ctx.tools.get('local_agent_wait', standard), undefined);
+  const schemas = ToolStep.capture(ctx.tools, owner).declarations.map(tool => ({
+    name: tool.name, description: tool.description, inputSchema: tool.parameters,
+  }));
+  const mcp = prepareMcpDeclarations(schemas, sessionMcpPolicy(resolveEffectiveMcpToolPolicy(), true));
+  assert.ok(mcp.eager.some(tool => tool.name === 'local_agent_wait'));
   for (const tool of step) assert.equal(ctx.tools.get(tool.name, owner), tool);
   const schema = (name: string) => JSON.stringify(ctx.tools.get(name, owner)?.parameters);
   assert.doesNotMatch(schema('local_agent_delegate'), /workspace-write|editPaths|fork_run_id/);
@@ -75,6 +84,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
   assert.match(guidance, /Octopus Coordinator.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
+  assert.match(guidance, /independent work first.*local_agent_wait.*Never poll.*terminal turns/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
   await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'merge' }, owner), /mode changed/);

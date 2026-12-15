@@ -4,6 +4,7 @@ import { copyBoundedText } from '../acp/payload-bounds.ts'
 import type { PromptContentBlock } from '../acp/protocol.ts'
 import { systemPromptBlockHash, systemPromptBlocks } from '../runtime/prompt-hashes.ts'
 import { SUBAGENT_REPLACEMENT_GUIDANCE } from '../../../../core/agy-mcp-tool-policy.ts'
+import { COORDINATOR_WAIT_GUIDANCE } from '../../../../core/coordinator.ts'
 import { MIRROR_TOOL_NAME, PROVIDER_ID, WRAPPER_TOOL_NAME } from '../../../../core/agy-types.ts'
 
 /** Structural message contract supporting both older DSH and newer `role: 'tool'` messages. */
@@ -133,7 +134,8 @@ function coordinatorGuidance(names: ReadonlySet<string>): string {
     shells.length > 0 && `For light checks, Git operations, builds and releases in the main workspace only, use dsh-tools to discover host ${shells.join(' or ')} with dsh_discover_tools and invoke it with dsh_call_tool. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.`,
     names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
     'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
-    'Wait for background notifications. Use local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
+    names.has('local_agent_wait') && COORDINATOR_WAIT_GUIDANCE,
+    'Use background notifications and local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',
     names.has('local_agent_worktree') && 'Use local_agent_worktree to inspect pending changes and snapshots. Check the diff and tests before reporting integration. A worker finishing does not merge its work. Respect authorization for integration and destructive actions.',
     names.has('local_agent_cancel') && 'Use local_agent_cancel only to stop a specific run and turn.',
     names.has('local_agent_status') && 'Use local_agent_status for routing or availability questions. Avoid polling.',
