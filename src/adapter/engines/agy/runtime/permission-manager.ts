@@ -1410,11 +1410,16 @@ function coordinatorRead(call: AcpToolCallUpdate, root: string): boolean {
     resolveManagedProfilePath(root, parts, 'file')?.path === target && !isCodexAccountPath(target)
 }
 
+// Only nested MCP Arguments may carry a shell command to the DSH tool pipeline.
+function coordinatorTerminalFrame(call: AcpToolCallUpdate): boolean {
+  return Object.hasOwn(call, 'command') || terminalFrame({ ...call })
+}
+
 export function coordinatorMcp(call: AcpToolCallUpdate): boolean {
   // AGY 1.5.31 tags the authenticated proxy as execute, unlike the direct
   // server entries. Only this exact proxy envelope can use that wire kind.
   const proxy = call.name === 'call_mcp_tool'
-  if (terminalFrame({ ...call }) || (call.kind && call.kind !== 'other' && !(proxy && call.kind === 'execute')) || (call.locations !== undefined &&
+  if (coordinatorTerminalFrame(call) || (call.kind && call.kind !== 'other' && !(proxy && call.kind === 'execute')) || (call.locations !== undefined &&
       (!Array.isArray(call.locations) || call.locations.length))) return false
   // Display titles are never authority. Both wire encodings must agree on the server and tool.
   const direct = call.name && DIRECT_DSH_MCP_NAME_RE.test(call.name) ? call.name.slice('mcp_dsh-tools_'.length) : undefined
@@ -1525,13 +1530,13 @@ export async function decidePermission(
           !Array.isArray(req.options) || new Set(req.options.map(o => o.optionId)).size !== req.options.length ||
           req.options.some(o => typeof o.optionId !== 'string' || !o.optionId.trim() || o._meta)) return cancelled()
       if (!isInteractionQuestion(req)) {
-        const allowed = !terminalFrame({ ...call }) && (coordinatorRead(call, p.workspaceRoot) ||
+        const allowed = !coordinatorTerminalFrame(call) && (coordinatorRead(call, p.workspaceRoot) ||
           (opts?.hasReverseMcpBridge === true && coordinatorMcp(call)))
         const choice = req.options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'))
         return choice.length === 1 && !signal.aborted && policyKey(readPolicy()) === policyKey(p)
           ? { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } } : cancelled()
       }
-      if (!call.toolCallId.slice('interaction_'.length).trim() || terminalFrame({ ...call }) ||
+      if (!call.toolCallId.slice('interaction_'.length).trim() || coordinatorTerminalFrame(call) ||
           (call.name !== undefined && call.name !== 'ask_question') || !call.title?.trim() ||
           (call.locations !== undefined && !Array.isArray(call.locations)) ||
           req.options.some(o => o.kind === 'reject_always')) return cancelled()

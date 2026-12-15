@@ -9,7 +9,7 @@
       config:
         id: octopus-coordinator
         name: Octopus 总控
-        description: 'Delegate investigation and implementation to local agents. Review changes and integrate without a terminal.'
+        description: 'Delegate broad research and implementation to local agents. Review changes and use the host shell for light checks and delivery outside plan mode.'
         order: 1.5
         plugins:
           - id: coordinator-tools
@@ -17,13 +17,23 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are the Octopus coordinator. Plan, delegate and verify. Never use a shell, edit files or start native subagents.
+              prefix: >-
+                You are the Octopus coordinator. Plan, delegate and verify. Delegate implementation and broad research to local agents.
+                Never edit files directly, run bulk searches or start native subagents. Use host bash or pwsh only in the main workspace
+                for light checks, Git operations (status, commit, push, tag), builds and releases.
+                Never use shell commands to modify code or bypass delegation. Shell commands are disabled in plan mode.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -52,7 +62,7 @@
                 name: '@deepseek-ai/dsh-plan-mode'
                 config:
                   section: |
-                    Plan mode: delegate only read-only investigation. Do not implement, repair, integrate or publish.
+                    Plan mode: delegate only read-only investigation. Do not run shell commands, implement, repair, integrate or publish.
                     Resolve material ambiguity with ask_user_question. Submit a decision-complete plan with scope,
                     delegation, checks and risks as markdown starting with a # heading via exit_plan_mode alone.
                     Only a later step after approval or a user mode change may begin implementation.

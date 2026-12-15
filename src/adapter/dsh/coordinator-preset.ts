@@ -9,12 +9,12 @@ import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts
 import { hasSensitiveTargetInRoots, isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
 
 export const name = 'octopus-coordinator-tools';
-export const inject = ['tools', 'workingDirectory'];
+export const inject = ['agents', 'tools', 'workingDirectory'];
 
 type Presets = {
   composedPreset(ctx: Context): string | undefined;
   presetForSession(session: Agent['session']): string | null;
-  serviceFor(agent: Agent, name: 'planMode'): { get(agent: Agent): { active: boolean; pending?: boolean } } | undefined;
+  serviceFor?(agent: Agent, name: 'planMode'): { get?(agent: Agent): { active: boolean; pending?: boolean } } | undefined;
 };
 
 export function sessionMode(ctx: Context, agent: Agent) {
@@ -26,10 +26,27 @@ export function sessionMode(ctx: Context, agent: Agent) {
   return 'coordinator';
 }
 
-export function coordinatorPlanning(ctx: Context, agent: Agent): boolean {
+export function isLiveRoot(ctx: Context, agent: Agent): boolean {
+  if (ctx.agents.get(agent.id) !== agent || agent.session.header.origin === 'subagent') return false;
+  // When available, use the host's live ownership check for resumed children.
+  const owner = ctx.get('subagents') as { rootOf(agent: Agent): Agent } | undefined;
+  if (!owner) return agent.session.id === agent.id && !agent.session.header.delegationDepth;
+  try { return owner.rootOf(agent) === agent; } catch { return false; }
+}
+
+function coordinatorPlan(ctx: Context, agent: Agent) {
   const presets = ctx.get('agentPresets') as Presets | undefined;
-  const plan = presets?.serviceFor(agent, 'planMode')?.get(agent);
+  return presets?.serviceFor?.(agent, 'planMode')?.get?.(agent);
+}
+
+export function coordinatorPlanning(ctx: Context, agent: Agent): boolean {
+  const plan = coordinatorPlan(ctx, agent);
   return !plan || plan.active || plan.pending === true;
+}
+
+function coordinatorShellBlockedByPlanMode(ctx: Context, agent: Agent): boolean {
+  const plan = coordinatorPlan(ctx, agent);
+  return plan?.active === true || plan?.pending === true;
 }
 
 // Mirror and history are internal DSH adapter plumbing, not reverse MCP grants.
@@ -48,6 +65,10 @@ export class CoordinatorRegistry extends NativeToolRegistry {
 
 function guard(ctx: Context, exec: ToolExecution) {
   if (!exec.agent || exec.parent || exec.host || !coordinatorEntry(exec.name)) return 'Octopus coordinator: use a local agent for execution.';
+  if (exec.name === 'bash' || exec.name === 'pwsh') {
+    if (!isLiveRoot(ctx, exec.agent)) return 'Octopus coordinator: shell commands require a root session.';
+    if (coordinatorShellBlockedByPlanMode(ctx, exec.agent)) return 'Octopus coordinator: shell commands are unavailable in plan mode.';
+  }
   if (exec.name !== 'read' && exec.name !== 'read_image' && exec.name !== 'present') return;
   const args = exec.arguments as { file_path?: unknown; path?: unknown; files?: {path?: unknown}[] };
   const paths = exec.name === 'present' ? (Array.isArray(args?.files) ? args.files.map(file => file?.path) : []) : [args?.file_path ?? args?.path];
@@ -68,7 +89,7 @@ function guard(ctx: Context, exec: ToolExecution) {
 export function apply(ctx: Context) {
   // Restrict inherited guidance as well as declarations. The root and guard
   // enforce the positive list, even if another plugin registers a new tool.
-  ctx.tools.restrict({ deny: ['bash', 'pwsh', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'subagent', 'subagent_fork', 'workflow'] });
+  ctx.tools.restrict({ deny: ['write', 'edit', 'apply_patch', 'glob', 'grep', 'subagent', 'subagent_fork', 'workflow'] });
   ctx.tools.guard(exec => guard(ctx, exec));
   ctx.tools.setRoot(new CoordinatorRegistry());
 }

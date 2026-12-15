@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createVolatile } from '@deepseek-ai/cosmokit';
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include';
+import { interpolate } from '@deepseek-ai/cordis-plugin-loader';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolExecutionToken } from '@deepseek-ai/dsh-tools';
 import { TeamRouter } from '../src/index.ts';
 import { COORDINATOR_PRESET } from '../src/core/coordinator.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import { createDefaultLocalAgentsConfig } from '../src/core/local-agents.ts';
-import { apply as mount, sessionMode } from '../src/adapter/dsh/coordinator-preset.ts';
+import { createDefaultLocalAgentsConfig, DEFAULT_LOCAL_EXECUTION } from '../src/core/local-agents.ts';
+import { apply as mount, coordinatorPlanning, sessionMode } from '../src/adapter/dsh/coordinator-preset.ts';
+import { shellArgs, shellFixture, shells } from './coordinator-shell.ts';
 import { NativeHarness } from './helpers.ts';
 
 test('the coordinator menu, prompt, launch policy and execution stay scoped to the selected root', async t => {
@@ -32,7 +38,8 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   cfg.localAgents = { ...createDefaultLocalAgentsConfig(), writePolicy: 'workspace-write' };
   cfg.behavior.guidance = false;
   cfg.builtins.scout = { enabled: false };
-  const router = new TeamRouter(ctx, { routing: createVolatile(cfg), stateDir: join(h.directory, 'state') });
+  const router = new TeamRouter(ctx, { routing: createVolatile(cfg), stateDir: join(h.directory, 'state'),
+    agyAcp: {}, localAgentExecution: DEFAULT_LOCAL_EXECUTION });
   t.after(() => router.stop());
   await router.start();
   const standard = await h.lead();
@@ -46,10 +53,14 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.equal(sessionMode(ctx, owner), 'coordinator');
   const def = (name: string) => defineTool({ name, description: 'test', parameters: {},
     output: { schema: { type: 'boolean' }, render: () => [] }, execute: async () => true });
-  for (const name of ['bash', 'terminal_open', 'subagent', 'edit', 'dsh_call_tool', 'grep', 'late_plugin']) {
+  for (const name of ['write', 'edit', 'apply_patch', 'glob', 'grep', 'subagent', 'subagent_fork', 'workflow',
+    'job_list', 'job_output', 'job_kill', 'terminal_open', 'dsh_call_tool', 'late_plugin']) {
     ctx.tools.register(def(name));
     assert.ok(ctx.tools.get(name, standard));
     assert.equal(ctx.tools.get(name, owner), undefined);
+    const batch = await ctx.tools.execute({ agent: owner, signal: h.signals.signal,
+      calls: [{ type: 'tool-call', id: ToolCallId(name), name, arguments: '{}' }] });
+    assert.ok(batch.results[0]!.result.isError, name);
   }
   owner.ctx.tools.register(def('local_terminal'));
   assert.equal(ctx.tools.get('local_terminal', owner), undefined);
@@ -63,7 +74,7 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   assert.match(schema('local_agent_worktree'), /file_diff/);
   const prompt = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
   const guidance = prompt.sections.find(section => section.name === 'octopus:local-agents')?.text ?? '';
-  assert.match(guidance, /Octopus Coordinator/);
+  assert.match(guidance, /Octopus Coordinator.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
   assert.doesNotMatch(guidance, /\bscout\b/);
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'merge' }), /action/);
   await assert.rejects(h.tool(standard, 'local_agent_worktree', { action: 'merge' }, owner), /mode changed/);
@@ -71,9 +82,85 @@ test('the coordinator menu, prompt, launch policy and execution stay scoped to t
   await assert.rejects(h.tool(owner, 'local_agent_worktree', { action: 'integrate' }), /planning/);
   await assert.rejects(h.tool(owner, 'local_agent_delegate', { category: 'deep', prompt: 'test', description: 'test', worktree: true }), /read-only/);
   assert.equal(router.localAgents.tracker.list().length, 0);
-  assert.ok(router.agyEngine.active);
-  assert.equal(router.agyEngine.pool.policy(owner.id).coordinator, true);
-  assert.equal(router.agyEngine.pool.policy(standard.id).coordinator, undefined);
+  const discovery = t.mock.method(router.localAgents.discovery, 'detectActiveAgents', () => []);
+  const disabled = await ctx.systemPrompt.assemble({ scope: owner, agent: owner });
+  assert.match(disabled.sections.find(s => s.name === 'octopus:local-agents')?.text ?? '',
+    /no local agents.*host bash or pwsh.*Never modify code.*disabled in plan mode/);
+  discovery.mock.restore();
+  const { agyEngine } = router;
+  assert.ok(agyEngine.active);
+  assert.equal(agyEngine.pool.policy(owner.id).coordinator, true);
+  assert.equal(agyEngine.pool.policy(standard.id).coordinator, undefined);
   failOwnership = true;
-  assert.throws(() => router.agyEngine.pool.policy(owner.id), /ownership/);
+  assert.throws(() => agyEngine.pool.policy(owner.id), /ownership/);
+});
+
+test('the shipped preset mounts only the platform shell and read-only file tools', async () => {
+  const patch = parseEntryYaml(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'));
+  type Plugin = { name: string; disabled?: boolean; config?: Record<string, unknown> };
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    const [layer] = interpolate({ process: { platform } }, patch);
+    const preset = layer.insert.find((row: { id: string }) => row.id === 'preset-octopus-coordinator');
+    const plugins: Plugin[] = preset.config.plugins.filter((row: Plugin) => !row.disabled);
+    const names = plugins.map(row => row.name);
+    assert.deepEqual(names.filter(name => /dsh-tool-(bash|pwsh|jobs)$/.test(name)),
+      ['@deepseek-ai/dsh-tool-' + (platform === 'win32' ? 'pwsh' : 'bash')]);
+    const fs = plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')?.config;
+    assert.ok(fs);
+    assert.deepEqual([fs.write, fs.edit, fs.applyPatch], [false, false, false]);
+  }
+});
+
+test('DSH evaluates shell plan state at dispatch, separately from delegation and integration', async t => {
+  const { ctx, owner, state, signal, presets, executed } = await shellFixture(t);
+  const toolStep = ToolStep.capture(ctx.tools, owner);
+  for (const name of shells) assert.ok(toolStep.declarations.some(tool => tool.name === name));
+  const check = async (blocked: boolean) => {
+    executed.length = 0;
+    const batch = await ctx.tools.execute({ agent: owner, signal, toolStep, calls: shells.map(name => ({
+      type: 'tool-call', id: ToolCallId(name), name, arguments: JSON.stringify(shellArgs),
+    })) });
+    for (const { result } of batch.results) {
+      if (blocked) {
+        assert.ok(result.isError);
+        assert.match(result.error.message, /shell commands are unavailable in plan mode/);
+      } else assert.equal(result.value, 'git status');
+    }
+    assert.deepEqual(executed, blocked ? [] : shells);
+  };
+  await check(false);
+  for (const plan of [{ active: true }, { active: false, pending: true }, { active: true, pending: false }]) {
+    state.plan = plan;
+    await check(true);
+  }
+  state.plan = { active: false, pending: false };
+  await check(false);
+  state.plan = undefined;
+  assert.equal(coordinatorPlanning(ctx, owner), true);
+  await check(false);
+  Reflect.deleteProperty(presets, 'serviceFor');
+  assert.equal(coordinatorPlanning(ctx, owner), true);
+  await check(false);
+});
+
+test('shell guards reject child sessions, nested executions and remote hosts before dispatch', async t => {
+  const { ctx, owner, create, state, signal, executed } = await shellFixture(t);
+  const child = await create(owner);
+  const pipeline = new ToolExecutionPipeline(ctx, ctx.tools);
+  for (const name of shells) {
+    const input = { name, callId: ToolCallId(name), arguments: shellArgs, signal };
+    const nested = await pipeline.prepare({ ...input, agent: owner, parent: { token: Symbol() as ToolExecutionToken, host: undefined } });
+    assert.equal(nested.kind, 'post-result');
+    assert.ok(nested.result.isError);
+    assert.match(nested.result.error.message, /use a local agent/);
+    for (const agent of [child, owner]) {
+      state.remote = agent === owner;
+      const batch = await ctx.tools.execute({ agent, signal, toolStep: ToolStep.capture(ctx.tools, agent),
+        calls: [{ type: 'tool-call', id: input.callId, name, arguments: JSON.stringify(input.arguments) }] });
+      const result = batch.results[0]!.result;
+      assert.ok(result.isError);
+      assert.match(result.error.message, state.remote ? /use a local agent/ : /require a root session/);
+    }
+  }
+  assert.deepEqual(executed, []);
 });

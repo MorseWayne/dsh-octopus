@@ -113,9 +113,9 @@ async function settingsFixture(t: TestContext, inheritFromBase = false) {
 
 it('explains the two session modes and optional guidance in both locales', () => {
   assert.match(en.standardModeNote, /on request/);
-  assert.match(en.coordinatorModeNote, /review/);
+  assert.match(en.coordinatorModeNote, /review.*Host shell.*Git.*No code edits.*Plan mode disables shell/);
   assert.match(zh.standardModeNote, /只在你要求时派单/);
-  assert.match(zh.coordinatorModeNote, /验收/);
+  assert.match(zh.coordinatorModeNote, /验收.*宿主 Shell.*Git.*禁止借此改代码.*计划模式下禁用 Shell/);
   assert.match(zh.presetScope, /立即保存.*不影响已有会话/);
   assert.match(en.presetScope, /immediately.*Existing sessions stay unchanged/);
   assert.match(en.guidanceHint, /responsibilities remain unchanged/);

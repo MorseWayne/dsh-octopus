@@ -124,10 +124,12 @@ export function coordinatorPromptMessages(messages: readonly PromptMessage[], to
 }
 
 function coordinatorGuidance(names: ReadonlySet<string>): string {
+  const shells = ['bash', 'pwsh'].filter(name => names.has(name))
   return [
     '[Octopus coordinator · AGY main role]',
     'You are the user-facing coordinator. Answer from available evidence, scope tasks, delegate execution and verify results. Follow host rules and the user’s language.',
-    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. For a single project file use read_file with its absolute path. Never use commands, edits, other servers or native subagents.',
+    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. For a single project file use read_file with its absolute path. Never use AGY native commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
+    shells.length > 0 && `For light checks, Git operations, builds and releases in the main workspace only, use dsh-tools to discover host ${shells.join(' or ')} with dsh_discover_tools and invoke it with dsh_call_tool. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.`,
     names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
     'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
     'Wait for background notifications. Use local_agent_result with run_id and turn for evidence. For long output follow the returned pagination fields, passing nextOffset as offset where supported. Never infer missing text or repeat a mutation to fetch output.',

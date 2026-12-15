@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { shellArgs, shellFixture, shells } from './coordinator-shell.ts'
+import { detectContinuation } from '../src/adapter/engines/agy/provider/continuation.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import {
   buildActiveReplacementGuidance, buildLazyToolCatalogGuidance, resolveEffectiveMcpToolPolicy, resolveToolExposure,
@@ -12,14 +15,15 @@ import { AcpAdapter } from '../src/adapter/engines/agy/provider/adapter.ts'
 import { AcpRunStore } from '../src/adapter/engines/agy/provider/run-store.ts'
 
 const local = ['local_agent_delegate', 'local_agent_result', 'local_agent_cancel', 'local_agent_worktree', 'local_agent_status']
-const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'bash', 'run_command', 'write', 'subagent', 'unknown_plugin']
+const blocked = [MIRROR_TOOL_NAME, WRAPPER_TOOL_NAME, 'run_command', 'write', 'edit', 'apply_patch', 'glob', 'grep',
+  'subagent', 'subagent_fork', 'workflow', 'job_list', 'job_output', 'job_kill', 'unknown_plugin']
 const standard = resolveEffectiveMcpToolPolicy({
   replace: { subagents: 'native', shell_jobs: 'replace' },
   overrides: { local_agent_delegate: 'off', local_agent_worktree: 'lazy', unknown_plugin: 'eager', run_code: 'eager' },
 })
 const coordinator = sessionMcpPolicy(standard, true)
 const schema = (name: string) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
-const all = [...local, ...blocked, READ_HISTORY_TOOL_NAME].map(schema)
+const all = [...local, ...shells, ...blocked, READ_HISTORY_TOOL_NAME].map(schema)
 
 function call(bridge: ReverseMcpBridge, name: string, args = {}) {
   return bridge['dispatchRpc']('tools/call', { name, arguments: args }, AbortSignal.timeout(5000)) as Promise<BridgeToolResult>
@@ -33,12 +37,13 @@ function text(result: BridgeToolResult) {
 
 test('coordinator exposure overrides standard routing only for its own step', () => {
   for (const name of local) assert.equal(resolveToolExposure(name, coordinator).mode, 'eager')
+  for (const name of shells) assert.equal(resolveToolExposure(name, coordinator).mode, 'lazy')
   for (const name of blocked) assert.equal(resolveToolExposure(name, coordinator).mode, 'off')
   assert.deepEqual(buildActiveReplacementGuidance(coordinator), [])
   const catalog = buildLazyToolCatalogGuidance(all, undefined, coordinator)!
   assert.match(catalog, /call_mcp_tool.*dsh-tools.*dsh_discover_tools.*dsh_call_tool/)
-  assert.match(catalog, /agy_read_history/)
-  assert.doesNotMatch(catalog, /bash|run_code|mcp_dsh-tools_|unknown_plugin|agy_acp_tool/)
+  assert.match(catalog, /bash, pwsh, agy_read_history/)
+  assert.doesNotMatch(catalog, /job_|run_code|mcp_dsh-tools_|unknown_plugin|agy_acp_tool/)
   assert.equal(sessionMcpPolicy(standard, false), standard)
   assert.equal(sessionMcpPolicy(standard), standard)
   assert.equal(resolveToolExposure('local_agent_delegate', standard).mode, 'off')
@@ -55,8 +60,8 @@ test('list, discovery, calls and gateway enforce the live DSH step, including re
   })
   const listed = await bridge['dispatchRpc']('tools/list', {}, AbortSignal.timeout(5000)) as { tools: { name: string }[] }
   assert.deepEqual(listed.tools.map(t => t.name), [...local, 'dsh_discover_tools', 'dsh_call_tool'])
-  const discovery = text(await call(bridge, 'dsh_discover_tools', { names: ['bash', 'local_agent_delegate', READ_HISTORY_TOOL_NAME] }))
-  assert.deepEqual(JSON.parse(discovery).tools.map((t: { name: string }) => t.name), ['local_agent_delegate', READ_HISTORY_TOOL_NAME])
+  const discovery = text(await call(bridge, 'dsh_discover_tools', { names: [...shells, 'local_agent_delegate', READ_HISTORY_TOOL_NAME] }))
+  assert.deepEqual(JSON.parse(discovery).tools.map((t: { name: string }) => t.name), [...shells, 'local_agent_delegate', READ_HISTORY_TOOL_NAME])
   assert.match(discovery, /call_mcp_tool.*dsh-tools/)
   assert.doesNotMatch(discovery, /mcp_dsh-tools_/)
   for (const name of blocked) {
@@ -65,10 +70,60 @@ test('list, discovery, calls and gateway enforce the live DSH step, including re
   }
   await call(bridge, local[0]!)
   await call(bridge, 'dsh_call_tool', { name: READ_HISTORY_TOOL_NAME })
-  available = available.filter(t => t.name !== local[0])
+  for (const name of shells) {
+    assert.equal(text(await call(bridge, 'dsh_call_tool', { name, arguments: shellArgs })), name)
+  }
+  available = available.filter(t => t.name !== local[0] && !shells.includes(t.name))
+  const revoked = JSON.parse(text(await call(bridge, 'dsh_discover_tools', { names: shells })))
+  assert.deepEqual(revoked.notFound, shells)
+  for (const name of shells) {
+    assert.equal((await call(bridge, name)).isError, true)
+    assert.equal((await call(bridge, 'dsh_call_tool', { name })).isError, true)
+  }
   assert.equal((await call(bridge, local[0]!)).isError, true)
   assert.equal((await call(bridge, 'dsh_call_tool', { name: local[0] })).isError, true)
-  assert.deepEqual(called, [local[0], READ_HISTORY_TOOL_NAME])
+  assert.deepEqual(called, [local[0], READ_HISTORY_TOOL_NAME, ...shells])
+})
+
+test('AGY gateway calls become DSH tool steps and return plan mode denials to the caller', async t => {
+  const { ctx, owner, signal, executed, state } = await shellFixture(t)
+  const toolStep = ToolStep.capture(ctx.tools, owner)
+  const { adapter } = fixture()
+  const mode = { canMirrorNativeTools: true, canDelegateMcpTools: true, isCodeMode: false,
+    listMcpTools: () => toolStep.declarations }
+  const rec = new AcpRunStore().create(owner.id)
+  t.after(() => rec.releaseRecording())
+  const bridge = new ReverseMcpBridge({
+    toolPolicy: coordinator,
+    listTools: () => toolStep.declarations.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
+    callTool: (name, args, abort) => rec.enqueueMcpCall(name, args, abort),
+  })
+  const discovery = JSON.parse(text(await call(bridge, 'dsh_discover_tools', { names: shells })))
+  assert.deepEqual(discovery.tools.map((tool: { name: string }) => tool.name), shells)
+  for (const tool of discovery.tools) assert.equal(tool.inputSchema.properties.command.type, 'string')
+  for (const plan of [{ active: false }, { active: false, pending: true }, { active: true }, { active: true, pending: false }]) {
+    state.plan = plan
+    for (const name of shells) {
+      const pending = call(bridge, 'dsh_call_tool', { name, arguments: shellArgs })
+      const calls = []
+      for await (const chunk of adapter['driveRecording'](rec, rec.cursor, mode, signal)) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') calls.push(chunk.block)
+      }
+      assert.deepEqual(calls.map(c => c.name), [name])
+      const batch = await ctx.tools.execute({ agent: owner, signal, toolStep, calls })
+      const result = batch.results[0]!.result
+      const receipt = detectContinuation([{ role: 'tool', toolCallId: calls[0]!.id,
+        content: result.content, isError: result.isError }], rec)
+      assert.ok(receipt)
+      adapter['deliverToolResults'](rec, receipt)
+      const response = await pending
+      if (plan.active || plan.pending) {
+        assert.ok(response.isError)
+        assert.match(text(response), /shell commands are unavailable in plan mode/)
+      } else assert.equal(text(response), 'git status')
+    }
+  }
+  assert.deepEqual(executed, shells)
 })
 
 test('result and worktree pages retain UTF-8 and continuation fields without native spill-file guidance', async () => {
@@ -126,7 +181,7 @@ function fixture({ root = true, enabled = true, connected = true, live = true, r
       assert.fail('Unexpected output before launch: ' + chunk.type)
     }
   }
-  return { trace, run, stop }
+  return { trace, run, stop, adapter }
 }
 
 test('coordinator always uses default and the injected proxy, worker retains native auto and standard guidance', async () => {
@@ -134,9 +189,17 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   await assert.rejects(root.run(), root.stop)
   assert.equal(root.trace.mode, 'default')
   assert.equal(root.trace.mirror, true)
-  assert.deepEqual(root.trace.tools, [...local, READ_HISTORY_TOOL_NAME])
+  assert.deepEqual(root.trace.tools, [...local, ...shells, READ_HISTORY_TOOL_NAME])
   assert.match(root.trace.prompt, /Octopus coordinator.*call_mcp_tool.*dsh-tools.*local_agent_delegate.*nextOffset.*local_agent_worktree/)
   assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool/)
+  assert.match(root.trace.prompt, /AGY native commands, direct edits, other MCP servers or native subagents/)
+  assert.match(root.trace.prompt, /host bash or pwsh.*dsh_discover_tools.*dsh_call_tool.*Never modify code.*disabled in plan mode/)
+  for (const names of [[], ['bash'], ['pwsh']]) {
+    const step = fixture()
+    await assert.rejects(step.run([...local, ...names].map(schema)), step.stop)
+    assert.equal(step.trace.prompt.includes('dsh_discover_tools'), names.length > 0)
+    for (const name of shells) assert.equal(step.trace.prompt.includes(name), names.includes(name))
+  }
   const worker = fixture({ root: false })
   await assert.rejects(worker.run(all, [{ role: 'system', content: [{ type: 'text', text: 'Host' }] }]), worker.stop)
   assert.equal(worker.trace.mode, 'auto')
@@ -149,7 +212,7 @@ test('coordinator always uses default and the injected proxy, worker retains nat
 
 test('PTC preserves declared bindings and internal Mirror without forwarding programming instructions', async () => {
   const { run, trace, stop } = fixture()
-  const sdk = ['Use run_code', 'interface ToolArgsMap {', '  bash: { command: string };',
+  const sdk = ['Use run_code', 'interface ToolArgsMap {', '  bash: { command: string };', '  pwsh: { command: string };',
     '  local_agent_delegate: {', '    category: string;', '  };', '  "local_agent_result": { turn: number };',
     '  agy_acp_tool: {};', '}', 'interface ToolOutputMap {', '  unknown_plugin: {};', '}'].join('\n')
   const head = {
@@ -160,10 +223,10 @@ test('PTC preserves declared bindings and internal Mirror without forwarding pro
     ] },
   }
   await assert.rejects(run([schema(WRAPPER_TOOL_NAME)], [head]), stop)
-  assert.deepEqual(trace.tools, local.slice(0, 2))
+  assert.deepEqual(trace.tools, [...shells, ...local.slice(0, 2)])
   assert.ok(trace.ptc && trace.mirror)
-  assert.match(trace.prompt, /Host rule.*category: string.*turn: number/)
-  assert.doesNotMatch(trace.prompt, /run_code|bash|unknown_plugin|agy_acp_tool|local_agent_worktree/)
+  assert.match(trace.prompt, /Host rule.*bash: .*command: string.*pwsh: .*command: string.*category: string.*turn: number/)
+  assert.doesNotMatch(trace.prompt, /run_code|unknown_plugin|agy_acp_tool|local_agent_worktree/)
   assert.equal(head.content[2]!.text, sdk)
   await assert.rejects(run([schema(WRAPPER_TOOL_NAME)], [{ ...head, source: undefined }]), /local_agent_delegate/)
 })

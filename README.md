@@ -54,7 +54,9 @@ Open **Dispatch Center → Workbench** to see which agent and model took the tas
 | How you want to work | Mode | Who does the work |
 | --- | --- | --- |
 | Work directly with your assistant and bring in help when needed | **Standard** | The assistant keeps its development tools and delegates only when you ask. |
-| Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator plans, spot-checks, and reviews. Local agents investigate, run commands, and edit files. The coordinator cannot run a shell or edit files directly. |
+| Give the assistant a goal and let it split, assign, and review the work | **Octopus Coordinator** | The coordinator plans, spot-checks, and reviews. It delegates implementation and broad research to local agents. Direct file editing, bulk search, native subagents, workflows and `job_*` controls are unavailable. |
+
+**Coordinator shell access.** DSH provides `bash` by default on non-Windows hosts and `pwsh` on Windows. The coordinator may use it only for light checks, Git operations (status, commit, push, tag), builds and releases in the main workspace. It must never use shell commands to change code or bypass delegation. This usage rule is part of the coordinator instructions. DSH applies its usual sandbox and approval settings to commands.
 
 Open **Dispatch Center → Work style → Default mode for new sessions**:
 
@@ -81,7 +83,7 @@ Send this to the coordinator:
 <details>
 <summary>Write policies, uncommitted changes, and merge scope</summary>
 
-- **Read-only** is the default policy. `scout` and `code-review` default to read-only. In plan mode, the coordinator can delegate read-only research but cannot start edits or merge.
+- **Read-only** is the default policy. `scout` and `code-review` default to read-only. In plan mode, the coordinator can delegate only read-only research and cannot start edits or merge. Shell commands are blocked throughout plan mode, including pending entry and exit.
 - **Isolated branch (Worktree)** starts from `HEAD` by default. If the fix depends on local edits, enable **Copy uncommitted changes into new worktrees** before dispatch, or commit the baseline first. You can configure shared ignored directories and setup commands. OpenCode uses read-only dependency snapshots.
 - **Direct workspace write** is for eligible Standard sessions. Coordinator edits use isolated worktrees even when the global policy permits direct writes.
 - Smart merge uses the local branch named by the cached symbolic `origin/HEAD` when available. Otherwise it uses `main` or `master` if exactly one exists. If both or neither exist, choose a local branch in Workbench. Automatic merge waits for your choice. Octopus worktree branches are excluded. No fetch, branch creation, checkout switch or push is required.
@@ -112,6 +114,7 @@ See the [OpenCode guide and troubleshooting table (中文)](docs/opencode.zh.md)
 ### AGY: main chat versus delegated tasks
 
 - **As coordinator:** Enable embedded AGY and go to **Manage accounts → Bridge configuration → Reverse MCP bridge for AGY main chat**. You also need Linux `bwrap` and an isolated managed account with file-backed credentials. Octopus does not fall back to unrestricted AGY if isolation fails. Run `/octo doctor` for diagnostics.
+- **Host shell through AGY.** AGY uses `call_mcp_tool` on `dsh-tools` with `dsh_discover_tools` to inspect the shell declared for the current step and `dsh_call_tool` to invoke it. DSH enforces the same plan mode guard. AGY native commands, direct edits, native subagents and other MCP servers stay disabled.
 - **As a worker:** Configure DSH tools for Codex and AGY under **Agents & accounts → Shared tools**. Grants are scoped to the turn. Saving a narrower policy blocks revoked calls and withholds outstanding results.
 - **Wrong account or catalog?** Sign in again on the intended account card and verify the Google email on the authorization page. To refresh models, expand **Bridge configuration** and use the refresh button in the model and reasoning section. Refreshing does not switch identities.
 

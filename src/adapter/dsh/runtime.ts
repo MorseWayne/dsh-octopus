@@ -1,5 +1,5 @@
 import { installOctopusCommand } from './octopus-command.ts';
-import { coordinatorEntry, sessionMode } from './coordinator-preset.ts';
+import { coordinatorEntry, isLiveRoot, sessionMode } from './coordinator-preset.ts';
 import { PROVIDER_ID as AGY_PROVIDER_ID } from '../../core/agy-types.ts';
 import { migrateLegacyAgyStorage, migrateLegacyOctopusState } from './storage-migration.ts';
 import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
@@ -41,6 +41,9 @@ export { Config } from './config.ts';
 
 export const name = 'octopus';
 export const inject = ['agents', 'tools', 'llm'];
+
+const coordinatorGuidance = 'Delegate implementation and broad research to local agents. Only spot-check individual project files. Never edit files directly, run bulk searches or start native subagents. ' +
+  'Use host bash or pwsh only in the main workspace for light checks, Git operations, builds and releases. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.';
 
 export class OctopusRouter {
   readonly agyEngine: AgyAcpEngine;
@@ -146,11 +149,7 @@ export class OctopusRouter {
   }
 
   private isLiveRoot(agent: Agent): boolean {
-    if (this.stopped || this.ctx.agents.get(agent.id) !== agent || agent.session.header.origin === 'subagent') return false;
-    // When available, use the host's live ownership check for resumed children.
-    const owner = this.ctx.get('subagents') as { rootOf(agent: Agent): Agent } | undefined;
-    if (!owner) return agent.session.id === agent.id && !agent.session.header.delegationDepth;
-    try { return owner.rootOf(agent) === agent; } catch { return false; }
+    return !this.stopped && isLiveRoot(this.ctx, agent);
   }
   async start(): Promise<void> {
     this.localAgents.install();
@@ -184,15 +183,15 @@ export class OctopusRouter {
           const local = effectiveLocalAgentsConfig(config.localAgents);
           const enabled = this.localAgents.discovery.detectActiveAgents(local);
           if (!enabled.length || !registry.entries.length) return coordinator
-            ? 'Octopus Coordinator: no local agents or task categories enabled. Explain how to enable them. Never use a terminal or edit files.' : '';
+            ? 'Octopus Coordinator: no local agents or task categories enabled. Explain how to enable them. ' + coordinatorGuidance : '';
           const active = registry.entries.filter(entry => !scenarioRule(config.scenarioRoutes, entry.id)?.needsLocalTarget);
           const custom = active.filter(entry => entry.origin === 'custom');
           const categories = 'Automatic routing categories: ' + (active.map(row => row.id).join(', ') || 'none') + '.';
           if (!coordinator) return 'Delegate only when requested by the user. Use local_agent_delegate.' +
             (config.behavior.guidance ? ' ' + localAgentWritePolicySummary(local.writePolicy) + ' ' + categories : '');
           return [
-            'Octopus Coordinator: plan, delegate and verify. No shell, edits, bulk searches or native subagents. Only spot-check individual project files.',
-            'Use local_agent_delegate for research, code, review and checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
+            'Octopus Coordinator: plan, delegate and verify. ' + coordinatorGuidance,
+            'Use local_agent_delegate for research, code, review and extensive checks. Parallelize independent tasks. Use worktree:false for read-only tasks, worktree:true for implementation. In plan mode only delegate read-only research.',
             'Use local_agent_worktree request_review, inspect and paged diff/file_diff. Review the pinned snapshot, repair gaps or retain uncertain work. Only integrate authorized changes. Wait for completion; after interruption query status, never resubmit blindly.',
             ...(!local.worktreeAutoAgentMerge ? ['Automatic merge is off: review only until the user starts Smart Merge in the workbench.'] : []),
             categories,

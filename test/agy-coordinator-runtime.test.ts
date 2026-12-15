@@ -83,17 +83,36 @@ test('coordinator checks every file and bridge argument, denies other requests b
     assert.equal(await decide(call), 'yes')
     assert.equal(await decide(call, false), 'no')
   }
+  for (const name of ['bash', 'pwsh']) {
+    const command = 'git status'
+    for (const [ToolName, Arguments] of [
+      [name, { command }],
+      ['dsh_discover_tools', { names: [name] }],
+      ['dsh_call_tool', { name, arguments: { command } }],
+    ] as const) {
+      const rawInput = { ServerName: 'dsh-tools', ToolName, Arguments }
+      const frame = { ...proxy, rawInput }
+      assert.equal(await decide(frame), 'yes')
+      assert.equal(await decide(frame, false), 'no')
+      assert.equal(await decide({ ...frame, rawInput: { ...rawInput, ServerName: 'other' } }), 'no')
+      assert.equal(await decide({ ...frame, rawInput: { ...rawInput, command } }), 'no')
+      assert.equal(await decide({ ...frame, args: { command } }), 'no')
+      const directCommand = { ...frame, command }
+      assert.equal(await decide(directCommand), 'no')
+    }
+    assert.equal(await decide({ name: 'mcp_dsh-tools_' + name, kind: 'other', rawInput: { command } }), 'no')
+  }
   for (const preset of ['auto', 'danger-full-access', 'workspace-write']) {
     state.preset = preset
     for (const call of [
-      { ...read, locations: [{ path: outside }] }, { ...read, args: { Path: outside } },
+      { ...read, locations: [{ path: outside }] }, { ...read, args: { Path: outside } }, { ...read, command: 'git status' },
       { ...read, rawInput: { Path: file, Query: '*' } }, { ...read, rawInput: { Path: file, TargetFile: file } },
       { ...read, name: 'search_web' }, { ...read, kind: 'execute' }, { name: 'run_command', kind: 'execute' },
       { name: 'write_file', kind: 'edit' }, { name: 'manage_task', kind: 'other' }, { name: 'update_steps', kind: 'other' },
       { name: 'grep_search', kind: 'search' }, { name: 'unknown', title: direct.name }, { title: direct.name },
       { ...wrapped, args: { ServerName: 'other', ToolName: 'dispatch' } }, { ...direct, rawInput: { ServerName: 'evil' } },
       { ...wrapped, rawInput: { ServerName: 'dsh-tools' } }, { ...wrapped, kind: 'edit' },
-      { ...proxy, rawInput: { ...proxy.rawInput, ToolName: 'bash' } },
+      { ...proxy, rawInput: { ...proxy.rawInput, ToolName: 'run_command' } },
       { ...proxy, rawInput: { ...proxy.rawInput, CommandLine: 'not allowed' } },
     ]) assert.equal(await decide(call), 'no', call.name)
   }
