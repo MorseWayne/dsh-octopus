@@ -36,10 +36,36 @@ async function fingerprint(file: FileHandle, command: string, digest: string) {
     String(st.dev), String(st.ino), String(st.ctimeNs), digest])).digest('hex');
 }
 
+// Short-lived cache for immutable, still-linked binaries (bindOpenCodeCli / service-peer).
+// Private unlinked execution snapshots (`snapshotOpenCodeCli`, nlink === 0n) always bypass
+// this cache and stream-verify exact bytes before launch.
+const VERIFIED_DIGEST_TTL_MS = 60_000;
+const MAX_VERIFIED_DIGEST_ENTRIES = 16;
+const verifiedDigests = new Map<string, number>();
+
 export async function verifyDigest(file: FileHandle, expected: string, signal?: AbortSignal) {
+  let cacheKey: string | undefined;
+  if (typeof file.stat === 'function') {
+    try {
+      const st = await file.stat({ bigint: true });
+      if (st.isFile() && st.nlink >= 1n && !(st.mode & 0o022n) && st.size > 0n) {
+        cacheKey = `${st.dev}:${st.ino}:${st.ctimeNs}:${st.size}:${expected}`;
+        const expiresAt = verifiedDigests.get(cacheKey);
+        if (expiresAt !== undefined && expiresAt > Date.now()) return;
+        if (expiresAt !== undefined) verifiedDigests.delete(cacheKey);
+      }
+    } catch { /* fall through to full digest check */ }
+  }
   const hash = createHash('sha256');
   for await (const chunk of file.createReadStream({ autoClose: false, start: 0, ...(signal && { signal }) })) hash.update(chunk);
   if (hash.digest('hex') !== expected) throw new Error('Unverified OpenCode build');
+  if (cacheKey) {
+    if (verifiedDigests.size >= MAX_VERIFIED_DIGEST_ENTRIES) {
+      const oldest = verifiedDigests.keys().next().value;
+      if (oldest !== undefined) verifiedDigests.delete(oldest);
+    }
+    verifiedDigests.set(cacheKey, Date.now() + VERIFIED_DIGEST_TTL_MS);
+  }
 }
 
 /** Cheap inventory check only. An execution still verifies the exact bytes. */

@@ -151,20 +151,45 @@ export function buildSystemPromptBlock(append: string, updated: boolean): Prompt
   return { type: 'text', text: `<${tag}>\n${append}\n</${tag}>\n` }
 }
 
+/** Compute bounded SHA-256 paragraph fingerprints so persisted sessions can still send delta updates after restart. */
+export function computeSystemPromptBlockHashes(append: string): string[] {
+  const blocks = append.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
+  const hashes: string[] = []
+  const seen = new Set<string>()
+  for (const block of blocks) {
+    const h = createHash('sha256').update(block, 'utf8').digest('hex').slice(0, 16)
+    if (!seen.has(h)) {
+      seen.add(h)
+      hashes.push(h)
+      if (hashes.length >= 64) break
+    }
+  }
+  return hashes
+}
+
 /**
  * Send only the changed paragraph blocks when a mid-session host system prompt update is small,
- * avoiding re-sending ~20 KiB of unchanged instructions on every minor section change.
+ * avoiding re-sending ~20 KiB of unchanged instructions on every minor section change (including
+ * across process restarts when only paragraph fingerprints were persisted).
  */
 export function buildSystemPromptUpdateBlock(
   previousAppend: string | null | undefined,
   nextAppend: string,
+  previousBlockHashes?: readonly string[] | null,
 ): PromptContentBlock {
-  if (!previousAppend) {
+  const nextBlocks = nextAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
+  let changed: string[]
+  if (previousAppend) {
+    const prevBlocks = new Set(previousAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean))
+    changed = nextBlocks.filter(block => !prevBlocks.has(block))
+  } else if (previousBlockHashes && previousBlockHashes.length > 0) {
+    const prevHashes = new Set(previousBlockHashes)
+    changed = nextBlocks.filter(
+      block => !prevHashes.has(createHash('sha256').update(block, 'utf8').digest('hex').slice(0, 16)),
+    )
+  } else {
     return buildSystemPromptBlock(nextAppend, true)
   }
-  const prevBlocks = new Set(previousAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean))
-  const nextBlocks = nextAppend.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
-  const changed = nextBlocks.filter(block => !prevBlocks.has(block))
   if (changed.length === 0) {
     return buildSystemPromptBlock(nextAppend, true)
   }

@@ -28,6 +28,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -2341,6 +2342,42 @@ export function computeDirectorySizeBytes(dirPath: string): number {
   return total;
 }
 
+/** Async counterpart of `computeDirectorySizeBytes` so storage scans do not block the Node event loop. */
+export async function computeDirectorySizeBytesAsync(dirPath: string): Promise<number> {
+  let total = 0;
+  let entriesSeen = 0;
+  const walk = async (current: string, depth: number): Promise<void> => {
+    if (depth > MAX_DIR_SCAN_DEPTH || entriesSeen >= MAX_DIR_SCAN_ENTRIES) return;
+    let entries: import('node:fs').Dirent<string>[];
+    try {
+      entries = await readdir(current, { withFileTypes: true, encoding: 'utf8' });
+    } catch {
+      return;
+    }
+    const subdirs: string[] = [];
+    const files: string[] = [];
+    for (const entry of entries) {
+      entriesSeen++;
+      if (entriesSeen > MAX_DIR_SCAN_ENTRIES) break;
+      if (entry.isSymbolicLink()) continue;
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) subdirs.push(full);
+      else if (entry.isFile()) files.push(full);
+    }
+    const STAT_BATCH = 32;
+    for (let i = 0; i < files.length; i += STAT_BATCH) {
+      const stats = await Promise.all(files.slice(i, i + STAT_BATCH).map(f => lstat(f).catch(() => undefined)));
+      for (const st of stats) if (st) total += st.size;
+    }
+    for (const subdir of subdirs) {
+      if (entriesSeen >= MAX_DIR_SCAN_ENTRIES) break;
+      await walk(subdir, depth + 1);
+    }
+  };
+  await walk(dirPath, 0);
+  return total;
+}
+
 interface OrphanInspectionResult {
   repoRoot?: string;
   baseBranch?: string;
@@ -2588,7 +2625,7 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
   if (baseDir && existsSync(baseDir)) {
     let entries: import('node:fs').Dirent<string>[] = [];
     try {
-      entries = readdirSync(baseDir, { withFileTypes: true, encoding: 'utf8' });
+      entries = await readdir(baseDir, { withFileTypes: true, encoding: 'utf8' });
     } catch { /* unreadable baseDir */ }
     const repos: OrphanRepositories = new Map();
     const dirs = entries.filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith('.opencode-publish-'));
@@ -2599,11 +2636,11 @@ export async function scanWorktreeStorage(options: WorktreeStorageScanOptions): 
       seenPaths.add(resolvedPath);
       usedIds.add(dirName);
 
-      const sizeBytes = computeDirectorySizeBytes(dirPath);
-      let dirMtime = scannedAt;
-      try {
-        dirMtime = Math.round(lstatSync(dirPath).mtimeMs);
-      } catch { /* ignore */ }
+      const [sizeBytes, dirStat] = await Promise.all([
+        computeDirectorySizeBytesAsync(dirPath),
+        lstat(dirPath).catch(() => undefined),
+      ]);
+      const dirMtime = dirStat ? Math.round(dirStat.mtimeMs) : scannedAt;
 
       const run = byPath.get(resolvedPath);
       if (run?.worktree) {

@@ -625,6 +625,18 @@ function startEngine(ctx: Context, entryConfig: Record<string, unknown>, storage
             if (redirected) {
               return llm.stream!(redirected)
             }
+            const isAgyTarget =
+              options.provider === PROVIDER_ID ||
+              (typeof options.model === 'string' && options.model.startsWith(`${PROVIDER_ID}/`))
+            if (
+              !isAgyTarget &&
+              Array.isArray(options.tools) &&
+              options.tools.some((t) => t.name === MIRROR_TOOL_NAME || t.name === READ_HISTORY_TOOL_NAME)
+            ) {
+              options.tools = options.tools.filter(
+                (t) => t.name !== MIRROR_TOOL_NAME && t.name !== READ_HISTORY_TOOL_NAME,
+              )
+            }
             return next()
           }) as never,
           { global: true },

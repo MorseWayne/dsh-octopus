@@ -1184,6 +1184,66 @@ export function statusInitial(status: string): string {
   }
 }
 
+const DiffNoteEditor = React.memo(function DiffNoteEditor({
+  meta,
+  initialValue,
+  placeholder,
+  hint,
+  cancelLabel,
+  saveLabel,
+  onCancel,
+  onSave,
+}: {
+  meta: string;
+  initialValue: string;
+  placeholder: string;
+  hint: string;
+  cancelLabel: string;
+  saveLabel: string;
+  onCancel: () => void;
+  onSave: (trimmedText: string) => void;
+}) {
+  const [draft, setDraft] = React.useState(initialValue);
+  React.useEffect(() => { setDraft(initialValue); }, [initialValue]);
+  const submit = () => {
+    const trimmed = draft.trim();
+    if (trimmed) onSave(trimmed);
+  };
+  return (
+    <div className="oct-dv-note-editor">
+      <span className="oct-dv-note-meta">{meta}</span>
+      <textarea
+        autoFocus
+        rows={2}
+        value={draft}
+        placeholder={placeholder}
+        onChange={(e) => setDraft(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            submit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+      />
+      <div className="oct-dv-note-editor-foot">
+        <span className="oct-dv-note-hint">{hint}</span>
+        <div className="oct-dv-note-actions">
+          <button type="button" className="oct-dv-btn" onClick={onCancel}>
+            {cancelLabel}
+          </button>
+          <button type="button" className="oct-dv-btn oct-dv-btn-primary" disabled={!draft.trim()} onClick={submit}>
+            {saveLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.ReactElement {
   const {
     runId,
@@ -1288,9 +1348,10 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
   const [activeHunkGlobal, setActiveHunkGlobal] = React.useState(-1);
   const [editingLine, setEditingLine] = React.useState<ParsedDiffLine | null>(null);
   const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = React.useState('');
+  const [editingInitialNote, setEditingInitialNote] = React.useState('');
 
   const mainRef = React.useRef<HTMLDivElement>(null);
+  const treePaneRef = React.useRef<HTMLElement>(null);
   const fileRefs = React.useRef(new Map<string, HTMLElement>());
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1509,14 +1570,21 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     document.body.style.cursor = 'col-resize';
     const onMove = (moveEvent: PointerEvent) => {
       latest = clampDiffTreeWidth(startWidth + (moveEvent.clientX - startX));
-      setTreeWidth(latest);
+      if (treePaneRef.current) {
+        treePaneRef.current.style.width = `${latest}px`;
+      } else {
+        setTreeWidth(latest);
+      }
     };
     const cleanup = (persist: boolean) => {
       dragCleanupRef.current = null;
       setDraggingTree(false);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
-      if (persist) writeStoredNumber(STORAGE_DIFF_TREE_WIDTH, latest);
+      if (persist) {
+        setTreeWidth(latest);
+        writeStoredNumber(STORAGE_DIFF_TREE_WIDTH, latest);
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -1541,17 +1609,16 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
     if (reviewOnly || !line.annotatable) return;
     setEditingLine(line);
     setEditingNoteId(existing?.id ?? null);
-    setNoteDraft(existing?.note ?? '');
+    setEditingInitialNote(existing?.note ?? '');
   };
 
   const cancelNoteEditor = () => {
     setEditingLine(null);
     setEditingNoteId(null);
-    setNoteDraft('');
+    setEditingInitialNote('');
   };
 
-  const commitNote = () => {
-    const trimmed = noteDraft.trim();
+  const commitNote = (trimmed: string) => {
     if (!editingLine || !trimmed) return;
     onSaveAnnotation(editingLine, trimmed, editingNoteId);
     cancelNoteEditor();
@@ -1595,39 +1662,17 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
           </div>
         ))}
         {editorTarget && (
-          <div className="oct-dv-note-editor">
-            <span className="oct-dv-note-meta">
-              {editorTarget.raw.file} · {copy.lineRef(editorTarget.side, editorTarget.anchorLine)}
-            </span>
-            <textarea
-              autoFocus
-              rows={2}
-              value={noteDraft}
-              placeholder={t('localAgentsDiffNotePlaceholder')}
-              onChange={(e) => setNoteDraft(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  commitNote();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  cancelNoteEditor();
-                }
-              }}
-            />
-            <div className="oct-dv-note-editor-foot">
-              <span className="oct-dv-note-hint">{copy.noteHint}</span>
-              <div className="oct-dv-note-actions">
-                <button type="button" className="oct-dv-btn" onClick={cancelNoteEditor}>
-                  {t('localAgentsWorktreeCancel')}
-                </button>
-                <button type="button" className="oct-dv-btn oct-dv-btn-primary" disabled={!noteDraft.trim()} onClick={commitNote}>
-                  {t('localAgentsDiffSaveNote')}
-                </button>
-              </div>
-            </div>
-          </div>
+          <DiffNoteEditor
+            key={`${editorTarget.raw.id}:${editingNoteId ?? 'new'}`}
+            meta={`${editorTarget.raw.file} · ${copy.lineRef(editorTarget.side, editorTarget.anchorLine)}`}
+            initialValue={editingInitialNote}
+            placeholder={t('localAgentsDiffNotePlaceholder')}
+            hint={copy.noteHint}
+            cancelLabel={t('localAgentsWorktreeCancel')}
+            saveLabel={t('localAgentsDiffSaveNote')}
+            onCancel={cancelNoteEditor}
+            onSave={commitNote}
+          />
         )}
       </div>
     );
@@ -1953,7 +1998,7 @@ export function WorktreeDiffReviewer(props: WorktreeDiffReviewerProps): React.Re
 
       <div className="oct-dv-body">
         {treeOpen && (
-          <aside className="oct-dv-tree-pane" style={{ width: treeWidth }}>
+          <aside ref={treePaneRef} className="oct-dv-tree-pane" style={{ width: treeWidth }}>
             <div className="oct-dv-tree-head">
               <label className="oct-dv-tree-search">
                 <DvIcon name="search" />

@@ -1297,7 +1297,7 @@ class RunDetailChannel {
     this.controller = ctrl;
 
     let sawNotFound = false;
-    const outcome = await consumeLocalAgentSse({ runId: this.runId }, ctrl.signal, {
+    const outcome = await consumeLocalAgentSse({ runId: this.runId, delta: '1' }, ctrl.signal, {
       onNotFound: () => {
         sawNotFound = true;
         if (!this.active || gen !== this.generation) return;
@@ -1318,6 +1318,45 @@ class RunDetailChannel {
             this.sseSeq++;
             this.emit({ run: nextRun, loading: false, notFound: false });
           }
+        } else if (event === 'patch' && data && typeof data === 'object') {
+          const patch = data as {
+            base?: Omit<LocalAgentRunSnapshot, 'transcript' | 'events'>;
+            transcriptUpserts?: LocalAgentRunSnapshot['transcript'];
+            transcriptReplace?: LocalAgentRunSnapshot['transcript'];
+            eventsAppend?: LocalAgentRunSnapshot['events'];
+            eventsReplace?: LocalAgentRunSnapshot['events'];
+          };
+          const prev = this.state.run;
+          if (!patch.base || !prev) return;
+          let transcript = prev.transcript ?? [];
+          if (Array.isArray(patch.transcriptReplace)) {
+            transcript = patch.transcriptReplace;
+          } else if (Array.isArray(patch.transcriptUpserts) && patch.transcriptUpserts.length > 0) {
+            const byId = new Map(transcript.map((item, idx) => [item.id, idx]));
+            const next = transcript.slice();
+            for (const item of patch.transcriptUpserts) {
+              const idx = byId.get(item.id);
+              if (idx !== undefined) next[idx] = item;
+              else {
+                byId.set(item.id, next.length);
+                next.push(item);
+              }
+            }
+            transcript = next;
+          }
+          let events = prev.events ?? [];
+          if (Array.isArray(patch.eventsReplace)) {
+            events = patch.eventsReplace;
+          } else if (Array.isArray(patch.eventsAppend) && patch.eventsAppend.length > 0) {
+            events = events.concat(patch.eventsAppend);
+          }
+          this.consecutiveFailures = 0;
+          this.sseSeq++;
+          this.emit({
+            run: { ...patch.base, transcript, events },
+            loading: false,
+            notFound: false,
+          });
         }
       },
     });

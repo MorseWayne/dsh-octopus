@@ -20,6 +20,7 @@ export interface PersistedSessionBinding {
   cwd: string
   policyFingerprint: string
   appliedSystemHash?: string | null | undefined
+  appliedSystemBlockHashes?: string[] | null | undefined
   appliedCompactionId?: string | null | undefined
   title?: string | undefined
   updatedAt: number
@@ -78,6 +79,14 @@ function sanitizeBinding(raw: unknown, keyFallback: string): PersistedSessionBin
     out.appliedSystemHash = rec.appliedSystemHash
   } else if (rec.appliedSystemHash === null) {
     out.appliedSystemHash = null
+  }
+  if (Array.isArray(rec.appliedSystemBlockHashes)) {
+    const validHashes = rec.appliedSystemBlockHashes
+      .filter((h): h is string => typeof h === 'string' && /^[0-9a-f]{8,64}$/.test(h))
+      .slice(0, 64)
+    if (validHashes.length > 0) out.appliedSystemBlockHashes = validHashes
+  } else if (rec.appliedSystemBlockHashes === null) {
+    out.appliedSystemBlockHashes = null
   }
   if (typeof rec.appliedCompactionId === 'string' && isSafeString(rec.appliedCompactionId, 256)) {
     out.appliedCompactionId = rec.appliedCompactionId
@@ -206,7 +215,13 @@ export class SessionIndex {
 
   updateMeta(
     dshSessionKey: string,
-    patch: { appliedSystemHash?: string | null | undefined; appliedCompactionId?: string | null | undefined; title?: string | undefined; touch?: boolean },
+    patch: {
+      appliedSystemHash?: string | null | undefined
+      appliedSystemBlockHashes?: string[] | null | undefined
+      appliedCompactionId?: string | null | undefined
+      title?: string | undefined
+      touch?: boolean
+    },
   ): void {
     this.ensureLoaded()
     const current = this.entries.get(dshSessionKey)
@@ -214,6 +229,9 @@ export class SessionIndex {
     const next: PersistedSessionBinding = {
       ...current,
       ...(patch.appliedSystemHash !== undefined ? { appliedSystemHash: patch.appliedSystemHash } : {}),
+      ...(patch.appliedSystemBlockHashes !== undefined
+        ? { appliedSystemBlockHashes: patch.appliedSystemBlockHashes }
+        : {}),
       ...(patch.appliedCompactionId !== undefined ? { appliedCompactionId: patch.appliedCompactionId } : {}),
       ...(patch.title !== undefined
         ? { title: sanitizeDiagnosticText(patch.title, 120) || undefined }

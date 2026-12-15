@@ -77,6 +77,7 @@ import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { buildDelegatedBwrapMaskArgs, maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, trustedBwrap, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
+import { computeSystemPromptBlockHashes } from '../provider/prompt-builder.ts'
 import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
@@ -143,6 +144,7 @@ export interface ManagedAcpSession {
   supportsSystemPromptAppend?: boolean
   appliedSystemHash?: string | null | undefined
   appliedSystemText?: string | null | undefined
+  appliedSystemBlockHashes?: string[] | null | undefined
   appliedCompactionId?: string | null | undefined
   contextUsed: number | null
   contextSize: number
@@ -963,8 +965,20 @@ export class AcpSessionPool extends EventEmitter {
   recordAppliedSystemHash(session: ManagedAcpSession, hash: string, text?: string | null): void {
     if (!this.owns(session)) return
     session.appliedSystemHash = hash
-    if (text !== undefined) session.appliedSystemText = text
-    this.deps.sessionIndex?.updateMeta(session.dshSessionKey, { appliedSystemHash: hash })
+    let blockHashes: string[] | undefined
+    if (text !== undefined) {
+      session.appliedSystemText = text
+      if (text) {
+        blockHashes = computeSystemPromptBlockHashes(text)
+        session.appliedSystemBlockHashes = blockHashes
+      } else {
+        session.appliedSystemBlockHashes = null
+      }
+    }
+    this.deps.sessionIndex?.updateMeta(session.dshSessionKey, {
+      appliedSystemHash: hash,
+      ...(blockHashes !== undefined ? { appliedSystemBlockHashes: blockHashes } : {}),
+    })
   }
 
   private applySessionMetadataUpdate(key: string, session: ManagedAcpSession, update: SessionUpdatePayload): boolean {
@@ -1498,6 +1512,7 @@ export class AcpSessionPool extends EventEmitter {
       })
       const configOptions = selected?.configOptions ?? sessionResult.configOptions ?? []
       const appliedSystemHash = resumedFromDisk ? (persisted?.appliedSystemHash ?? null) : null
+      const appliedSystemBlockHashes = resumedFromDisk ? (persisted?.appliedSystemBlockHashes ?? null) : null
       const appliedCompactionId = resumedFromDisk
         ? (persisted?.appliedCompactionId ?? compactionId ?? null)
         : (compactionId ?? null)
@@ -1529,6 +1544,7 @@ export class AcpSessionPool extends EventEmitter {
         hasMcpServers: mcpServers.length > 0,
         supportsSystemPromptAppend,
         appliedSystemHash,
+        appliedSystemBlockHashes,
         appliedCompactionId,
         contextUsed: null,
         contextSize: 0,
@@ -1556,6 +1572,7 @@ export class AcpSessionPool extends EventEmitter {
         cwd: session.cwd,
         policyFingerprint: fingerprint,
         appliedSystemHash: session.appliedSystemHash,
+        appliedSystemBlockHashes: session.appliedSystemBlockHashes,
         appliedCompactionId: session.appliedCompactionId,
         ...(session.title ? { title: session.title } : {}),
       })

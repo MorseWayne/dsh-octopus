@@ -3,6 +3,7 @@ import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-re
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 export interface LocalAgentTurnResult {
@@ -49,6 +50,33 @@ export function writePrivateJson(path: string, data: unknown): void {
   } catch (err) {
     ensuredDirs.delete(dir);
     try { rmSync(temp, { force: true }); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+}
+
+export async function writePrivateJsonAsync(path: string, data: unknown): Promise<void> {
+  const dir = dirname(path);
+  if (!ensuredDirs.has(dir)) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    ensuredDirs.add(dir);
+  }
+  const temp = `${path}.${randomUUID()}.tmp`;
+  const serialized = JSON.stringify(data);
+  try {
+    try {
+      await writeFile(temp, serialized, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(temp, serialized, { flag: 'wx', mode: 0o600 });
+      } else {
+        throw err;
+      }
+    }
+    await rename(temp, path);
+  } catch (err) {
+    ensuredDirs.delete(dir);
+    try { await rm(temp, { force: true }); } catch { /* ignore cleanup error */ }
     throw err;
   }
 }

@@ -2050,6 +2050,59 @@ function ensureSessionViewStyles(): boolean {
   return true;
 }
 
+const SessionTranscriptList = React.memo(function SessionTranscriptList({
+  groupedEntries,
+  runId,
+  live,
+  hasMessageInTranscript,
+  fallbackResponse,
+  t,
+}: {
+  groupedEntries: ReturnType<typeof groupTranscriptEntries>;
+  runId: string;
+  live: boolean;
+  hasMessageInTranscript: boolean;
+  fallbackResponse?: string | undefined;
+  t: Translate;
+}) {
+  return (
+    <>
+      {groupedEntries.map(entry => {
+        if (entry.kind === 'step-group') {
+          return <StepGroupRow key={entry.id} group={entry} t={t} />;
+        }
+        const item = entry.item;
+        if (item.kind === 'user') {
+          return <PromptBubble key={item.id} prompt={item.text} images={item.images} runId={runId} t={t} />;
+        }
+        if (item.kind === 'status') {
+          return (
+            <div key={item.id} className="dtr-sv-status" data-tone={item.tone ?? 'neutral'}>
+              <span>▸ {item.title}</span>
+              {item.detail && <span className="dtr-sv-status-detail">
+                {isOpenCodeCode(item.code) ? openCodeMessage(item.code, t('language') === 'zh') : item.detail}
+              </span>}
+            </div>
+          );
+        }
+        if (item.kind === 'thinking') {
+          return <ThinkingRow key={item.id} item={item} t={t} />;
+        }
+        if (item.kind === 'tool') {
+          return <ToolItemRow key={item.id} item={item} t={t} />;
+        }
+        return (
+          <AssistantMessage key={item.id} text={item.text} streaming={Boolean(item.streaming && live)} t={t} />
+        );
+      })}
+
+      {!hasMessageInTranscript && fallbackResponse && (
+        <AssistantMessage text={fallbackResponse} streaming={false} t={t} />
+      )}
+    </>
+  );
+});
+
 const LiveDuration = React.memo(function LiveDuration({
   startedAt,
   finishedAt,
@@ -2620,38 +2673,14 @@ export function LocalAgentSessionInner({
         {run.prompt && !hasUserItemInTranscript && <PromptBubble prompt={run.prompt} t={t} />}
 
         <div className="dtr-sv-stream">
-          {groupedEntries.map(entry => {
-            if (entry.kind === 'step-group') {
-              return <StepGroupRow key={entry.id} group={entry} t={t} />;
-            }
-            const item = entry.item;
-            if (item.kind === 'user') {
-              return <PromptBubble key={item.id} prompt={item.text} images={item.images} runId={runId} t={t} />;
-            }
-            if (item.kind === 'status') {
-              return (
-                <div key={item.id} className="dtr-sv-status" data-tone={item.tone ?? 'neutral'}>
-                  <span>▸ {item.title}</span>
-                  {item.detail && <span className="dtr-sv-status-detail">
-                    {isOpenCodeCode(item.code) ? openCodeMessage(item.code, t('language') === 'zh') : item.detail}
-                  </span>}
-                </div>
-              );
-            }
-            if (item.kind === 'thinking') {
-              return <ThinkingRow key={item.id} item={item} t={t} />;
-            }
-            if (item.kind === 'tool') {
-              return <ToolItemRow key={item.id} item={item} t={t} />;
-            }
-            return (
-              <AssistantMessage key={item.id} text={item.text} streaming={Boolean(item.streaming && live)} t={t} />
-            );
-          })}
-
-          {!hasMessageInTranscript && (run.response ?? run.responsePreview) && (
-            <AssistantMessage text={run.response ?? run.responsePreview ?? ''} streaming={false} t={t} />
-          )}
+          <SessionTranscriptList
+            groupedEntries={groupedEntries}
+            runId={runId}
+            live={live}
+            hasMessageInTranscript={hasMessageInTranscript}
+            fallbackResponse={run.response ?? run.responsePreview}
+            t={t}
+          />
 
           {!workbench && !live && run.worktree?.status === 'active' && canViewWorktreeDiff && worktreeDiff?.hasChanges && (
             <div className="dtr-sv-changes-card">

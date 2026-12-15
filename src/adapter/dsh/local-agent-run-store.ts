@@ -1,9 +1,10 @@
 import { sessionSummary, type SessionSummary } from '../../core/agent-sessions.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
-import { persistenceWarning, writePrivateJson, type TurnReference } from './local-agent-turn-history.ts';
+import { persistenceWarning, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
 
 interface StoredRun {
   snapshot: LocalAgentRunSnapshot;
@@ -55,6 +56,7 @@ export class LocalAgentRunStore {
   // atomic commit point for both eviction and loading a session on demand.
   readonly saved = new Map<string, SessionSummary>();
   private files = new Map<string, string>();
+  private writeVersion = 0;
 
   constructor(path: string) {
     this.path = path;
@@ -65,6 +67,15 @@ export class LocalAgentRunStore {
     // Never stage files or clean up generations through a redirected detail directory.
     const info = lstatSync(this.dir, { throwIfNoEntry: false });
     if (info && !info.isDirectory()) throw new Error('Invalid run detail directory');
+  }
+
+  private async checkDirectoryAsync(): Promise<void> {
+    try {
+      const info = await lstat(this.dir);
+      if (!info.isDirectory()) throw new Error('Invalid run detail directory');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
   }
 
   load(): { version: 1 | 2 | 3; runs: StoredRun[] } {
@@ -128,6 +139,7 @@ export class LocalAgentRunStore {
   }
 
   commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined, saveSession = false): void {
+    this.writeVersion++;
     this.checkDirectory();
     const next = new Map(this.files);
     const saved = new Map(this.saved);
@@ -164,8 +176,89 @@ export class LocalAgentRunStore {
     }
   }
 
+  /**
+   * Non-blocking persistence for routine streaming flushes. Snapshots inputs before I/O
+   * and aborts safely if a synchronous `commit()` supersedes this generation mid-flight.
+   */
+  async commitAsync(
+    dirty: Set<string>,
+    getRun: (id: string) => StoredRun | undefined,
+    saveSession = false,
+  ): Promise<{ superseded: boolean }> {
+    const startVersion = this.writeVersion;
+    const captured: Array<[string, StoredRun | undefined]> = [];
+    for (const id of dirty) captured.push([id, getRun(id)]);
+
+    await this.checkDirectoryAsync();
+    if (this.writeVersion !== startVersion) return { superseded: true };
+
+    const stagedFiles = new Map<string, string>();
+    const stagedList: string[] = [];
+    try {
+      await Promise.all(captured.map(async ([id, run]) => {
+        if (!run) return;
+        const file = randomUUID() + '.json';
+        stagedList.push(file);
+        await writePrivateJsonAsync(join(this.dir, file), run);
+        stagedFiles.set(id, file);
+      }));
+
+      if (this.writeVersion !== startVersion) {
+        await Promise.all(stagedList.map(name => this.removeAsync(name)));
+        return { superseded: true };
+      }
+
+      const next = new Map(this.files);
+      const saved = new Map(this.saved);
+      for (const [id, run] of captured) {
+        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot));
+        else saved.delete(id);
+        if (!run) { next.delete(id); continue; }
+        next.set(id, stagedFiles.get(id)!);
+      }
+
+      const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => {
+        const savedSession = saved.get(runId);
+        return { runId, file, ...(savedSession && { savedSession }) };
+      }) };
+
+      // Check version immediately before writing manifest; if superseded after async write,
+      // the sync commit owns the manifest and we do not touch in-memory maps.
+      await writePrivateJsonAsync(this.path, manifest);
+      if (this.writeVersion !== startVersion) {
+        await Promise.all(stagedList.map(name => this.removeAsync(name)));
+        return { superseded: true };
+      }
+
+      const previousFiles: string[] = [];
+      for (const [id] of captured) {
+        const previous = this.files.get(id);
+        if (previous) previousFiles.push(previous);
+      }
+      this.files = next;
+      for (const [id] of captured) {
+        const row = saved.get(id);
+        if (row) this.saved.set(id, row);
+        else this.saved.delete(id);
+      }
+      this.writeVersion++;
+      if (previousFiles.length > 0) {
+        void Promise.all(previousFiles.map(name => this.removeAsync(name)));
+      }
+      return { superseded: false };
+    } catch (err) {
+      await Promise.all(stagedList.map(name => this.removeAsync(name)));
+      throw err;
+    }
+  }
+
   private remove(name: string): void {
     try { rmSync(join(this.dir, name), { force: true }); }
+    catch (err) { console.warn(persistenceWarning('Could not remove expired run detail', err)); }
+  }
+
+  private async removeAsync(name: string): Promise<void> {
+    try { await rm(join(this.dir, name), { force: true }); }
     catch (err) { console.warn(persistenceWarning('Could not remove expired run detail', err)); }
   }
 }

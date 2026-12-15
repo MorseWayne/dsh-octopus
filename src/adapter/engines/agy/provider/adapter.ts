@@ -478,7 +478,10 @@ export class AcpAdapter extends LlmAdapter {
           pendingSystemHash = preparedSystem.hash
           pendingSystemText = preparedSystem.append
         } else if (session.appliedSystemHash !== preparedSystem.hash) {
-          promptBlocks = [buildSystemPromptUpdateBlock(session.appliedSystemText, preparedSystem.append), ...baseBlocks]
+          promptBlocks = [
+            buildSystemPromptUpdateBlock(session.appliedSystemText, preparedSystem.append, session.appliedSystemBlockHashes),
+            ...baseBlocks,
+          ]
           pendingSystemHash = preparedSystem.hash
           pendingSystemText = preparedSystem.append
         }

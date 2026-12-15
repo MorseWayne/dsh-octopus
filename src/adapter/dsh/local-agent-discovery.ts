@@ -105,12 +105,13 @@ export class LocalAgentDiscovery {
     this.inflight.clear();
   }
 
-  private async probe(id: string, config: LocalAgentsConfig, signal: AbortSignal): Promise<LocalAgentStatus> {
+  private async probe(id: string, config: LocalAgentsConfig, signal: AbortSignal, allowDisabledDiagnostics = true): Promise<LocalAgentStatus> {
     const { manifest } = this.adapterRegistry.get(id);
     const enabled = localAgentEnabled(config, id, manifest);
     const base = { id, manifest, label: manifest.label, enabled, available: false, models: [], probedAt: Date.now() };
-    // Automatic adapters may still report diagnostics when dispatch is disabled.
-    if (!enabled && !participatesInRoute(id, manifest, {})) return base;
+    // Automatic adapters may still report diagnostics on inventory requests (settings/status/doctor),
+    // but routing/dispatch probes never spawn processes for disabled agents.
+    if (!enabled && (!allowDisabledDiagnostics || !participatesInRoute(id, manifest, {}))) return base;
     try {
       const status = await this.probeFn(id, config, signal);
       return { ...status, id, enabled: enabled && status.enabled !== false, atlasProvider: manifest.atlasProvider };
@@ -143,8 +144,12 @@ export class LocalAgentDiscovery {
     } else if (!route && target) {
       route = target === 'auto' ? {} : { agent: target };
     }
+    const isDispatchRoute = Boolean(route || options?.boundAgent);
     const ids = this.adapterRegistry.ids().filter(id => {
       if (options?.boundAgent) return id === options.boundAgent;
+      if (route && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
+        return route.agent === id;
+      }
       return !route || participatesInRoute(id, this.adapterRegistry.get(id).manifest, route,
         id === 'opencode' && options?.includeOpenCode === false ? undefined : config);
     });
@@ -159,6 +164,9 @@ export class LocalAgentDiscovery {
     });
     const generation = this.controller.signal;
     const run = Promise.all(ids.map(id => {
+      if (isDispatchRoute && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
+        return this.probe(id, config, generation, false);
+      }
       const pending = this.inflight.get(id);
       if (pending) return pending;
       const entry = this.cached.get(id);
@@ -171,7 +179,7 @@ export class LocalAgentDiscovery {
       // resolve to a different binary by the time a user submits a key.
       const target = id === 'opencode' && config.agents[id]?.enabled
         ? commandTarget(resolveLocalAgentCommand(id, config.agents[id].command).command) : undefined;
-      const flight = this.probe(id, config, generation).then(status => {
+      const flight = this.probe(id, config, generation, !isDispatchRoute).then(status => {
         if (!generation.aborted) this.cached.set(id, { status, checkedAt: Date.now(), target });
         return status;
       }).finally(() => { if (!generation.aborted) this.inflight.delete(id); });

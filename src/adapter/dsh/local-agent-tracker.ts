@@ -135,6 +135,8 @@ export class LocalAgentRunTracker {
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly store?: LocalAgentRunStore;
   private readonly dirty = new Set<string>();
+  private readonly inFlightDirty = new Set<string>();
+  private persistInFlight = false;
   private readonly pendingImagePrunes = new Set<string>();
   private readonly retryTurns = new Set<string>();
   private loadFailed = false;
@@ -283,12 +285,63 @@ export class LocalAgentRunTracker {
       this.flushToDisk();
       return;
     }
-    if (this.persistTimer) return;
+    if (this.persistTimer || this.persistInFlight) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
-      this.flushToDisk();
+      void this.flushToDiskAsync();
     }, PERSIST_DEBOUNCE_MS);
     this.persistTimer.unref();
+  }
+
+  private async flushToDiskAsync(): Promise<void> {
+    if (this.persistInFlight) return;
+    if (!this.store || this.loadFailed) return;
+    for (const id of this.retryTurns) {
+      const history = this.records.get(id)?.history;
+      if (history?.retryPendingWrites()) this.dirty.add(id);
+      if (!history?.hasPendingWrites()) this.retryTurns.delete(id);
+    }
+    if (!this.dirty.size) return;
+    const batch = new Set(this.dirty);
+    this.dirty.clear();
+    for (const id of batch) this.inFlightDirty.add(id);
+    this.persistInFlight = true;
+    try {
+      const { superseded } = await this.store.commitAsync(batch, id => {
+        const rec = this.records.get(id);
+        if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
+        return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
+      });
+      if (!superseded) {
+        for (const id of batch) {
+          const rec = this.records.get(id);
+          const pruneImages = this.pendingImagePrunes.delete(id);
+          if (rec) {
+            rec.history.discardExpired();
+            if (pruneImages) this.pruneImages(id);
+          } else {
+            new LocalAgentTurnHistory(id, this.storagePath).discard();
+            try { this.deleteImages(id); } catch { /* Cleanup is best effort. */ }
+          }
+        }
+        this.indexWarning = undefined;
+      }
+    } catch (err) {
+      for (const id of batch) this.dirty.add(id);
+      const warning = persistenceWarning('Could not persist the run index', err);
+      if (warning !== this.indexWarning) console.warn(warning);
+      this.indexWarning = warning;
+    } finally {
+      for (const id of batch) this.inFlightDirty.delete(id);
+      this.persistInFlight = false;
+      if (this.dirty.size > 0 && !this.persistTimer) {
+        this.persistTimer = setTimeout(() => {
+          this.persistTimer = undefined;
+          void this.flushToDiskAsync();
+        }, PERSIST_DEBOUNCE_MS);
+        this.persistTimer.unref();
+      }
+    }
   }
 
   flushToDisk(): void {
@@ -297,6 +350,7 @@ export class LocalAgentRunTracker {
       this.persistTimer = undefined;
     }
     if (!this.store || this.loadFailed) return;
+    for (const id of this.inFlightDirty) this.dirty.add(id);
     for (const id of this.retryTurns) {
       const history = this.records.get(id)?.history;
       if (history?.retryPendingWrites()) this.dirty.add(id);
@@ -330,7 +384,7 @@ export class LocalAgentRunTracker {
   }
 
   assertRunPersisted(runId: string): void {
-    if (this.dirty.has(runId)) this.flushToDisk();
+    if (this.dirty.has(runId) || this.inFlightDirty.has(runId)) this.flushToDisk();
     if (this.loadFailed || this.dirty.has(runId)) throw new Error('receipt_persistence_failed');
   }
 
