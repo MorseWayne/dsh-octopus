@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH Octopus",
-    "description": "DSH 多 Agent 智能调度中心：一套配置驱动 Codex、内置 AGY 与 OpenCode，支持规则/技能/MCP 按需共享、跑分场景路由、脏工作区隔离、实时插话与主会话智能合入。",
+    "description": "在「调度中心 → 代理与账号」接入 Codex CLI、内置 AGY 或 OpenCode。标准模式按你的要求派单；在「工作方式」选择「Octopus 总控」，让新会话主动拆分任务并验收。\n\n先用 /octo preview scout 预演选路，再试一次只读排查。OpenCode 可按需列文件、搜代码，无需 Shell。需要改代码时，选择「安全隔离改代码」，在「任务工作台」审阅差异。智能合入只更新本地 main，不推送。\n\n实际派单可能向所选供应商发送任务和代码并产生费用。停用插件前，请先处理待合入的工作树。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

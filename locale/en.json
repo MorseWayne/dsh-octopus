@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH Octopus",
-    "description": "DSH multi-agent Dispatch Center: drive Codex, embedded AGY and OpenCode from one setup with on-demand DSH skills/MCP sharing, benchmark-aware routing, isolated worktrees, live steering and Smart Merge.",
+    "description": "Connect Codex CLI, embedded AGY, or OpenCode in Dispatch Center → Agents & accounts. Standard delegates on request. Choose Octopus Coordinator in Work style to split and review work in new sessions.\n\nTry /octo preview scout. OpenCode can search read-only files without a shell. Review worktree diffs in Workbench. Smart merge updates local main without pushing.\n\nTasks may send code to providers and incur charges. Review pending worktrees before disabling the plugin.",
     "detail": "docs/DETAIL.md"
   }
 }
