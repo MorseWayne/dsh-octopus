@@ -102,6 +102,7 @@ export function resolveManagedProfilePath(
   rootDir: string,
   segments: readonly string[],
   kind: 'file' | 'directory',
+  onMissingFile?: (file: string) => void,
 ): ManagedPathResult | undefined {
   let root: string
   try {
@@ -117,13 +118,21 @@ export function resolveManagedProfilePath(
     if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0')) {
       return undefined
     }
-    current = path.join(current, seg)
+    const parent = current
+    current = path.join(parent, seg)
+    const expectFile = kind === 'file' && i === segments.length - 1
     try {
       info = lstatSync(current)
-    } catch {
+    } catch (error) {
+      // Only the final lstat can establish a missing leaf. A vanished or redirected
+      // parent must not turn a failed walk into evidence about the requested file.
+      if (expectFile && onMissingFile && (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        try {
+          if (realpathSync(parent) === parent) onMissingFile(current)
+        } catch { /* indeterminate */ }
+      }
       return undefined
     }
-    const expectFile = kind === 'file' && i === segments.length - 1
     if (info.isSymbolicLink() || (expectFile ? !info.isFile() || info.nlink !== 1 : !info.isDirectory())) {
       return undefined
     }

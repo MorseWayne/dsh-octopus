@@ -128,7 +128,8 @@ function coordinatorGuidance(names: ReadonlySet<string>): string {
   return [
     '[Octopus coordinator · AGY main role]',
     'You are the user-facing coordinator. Answer from available evidence, scope tasks, delegate execution and verify results. Follow host rules and the user’s language.',
-    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. For a single project file use read_file with its absolute path. Never use AGY native commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
+    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
+    'For one project file, call native read_file directly with the exact absolute path supplied by the user or confirmed by evidence. If unsure, use existing context or delegate findings, then delegate read-only location if needed. Never guess or batch-probe filenames.',
     shells.length > 0 && `For light checks, Git operations, builds and releases in the main workspace only, use dsh-tools to discover host ${shells.join(' or ')} with dsh_discover_tools and invoke it with dsh_call_tool. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.`,
     names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
     'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',
@@ -136,7 +137,7 @@ function coordinatorGuidance(names: ReadonlySet<string>): string {
     names.has('local_agent_worktree') && 'Use local_agent_worktree to inspect pending changes and snapshots. Check the diff and tests before reporting integration. A worker finishing does not merge its work. Respect authorization for integration and destructive actions.',
     names.has('local_agent_cancel') && 'Use local_agent_cancel only to stop a specific run and turn.',
     names.has('local_agent_status') && 'Use local_agent_status for routing or availability questions. Avoid polling.',
-    'Keep routine decisions within granted authority. Batch essential questions. If permission is denied or a required tool is unavailable, report the blocker once and stop that action. Never retry through another route or ask for repeated approval.',
+    'Keep routine decisions within granted authority. Batch essential questions. If permission is denied or a required tool is unavailable, stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval.',
   ].filter(Boolean).join('\n')
 }
 

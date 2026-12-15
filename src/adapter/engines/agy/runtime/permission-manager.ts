@@ -5,6 +5,7 @@ import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
 import { isCoordinatorTool } from '../../../../core/coordinator.ts'
 import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../../../core/agy-mcp-tool-policy.ts'
 import { READ_HISTORY_TOOL_NAME } from '../../../../core/agy-types.ts'
+import { coordinatorReadDenials, type CoordinatorReadDenial } from '../acp/prompt-diagnostics.ts'
 import { resolveManagedProfilePath } from '../acp/turn-outcome.ts'
 import type { AcpToolCallUpdate, PermissionOption, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
 
@@ -1120,7 +1121,10 @@ export function codexStoreInUse(root: string): boolean {
 }
 
 export function isCodexAccountPath(target: string, stateDir?: string, includeParents = false): boolean {
-  const real = canonicalOrLexical(target)
+  return isCanonicalCodexAccountPath(canonicalOrLexical(target), stateDir, includeParents)
+}
+
+function isCanonicalCodexAccountPath(real: string, stateDir?: string, includeParents = false): boolean {
   if (/(?:^|\/)\.dsh\/storages\/octopus\/codex-accounts(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true
   return codexAccountRoots(stateDir).some(root => {
     const existing = canonicalIfExists(root)
@@ -1388,26 +1392,34 @@ type PermissionDisposition = 'allow' | 'auto-review' | 'ask' | 'deny'
 
 // ACP executes relative paths in the coordinator's private directory. Require the same
 // absolute, physical workspace file in every supplied representation of the request.
-function coordinatorRead(call: AcpToolCallUpdate, root: string): boolean {
-  if (call.name !== 'read_file' || call.kind !== 'read') return false
+function coordinatorRead(call: AcpToolCallUpdate, root: string): 'allow' | CoordinatorReadDenial {
+  if (call.kind !== 'read' || coordinatorTerminalFrame(call)) return 'blocked'
   let target: string | undefined
   for (const raw of [call.rawInput, call.args]) {
     if (raw === undefined) continue
     const input = asRecord(raw)
-    if (!input) return false
+    if (!input) return 'blocked'
     const { Path, AbsolutePath, StartLine, EndLine, toolSummary, ...extra } = input
     const file = Path === undefined ? AbsolutePath : Path
     if (Object.keys(extra).length || (Path !== undefined && AbsolutePath !== undefined) ||
-        !isValidPathString(file) || !path.isAbsolute(file) || path.normalize(file) !== file ||
+        !isValidPathString(file) || !path.isAbsolute(file) || path.normalize(file) !== file || file.endsWith(path.sep) ||
+        /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(file) ||
         (target !== undefined && target !== file) || (toolSummary !== undefined && typeof toolSummary !== 'string') ||
-        [StartLine, EndLine].some(n => n !== undefined && !(typeof n === 'number' && Number.isSafeInteger(n) && n > 0))) return false
+        [StartLine, EndLine].some(n => n !== undefined && !(typeof n === 'number' && Number.isSafeInteger(n) && n > 0))) return 'blocked'
     target = file
   }
   if (!target || (call.locations !== undefined && (!Array.isArray(call.locations) ||
-      call.locations.some(loc => loc?.path !== target)))) return false
+      call.locations.some(loc => loc?.path !== target)))) return 'blocked'
   const parts = path.relative(root, target).split(path.sep)
-  return !parts.some(part => part.startsWith('.') || isSensitivePathSegment(part)) &&
-    resolveManagedProfilePath(root, parts, 'file')?.path === target && !isCodexAccountPath(target)
+  const workflow = parts.length === 3 && parts[0] === '.github' && parts[1] === 'workflows' &&
+    /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!)
+  if (parts.some((part, i) => isSensitivePathSegment(part) || (part.startsWith('.') && !(workflow && i === 0)))) return 'blocked'
+
+  let missing = false
+  const file = resolveManagedProfilePath(root, parts, 'file', leaf => { missing = leaf === target })
+  if (file?.path === target && !isCodexAccountPath(target)) return 'allow'
+  // The resolver verified the physical parent. Do not probe the absent leaf again.
+  return missing && !isCanonicalCodexAccountPath(target) ? 'missing_file' : 'blocked'
 }
 
 // Only nested MCP Arguments may carry a shell command to the DSH tool pipeline.
@@ -1530,11 +1542,13 @@ export async function decidePermission(
           !Array.isArray(req.options) || new Set(req.options.map(o => o.optionId)).size !== req.options.length ||
           req.options.some(o => typeof o.optionId !== 'string' || !o.optionId.trim() || o._meta)) return cancelled()
       if (!isInteractionQuestion(req)) {
-        const allowed = !coordinatorTerminalFrame(call) && (coordinatorRead(call, p.workspaceRoot) ||
-          (opts?.hasReverseMcpBridge === true && coordinatorMcp(call)))
+        const read = call.name === 'read_file' ? coordinatorRead(call, p.workspaceRoot) : undefined
+        const allowed = read ? read === 'allow' : opts?.hasReverseMcpBridge === true && coordinatorMcp(call)
         const choice = req.options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'))
-        return choice.length === 1 && !signal.aborted && policyKey(readPolicy()) === policyKey(p)
-          ? { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } } : cancelled()
+        if (choice.length !== 1 || signal.aborted || policyKey(readPolicy()) !== policyKey(p)) return cancelled()
+        const result: RequestPermissionResult = { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } }
+        if (read && read !== 'allow') coordinatorReadDenials.set(result, read)
+        return result
       }
       if (!call.toolCallId.slice('interaction_'.length).trim() || coordinatorTerminalFrame(call) ||
           (call.name !== undefined && call.name !== 'ask_question') || !call.title?.trim() ||

@@ -1,14 +1,16 @@
 import type { FinishReason } from '@deepseek-ai/dsh-llm'
 
-export type ToolIssue = 'failed' | 'unknown'
+export type ToolIssue = 'failed' | 'missing_file' | 'unknown'
 
 /** A prompt response is terminal, but is not necessarily a completed answer. Never echo a peer-defined reason. */
 export function acpFinishReason(stopReason: unknown, toolIssue?: ToolIssue): FinishReason {
   switch (stopReason) {
     case 'end_turn':
     case 'stop':
-      if (toolIssue === 'failed') return { kind: 'error', failure: { code: 'ACP_TOOL_INCOMPLETE',
-        message: '本轮有工具请求被拒绝或执行失败，未收到最终答复。部分操作可能已经执行；请先核对工具回执，不要自动重做。' } }
+      if (toolIssue === 'failed' || toolIssue === 'missing_file') return { kind: 'error', failure: { code: 'ACP_TOOL_INCOMPLETE',
+        message: '本轮有工具请求被拒绝或执行失败，未收到最终答复。' +
+          (toolIssue === 'missing_file' ? '有文件在检查时不存在，Octopus 自动策略已拒绝相应的读取请求。' : '') +
+          '部分操作可能已经执行；请先核对工具回执，不要自动重做。' } }
       if (toolIssue === 'unknown') return { kind: 'error', failure: { code: 'ACP_TOOL_RESULT_UNKNOWN',
         message: '未收到工具的最终执行回执或最终答复，执行结果未知。请先核对实际状态，不要自动重做。' } }
       return { kind: 'stop' }

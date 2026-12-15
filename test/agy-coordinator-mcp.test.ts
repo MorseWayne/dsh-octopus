@@ -193,6 +193,9 @@ test('coordinator always uses default and the injected proxy, worker retains nat
   assert.match(root.trace.prompt, /Octopus coordinator.*call_mcp_tool.*dsh-tools.*local_agent_delegate.*nextOffset.*local_agent_worktree/)
   assert.doesNotMatch(root.trace.prompt, /mcp_dsh-tools_|run_command|run_code|unknown_plugin|agy_acp_tool/)
   assert.match(root.trace.prompt, /AGY native commands, direct edits, other MCP servers or native subagents/)
+  assert.match(root.trace.prompt, /call native read_file directly with the exact absolute path supplied by the user or confirmed by evidence/)
+  assert.match(root.trace.prompt, /use existing context or delegate findings, then delegate read-only location if needed. Never guess or batch-probe filenames/)
+  assert.match(root.trace.prompt, /permission is denied.*stop that action, report the blocker once, and answer what existing evidence supports. Never retry through another route or ask for repeated approval/)
   assert.match(root.trace.prompt, /host bash or pwsh.*dsh_discover_tools.*dsh_call_tool.*Never modify code.*disabled in plan mode/)
   for (const names of [[], ['bash'], ['pwsh']]) {
     const step = fixture()

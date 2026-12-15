@@ -186,7 +186,7 @@ export class AcpRunRecording {
   }
 
   private unansweredToolIssue(): ToolIssue | undefined {
-    if (this.denialOrder > this.conclusionOrder) return 'failed'
+    if (this.denialOrder > this.conclusionOrder) return this.diagnostics.onlyMissingReadDenials ? 'missing_file' : 'failed'
     let unknown = false
     // The gateway doesn't carry ACP IDs. Match its announcement to at most one subsequent
     // host call of the same tool, in wire order. A receipt from an earlier call cannot cover

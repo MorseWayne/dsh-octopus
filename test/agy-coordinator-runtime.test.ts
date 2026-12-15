@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import type { AccountProfileConfig } from '../src/core/agy-types.ts'
 import { resolveConfig } from '../src/core/agy-config.ts'
 import { AcpClient, type AcpClientOptions } from '../src/adapter/engines/agy/acp/client.ts'
 import type { RequestPermissionParams } from '../src/adapter/engines/agy/acp/protocol.ts'
+import { AcpRunRecording } from '../src/adapter/engines/agy/provider/run-store.ts'
 import { hostPermissions } from '../src/adapter/engines/agy/runtime/host-permissions.ts'
 import { canFinishConfinedTurn, policyKey, type FilePolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts'
 import { AcpSessionPool } from '../src/adapter/engines/agy/runtime/session-pool.ts'
@@ -127,6 +128,125 @@ test('coordinator checks every file and bridge argument, denies other requests b
   assert.deepEqual([state.questions, state.approvals, state.reviews], [1, 0, 0])
 })
 
+function readRequest(Path: string, overrides: Partial<RequestPermissionParams['toolCall']> = {}): RequestPermissionParams {
+  return { sessionId: 'native', options, toolCall: { sessionUpdate: 'tool_call', toolCallId: 'read-secret-id',
+    name: 'read_file', kind: 'read', rawInput: { Path }, ...overrides } }
+}
+
+function promptWarning(rec: AcpRunRecording) {
+  const logs: string[] = []
+  rec.diagnostics.summary(msg => logs.push(msg), { sessionKey: 'main', accountId: 'default',
+    model: 'gemini-pro', mode: 'read-only', preset: 'auto', approval: 'ask' }, 'end_turn', false)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0]!, /^ACP prompt warning /)
+  assert.doesNotMatch(logs[0]!, /secret|offline-fixture|octopus-test-|[\\/]/)
+  return JSON.parse(logs[0]!.slice('ACP prompt warning '.length))
+}
+
+test('coordinator reads a physical file in one walk and only exempts direct root workflow YAML', async t => {
+  const { cwd, host, state } = fixture(t)
+  const workflows = join(cwd, '.github', 'workflows')
+  const src = join(cwd, 'src')
+  mkdirSync(workflows, { recursive: true })
+  mkdirSync(src)
+  const file = join(src, 'hello.ts')
+  writeFileSync(file, 'ok')
+  const stat = t.mock.method(fs, 'lstatSync')
+  syncBuiltinESMExports()
+  t.after(() => { stat.mock.restore(); syncBuiltinESMExports() })
+  const policy = host.readPolicy('main')
+  const check = (req: RequestPermissionParams) => host.onPermission(req, 'main', signal, policy, { hasReverseMcpBridge: false })
+  const allow = { outcome: { outcome: 'selected', optionId: 'yes' } }
+  assert.deepEqual(await check(readRequest(file, { args: { AbsolutePath: file }, locations: [{ path: file }] })), allow)
+  assert.deepEqual(stat.mock.calls.map(c => c.arguments[0]), [src, file])
+  for (const name of ['host-canary.yml', 'build.test.yaml']) {
+    const path = join(workflows, name)
+    writeFileSync(path, 'name: CI')
+    assert.deepEqual(await check(readRequest(path)), allow)
+  }
+  assert.deepEqual([state.approvals, state.reviews, state.questions], [0, 0, 0])
+})
+
+test('coordinator keeps unsafe, ambiguous and unreadable paths indistinguishable from other policy blocks', async t => {
+  const { cwd, root, host, state } = fixture(t)
+  const workflows = join(cwd, '.github', 'workflows')
+  const outside = join(root, 'outside')
+  const paths = ['.github/config.yml', '.github/workflows/.hidden.yml', '.github/workflows/ci.yaml.bak',
+    '.github/workflows/sub/ci.yml', 'sub/.github/workflows/ci.yml', '.config/ci.yml', 'id_rsa', '.env']
+  for (const path of paths) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true })
+    writeFileSync(join(cwd, path), 'secret')
+  }
+  writeFileSync(outside, 'secret')
+  linkSync(outside, join(workflows, 'hard.yml'))
+  symlinkSync(outside, join(workflows, 'link.yml'))
+  symlinkSync(join(cwd, 'absent'), join(cwd, 'dangling'))
+  symlinkSync(workflows, join(cwd, 'alias'))
+  const missing = join(cwd, 'secret.txt')
+  const unreadable = join(cwd, 'unreadable')
+  const disappearing = join(cwd, 'disappearing')
+  mkdirSync(disappearing)
+  const stat = fs.lstatSync
+  const mock = t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof stat>) => {
+    if (args[0] === unreadable) throw Object.assign(new Error('secret'), { code: 'EACCES' })
+    if (args[0] === join(disappearing, 'file')) rmSync(disappearing, { recursive: true })
+    return stat(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  const requests = [
+    ...[...paths, 'alias/absent.yml', 'dangling', 'nonexistent/child.ts', 'id_ed25519', '.ssh/key',
+      '.github/workflows/hard.yml', '.github/workflows/link.yml'].map(p => readRequest(join(cwd, p))),
+    ...[outside, outside + '-missing', unreadable, join(disappearing, 'file'), 'secret.txt', missing + '/', missing + '\n',
+      cwd + '/sub/../secret.txt', cwd + '//secret.txt'].map(p => readRequest(p)),
+    readRequest(missing, { args: { Path: outside } }), readRequest(missing, { locations: [{ path: outside }] }),
+    readRequest(missing, { rawInput: { Path: missing, StartLine: 0 } }), readRequest(missing, { rawInput: null }),
+    readRequest(missing, { rawInput: { Path: missing, AbsolutePath: missing } }),
+    readRequest(missing, { rawInput: { Path: missing, CommandLine: 'secret' } }),
+  ]
+  const rec = new AcpRunRecording()
+  for (const req of requests) {
+    const result = await host.onPermission(req, 'main', signal, host.readPolicy('main'))
+    assert.deepEqual(result, { outcome: { outcome: 'selected', optionId: 'no' } })
+    rec.diagnostics.permission(req, result)
+  }
+  assert.deepEqual(promptWarning(rec).coordinatorReadDenials, { source: 'octopus_auto_policy', blocked: requests.length })
+  const req = readRequest(missing)
+  rec.diagnostics.permission(req, await host.onPermission(req, 'main', signal, host.readPolicy('main')))
+  const mixed = rec.finishReason('end_turn')
+  assert.equal(mixed.kind, 'error')
+  assert.equal(mixed.failure?.code, 'ACP_TOOL_INCOMPLETE')
+  assert.doesNotMatch(mixed.failure.message, /不存在/)
+  rec.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+  assert.equal(rec.finishReason('end_turn').kind, 'stop')
+  assert.deepEqual([state.approvals, state.reviews, state.questions], [0, 0, 0])
+})
+
+test('even a workspace inside the protected account store reveals no file existence', async t => {
+  const { cwd, file, host } = fixture(t)
+  file.workspaceRoot = join(cwd, '.dsh', 'storages', 'octopus', 'codex-accounts', 'account')
+  mkdirSync(file.workspaceRoot, { recursive: true })
+  writeFileSync(join(file.workspaceRoot, 'secret.json'), 'secret')
+  const rec = new AcpRunRecording()
+  for (const name of ['secret.json', 'absent.json']) {
+    const req = readRequest(join(file.workspaceRoot, name))
+    rec.diagnostics.permission(req, await host.onPermission(req, 'main', signal, host.readPolicy('main')))
+  }
+  assert.deepEqual(promptWarning(rec).coordinatorReadDenials, { source: 'octopus_auto_policy', blocked: 2 })
+})
+
+test('standard native reads retain the host policy and carry no coordinator diagnosis', async t => {
+  const { cwd, host, state } = fixture(t)
+  state.coordinator = false
+  const req = readRequest(join(cwd, 'missing.txt'))
+  const policy = host.readPolicy('main')
+  assert.deepEqual((await host.onPermission(req, 'main', signal, policy)).outcome, { outcome: 'selected', optionId: 'yes' })
+  const rec = new AcpRunRecording()
+  const denied = { ...req, options: [options[1]!] }
+  rec.diagnostics.permission(denied, await host.onPermission(denied, 'main', signal, policy))
+  assert.equal(promptWarning(rec).coordinatorReadDenials, undefined)
+})
+
 test('default requires affirmative, consistent evidence on startup and updates', () => {
   const mode = { id: 'mode', type: 'select', name: 'Mode', currentValue: 'default' }
   assert.equal(confirmsDefault(), false)
@@ -158,6 +278,12 @@ require('node:readline').createInterface({input: fs.createReadStream(null, { fd:
   if (method === 'session/prompt') {
     const text = params.prompt[0].text
     if (text === 'drift') return update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' })
+    if (text.startsWith('read:')) {
+      pending = id
+      const params = ${JSON.stringify(readRequest(''))}
+      params.toolCall.rawInput = { Path: text.slice(5), toolSummary: 'offline-fixture' }
+      return send({ id: 998, method: 'session/request_permission', params })
+    }
     if (text === 'bridge') {
       pending = id
       return send({ id: 999, method: 'session/request_permission', params: { sessionId: 'native', options: ${JSON.stringify(options)},
@@ -166,6 +292,8 @@ require('node:readline').createInterface({input: fs.createReadStream(null, { fd:
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
     return send({ id, result: { stopReason: 'end_turn' } })
   }
+  if (id === 998 && JSON.stringify(result) === '{"outcome":{"outcome":"selected","optionId":"no"}}')
+    return send({ id: pending, result: { stopReason: 'end_turn' } })
   if (id === 999 && result.outcome.optionId === 'yes') return send({ id: pending, result: { stopReason: 'end_turn' } })
   send({ id: pending || id, error: { code: -32000, message: 'Unexpected ACP call' } })
 })
@@ -242,6 +370,29 @@ test('no fallback when the sandbox cannot protect the coordinator definition', a
 })
 
 const sandbox = { skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap') }
+test('missing coordinator reads stay rejected on ACP with a redacted warning and incomplete turn', sandbox, async t => {
+  const { cwd, open, pool, state } = poolFixture(t)
+  const { client, session } = await open()
+  mkdirSync(join(cwd, 'src'))
+  for (const file of ['secret.md', 'src/secret.ts']) {
+    const rec = new AcpRunRecording()
+    const turn = pool.beginPrompt(session)
+    const result = await client.sessionPrompt({ sessionId: 'native',
+      prompt: [{ type: 'text', text: 'read:' + join(cwd, file) }] }, 3000, rec.diagnostics)
+    turn.finish()
+    assert.equal(result.stopReason, 'end_turn')
+    const warning = promptWarning(rec)
+    assert.deepEqual(warning.coordinatorReadDenials, { source: 'octopus_auto_policy', missing_file: 1 })
+    assert.deepEqual([warning.permissionRequests, warning.denied, warning.allowed, warning.reverseMcpCalls], [1, 1, 0, 0])
+    const reason = rec.finishReason(result.stopReason)
+    assert.equal(reason.kind, 'error')
+    assert.equal(reason.failure?.code, 'ACP_TOOL_INCOMPLETE')
+    assert.match(reason.failure!.message, /不存在.*Octopus 自动策略.*不要自动重做/)
+    assert.doesNotMatch(JSON.stringify(reason), /secret|offline-fixture|octopus-test-/)
+  }
+  assert.deepEqual([state.approvals, state.reviews, state.questions], [0, 0, 0])
+})
+
 test('workspace and account overrides cannot replace the definition, unsafe auth and launcher paths fail closed', sandbox, async t => {
   const { launch, open, cwd, home, token, processes, calls } = poolFixture(t)
   launch.redirect = true
