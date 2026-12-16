@@ -5,7 +5,7 @@ import type {
   GcpLocationOption,
   LoginTerminalKey,
   StatusSnapshot,
-} from '../../core/agy-types.ts'
+} from '../../../core/agy-types.ts'
 import { formatAccountAuthOutcome } from './account-display.ts'
 
 export type { LoginTerminalKey }

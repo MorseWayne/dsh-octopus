@@ -27,8 +27,9 @@ import {
   type LocalAgentsConfig
 } from '../core/local-agents.ts';
 import { SCENARIO_GROUPS } from '../core/scenario-routing.ts';
-import type { AgyEntryTarget, AgyUnsavedGuard } from './agy/index.ts';
-import { getSharedStatusStore } from './agy/status-store.ts';
+import type { AgyEntryTarget, AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
+import { getSharedStatusStore } from './store/agy/status-store.ts';
+import { GenericAcpPanel } from './features/agents/GenericAcpPanel.tsx';
 import { affectedRules, codexReadyChannel, isNamed } from './account-options.ts';
 import { ControlledModels, OpenCodeProviders } from './OpenCodeProviders.tsx';
 import { useMergedLocalStatuses } from './opencode-login-client.ts';
@@ -1002,6 +1003,25 @@ export function LocalAgentsPanel({
     })()}
 
     {hasAgentsView && <>
+    {/* 3b. Open-protocol Generic ACP Agents */}
+    <section className="dtr-section dtr-card">
+      <GenericAcpPanel
+        locale={locale}
+        disabled={disabled}
+        agents={localCfg.customAcpAgents ?? []}
+        entries={localCfg.agents}
+        statuses={statuses ?? []}
+        onChange={(nextCustom, nextEntries) => {
+          const { customAcpAgents: _prev, ...rest } = localCfg;
+          onChange({
+            ...rest,
+            agents: nextEntries as LocalAgentsConfig['agents'],
+            ...(nextCustom.length > 0 ? { customAcpAgents: nextCustom } : {}),
+          });
+        }}
+      />
+    </section>
+
     {/* 4. Collapsible advanced settings */}
     <details className="dtr-section dtr-card dtr-advanced">
       <summary>

@@ -677,7 +677,7 @@ test('ScenarioRoutes shows fill + preview replace buttons, disabled code-review 
 });
 
 test('concurrent AGY surfaces share the initial read without EventSource, including remount during the grace period', async () => {
-  const { createStatusStore, isValidSnapshot } = await import('../src/ui/agy/status-store.ts');
+  const { createStatusStore, isValidSnapshot } = await import('../src/ui/store/agy/status-store.ts');
   let reads = 0;
   const store = createStatusStore({
     createEventSource: () => null,

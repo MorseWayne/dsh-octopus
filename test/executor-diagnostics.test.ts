@@ -9,7 +9,7 @@ import {
 } from '../src/core/executor-diagnostics.ts';
 import { createDefaultLocalAgentsConfig, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import type { AgyEntryTarget, AgyUnsavedGuard } from '../src/ui/agy/index.ts';
+import type { AgyEntryTarget, AgyUnsavedGuard } from '../src/ui/features/agy/AgyConsoleSection.tsx';
 import { routingConfigToDraft, type RoutingDraft } from '../src/ui/routing-editor.ts';
 import { customCategory, explicitTarget } from './helpers.ts';
 import { createNativeUiLoader, makeAgySnapshot, makeT } from './native-ui-helpers.ts';
@@ -500,146 +500,83 @@ test('LocalAgentsPanel renders honest states in EN/ZH without AGY path dual-writ
   assert.doesNotMatch(enReadyOpencodeHtml, /Automatic routing|File write policy|single-file edits/);
 });
 
-test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy wire entry targets and guard contract natively', async () => {
-  const agyMod = await loadNativeUiModule('src/ui/agy/index.ts');
-  const SettingsView = agyMod.exports.SettingsView as React.ComponentType<Record<string, unknown>>;
+test('AgyAcpSettingsSection, AgyAccountsTab, AgyConfigTab, and leaveAgy wire sections and guard contract cleanly', async () => {
+  const agyMod = await loadNativeUiModule('src/ui/features/agy/AgyConsoleSection.tsx');
+  const AgyAcpSettingsSection = agyMod.exports.AgyAcpSettingsSection as React.ComponentType<Record<string, unknown>>;
   const leaveAgy = agyMod.exports.leaveAgy as (guard: AgyUnsavedGuard | null | undefined, proceed: () => void) => void;
-  const envMod = await loadNativeUiModule('src/ui/agy/env-setup-banner.ts');
-  const EnvSetupBanner = envMod.exports.EnvSetupBanner as React.ComponentType<Record<string, unknown>>;
-  const accMod = await loadNativeUiModule('src/ui/agy/accounts-panel.ts');
-  const AccountsPanel = accMod.exports.AccountsPanel as React.ComponentType<Record<string, unknown>>;
-  const cfgMod = await loadNativeUiModule('src/ui/agy/config-panel.ts');
-  const ConfigPanel = cfgMod.exports.ConfigPanel as React.ComponentType<Record<string, unknown>>;
+  const accMod = await loadNativeUiModule('src/ui/features/agy/AgyAccountsTab.tsx');
+  const AgyAccountsTab = accMod.exports.AgyAccountsTab as React.ComponentType<Record<string, unknown>>;
+  const cfgMod = await loadNativeUiModule('src/ui/features/agy/AgyConfigTab.tsx');
+  const AgyConfigTab = cfgMod.exports.AgyConfigTab as React.ComponentType<Record<string, unknown>>;
 
   const snapshot = makeAgySnapshot({
     accounts: [],
     config: { ...makeAgySnapshot().config, agyBin: '/custom/bin/agy' },
   });
 
-  // 1. SettingsView renders account-first without inner horizontal tabs and keeps secondary panels in disclosures
-  const accountsHtml = agyMod.render(React.createElement(SettingsView, {
-    status: snapshot,
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+  // 1. AgyAcpSettingsSection renders unified segmented tabs and defaults to accounts view
+  const accountsHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: snapshot,
     initialPanel: 'accounts',
     embedded: true,
     locale: 'zh',
   }));
-  assert.doesNotMatch(accountsHtml, /agy-acp-tabs/);
-  assert.doesNotMatch(accountsHtml, /前往添加账号/);
-  assert.match(accountsHtml, /class="agy-acp-status-strip"/);
-  assert.match(accountsHtml, /\+ 添加个人号/);
-  assert.ok(
-    accountsHtml.indexOf('+ 添加个人号') < accountsHtml.indexOf('class="agy-acp-sections"'),
-    'Accounts controls must render above secondary disclosures',
-  );
-  assert.doesNotMatch(accountsHtml, /多账号用量看板/);
-  assert.match(accountsHtml, /data-agy-section="sessions"[^>]*><button[^>]*aria-expanded="false"/);
-  assert.match(accountsHtml, /data-agy-section="routing"[^>]*><button[^>]*aria-expanded="false"/);
-  assert.match(accountsHtml, /data-agy-section="env"[^>]*><button[^>]*aria-expanded="false"/);
-  assert.match(accountsHtml, /data-agy-section="config"[^>]*><button[^>]*aria-expanded="false"/);
+  assert.match(accountsHtml, /oct-ds-segmented/);
+  assert.match(accountsHtml, /AGY 托管账号与额度/);
+  assert.match(accountsHtml, /添加个人账号/);
 
-  const sessionsHtml = agyMod.render(React.createElement(SettingsView, {
-    status: snapshot,
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+  // Sessions tab
+  const sessionsHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: snapshot,
     initialPanel: 'sessions',
     locale: 'zh',
   }));
-  assert.match(sessionsHtml, /data-agy-section="sessions"[^>]*><button[^>]*aria-expanded="true"/);
-  assert.match(sessionsHtml, /多账号用量看板/);
+  assert.match(sessionsHtml, /活跃 ACP 会话/);
 
-  const configHtml = agyMod.render(React.createElement(SettingsView, {
-    status: snapshot,
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+  // Config tab shows single effective agyBin path
+  const configHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: snapshot,
     initialPanel: 'config',
     locale: 'zh',
   }));
-  assert.match(configHtml, /data-agy-section="config"[^>]*><button[^>]*aria-expanded="true"/);
   assert.match(configHtml, /agy 可执行文件路径/);
+  assert.match(configHtml, /value="\/custom\/bin\/agy"/);
 
-  const alertEnvSettingsHtml = agyMod.render(React.createElement(SettingsView, {
-    status: makeAgySnapshot({
-      accounts: [],
-      environment: { ...snapshot.environment!, agyFound: false, agyBinPath: null },
-    }),
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+  // Abnormal AGY environment alerts above accounts with install CTA
+  const missingBinSnapshot = makeAgySnapshot({
+    accounts: [],
+    agentVersion: null,
+    config: { ...makeAgySnapshot().config, agyBin: '' },
+    environment: { ...snapshot.environment!, agyFound: false, agyBinPath: null },
+  });
+  const alertEnvSettingsHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: missingBinSnapshot,
     embedded: true,
     locale: 'zh',
   }));
   assert.ok(
-    alertEnvSettingsHtml.indexOf('一键安装 agy') < alertEnvSettingsHtml.indexOf('+ 添加个人号'),
+    alertEnvSettingsHtml.indexOf('一键安装 AGY') < alertEnvSettingsHtml.indexOf('添加个人账号'),
     'Abnormal AGY environment must alert above accounts',
   );
-  assert.doesNotMatch(alertEnvSettingsHtml, /data-agy-section="env"/);
 
-  // 2. EnvSetupBanner expands on missing agy and routes manually configured binary to ConfigPanel
-  let openedConfig = 0;
-  const missingEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
-    environment: { ...snapshot.environment!, agyFound: false, agyBinPath: null },
-    agentVersion: null,
-    applyStatus: () => {},
-    onOpenConfig: () => { openedConfig += 1; },
+  // 2. AgyAccountsTab disables adding personal account when agy executable is missing
+  const disabledAccHtml = accMod.render(React.createElement(AgyAccountsTab, {
+    status: missingBinSnapshot,
+    locale: 'zh',
+    onStatusUpdate: () => {},
   }));
-  assert.match(missingEnvHtml, /一键安装 agy/);
-  const manualPathBtn = envMod.controls.find(c => c.tag === 'button' && c.props.children === '手动指定路径');
-  assert.ok(manualPathBtn);
-  (manualPathBtn.props.onClick as () => void)();
-  assert.equal(openedConfig, 1);
+  assert.match(disabledAccHtml, /<button[^>]*disabled=""[^>]*>添加个人账号<\/button>/);
 
-  const readyEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
-    environment: snapshot.environment,
-    agentVersion: '0.4.2',
-    applyStatus: () => {},
-  }));
-  assert.match(readyEnvHtml, /本地环境已就绪/);
-  assert.match(readyEnvHtml, /环境与升级/);
-
-  const embeddedEnvHtml = envMod.render(React.createElement(EnvSetupBanner, {
-    environment: snapshot.environment,
-    agentVersion: '0.4.2',
-    applyStatus: () => {},
-    embeddedInDisclosure: true,
-  }));
-  assert.match(embeddedEnvHtml, /agy-acp-env-card--embedded/);
-  assert.match(embeddedEnvHtml, /一键环境检查/);
-  assert.match(embeddedEnvHtml, /一键升级 agy/);
-  assert.doesNotMatch(embeddedEnvHtml, />收起<\/button>/);
-
-  // 3. AccountsPanel disables adding personal account when agy executable is missing
-  const disabledAccHtml = accMod.render(React.createElement(AccountsPanel, {
-    accounts: [],
-    models: [],
-    agyFound: false,
-    applyStatus: () => {},
-  }));
-  assert.match(disabledAccHtml, /<button[^>]*disabled=""[^>]*>\+ 添加个人号<\/button>/);
-
-  // 4. ConfigPanel renders collapsed Advanced & Environment Settings with single effective agyBin path and shared-tools link
+  // 3. AgyConfigTab renders effective agyBin path and wires shared-tools navigation callback
   let delegatedJumps = 0;
-  const cfgHtml = cfgMod.render(React.createElement(ConfigPanel, {
-    config: snapshot.config,
-    hasPersistedConfig: true,
-    models: [],
-    reviewProviders: [],
-    activeSessionCount: 0,
-    operation: null,
-    refreshingModels: false,
-    setOperation: () => {},
-    onResetSessions: () => {},
-    applyStatus: () => {},
+  const cfgHtml = cfgMod.render(React.createElement(AgyConfigTab, {
+    status: snapshot,
     locale: 'zh',
     guardUnsavedNavigation: true,
+    onStatusUpdate: () => {},
+    onDirtyChange: () => {},
     onOpenDelegationSharedTools: () => { delegatedJumps += 1; },
   }));
-  assert.match(cfgHtml, /<details class="agy-acp-collapsible">/);
-  assert.doesNotMatch(cfgHtml, /<details class="agy-acp-collapsible" open=""/);
   assert.match(cfgHtml, /agy 可执行文件路径/);
   assert.match(cfgHtml, /value="\/custom\/bin\/agy"/);
   const delegationBtn = cfgMod.controls.find(
@@ -649,7 +586,7 @@ test('AGY SettingsView, EnvSetupBanner, AccountsPanel, ConfigPanel, and leaveAgy
   (delegationBtn.props.onClick as () => void)();
   assert.equal(delegatedJumps, 1);
 
-  // 5. leaveAgy routes navigation through guard.requestLeave when present
+  // 4. leaveAgy routes navigation through guard.requestLeave when present
   let proceedCount = 0;
   let guardedCount = 0;
   leaveAgy({ requestLeave: (proceed) => { guardedCount += 1; proceed(); } }, () => { proceedCount += 1; });

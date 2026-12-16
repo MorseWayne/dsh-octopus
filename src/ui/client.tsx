@@ -5,12 +5,13 @@ import { localStatusView } from './local-agent-status.ts';
 import { useMergedLocalStatuses } from './opencode-login-client.ts';
 import { invalidOpenCodeChange, useZenGrantExpiry } from './route-models.ts';
 import { DEFAULT_EFFORT_PROFILE, EFFORT_PRESETS } from '../core/scenario-routing.ts';
-import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
+import { AgyAcpSettingsSection, leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
 import type { AgentToolTabId } from './local-agent-tabs.ts';
 import { OctopusWorkbench, ActiveRunsBadge, OctopusIcon, WorkbenchLauncher } from './OctopusWorkbench.tsx';
 import type { WorkbenchSessions } from './workbench-grouping.ts';
 import { bindOctopusLayout, openWorkbench, type OctopusLayout, type OctopusTab } from './octopus-navigation.ts';
-import { apply as registerAgyConsole } from './agy/index.ts';
+import { registerAgyConsole } from './features/agy/AgySlots.tsx';
+import { ensureUnifiedDesignStyles } from './design/styles.ts';
 import * as React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { createRevisionGuard } from './revision-guard.ts';
@@ -91,6 +92,7 @@ function reasonLabel(t: Translate, reason: RoutingIssueReason): string {
 
 export const inject = ['slots', 'locale', 'configForms', 'remote'];
 export function apply(ctx: Context): void {
+  ensureUnifiedDesignStyles();
   registerAgyConsole(ctx as Parameters<typeof registerAgyConsole>[0]);
   const client = ctx as unknown as ClientServices;
   ctx.effect(() => client.locale.register(NS, { en, zh }), 'octopus: editor dictionaries');

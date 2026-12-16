@@ -643,64 +643,71 @@ test('Settings Home, Work Style, and inline Editor entries navigate without targ
   }
 });
 
-test('AGY standalone modal guards unsaved draft on shared-tools jump (ZH/EN), preserves reverse MCP config, and uses accurate wording', async () => {
-  const configMod = await loadUiModule('src/ui/agy/config-panel.ts', { stateful: true });
-  const ConfigPanel = configMod.exports.ConfigPanel as React.ComponentType<Record<string, unknown>>;
+test('AgyConfigTab guards unsaved draft on shared-tools jump (ZH/EN) and AgySessionsTab preserves main-chat bridge scope', async () => {
+  const configMod = await loadUiModule('src/ui/features/agy/AgyConfigTab.tsx', { stateful: true });
+  const AgyConfigTab = configMod.exports.AgyConfigTab as React.ComponentType<Record<string, unknown>>;
+  const AgySessionsTab = configMod.exports.AgySessionsTab as React.ComponentType<Record<string, unknown>>;
 
-  const baseConfig: StatusSnapshot['config'] = {
-    enabled: true,
-    agyBin: '',
-    workspaceRoot: '',
-    defaultModel: '',
-    defaultEffort: '',
-    autoReviewProvider: '',
-    autoReviewModel: '',
-    autoReviewEffort: '',
-    mcpBridge: true,
-    mcpExposeOverlappingTools: false,
-    mcpToolPolicy: {
-      groups: { memory: 'eager', documents: 'lazy' },
-      replace: { webSearch: 'replace' },
-      overrides: { web_search: 'eager' },
+  const baseStatus: StatusSnapshot = {
+    agentVersion: '0.4.2',
+    updatedAt: 1_700_000_000_000,
+    config: {
+      enabled: true,
+      agyBin: '',
+      workspaceRoot: '',
+      defaultModel: '',
+      defaultEffort: '',
+      autoReviewProvider: '',
+      autoReviewModel: '',
+      autoReviewEffort: '',
+      mcpBridge: true,
+      mcpExposeOverlappingTools: false,
+      mcpToolPolicy: {
+        groups: { memory: 'eager', documents: 'lazy' },
+        replace: { webSearch: 'replace' },
+        overrides: { web_search: 'eager' },
+      },
+      quotaAwareScheduling: false,
+      sessionIdleTtlMs: 30 * 60_000,
+      requestTimeoutMs: 600_000,
+      geoFenceMode: 'block',
     },
-    quotaAwareScheduling: false,
-    sessionIdleTtlMs: 30 * 60_000,
-    requestTimeoutMs: 600_000,
-    geoFenceMode: 'block',
+    accounts: [],
+    models: [],
+    reviewProviders: [],
+    sessions: [],
+    mcpBridge: { activeBridges: 1, inFlightCalls: 0, totalCalls: 3, failedCalls: 0, transport: 'http' },
+    activeLogin: null,
+    lastError: null,
+    environment: {
+      agyFound: true,
+      agyBinPath: '/usr/local/bin/agy',
+      checkedAt: 1_700_000_000_000,
+      issues: [],
+      installTask: null,
+    },
   };
 
   for (const locale of ['zh', 'en'] as const) {
     let navCalls = 0;
     const props = {
-      config: baseConfig,
-      hasPersistedConfig: true,
-      models: [],
-      reviewProviders: [],
-      activeSessionCount: 0,
-      operation: null,
-      refreshingModels: false,
-      setOperation: () => {},
-      onResetSessions: () => {},
-      applyStatus: () => {},
+      status: baseStatus,
       locale,
       guardUnsavedNavigation: true,
+      onStatusUpdate: () => {},
+      onDirtyChange: () => {},
       onOpenDelegationSharedTools: () => { navCalls += 1; },
     };
 
     configMod.resetState();
-    const cleanHtml = configMod.render(React.createElement(ConfigPanel, props));
-    // Scope pill + accurate "supported local agents" wording (does NOT unconditionally list OpenCode).
+    const cleanHtml = configMod.render(React.createElement(AgyConfigTab, props));
     if (locale === 'zh') {
-      assert.match(cleanHtml, /AGY 担任总控时必须开启/);
-      assert.match(cleanHtml, /下方策略仅适用于标准模式/);
-      assert.match(cleanHtml, /派单给支持的本机 Agent 时的共享工具/);
+      assert.match(cleanHtml, /仅用于 AGY 主对话/);
+      assert.match(cleanHtml, /支持的本机 Agent/);
       assert.doesNotMatch(cleanHtml, /Codex \/ AGY \/ OpenCode/);
-      assert.match(cleanHtml, /反向 MCP 工具策略/);
-      assert.match(cleanHtml, /已覆写 1 项/);
     } else {
-      assert.match(cleanHtml, /Required for AGY as coordinator/);
-      assert.match(cleanHtml, /applies only to standard mode/);
-      assert.match(cleanHtml, /Shared tools for supported local-agent delegations/);
+      assert.match(cleanHtml, /main-chat only/);
+      assert.match(cleanHtml, /supported local-agent delegations/);
       assert.doesNotMatch(cleanHtml, /Codex \/ AGY \/ OpenCode/);
     }
 
@@ -713,43 +720,36 @@ test('AGY standalone modal guards unsaved draft on shared-tools jump (ZH/EN), pr
     // Make the form dirty (toggle mcpBridge off).
     const toggleInput = configMod.controls.find(c => c.tag === 'input' && c.props.type === 'checkbox')!;
     (toggleInput.props.onChange as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } });
-    configMod.render(React.createElement(ConfigPanel, props));
+    configMod.render(React.createElement(AgyConfigTab, props));
 
-    // Dirty form in standalone modal: clicking jump STAYS in place, does NOT navigate, and shows bilingual save/discard warning!
+    // Dirty form: clicking jump STAYS in place, does NOT navigate, and shows bilingual save/discard warning!
     const dirtyJumpBtn = configMod.controls.find(c => c.tag === 'button' && c.label.includes(jumpLabel))!;
     (dirtyJumpBtn.props.onClick as () => void)();
-    assert.equal(navCalls, 1, 'Dirty modal form must not navigate away and drop unsaved draft');
+    assert.equal(navCalls, 1, 'Dirty form must not navigate away and drop unsaved draft');
 
-    const warnedHtml = configMod.render(React.createElement(ConfigPanel, props));
+    const warnedHtml = configMod.render(React.createElement(AgyConfigTab, props));
     if (locale === 'zh') {
-      assert.match(warnedHtml, /有未保存修改.*保存并应用.*放弃修改.*以免丢失草稿/);
+      assert.match(warnedHtml, /有未保存修改.*保存引擎配置.*放弃修改.*以免丢失草稿/);
     } else {
       assert.match(warnedHtml, /unsaved AGY main-chat bridge changes.*Save or discard.*draft is not lost/);
     }
 
     // Discard edits -> dirty becomes false -> jump now succeeds again!
-    const discardBtn = configMod.controls.find(c => c.tag === 'button' && c.label === '放弃修改')!;
+    const discardLabel = locale === 'zh' ? '放弃修改' : 'Discard changes';
+    const discardBtn = configMod.controls.find(c => c.tag === 'button' && c.label === discardLabel)!;
     (discardBtn.props.onClick as () => void)();
-    const afterDiscardHtml = configMod.render(React.createElement(ConfigPanel, props));
-    assert.doesNotMatch(afterDiscardHtml, /agy-acp-scope-warn/);
+    const afterDiscardHtml = configMod.render(React.createElement(AgyConfigTab, props));
+    assert.doesNotMatch(afterDiscardHtml, /以免丢失草稿|draft is not lost/);
     const jumpAgainBtn = configMod.controls.find(c => c.tag === 'button' && c.label.includes(jumpLabel))!;
     (jumpAgainBtn.props.onClick as () => void)();
     assert.equal(navCalls, 2);
   }
 
-  // SessionsPanel keeps main-chat runtime scope and accessible jump aria-label.
-  const sessionsMod = await loadUiModule('src/ui/agy/sessions-panel.ts');
-  const SessionsPanel = sessionsMod.exports.SessionsPanel as React.ComponentType<Record<string, unknown>>;
-  const sessionsHtml = sessionsMod.render(React.createElement(SessionsPanel, {
-    notice: '',
-    sessions: [],
-    accounts: [],
-    mcpBridge: { activeBridges: 1, inFlightCalls: 0, totalCalls: 3, failedCalls: 0, transport: 'http' },
-    busy: false,
-    resettingSessions: false,
-    sessionMsg: '',
-    onResetSessions: () => {},
+  // AgySessionsTab keeps main-chat runtime scope and accessible jump aria-label.
+  const sessionsHtml = configMod.render(React.createElement(AgySessionsTab, {
+    status: baseStatus,
     locale: 'zh',
+    onStatusUpdate: () => {},
     onOpenDelegationSharedTools: () => {},
   }));
   assert.match(sessionsHtml, /主对话反向 MCP 桥接运行态（仅用于 AGY 主对话，不影响派单）/);
@@ -758,9 +758,9 @@ test('AGY standalone modal guards unsaved draft on shared-tools jump (ZH/EN), pr
 
 test('CSS regression: narrow-screen pills and status badges wrap cleanly without overflow', () => {
   const settingsStyles = readFileSync(fileURLToPath(new URL('src/ui/settings-styles.tsx', repoRoot)), 'utf8');
-  const agyTheme = readFileSync(fileURLToPath(new URL('src/ui/agy/theme.ts', repoRoot)), 'utf8');
+  const unifiedDesign = readFileSync(fileURLToPath(new URL('src/ui/design/styles.ts', repoRoot)), 'utf8');
 
   assert.match(settingsStyles, /\.dtr-host-agent-head\s+\.dtr-pill[\s\S]*white-space:\s*normal/);
   assert.match(settingsStyles, /\.dtr-host-agent-head\s+\.dtr-pill[\s\S]*overflow-wrap:\s*anywhere/);
-  assert.match(agyTheme, /\.agy-acp-pill--wrap\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(unifiedDesign, /\.oct-ds-badge\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/);
 });

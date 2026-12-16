@@ -1,4 +1,4 @@
-import { emptyUsageCounter } from '../../core/agy-account-usage.ts'
+import { emptyUsageCounter } from '../../../core/agy-account-usage.ts'
 import type {
   AccountUsageSnapshot,
   UsageCounter,
@@ -8,7 +8,7 @@ import type {
   ManagedAccountRecord,
   ModelAccountRoutingConfig,
   StatusSnapshot,
-} from '../../core/agy-types.ts'
+} from '../../../core/agy-types.ts'
 import type { LoginSessionSnapshot } from './enterprise-login-state.ts'
 import { isValidSnapshot } from './status-store.ts'
 

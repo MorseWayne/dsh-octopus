@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { COORDINATOR_PRESET } from '../core/coordinator.ts';
-import { getSharedStatusStore } from './agy/status-store.ts';
+import { getSharedStatusStore } from './store/agy/status-store.ts';
 import { isMode, MODES, type createPresetDefault } from './preset-default.ts';
 import type { createPresetSession } from './preset-session.ts';
 import type { Translate } from './settings-copy.ts';

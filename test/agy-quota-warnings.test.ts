@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatAgyStatusReport } from '../src/adapter/engines/agy/runtime/doctor.ts';
 import type { AccountHealthSnapshot, AccountQuotaGroup } from '../src/core/agy-types.ts';
-import { lowQuotaWarnings, nextAccountExpiry } from '../src/ui/agy/account-display.ts';
-import { accountAttention } from '../src/ui/agy/runtime-display.ts';
+import { lowQuotaWarnings, nextAccountExpiry } from '../src/ui/store/agy/account-display.ts';
+import { accountAttention } from '../src/ui/store/agy/runtime-display.ts';
 import { makeAgySnapshot } from './native-ui-helpers.ts';
 
 const now = 1_700_000_000_000;

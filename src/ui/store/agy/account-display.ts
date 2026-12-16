@@ -1,7 +1,7 @@
 import {
   formatAccountVerificationQuotaError,
-} from '../../core/agy-account-verification.ts'
-import { isThirdPartyQuotaGroup } from '../../core/agy-quota-warnings.ts'
+} from '../../../core/agy-account-verification.ts'
+import { isThirdPartyQuotaGroup } from '../../../core/agy-quota-warnings.ts'
 import {
   LOW_QUOTA_THRESHOLD,
   type AccountAuthMethod,
@@ -11,7 +11,7 @@ import {
   type GeoFenceMode,
   type QuotaBucketState,
   type StatusSnapshot,
-} from '../../core/agy-types.ts'
+} from '../../../core/agy-types.ts'
 
 export function sessionAccountLabel(accountId: string, accounts: Pick<AccountHealthSnapshot, 'id' | 'label'>[]): string {
   const label = accounts.find(account => account.id === accountId)?.label

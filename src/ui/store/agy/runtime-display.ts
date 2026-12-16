@@ -1,4 +1,4 @@
-import type { AccountHealthSnapshot, AcpCapabilitiesSnapshot, GeoFenceMode, McpBridgeSnapshot, SessionSummary } from '../../core/agy-types.ts'
+import type { AccountHealthSnapshot, AcpCapabilitiesSnapshot, GeoFenceMode, McpBridgeSnapshot, SessionSummary } from '../../../core/agy-types.ts'
 
 import { activeCooldowns, lowQuotaWarnings } from './account-display.ts'
 

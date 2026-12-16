@@ -1,4 +1,4 @@
-import type { StatusSnapshot } from '../../core/agy-types.ts'
+import type { StatusSnapshot } from '../../../core/agy-types.ts'
 
 export interface SnapshotState {
   status: StatusSnapshot | null

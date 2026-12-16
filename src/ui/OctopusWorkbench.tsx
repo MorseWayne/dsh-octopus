@@ -20,7 +20,7 @@ import { localStatusView } from './local-agent-status.ts';
 import { createWorktreeStorageView, previewWorkbenchRoute, startWorkbenchRun, WorkbenchOwnerRequired, useLocalAgentRuns } from './local-agent-runs-client.ts';
 import { ImageStrip, useImageAttachments } from './image-attachments.tsx';
 import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun, workbenchNavigation } from './octopus-navigation.ts';
-import { leaveAgy, type AgyUnsavedGuard } from './agy/index.ts';
+import { leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
 import { DispatchStats } from './RouteEvidence.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
 import { AgentSessions } from './AgentSessions.tsx';

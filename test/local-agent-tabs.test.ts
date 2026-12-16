@@ -7,7 +7,7 @@ import { deriveExecutorDiagnostics, type ExecutorDiagnosticSummary } from '../sr
 import { createDefaultHostCapabilitiesConfig, type LocalAgentHostCapabilitiesConfig } from '../src/core/host-tool-policy.ts';
 import { createDefaultLocalAgentsConfig, type LocalAgentId, type LocalAgentStatus } from '../src/core/local-agents.ts';
 import { createDefaultRoutingConfig } from '../src/core/routing-policy.ts';
-import type { AgyUnsavedGuard } from '../src/ui/agy/index.ts';
+import type { AgyUnsavedGuard } from '../src/ui/features/agy/AgyConsoleSection.tsx';
 import type { AgentTabTone, AgentToolTabId } from '../src/ui/local-agent-tabs.ts';
 import * as octopusNav from '../src/ui/octopus-navigation.ts';
 import { canNavigateToSharedTools, workbenchNavigation } from '../src/ui/octopus-navigation.ts';
@@ -416,24 +416,18 @@ test('LocalAgentsPanel honors deep-link priority over stored tab, avoids off-tab
   }
 });
 
-test('SettingsView hides Windows compatibility note on Linux and displays it on win32', async () => {
-  const agyMod = await loadNativeUiModule('src/ui/agy/index.ts');
-  const SettingsView = agyMod.exports.SettingsView as React.ComponentType<Record<string, unknown>>;
-  const linuxHtml = agyMod.render(React.createElement(SettingsView, {
-    status: makeAgySnapshot({ serverPlatform: 'linux' }),
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+test('AgyAcpSettingsSection hides Windows compatibility note on Linux and displays it on win32', async () => {
+  const agyMod = await loadNativeUiModule('src/ui/features/agy/AgyConsoleSection.tsx');
+  const AgyAcpSettingsSection = agyMod.exports.AgyAcpSettingsSection as React.ComponentType<Record<string, unknown>>;
+  const linuxHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: makeAgySnapshot({ serverPlatform: 'linux' }),
     embedded: true,
     locale: 'zh',
   }));
   assert.doesNotMatch(linuxHtml, /原生 Windows 支持尚不完整/);
 
-  const winHtml = agyMod.render(React.createElement(SettingsView, {
-    status: makeAgySnapshot({ serverPlatform: 'win32' }),
-    stream: 'live',
-    failed: false,
-    applyStatus: () => {},
+  const winHtml = agyMod.render(React.createElement(AgyAcpSettingsSection, {
+    statusOverride: makeAgySnapshot({ serverPlatform: 'win32' }),
     embedded: true,
     locale: 'zh',
   }));

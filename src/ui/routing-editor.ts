@@ -5,7 +5,7 @@ import {
 import type { BuiltinId } from '../core/categories.ts';
 import {
   LOCAL_AGENT_MAX_TIMEOUT_SECONDS, LOCAL_AGENT_MIN_TIMEOUT_SECONDS, MIN_WORKTREE_AUTO_CLEAN_DAYS, MAX_WORKTREE_AUTO_CLEAN_DAYS,
-  RETIRED_MERGE_KEYS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseLocalAgentsConfig,
+  RETIRED_MERGE_KEYS, LOCAL_AGENT_IDS, automaticParticipation, createDefaultLocalAgentsConfig, effectiveLocalAgentsConfig, isValidAgentId, parseGenericAcpAgents, parseLocalAgentsConfig,
   type LocalAgentsConfig,
 } from '../core/local-agents.ts';
 import { compareCategoryIds, fingerprintNormalized } from '../core/routing-fingerprint.ts';
@@ -311,6 +311,13 @@ export function routingDraftIssue(draft: RoutingDraft): RoutingValidationIssue |
     const t = draft.localAgents.timeoutSeconds;
     if (!Number.isSafeInteger(t) || t < LOCAL_AGENT_MIN_TIMEOUT_SECONDS || t > LOCAL_AGENT_MAX_TIMEOUT_SECONDS) {
       return { section: 'default', field: 'localAgents', reason: 'structure', detail: `Timeout must be ${LOCAL_AGENT_MIN_TIMEOUT_SECONDS}–${LOCAL_AGENT_MAX_TIMEOUT_SECONDS}s` };
+    }
+    if (draft.localAgents.customAcpAgents !== undefined) {
+      try {
+        parseGenericAcpAgents(draft.localAgents.customAcpAgents);
+      } catch (err) {
+        return { section: 'default', field: 'localAgents', reason: 'structure', detail: err instanceof Error ? err.message : String(err) };
+      }
     }
     const seen = new Set<string>();
     for (const rule of draft.localAgents.exceptions) {

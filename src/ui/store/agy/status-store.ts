@@ -1,4 +1,4 @@
-import type { StatusSnapshot } from '../../core/agy-types.ts'
+import type { StatusSnapshot } from '../../../core/agy-types.ts'
 import { initialSnapshot, reduceSnapshot, type SnapshotState } from './snapshot-state.ts'
 
 export interface EventSourceLike {

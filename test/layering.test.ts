@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -145,4 +145,34 @@ test('adapter/dsh/worktree submodules form an acyclic DAG', () => {
     done.add(file);
   }
   files(root).forEach(file => visit(file, []));
+});
+
+test('legacy src/ui/agy dual-track frontend stays removed and ui/store stays pure', () => {
+  const legacyAgyDir = join(src, 'ui/agy');
+  assert.equal(existsSync(legacyAgyDir), false, 'Deprecated src/ui/agy directory must not be reintroduced');
+
+  for (const file of files(join(src, 'ui'))) {
+    for (const spec of imports(file)) {
+      if (!spec.startsWith('.')) continue;
+      const target = resolve(dirname(file), spec);
+      assert.ok(
+        !target.startsWith(legacyAgyDir + '/') && target !== legacyAgyDir,
+        `${relative(src, file)} must not import deprecated src/ui/agy (${spec})`,
+      );
+    }
+  }
+
+  const storeDir = join(src, 'ui/store');
+  for (const file of files(storeDir)) {
+    for (const spec of imports(file)) {
+      assert.ok(spec !== 'react' && !spec.startsWith('react/'), `${relative(src, file)} in ui/store must stay React-free`);
+      if (spec.startsWith('.')) {
+        const target = resolve(dirname(file), spec);
+        assert.ok(
+          !target.startsWith(join(src, 'ui/features') + '/') && !target.startsWith(join(src, 'ui/design') + '/'),
+          `${relative(src, file)} in ui/store must not depend on UI components (${spec})`,
+        );
+      }
+    }
+  }
 });

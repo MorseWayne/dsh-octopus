@@ -49,8 +49,8 @@ import {
   type MirrorStepItem,
   type MirrorToolKind,
   type MirrorWebSource,
-} from '../../core/agy-mirror-presentation.ts'
-import { MIRROR_TOOL_NAME } from '../../core/agy-types.ts'
+} from '../../../core/agy-mirror-presentation.ts'
+import { MIRROR_TOOL_NAME } from '../../../core/agy-types.ts'
 
 export type AgyToolRowState = 'preparing' | 'running' | 'ok' | 'error' | 'stopped'
 
