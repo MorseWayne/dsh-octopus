@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
-import { projectionToolNames } from '../../dsh/opencode-projection.ts';
+import { projectionToolNames, shellToolName } from '../../dsh/opencode-projection.ts';
 
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === 'object' && !Array.isArray(v);
 const empty = (v: unknown) => v === undefined || (Array.isArray(v) && !v.length);
 const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const replayTool = (write: boolean, name: string) => write ? name === 'octopus_workspace'
-  : name === 'read' || projectionToolNames.includes(name) || name.startsWith('dsh_octopus_');
+  : name === 'read' || name === shellToolName || projectionToolNames.includes(name) || name.startsWith('dsh_octopus_');
 function verify(ok: unknown): asserts ok {
   if (!ok) throw new OpenCodeFailure('opencode_session_mismatch');
 }

@@ -357,6 +357,23 @@ async function newNativeRun(t: TestContext) {
   return { ...f, first, worktree: f.local.tracker.get(first.runId)!.worktree! };
 }
 
+test('late login refusal prevents both worktree and direct publication', async t => {
+  const f = await newNativeRun(t);
+  let attempts = 0;
+  const edit = async (stage: string) => { writeFileSync(join(stage, files[0]!), after); };
+  const refuse = async () => {
+    await Promise.resolve();
+    attempts++;
+    throw new Error('login revoked');
+  };
+  await assert.rejects(withNativeWorkspace(f.worktree,f.stateDir,t.signal,() => {},edit,undefined,refuse), /login revoked/);
+  assert.equal(readFileSync(join(f.worktree.path,files[0]!), 'utf8'),base);
+  await assert.rejects(withDirectWorkspace(f.project,f.stateDir,f.stateDir,t.signal,() => {},edit,
+    () => assert.fail('published after revocation'),[],refuse), /login revoked/);
+  assert.equal(attempts,2);
+  assert.equal(readFileSync(join(f.project,files[0]!), 'utf8'),base);
+});
+
 test('pure native publication rollback restores the ownership inventory', async t => {
   const f = await newNativeRun(t);
   const root = f.worktree.path;

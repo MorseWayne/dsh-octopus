@@ -257,7 +257,7 @@ async function changes(repo: string, stage: string, baseline: Awaited<ReturnType
 
 export async function withDirectWorkspace<T>(repo: string, staging: string, storage: string, signal: AbortSignal,
   authorize: () => void, execute: (path: string) => Promise<T>, onPublished: (paths: string[]) => void,
-  previous: readonly [string,string][] = []): Promise<{ result: T; changed: string[]; outputs: [string,string][] }> {
+  previous: readonly [string,string][] = [], beforePublish?: () => Promise<void>): Promise<{ result: T; changed: string[]; outputs: [string,string][] }> {
   signal.throwIfAborted();
   authorize();
   assertNoDirectPublication(repo);
@@ -315,6 +315,7 @@ export async function withDirectWorkspace<T>(repo: string, staging: string, stor
       await checkExtendedPermissions([repo, ...paths.flatMap(entry => [
         dirname(join(repo, entry.path)), join(checkout, entry.path), ...(entry.before ? [join(repo, entry.path)] : []),
       ])], signal);
+      if (beforePublish) await beforePublish();
       const checkPath = (path: string) => {
         if (pathGeneration(repo, path) !== scopes.get(path)) refuse('publication directory or ignore rules changed');
       };

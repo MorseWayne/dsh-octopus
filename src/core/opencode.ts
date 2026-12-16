@@ -290,14 +290,37 @@ export function openCodeMessage(code: OpenCodeCode, zh = false) {
   return `[${code}] ${openCodeDescription(code, zh)}`;
 }
 
+type GuardStage = 'arm' | 'before_tool' | 'after_tool' | 'submit' | 'finish' | 'commit';
+type GuardReason = 'policy' | 'workspace' | 'login' | 'turn' | 'model';
+
 export class OpenCodeFailure extends LocalTurnFailure {
+  declare readonly guardStage?: GuardStage;
+  declare readonly guardReason?: GuardReason;
   readonly code: OpenCodeCode;
   declare readonly serviceReason?: ServiceDiagnosticReason;
-  constructor(code: OpenCodeCode, reason?: ServiceDiagnosticReason) {
-    super(failures[code][0], openCodeMessage(code), code === 'opencode_denied' ? 1 : 0);
+  constructor(code: OpenCodeCode, reason?: ServiceDiagnosticReason, guard?: { stage: GuardStage; reason: GuardReason }) {
+    super(failures[code][0], openCodeMessage(code) + (guard ? ' [' + guard.stage + '/' + guard.reason + ']' : ''), code === 'opencode_denied' ? 1 : 0);
     this.code = code;
+    if (guard) {
+      this.guardStage = guard.stage;
+      this.guardReason = guard.reason;
+    }
     if (code === 'opencode_service' && isServiceDiagnosticReason(reason)) this.serviceReason = reason;
   }
+}
+
+// Never forward a caught exception's message, path, arguments or cause.
+export function workspaceGuardFailure(stage: GuardStage, error: unknown) {
+  const code = error instanceof OpenCodeFailure ? error.code : 'opencode_workspace_guard';
+  const reason = code === 'opencode_auth' || code === 'opencode_service' || code === 'opencode_data_directory' ? 'login'
+    : code === 'opencode_workspace' ? 'workspace' : code === 'opencode_session_mismatch' ? 'turn'
+    : code === 'opencode_model' ? 'model' : 'policy';
+  return new OpenCodeFailure(code, error instanceof OpenCodeFailure ? error.serviceReason : undefined, { stage, reason });
+}
+
+export function workspaceGuard(stage: GuardStage, check: () => void) {
+  try { check(); }
+  catch (error) { throw workspaceGuardFailure(stage, error); }
 }
 
 // Only these fixed diagnostics may cross the native catalog HTTP boundary.

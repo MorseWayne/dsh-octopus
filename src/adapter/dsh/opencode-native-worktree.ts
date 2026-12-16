@@ -348,7 +348,8 @@ export async function validateNativeCheckout(info: LocalAgentWorktreeInfo, signa
 
 /** The CLI only sees the disposable copy of the sealed task generation. */
 export async function withNativeWorkspace<T>(info: LocalAgentWorktreeInfo, stagingRoot: string,
-  signal: AbortSignal, check: () => void, execute: (path: string) => Promise<T>, settlement?: NativeSettlement): Promise<T> {
+  signal: AbortSignal, check: () => void, execute: (path: string) => Promise<T>, settlement?: NativeSettlement,
+  beforePublish?: () => Promise<void>): Promise<T> {
   signal.throwIfAborted();
   managedIdentity(info);
   const seal = readSeal(info);
@@ -385,6 +386,7 @@ export async function withNativeWorkspace<T>(info: LocalAgentWorktreeInfo, stagi
     }
     const gitGeneration = publicationGitGeneration(info);
     await verifyGit();
+    if (beforePublish) await beforePublish();
     if (gitGeneration !== publicationGitGeneration(info)) reject('Git metadata changed before publication');
     sameInventory(expected, inventoryAt(info.path, signal).entries);
     managedIdentity(info, seal.generation);

@@ -11,7 +11,7 @@ import { allowedOpenCodeModel, isOpenCodeEffortId, isOpenCodeModelId, OPEN_CODE_
 import type { LocalAgentModelEntry } from '../../../core/local-agents.ts';
 import type { LocalAgentStreamEvent, TurnSkill } from '../../dsh/local-agent-executor.ts';
 import { createAcpTranscript } from '../../dsh/acp-transcript.ts';
-import { projectionToolNames } from '../../dsh/opencode-projection.ts';
+import { projectionToolNames, shellToolName } from '../../dsh/opencode-projection.ts';
 
 import { sandboxMcpUrl, type OpenCodeMcpGrant } from './mcp.ts';
 import { verifiedImageModel, type OpenCodeImage } from './image.ts';
@@ -324,8 +324,8 @@ export async function exchange(child: ChildProcessWithoutNullStreams, signal: Ab
           const name = typeof update.name === 'string' ? update.name : '';
           // Replays are sealed separately. They must never grant another live tool.
           const allowed = editing ? name === 'octopus_workspace' : loading
-            ? name.startsWith('dsh_octopus_') || projectionToolNames.includes(name)
-            : login.bridge?.readOnly ? projectionToolNames.includes(name) : sharedNames.has(name);
+            ? name.startsWith('dsh_octopus_') || projectionToolNames.includes(name) || name === shellToolName
+            : login.bridge?.readOnly ? login.bridge.toolNames.includes(name) : sharedNames.has(name);
           if (editing || allowed || (typeof id === 'string' && sharedCalls.has(id))) {
             if (typeof id !== 'string' || !id || id.length > 256 ||
                 (start ? reads.has(id) || reads.size >= 128 || !allowed : !sharedCalls.has(id)) ||

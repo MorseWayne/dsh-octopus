@@ -1,16 +1,18 @@
 import { openLoginWorkspace, openProjectionWorkspace, workspaceTool, type WorkspaceSetup } from './login-workspace.ts';
-import { contextProjection, projectionToolNames } from '../../dsh/opencode-projection.ts';
+import { readOnlyShell } from './read-only-shell.ts';
+import { contextProjection, projectionToolNames, shellToolName } from '../../dsh/opencode-projection.ts';
 import { randomBytes } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readlink, realpath, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { catalogId } from '../../../core/opencode-providers.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
-import { openCodeBuilds, OpenCodeFailure } from '../../../core/opencode.ts';
+import { openCodeBuilds, OpenCodeFailure, workspaceGuard } from '../../../core/opencode.ts';
 import { spawnOwnedProcess } from '../agy/acp/process-tree.ts';
 import { exchange, type OpenCodeTurn } from './acp.ts';
 import { modelSettings } from './catalog.ts';
-import { openNativeDirectory } from './native-directory.ts';
+import { nativeDirectoryPath, openNativeDirectory } from './native-directory.ts';
 import type { OpenCodeMcpGrant } from './mcp.ts';
 import type { LoginSelection } from './native-login.ts';
 import { steerReceipt, type SteerReceipt, type LoginResult } from './login-history.ts';
@@ -27,15 +29,17 @@ const readable = ['.', 'README*.md', 'LICENSE', 'package.json', 'tsconfig.json',
   ...['src', 'test', 'tests', 'docs'].flatMap(dir => [dir, dir + '/*'])];
 
 export function loginConfig(model: string, integration: string, mode: string,
-  input: Pick<Input, 'submitProposal' | 'checkout' | 'context' | 'image' | 'systemInstructions' | 'projection'> = {}) {
-  const { submitProposal: proposal, checkout: write, context, image, systemInstructions: extraSystem, projection } = input;
+  input: Pick<Input, 'submitProposal' | 'checkout' | 'context' | 'image' | 'systemInstructions' | 'projection' | 'shell'> = {}) {
+  const { submitProposal: proposal, checkout: write, context, image, systemInstructions: extraSystem, projection, shell } = input;
   if (!loginModel(model) || !catalogId(integration)) throw new OpenCodeFailure('opencode_model');
   const provider = model.slice(0, model.indexOf('/'));
   if (proposal && write) throw new OpenCodeFailure('opencode_denied');
+  if (shell && !projection) throw new OpenCodeFailure('opencode_denied');
   if (projection && (proposal || write || context || image)) throw new OpenCodeFailure('opencode_denied');
   if (context && (write || proposal || !context.context || !context.openLogin)) throw new OpenCodeFailure('opencode_denied');
   const paths = proposal || write || context || image ? [] : readable;
-  const names = write ? [workspaceTool] : projection ? projectionToolNames : context?.toolNames.map(name => context.serverName + '_' + name) ?? [];
+  const names = write ? [workspaceTool] : shell ? [...projectionToolNames, shellToolName]
+    : projection ? projectionToolNames : context?.toolNames.map(name => context.serverName + '_' + name) ?? [];
   const permissions = [{ action: '*', resource: '*', effect: 'deny' },
     ...names.map(action => ({action, resource:'*', effect:'allow'})),
     ...paths.map(resource => ({ action: 'read', resource, effect: 'allow' }))];
@@ -43,6 +47,7 @@ export function loginConfig(model: string, integration: string, mode: string,
   const baseSystem = image ? 'Inspect only the attached image. Do not call tools or repeat encoded data.' : write ? 'Use octopus_workspace for all project access. Inspect the isolated copy, edit files and run checks using Bash, Python or Node. No network. Report the files changed and the results of checks.'
     : context ? 'Inspect the approved DSH project sources with the supplied read-only tools. Summarize findings and cite paths or IDs. Never quote raw tool output.'
     : proposal ? 'Return only the requested replacement JSON. No tools or filesystem access.'
+    : shell ? 'Use read, octopus_workspace_list, octopus_workspace_search and octopus_workspace_shell on the same filtered read-only /workspace. Only /tmp is writable and resets after each command. No network, Git history, host credentials or project writes.'
     : projection ? 'Use octopus_workspace_list and octopus_workspace_search for paged path discovery and literal text search. Use read for details. Only filtered files in /workspace are available. No shell or writes.'
     : 'Inspect the read-only source projection at /workspace with read. Report missing files and limits.';
   const cleanedExtra = !image && !proposal && extraSystem ? extraSystem.trim().slice(0, 4000) : '';
@@ -70,11 +75,13 @@ type Input = Pick<OpenCodeTurn, 'onEvent' | 'turnSkill' | 'effort' | 'image' | '
   prompt: string;
   systemInstructions?: string;
   deferCommit?: boolean;
+  retainData?(directory: FileHandle, verify: () => void): void;
   command: string; signal: AbortSignal; workspace: FileHandle; login: LoginSelection;
   checkWorkspace(completed?: boolean): void;
   submitProposal?: () => void;
   checkout?: string;
   projection?: boolean;
+  shell?: boolean;
   context?: OpenCodeMcpGrant;
   setup?: WorkspaceSetup;
   direct?: boolean;
@@ -144,16 +151,29 @@ export async function loginSession(input: Input) {
   const uid = process.getuid?.();
   if (process.platform !== 'linux' || process.arch !== 'x64' || uid === undefined || uid !== process.geteuid?.() ||
       process.env.OPENCODE_DB || process.env.OPENCODE_TEST_HOME) throw new OpenCodeFailure('opencode_sandbox');
+  let verifyData: (() => void) | undefined;
   const check = (finished = false) => {
     signal.throwIfAborted();
     login.check();
     input.checkWorkspace(finished);
+    verifyData?.();
   };
-  check();
+  workspaceGuard('submit', check);
   const source = await realpath(fdPath(input.workspace));
   const storage = await openNativeDirectory('data', homedir(), uid, signal, source);
-  await using directory = storage.directory;
-  const { path: data, st } = storage;
+  const { path: data, st, directory } = storage;
+  await using localDirectory = input.retainData ? undefined : directory;
+  // Keep the original inode pinned across ACP cleanup and deferred publication.
+  // A live catalog with the same model may belong to a replacement directory.
+  verifyData = () => {
+    try {
+      const now = lstatSync(data, { bigint: true });
+      if (nativeDirectoryPath(homedir()) === data && now.isDirectory() && now.dev === st.dev && now.ino === st.ino &&
+          realpathSync.native(data) === data && realpathSync.native(fdPath(directory)) === data) return;
+    } catch { /* Never expose native paths. */ }
+    throw new OpenCodeFailure('opencode_session_mismatch');
+  };
+  input.retainData?.(directory, verifyData);
   const identity = [data, st.dev, st.ino].join('/');
   const { previous } = login;
   if (previous && previous.data !== identity) throw new OpenCodeFailure('opencode_session_mismatch');
@@ -164,7 +184,7 @@ export async function loginSession(input: Input) {
   const temp = await mkdtemp(join(tempRoot, 'octo-login-'));
   let bridge: Awaited<ReturnType<typeof openLoginWorkspace>> | undefined;
   try {
-    if (input.checkout) bridge = await openLoginWorkspace(input.checkout, signal, () => check(true), source, temp, input.setup);
+    if (input.checkout) bridge = await openLoginWorkspace(input.checkout, signal, () => check(true), source, temp, input.setup, login.revalidate);
     const workspace = join(temp, 'workspace');
     const config = join(temp, 'opencode.json');
     const passwd = join(temp, 'passwd');
@@ -179,7 +199,8 @@ export async function loginSession(input: Input) {
       const index = input.projection ? contextProjection() : undefined;
       await projectWorkspace(input.workspace, workspace, signal, index?.add ?? input.context?.context?.addFile)
         .catch(() => { throw new OpenCodeFailure('opencode_workspace'); });
-      if (index) bridge = await openProjectionWorkspace(index, signal, () => check(true));
+      if (index) bridge = await openProjectionWorkspace(index, signal, () => check(true),
+        input.shell ? await readOnlyShell(workspace) : undefined, login.revalidate);
     }
     const args = ['--unshare-all', '--share-net', '--unshare-user', '--disable-userns', '--die-with-parent',
       '--new-session', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--clearenv',
@@ -208,10 +229,9 @@ export async function loginSession(input: Input) {
       // bwrap resolves a path. Recheck after preflight, projection and CLI verification.
       const current = await openNativeDirectory('data', homedir(), uid, signal, source);
       await current.directory.close();
-      if (current.path !== data || current.st.dev !== st.dev || current.st.ino !== st.ino ||
-          await realpath(fdPath(directory)).catch(() => undefined) !== data)
+      if (current.path !== data || current.st.dev !== st.dev || current.st.ino !== st.ino)
         throw new OpenCodeFailure('opencode_session_mismatch');
-      check();
+      workspaceGuard('submit', check);
       const { child, stop } = spawnOwnedProcess(bwrap, args, '/', {}, { useDelegation: false, pinnedFile: cli.fd });
       const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
       const steering = new AbortController();
@@ -248,7 +268,7 @@ export async function loginSession(input: Input) {
       try {
         let completed: LoginResult | undefined;
         const result = await exchange(child, signal, {
-          model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { check(); input.submitProposal?.(); },
+          model: login.model, prompt: input.prompt, ...(input.effort && {effort:input.effort}), ...(input.image && {image:input.image}), checkWorkspace() { workspaceGuard('submit', check); input.submitProposal?.(); },
           ...(input.context && { mcp: input.context }), ...(previous && { thread: previous.thread }), ...(input.turnSkill && { turnSkill: input.turnSkill }),
           ...(input.turnIndex !== undefined && { turnIndex: input.turnIndex }),
           ...(input.onEvent && { onEvent: input.onEvent }),
@@ -257,13 +277,13 @@ export async function loginSession(input: Input) {
           ...(input.requireLoad && { requireLoad: true }), completed(value) { completed = value; } });
         await finishSteering();
         if (completed && receipts.length) completed.steers = receipts;
-        check(true);
+        workspaceGuard('finish', () => check(true));
         const bindOutcome = !input.image && !input.submitProposal && result.declared.loadSession && !!completed
           ? await login.bind(signal, result.thread, mode, identity, completed, input.deferCommit ? { deferCommit: true } : undefined)
           : false;
         const bound = Boolean(bindOutcome);
         const commitBinding = typeof bindOutcome === 'function' ? bindOutcome : undefined;
-        check(true);
+        workspaceGuard('commit', () => check(true));
         if (!bound && (previous || input.requireLoad)) throw new OpenCodeFailure('opencode_session_mismatch');
         return { ...result, bound, ...(commitBinding ? { commitBinding } : {}) };
       } finally { stop(); await finishSteering(); await closed; }

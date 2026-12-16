@@ -18,7 +18,8 @@ const binding = z.strictObject({
   data: z.string().startsWith('/'),
   history: z.strictObject({ digest, count: z.number().int().positive().lte(2000), replay: digest, output: z.union([digest,z.literal('')]) }),
 });
-const document = z.strictObject({ version: z.literal(1), command: digest, threads: z.array(binding).max(512) });
+export const loginBindingLimit = 512;
+const document = z.strictObject({ version: z.literal(1), command: digest, threads: z.array(binding).max(loginBindingLimit) });
 type Stored = z.infer<typeof binding>;
 export type LoginBinding = Omit<Stored,'workspace'> & { workspace: { path: string; dev: bigint; ino: bigint } };
 const maxBytes = 4 * 1024 * 1024;

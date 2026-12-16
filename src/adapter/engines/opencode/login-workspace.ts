@@ -11,7 +11,8 @@ import { nativeExcludedName, snapshotDependencies, withNativeParent } from '../.
 import { DEFAULT_WORKTREE_SHARED_DIRS, runNativeGit } from '../../dsh/local-agent-worktree.ts';
 import { type contextProjection, projectionTools, schema } from '../../dsh/opencode-projection.ts';
 import { z } from 'zod';
-import { OpenCodeFailure, type OpenCodeCode } from '../../../core/opencode.ts';
+import { OpenCodeFailure, workspaceGuard, type OpenCodeCode } from '../../../core/opencode.ts';
+import type { LoginSelection } from './native-login.ts';
 import { assertTrustedDirectory, trustedFile } from './sandbox.ts';
 
 const name = 'octopus';
@@ -159,7 +160,7 @@ export interface WorkspaceSetup {
 }
 
 export async function openLoginWorkspace(checkout: string, signal: AbortSignal, check: () => void,
-  source: string, temp: string, setup?: WorkspaceSetup) {
+  source: string, temp: string, setup?: WorkspaceSetup, revalidate?: LoginSelection['revalidate']) {
   const shares = new Map<string,string>();
   // Apply the global defaults only to isolated worktrees. Never give a shell a
   // symlink to the user's checkout. Each turn gets a new read-only snapshot.
@@ -184,9 +185,11 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
   }
   const run = await commandRunner(checkout, shares, temp, signal);
   if (setup?.command) {
-    check();
+    await revalidate?.(signal, 'before_tool');
+    workspaceGuard('before_tool', check);
     const result = JSON.parse(await run(setup.command, signal));
-    check();
+    await revalidate?.(signal, 'after_tool');
+    workspaceGuard('after_tool', check);
     if (result.exitCode !== 0) throw new PreparationRefused('OpenCode isolated worktree setup failed.');
   }
   const tools = [schema('workspace', 'Run one Bash command in the isolated writable /workspace. Use cat, find, sed, Python or Node to inspect, edit files and test. No network, Git or host credentials.',
@@ -198,20 +201,30 @@ export async function openLoginWorkspace(checkout: string, signal: AbortSignal, 
   }, () => {
     for (const path of shares.keys())
       withNativeParent(checkout, path, false, [], destination => rmdirSync(destination));
-  });
+  }, revalidate);
 }
 
-export function openProjectionWorkspace(index: ReturnType<typeof contextProjection>, signal: AbortSignal, check: () => void) {
-  return openWorkspaceServer(signal, check, projectionTools, true, async (tool, args) => {
+export function openProjectionWorkspace(index: ReturnType<typeof contextProjection>, signal: AbortSignal, check: () => void,
+  shell?: (script: string, active: AbortSignal) => Promise<string>, revalidate?: LoginSelection['revalidate']) {
+  const tools = shell ? [...projectionTools, schema('workspace_shell',
+    'Inspect filtered read-only /workspace with POSIX sh, cat, find, grep, sed, ls, head, tail, wc and sort. Private temporary /tmp per call. No network, Git history or credentials.',
+    { command: { type: 'string', minLength: 1, maxLength: 65536 } }, ['command'])] : projectionTools;
+  return openWorkspaceServer(signal, check, tools, true, async (tool, args, active) => {
+    if (tool === 'workspace_shell' && shell) {
+      const input = command.safeParse(args);
+      if (!input.success) throw new OpenCodeFailure('opencode_workspace_request');
+      return shell(input.data.command, active);
+    }
     if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => k !== 'query' && k !== 'offset'))
       throw new OpenCodeFailure('opencode_workspace_request');
     try { return index.query(tool, args as Record<string, unknown>, () => {}); }
     catch { throw new OpenCodeFailure('opencode_workspace_request'); }
-  }, index.clear);
+  }, index.clear, revalidate);
 }
 
 async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools: ReturnType<typeof schema>[], readOnly: boolean,
-  run: (tool: string, args: unknown, signal: AbortSignal) => Promise<string>, cleanup: () => void) {
+  run: (tool: string, args: unknown, signal: AbortSignal) => Promise<string>, cleanup: () => void,
+  revalidate?: LoginSelection['revalidate']) {
   signal.throwIfAborted();
   const token = 'Bearer ' + randomBytes(32).toString('hex');
   const lifetime = new AbortController();
@@ -220,7 +233,7 @@ async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools
   const ready = Promise.withResolvers<void>();
   let pending: Promise<string> | undefined;
   // The client may collapse a local MCP error to an opaque failed ACP event.
-  // Preserve only the first host-authored code, never the request or exception.
+  // Preserve only the first host-authored diagnostic, never the request or peer error.
   let failure: OpenCodeFailure | undefined;
   const record = (code: OpenCodeCode) => failure ??= new OpenCodeFailure(code);
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10000 }, async (req, res) => {
@@ -269,20 +282,30 @@ async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools
         record('opencode_denied');
         return reply(403);
       }
-      stage = 'opencode_workspace_guard';
-      check();
       stage = 'opencode_workspace_execution';
-      pending = run(params.name, params.arguments === undefined ? {} : params.arguments, active);
+      // Reserve the single call slot through both asynchronous login checks.
+      pending = (async () => {
+        await revalidate?.(active, 'before_tool');
+        active.throwIfAborted();
+        if (!armed || failure) throw denied();
+        workspaceGuard('before_tool', check);
+        const text = await run(params.name, params.arguments === undefined ? {} : params.arguments, active);
+        await revalidate?.(active, 'after_tool');
+        return text;
+      })();
       try {
         const text = await pending;
         active.throwIfAborted();
-        stage = 'opencode_workspace_guard';
-        check();
+        if (!armed || failure) throw denied();
+        workspaceGuard('after_tool', check);
         return ok({ content: [{ type: 'text', text }] });
       } finally { pending = undefined; }
     } catch (error) {
       const code = error instanceof OpenCodeFailure ? error.code : stage;
-      if (armed && !active.aborted) record(code);
+      if (armed && !active.aborted) {
+        if (error instanceof OpenCodeFailure && error.guardStage) failure ??= error;
+        else record(code);
+      }
       if (requestId === undefined) return reply(400);
       const invalid = code === 'opencode_workspace_request';
       reply(200, { jsonrpc: '2.0', id: requestId, error: {
@@ -298,6 +321,7 @@ async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools
     if (!address || typeof address === 'string') throw denied();
     return {
       readOnly,
+      toolNames: tools.map(tool => name + '_' + tool.name),
       get failure() { return failure; },
       descriptor: { type: 'http', name, url: 'http://127.0.0.1:' + address.port + '/mcp',
         headers: [{ name: 'Authorization', value: token }] },
@@ -313,13 +337,14 @@ async function openWorkspaceServer(signal: AbortSignal, check: () => void, tools
       },
       arm() {
         if (!listed || armed || active.aborted) throw new OpenCodeFailure('opencode_mcp_handshake');
-        check();
+        workspaceGuard('arm', check);
         armed = true;
       },
       finish() {
         if (failure) throw failure;
         if (!armed || pending || active.aborted) throw denied();
         armed = false;
+        workspaceGuard('finish', check);
       },
       async close() {
         armed = false;

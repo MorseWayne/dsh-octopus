@@ -74,14 +74,17 @@ async function offlineProvider(t: TestContext, command: string, onCall?: (index:
     const main = projection || tools.includes('octopus_workspace');
     const output = data.messages.find((m:any)=>m.role==='tool');
     const useTool = main && !output;
+    const shell = tools.includes('octopus_workspace_shell');
     if (projection) {
+      assert.equal(shell, !!command);
       assert.ok(tools.includes('octopus_workspace_list'));
       assert.ok(!tools.includes('octopus_workspace') && !tools.includes('bash'));
     }
     if (main) await onCall?.(++calls, data.messages);
     if (main && output && JSON.stringify(output).includes('CHECK-PASSED')) completed = true;
     const answer = useTool ? {role:'assistant',tool_calls:[{index:0,id:'call_fixture',type:'function',
-      function:projection ? {name:'octopus_workspace_search',arguments:JSON.stringify({query:'lookupMarker'})}
+      function:shell ? {name:'octopus_workspace_shell',arguments:JSON.stringify({command})}
+        : projection ? {name:'octopus_workspace_search',arguments:JSON.stringify({query:'lookupMarker'})}
         : {name:'octopus_workspace',arguments:JSON.stringify({command})}}]}
       : {role:'assistant',content:main ? 'Workspace verified' : images.length ? 'Images verified' : 'A test title'};
     const base = {id:'chatcmpl-fixture',model:'alpha',created:1700000000};
@@ -193,6 +196,30 @@ test('real read-only OpenCode discovers projected text without a writable worksp
     constraints:{writeMode:'read-only', requiresDirectoryListing:true, requiresWorkspaceSearch:true} });
   assert.equal(result.status,'completed');
   assert.equal(f.local.tracker.get(result.runId)?.readOnly,true);
+  check();
+});
+
+test('real signed-in read-only shell gets only the filtered snapshot', {
+  skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1', timeout:45000,
+}, async t => {
+  const {fixture} = await loadSignedCli();
+  const {check} = await offlineProvider(t, [
+    'set -e', 'test ! -e .git', 'test ! -e /native', 'test ! -e /proc', 'test ! -e /bin/git',
+    'test ! -e src/credentials.ts', 'test ! -e src/hidden.ts',
+    'test -z "${HOME+x}${OPENCODE_CONFIG_CONTENT+x}${XDG_DATA_HOME+x}"',
+    'if (echo bad >src/marker.ts) 2>/dev/null; then exit 1; fi',
+    'cat src/marker.ts >/tmp/marker', 'cat /tmp/marker',
+  ].join('\n'));
+  const f = await fixture(t, process.env.OPENCODE_SMOKE_BIN || join(homedir(), '.opencode/bin/opencode'));
+  await mkdir(join(f.project,'src'));
+  await writeFile(join(f.project,'src/marker.ts'), 'CHECK-PASSED');
+  await writeFile(join(f.project,'src/credentials.ts'), 'private');
+  await writeFile(join(f.project,'src/hidden.ts'), 'password = "hidden"');
+  const result = await f.dispatch({agent:'opencode',model:'studio/alpha',category:'scout',prompt:'Inspect the projection',
+    constraints:{writeMode:'read-only',requiresShell:true}});
+  assert.equal(result.status,'completed');
+  assert.equal(f.local.tracker.get(result.runId)?.readOnly,true);
+  assert.equal(await readFile(join(f.project,'src/marker.ts'),'utf8'),'CHECK-PASSED');
   check();
 });
 

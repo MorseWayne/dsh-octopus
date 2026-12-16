@@ -1,6 +1,7 @@
 import { catalogId, catalogModel } from './opencode-providers.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from './local-agents.ts';
-import type { ScenarioRouteRule } from './scenario-routing.ts';
+import type { RoutingConfig } from './routing-policy.ts';
+import { scenarioGroup, scenarioRule, type ScenarioRouteRule } from './scenario-routing.ts';
 
 export const OPENCODE_LOGIN_PATH = 'api/octopus/opencode/native-login';
 
@@ -46,6 +47,47 @@ export function mayUseNativeLogin(agent: string | undefined, model: string | und
   const endpoints = [rule?.primary, rule?.fallback].filter(e => e?.channel === 'local' && e.agent === 'opencode');
   if (endpoints.length) return endpoints.some(e => e?.channel === 'local' && !e.accountId && loginModel(e.model));
   return automatic && (agent === 'opencode' || (!rule?.primary && !rule?.fallback));
+}
+
+// A saved endpoint and an explicitly named pair are both billed as
+// 'explicit'. Only the former depends on the saved endpoint.
+export function loginRouteGuard(config: RoutingConfig, category: string, model: string,
+  source: 'named' | 'scenario' | 'automatic' | 'resume', writable: boolean, implicitEffort?: string) {
+  const matches = (endpoint: ScenarioRouteRule['primary']) => endpoint?.channel === 'local' &&
+    endpoint.agent === 'opencode' && endpoint.model === model && endpoint.accountId === undefined;
+  const original = scenarioRule(config.scenarioRoutes, category);
+  // Naming a model can still inherit a fixed effort, even without a saved endpoint.
+  const inherited = source === 'named' && implicitEffort && implicitEffort !== 'auto' && original?.effort === implicitEffort;
+  const slot = matches(original?.primary) ? 'primary' : 'fallback';
+  function policy(current: RoutingConfig) {
+    const local = current.localAgents;
+    const entry = local?.agents.opencode;
+    const routes = current.scenarioRoutes;
+    const rule = scenarioRule(routes, category);
+    const origin = [category, scenarioGroup(category)?.id, '*'].find(key => {
+      const row = key && routes?.[key];
+      return row && (row.needsLocalTarget || row.primary || row.fallback);
+    });
+    const endpoint = rule?.[slot];
+    if (!local || !entry?.enabled || (source === 'automatic' && !entry.autoParticipate) ||
+        (source === 'scenario' && (!origin || !matches(endpoint)))) return;
+    // A fallback relies on the primary probe. A saved local endpoint
+    // participates independently of the agent's automatic routing preference.
+    const primary = source === 'scenario' && slot === 'fallback' ? rule?.primary : undefined;
+    const primaryAgent = primary?.channel === 'local' ? local.agents[primary.agent] : undefined;
+    return JSON.stringify([
+      entry.command, current.behavior, current.custom.find(row => row.id === category),
+      current.builtins[category as keyof RoutingConfig['builtins']],
+      source === 'scenario' && [origin, slot, endpoint, rule?.effort, primary,
+        primaryAgent?.enabled, primaryAgent?.enabled && primaryAgent.command],
+      inherited && rule?.effort,
+      source === 'automatic' && rule,
+      source !== 'resume' && current.effortProfile,
+      writable && [local.writePolicy, local.worktreeSharedDirs, local.worktreeSetupCommand, local.worktreeSyncUncommitted],
+    ]);
+  }
+  const expected = policy(config);
+  return (current: RoutingConfig) => expected !== undefined && policy(current) === expected;
 }
 
 // Shared by the Host and owner UI. A native catalog cannot override a Zen

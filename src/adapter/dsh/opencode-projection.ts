@@ -1,4 +1,4 @@
-// The index receives only bytes already copied into this sandbox. No query
+// The index and the physical read-only snapshot use the same admission check. No query
 // argument is ever resolved as a path, opened or passed to another process.
 import { safeSlice } from '../../core/local-agent-runs.ts';
 
@@ -24,9 +24,31 @@ export function queryArg(value: unknown) {
   return value.trim();
 }
 
-export function safeText(text: string) {
-  return !/[\p{Cs}\uFFFD\x00-\x08\x0B\x0C\x0E-\x1F]/u.test(text) &&
-    !/(?:-----BEGIN [^-]*PRIVATE KEY|\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|AKIA[A-Z0-9]{16}|Bearer\s+[\w./+~-]{8,})|\b(?:password|api[_-]?key|access[_-]?token|secret|authorization)["']?\s*[:=]\s*["']?[^\s"'{}]{4,})/i.test(text);
+// Include common TS and Python type annotations on credential assignments.
+const credentialLiteral = /\b[\w$-]{0,128}(?:password|secret|token|api[_-]?key|authorization)["'`]?\s*(?::\s*(?:string|str)\s*=|[:=])\s*(?:[bruf]{0,2}(?:'''|""")|`(?!`)|"(?!")|'(?!')|process\.env\.[\w$]+\s*(?:\|\||\?\?))/i;
+const credentialAssignment = /\b(?:password|api[_-]?key|access[_-]?token|secret|authorization)["']?\s*(:\s*(?:string|str)\s*=|[:=])\s*/gi;
+
+export function safeText(text: string, sourcePath?: string) {
+  if (/[\p{Cs}\uFFFD\x00-\x08\x0B\x0C\x0E-\x1F]/u.test(text) || credentialLiteral.test(text) ||
+      /(?:-----BEGIN [^-]*PRIVATE KEY|\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|AKIA[A-Z0-9]{16}|Bearer\s+[\w./+~-]{8,}))/i.test(text)) return false;
+  const script = sourcePath === undefined || /\.[cm]?[jt]sx?$/i.test(sourcePath);
+  for (const match of text.matchAll(credentialAssignment)) {
+    const value = text.slice(match.index + match[0].length);
+    // A newline alone does not terminate an expression. Require a delimiter
+    // or end of input so a continuation cannot hide a literal fallback.
+    if (script && /^process\.env\.[A-Za-z_$][\w$]*(?:[ \t]*[;,}]|\s*$)/.test(value)) continue;
+    if (match[1] === ':') {
+      if ((script || /\.py$/i.test(sourcePath ?? '')) && /^(?:string|str)[ \t]*(?:[;,}\r\n]|$)/.test(value)) continue;
+      // A closing parenthesis or union alone is not evidence of a declaration.
+      if (script) {
+        const prefix = text.slice(Math.max(0, match.index - 160), match.index);
+        if (/\bfunction\s+[\w$]+\s*\(\s*$/.test(prefix) && /^string\s*\)\s*\{/.test(value)) continue;
+        if (/\binterface\s+[\w$]+\s*\{\s*$/.test(prefix) && /^string\s*\|\s*null\s*[;}]/.test(value)) continue;
+      }
+    }
+    if (/^["']?[^\s"'{}]{4,}/.test(value)) return false;
+  }
+  return true;
 }
 
 export const workspaceTools = [
@@ -43,14 +65,22 @@ export const workspaceTools = [
 export const projectionTools = workspaceTools.filter(t => t.name === 'workspace_list' || t.name === 'workspace_search');
 export const projectionToolNames = projectionTools.map(t => 'octopus_' + t.name);
 
+export const shellToolName = 'octopus_workspace_shell';
+
+export function projectedText(path: string, data: Buffer) {
+  if (path.length > 320 || /[\\\p{Cc}\p{Cs}\uFFFD]/u.test(path) || !safeText(path) ||
+      /(?:^|\/)(?:\.|credentials?(?:\b|_)|secrets?(?:\b|_)|private[-_]key(?:\b|_)|id_(?:rsa|ed25519)(?:\b|_)|(?:access[-_]|refresh[-_])?tokens?(?:\b|_))/i.test(path)) return;
+  const text = data.toString('utf8');
+  if (!safeText(text, path) || /\bgithub_pat_[\w-]{12,}/i.test(text)) return;
+  return text;
+}
+
 export function contextProjection() {
   const files = new Map<string, string>();
   const discovered = new Set<string>();
   const add = (path: string, data: Buffer) => {
-    if (path.length > 320 || /[\\\p{Cc}\p{Cs}\uFFFD]/u.test(path) || !safeText(path) ||
-        /(?:^|\/)(?:\.|credentials?\b|secrets?\b|private[-_]key\b|tokens?\b)/i.test(path)) return;
-    const text = data.toString('utf8');
-    if (safeText(text)) files.set(path, text);
+    const text = projectedText(path, data);
+    if (text !== undefined) files.set(path, text);
   };
 
   function query(name: string, args: Fields, remember: (text: string) => void) {

@@ -1,7 +1,8 @@
+import { projectedText } from '../../dsh/opencode-projection.ts';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, opendir, readFile, realpath, writeFile, type FileHandle } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 
 export const fdPath = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
 export const mountId = async (handle: FileHandle) => {
@@ -65,7 +66,6 @@ export async function projectWorkspace(root: FileHandle, dest: string, signal: A
         if (await mountId(pinned) !== sourceMount) continue;
         const out = join(target, entry.name);
         if (directory && st.isDirectory()) {
-          await mkdir(out);
           await visit(pinned, out, depth + 1);
         } else if (!directory && st.isFile() && st.nlink === 1 && st.size <= 1024 * 1024) {
           if ((bytes += st.size) > 32 * 1024 * 1024) throw new Error('OpenCode workspace exceeds 32 MiB');
@@ -76,9 +76,14 @@ export async function projectWorkspace(root: FileHandle, dest: string, signal: A
             if (bytesRead !== st.size) throw new Error('OpenCode workspace changed during projection');
             if (proposal && createHash('sha256').update(data).digest('hex') !== proposal.sha256)
               throw new Error('OpenCode proposal source changed');
+            const path = relative(dest, out);
+            // Materialize only admitted files and their ancestors. Even an
+            // empty directory name can leak a rejected path to read or find.
+            if (!proposal && projectedText(path, data) === undefined) continue;
+            await mkdir(dirname(out), { recursive: true, mode: 0o700 });
             projected = true;
             await writeFile(out, data, { flag: 'wx', mode: 0o400 });
-            if (typeof mode === 'function') mode(relative(dest, out), data);
+            if (typeof mode === 'function') mode(path, data);
           } finally { await input.close(); }
         }
       } finally { await pinned.close(); }

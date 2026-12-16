@@ -4,7 +4,7 @@ import { allowedOpenCodeModel, isOpenCodeModelId, isOpenCodeModelRef, openCodeMe
 import { nativeLoginModel } from './opencode-login.ts';
 import { benchmarkOrder, basisCopy, type SelectionBasis, type Measurement, type BenchmarkCoverage } from './combination-benchmarks.ts';
 import { agyDispatchGuidance, unavailableOperations } from './local-task-capabilities.ts';
-import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, openCodeNativeManifest, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
+import { BUILTIN_AGENT_MANIFESTS, builtinManifest, executorRefusal, openCodeNativeManifest, openCodeReadOperations, manifestRefusal, inferModelQuotaGroup, isValidAgentId, type DelegatedApprovalPolicy, type AgentAccountStatus, type AgentCapabilityManifest, type AgentQuotaHealth, type RouteDecisionExplanation, type TaskConstraints } from './agent-adapter.ts';
 import { atlasForRoute } from './capability-atlas.ts';
 import { BUILTIN_IDS, CUSTOM_ID_PATTERN, isBuiltinId } from './categories.ts';
 import { PreparationRefused } from './dispatch-receipt.ts';
@@ -166,6 +166,7 @@ export interface LocalAgentStatus {
   manifest?: AgentCapabilityManifest;
   /** Probe evidence only. Dispatch must still obtain a turn-scoped grant. */
   verifiedMcpBridge?: 'http';
+  verifiedReadOnlyShell?: true;
   atlasProvider?: string;
   accounts?: readonly AgentAccountStatus[];
   id: LocalAgentId;
@@ -1258,8 +1259,15 @@ function rankedLocalTargets(config: LocalAgentsConfig, statuses: readonly LocalA
       reject('missing-capability', 'OpenCode native writes require a text turn without external tools.'); continue;
     }
     const routeManifest = native ? openCodeNativeManifest(manifest) : manifest;
+    const operations = native ? routeManifest?.workspaceOperations : !canQuery ? undefined
+      : agent !== 'opencode' ? advertised?.workspaceOperations
+      : openCodeReadOperations(advertised, status);
+    if (agent === 'opencode' && boundary === 'read-only' && constraints?.requiresShell &&
+        request.openCodeUse && request.openCodeUse !== 'resume') {
+      reject('missing-capability', 'OpenCode requiresShell needs a standalone read-only workspace turn.'); continue;
+    }
     const missing = executorRefusal(agent, routeManifest, boundary, constraints, native)
-      ?? unavailableOperations(agent, (native ? routeManifest : canQuery ? advertised : undefined)?.workspaceOperations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
+      ?? unavailableOperations(agent, operations, boundary === 'read-only', request.approvalPolicy === 'file-only', constraints)
       ?? manifestRefusal(routeManifest, constraints, status);
     if (missing) { reject('missing-capability', missing); continue; }
     if (requestedEffort && explicit?.impliedEffort && requestedEffort !== explicit.impliedEffort)

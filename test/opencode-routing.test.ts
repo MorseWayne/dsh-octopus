@@ -220,6 +220,29 @@ test('a fresh user selects and saves the full keyless ID without an account or a
   editor.dispose();
 });
 
+test('read-only shell routing requires native tools, a verified sandbox and the registered projection', () => {
+  const entry = { id:'studio/chat', label:'studio/chat', efforts:[],
+    openCode:{ anonymous:false, price:'unknown', origin:'native', workspaceTool:true } } as const;
+  const manifest = { ...BUILTIN_AGENT_MANIFESTS.opencode, workspaceOperations:{
+    readOnly:['requiresDirectoryListing','requiresWorkspaceSearch'], writable:[],
+  }} as const;
+  const base: LocalAgentStatus = { ...status(), manifest, models:[free,{...entry,efforts:[]}],
+    declared:{httpMcp:true,loadSession:true,resume:false,fork:false,image:false} };
+  const choose = (status: LocalAgentStatus, extra = {}) => selectLocalAgentTarget(settings(true), [status], {
+    ...request, constraints:{writeMode:'read-only',requiresShell:true}, manifests:{opencode:manifest}, ...extra,
+  });
+  const verified = {...base, verifiedReadOnlyShell:true as const};
+  assert.equal(choose(verified).model,entry.id);
+  assert.throws(() => choose(base), /requiresShell/);
+  assert.throws(() => choose(verified, {agent:'opencode',requestedModel:free.id}), /requiresShell/);
+  assert.throws(() => choose(verified, {manifests:BUILTIN_AGENT_MANIFESTS}), /requiresShell/);
+  assert.throws(() => choose({...verified,signedIn:false}));
+  assert.throws(() => choose({...verified,declared:{...base.declared!,httpMcp:false}}), /requiresShell/);
+  for (const openCodeUse of ['image','edit','context','skill'])
+    assert.throws(() => choose(verified,{agent:'opencode',requestedModel:entry.id,openCodeUse}));
+  assert.equal(choose(base,{constraints:{writeMode:'read-only',requiresWorkspaceSearch:true}}).model,entry.id);
+});
+
 test('automatic OpenCode can choose signed-in models alongside a keyless default, while explicit routes stay independent', () => {
   const signed = (id: string) => ({ id, label: id, efforts: [],
     openCode: { anonymous: false, price: 'unknown' as const, origin: 'native' as const } });

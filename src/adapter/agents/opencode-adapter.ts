@@ -13,13 +13,14 @@ import type { AgentAdapter, LocalAgentExecutionRequest } from './types.ts';
 import { isProtectedExternalReadPath } from '../engines/agy/runtime/permission-manager.ts';
 import { startOpenCodeProbeBridge } from '../dsh/local-agent-bridge.ts';
 import { assertTrustedDirectory, sandboxSession, type SandboxSession } from '../engines/opencode/sandbox.ts';
-import { allowedOpenCodeModel, isOpenCodeModelId, OPEN_CODE_VERSION, supportedOpenCodeVersion, openCodeAbort, OpenCodeFailure, openCodeMessage,
+import { allowedOpenCodeModel, isOpenCodeModelId, OPEN_CODE_VERSION, supportedOpenCodeVersion, openCodeAbort, OpenCodeFailure, openCodeMessage, workspaceGuard,
   hasOpenCodeExplicitTarget, isPaidZenModel, openCodeExplicitTarget, openCodeModelAvailable, openCodeReady, openCodeSupportsMcp,
   type OpenCodeCode } from '../../core/opencode.ts';
 import { LOCAL_AGENT_STATUS_TTL_MS, type LocalAgentStatus } from '../../core/local-agents.ts';
 import { openCodeInventory, type OpenCodeSelection } from '../engines/opencode/catalog.ts';
 import type { OpenCodeAccount, OpenCodeIdentityService } from '../engines/opencode/identities.ts';
 import { verifiedImageModel } from '../engines/opencode/image.ts';
+import { probeReadOnlyShell } from '../engines/opencode/read-only-shell.ts';
 import { loginSession } from '../engines/opencode/login-session.ts';
 import { loginTurn, type NativeLogin } from '../engines/opencode/native-login.ts';
 
@@ -300,6 +301,8 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
     const direct = !!run.openCodeDirect;
     const write = !!native || direct;
     const context = run.capabilityBridge?.openCode;
+    if (turn?.shell && (!turn.projection || context || write || run.turnSkill || run.requiresMcpBridge || run.capabilityBridge))
+      throw new OpenCodeFailure('opencode_denied');
     if (run.requiresMcpBridge || run.capabilityBridge) {
       if (!run.requiresMcpBridge || !context?.context || !context.openLogin || write || run.openCodeProposal)
         throw new OpenCodeFailure('opencode_denied');
@@ -330,8 +333,10 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       // Probe freshness gates submission. It is not a deadline for a billed turn.
       if (!completed) {
         const age = Date.now() - (latest?.probedAt ?? 0);
-        if (!latest || latest.command !== run.command || age < 0 || age >= LOCAL_AGENT_STATUS_TTL_MS ||
-            latest.models.some(row => row.id === run.cliModel)) throw new OpenCodeFailure('opencode_model');
+        if (!latest || latest.version !== turn.version || latest.command !== run.command ||
+            (turn.shell && !latest.verifiedReadOnlyShell) || ((turn.projection || write || context) && !latest.declared?.httpMcp) ||
+            (turn.image && !latest.declared?.image) || ((turn.previous || turn.requireLoad) && !latest.declared?.loadSession) ||
+            age < 0 || age >= LOCAL_AGENT_STATUS_TTL_MS || latest.models.some(row => row.id === run.cliModel)) throw new OpenCodeFailure('opencode_model');
       }
       const root = native?.repoRoot ?? run.cwd;
       const current = statSync(root, { bigint: true });
@@ -346,17 +351,33 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
       if (st.dev !== dev || st.ino !== ino) throw new OpenCodeFailure('opencode_workspace');
       const selection = login.select(run);
       try {
+        await using dataLifetime = new AsyncDisposableStack();
+        let verifyData: (() => void) | undefined;
         const signal = AbortSignal.any([caller, selection.signal]);
         const invoke = (checkout?: string) => loginSession({ command: run.command, login: selection, signal, workspace, checkWorkspace,
+          retainData(directory, verify) { dataLifetime.use(directory); verifyData = verify; },
           onLiveControl: run.onLiveControl, ...(run.turnIndex !== undefined && { turnIndex: run.turnIndex }),
-          ...(turn.projection && !context && { projection: true }),
+          ...(turn.projection && !context && { projection: true, shell: turn.shell }),
           ...(run.systemInstructions && { systemInstructions: run.systemInstructions }),
-          ...(write && { deferCommit: true }),
+          deferCommit: true,
           ...(run.openCodeImage && {image:run.openCodeImage}), ...(run.cliEffort && {effort:run.cliEffort}),
           ...(checkout && { checkout, direct }), ...(context && {context}), ...(turn.setup && { setup: turn.setup }), ...(run.openCodeProposal && { submitProposal: run.checkOpenCodeTurn }),
           ...(run.turnSkill && { turnSkill: run.turnSkill }), ...(turn.requireLoad && { requireLoad: true }),
           prompt: run.prompt, ...(run.onEvent && { onEvent: run.onEvent }) });
-        const verify = () => { selection.check(); checkWorkspace(true); };
+        const verify = () => workspaceGuard('commit', () => {
+          signal.throwIfAborted();
+          selection.check();
+          checkWorkspace(true);
+          verifyData?.();
+        });
+        // Finish async cleanup and re-read the live login immediately before
+        // publication. Keep the synchronous checks at every actual mutation.
+        const beforeCommit = async () => {
+          await workspace.close();
+          verify();
+          await selection.revalidate(signal, 'commit');
+          verify();
+        };
         if (write) {
           await mkdir(stateDir, { recursive: true, mode: 0o700 });
           await assertTrustedDirectory(stateDir, process.getuid!(), (await lstat('/')).uid);
@@ -364,7 +385,8 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         if (direct) {
           const { result, changed, outputs } = await withDirectWorkspace(path, stateDir, stateDir, signal, verify, invoke,
             changedFiles => run.onEvent?.({ kind: 'phase', summary: 'OpenCode direct publication complete', changedFiles }),
-            turn.previous?.directFiles);
+            turn.previous?.directFiles, beforeCommit);
+          verify();
           if (result.bound) {
             if (result.commitBinding) result.commitBinding(outputs);
             else selection.directPublished?.(outputs);
@@ -373,8 +395,9 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
             ...(result.bound && {threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
               ...(result.resumedVia && {resumedVia:result.resumedVia})}) };
         }
-        const result = native ? await withNativeWorkspace(native, stateDir, signal, verify, invoke) : await invoke();
-        signal.throwIfAborted();
+        const result = native ? await withNativeWorkspace(native, stateDir, signal, verify, invoke, undefined, beforeCommit) : await invoke();
+        if (!native) await beforeCommit();
+        verify();
         if (result.bound) result.commitBinding?.();
         return { response: result.answer, durationMs: Date.now() - start, ...(result.usage && { usage: result.usage }),
           ...(result.bound && { threadId: result.thread, continuationMode: turn.previous ? 'resumed_thread' as const : 'new_thread' as const,
@@ -385,7 +408,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
           selection.invalidate();
         throw error;
       } finally { selection.release(); }
-    } finally { await workspace.close(); }
+    } finally { if (workspace.fd !== -1) await workspace.close(); }
   }
   return { manifest, requiresExecutable: true, requiresParent: true,
     ...(login && { nativeLogin: { project: login.project, load: login.load, forget: login.forget } }),
@@ -396,11 +419,14 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
     },
     async probe(entry, options) {
       const current = ++generation;
-      latest = undefined;
+      // A concurrent native preview is not a revocation. Retain only
+      // same-command evidence until the replacement probe settles.
+      if (!login || !entry.enabled) latest = undefined;
       const base = { manifest, id: manifest.id, label: manifest.label, enabled: entry.enabled, models: [], probedAt: Date.now(), available: false };
       if (!entry.enabled) return projectProbeStatus(manifest, base);
       const unavailable = (code: OpenCodeCode) => ({ ...base, code, error: openCodeMessage(code) });
       const { command } = resolveLocalAgentCommand('opencode', entry.command);
+      if (!command || latest?.command !== command) latest = undefined;
       if (!command) return projectProbeStatus(manifest, { ...unavailable('opencode_missing'), unavailableReason: 'missing-executable' });
       const signal = AbortSignal.timeout(20000);
       try {
@@ -416,8 +442,12 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         const { models, accounts } = login ? { models: [], accounts: [] } : openCodeInventory(inventory, rows, verifiedImageModel);
         const probeStatus: LocalAgentStatus = { ...base, command, version, declared, models, available: true,
           ...(accounts.length && { accounts }) };
+        if (login && declared.httpMcp && await probeReadOnlyShell(probeSignal))
+          probeStatus.verifiedReadOnlyShell = true;
+        probeSignal.throwIfAborted();
+        if (current !== generation) throw new OpenCodeFailure('opencode_model');
         if (!openCodeReady(probeStatus)) {
-          if (current === generation) latest = structuredClone(probeStatus);
+          latest = structuredClone(probeStatus);
           return projectProbeStatus(manifest, { ...probeStatus, available: false, code: 'opencode_model', error: openCodeMessage('opencode_model') });
         }
         if (declared.httpMcp) {
@@ -435,6 +465,7 @@ export function createOpenCodeAdapter(stateDir: string, session = sandboxSession
         latest = structuredClone(probeStatus);
         return projectProbeStatus(manifest, probeStatus);
       } catch (err) {
+        if (current === generation) latest = undefined;
         options?.signal?.throwIfAborted();
         const code = signal.aborted ? 'opencode_timeout' : err instanceof OpenCodeFailure ? err.code : 'opencode_sandbox';
         return projectProbeStatus(manifest, { ...unavailable(code), command });

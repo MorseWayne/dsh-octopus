@@ -6,7 +6,7 @@ import { fdPath, mountId } from './workspace.ts';
 const pin = 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW;
 
 // Validate the raw XDG path before any normalization can erase a traversal.
-function nativeDirectoryPath(home: string) {
+export function nativeDirectoryPath(home: string) {
   const xdg = process.env.XDG_DATA_HOME;
   const root = xdg ? xdg.replace(/\/+$/, '') : home.replace(/\/+$/, '') + '/.local/share';
   const parts = root.slice(1).split('/');

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { Agent } from 'node:http';
+import { Agent, createServer } from 'node:http';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
-import { Duplex, PassThrough } from 'node:stream';
+import { Duplex, PassThrough, Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -18,6 +18,7 @@ import { OPENCODE_LOGIN_PATH } from '../src/core/opencode-login.ts';
 import { OpenCodeFailure } from '../src/core/opencode.ts';
 import { LOCAL_AGENT_START_PATH, LOCAL_AGENT_PREVIEW_PATH } from '../src/core/local-agent-runs.ts';
 import { loginCatalog, projectProviders } from '../src/adapter/engines/opencode/service-catalog.ts';
+import type { LocalAgentExecutionRequest } from '../src/adapter/agents/types.ts';
 
 const provider = 'studio-new';
 const model = provider + '/lab/org/types/v1:chat';
@@ -37,6 +38,12 @@ const pin = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 
 function reset() {
   return {
+    isolated: false, shellProbes: 0, commands: [] as string[], duringCommand: undefined as (() => Promise<void>) | undefined,
+    realProbe: undefined as ((signal:AbortSignal) => Promise<boolean>) | undefined,
+    onProbe: undefined as (() => Promise<void>) | undefined,
+    onSelect: undefined as (() => Promise<void>) | undefined,
+    onCleanup: undefined as (() => void) | undefined,
+    stageEdit: undefined as ((checkout: string) => void) | undefined,
     serviceVersion: '2.5.1', models: new Map([[model, 'studio-auth']]), probes: 0, reads: 0, starts: 0, prompts: 0,
     images: [] as string[], image:false, effort:false, selectedEffort:'', editable: false, resumable: false, sessions: new Map<string, { mode: string; messages: any[] }>(),
     sent: [] as string[], loads: 0, proposals: 0, afterPrompt: undefined as (() => void) | undefined,
@@ -48,9 +55,64 @@ function reset() {
 }
 let peer = reset();
 
-// No agent subprocess or socket. Exercise the real projection, sandbox argv, ACP
-// exchange and tool pipeline with only the external boundaries substituted.
+// Exercise the HTTP request handler in process in the shell fixtures. The
+// other integration cases keep their real loopback server.
+let requestHandler: Function | undefined;
+async function workspaceFetch(url: string, init: RequestInit) {
+  if (!requestHandler) return fetch(url, init);
+  const req = Object.assign(Readable.from([Buffer.from(String(init.body))]), {
+    url: '/mcp', method: init.method, socket: { localPort: 8081 }, headers: { ...init.headers, host: new URL(url).host },
+  });
+  const response = Promise.withResolvers<Response>();
+  const res = Object.assign(new EventEmitter(), {
+    status: 0,
+    writeHead(status: number) { this.status = status; },
+    end(body?: string) { res.emit('finish'); response.resolve(new Response(body, { status: this.status })); },
+  });
+  await requestHandler(req, res);
+  return response.promise;
+}
+
 const stubs = {
+  // Only the directory-replacement fixtures substitute the writable tool.
+  // The adapter owns the real staging, cleanup, publication and binding.
+  editBridge(checkout: string, signal: AbortSignal, check: () => void) {
+    const stage = peer.stageEdit;
+    if (!stage) return;
+    return {
+      readOnly:false, descriptor:{name:'octopus'}, async waitUntilReady() {},
+      arm() { signal.throwIfAborted(); check(); stage(checkout); },
+      finish() { check(); }, async close() {},
+    };
+  },
+  createServer(options: object, handler: Function) {
+    if (!peer.isolated) return createServer(options, handler as never);
+    assert.equal(requestHandler, undefined);
+    requestHandler = handler;
+    const server = Object.assign(new EventEmitter(), {
+      listen() { queueMicrotask(() => server.emit('listening')); },
+      address: () => ({ port: 8081 }),
+      close() { requestHandler = undefined; },
+      closeAllConnections() {},
+    });
+    return server;
+  },
+  async probeReadOnlyShell(signal: AbortSignal) {
+    peer.shellProbes++;
+    return peer.realProbe ? peer.realProbe(signal) : peer.isolated;
+  },
+  async readOnlyShell(snapshot: string) {
+    assert.equal(peer.isolated, true);
+    return async (command: string, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      assert.equal(snapshot, peer.projected);
+      assert.deepEqual(readdirSync(join(snapshot, 'src')), ['sample.ts']);
+      assert.equal(command, 'cat src/sample.ts');
+      peer.commands.push(command);
+      await peer.duringCommand?.();
+      return JSON.stringify({ exitCode: 0, stdout: readFileSync(join(snapshot, 'src/sample.ts'), 'utf8'), stderr: '' });
+    };
+  },
   async steerLogin(input: { check():void }, text: string) {
     input.check();
     if (peer.failure === 'late-steer') return;
@@ -118,6 +180,7 @@ const stubs = {
   async sandboxSession(input: { catalogProbe?: boolean }) {
     assert.equal(input.catalogProbe, true);
     peer.probes++;
+    await peer.onProbe?.();
     return { models: [], version: '2.5.1', declared: { httpMcp: peer.editable, image:peer.image, loadSession: peer.resumable } };
   },
   async trustedFile(path: string) { return path; },
@@ -129,7 +192,7 @@ const stubs = {
       await rename(data, data + '-old');
       await mkdir(data, { mode: 0o700 });
     }
-    return { fd: 27, async close() {} };
+    return { fd: 27, async close() { peer.onCleanup?.(); } };
   },
   spawnOwnedProcess(bin: string, args: string[], cwd: string, env: object, options: object) {
     peer.starts++;
@@ -148,13 +211,15 @@ const stubs = {
     const editing = mode.startsWith('octopus-edit-');
     const sharing = config.permissions.some((p:any)=>p.action==='dsh_octopus_workspace_list');
     const projection = config.permissions.some((p:any)=>p.action==='octopus_workspace_list');
+    const shell = config.permissions.some((p:any)=>p.action==='octopus_workspace_shell');
+    if (shell) assert.match(config.agents[mode].system, /No network, Git history/);
     let rpc: (method:string, params?:object) => Promise<any>;
     assert.match(mode, /^octopus-(read|edit)-[a-f0-9]+$/);
     assert.deepEqual(config.enabled_providers, [provider]);
     assert.ok(Object.values(config.agents).every((a: any) => a.model === model));
     assert.equal(config.small_model, model);
     assert.ok(config.permissions.every((p: any) => p.effect === 'deny' || (sharing ? p.action.startsWith('dsh_octopus_') :
-      projection ? ['read','octopus_workspace_list','octopus_workspace_search'].includes(p.action) : p.action === (editing ? 'octopus_workspace' : 'read'))));
+      projection ? ['read','octopus_workspace_list','octopus_workspace_search', ...(peer.isolated ? ['octopus_workspace_shell'] : [])].includes(p.action) : p.action === (editing ? 'octopus_workspace' : 'read'))));
     assert.ok(config.policies.some((p: any) => p.action === 'tool.use' && p.effect === 'deny' && p.resource === '*'));
     assert.deepEqual(config.policies.filter((p: any) => p.action === 'provider.use' && p.effect === 'allow')
       .map((p: any) => p.resource), [provider]);
@@ -175,18 +240,22 @@ const stubs = {
       const reply = (result: object) => send({ id, result });
       if (method === 'initialize') return reply({ protocolVersion: 1, agentInfo: { name: 'OpenCode', version: '2.5.1' },
         agentCapabilities: { promptCapabilities:{image:peer.image}, mcpCapabilities:{http:peer.editable}, loadSession: peer.resumable && peer.failure !== 'no-load', sessionCapabilities: { resume: {} } } });
-      if ((editing || sharing || projection) && (method === 'session/new' || method === 'session/load')) {
+      if (editing && peer.stageEdit && method === 'session/new') {
+        assert.deepEqual(params.mcpServers,[{name:'octopus'}]);
+        params.mcpServers = [];
+      } else if ((editing || sharing || projection) && (method === 'session/new' || method === 'session/load')) {
         const [bridge] = params.mcpServers;
         assert.equal(bridge.name, sharing ? 'dsh_octopus' : 'octopus');
         rpc = async (method, data={}) => {
-          const r = await fetch(bridge.url, {method:'POST',headers:{authorization:bridge.headers[0].value,'content-type':'application/json'},
+          const r = await workspaceFetch(bridge.url, {method:'POST',headers:{authorization:bridge.headers[0].value,'content-type':'application/json'},
             body:JSON.stringify({ jsonrpc:'2.0',id:1,method,params:data })});
           return r.ok ? (await r.json()).result : r.status;
         };
         await rpc('initialize',{protocolVersion:'2025-06-18'});
         if (!sharing) assert.equal(await rpc('tools/call',{name:'workspace',arguments:{command:'exit 0'}}),403);
         const tools = (await rpc('tools/list')).tools;
-        if (projection) assert.deepEqual(tools.map((tool:any) => tool.name), ['workspace_list','workspace_search']);
+        if (projection) assert.deepEqual(tools.map((tool:any) => tool.name),
+          ['workspace_list','workspace_search', ...(shell ? ['workspace_shell'] : [])]);
         else assert.equal(tools[0].name,sharing ? 'workspace_list' : 'workspace');
         params.mcpServers=[];
       }
@@ -234,6 +303,7 @@ const stubs = {
           return reply({configOptions:optionsFor(model)});
         }
         assert.deepEqual(params, { sessionId, configId: 'model', value: model });
+        await peer.onSelect?.();
         if (peer.failure === 'permission') return send({ method: 'session/request_permission', id: 99, params: { sessionId } });
         if (peer.failure === 'replay') update({ sessionUpdate: 'agent_message_chunk', messageId: 'old', content: { type: 'text', text: 'private-history' } });
         if (peer.failure === 'directories') return reply({ configOptions: optionsFor(model), additionalDirectories: ['/native'] });
@@ -257,9 +327,9 @@ const stubs = {
       }
       if (projection) {
         const parts = [];
-        for (const tool of ['workspace_list','workspace_search']) {
+        for (const tool of ['workspace_list','workspace_search', ...(shell ? ['workspace_shell'] : [])]) {
           const call = `${tool}-${peer.prompts}`;
-          const input = tool === 'workspace_list' ? {} : { query: marker };
+          const input = tool === 'workspace_shell' ? {command:'cat src/sample.ts'} : tool === 'workspace_list' ? {} : { query: marker };
           const name = 'octopus_' + tool;
           update({sessionUpdate:'tool_call',name,kind:'other',status:'pending',toolCallId:call,rawInput:input});
           update({sessionUpdate:'tool_call_update',kind:'other',status:'in_progress',toolCallId:call,rawInput:input});
@@ -269,9 +339,16 @@ const stubs = {
             return;
           }
           const result = await rpc!('tools/call',{name:tool,arguments:input});
-          const {items} = JSON.parse(result.content[0].text);
-          assert.deepEqual(items.map((i:any) => i.path), ['src/sample.ts']);
-          if (tool === 'workspace_search') assert.deepEqual(items[0], { path:'src/sample.ts', line:1, excerpt:marker });
+          if (!result) {
+            update({sessionUpdate:'tool_call_update',toolCallId:call,status:'failed',rawOutput:'PRIVATE-CONFIG'});
+            return;
+          }
+          const output = JSON.parse(result.content[0].text);
+          if (tool === 'workspace_shell') assert.deepEqual(output, {exitCode:0, stdout:marker, stderr:''});
+          else {
+            assert.deepEqual(output.items.map((i:any) => i.path), ['src/sample.ts']);
+            if (tool === 'workspace_search') assert.deepEqual(output.items[0], { path:'src/sample.ts', line:1, excerpt:marker });
+          }
           update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
           parts.push({type:'tool',id:call,name,state:{input,status:'completed'}});
         }
@@ -289,6 +366,13 @@ const stubs = {
         assert.match(result.content[0].text,/sample.ts/);
         update({sessionUpdate:'tool_call_update',toolCallId:call,status:'completed',locations:[]});
         update(message('Approved context verified'));
+        return reply({stopReason:'end_turn'});
+      }
+      if (editing && peer.stageEdit) {
+        update(message('Staged edit'));
+        peer.sessions.get(sessionId)!.messages.push({type:'user',id:'user',text:params.prompt[0].text},
+          {type:'assistant',id:messageId,agent:mode,model:modelRef,content:[{type:'text',text:'Staged edit'}]},
+          {type:'idle',outcome:'succeeded',id:'idle'});
         return reply({stopReason:'end_turn'});
       }
       if (editing) {
@@ -379,9 +463,16 @@ const hooks = registerHooks({
         (caller.endsWith('/dsh/runtime.ts') && specifier.endsWith('/managed-service.ts'))) return mock('createManagedService');
     if (caller.endsWith('/opencode/native-login.ts') && specifier === './native-service.ts')
       return mock('readLoginCatalog', 'export {readLoginHistory} from "' + new URL(specifier, caller) + '";');
+    if (caller.endsWith('/opencode/login-workspace.ts') && specifier === 'node:http') return mock('createServer');
+    if (specifier.endsWith('/read-only-shell.ts')) return mock('readOnlyShell,probeReadOnlyShell');
     if (caller.endsWith('/agents/opencode-adapter.ts') && specifier.endsWith('/sandbox.ts'))
       return mock('sandboxSession', 'export {assertTrustedDirectory} from "' + new URL(specifier, caller) + '";');
     if (caller.endsWith('/opencode/login-session.ts')) {
+      if (specifier === './login-workspace.ts') return mock('editBridge', `
+        import * as real from "${new URL(specifier,caller)}";
+        export const {workspaceTool,openProjectionWorkspace} = real;
+        export const openLoginWorkspace = (...args) => editBridge(...args) ?? real.openLoginWorkspace(...args);
+      `);
       if (specifier === './login-steer.ts') return mock('steerLogin');
       if (specifier === 'node:fs/promises') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(
         'export * from "node:fs/promises";export const lstat=async()=>({isSymbolicLink:()=>false})') };
@@ -517,7 +608,7 @@ async function fixture(t: TestContext, capability?: 'skill' | 'edit') {
     await t.waitFor(() => assert.equal(tracker.turnResult(runId, 1)?.status, 'completed'));
     assert.equal(tracker.get(runId)?.cliModel, model);
   }
-  return { router, local, update, listener, post, delegate, smart, directory: h.directory, dispatch,
+  return { router, local, config, update, listener, post, delegate, smart, directory: h.directory, dispatch,
     approvals, hooks, project, owner, h, agents: h.ctx.agents,
     settingsChanged: () => h.ctx.emit('loader/volatile-update', [['routing']]),
     setEnabled(enabled: boolean) {
@@ -659,7 +750,7 @@ test('cold owner discovery coalesces, excludes shared snapshots and needs no pro
   assert.doesNotMatch(JSON.stringify(discovery.snapshot(f.local)), /studio-new/);
   assert.equal((await f.delegate(target)).response, marker);
   assert.equal(peer.probes, 1);
-  assert.equal(peer.reads, 2, 'the actual submission performs a separate live check');
+  assert.equal(peer.reads, 3, 'submission and final commit each require a fresh login');
 });
 
 test('the root /octo preview command discovers cold automatic models without starting a turn', async t => {
@@ -703,7 +794,7 @@ test('a saved scenario discovers its signed-in model on the first local dispatch
   await f.smart({});
   assert.equal(peer.prompts, 1);
   assert.equal(peer.probes, 1);
-  assert.equal(peer.reads, 2);
+  assert.equal(peer.reads, 3);
 });
 
 test('registered delegate reads only the projection in a new session, saved primary and local fallback use the same model', async t => {
@@ -724,8 +815,288 @@ test('registered delegate reads only the projection in a new session, saved prim
   assert.equal((await f.delegate({})).response, marker);
   await f.smart({});
   assert.equal(peer.prompts, 6);
-  assert.equal(peer.reads, 9, 'cold discovery, two missing-primary checks and one live read per submission');
+  assert.equal(peer.reads, 15, 'cold discovery, two missing-primary checks and two live reads per turn');
   assert.equal(peer.probes, 1, 'native routes reuse the isolated CLI handshake');
+});
+
+test('read-only shell requires a fresh probe, exact login and explicit request on every turn', async t => {
+  const f = await fixture(t);
+  peer.isolated = peer.editable = peer.resumable = true;
+  await writeFile(join(f.directory,'src/credentials.ts'), 'sensitive');
+  await writeFile(join(f.directory,'src/config.ts'), `const password = 'PRIVATE-CONFIG';`);
+  const constraints = { writeMode: 'read-only' as const, requiresShell: true };
+  const preview = () => f.router.localAgents.previewRoute({...target, category:'code-review', ...constraints}, t.signal, f.owner);
+  const plan = await preview();
+  assert.ok(plan.ok && plan.selection.workspaceOperations?.includes('requiresShell'), JSON.stringify(plan));
+  const queryPlan = await f.router.localAgents.previewRoute({...target, category:'code-review', requiresWorkspaceSearch:true}, t.signal, f.owner);
+  assert.ok(queryPlan.ok && !queryPlan.selection.workspaceOperations?.includes('requiresShell'));
+  assert.equal(peer.starts, 0);
+  const first = await f.delegate({...target, constraints});
+  assert.equal(first.response, 'Projection verified');
+  assert.equal(first.readOnly, true);
+  assert.deepEqual(peer.commands, ['cat src/sample.ts']);
+  assert.ok(first.threadId);
+  const resume = {resume_run_id:first.runId};
+  const query = await f.delegate({...resume, constraints:{requiresWorkspaceSearch:true}});
+  assert.equal(query.response,'Projection verified');
+  assert.equal((await f.delegate(resume)).response,marker);
+  assert.equal(peer.commands.length,1);
+  assert.equal((await f.delegate({...resume, constraints})).threadId, first.threadId);
+  assert.equal(peer.commands.length,2);
+  peer.isolated = false;
+  await assert.rejects(f.delegate({...resume, constraints}), /requiresShell/);
+  assert.equal((await preview()).ok, false);
+  await assert.rejects(f.delegate({...target, constraints}), /requiresShell/);
+  assert.equal(peer.starts,4);
+  assert.ok(peer.shellProbes >= 5);
+});
+
+test('shell MCP rejects unarmed calls, malformed commands and query-only escalation', async t => {
+  peer = reset();
+  peer.isolated = true;
+  const {openProjectionWorkspace} = await import('../src/adapter/engines/opencode/login-workspace.ts');
+  const {contextProjection} = await import('../src/adapter/dsh/opencode-projection.ts');
+  for (const granted of [true,false]) {
+    let invoked = false;
+    const bridge = await openProjectionWorkspace(contextProjection(), t.signal, () => {},
+      granted ? async () => { invoked = true; return ''; } : undefined);
+    try {
+      const rpc = (method:string,params = {}) => workspaceFetch(bridge.descriptor.url, {
+        method:'POST', headers:{authorization:bridge.descriptor.headers[0]!.value},
+        body:JSON.stringify({jsonrpc:'2.0', id:1, method, params}),
+      });
+      const call = {name:'workspace_shell',arguments:{command:'PRIVATE-CONFIG'}};
+      await rpc('initialize');
+      await rpc('tools/list');
+      assert.equal((await rpc('tools/call',call)).status,403);
+      bridge.arm();
+      const result = await rpc('tools/call',granted ? {...call,arguments:{...call.arguments,cwd:'/'}} : call);
+      assert.equal(result.status,granted ? 200 : 403);
+      assert.doesNotMatch(await result.text(), /PRIVATE-CONFIG/);
+      assert.equal(invoked,false);
+      assert.throws(() => bridge.finish(), {code:granted ? 'opencode_workspace_request' : 'opencode_denied'});
+    } finally { await bridge.close(); }
+  }
+  peer = reset();
+});
+
+test('owner root changed after arm prevents the first MCP operation without disclosing paths', async t => {
+  const f = await fixture(t);
+  peer.isolated = peer.editable = true;
+  peer.afterSubmit = () => f.owner.session.append('workspace-root/change', {cwd:join(f.directory, 'src')});
+  await assert.rejects(f.delegate({...target, constraints:{requiresShell:true}}), (e: Error) => {
+    const failed = JSON.parse(e.message);
+    assert.equal(failed.receipt.code,'opencode_workspace');
+    assert.match(failed.error, /before_tool\/workspace/);
+    assert.ok(!e.message.includes(f.directory));
+    assert.doesNotMatch(e.message,/PRIVATE-CONFIG|SOURCE_WITNESS/);
+    return true;
+  });
+  assert.deepEqual(peer.commands, []);
+});
+
+test('unrelated changes survive a tool call, a changed login blocks its output and binding', async t => {
+  const f = await fixture(t);
+  peer.isolated = peer.editable = peer.resumable = true;
+  const options = {...target, constraints:{requiresShell:true}};
+  peer.duringCommand = async () => {
+    f.local.codexTitlePrefix = 'different';
+    f.update();
+    peer.models.set('other/chat', 'other-auth');
+  };
+  assert.equal((await f.delegate(options)).response, 'Projection verified');
+  peer.duringCommand = async () => {
+    peer.models.set(model, 'other-auth');
+  };
+  await assert.rejects(f.delegate(options), (e: Error) => {
+    const failed = JSON.parse(e.message);
+    assert.equal(failed.receipt.code,'opencode_auth');
+    assert.match(failed.error, /after_tool\/login/);
+    assert.doesNotMatch(e.message,/other-auth|PRIVATE-CONFIG|SOURCE_WITNESS/);
+    return true;
+  });
+});
+
+for (const phase of ['before_tool','commit']) test('live login revocation without a status refresh at ' + phase, async t => {
+  const f = await fixture(t);
+  peer.isolated = peer.editable = peer.resumable = true;
+  const revoke = () => { peer.models.delete(model); };
+  if (phase === 'before_tool') peer.afterSubmit = revoke;
+  else peer.onCleanup = revoke;
+  await assert.rejects(f.delegate({...target, constraints:{requiresShell:true}}), (e: Error) => {
+    const failed = JSON.parse(e.message);
+    assert.equal(failed.receipt.code,'opencode_auth');
+    assert.ok(failed.error.includes(phase + '/login'));
+    assert.doesNotMatch(e.message,/studio-auth|PRIVATE-CONFIG|SOURCE_WITNESS/);
+    return true;
+  });
+  assert.equal(peer.commands.length,phase === 'before_tool' ? 0 : 1);
+  assert.ok(!existsSync(join(f.directory,'state','opencode-threads.json')));
+});
+
+for (const slot of ['primary','fallback']) test('removing the saved ' + slot + ' during ACP selection stops submission', async t => {
+  const f = await fixture(t);
+  const missing = {...primary,model:provider + '/missing'};
+  f.update(slot === 'primary' ? {primary} : {primary:missing,fallback:primary});
+  const plan = await f.router.localAgents.previewRoute({category:'code-review'}, t.signal, f.owner);
+  assert.ok(plan.ok && plan.loginCurrent?.());
+  peer.onSelect = async () => f.update(slot === 'primary' ? undefined : {primary});
+  await assert.rejects(f.delegate({}), /opencode_workspace_guard/);
+  assert.equal(plan.loginCurrent?.(),false);
+  assert.equal(peer.starts,1);
+  assert.equal(peer.prompts,0);
+});
+
+for (const change of ['model','enabled','command']) test('scenario fallback depends on primary ' + change + ' during probing', async t => {
+  const f = await fixture(t);
+  const codex = f.router.localAgents.adapterRegistry.get('codex');
+  const ready = {channel:'local',agent:'codex',model:'ready'};
+  f.local.agents.codex = {enabled:change !== 'enabled', command:change === 'command' ? 'old-cli' : process.execPath};
+  t.mock.method(codex,'probe',async (entry: Parameters<typeof codex.probe>[0]) => ({
+    id:'codex',label:'Codex',enabled:true,available:true,command:entry.command ?? process.execPath,probedAt:Date.now(),
+    models:[{id:entry.command === process.execPath ? 'ready' : 'old',label:'Codex',efforts:[]}],
+  }));
+  const execute = t.mock.method(codex,'executeTurn',async () => assert.fail('unexpected redispatch'));
+  f.update({primary:change === 'model' ? {...ready,model:'missing'} : ready, fallback:primary});
+  peer.onProbe = async () => {
+    peer.onProbe = undefined;
+    f.local.agents.codex = {enabled:true, command:process.execPath};
+    f.update({primary:ready,fallback:primary});
+  };
+  await assert.rejects(f.delegate({}), /policy changed during preflight/);
+  const fresh = await f.router.localAgents.previewRoute({category:'code-review'}, t.signal, f.owner);
+  assert.ok(fresh.ok && fresh.selection.agent === 'codex' && fresh.selection.model === 'ready');
+  assert.equal(execute.mock.callCount(),0);
+  assert.equal(peer.starts,0);
+  assert.equal(peer.prompts,0);
+});
+
+test('scenario fallback ignores unrelated Codex settings but loses authorization if the primary changes', async t => {
+  const f = await fixture(t);
+  f.local.agents.codex = {enabled:true,command:process.execPath};
+  t.mock.method(f.router.localAgents.adapterRegistry.get('codex'),'probe',async () => ({
+    id:'codex',label:'Codex',enabled:true,available:true,command:process.execPath,probedAt:Date.now(),
+    models:[{id:'other',label:'Other',efforts:[]}],
+  }));
+  const rule = {primary:{channel:'local',agent:'codex',model:'missing'},fallback:primary};
+  f.update(rule);
+  const plan = await f.router.localAgents.previewRoute({category:'code-review'},t.signal,f.owner);
+  assert.ok(plan.ok && plan.selection.selectionMode === 'scenario-fallback' && plan.loginCurrent?.());
+  peer.onSelect = async () => {
+    f.local.codexTitlePrefix = 'updated';
+    f.local.agents.codex.fastMode = true;
+    f.local.agents.codex.autoParticipate = false;
+    f.update(rule);
+  };
+  assert.equal((await f.delegate({})).response,marker);
+  assert.ok(plan.loginCurrent?.());
+  peer.onSelect = async () => f.update({...rule,primary:{...rule.primary,model:'replacement'}});
+  await assert.rejects(f.delegate({}),/opencode_workspace_guard/);
+  assert.equal(plan.loginCurrent?.(),false);
+  assert.equal(peer.prompts,1);
+});
+
+test('named and resumed logins remain independent of a changed scenario primary', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  const route = (id:string) => f.update({primary:{channel:'local',agent:'codex',model:id},fallback:primary});
+  route('initial');
+  peer.onSelect = async () => route('second');
+  const first = await f.delegate(target);
+  assert.ok(first.threadId);
+  peer.onSelect = async () => route('third');
+  const next = await f.delegate({resume_run_id:first.runId});
+  assert.equal(next.threadId,first.threadId);
+  assert.equal(peer.prompts,2);
+});
+
+test('saved target survives unrelated history and Codex changes, but not a mode switch', async t => {
+  const f = await fixture(t);
+  f.update({primary});
+  peer.onSelect = async () => {
+    f.config.historyLimit++;
+    f.local.agents.codex.command = join(f.directory,'different');
+    f.update({primary});
+  };
+  assert.equal((await f.delegate({})).response,marker);
+  peer.onSelect = async () => {
+    t.mock.method((f.router.localAgents as any).access,'mode',() => 'coordinator');
+  };
+  await assert.rejects(f.delegate({}), /opencode_workspace_guard/);
+  assert.equal(peer.prompts,1);
+});
+
+for (const kind of ['preview','resume','revoked','failed']) test('interleaved forced native probe during ACP selection: ' + kind,
+  {timeout:10000}, async t => {
+    const f = await fixture(t);
+    peer.resumable = true;
+    const original = await f.delegate(target);
+    const selected = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const probing = Promise.withResolvers<void>(), settle = Promise.withResolvers<void>();
+    peer.onSelect = async () => { peer.onSelect = undefined; selected.resolve(); await release.promise; };
+    const running = f.delegate(target);
+    await selected.promise;
+    peer.onProbe = async () => {
+      probing.resolve();
+      await settle.promise;
+      if (kind === 'failed') throw new Error('PRIVATE-CONFIG');
+    };
+    const other = kind === 'resume' ? f.delegate({resume_run_id:original.runId})
+      : f.router.localAgents.previewRoute({...target,category:'code-review',refresh:true},t.signal,f.owner);
+    await probing.promise;
+    if (kind === 'revoked') peer.models.delete(model);
+    try {
+      if (kind === 'failed') {
+        settle.resolve();
+        assert.equal((await other).ok,false);
+      }
+      release.resolve();
+      if (kind === 'failed' || kind === 'revoked') {
+        await assert.rejects(running, kind === 'failed' ? /opencode_model/ : /opencode_auth/);
+        assert.equal(peer.prompts,1);
+      } else assert.equal((await running).response,marker);
+    } finally { release.resolve(); settle.resolve(); }
+    const result = await other;
+    if (kind === 'resume') assert.equal(result.threadId,original.threadId);
+    else assert.equal(result.ok,kind === 'preview');
+  });
+
+test('shell isolation failure selects the compatible fallback for preview and actual submission', async t => {
+  const f = await fixture(t);
+  peer.editable = true;
+  const {probeReadOnlyShell} = await import('../src/adapter/engines/opencode/read-only-shell.ts');
+  if (!await probeReadOnlyShell(t.signal)) {
+    peer.realProbe = probeReadOnlyShell;
+    t.diagnostic('Using the actual failed isolation probe for routing.');
+  } else t.diagnostic('Isolation is available. Simulating a failed probe for the fallback case.');
+  f.local.agents.codex = {enabled:true,command:process.execPath};
+  const codex = f.router.localAgents.adapterRegistry.get('codex');
+  t.mock.method(codex,'probe',async () => ({id:'codex',label:'Codex',enabled:true,available:true,
+    command:process.execPath,probedAt:Date.now(),models:[{id:'test',label:'test',efforts:[]}]}));
+  t.mock.method(codex,'executeTurn',async (req: LocalAgentExecutionRequest) => {
+    assert.equal(req.allowWrite,false);
+    return {response:'fallback',durationMs:1,threadId:'test-codex'};
+  });
+  f.update({primary,fallback:{channel:'local',agent:'codex',model:'test'}});
+  const constraints = {writeMode:'read-only' as const,requiresShell:true};
+  const plan = await f.router.localAgents.previewRoute({category:'code-review', ...constraints},t.signal,f.owner);
+  assert.ok(plan.ok && plan.selection.agent === 'codex', JSON.stringify(plan));
+  assert.equal((await f.delegate({constraints})).response,'fallback');
+  assert.ok(peer.shellProbes >= 2);
+  assert.equal(peer.starts,0);
+});
+
+test('owner workspace change during cleanup prevents the deferred binding commit', async t => {
+  const f = await fixture(t);
+  peer.resumable = true;
+  peer.onCleanup = () => f.owner.session.append('workspace-root/change', {cwd:join(f.directory,'src')});
+  await assert.rejects(f.delegate(target), (e: Error) => {
+    const failed = JSON.parse(e.message);
+    assert.equal(failed.receipt.code,'opencode_workspace');
+    assert.match(failed.error,/commit\/workspace/);
+    assert.ok(!existsSync(join(f.directory,'state','opencode-threads.json')));
+    return true;
+  });
 });
 
 test('projected listing and search are opt-in, read-only, resumable and isolated from shared context', async t => {
@@ -802,6 +1173,11 @@ test('read-only index validates the grant before and after each query, failing c
       assert.doesNotMatch(text,/PRIVATE-CONFIG|SOURCE_WITNESS|src\/a.ts/);
       if (phase === 'forbidden') assert.equal(response.status,403);
       else assert.equal(JSON.parse(text).error.code,phase === 'invalid' ? -32602 : -32603);
+      if (phase === 'before' || phase === 'after') {
+        assert.equal(bridge.failure?.guardStage, phase + '_tool');
+        assert.equal(bridge.failure?.guardReason, 'policy');
+        assert.doesNotMatch(bridge.failure!.message, /PRIVATE-CONFIG/);
+      }
       assert.throws(() => bridge.finish(), {code: phase === 'forbidden' ? 'opencode_denied'
         : phase === 'invalid' ? 'opencode_workspace_request' : 'opencode_workspace_guard'});
     } finally { await bridge.close(); }
@@ -1075,6 +1451,47 @@ test('native resume refuses another run, a replaced directory and a history edit
   assert.equal(peer.prompts, 3);
 });
 
+for (const route of ['primary', 'fallback', 'effort-only']) test('named login rechecks inherited effort from ' + route, async t => {
+  const f = await fixture(t);
+  peer.effort = true;
+  const endpoints = route === 'primary' ? {primary} : route === 'fallback'
+    ? {primary: {...primary, model: provider + '/missing'}, fallback: primary} : {};
+  f.update({...endpoints, effort: 'high'});
+  const plan = await f.router.localAgents.previewRoute({...target, category:'code-review'}, t.signal, f.owner);
+  assert.ok(plan.ok && plan.loginCurrent?.());
+  assert.equal(plan.selection.cliEffort, 'high');
+  peer.onSelect = async () => f.update(route === 'effort-only' ? undefined : {...endpoints, effort:'low'});
+  await assert.rejects(f.delegate(target), /opencode_workspace_guard/);
+  assert.equal(peer.selectedEffort, 'high');
+  assert.equal(peer.prompts, 0);
+  assert.equal(plan.loginCurrent?.(), false);
+});
+
+test('named login keeps an inherited effort across unrelated scenario changes', async t => {
+  const f = await fixture(t);
+  peer.effort = true;
+  f.config.scenarioRoutes = {'code-review': {effort:'high'}, deep: {effort:'low'}};
+  f.update();
+  peer.onSelect = async () => {
+    f.config.scenarioRoutes = {'code-review': {effort:'high'}, deep: {effort:'medium'}};
+    f.update();
+  };
+  assert.equal((await f.delegate(target)).response, marker);
+  assert.equal(peer.selectedEffort, 'high');
+  assert.equal(peer.prompts, 1);
+});
+
+test('named login does not pin an overridden or unsupported scenario effort', async t => {
+  const f = await fixture(t);
+  peer.effort = true;
+  peer.onSelect = async () => f.update();
+  f.update({effort:'high'});
+  assert.equal((await f.delegate({...target,effort:'high'})).response, marker);
+  f.update({effort:'xhigh'});
+  assert.equal((await f.delegate(target)).response, marker);
+  assert.equal(peer.prompts, 2);
+});
+
 test('signed-in reasoning effort must be advertised and echoed before submission', async t=>{
   const f=await fixture(t);
   peer.effort=true;
@@ -1134,6 +1551,77 @@ test('signed-in model uses only the approved shared context over HTTP MCP',async
   assert.ok(f.router.localAgents.tracker.get(result.runId)?.evidence?.openCodeGrant?.contextTools?.includes('workspace_list'));
 });
 
+test('full native binding store protects active resumes and reserves deferred commits until release', async t => {
+  peer = reset();
+  const { loginBindings } = await import('../src/adapter/engines/opencode/login-bindings.ts');
+  const { loginReplay } = await import('../src/adapter/engines/opencode/login-history.ts');
+  const { loginIntent } = await import('../src/adapter/engines/opencode/native-login.ts');
+  const dir = await mkdtemp(join(tmpdir(),'binding-slots-'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const store = loginBindings(dir);
+  const command = process.execPath;
+  const workspace = {path:dir,dev:1n,ino:1n};
+  const mode = 'octopus-read-' + 'a'.repeat(24);
+  const run = (i:number) => 'lar-' + i.toString(16).padStart(12,'0');
+  const digest = 'a'.repeat(64);
+  store.save(command, new Map(Array.from({length:512}, (_,i) => [run(i), {
+    run:run(i), owner:'owner', model, integration:'studio-auth', write:false, turn:1, thread:'session-'+i,
+    mode, data:dir, workspace, history:{digest,count:1,replay:digest,output:''},
+  }])));
+  const login = createNativeLogin(() => command, () => false, dir);
+  t.after(() => login.dispose());
+  await login.status();
+  const row = login.project({id:'opencode',label:'OpenCode',enabled:true,available:true,command,
+    probedAt:Date.now(),version:'2.5.1',models:[]}).models[0]!;
+  const select = (i:number, resume = i < 512) => {
+    const thread = 'session-' + i;
+    const intent = loginIntent(row,false,workspace,() => {},resume ? {resume:{run:run(i),owner:'owner',turn:1,thread}} : {});
+    return login.select({...intent,command,cliModel:model,runId:run(i),ownerSessionId:'owner',
+      turnIndex:resume ? 2 : 1,...(resume && {resumeThreadId:thread})});
+  };
+  const bind = async (selection: ReturnType<typeof select>, i:number) => {
+    const thread = 'session-' + i;
+    peer.sessions.set(thread,{mode,messages:[
+      {id:'u',type:'user',text:'prompt'},
+      {id:'m',type:'assistant',agent:mode,model:modelRef,content:[{type:'text',text:'reply'}]},
+      {id:'end',type:'idle',outcome:'succeeded'},
+    ]});
+    const replay = loginReplay();
+    replay.submitted('prompt');
+    replay.chunk('m','reply');
+    const commit = await selection.bind(t.signal,thread,mode,dir,replay.result('m','reply'),{deferCommit:true});
+    assert.ok(typeof commit === 'function');
+    return commit;
+  };
+  const resumes = Array.from({length:512},(_,i) => select(i));
+  const a = select(512), b = select(513);
+  await assert.rejects(bind(a,512),{code:'opencode_busy'});
+  resumes[511]!.release();
+  const results = await Promise.allSettled([bind(a,512),bind(b,513)]);
+  const winner = results.findIndex(result => result.status === 'fulfilled');
+  const held = results[winner], blocked = results[1-winner];
+  assert.ok(held?.status === 'fulfilled' && blocked?.status === 'rejected');
+  assert.equal(blocked.reason.code,'opencode_busy');
+  assert.throws(() => select(511),{code:'opencode_busy'});
+  const abandoned = winner === 0 ? a : b;
+  abandoned.release();
+  const replacement = select(512 + winner);
+  abandoned.release();
+  assert.throws(() => held.value(),{code:'opencode_session_mismatch'});
+  assert.equal(login.canResume(run(511),1),true);
+  const commit = await bind(replacement,512 + winner);
+  commit();
+  assert.throws(() => commit(),{code:'opencode_session_mismatch'});
+  const restored = store.read(command)!;
+  assert.equal(restored.size,512);
+  assert.ok(restored.has(run(0)) && restored.has(run(512 + winner)) && !restored.has(run(511)));
+  resumes[0]!.check();
+  login.forget(run(0));
+  assert.throws(() => resumes[0]!.check(),{code:'opencode_session_mismatch'});
+  await assert.rejects(resumes[0]!.revalidate(t.signal,'commit'),{code:'opencode_session_mismatch'});
+  for (const selection of [...resumes,a,b,replacement]) selection.release();
+});
+
 test('signed-in bindings survive host restart, but not disable or tampering', async t => {
   const f = await fixture(t);
   peer.resumable=true;
@@ -1185,6 +1673,49 @@ test('one named native skill uses native approval on each export, including a lo
   await assert.rejects(f.dispatch(resume), /opencode_protocol/);
   assert.doesNotMatch(JSON.stringify(f.router.localAgents.tracker.get(first.runId)), /SKILL-WITNESS/);
 });
+
+for (const mode of ['worktree','workspace-write'] as const) {
+  test('same-model login directory replacement stops publication and binding under ' + mode, async t => {
+    const f = await fixture(t,'edit');
+    peer.editable = peer.resumable = true;
+    f.local.writePolicy = mode;
+    f.update();
+    let staged = false, swapped = false;
+    peer.stageEdit = checkout => {
+      assert.notEqual(checkout,f.project);
+      writeFileSync(join(checkout,'src/sample.ts'),'staged');
+      staged = true;
+    };
+    const data = join(process.env.XDG_DATA_HOME!,'opencode');
+    const replace = () => {
+      renameSync(data,data+'-original');
+      mkdirSync(data,{mode:0o700});
+      swapped = true;
+    };
+    peer.onCleanup = () => {
+      if (mode === 'workspace-write') replace();
+      else peer.duringRead = async () => replace();
+    };
+    await assert.rejects(f.delegate({...target,category:'deep'}), (error:Error) => {
+      const failed = JSON.parse(error.message);
+      assert.equal(failed.receipt.code,'opencode_session_mismatch');
+      assert.doesNotMatch(error.message,/fake-data|studio-auth/);
+      const run = f.router.localAgents.tracker.get(failed.runId)!;
+      const repo = run.worktree?.path ?? f.project;
+      assert.equal(readFileSync(join(repo,'src/sample.ts'),'utf8'),marker+'\n');
+      return true;
+    });
+    assert.ok(staged && swapped);
+    assert.equal(readFileSync(join(f.project,'src/sample.ts'),'utf8'),marker+'\n');
+    assert.ok(!existsSync(join(f.directory,'state','opencode-threads.json')));
+    // A new turn can bind the new directory and publish its own staged bytes.
+    peer.onCleanup = peer.duringRead = undefined;
+    const next = await f.delegate({...target,category:'deep'});
+    assert.ok(next.threadId);
+    const repo = f.router.localAgents.tracker.get(next.runId)!.worktree?.path ?? f.project;
+    assert.equal(readFileSync(join(repo,'src/sample.ts'),'utf8'),'staged');
+  });
+}
 
 test('a malformed workspace command is not executed, published or labeled permission denied', {
   skip: process.env.OCTOPUS_NATIVE_REAL_OFFLINE !== '1',
@@ -1515,7 +2046,7 @@ test('concurrent cold-start status and providerReader coordinate without returni
   await f.post(status);
   const readsBeforeSubmit = peer.reads;
   assert.equal((await f.delegate(target)).response, marker);
-  assert.equal(peer.reads, readsBeforeSubmit + 1);
+  assert.equal(peer.reads, readsBeforeSubmit + 2);
 });
 
 test('workbench preview with multiple active root sessions requires on-demand owner choice and never misuses fallback', async t => {

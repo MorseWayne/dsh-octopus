@@ -251,6 +251,18 @@ export function executorInputRefusal(id: string, manifest: AgentCapabilityManife
   return unsupportedTurnInputs(manifest?.label ?? id, inputs, needs);
 }
 
+/** The login adapter supplies the query bridge. Only a successful isolated
+ * execution probe on this CLI can add the optional command tool. */
+export function openCodeReadOperations(manifest: AgentCapabilityManifest | undefined, status: LocalAgentStatus): WorkspaceOperations {
+  const ops = manifest?.workspaceOperations?.readOnly ?? [];
+  const readOnly = ops.filter(op => op !== 'requiresShell');
+  if (manifest?.id === 'opencode' && status.id === manifest.id && status.signedIn !== false &&
+      status.declared?.httpMcp && status.verifiedReadOnlyShell === true &&
+      readOnly.includes('requiresDirectoryListing') && readOnly.includes('requiresWorkspaceSearch'))
+    return { readOnly: shellWorkspaceOperations, writable: [] };
+  return { readOnly, writable: [] };
+}
+
 /** Expose verified transports on status.manifest for callers that read the legacy probe result. */
 export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
   if (manifest.id === 'opencode') {
@@ -265,7 +277,8 @@ export function projectProbeStatus(manifest: AgentCapabilityManifest, status: Lo
       }),
       ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
       manifest: { ...manifest, supportsMcpBridge: transports,
-        ...(manifest.workspaceOperations && !projection && { workspaceOperations: { readOnly: [], writable: [] } }),
+        ...(manifest.workspaceOperations && { workspaceOperations: projection
+          ? openCodeReadOperations(manifest, status) : { readOnly: [], writable: [] } }),
         supportsLiveSteer: available && status.models.some(row => row.openCode?.origin === 'native'),
         supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
   }

@@ -1,10 +1,10 @@
 import { createManagedService } from './managed-service.ts';
 import { loginModel, withLoginModels, type NativeLoginStatus } from '../../../core/opencode-login.ts';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../../../core/local-agents.ts';
-import { canProjectLogin, type OpenCodeVersion, supportedOpenCodeVersion, nativeCatalogDiagnostic, OpenCodeFailure } from '../../../core/opencode.ts';
+import { canProjectLogin, type OpenCodeVersion, supportedOpenCodeVersion, nativeCatalogDiagnostic, OpenCodeFailure, workspaceGuard, workspaceGuardFailure } from '../../../core/opencode.ts';
 import { readLoginCatalog, readLoginHistory, type ProviderReader } from './native-service.ts';
 import type { LoginCatalog } from './service-catalog.ts';
-import { loginBindings, type LoginBinding as Binding } from './login-bindings.ts';
+import { loginBindingLimit, loginBindings, type LoginBinding as Binding } from './login-bindings.ts';
 import type { LoginResult } from './login-history.ts';
 
 type Workspace = { path: string; dev: bigint; ino: bigint };
@@ -25,6 +25,8 @@ type Scope = {
   models: LoginCatalog;
   threads: Map<string, Binding>;
   busy: Set<string>;
+  // Each active resume and each verified pending insertion owns one slot.
+  reserved: Set<string>;
 };
 
 export interface LoginSelection {
@@ -40,12 +42,12 @@ export interface LoginSelection {
     options?: { deferCommit?: boolean }): Promise<boolean | ((directFiles?: [string, string][]) => void)>;
   check(): void;
   invalidate(): void;
-  revalidate(signal: AbortSignal): Promise<void>;
+  revalidate(signal: AbortSignal, stage?: 'before_tool' | 'after_tool' | 'commit'): Promise<void>;
 }
 
 // A projected row pins its exact provider, model and integration even if
 // another catalog arrives during a preview, approval or ACP handshake.
-const leases = new WeakMap<LocalAgentModelEntry, { version: OpenCodeVersion; scope: Scope; model: string; integration: string }>();
+const leases = new WeakMap<LocalAgentModelEntry, { version: OpenCodeVersion; scope: Scope; model: string; integration: string; shell: boolean }>();
 export function loginPreviewCurrent(row: LocalAgentModelEntry) {
   const lease = leases.get(row);
   return () => !!lease && lease.model === row.id && lease.scope.current() &&
@@ -57,10 +59,12 @@ export function loginSignal(row: LocalAgentModelEntry) {
 }
 const intent = Symbol('OpenCode login turn');
 export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
-  workspace: Workspace, check: () => void, options: { image?: boolean; projection?: boolean; setup?: { sharedDirs?: readonly string[]; command?: string }; write?: boolean; resume?: Resume; skill?: boolean; proposal?: string; requireLoad?: boolean } = {}) {
+  workspace: Workspace, check: () => void, options: { image?: boolean; shell?: boolean; projection?: boolean; setup?: { sharedDirs?: readonly string[]; command?: string }; write?: boolean; resume?: Resume; skill?: boolean; proposal?: string; requireLoad?: boolean } = {}) {
   loginSignal(row);
-  const { scope, integration, version } = leases.get(row)!;
+  const { scope, integration, version, shell: verified } = leases.get(row)!;
   const { resume, skill, proposal, write = false, image = false } = options;
+  const shell = options.shell === true;
+  if (shell && (!verified || !options.projection || skill || options.setup)) throw new OpenCodeFailure('opencode_denied');
   if (options.projection && (write || image || proposal || !row.openCode?.workspaceTool)) throw new OpenCodeFailure('opencode_denied');
   if (image && (!row.imageInput || write || skill || proposal || resume)) throw new OpenCodeFailure('opencode_image_scope');
   if (write && (!row.openCode?.workspaceTool || skill || proposal)) throw new OpenCodeFailure('opencode_denied');
@@ -69,7 +73,7 @@ export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
       previous.thread !== resume.thread || previous.model !== row.id || previous.integration !== integration || previous.workspace.path !== workspace.path ||
       previous.workspace.dev !== workspace.dev || previous.workspace.ino !== workspace.ino))
     throw new OpenCodeFailure('opencode_session_mismatch');
-  return { [intent]: { scope, integration, version, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, projection: options.projection, setup: options.setup, requireLoad: options.requireLoad } as const };
+  return { [intent]: { scope, integration, version, model: row.id, automatic, workspace, check, previous, skill, proposal, write, image, shell, projection: options.projection, setup: options.setup, requireLoad: options.requireLoad } as const };
 }
 export type LoginIntent = Partial<ReturnType<typeof loginIntent>>;
 export const loginTurn = (request: LoginIntent) => request[intent];
@@ -98,7 +102,8 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
     if (cli && !active) {
       const controller = new AbortController();
       active = { command: cli, controller, current: () => !controller.signal.aborted && live()?.controller === controller,
-        models: new Map(), checkedAt: 0, revision: 0, publishedRevision: 0, threads: store?.read(cli) ?? new Map(), busy: new Set() };
+        models: new Map(), checkedAt: 0, revision: 0, publishedRevision: 0, threads: store?.read(cli) ?? new Map(),
+        busy: new Set(), reserved: new Set() };
     }
     return active;
   }
@@ -215,7 +220,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
       if (!supportedOpenCodeVersion(version) || (scope.models.version && scope.models.version !== version))
         return { ...base, available: false, code: 'opencode_handshake' };
       return withLoginModels(base, scope.models.keys(), row => {
-        leases.set(row, { scope, version, model: row.id, integration: scope.models.get(row.id)! });
+        leases.set(row, { scope, version, shell: base.verifiedReadOnlyShell === true, model: row.id, integration: scope.models.get(row.id)! });
       }, [...(scope.models.capabilities?.values() ?? [])]);
     },
     select(request: LoginIntent & { cliEffort?: string; cliModel: string; command: string; runId?: string; ownerSessionId?: string;
@@ -237,10 +242,27 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
           scope.threads.get(run) !== previous || previous?.thread !== request.resumeThreadId ||
           (previous && (previous.run !== run || previous.owner !== owner))) throw new OpenCodeFailure('opencode_session_mismatch');
       if (scope.busy.has(run)) throw new OpenCodeFailure('opencode_busy');
+      let released = false;
+      let expected = previous;
+      let reserved: string | undefined;
+      const reserve = (thread: string) => {
+        if (reserved !== undefined || scope.reserved.has(thread) || scope.reserved.size >= loginBindingLimit)
+          throw new OpenCodeFailure('opencode_busy');
+        scope.reserved.add(thread);
+        reserved = thread;
+      };
+      if (previous) reserve(previous.thread);
       scope.busy.add(run);
       const check = () => {
-        if (live() !== scope || scope.controller.signal.aborted) throw new OpenCodeFailure('opencode_denied');
+        if (live() !== scope || scope.controller.signal.aborted || (turn.automatic && !automatic()))
+          throw new OpenCodeFailure('opencode_denied');
+        // A refresh of other providers or mere catalog ageing cannot revoke a
+        // submitted turn. A changed exact binding or lost capability can.
+        if (scope.models.get(model) !== integration || !supports(scope.models))
+          throw new OpenCodeFailure('opencode_auth');
         turn.check();
+        if (released || scope.threads.get(run) !== expected)
+          throw new OpenCodeFailure('opencode_session_mismatch');
       };
       const preflight = async (signal: AbortSignal) => {
         check();
@@ -261,7 +283,12 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
           binding.directFiles = outputs;
           store?.save(scope.command, scope.threads);
         },
-        release() { scope.busy.delete(run); },
+        release() {
+          if (released) return;
+          released = true;
+          if (reserved !== undefined) scope.reserved.delete(reserved);
+          scope.busy.delete(run);
+        },
         async bind(signal, thread, mode, data, result, options) {
           check();
           if (turn.proposal || (previous && (previous.thread !== thread || previous.mode !== mode || previous.data !== data)) ||
@@ -269,21 +296,37 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
             throw new OpenCodeFailure('opencode_session_mismatch');
           const history = await readLoginHistory(signal, thread, mode, model, managed, previous?.history, result, effort).catch(() => undefined);
           signal.throwIfAborted();
-          check();
+          workspaceGuard('commit', check);
           if (!history) {
             scope.threads.delete(run);
             store?.save(scope.command, scope.threads);
             if (previous) throw new OpenCodeFailure('opencode_session_mismatch');
             return false;
           }
+          // Claim capacity and the thread before the adapter publishes files.
+          // Failed publication releases the claim without evicting anything.
+          if (!previous) {
+            if ([...scope.threads.values()].some(b => b.thread === thread))
+              throw new OpenCodeFailure('opencode_session_mismatch');
+            reserve(thread);
+          }
           const commit = (directFiles?: [string, string][]) => {
-            if (scope.threads.size >= 512 && !previous) scope.threads.delete(scope.threads.keys().next().value!);
-            scope.threads.set(run, {
+            signal.throwIfAborted();
+            workspaceGuard('commit', check);
+            if (scope.threads.get(run) !== previous || [...scope.threads.values()].some(b => b.thread === thread && b.run !== run))
+              throw new OpenCodeFailure('opencode_session_mismatch');
+            if (!previous && scope.threads.size >= loginBindingLimit) {
+              const idle = [...scope.threads.keys()].find(id => !scope.busy.has(id));
+              if (idle === undefined) throw new OpenCodeFailure('opencode_busy');
+              scope.threads.delete(idle);
+            }
+            expected = {
               run, owner, model, integration, write: turn.write,
               ...(effort && { effort }),
               ...(directFiles && { directFiles }),
               turn: index, thread, mode, data, workspace: turn.workspace, history,
-            });
+            };
+            scope.threads.set(run, expected);
             store?.save(scope.command, scope.threads);
           };
           if (options?.deferCommit) return commit;
@@ -291,14 +334,22 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
           return true;
         },
         invalidate() { if (active === scope && scope.models.get(model) === integration) clearCatalog(scope); },
-        async revalidate(signal) {
-          check();
-          const current = await startRead(scope, signal).promise;
-          signal.throwIfAborted();
-          check();
-          if (!supports(current) || current.get(model) !== integration) throw new OpenCodeFailure('opencode_auth');
-          if (previous) await preflight(signal);
-          if (scope.models.get(model) !== integration) throw new OpenCodeFailure('opencode_auth');
+        async revalidate(signal, stage) {
+          try {
+            signal.throwIfAborted();
+            check();
+            // A cached status or a read started before this boundary cannot
+            // certify that the exact login is still authorized.
+            const current = await startRead(scope, signal).promise;
+            signal.throwIfAborted();
+            check();
+            if (!supports(current) || current.get(model) !== integration) throw new OpenCodeFailure('opencode_auth');
+            // Only the pre-submit check may compare against the old history.
+            // During tool calls the running prompt has already changed it.
+            if (!stage && previous) await preflight(signal);
+          } catch (error) {
+            throw workspaceGuardFailure(stage ?? 'submit', error);
+          }
         },
       };
     },
