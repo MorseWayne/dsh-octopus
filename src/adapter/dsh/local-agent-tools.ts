@@ -121,7 +121,6 @@ import type { HostToolCoverage } from './reviewed-coverage.ts';
 import { captureOpenCodeContext, type ContextRequest } from './opencode-context.ts';
 import { discardEdit, reviewEdit } from './opencode-worktree.ts';
 import { captureTurnSkill, isTurnSkillName, type SkillRequest } from './turn-skill.ts';
-import { prepareOpenCodeImage } from './opencode-image.ts';
 import { allowedOpenCodeModel, isPaidZenModel, openCodeExplicitTarget, openCodeMessage, openCodeModelAvailable,
   openCodePairMatches, openCodeSupportsMcp, OpenCodeFailure, type OpenCodeExecutionTarget } from '../../core/opencode.ts';
 
@@ -225,25 +224,6 @@ class LocalToolRegistry extends AgentToolRegistry {
 
 const READ_ONLY_BOUNDARY = 'Execution policy: READ-ONLY. Do not modify, create, or delete workspace files or run mutating commands; inspect and report findings only.';
 const WORKTREE_BOUNDARY = 'Execution policy: ISOLATED GIT WORKTREE. You are working inside a dedicated Git worktree branch; you may safely edit files and run checks here. Do not push to remotes or modify files outside this worktree directory.';
-
-function workbenchImageGrant(model: string, images: LocalAgentImageAttachment[]) {
-  const parts = images.map(({ mimeType, dataBase64 }) => {
-    if (!dataBase64 || sniffLocalImageMimeType(Buffer.from(dataBase64.slice(0, 32), 'base64')) !== mimeType)
-      throw new PreparationRefused('Image contents do not match the selected file type.');
-    return { mimeType, data: dataBase64 };
-  });
-  let used = false;
-  return {
-    take(target: string) {
-      if (used || target !== model) throw new OpenCodeFailure('opencode_image_approval');
-      used = true;
-      return parts;
-    },
-    echoes(text: string) {
-      return /data:image|[A-Za-z0-9+/_-]{80}/i.test(text) || parts.some(part => text.includes(part.data));
-    },
-  };
-}
 
 function sniffLocalImageMimeType(data: Buffer): string | undefined {
   if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
@@ -886,12 +866,6 @@ export class LocalAgentTools {
             (request.resumeThreadId && run.threadId !== request.resumeThreadId) ||
             (request.capabilityBridge?.openCode?.context && (run.threadId !== contextThread || !run.readOnly || run.worktree)))
           throw new OpenCodeFailure('opencode_session_mismatch');
-        if (request.openCodeImage) {
-          // Image runs keep their workspace binding in the one-shot grant only.
-          if (!run.readOnly || run.worktree || run.cwd || run.threadId || run.model !== request.cliModel)
-            throw new OpenCodeFailure('opencode_image_scope');
-          return;
-        }
         const logged = loginTurn(request);
         if (logged && (logged.write !== !!(native || request.openCodeDirect) || run.readOnly === logged.write ||
             run.threadId !== request.resumeThreadId || run.model !== request.cliModel || run.evidence?.writeBoundary !== evidence.writeBoundary))
@@ -997,10 +971,9 @@ export class LocalAgentTools {
         if (login && (!evidence.openCodeGrant?.nativeLogin || (!login.write && execution.changedFiles) ||
             (!!login.previous ? (execution.resumedVia !== 'load' && execution.resumedVia !== 'resume') : !!execution.resumedVia)))
           throw new OpenCodeFailure('opencode_denied');
-        if (!isCurrent() || (request.openCodeImage ? !!execution.threadId : !login && !execution.threadId) || (request.resumeThreadId &&
+        if (!isCurrent() || (!login && !execution.threadId) || (request.resumeThreadId &&
             (execution.threadId !== request.resumeThreadId || execution.continuationMode !== 'resumed_thread')))
           throw new OpenCodeFailure('opencode_session_mismatch');
-        if (request.openCodeImage && !evidence.openCodeGrant?.imageSent) throw new OpenCodeFailure('opencode_image_approval');
         if (execution.changedFiles) {
           evidence.changedFiles = execution.changedFiles.slice(0, 256);
           if (execution.changedFiles.length > 256) evidence.changedFilesTruncated = true;
@@ -1088,7 +1061,7 @@ export class LocalAgentTools {
     const manifest = this.adapterRegistry.get(executor).manifest;
     this.checkWorkspace(cwd);
     const bridgeKind = hostMcpBridgeKind(executor, manifest);
-    const openCodeBridge = bridgeKind === 'opencode-context';
+    const openCodeBridge = bridgeKind === 'opencode-context' || Boolean(context);
     if (openCodeBridge && requiresMcpBridge) throw new PreparationRefused(openCodeMessage('opencode_denied'));
     if (context) {
       if (!openCodeBridge || !readOnlyRun || !target || target.accountId !== undefined ||
@@ -1324,13 +1297,13 @@ export class LocalAgentTools {
     if (logged) {
       const last = this.tracker.turnResult(run.runId, run.turns ?? 1);
       const writable = boundary === 'worktree' ? run.worktree?.status === 'active' && !run.worktree.openCodeEdit : boundary === 'workspace-write' && !run.worktree;
-      if (!owner || !run.turns || run.phase !== 'completed' || run.readPaths?.length || (writable ? run.readOnly || skill : !run.readOnly || run.worktree) ||
+      if (!owner || !run.turns || run.phase !== 'completed' || (writable ? run.readOnly : !run.readOnly || run.worktree) ||
           (!writable && boundary !== 'read-only') || run.evidence?.writeBoundary !== boundary || !run.threadId ||
           !run.evidence.openCodeGrant?.nativeLogin || run.evidence.threadId !== run.threadId ||
           last?.status !== 'completed' || last.evidence?.threadId !== run.threadId ||
           !last.evidence.openCodeGrant?.nativeLogin || !run.cwdIdentity || !run.cwd || run.accountId !== undefined ||
           run.cliModel !== model || run.model !== model || options.accountId !== undefined || options.fast !== undefined ||
-          options.effort !== undefined || options.constraints?.requireFreeOpenCode || options.constraints?.requiresMcpBridge)
+          options.effort !== undefined || options.constraints?.requireFreeOpenCode)
         throw new PreparationRefused(openCodeMessage('opencode_session_mismatch'));
     }
     if (!run.threadId && !isLocalAgentRunLive(run.phase) && (!model || !workspace))
@@ -2160,10 +2133,12 @@ export class LocalAgentTools {
         throw new PreparationRefused('Local policy changed during preflight; no CLI task started. Do not change channels.');
       }
     };
+    const confinedOpenCode = this.adapterRegistry.manifest('opencode')?.executionBoundary === 'confined';
     const nativeEligible = openCodeEnabled && mayUseNativeLogin(requestedAgent, requestedModel, rule, autoOpenCode) &&
       accountId === undefined &&
-      !constraints.requireFreeOpenCode && !constraints.requiresMcpBridge &&
-      (!constraints.requiresImage || openCodeUse === 'image') && !constraints.requiresAdditionalReadRoots;
+      !constraints.requireFreeOpenCode &&
+      (confinedOpenCode || (!constraints.requiresMcpBridge &&
+        (!constraints.requiresImage || openCodeUse === 'image') && !constraints.requiresAdditionalReadRoots));
     const prepare = async (runSignal: AbortSignal) => {
       const route = { agent: requestedAgent, rule, model: requestedModel };
       const statuses = await this.discovery.probeAll(localCfg, { route, signal: runSignal,
@@ -2365,7 +2340,8 @@ export class LocalAgentTools {
   private prepareSkill(skill: SkillRequest, agent: LocalAgentId, status: LocalAgentStatus, model: string,
     boundary: LocalAgentWritePolicy, accountId?: string, effort?: string) {
     const native = status.models.some(row => row.id === model && nativeLoginModel(row));
-    if (agent !== 'opencode' || boundary !== 'read-only' ||
+    const confinedOpenCode = this.adapterRegistry.manifest('opencode')?.executionBoundary === 'confined';
+    if (agent !== 'opencode' || (!confinedOpenCode && boundary !== 'read-only') ||
         !(native ? openCodeModelAvailable(status, model, accountId, effort) : openCodeSupportsMcp(status, model, accountId, effort)))
       throw new PreparationRefused(openCodeMessage('opencode_denied'));
     const account = accountId !== undefined ? status.accounts?.find(a => a.accountId === accountId) : undefined;
@@ -2375,25 +2351,19 @@ export class LocalAgentTools {
   private async startPreparedTurn(source: Exclude<RouteDecision['source'], 'handoff'>,
     args: LocalAgentStartRequest & { constraints?: TaskConstraints; fast?: boolean },
     caller: Agent | undefined, callId: string | undefined, runInBackground: boolean, signal: AbortSignal, originatingStep?: ToolStep, skill?: SkillRequest, context?: ContextRequest, secureWorkbench = false) {
-    // Browser uploads are supplied by the owner, never resolved as host paths.
-    // Only grant a fresh, explicitly pinned image prompt with an empty projection.
-    const inline = secureWorkbench && args.agent === 'opencode' && !!args.images?.length;
-    if (inline && (!loginModel(args.model) || args.sourceRunId || args.effort || args.requiresResume ||
-        args.requiresMcpBridge || args.readPaths?.length || skill || context))
-      throw new PreparationRefused(openCodeMessage('opencode_image_scope'));
+    const confinedOpenCode = this.adapterRegistry.manifest('opencode')?.executionBoundary === 'confined';
     const { cat, localCfg, requestedWorktree, initialAllowWrite, autoWorktree, writeBoundary, approvalPolicy, constraints, prepare, assertPolicy: checkConfig, decisionContext } =
-      this.prepareRoute({ ...args, ...turnInputRequirements(inline ? undefined : args.images, args.readPaths),
-        ...(inline && { requiresImage: true }),
+      this.prepareRoute({ ...args, ...turnInputRequirements(args.images, args.readPaths),
+        ...(args.images?.length && { requiresImage: true }),
         ...((context || skill) && { refresh: true }), ...(context && { writeMode: 'read-only' }) },
-        inline ? 'image' : context ? 'context' : skill ? 'skill' : undefined, !!caller && (!!callId || secureWorkbench), caller);
+        context ? 'context' : skill ? 'skill' : undefined, !!caller && (!!callId || secureWorkbench), caller);
     const assertPolicy = () => {
       checkConfig();
       if ((source === 'standard' || source === 'coordinator') && this.coordinator(caller) !== (source === 'coordinator'))
         throw new PreparationRefused('Session mode changed. Refresh the available tools.');
     };
-    const prompt = args.prompt || (inline ? 'Inspect the attached images.' : '');
+    const prompt = args.prompt || (args.images?.length ? 'Inspect the attached images.' : '');
     const images = validateLocalAgentImages(args.images ?? []);
-    const imageGrant = inline ? workbenchImageGrant(args.model!, images) : undefined;
     const description = args.description?.trim() || (prompt.trim().split(/\r?\n/, 1)[0]?.slice(0, 80) || 'Image');
     validateDelegateArgs({ category: cat.id, prompt: prompt || (images.length ? 'Image' : ''), description });
     const explicitFast = args.fast;
@@ -2409,8 +2379,6 @@ export class LocalAgentTools {
     let admittedBoundary = writeBoundary;
     const decision = () => captureRouteDecision({ ...decisionContext, source, constraints, writeBoundary: admittedBoundary,
       request: args, selection });
-    if (inline && (!selection.nativeLogin || finalModel !== args.model || finalCliEffort || initialAllowWrite))
-      throw new PreparationRefused(openCodeMessage('opencode_image_model'));
     const native = finalAgent === 'opencode' && writeBoundary === 'worktree';
     const direct = finalAgent === 'opencode' && writeBoundary === 'workspace-write';
     let login: ReturnType<typeof loginIntent> | undefined;
@@ -2420,13 +2388,13 @@ export class LocalAgentTools {
           constraints.requireFreeOpenCode || (skill && (args.model !== finalModel || args.agent !== 'opencode')))
         throw new PreparationRefused(openCodeMessage('opencode_denied'));
       login = await this.prepareLogin(caller, baseCwd, chosenStatus, finalModel, selection.nativeLogin === 'automatic',
-        assertPolicy, { image: inline, write: initialAllowWrite, skill: !!skill, requireLoad: !!constraints.requiresResume,
+        assertPolicy, { image: images.length > 0, write: initialAllowWrite, skill: !!skill, requireLoad: !!constraints.requiresResume,
           projection: !initialAllowWrite && requiredOperations(constraints).length > 0,
           shell: !initialAllowWrite && constraints.requiresShell === true }, cat.id);
     }
     if (native || direct) {
-      if (!this.worktreeBaseDir || selection.accountId !== undefined || skill || context ||
-          args.images?.length || args.readPaths?.length || constraints.requiresMcpBridge)
+      if ((native && !this.worktreeBaseDir) || selection.accountId !== undefined ||
+          (!confinedOpenCode && (skill || context || args.images?.length || args.readPaths?.length || constraints.requiresMcpBridge)))
         throw new PreparationRefused('OpenCode native writes require managed storage and an isolated turn without external inputs or host tools.');
       if (native) this.checkNativeParent(caller, localCfg, baseCwd);
       else {
@@ -2502,7 +2470,7 @@ export class LocalAgentTools {
         ...(images.length ? { images } : {}),
         readOnly: requestedWorktree || !initialAllowWrite,
         ...(explicitReadPaths.length ? { readPaths: explicitReadPaths } : {}),
-        ...(!inline && { cwd: baseCwd, cwdIdentity: directWorkspaceIdentity(baseCwd) }),
+        cwd: baseCwd, cwdIdentity: directWorkspaceIdentity(baseCwd),
         routeDecision: decision(), routeSummary: selection.explanation.summary, evidence: initialEvidence,
         agent: finalAgent, agentLabel: chosen.label, model: finalModel, effort: finalEffort ?? null,
         cliModel: finalCliModel, ...(finalCliEffort && { cliEffort: finalCliEffort }),
@@ -2641,7 +2609,7 @@ export class LocalAgentTools {
           ...(finalCliEffort ? { cliEffort: finalCliEffort } : {}),
           prompt: fullPrompt,
           ...(turnSkill && { turnSkill }),
-          ...(imageGrant ? { openCodeImage: imageGrant, requiresStrictReadOnly: true } : executionImages.length ? { images: executionImages } : {}),
+          ...(executionImages.length ? { images: executionImages } : {}),
           ...(sysParts.length > 0 ? { systemInstructions: sysParts.join('\n\n') } : {}),
           cwd: effectiveCwd,
           allowWrite: effectiveAllowWrite,
@@ -3817,17 +3785,15 @@ export class LocalAgentTools {
         const imageInput = rawImagePaths !== undefined && (!Array.isArray(rawImagePaths) || rawImagePaths.length > 0);
         if (args.sharedContext !== undefined && typeof args.sharedContext !== 'boolean')
           throw new PreparationRefused('[opencode_denied] sharedContext must be a boolean.');
-        const imageTurn = boundAgent === 'opencode' && (imageInput || args.constraints?.requiresImage);
         if (args.sharedContext && (boundAgent !== 'opencode' || !originatingStep || accountId !== undefined || args.editPaths !== undefined ||
-            args.worktree || args.constraints?.requiresWorktree || imageTurn ||
+            args.worktree || args.constraints?.requiresWorktree ||
             explicitFast !== undefined || (args.constraints?.writeMode && args.constraints.writeMode !== 'read-only')))
           throw new PreparationRefused('[opencode_denied] sharedContext requires an explicit read-only OpenCode task or its resume from the original tool step.');
-        if ((imageInput && !boundAgent && requestedModel?.startsWith('opencode/')) ||
-            (boundAgent === 'opencode' && ('imagePaths' in args || 'images' in args || 'openCodeImage' in args)))
+        if (boundAgent === 'opencode' && ('imagePaths' in args || 'images' in args || 'openCodeImage' in args))
           throw new PreparationRefused(openCodeMessage('opencode_image_scope'));
         if (args.skillName !== undefined && (boundAgent !== 'opencode' || !originatingStep))
           throw new PreparationRefused('skillName requires explicit OpenCode or a bound OpenCode resume from the original tool step.');
-        if (!imageTurn && boundAgent && (rawReadPaths?.length || rawImagePaths?.length)) {
+        if (boundAgent && (rawReadPaths?.length || rawImagePaths?.length)) {
           const refusal = executorInputRefusal(boundAgent, this.adapterRegistry.manifest(boundAgent), turnInputRequirements(rawImagePaths, rawReadPaths));
           if (refusal) throw new PreparationRefused(refusal);
         }
@@ -3846,69 +3812,6 @@ export class LocalAgentTools {
             ? current.phase : 'result_unavailable');
           return { ...admitted, status, replayed: true,
             ...(prior?.receipt ? { receipt: prior.receipt } : {}), readWith: { tool: LOCAL_AGENT_RESULT_TOOL, run_id: admitted.runId, turn: admitted.turn } };
-        }
-
-        // Record the approved CLI target, never infer a model/effort from the saved rule.
-        const directDecision = (model: string, constraints: TaskConstraints, selection?: LocalAgentSelectionResult) => {
-          if (this.coordinator(caller)) throw new PreparationRefused('Session mode changed. Refresh the available tools.');
-          const current = resolveActiveRegistry(this.access.config());
-          return captureRouteDecision({
-            source: 'standard', category: cat.id, configDigest: current.configDigest,
-            rule: scenarioRule(current.config.scenarioRoutes, cat.id), request: args, constraints,
-            scenario: { ...(args.workload && { workload: args.workload }), ...(args.depth && { depth: args.depth }) },
-            difficulty: args.difficulty, writeBoundary: constraints.requiresWorktree ? 'worktree' : 'read-only',
-            direct: { agent: 'opencode', model }, ...(selection && { selection }),
-          });
-        };
-
-        if (imageTurn) {
-          const cwd = resolveWorkingDirectory(this.ctx, caller);
-          this.driver.checkAdmission(caller);
-          const fullPrompt = READ_ONLY_BOUNDARY + '\n\n' + buildCategoryPrompt(cat, prompt);
-          let imageLogin: ReturnType<typeof loginIntent> | undefined;
-          if (loginModel(requestedModel)) {
-            const plan = this.prepareRoute({category:cat.id, agent:'opencode', model:requestedModel, writeMode:'read-only'}, undefined, true);
-            const {selection,chosenStatus} = await plan.prepare(exec.signal);
-            if (!selection.nativeLogin || !chosenStatus.models.some(m => m.id === requestedModel && m.imageInput))
-              throw new PreparationRefused(openCodeMessage('opencode_image_model'));
-            imageLogin = await this.prepareLogin(caller, cwd, chosenStatus, requestedModel, false, plan.assertPolicy, {image:true});
-          }
-          const grant = await prepareOpenCodeImage(this.ctx, this.coverage, exec, {
-            ...(imageLogin && {signedModel:requestedModel!}),
-            args, category: cat.id, cwd, stateDir: this.stateDir, brief: description + '\n' + fullPrompt,
-            lifetime: this.lifetime.signal, currentPolicy: () => {
-              this.checkParent(caller, 'read-only', cwd);
-              if (this.registry.get(LOCAL_AGENT_DELEGATE_TOOL, caller) !== exec.definition)
-                throw new PreparationRefused(openCodeMessage('opencode_image_approval'));
-              return this.access.config();
-            },
-          });
-          try {
-            const { model, command, timeoutMs } = grant;
-            grant.check();
-            this.driver.checkAdmission(caller);
-            if (this.tracker.admittedCall(String(caller.id), callId))
-              throw new PreparationRefused('This local turn was already admitted. Read the retained result.');
-            const target = { agent: 'opencode', agentLabel: 'OpenCode', model, cliModel: model, category: cat.id, readOnly: true };
-            const requireTaskReport = args.require_task_report === true;
-            const runId = this.tracker.start({ ...target, sessionId: String(caller.id), callId, description, prompt,
-              routeDecision: directDecision(model, { requiresStrictReadOnly: true, requiresImage: true, requiresImageAttachment: true }),
-              background: runInBackground, requireTaskReport });
-            const done = this.launchManagedTurn(caller, runId, 1, runInBackground, async signal => {
-              grant.check();
-              this.tracker.setPhase(runId, 'running', 'OpenCode');
-              const execution = await this.runTurn(runId, undefined, {
-                ...imageLogin, agent: 'opencode', command, cliModel: model, cwd, allowWrite: false, requiresStrictReadOnly: true,
-                prompt: fullPrompt, turnIndex: 1, requireTaskReport, requiresImage: true, openCodeImage: grant.image,
-                timeoutMs, signal,
-              });
-              if (!grant.submitted()) throw new OpenCodeFailure('opencode_image_approval');
-              return { ...target, ...execution, runId, turn: 1, status: 'completed', selectionMode: 'requested-once' };
-            }, runInBackground ? undefined : exec.signal);
-            void done.then(grant.dispose, grant.dispose);
-            const receipt = () => ({ ...target, runId, turn: 1, status: 'background', description });
-            return runInBackground ? receipt() : this.driver.waitOrDetach(runId, done, receipt);
-          } catch (error) { grant.dispose(); throw error; }
         }
 
         if (args.editPaths !== undefined) {

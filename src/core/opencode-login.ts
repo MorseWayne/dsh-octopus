@@ -93,7 +93,7 @@ export function loginRouteGuard(config: RoutingConfig, category: string, model: 
 // Shared by the Host and owner UI. A native catalog cannot override a Zen
 // model, a legacy binding or a failed CLI handshake.
 export function withLoginModels(base: LocalAgentStatus, ids: Iterable<string>,
-  register?: (row: LocalAgentModelEntry) => void, capabilities?: readonly LoginCapabilities[]): LocalAgentStatus {
+  register?: (row: LocalAgentModelEntry) => void, capabilities?: readonly LoginCapabilities[], defaultModel?: string): LocalAgentStatus {
   const details = new Map(capabilities?.map(row => [row.model, row]));
   const taken = new Set([...base.models.map(row => row.id), ...(base.accounts ?? []).flatMap(a => a.models ?? [])]);
   const models = base.models.slice();
@@ -102,13 +102,16 @@ export function withLoginModels(base: LocalAgentStatus, ids: Iterable<string>,
     taken.add(id);
     const detail = details.get(id);
     const row: LocalAgentModelEntry = { id, label: id, efforts: detail?.efforts.slice() ?? [],
-      imageInput: !!(base.declared?.image && detail?.image), isDefault: false,
+      imageInput: !!(base.declared?.image && detail?.image), isDefault: Boolean(defaultModel && id === defaultModel),
       openCode: { origin: 'native', anonymous: false, price: 'unknown',
         ...(base.declared?.httpMcp && { workspaceTool: true }) } };
     register?.(row);
     models.push(row);
   }
   if (models.length === base.models.length) return base;
+  if (defaultModel) {
+    models.sort((a, b) => Number(b.isDefault === true) - Number(a.isDefault === true));
+  }
   const { code, error, declared, ...status } = base;
   return { ...status, ...(declared && { declared: base.available ? declared : {
     loadSession: declared.loadSession, resume: false, fork: false, httpMcp: declared.httpMcp, image: declared.image,

@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { loginModel } from '../../../core/opencode-login.ts';
 import {
   openCodeAbort,
   OpenCodeFailure,
@@ -42,11 +43,17 @@ export function buildOpenCodeConfig(options: {
   readonly mcpServerName?: string | undefined;
   readonly mcpToolNames?: readonly string[] | undefined;
 }): Record<string, unknown> {
-  const mcpRules = (options.mcpToolNames ?? []).map(name => ({
-    action: options.mcpServerName ? `${options.mcpServerName}_${name}` : name,
-    resource: '*',
-    effect: 'allow',
-  }));
+  const mcpRules = (options.mcpToolNames ?? []).flatMap(name =>
+    options.mcpServerName
+      ? [
+          { action: `${options.mcpServerName}_${name}`, resource: '*', effect: 'allow' },
+          { action: `${options.mcpServerName}.${name}`, resource: '*', effect: 'allow' },
+        ]
+      : [{ action: name, resource: '*', effect: 'allow' }],
+  );
+  if (mcpRules.length && options.mcpServerName) {
+    mcpRules.push({ action: 'execute', resource: '*', effect: 'allow' });
+  }
 
   const permissions =
     options.mode === 'read-only'
@@ -132,10 +139,17 @@ function buildOpenCodeEnv(dataDir: string, config: Record<string, unknown>): Nod
 function mapRpcError(error: AcpRpcError): OpenCodeCode {
   const data = isObject(error.data) ? error.data : {};
   const status = data.status ?? data.statusCode;
+  const text = `${error.message} ${typeof data.message === 'string' ? data.message : ''}`;
   if (status === 429 || data.code === 'provider.free-limit') return 'opencode_rate_limit';
   if (status === 403) return 'opencode_forbidden';
   if (status === 408 || status === 504) return 'opencode_timeout';
-  if (status === 401 || error.code === -32000) return 'opencode_auth';
+  if (
+    status === 401 ||
+    error.code === -32000 ||
+    /\b(?:API_KEY_INVALID|invalid_api_key|authentication required|API key not valid|unauthorized)\b/i.test(text)
+  ) {
+    return 'opencode_auth';
+  }
   if (error.code === -32800) return 'opencode_peer_cancelled';
   return 'opencode_upstream';
 }
@@ -245,6 +259,7 @@ export interface OpenCodeDialectOptions {
   readonly runId: string;
   readonly stateDir?: string | undefined;
   readonly systemInstructions?: string | undefined;
+  readonly onObservedDefaultModel?: ((modelId: string) => void) | undefined;
 }
 
 export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDialect {
@@ -288,9 +303,13 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
     async configureSession(
       client: AcpClient,
       sessionId: string,
-      _session: SessionNewResult | SessionLoadResult | SessionResumeResult,
+      session: SessionNewResult | SessionLoadResult | SessionResumeResult,
       input: AcpDelegatedTurnInput,
     ) {
+      const observedDefault = session.configOptions?.find(opt => opt.id === 'model')?.currentValue;
+      if (typeof observedDefault === 'string' && loginModel(observedDefault)) {
+        options.onObservedDefaultModel?.(observedDefault);
+      }
       if (input.model) {
         try {
           await client.sessionSetConfigOption({ sessionId, configId: 'model', value: input.model });

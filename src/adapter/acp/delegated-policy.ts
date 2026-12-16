@@ -245,18 +245,25 @@ function extractTargets(req: RequestPermissionParams, includeDirs: boolean): str
   return [...new Set(out)];
 }
 
-function isMcpCall(req: RequestPermissionParams): boolean {
+function isMcpCall(req: RequestPermissionParams, ctx?: DelegatedPolicyContext): boolean {
   const name = req.toolCall.name?.trim() ?? '';
   const title = req.toolCall.title?.trim() ?? '';
-  return name === 'call_mcp_tool' || name.startsWith('mcp_') || title.startsWith('MCP Tool ');
+  const server = ctx?.bridgeServerName;
+  return (
+    name === 'call_mcp_tool' ||
+    name.startsWith('mcp_') ||
+    title.startsWith('MCP Tool ') ||
+    (Boolean(server) && (name.startsWith(`${server}_`) || name.startsWith(`${server}.`)))
+  );
 }
 
 function allowsBridgeMcp(req: RequestPermissionParams, ctx: DelegatedPolicyContext): boolean {
   const server = ctx.bridgeServerName;
   if (!server) return false;
   const { name, rawInput, args } = req.toolCall;
-  const prefix = `mcp_${server}_`;
-  const direct = name?.startsWith(prefix) ? name.slice(prefix.length) : undefined;
+  const prefixes = [`mcp_${server}_`, `${server}_`, `${server}.`];
+  const matchedPrefix = prefixes.find(p => name?.startsWith(p));
+  const direct = matchedPrefix && name ? name.slice(matchedPrefix.length) : undefined;
   if (!direct && name !== 'call_mcp_tool') return false;
   let tool = direct;
   for (const input of [rawInput, args]) {
@@ -407,7 +414,7 @@ export function decideDelegatedPermission(
   const allow = (): DelegatedDecision => ({ result: selectOption(req, 'allow_once') });
 
   const terminal = terminalFrame({ ...call });
-  if (isMcpCall(req)) {
+  if (isMcpCall(req, ctx)) {
     if (!terminal && allowsBridgeMcp(req, ctx)) return allow();
     return deny('mcp', 'unapproved MCP server or unshareable host tool');
   }

@@ -9,6 +9,11 @@ import {
   type OpenCodeCode,
 } from '../../core/opencode.ts';
 import { runAcpDelegatedTurn } from '../acp/turn-runner.ts';
+import {
+  createOpenCodeAuthCooldown,
+  readConfiguredOpenCodeDefaultModel,
+  type OpenCodeAuthCooldown,
+} from '../engines/opencode/auth-cooldown.ts';
 import { createOpenCodeDialect, mapOpenCodeError, probeOpenCodeAcp } from '../engines/opencode/dialect.ts';
 import type { NativeLogin } from '../engines/opencode/native-login.ts';
 import { createAgentConfinement } from '../sandbox/confinement.ts';
@@ -25,6 +30,8 @@ const ALL_WORKSPACE_OPERATIONS = [
 export interface OpenCodeAdapterOptions {
   readonly confinement?: AgentConfinement | undefined;
   readonly login?: NativeLogin | undefined;
+  readonly authCooldown?: OpenCodeAuthCooldown | undefined;
+  readonly defaultModel?: string | undefined;
 }
 
 /**
@@ -47,12 +54,26 @@ export function createOpenCodeAdapter(
   legacyLogin?: NativeLogin,
 ): AgentAdapter {
   const opts: OpenCodeAdapterOptions =
-    optionsOrUnused && typeof optionsOrUnused === 'object' && ('confinement' in optionsOrUnused || 'login' in optionsOrUnused)
+    optionsOrUnused &&
+    typeof optionsOrUnused === 'object' &&
+    ('confinement' in optionsOrUnused ||
+      'login' in optionsOrUnused ||
+      'authCooldown' in optionsOrUnused ||
+      'defaultModel' in optionsOrUnused)
       ? (optionsOrUnused as OpenCodeAdapterOptions)
       : { ...(legacyLogin ? { login: legacyLogin } : {}) };
 
   const confinement = opts.confinement ?? createAgentConfinement({ stateDir });
   const login = opts.login;
+  const authCooldown = opts.authCooldown ?? createOpenCodeAuthCooldown();
+  let observedDefaultModel = opts.defaultModel ?? readConfiguredOpenCodeDefaultModel();
+
+  const applyModelPreferences = (status: LocalAgentStatus): LocalAgentStatus => {
+    if (!status.models.length) return status;
+    // Preserve exact row object references so WeakMap login leases remain valid.
+    const filtered = authCooldown.filterHealthyModels(status.models);
+    return filtered.length === status.models.length ? status : { ...status, models: filtered };
+  };
 
   const buildManifest = () => {
     const confined = confinement.canConfine();
@@ -77,9 +98,17 @@ export function createOpenCodeAdapter(
     },
     requiresExecutable: true,
     requiresParent: Boolean(login),
-    ...(login && { nativeLogin: { project: login.project, load: login.load, forget: login.forget } }),
+    ...(login && {
+      nativeLogin: {
+        project: (base: LocalAgentStatus) => applyModelPreferences(login.project(base, observedDefaultModel)),
+        load: login.load,
+        forget: login.forget,
+      },
+    }),
 
     async probe(entry, options): Promise<LocalAgentStatus> {
+      authCooldown.clear();
+      observedDefaultModel = opts.defaultModel ?? readConfiguredOpenCodeDefaultModel() ?? observedDefaultModel;
       const manifest = buildManifest();
       const base = {
         manifest,
@@ -149,6 +178,9 @@ export function createOpenCodeAdapter(
         runId: run.runId ?? 'opencode-turn',
         stateDir,
         systemInstructions: run.systemInstructions,
+        onObservedDefaultModel: modelId => {
+          observedDefaultModel = modelId;
+        },
       });
 
       const bridge = run.capabilityBridge;
@@ -220,15 +252,20 @@ export function createOpenCodeAdapter(
       };
 
       try {
-        if (run.turnSkill) {
-          return await run.turnSkill(run.cliModel, signal, skillBody =>
-            executeWithPrompt(`${run.prompt}\n\n${skillBody}`),
-          );
-        }
-        return await executeWithPrompt(run.prompt);
+        const result = run.turnSkill
+          ? await run.turnSkill(run.cliModel, signal, skillBody =>
+              executeWithPrompt(`${run.prompt}\n\n${skillBody}`),
+            )
+          : await executeWithPrompt(run.prompt);
+        authCooldown.recordSuccess(run.cliModel);
+        return result;
       } catch (error) {
         if (signal.aborted) throw openCodeAbort(signal);
-        throw mapOpenCodeError(error, signal);
+        const mapped = mapOpenCodeError(error, signal);
+        if (mapped.code === 'opencode_auth' || mapped.code === 'opencode_forbidden') {
+          authCooldown.recordAuthFailure(run.cliModel);
+        }
+        throw mapped;
       }
     },
   };

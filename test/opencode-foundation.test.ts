@@ -5,10 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
-import { buildOpenCodeConfig } from '../src/adapter/engines/opencode/dialect.ts';
+import {
+  createOpenCodeAuthCooldown,
+  providerPrefixOfModel,
+  readConfiguredOpenCodeDefaultModel,
+} from '../src/adapter/engines/opencode/auth-cooldown.ts';
+import { buildOpenCodeConfig, mapOpenCodeError } from '../src/adapter/engines/opencode/dialect.ts';
 import { openNativeDirectory } from '../src/adapter/engines/opencode/native-directory.ts';
+import { AcpRpcError } from '../src/adapter/acp/index.ts';
 import { createAgentConfinement } from '../src/adapter/sandbox/confinement.ts';
 import type { AgentConfinement } from '../src/adapter/sandbox/types.ts';
+import {
+  BUILTIN_AGENT_MANIFESTS,
+  executorInputRefusal,
+  hostMcpBridgeKind,
+} from '../src/core/agent-adapter.ts';
+import { withLoginModels } from '../src/core/opencode-login.ts';
 
 function passthroughConfinement(): AgentConfinement {
   return {
@@ -325,4 +337,76 @@ test('OpenCode unified adapter runs inside real Linux bwrap confinement (probe +
     signal: new AbortController().signal,
   });
   assert.equal(rw.response, 'DONE:allow,allow,deny');
+});
+
+test('confined OpenCode shares MCP bridge, images, and additionalReadRoots without legacy mutual exclusion', () => {
+  const adapter = createOpenCodeAdapter('/tmp/oc-cap-state', { confinement: passthroughConfinement() });
+  assert.equal(hostMcpBridgeKind('opencode', adapter.manifest), 'shared');
+  assert.equal(
+    executorInputRefusal('opencode', adapter.manifest, {
+      requiresImageAttachment: true,
+      requiresAdditionalReadRoots: true,
+    }),
+    undefined,
+  );
+  // Static legacy read-only manifest keeps backwards-compatible opencode-context classification.
+  assert.equal(hostMcpBridgeKind('opencode', BUILTIN_AGENT_MANIFESTS.opencode), 'opencode-context');
+});
+
+test('OpenCode auth cooldown, API_KEY_INVALID classification, and default model prioritization work together', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-auth-cool-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  // 1. Google HTTP 400 API_KEY_INVALID classifies as opencode_auth (not generic opencode_upstream).
+  const google400 = new AcpRpcError(
+    -32603,
+    'Internal error: Provider request failed with HTTP 400: API_KEY_INVALID (API key not valid)',
+    {},
+  );
+  assert.equal(mapOpenCodeError(google400).code, 'opencode_auth');
+
+  // 2. Default model reader reads valid top-level `model` from opencode.json.
+  mkdirSync(join(base, 'opencode'), { recursive: true });
+  writeFileSync(
+    join(base, 'opencode', 'opencode.json'),
+    JSON.stringify({ model: 'google-ai-plan/gemini-4-hydrogen' }),
+  );
+  assert.equal(readConfiguredOpenCodeDefaultModel(base), 'google-ai-plan/gemini-4-hydrogen');
+
+  // 3. withLoginModels marks defaultModel as isDefault and sorts it first.
+  const projected = withLoginModels(
+    {
+      id: 'opencode',
+      label: 'OpenCode',
+      enabled: true,
+      available: true,
+      version: '2.5.1',
+      declared: { loadSession: true, resume: true, fork: false, httpMcp: true, image: true },
+      models: [],
+      probedAt: Date.now(),
+    },
+    ['opencode-go/deepseek-v4.1-flash-fast', 'google/gemini-4-neon', 'google-ai-plan/gemini-4-hydrogen'],
+    undefined,
+    undefined,
+    'google-ai-plan/gemini-4-hydrogen',
+  );
+  assert.equal(projected.models[0]?.id, 'google-ai-plan/gemini-4-hydrogen');
+  assert.equal(projected.models[0]?.isDefault, true);
+  assert.equal(projected.models[1]?.isDefault, false);
+
+  // 4. Auth cooldown filters failed providers while healthy providers exist, and never empties catalog.
+  const cooldown = createOpenCodeAuthCooldown(60_000);
+  assert.equal(providerPrefixOfModel('opencode-go/deepseek-v4.1-flash-fast'), 'opencode-go');
+  cooldown.recordAuthFailure('opencode-go/deepseek-v4.1-flash-fast', 1_000);
+  cooldown.recordAuthFailure('google/gemini-4-neon', 1_000);
+  const healthy = cooldown.filterHealthyModels(projected.models, 2_000);
+  assert.deepEqual(
+    healthy.map(m => m.id),
+    ['google-ai-plan/gemini-4-hydrogen'],
+  );
+  // If every provider fails, fallback returns full list instead of empty catalog.
+  cooldown.recordAuthFailure('google-ai-plan/gemini-4-hydrogen', 1_000);
+  assert.equal(cooldown.filterHealthyModels(projected.models, 2_000).length, 3);
+  // Expiry restores all providers automatically.
+  assert.equal(cooldown.isCooledDown('opencode-go/deepseek-v4.1-flash-fast', 62_000), false);
 });

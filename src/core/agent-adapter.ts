@@ -221,7 +221,9 @@ export function effectiveMcpTransports(manifest: AgentCapabilityManifest | undef
 export function hostMcpBridgeKind(executor: string | undefined, manifest: AgentCapabilityManifest | undefined) {
   if (!manifest) return 'none';
   if (executor !== manifest.id) return 'unwired';
-  if (executor === 'opencode') return 'opencode-context';
+  if (executor === 'opencode') {
+    return manifest.executionBoundary === 'confined' && manifest.supportsMcpBridge.length ? 'shared' : 'opencode-context';
+  }
   if (manifest.mcpBridgeScope === 'read-only' || requiresMcpHandshake(manifest)) return 'unwired';
   return manifest.supportsMcpBridge.length ? 'shared' : 'none';
 }
@@ -246,7 +248,8 @@ export function executorInputRefusal(id: string, manifest: AgentCapabilityManife
   if (!needs?.requiresAdditionalReadRoots && !needs?.requiresImageAttachment) return;
   const bridge = hostMcpBridgeKind(id, manifest);
   // Inline attachments need no host bridge. Extra filesystem access still requires a compatible binding.
-  const inputs = id === 'opencode' || manifest?.id !== id ? undefined
+  const legacyOpenCode = id === 'opencode' && manifest?.executionBoundary !== 'confined';
+  const inputs = legacyOpenCode || manifest?.id !== id ? undefined
     : bridge === 'unwired' ? { supportsImageAttachments: manifest.supportsImageAttachments === true } : manifest;
   return unsupportedTurnInputs(manifest?.label ?? id, inputs, needs);
 }

@@ -14,7 +14,8 @@ function isUser({ source }: UserMessage) {
 }
 
 function isNotice({ source }: UserMessage) {
-  return source.kind === 'user-approval' || ('form' in source && (source.form === 'notice' || source.form === 'relay'));
+  const kind: string = source.kind;
+  return kind === 'user-approval' || ('form' in source && (source.form === 'notice' || source.form === 'relay'));
 }
 
 /** Observe the existing delivery paths. Only the driver sends result bodies. */

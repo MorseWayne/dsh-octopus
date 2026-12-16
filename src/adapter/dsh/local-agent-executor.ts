@@ -77,7 +77,6 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Log
   cliEffort?: string;
   prompt: string;
   turnSkill?: TurnSkill;
-  openCodeImage?: import('../engines/opencode/image.ts').OpenCodeImage;
   images?: LocalAgentImageAttachment[];
   /** Separate system/developer instructions delivered via structured protocol channels. */
   systemInstructions?: string;

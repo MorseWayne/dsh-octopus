@@ -64,10 +64,10 @@ export function loginIntent(row: LocalAgentModelEntry, automatic: boolean,
   const { scope, integration, version, shell: verified } = leases.get(row)!;
   const { resume, skill, proposal, write = false, image = false } = options;
   const shell = options.shell === true;
-  if (shell && (!verified || !options.projection || skill || options.setup)) throw new OpenCodeFailure('opencode_denied');
-  if (options.projection && (write || image || proposal || !row.openCode?.workspaceTool)) throw new OpenCodeFailure('opencode_denied');
-  if (image && (!row.imageInput || write || skill || proposal || resume)) throw new OpenCodeFailure('opencode_image_scope');
-  if (write && (!row.openCode?.workspaceTool || skill || proposal)) throw new OpenCodeFailure('opencode_denied');
+  if (shell && !verified) throw new OpenCodeFailure('opencode_denied');
+  if (options.projection && (write || proposal || !row.openCode?.workspaceTool)) throw new OpenCodeFailure('opencode_denied');
+  if (image && !row.imageInput) throw new OpenCodeFailure('opencode_image_model');
+  if (write && proposal) throw new OpenCodeFailure('opencode_denied');
   const previous = resume && scope.threads.get(resume.run);
   if (resume && (!previous || previous.write !== write || previous.owner !== resume.owner || previous.turn !== resume.turn ||
       previous.thread !== resume.thread || previous.model !== row.id || previous.integration !== integration || previous.workspace.path !== workspace.path ||
@@ -212,7 +212,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
       await discover(force || !active?.models.size, requested);
     },
     // Never put native rows into shared CLI inventory or GET snapshots.
-    project(base: LocalAgentStatus): LocalAgentStatus {
+    project(base: LocalAgentStatus, defaultModel?: string): LocalAgentStatus {
       if (!canProjectLogin(base)) return base;
       const scope = live();
       if (!scope || base.command !== scope.command || !fresh(scope)) return base;
@@ -221,7 +221,7 @@ export function createNativeLogin(command: () => string | undefined, automatic: 
         return { ...base, available: false, code: 'opencode_handshake' };
       return withLoginModels(base, scope.models.keys(), row => {
         leases.set(row, { scope, version, shell: base.verifiedReadOnlyShell === true, model: row.id, integration: scope.models.get(row.id)! });
-      }, [...(scope.models.capabilities?.values() ?? [])]);
+      }, [...(scope.models.capabilities?.values() ?? [])], defaultModel);
     },
     select(request: LoginIntent & { cliEffort?: string; cliModel: string; command: string; runId?: string; ownerSessionId?: string;
       turnIndex?: number; resumeThreadId?: string }): LoginSelection {
