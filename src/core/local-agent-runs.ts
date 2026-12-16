@@ -557,6 +557,25 @@ export type LocalAgentTranscriptItem =
     durationMs?: number;
   };
 
+export interface LocalAgentStreamEvent {
+  openCodeGrant?: LocalAgentRunEvidence['openCodeGrant'];
+  promptAccepted?: true;
+  changedFiles?: string[];
+  kind: LocalAgentRunEventKind;
+  /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
+  agyTerminalRequested?: true;
+  /** Agent version from this ACP connection's initialize response, not a cached probe. */
+  agyCliVersion?: string;
+  summary: string;
+  detail?: string;
+  threadId?: string;
+  usage?: Record<string, unknown>;
+  /** When true, updates token usage metadata only without appending to events or clearing activeTool. */
+  usageOnly?: true;
+  /** Optional rich transcript block (created or updated in place by `id`). */
+  transcript?: LocalAgentTranscriptItem;
+}
+
 export interface LocalAgentRunReviewInfo {
   status: string;
   reviewer?: string;

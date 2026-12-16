@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dataUrlForImage, validateLocalAgentImages, MAX_LOCAL_AGENT_IMAGE_BYTES } from '../src/core/local-agent-runs.ts';
 import { codexUserInput } from '../src/adapter/dsh/local-agent-codex-rpc.ts';
-import { agyPromptInput } from '../src/adapter/engines/agy/acp/protocol.ts';
+import { agyPromptInput } from '../src/adapter/acp/protocol.ts';
 import { LocalAgentRunTracker } from '../src/adapter/dsh/local-agent-tracker.ts';
 import {
   localAgentResumeRoute,

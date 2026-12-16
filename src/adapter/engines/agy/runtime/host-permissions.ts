@@ -1,4 +1,4 @@
-import type { RequestPermissionParams } from '../acp/protocol.ts'
+import type { RequestPermissionParams } from '../../../acp/protocol.ts'
 import {
   decidePermission,
   type DecidePermissionOptions,

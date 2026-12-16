@@ -1,4 +1,4 @@
-import type { PermissionOption, RequestPermissionParams } from '../acp/protocol.ts'
+import type { PermissionOption, RequestPermissionParams } from '../../../acp/protocol.ts'
 
 export const SINGLE_PATH_KEYS = new Set([
   'Path',

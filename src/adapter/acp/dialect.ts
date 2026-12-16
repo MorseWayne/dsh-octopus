@@ -1,13 +1,12 @@
-import type { LocalAgentImageAttachment } from '../../core/local-agent-runs.ts';
-import type { LocalAgentStreamEvent } from '../dsh/local-agent-executor.ts';
-import type { AcpClient } from '../engines/agy/acp/client.ts';
+import type { LocalAgentImageAttachment, LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
+import type { AcpClient } from './client.ts';
 import type {
   AcpMcpServerSpec,
   InitializeResult,
   SessionLoadResult,
   SessionNewResult,
   SessionResumeResult,
-} from '../engines/agy/acp/protocol.ts';
+} from './protocol.ts';
 import type { ConfinementMode, ConfinementSpec } from '../sandbox/types.ts';
 import type { DelegatedApprovalMode } from './delegated-policy.ts';
 

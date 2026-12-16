@@ -1,5 +1,5 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { AcpUsage } from './protocol.ts'
+import type { AcpUsage } from '../../../acp/protocol.ts'
 
 /**
  * agy reports `inputTokens` as the UNCACHED prompt only (a cached call arrives as e.g. 2,316 input +

@@ -1,13 +1,13 @@
-import { createAcpTranscript } from '../dsh/acp-transcript.ts';
-import { AcpClient } from '../engines/agy/acp/client.ts';
+import { createAcpTranscript } from './transcript.ts';
+import { AcpClient } from './client.ts';
 import {
-  agyPromptInput,
+  acpPromptInput,
   supportsMcpHttp,
   supportsSessionLoad,
   supportsSessionResume,
   type AcpUsage,
   type SessionUpdatePayload,
-} from '../engines/agy/acp/protocol.ts';
+} from './protocol.ts';
 import type { AgentConfinement } from '../sandbox/types.ts';
 import { decideDelegatedPermission } from './delegated-policy.ts';
 import type { AcpDelegatedTurnInput, AcpDelegatedTurnResult, AcpDialect } from './dialect.ts';
@@ -198,7 +198,7 @@ export async function runAcpDelegatedTurn(
     });
 
     promptActive = true;
-    const promptBlocks = agyPromptInput(input.prompt, input.images);
+    const promptBlocks = acpPromptInput(input.prompt, input.images);
     let promptResult = await client.sessionPrompt(
       { sessionId: threadId, prompt: promptBlocks },
       input.timeoutMs,

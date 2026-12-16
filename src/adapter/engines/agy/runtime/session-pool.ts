@@ -4,16 +4,16 @@ import { LocalTurnFailure, hasPostDenialAnswer, permissionWasDenied } from '../.
 import { isAgyProviderFailureNotice } from '../../../../core/agy-provider-notice.ts'
 import { classifyModelFamily } from '../../../../core/agy-account-routing.ts'
 import type { LocalAgentImageAttachment } from '../../../../core/local-agent-runs.ts'
-import { agyPromptInput } from '../acp/protocol.ts'
+import { agyPromptInput } from '../../../acp/protocol.ts'
 import { cancelled, codexStoreInUse, canFinishConfinedTurn, policyKey, SessionPolicyChangedError, type DecidePermissionOptions, type SessionPolicy, type FilePolicy } from './permission-manager.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { addAbortListener, EventEmitter } from 'node:events'
-import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../acp/client.ts'
+import { AcpClient, AcpProcessExitError, AcpRpcError, AcpTimeoutError } from '../../../acp/client.ts'
 import { transcriptCandidates } from '../acp/transcript-usage.ts'
-import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../acp/prompt-diagnostics.ts'
+import { diagnosticAuxiliaryPurpose, logDiagnostic, PromptDiagnostics } from '../../../acp/prompt-diagnostics.ts'
 import type { McpToolView } from '../../../../core/agy-mcp-step.ts'
 import { resolveModelAccountRoute } from '../../../../core/agy-account-routing.ts'
 import {
@@ -41,7 +41,7 @@ import {
   type SessionUpdatePayload,
   type RequestPermissionParams,
   type RequestPermissionResult,
-} from '../acp/protocol.ts'
+} from '../../../acp/protocol.ts'
 import {
   PROVIDER_ID,
   type AcpCapabilitiesSnapshot,
@@ -63,14 +63,45 @@ import {
   type UsageTotals,
 } from '../../../../core/agy-types.ts'
 
-import { decideDelegatedPermission, type DelegatedDecision } from '../../../acp/delegated-policy.ts'
-import type { DelegatedApprovalPolicy } from '../../../../core/agent-adapter.ts'
-export interface DelegatedPermissions {
-  approvalPolicy?: DelegatedApprovalPolicy
-  bridgeServerName?: string
-  bridgeTools?: readonly string[] | undefined
-  additionalReadRoots?: readonly string[] | undefined
-}
+import {
+  CATALOG_MENU_TTL_MS,
+  CATALOG_TTL_MS,
+  EgressCheckError,
+  UnsupportedModelError,
+  canFallbackFromResumeToLoad,
+  canReplaceUnrestorableSession,
+  emptyUsageTotals,
+  findCurrentOption,
+  formatCatalogProbeError,
+  isNoHealthyAccounts,
+  restoredSessionResult,
+  withModelSelector,
+  type AccountModelCatalog,
+  type AuxiliaryPromptParams,
+  type CallModelCapabilities,
+  type CatalogProbeSource,
+  type CatalogRefreshSource,
+  type DelegatedPermissions,
+  type DelegatedTurnOptions,
+  type ManagedAcpSession,
+  type MenuObservation,
+  type SessionPoolDeps,
+  type TurnPermissions,
+} from './session-pool-helpers.ts'
+import { runAgyDelegatedPrompt } from './delegated-runner.ts'
+import { reportAgyAuxiliaryPrompt } from './auxiliary-runner.ts'
+
+export {
+  EgressCheckError,
+  UnsupportedModelError,
+  formatCatalogProbeError,
+  type AuxiliaryPromptParams,
+  type CallModelCapabilities,
+  type DelegatedPermissions,
+  type DelegatedTurnOptions,
+  type ManagedAcpSession,
+  type SessionPoolDeps,
+} from './session-pool-helpers.ts'
 import { MultiAccountPool, NO_ENABLED_ACCOUNTS, classifyAccountError, isAuthFailureError, isQuotaOrRateLimitError, isTosViolationError } from './account-pool.ts'
 import { inspectAccountAuthStatus } from './account-store.ts'
 import { UsageStore } from './usage-store.ts'
@@ -92,157 +123,7 @@ import { createTurnOutcomeWatcher } from '../acp/turn-outcome.ts'
 import { mapUsage } from '../acp/usage.ts'
 import { mergeModelCatalog, modelCatalog, selectOption, values, type ModelCatalog } from './model-catalog.ts'
 
-export interface DelegatedTurnOptions extends DelegatedPermissions {
-  onPhase?: (phase: AgyTimingPhase) => void
-  images?: LocalAgentImageAttachment[]
-  onSessionReady?: (sessionId: string, cliVersion?: string) => void
-  observeToolRequest?: (call: RequestPermissionParams['toolCall']) => void
-  onPolicyDenial?: (detail: { sequence: number; tool: string; reason: string }) => void
-  timeoutMs?: number
-  validate?(): void
-  effort?: string
-  resumeThreadId?: string
-  mcpServers?: (http: boolean) => AcpMcpServerSpec[]
-  onUpdate?: (update: SessionUpdatePayload) => void
-}
-
-export class EgressCheckError extends Error {
-  readonly status: number
-  constructor(message: string, status = 400) {
-    super(message)
-    this.status = status
-  }
-}
-
-export class UnsupportedModelError extends AccountModelUnsupportedError {
-  readonly stage?: string
-  constructor(
-    accountId: string,
-    model: string,
-    message = `ACP account ${accountId} did not advertise model ${model}`,
-    stage?: string,
-  ) {
-    super(accountId, model, message, stage === 'account-specific model selection')
-    if (stage) this.stage = stage
-    this.name = 'UnsupportedModelError'
-  }
-}
-
-export interface ManagedAcpSession {
-  models: AcpModelOption[]
-  modelRoutes: ModelCatalog['routes']
-  dshSessionKey: string
-  acpSessionId: string
-  accountId: string
-  cwd: string
-  currentModel: string
-  /** Requested model ID used by account routing; upstream may expose a different canonical ID. */
-  routingModel?: string
-  currentEffort: string
-  currentMode: string
-  title?: string | undefined
-  resumed?: boolean
-  resumedVia?: 'resume' | 'load'
-  mcpTransport?: 'http' | 'stdio' | 'none'
-  promptCapabilities?: {
-    image?: boolean
-    audio?: boolean
-    embeddedContext?: boolean
-  }
-  configOptions: AcpConfigOption[]
-  hasMcpServers?: boolean
-  supportsSystemPromptAppend?: boolean
-  appliedSystemHash?: string | null | undefined
-  appliedSystemText?: string | null | undefined
-  appliedSystemBlockHashes?: string[] | null | undefined
-  appliedCompactionId?: string | null | undefined
-  contextUsed: number | null
-  contextSize: number
-  lastActiveAt: number
-}
-
-export interface AuxiliaryPromptParams {
-  purpose?: string | undefined
-  sessionKey?: string | undefined
-  model?: string | undefined
-  effort?: string | undefined
-  /** When true and `effort` is not specified, pick the model's lowest available `thought_level`. */
-  preferLowestEffort?: boolean
-  verifySelection?: boolean
-  systemPromptAppend: string
-  systemFallbackBlock: PromptContentBlock
-  prompt: PromptContentBlock[]
-  signal?: AbortSignal | undefined
-  timeoutMs?: number
-  onUpdate?: (update: SessionUpdatePayload) => void
-}
-
-function emptyUsageTotals(): UsageTotals {
-  return { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, reasoningTokens: 0 }
-}
-
-interface AccountModelCatalog {
-  catalog: ModelCatalog
-  complete?: boolean
-  unsupportedModels?: Set<string>
-  /** Selected base models whose live thought selector gave authoritative choices. */
-  observedEfforts?: Map<string, ReadonlySet<string>>
-  image?: boolean
-  windows: Map<string, number>
-}
-
-type CatalogRefreshSource = 'menu' | 'request' | 'runtime' | 'retry'
-type CatalogProbeSource = CatalogRefreshSource | 'manual' | 'account-verification' | 'enterprise-login'
-const CATALOG_TTL_MS = 5 * 60_000
-// 菜单只展示模型；较短的请求预检时效不受这个展示窗口影响。
-const CATALOG_MENU_TTL_MS = 30 * 60_000
-
-interface MenuObservation {
-  catalog: ModelCatalog
-  expiresAt: number
-  menuRefreshAt: number
-  initResult?: InitializeResult | undefined
-  tier: string | null
-}
-
-export interface CallModelCapabilities {
-  model: AcpModelOption
-  image: boolean
-  contextWindow?: number | undefined
-}
-
-interface TurnPermissions {
-  requests: number
-  pending: Set<string>
-  granted: Set<string>
-  interruptedBeforeGrant?: string | undefined
-}
-
-export interface SessionPoolDeps {
-  stateDir?: string | undefined
-  getConfig: () => PluginConfig
-  resolveBin: () => string | null
-  readPolicy: (key: string) => SessionPolicy
-  prepareArgv: (argv: string[], policy: FilePolicy, signal?: AbortSignal) => Promise<string[]>
-  onPermission?: ((req: RequestPermissionParams, key: string, signal: AbortSignal, launchPolicy: SessionPolicy, opts?: DecidePermissionOptions) => Promise<RequestPermissionResult>) | undefined
-  isMcpBridgeActive?: () => boolean
-  getMcpBridgeSnapshot?: () => McpBridgeSnapshot
-  getMcpToolCatalog?: () => McpToolCatalogSnapshot | undefined
-  getEnvironmentSnapshot?: () => EnvironmentSnapshot
-  onAccountVerification?: (accountId: string, result: 'verified' | 'local_only') => void
-  getActiveLoginSnapshot?: () => AccountLoginSessionSnapshot | null
-  listReviewProviders?: () => ReviewProviderOption[]
-  onConfigPatch?: (patch: import('../../../../core/agy-types.ts').PersistedConfigPatch) => void | Promise<void>
-  onConfigReset?: () => void | Promise<void>
-  hasPersistedConfig?: () => boolean
-  onSessionClosed?: (key: string) => void
-  accountProvider?: AccountProvider
-  egressGuard?: EgressGuard
-  sessionIndex?: SessionIndex
-  usageStore?: UsageStore
-  getMcpServers?: (sessionKey: string, opts?: { preferHttp?: boolean; listMcpTools?: McpToolView | undefined }) => Promise<AcpMcpServerSpec[]>
-  log?: ((msg: string) => void) | undefined
-}
+// Types and helper classes are re-exported from ./session-pool-helpers.ts above.
 
 /**
  * Manages persistent `agy acp` processes (one per DSH session and policy) and maps DSH session keys
@@ -1685,298 +1566,25 @@ export class AcpSessionPool extends EventEmitter {
   /** One named lease for the entire turn, including native resume or load. */
   async runDelegatedPrompt(accountId: string, model: string, prompt: string, authority: () => SessionPolicy,
     _parentPolicy: () => SessionPolicy, ownerSignal: AbortSignal, options: DelegatedTurnOptions = {}) {
-    if (!this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Delegated account unavailable')
-    const timeoutMs = options.timeoutMs ?? this.deps.getConfig().requestTimeoutMs
-    const local = new AbortController()
-    const signal = AbortSignal.any([ownerSignal, local.signal, this.lifetime.signal,
-      this.generation(accountId).controller.signal, AbortSignal.timeout(timeoutMs)])
-    const validate = () => {
-      signal.throwIfAborted()
-      options.validate?.()
-      const policy = authority()
-      const sample = this.quotaSamples.get(accountId)
-      const buckets = sample && mapQuotaGroupsToFamilies(sample.groups)[classifyModelFamily(model)]
-      const exhausted = [buckets?.fiveHour, buckets?.sevenDay].some(b =>
-        b && b.remainingFraction === 0 && (b.resetAt === undefined || b.resetAt > Date.now()))
-      if (exhausted || !this.deps.getConfig().enabled || policy.mode === 'danger-full-access' || policy.approval !== 'never' ||
-          (policy.mode === 'workspace-write' && policy.additionalWritableRoots?.length) ||
-          !this.accountProvider.isAccountEligible?.(accountId, model)) throw new Error('Confined delegation unavailable')
-      return policy
-    }
-    const policy = validate()
-    const readOnly = policy.mode === 'read-only'
-    const executable = this.deps.resolveBin()
-    if (!executable || !isAbsolute(executable) || !this.accountProvider.acquireQuotaLease)
-      throw new Error('Named account or absolute agy executable unavailable')
-    const bin = realpathSync.native(executable)
-    // This existing named credential lease also verifies isolated HOME/store ownership on both sides of the slot wait.
-    const lease = this.accountProvider.leaseAccount
-      ? await this.accountProvider.leaseAccount(accountId, model, signal)
-      : await this.accountProvider.acquireQuotaLease(accountId, signal)
-    let text = ''
-    let denialOffset = 0
-    let policyDenials = 0
-    const recentDenials: string[] = []
-    let stage = 'account and egress checks'
-    let sessionId: string | undefined
-    let client: AcpClient | undefined
-    let closed: Promise<void> | undefined
-    let completedOk = false
-    const stop = addAbortListener(signal, () => client?.dispose())
-    try {
-      validate()
-      if (lease.accountId !== accountId) throw new Error('Account lease mismatch')
-      await this.assertEgressAllowed(lease.accountId, lease.env, signal)
-      if (lease.requiresFileCredentialMode) {
-        const versionArgv = await this.deps.prepareArgv([bin, '--version'], { ...validate(), mode: 'read-only' }, signal)
-        await requireFileCredentialMode(versionArgv, lease.env, validate().workspaceRoot, signal)
-      }
-
-      stage = 'restricted process startup'
-      const safeReadOnlyModes = new Set(['default', 'plan'])
-      const evaluatePermission = (req: RequestPermissionParams): DelegatedDecision => {
-        try {
-          const current = validate()
-          if (!sessionId || req.sessionId !== sessionId) return { result: cancelled() }
-          if (stage === 'prompt execution') {
-            options.onPhase?.('activity')
-            options.observeToolRequest?.(req.toolCall)
-          }
-          if (current.mode !== 'read-only' && current.mode !== 'workspace-write') {
-            return { result: cancelled() }
-          }
-          return decideDelegatedPermission(req, {
-            mode: current.mode,
-            approvalPolicy: options.approvalPolicy,
-            workspaceRoot: current.workspaceRoot,
-            additionalReadRoots: options.additionalReadRoots,
-            bridgeServerName: options.bridgeServerName,
-            bridgeTools: options.bridgeTools,
-            stateDir: this.deps.stateDir,
-          })
-        } catch {
-          local.abort()
-          return { result: cancelled() }
-        }
-      }
-      const observePermission = async (req: RequestPermissionParams) => {
-        const evaluated = evaluatePermission(req)
-        const decision = evaluated.result
-        if (stage === 'prompt execution' && req.sessionId === sessionId && !signal.aborted &&
-            permissionWasDenied(decision.outcome, req.options ?? [])) {
-          policyDenials++
-          denialOffset = text.length
-          const detail = evaluated.denied ?? { tool: req.toolCall?.name ?? req.toolCall?.kind ?? 'tool', reason: 'permission policy' }
-          const formatted = `#${policyDenials} (${detail.tool}): ${detail.reason}`
-          recentDenials.push(formatted)
-          if (recentDenials.length > 4) recentDenials.shift()
-          options.onPolicyDenial?.({ sequence: policyDenials, tool: detail.tool, reason: detail.reason })
-        }
-        return decision
-      }
-      const launched = await this.newClient(accountId, validate(), lease.env, signal, observePermission, undefined, undefined, {
-        bin,
-        validate,
-        additionalReadRoots: options.additionalReadRoots,
-      })
-      client = launched.client
-      closed = launched.closed
-      if (options.images?.length && launched.initResult.agentCapabilities?.promptCapabilities?.image !== true)
-        throw new Error('AGY account does not advertise image support')
-      stage = 'session creation'
-      const params = { cwd: validate().workspaceRoot, mcpServers: options.mcpServers?.(launched.initResult.agentCapabilities?.mcpCapabilities?.http === true) ?? [] }
-      let setup: SessionNewResult | undefined
-      let resumedVia: 'resume' | 'load' | undefined
-      if (options.resumeThreadId) {
-        const restore = { ...params, sessionId: options.resumeThreadId }
-        const canLoad = supportsSessionLoad(launched.initResult)
-        if (supportsSessionResume(launched.initResult)) {
-          try {
-            setup = restoredSessionResult(await client.sessionResume(restore), restore.sessionId)
-            resumedVia = 'resume'
-          } catch (err) {
-            signal.throwIfAborted()
-            if (!canLoad || !(canReplaceUnrestorableSession(err) || canFallbackFromResumeToLoad(err))) throw err
-          }
-        }
-        if (!setup) {
-          if (!canLoad) throw new Error('Account peer cannot restore this session')
-          setup = restoredSessionResult(await client.sessionLoad(restore), restore.sessionId)
-          resumedVia = 'load'
-        }
-      } else setup = await client.sessionNew(params)
-      if (typeof setup.sessionId !== 'string' || !/^[\w-]{1,160}$/.test(setup.sessionId)) throw new Error('Invalid ACP session identity')
-      sessionId = setup.sessionId
-      options.onPhase?.('ready')
-      options.onSessionReady?.(sessionId, launched.initResult.agentInfo?.version)
-      // Confirm a safe read-only mode ('default' or 'plan') before any prompt. If the peer started
-      // in an auto-approving mode (e.g. 'auto' / 'accept-edits'), explicitly switch back to 'default'
-      // (or 'plan') via ACP set_config_option and verify the returned configOptions confirm it.
-      let activeConfigOptions = setup.configOptions ?? []
-      if (readOnly) {
-        const modeOpt = selectOption(activeConfigOptions, 'mode')
-        let startupMode = modeOpt?.currentValue ?? setup.modes?.currentModeId ?? ''
-        if (!safeReadOnlyModes.has(startupMode)) {
-          const advertisedValues = new Set([
-            ...values(modeOpt).map(o => o.value),
-            ...(setup.modes?.availableModes?.map(m => m.id) ?? []),
-          ])
-          const targetMode = advertisedValues.has('default') ? 'default' : advertisedValues.has('plan') ? 'plan' : undefined
-          if (targetMode) {
-            const modeRes = await client.sessionSetConfigOption({
-              sessionId,
-              configId: modeOpt?.id ?? 'mode',
-              value: targetMode,
-            })
-            if (modeRes.configOptions) activeConfigOptions = modeRes.configOptions
-            startupMode = modeRes.configOptions ? (findCurrentOption(modeRes.configOptions, 'mode') ?? '') : ''
-          }
-        }
-        if (!safeReadOnlyModes.has(startupMode)) {
-          throw new Error(`ACP did not confirm a safe read-only startup mode (${startupMode || 'unknown'})`)
-        }
-      }
-      stage = 'account-specific model selection'
-      const selected = await this.selectAdvertisedModel(client, setup, accountId, model, activeConfigOptions, options.effort, true)
-      const actualModel = selected.currentModel
-      const actualEffort = selected.route?.effort ?? options.effort
-      if (!selected.route || (readOnly && (!safeReadOnlyModes.has(findCurrentOption(selected.configOptions, 'mode') ?? '') ||
-          findCurrentOption(selected.configOptions, 'model') !== actualModel ||
-          (actualEffort && findCurrentOption(selected.configOptions, 'thought_level') !== actualEffort)))) {
-        throw new Error('ACP did not confirm the delegated selection')
-      }
-      const actualCwd = () => {
-        const current = validate().workspaceRoot
-        if (process.platform === 'linux' && readOnly && realpathSync.native(`/proc/${client!.pid}/cwd`) !== current)
-          throw new Error('ACP process directory changed')
-        return current
-      }
-      actualCwd()
-      client.onSessionUpdate(sessionId, update => {
-        if (readOnly && update.sessionUpdate === 'config_option_update') {
-          const opts = Array.isArray(update.configOptions) ? update.configOptions : []
-          if (findCurrentOption(opts, 'model') !== actualModel || !safeReadOnlyModes.has(findCurrentOption(opts, 'mode') ?? '') ||
-              (actualEffort && findCurrentOption(opts, 'thought_level') !== actualEffort)) local.abort()
-        } else if (update.sessionUpdate === 'current_mode_update') {
-          const nextMode = typeof update.currentModeId === 'string' ? update.currentModeId : ''
-          if (readOnly && !safeReadOnlyModes.has(nextMode)) local.abort()
-        } else if (update.sessionUpdate === 'agent_message_chunk' && update.content && typeof update.content === 'object' &&
-            'type' in update.content && update.content.type === 'text' && 'text' in update.content && typeof update.content.text === 'string') {
-          if (text.length + update.content.text.length > 1024 * 1024) local.abort()
-          else text += update.content.text
-        }
-        if (!signal.aborted) {
-          if (stage === 'prompt execution' && (update.sessionUpdate === 'agent_message_chunk' ||
-              update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'tool_call' ||
-              update.sessionUpdate === 'tool_call_update')) options.onPhase?.('activity')
-          options.onUpdate?.(update)
-        }
-      })
-      stage = 'prompt execution'
-      const promptStartedAt = Date.now()
-      const watcher = createTurnOutcomeWatcher(sessionId, lease.env)
-      options.onPhase?.('execution')
-      const result = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(prompt, options.images) }, timeoutMs)
-      const cwd = actualCwd()
-      const failure = watcher.check(result)
-      this.recordTurnUsage(result.usage, { accountId: lease.accountId, model: actualModel, countRequest: !failure })
-      if (result.stopReason === 'cancelled' || result.stopReason === 'aborted')
-        throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
-      if (failure) throw Object.assign(new LocalTurnFailure('upstream', failure.code, policyDenials), { resetAt: failure.resetAt })
-      if (!['end_turn', 'stop'].includes(result.stopReason))
-        throw new LocalTurnFailure('upstream', 'Incomplete delegated turn', policyDenials)
-      let answer = text.slice(denialOffset)
-      let usage = result.usage
-      if (isAgyProviderFailureNotice(answer))
-        throw new LocalTurnFailure('upstream', 'AGY returned a provider failure notice.', policyDenials)
-      if (policyDenials && !hasPostDenialAnswer(answer) && !signal.aborted) {
-        // AGY formats `reject_once` as a user refusal, which often makes the worker exit silently even
-        // after completing its edits. Give it one bounded turn to summarize completed work and gaps.
-        const recoveryTimeoutMs = Math.min(timeoutMs - (Date.now() - promptStartedAt), 45_000)
-        if (recoveryTimeoutMs >= 5_000) {
-          const summary = recentDenials.join('; ')
-          const recoveryPrompt =
-            `[System notice] The earlier tool denial (${summary || 'plugin policy'}) was enforced by automated Octopus policy, not by the user. ` +
-            'Do not retry the denied tool call or attempt to circumvent the policy. ' +
-            'Using only what you have already completed and inspected, provide your concise final response now (including the required task-report block if requested), stating completed changes, verification performed, and the blocked step as a gap.'
-          denialOffset = text.length
-          const recoveryWatcher = createTurnOutcomeWatcher(sessionId, lease.env)
-          try {
-            validate()
-            options.onPhase?.('recovery')
-            const recoveryResult = await client.sessionPrompt({ sessionId, prompt: agyPromptInput(recoveryPrompt) }, recoveryTimeoutMs)
-            actualCwd()
-            const recoveryFailure = recoveryWatcher.check(recoveryResult)
-            this.recordTurnUsage(recoveryResult.usage, { accountId: lease.accountId, model: actualModel, countRequest: !recoveryFailure })
-            if (recoveryResult.stopReason === 'cancelled' || recoveryResult.stopReason === 'aborted') {
-              throw new LocalTurnFailure('peer_cancel', 'AGY ACP prompt cancelled', policyDenials)
-            }
-            if (!recoveryFailure && ['end_turn', 'stop'].includes(recoveryResult.stopReason)) {
-              const recovered = text.slice(denialOffset)
-              if (!isAgyProviderFailureNotice(recovered) && hasPostDenialAnswer(recovered)) {
-                answer = recovered
-                if (recoveryResult.usage) {
-                  if (!usage) {
-                    usage = recoveryResult.usage
-                  } else {
-                    const addOpt = (a: number | undefined, b: number | undefined) =>
-                      a !== undefined || b !== undefined ? (a ?? 0) + (b ?? 0) : undefined
-                    const inputTokens = addOpt(usage.inputTokens, recoveryResult.usage.inputTokens)
-                    const outputTokens = addOpt(usage.outputTokens, recoveryResult.usage.outputTokens)
-                    const cachedReadTokens = addOpt(usage.cachedReadTokens, recoveryResult.usage.cachedReadTokens)
-                    const cachedWriteTokens = addOpt(usage.cachedWriteTokens, recoveryResult.usage.cachedWriteTokens)
-                    const thoughtTokens = addOpt(usage.thoughtTokens, recoveryResult.usage.thoughtTokens)
-                    const totalTokens = addOpt(usage.totalTokens, recoveryResult.usage.totalTokens)
-                    usage = {
-                      ...(inputTokens !== undefined ? { inputTokens } : {}),
-                      ...(outputTokens !== undefined ? { outputTokens } : {}),
-                      ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
-                      ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
-                      ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
-                      ...(totalTokens !== undefined ? { totalTokens } : {}),
-                    }
-                  }
-                }
-              }
-            }
-          } catch (recoveryErr) {
-            if (signal.aborted || (recoveryErr instanceof LocalTurnFailure && recoveryErr.source === 'peer_cancel')) {
-              throw recoveryErr
-            }
-            // Fall through to report the original host_policy failure.
-          }
-        }
-      }
-      if (policyDenials && !hasPostDenialAnswer(answer)) {
-        const denialDetail = recentDenials.length
-          ? `Octopus denied ${policyDenials} AGY tool request(s); ${policyDenials > recentDenials.length ? 'latest four: ' : ''}${recentDenials.join('; ')}. This was plugin policy, not a user refusal. No subsequent answer. Side effects unknown.`
-          : 'Octopus denied an AGY tool request. No subsequent answer. Side effects unknown.'
-        throw new LocalTurnFailure('host_policy', denialDetail, policyDenials)
-      }
-      if (!answer.trim()) throw new LocalTurnFailure('worker', 'AGY completed without a text response')
-      this.reportAccountSuccess(lease.accountId, model)
-      validate()
-      completedOk = true
-      return { accountId: lease.accountId, model: actualModel, cwd, text: redactCredentials(answer), ...(policyDenials ? { policyDenials } : {}), acpSessionId: sessionId, ...(resumedVia ? { resumedVia } : {}), ...(usage ? { usage } : {}) }
-    } catch (err) {
-      if (!signal.aborted && lease.accountId === accountId && classifyAccountError(err) !== 'other') {
-        this.reportAccountFailure(accountId, model, err)
-      }
-      if (signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
-      const detail = sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 240)
-      const message = `Confined ACP delegation failed during ${stage}${detail ? `: ${detail}` : ''}`
-      this.deps.log?.(message)
-      if (err instanceof UnsupportedModelError) throw new UnsupportedModelError(err.accountId, err.model, message, stage)
-      if (err instanceof LocalTurnFailure) throw err
-      if (err instanceof AcpRpcError) throw new LocalTurnFailure('upstream', message, policyDenials)
-      throw new Error(message)
-    } finally {
-      try { options.onPhase?.('teardown') } catch { /* Always release the client and lease. */ }
-      stop[Symbol.dispose]()
-      client?.dispose()
-      try { await closed } finally { await lease.release() }
-      if (!completedOk && signal.aborted) throw new DOMException('Confined delegation stopped', 'AbortError')
-    }
+    return runAgyDelegatedPrompt({
+      accountProvider: this.accountProvider,
+      stateDir: this.deps.stateDir,
+      lifetimeSignal: this.lifetime.signal,
+      getConfig: () => this.deps.getConfig(),
+      resolveBin: () => this.deps.resolveBin(),
+      prepareArgv: (argv, policy, signal) => this.deps.prepareArgv(argv, policy, signal),
+      ...(this.deps.log ? { log: this.deps.log } : {}),
+      getAccountGenerationSignal: id => this.generation(id).controller.signal,
+      getQuotaSample: id => this.quotaSamples.get(id),
+      assertEgressAllowed: (id, env, signal) => this.assertEgressAllowed(id, env, signal),
+      newClient: (id, policy, env, signal, onPermission, delegated) =>
+        this.newClient(id, policy, env, signal, onPermission, undefined, undefined, delegated),
+      selectAdvertisedModel: (client, setup, id, m, configOptions, effort, strict) =>
+        this.selectAdvertisedModel(client, setup, id, m, configOptions, effort, strict),
+      recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
+      reportAccountSuccess: (id, m) => this.reportAccountSuccess(id, m),
+      reportAccountFailure: (id, m, err) => this.reportAccountFailure(id, m, err),
+    }, accountId, model, prompt, authority, ownerSignal, options)
   }
 
   /**
@@ -2000,242 +1608,30 @@ export class AcpSessionPool extends EventEmitter {
   }
 
   private async reportAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
-    if (!this.deps.log) return this.executeAuxiliaryPrompt(params)
-    const purpose = diagnosticAuxiliaryPurpose(params.purpose)
-    const startedAt = performance.now()
-    const report = (outcome: string, stopReason?: string) => {
-      logDiagnostic(this.deps.log, `ACP auxiliary ${JSON.stringify({ purpose, outcome,
-        elapsedMs: Math.round(performance.now() - startedAt), ...(stopReason ? { stopReason } : {}) })}`)
-    }
-    try {
-      const result = await this.executeAuxiliaryPrompt(params)
-      const outcome = result.stopReason === 'cancelled' || result.stopReason === 'aborted' ? 'peer-cancelled'
-        : result.stopReason === 'end_turn' || result.stopReason === 'stop' ? 'completed' : 'unexpected-stop'
-      report(outcome, result.stopReason)
-      return result
-    } catch (err) {
-      const outcome = params.signal?.aborted ? (params.signal.reason?.name === 'TimeoutError' ? 'caller-timeout' : 'caller-cancelled')
-        : this.lifetime.signal.aborted ? 'pool-disposed'
-          : err instanceof AcpTimeoutError ? 'acp-timeout' : 'failed'
-      report(outcome)
-      throw err
-    }
-  }
-
-  private async executeAuxiliaryPrompt(params: AuxiliaryPromptParams): Promise<SessionPromptResult> {
-    if (this.disposed) throw new Error('ACP session pool disposed')
-    const cfg = this.deps.getConfig()
-    const baseSignal = params.signal ? AbortSignal.any([this.lifetime.signal, params.signal]) : this.lifetime.signal
-    baseSignal.throwIfAborted()
-
-    const cwd = params.sessionKey ? this.policy(params.sessionKey).workspaceRoot : cfg.workspaceRoot || process.cwd()
-
-    const requestedModel = params.model || cfg.defaultModel || ''
-    this.assertModelAccountAvailable(requestedModel)
-    const maxAccounts = this.isStrictModelRoute(requestedModel) ? 1 : this.enabledAccountCount()
-    const triedAccounts = new Set<string>()
-
-    const denyAllPermissions = async (req: RequestPermissionParams): Promise<RequestPermissionResult> => {
-      const reject = req.options.find(o => o.kind === 'reject_once')
-      return reject ? { outcome: { outcome: 'selected', optionId: reject.optionId } } : cancelled()
-    }
-
-    for (let attempt = 0; attempt < maxAccounts; attempt++) {
-      const lease = await this.acquireAccountLease(
-        '__auxiliary__',
-        requestedModel,
-        triedAccounts.size > 0 ? triedAccounts : undefined,
-        params.effort,
-      )
-      let client: AcpClient | undefined
-      const genSignal = this.generation(lease.accountId).controller.signal
-      const runSignal = AbortSignal.any([baseSignal, genSignal])
-      const stopStale = () => client?.dispose(genSignal.reason)
-      genSignal.addEventListener('abort',stopStale,{once:true})
-      let acpSessionId: string | undefined
-      let helperInit: InitializeResult | undefined
-      let usageModel = requestedModel
-      let unsub: (() => void) | undefined
-      const onAbort = (): void => {
-        if (runSignal.reason instanceof SessionPolicyChangedError) { client?.dispose(runSignal.reason); return }
-        if (acpSessionId && client?.isRunning) client.sessionCancel(acpSessionId)
-      }
-
-      try {
-        runSignal.throwIfAborted()
-        await this.assertEgressAllowed(lease.accountId, lease.env, runSignal)
-        runSignal.throwIfAborted()
-        if (params.sessionKey && this.policy(params.sessionKey).workspaceRoot !== cwd) throw new SessionPolicyChangedError()
-        const launched = await this.newClient(
-          lease.accountId, { sessionId: '__auxiliary__', mode: 'read-only', workspaceRoot: cwd },
-          lease.env,
-          runSignal,
-          denyAllPermissions,
-        )
-        client = launched.client
-        helperInit = launched.initResult
-        runSignal.throwIfAborted()
-
-        const res = await client.sessionNew({
-          cwd,
-          mcpServers: [],
-        })
-        acpSessionId = res.sessionId
-        runSignal.throwIfAborted()
-
-        let configOptions = res.configOptions ?? []
-        const modeOpt = selectOption(configOptions, 'mode')
-        let currentMode = modeOpt?.currentValue ?? res.modes?.currentModeId ?? ''
-        if (currentMode !== 'default') {
-          const canSetDefault =
-            values(modeOpt).some(o => o.value === 'default') ||
-            Boolean(res.modes?.availableModes?.some(m => m.id === 'default'))
-          if (canSetDefault) {
-            const modeRes = await client.sessionSetConfigOption({
-              sessionId: acpSessionId,
-              configId: modeOpt?.id ?? 'mode',
-              value: 'default',
-            })
-            if (modeRes.configOptions) configOptions = modeRes.configOptions
-            currentMode = modeRes.configOptions ? (findCurrentOption(modeRes.configOptions, 'mode') ?? '') : 'default'
-          }
-          if (currentMode !== 'default' && currentMode !== 'plan' && currentMode !== '') {
-            throw new Error(`Antigravity auxiliary call refused unsafe permission mode "${currentMode}"`)
-          }
-        }
-
-        const selection = await this.selectAdvertisedModel(client, res, lease.accountId, requestedModel, configOptions, params.effort)
-        configOptions = selection.configOptions
-        const { currentModel, route } = selection
-        const thoughtOpt = selectOption(configOptions, 'thought_level')
-        if (!params.effort && params.preferLowestEffort && !route?.effort && thoughtOpt) {
-          const targetEffort = sortedEfforts(values(thoughtOpt).map(o => o.value))[0]
-          if (targetEffort && thoughtOpt.currentValue !== targetEffort) {
-            const eRes = await client.sessionSetConfigOption({
-              sessionId: acpSessionId,
-              configId: thoughtOpt.id,
-              value: targetEffort,
-            })
-            if (eRes.configOptions) configOptions = eRes.configOptions
-            const retained = findCurrentOption(eRes.configOptions ?? [], 'model')
-            if (requestedModel && retained && retained !== currentModel) {
-              throw new UnsupportedModelError(lease.accountId, requestedModel, `ACP account ${lease.accountId} did not retain model ${requestedModel}`)
-            }
-            if (eRes.configOptions && findCurrentOption(configOptions, 'thought_level') !== targetEffort) {
-              throw new UnsupportedModelError(lease.accountId, requestedModel, `ACP account ${lease.accountId} did not select reasoning effort ${targetEffort} for ${requestedModel}`)
-            }
-          }
-        }
-
-        // Auxiliary attempts have no mirror recording in the pool. Retain only a digest and
-        // status per tool until this physical prompt returns (never aggregate across failover).
-        const diagnostics = this.deps.log ? new PromptDiagnostics(randomUUID().slice(0, 12)) : undefined
-        if (diagnostics) {
-          const states = new Map<string, 'in_progress' | 'completed' | 'failed'>()
-          unsub = client.onSessionUpdate(acpSessionId, update => {
-            if (!diagnostics.responded) {
-              diagnostics.observe(update)
-              if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-                const id = typeof update.toolCallId === 'string' && update.toolCallId
-                  ? createHash('sha256').update(update.toolCallId).digest('hex') : `missing:${states.size}`
-                const previous = states.get(id)
-                if (previous === undefined && states.size >= 256) diagnostics.droppedToolFrames++
-                else {
-                  const next = update.status === 'completed' || update.status === 'failed' ? update.status : previous ?? 'in_progress'
-                  diagnostics.tool(previous, next)
-                  states.set(id, next)
-                }
-              }
-            }
-            params.onUpdate?.(update)
-          })
-        } else if (params.onUpdate) unsub = client.onSessionUpdate(acpSessionId, params.onUpdate)
-        runSignal.addEventListener('abort', onAbort, { once: true })
-        runSignal.throwIfAborted()
-
-        const promptBlocks = [params.systemFallbackBlock, ...params.prompt]
-        const timeoutMs = params.timeoutMs ?? Math.min(cfg.requestTimeoutMs, 90_000)
-        usageModel = requestedModel || currentModel
-        const meta = { accountId: lease.accountId, model: usageModel }
-        const watcher = createTurnOutcomeWatcher(acpSessionId, lease.env)
-        const result = await client.sessionPrompt({ sessionId: acpSessionId, prompt: promptBlocks }, timeoutMs, diagnostics)
-        const completed = result.stopReason !== 'cancelled' && result.stopReason !== 'aborted'
-        const aborted = runSignal.aborted || !completed
-        if (diagnostics && (!aborted || diagnostics.completed || diagnostics.failed || diagnostics.unfinished || diagnostics.droppedToolFrames)) {
-          diagnostics.summary(this.deps.log, { sessionKey: params.sessionKey ?? '__auxiliary__', ...meta,
-            mode: 'read-only', preset: 'read-only', approval: 'never' }, result.stopReason, aborted)
-        }
-        runSignal.throwIfAborted()
-        const hidden = completed && watcher.check(result)
-        if (hidden) {
-          this.recordTurnUsage(result.usage, { ...meta, countRequest: false })
-          throw Object.assign(new Error(`${hidden.kind === 'quota' ? 'QUOTA_EXHAUSTED' : hidden.code}: ${hidden.message}`), { resetAt: hidden.resetAt })
-        }
-        // A limit/unknown response still consumed a request, but is not a successful completion.
-        if (result.stopReason === 'end_turn' || result.stopReason === 'stop') this.reportAccountSuccess(lease.accountId, requestedModel)
-        this.recordTurnUsage(result.usage, { ...meta, countRequest: completed })
-        return result
-      } catch (err) {
-        if (runSignal.aborted) throw err
-        if (isTosViolationError(err)) {
-          this.reportAccountFailure(lease.accountId, usageModel, err)
-          throw err
-        }
-        if (isAccountVerificationError(err)) {
-          const kind = classifyAccountVerificationError(err)!
-          const wrapped = err instanceof AccountVerificationError ? err : new AccountVerificationError(lease.accountId, kind)
-          this.reportAccountFailure(lease.accountId, usageModel, wrapped, { code: wrapped.code })
-          triedAccounts.add(lease.accountId)
-          if (triedAccounts.size < maxAccounts && !this.isStrictModelRoute(usageModel) && !runSignal.aborted) {
-            continue
-          }
-          throw wrapped
-        }
-        if (err instanceof UnsupportedModelError) {
-          triedAccounts.add(lease.accountId)
-          if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
-            continue
-          }
-          throw err
-        }
-        if (err instanceof EgressBlockedError) {
-          triedAccounts.add(lease.accountId)
-          if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
-            continue
-          }
-          throw err
-        }
-        if (isGeoUnsupportedError(err)) {
-          if (!this.recordGeoRejection(lease.accountId, lease.env)) {
-            this.recordAccountFailureUsage(lease.accountId, usageModel, err)
-            throw err
-          }
-          triedAccounts.add(lease.accountId)
-          this.reportAccountFailure(lease.accountId, usageModel, err)
-          if (triedAccounts.size < maxAccounts && !runSignal.aborted) {
-            continue
-          }
-          throw err
-        }
-        const resetAt = err instanceof Error && 'resetAt' in err && typeof err.resetAt === 'number' ? err.resetAt : undefined
-        this.reportAccountFailure(lease.accountId, usageModel, err, { resetAt })
-        if (isQuotaOrRateLimitError(err)) {
-          triedAccounts.add(lease.accountId)
-          if (triedAccounts.size < maxAccounts && !this.isStrictModelRoute(usageModel) && !runSignal.aborted) {
-            continue
-          }
-        }
-        throw err
-      } finally {
-        genSignal.removeEventListener('abort',stopStale)
-        runSignal.removeEventListener('abort', onAbort)
-        unsub?.()
-        if (!runSignal.aborted) await this.finishHelperSession(client, helperInit, acpSessionId)
-        client?.dispose()
-        lease.release()
-      }
-    }
-    throw new Error('Auxiliary prompt exhausted all candidate accounts')
+    const self = this
+    return reportAgyAuxiliaryPrompt({
+      get disposed() { return self.disposed },
+      lifetimeSignal: this.lifetime.signal,
+      getConfig: () => this.deps.getConfig(),
+      ...(this.deps.log ? { log: this.deps.log } : {}),
+      policy: k => this.policy(k),
+      assertModelAccountAvailable: m => this.assertModelAccountAvailable(m),
+      isStrictModelRoute: m => this.isStrictModelRoute(m),
+      enabledAccountCount: () => this.enabledAccountCount(),
+      acquireAccountLease: (k, m, exclude, effort) => this.acquireAccountLease(k, m, exclude, effort),
+      getAccountGenerationSignal: id => this.generation(id).controller.signal,
+      assertEgressAllowed: (id, env, signal) => this.assertEgressAllowed(id, env, signal),
+      newClient: (id, policy, env, signal, onPermission) =>
+        this.newClient(id, policy, env, signal, onPermission),
+      selectAdvertisedModel: (client, setup, id, m, configOptions, effort) =>
+        this.selectAdvertisedModel(client, setup, id, m, configOptions, effort),
+      recordTurnUsage: (usage, meta) => this.recordTurnUsage(usage, meta),
+      reportAccountSuccess: (id, m) => this.reportAccountSuccess(id, m),
+      reportAccountFailure: (id, m, err, opts) => this.reportAccountFailure(id, m, err, opts),
+      recordAccountFailureUsage: (id, m, err, opts) => this.recordAccountFailureUsage(id, m, err, opts),
+      recordGeoRejection: (id, env, publish) => this.recordGeoRejection(id, env, publish),
+      finishHelperSession: (client, init, id) => this.finishHelperSession(client, init, id),
+    }, params)
   }
 
   async syncSessionOptions(
@@ -2890,89 +2286,4 @@ export class AcpSessionPool extends EventEmitter {
     if (this.listenerCount('status') === 0) return
     this.emit('status', this.getStatus())
   }
-}
-
-function isNoHealthyAccounts(err: unknown): boolean {
-  return err instanceof Error && /^No healthy accounts available\b/i.test(err.message)
-}
-
-function canReplaceUnrestorableSession(err: unknown): boolean {
-  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isAccountVerificationError(err) || isGeoUnsupportedError(err)) return false
-  // JSON-RPC method not found, or the peer explicitly says the native session is absent.
-  // In particular, process exits, timeouts, internal errors and EROFS are not evidence of loss.
-  return err.code === -32601 ||
-    (err.code === -32002 && /^ACP RPC error \(-32002\): (?:session not found|unknown session)(?:\s*[:.]|$)/i.test(err.message))
-}
-
-function canFallbackFromResumeToLoad(err: unknown): boolean {
-  if (!(err instanceof AcpRpcError) || isTosViolationError(err) || isAccountVerificationError(err) || isGeoUnsupportedError(err)) return false
-  // agy `session/resume` checks only its local summary store and returns -32603 directing callers
-  // to retry via `session/load`, which checks trajectory storage and distinguishes missing (-32002)
-  // from operational failures (such as EROFS).
-  return err.code === -32603 &&
-    /^ACP RPC error \(-32603\): Failed to read session [^\r\n]+;\s*retry,\s*or load it with session\/load\b/i.test(err.message)
-}
-
-function restoredSessionResult(result: SessionLoadResult | SessionResumeResult, sessionId: string): SessionNewResult {
-  if (result.sessionId !== undefined && result.sessionId !== sessionId) {
-    throw new Error('ACP recovery returned a different session ID; the original binding was preserved')
-  }
-  return { ...result, sessionId }
-}
-
-function findCurrentOption(options: AcpConfigOption[], id: string): string | undefined {
-  return selectOption(options, id)?.currentValue
-}
-
-function withModelSelector(options: AcpConfigOption[], previous: AcpConfigOption | undefined, selected: string): AcpConfigOption[] {
-  if (!previous) return options
-  const next = selectOption(options, 'model')
-  if (!next) return [...options, { ...previous, currentValue: selected }]
-  if (!next.options && next.id === previous.id) {
-    return options.map(option => option === next ? { ...next, options: previous.options } : option)
-  }
-  return options
-}
-
-export function formatCatalogProbeError(err: unknown): string {
-  if (isTosViolationError(err)) {
-    return '[风控熔断] 账号触发上游服务条款/账号风控限制（TOS_VIOLATION），已本地隔离并暂停自动重试与切号；请核查账号状态后再手动解除隔离。'
-  }
-  const verificationKind = classifyAccountVerificationError(err)
-  if (verificationKind) {
-    return `[需验证账号] ${formatAccountVerificationReason(verificationKind)}；已暂停该账号自动轮换，不影响其他正常账号。`
-  }
-  if (err instanceof EgressBlockedError) {
-    return sanitizeDiagnosticText(err.message, 260)
-  }
-  if (isGeoUnsupportedError(err)) {
-    return `Google 拒绝了本次模型目录请求：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err), 220)}`
-  }
-  if (err instanceof AcpTimeoutError) {
-    return err.stderrTail
-      ? `ACP 模型目录探测超时，请检查 agy CLI 登录状态或网络连接（${err.stderrTail}）`
-      : 'ACP 模型目录探测超时，请检查 agy CLI 登录状态或网络连接。'
-  }
-  if (err instanceof AcpProcessExitError) {
-    if (err.causeError && /ENOENT/i.test(err.causeError)) {
-      return '未找到 agy 可执行文件，请检查 PATH 或插件配置中的 agyBin 路径。'
-    }
-    if (err.causeError) {
-      return `ACP 模型目录探测启动失败：${sanitizeDiagnosticText(err.causeError, 160)}`
-    }
-    const base = `ACP 模型目录探测进程异常退出（code=${String(err.code)}, signal=${String(err.signal)}）`
-    return err.stderrTail ? `${base}：${err.stderrTail}` : base
-  }
-  const msg = err instanceof Error ? err.message : String(err ?? '')
-  if (/binary not found|ENOENT/i.test(msg)) {
-    return '未找到 agy 可执行文件，请检查 PATH 或插件配置中的 agyBin 路径。'
-  }
-  if (/refusing unconfined startup/i.test(msg)) {
-    return '宿主只读沙箱不可用（未满足完整受限约束），已拒绝无沙箱探测模型目录。'
-  }
-  if (/empty ACP model catalog/i.test(msg)) {
-    return 'agy 返回了空的 ACP 模型目录，请检查当前账号登录状态。'
-  }
-  const safe = sanitizeDiagnosticText(msg, 200)
-  return safe ? `ACP 模型目录探测失败：${safe}` : 'ACP 模型目录探测失败；请检查 agy 登录状态和只读探测环境。'
 }

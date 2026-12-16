@@ -7,7 +7,7 @@ import { hasTerminalOverrides, terminalAction } from '../src/core/agy-terminal-a
 import { decideDelegatedPermission } from '../src/adapter/acp/delegated-policy.ts';
 import type { DelegatedPermissions } from '../src/adapter/engines/agy/runtime/session-pool.ts';
 import { extractEditTargets, formatApprovalReason, isProtectedExternalReadPath, sanitizeAdditionalReadRoots, validateExplicitReadPaths, type SessionPolicy } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
-import type { RequestPermissionParams } from '../src/adapter/engines/agy/acp/protocol.ts';
+import type { RequestPermissionParams } from '../src/adapter/acp/protocol.ts';
 
 function delegatedPermission(req: RequestPermissionParams, policy: SessionPolicy, permissions: DelegatedPermissions = {}) {
   if (policy.mode !== 'read-only' && policy.mode !== 'workspace-write') return { outcome: { outcome: 'cancelled' as const } };

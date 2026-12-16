@@ -7,8 +7,7 @@ import type {
 } from '../../core/agent-adapter.ts';
 import type {
   LocalAgentImageAttachment,
-  LocalAgentRunEventKind,
-  LocalAgentTranscriptItem,
+  LocalAgentStreamEvent,
   LocalAgentWorktreeInfo,
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
@@ -19,24 +18,7 @@ import type { CodexLiveTurnHandle } from './local-agent-codex-rpc.ts';
 
 export type LiveTerminalPolicy = () => { allowWrite: boolean; reviewEnabled: boolean; active: boolean };
 
-export interface LocalAgentStreamEvent {
-  openCodeGrant?: LocalAgentRunEvidence['openCodeGrant'];
-  promptAccepted?: true;
-  changedFiles?: string[];
-  kind: LocalAgentRunEventKind;
-  /** Set only for an observed AGY native execute tool call. No arguments are recorded here. */
-  agyTerminalRequested?: true;
-  /** Agent version from this ACP connection's initialize response, not a cached probe. */
-  agyCliVersion?: string;
-  summary: string;
-  detail?: string;
-  threadId?: string;
-  usage?: Record<string, unknown>;
-  /** When true, updates token usage metadata only without appending to events or clearing activeTool. */
-  usageOnly?: true;
-  /** Optional rich transcript block (created or updated in place by `id`). */
-  transcript?: LocalAgentTranscriptItem;
-}
+export type { LocalAgentStreamEvent } from '../../core/local-agent-runs.ts';
 
 export interface LocalAgentBridgeBinding {
   /** Withdraw shared tools immediately when the turn is cancelled, before runner teardown. */

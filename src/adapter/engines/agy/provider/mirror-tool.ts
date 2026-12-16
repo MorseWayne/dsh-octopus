@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import type { AcpToolCallUpdate } from '../acp/protocol.ts'
-import { copyBoundedText, sanitizeToolPayload } from '../acp/payload-bounds.ts'
+import type { AcpToolCallUpdate } from '../../../acp/protocol.ts'
+import { copyBoundedText, sanitizeToolPayload } from '../../../acp/payload-bounds.ts'
 import path from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {

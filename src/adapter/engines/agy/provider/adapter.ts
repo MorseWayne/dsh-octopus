@@ -11,8 +11,8 @@ import {
   type StreamChunk,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { AcpProcessExitError, AcpRpcError, AcpTimeoutError, type AcpClient } from '../acp/client.ts'
-import type { AcpToolCallUpdate, PromptContentBlock } from '../acp/protocol.ts'
+import { AcpProcessExitError, AcpRpcError, AcpTimeoutError, type AcpClient } from '../../../acp/client.ts'
+import type { AcpToolCallUpdate, PromptContentBlock } from '../../../acp/protocol.ts'
 import {
   createTurnOutcomeWatcher,
   evaluateInlineWarningFallback,

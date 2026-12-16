@@ -1,5 +1,4 @@
-import type { LocalAgentStreamEvent } from './local-agent-executor.ts';
-import { safeSlice, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
+import { safeSlice, type LocalAgentStreamEvent, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 
 type Dict = Record<string, unknown>;
 type ToolItem = Extract<LocalAgentTranscriptItem, { kind: 'tool' }>;

@@ -89,3 +89,26 @@ test('AGY engine imports follow the sub-layer graph without cycles', () => {
   }
   files(root).forEach(file => visit(file, []));
 });
+
+test('shared adapter/sandbox and adapter/acp never depend on engines, agents, dsh or host packages', () => {
+  const sandboxRoot = join(src, 'adapter/sandbox');
+  const acpRoot = join(src, 'adapter/acp');
+  const coreRoot = join(src, 'core');
+  for (const [root, allowSandbox] of [[sandboxRoot, false], [acpRoot, true]] as const) {
+    for (const file of files(root)) {
+      for (const spec of imports(file)) {
+        assert.ok(!spec.startsWith('@deepseek-ai/'), `${relative(src, file)} imports host package ${spec}`);
+        if (!spec.startsWith('.')) {
+          assert.ok(spec.startsWith('node:'), `${relative(src, file)} imports unexpected external ${spec}`);
+          continue;
+        }
+        const target = resolve(dirname(file), spec);
+        const ok =
+          target.startsWith(root + '/') ||
+          target.startsWith(coreRoot + '/') ||
+          (allowSandbox && target.startsWith(sandboxRoot + '/'));
+        assert.ok(ok, `${relative(src, file)} must stay within shared layers, got ${spec} (${relative(src, target)})`);
+      }
+    }
+  }
+});

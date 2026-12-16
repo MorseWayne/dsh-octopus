@@ -1,5 +1,5 @@
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
-import type { RequestPermissionParams } from '../acp/protocol.ts'
+import type { RequestPermissionParams } from '../../../acp/protocol.ts'
 import { PROVIDER_ID } from '../../../../core/agy-types.ts'
 import {
   assessCommandRisk,

@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { DelegatedApprovalPolicy } from '../../core/agent-adapter.ts';
 import { hasTerminalOverrides, terminalAction, terminalFrame } from '../../core/agy-terminal-action.ts';
 import { isUnshareableHostTool } from '../../core/host-tool-policy.ts';
-import type { RequestPermissionParams, RequestPermissionResult } from '../engines/agy/acp/protocol.ts';
+import type { RequestPermissionParams, RequestPermissionResult } from './protocol.ts';
 import { canonicalIfExists } from '../sandbox/paths.ts';
 import {
   hasSensitiveTargetInRoots,

@@ -2,7 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { spawnOwnedProcess } from './process-tree.ts'
 import { logDiagnostic, normalizeStopReason, PROMPT_ACTIVITY_UPDATES, type PromptDiagnostics } from './prompt-diagnostics.ts'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
+import { sanitizeDiagnosticText } from '../../core/agy-sanitize.ts'
 import type {
   AuthenticateParams, AuthenticateResult, InitializeParams,
   InitializeResult,

@@ -36,9 +36,9 @@ import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
 import { isCoordinatorTool } from '../../../../core/coordinator.ts'
 import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../../../core/agy-mcp-tool-policy.ts'
 import { READ_HISTORY_TOOL_NAME } from '../../../../core/agy-types.ts'
-import { coordinatorReadDenials, type CoordinatorReadDenial } from '../acp/prompt-diagnostics.ts'
+import { coordinatorReadDenials, type CoordinatorReadDenial } from '../../../acp/prompt-diagnostics.ts'
 import { resolveManagedProfilePath } from '../acp/turn-outcome.ts'
-import type { AcpToolCallUpdate, RequestPermissionParams, RequestPermissionResult } from '../acp/protocol.ts'
+import type { AcpToolCallUpdate, RequestPermissionParams, RequestPermissionResult } from '../../../acp/protocol.ts'
 
 const DIRECT_DSH_MCP_NAME_RE = /^mcp_dsh-tools_[A-Za-z0-9_.:-]+$/
 const DIRECT_DSH_MCP_TITLE_RE = /^(?:Run\s+)?mcp_dsh-tools_(?<tool>[A-Za-z0-9_.:-]+)\??$/

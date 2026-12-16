@@ -8,8 +8,8 @@ import {
   formatAccountVerificationReason,
 } from '../../../../core/agy-account-verification.ts'
 import { sanitizeDiagnosticText } from '../../../../core/agy-sanitize.ts'
-import type { AcpRpcError } from './client.ts'
-import type { AcpUsage, SessionPromptResult } from './protocol.ts'
+import type { AcpRpcError } from '../../../acp/client.ts'
+import type { AcpUsage, SessionPromptResult } from '../../../acp/protocol.ts'
 import { antigravityAppDataDirs } from './transcript-usage.ts'
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in Antigravity's native trajectory SQLite log.

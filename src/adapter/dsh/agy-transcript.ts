@@ -1,5 +1,5 @@
 import type { LocalAgentExecutionRequest } from '../agents/types.ts';
-import { createAcpTranscript } from './acp-transcript.ts';
+import { createAcpTranscript } from '../acp/transcript.ts';
 import { terminalFrame } from '../../core/agy-terminal-action.ts';
 
 export type AgyAcpMcpServerSpec =

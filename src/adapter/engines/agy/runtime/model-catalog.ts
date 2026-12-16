@@ -1,4 +1,4 @@
-import type { AcpConfigOption, SessionNewResult } from '../acp/protocol.ts'
+import type { AcpConfigOption, SessionNewResult } from '../../../acp/protocol.ts'
 import { sortedEfforts } from '../../../../core/agy-effort.ts'
 import type { AcpModelOption } from '../../../../core/agy-types.ts'
 
