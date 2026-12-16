@@ -1970,6 +1970,7 @@ export class LocalAgentTools {
       worktreeBaseDir: this.worktreeBaseDir,
       config: () => this.access.config(),
       withWorktreeWrite: (runId, fn) => this.withWorktreeWrite(runId, fn),
+      withSessionWrites: (runIds, fn) => this.maintenance.withSessionWrites(runIds, fn),
       startRunFromUi: (req, workbench) => this.startRunFromUi(req, workbench),
       previewRoute: (req, signal, owner, workbench) => this.previewRoute(req, signal, owner, workbench),
       resumeRunFromUi: (runId, prompt, options) => this.resumeRunFromUi(runId, prompt, options),

@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { sessionSummary, type SessionAction, type SessionSummary } from '../src/core/agent-sessions.ts';
+import { makeRun } from './fixtures/opencode-ui.ts';
+import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
+import { makeT } from './native-ui-helpers.ts';
+
+const threadId = 'a4edf621-d76b-4aad-b934-e24179decb25';
+const base = { ...sessionSummary(makeRun()), activeWorktree: false, archived: false, pending: false,
+  agent: 'codex', threadId, model: 'gpt-5', owner: 'main', project: '/repo', turns: 2, durationMs: 42000, totalTokens: 12400 };
+const id = (n: number) => 'lar-' + String(n).padStart(12, '0');
+const fixtures = [
+  { ...base, runId: id(1), title: 'First', storageBytes: 1024, updatedAt: 100 },
+  { ...base, runId: id(2), title: 'Second', phase: 'failed', storageBytes: 15 * 1024 ** 2, updatedAt: 200 },
+  { ...base, runId: id(3), title: 'Protected', activeWorktree: true, storageBytes: 100, updatedAt: 300 },
+  { ...base, runId: id(4), title: 'In progress', phase: 'running', live: true, storageBytes: 500, updatedAt: 400 },
+  { ...base, runId: id(5), title: 'Queued', pending: true, storageBytes: 200, updatedAt: 500 },
+  { ...base, runId: id(6), owner: 'old', title: 'History', phase: 'killed', storageBytes: 1024, updatedAt: 600 },
+] satisfies SessionSummary[];
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: SessionSummary[] = fixtures) {
+  let sessions = initial;
+  const posts: SessionAction[] = [];
+  const copied: string[] = [];
+  const skipped = new Set<string>();
+  let refreshes = 0;
+  const t = makeT(locale);
+  const h = await loadStatefulUiBundle(`
+    export { AgentSessions } from './src/ui/AgentSessions.tsx';
+    export { bindOctopusLayout, workbenchNavigation, openWorkbench } from './src/ui/octopus-navigation.ts';
+  `, {
+    document: { baseURI: 'https://example.test/dsh/', addEventListener() {}, removeEventListener() {} },
+    window: { location: new URL('https://example.test/dsh/') },
+    navigator: { clipboard: { writeText: async (value: string) => { copied.push(value); } } },
+    fetch: async (url: string, init: RequestInit) => {
+      assert.equal(new URL(url).pathname, '/dsh/api/octopus/sessions');
+      const input: SessionAction = JSON.parse(String(init.body));
+      posts.push(input);
+      if ('targets' in input) {
+        const ids = input.targets.map(item => item.runId);
+        const done = ids.filter(key => !skipped.has(key));
+        const deleted = input.action === 'batchForget';
+        const freedBytes = deleted ? sessions.reduce((sum, row) => sum + (done.includes(row.runId) ? row.storageBytes! : 0), 0) : 0;
+        sessions = deleted ? sessions.filter(row => !done.includes(row.runId)) :
+          sessions.map(row => done.includes(row.runId) ? { ...row, archived: input.action === 'batchArchive' } : row);
+        return Response.json({ sessions, batch: { action: input.action, requested: ids.length, succeeded: done.length,
+          freedBytes, skipped: ids.filter(key => skipped.has(key)).map(runId => ({ runId, reason: 'busy' })) } });
+      }
+      if (input.action === 'forget') sessions = sessions.filter(row => row.runId !== input.runId);
+      if (input.action === 'rename') sessions = sessions.map(row => row.runId === input.runId ? { ...row, title: input.title } : row);
+      return Response.json({ sessions });
+    },
+  });
+  const unbind = h.exports.bindOctopusLayout({ selectPanel() {} });
+  ctx.after(() => { h.resetHooks(); unbind(); });
+  const snapshot = { items: [{ runId: id(3), sizeBytes: 2 * 1024 ** 3 }] };
+  const props = { t, runs: [], refresh: () => refreshes++, sessionsById: { main: { title: 'Launch plan' } },
+    storageView: { cached: () => snapshot, load: async () => ({ ok: true, snapshot }) } };
+  const render = () => h.render(h.exports.AgentSessions, props);
+  const control = (label: string, tag = 'button') => {
+    const found = render().controls.find(c => c.tag === tag && (c.props['aria-label'] === label || c.text === label));
+    assert.ok(found, 'Missing ' + tag + ' ' + label);
+    return found.props;
+  };
+  const click = (label: string) => {
+    const button = control(label);
+    assert.ok(!button.disabled, 'Disabled ' + label);
+    button.onClick();
+  };
+  const check = (label: string, checked = true) => control(label, 'input').onChange({ currentTarget: { checked } });
+  const pick = (label: string, value: string) => control(label, 'picker').onChange(value);
+  render();
+  await tick();
+  return { t, render, control, click, check, pick, posts, copied, skipped, refreshes: () => refreshes,
+    update: (rows: SessionSummary[]) => { sessions = rows; }, navigation: h.exports.workbenchNavigation, open: h.exports.openWorkbench };
+}
+
+test('overview, owner/project/flat modes, strict size ordering and status filters', async ctx => {
+  const { render, click, pick, control, navigation } = await harness(ctx);
+  const html = render().html;
+  assert.equal(html.match(/data-metric=/g)?.length, 4);
+  assert.match(html, /2 GB worktrees/);
+  assert.match(html, /Launch plan/);
+  assert.match(html, /Past session · old/);
+  assert.match(html, /42s · 12.4k tokens/);
+  assert.match(html, /data-large="true"/);
+  click('By project');
+  assert.equal(render().html.match(/class="oct-sm-group"/g)?.length, 1);
+  click('Flat list');
+  assert.doesNotMatch(render().html, /oct-sm-group-toggle/);
+  const first = () => render().html.match(/data-run-id="([^"]+)"/)?.[1];
+  assert.equal(first(), id(4));
+  pick('Sort by', 'storageBytes');
+  assert.equal(first(), id(2));
+  click('Sort ascending');
+  assert.equal(first(), id(3));
+  click('Safe to clean');
+  assert.equal(render().html.match(/data-run-id=/g)?.length, 3);
+  assert.match(render().html, /3\/6/);
+  control('Search title, project, model or ID', 'input').onChange({ currentTarget: { value: 'launch' } });
+  assert.equal(render().html.match(/data-run-id=/g)?.length, 2);
+  click('Clear search');
+  render().controls.find(c => c.props['data-metric'] === 'storage')!.props.onClick();
+  assert.equal(navigation.snapshot().activeTab, 'worktrees');
+});
+
+test('group selection is indeterminate, protects live and queued rows, and confirms only safe record bytes', async ctx => {
+  const h = await harness(ctx);
+  for (const label of ['In progress', 'Queued']) assert.equal(h.control('Select ' + label, 'input').disabled, true);
+  h.check('Select Protected');
+  assert.equal(h.control('Delete local records').disabled, true);
+  const box = { indeterminate: false };
+  h.control('Select group Launch plan', 'input').ref(box);
+  assert.ok(box.indeterminate);
+  h.check('Select group Launch plan');
+  assert.match(h.render().html, /3 selected/);
+  h.click('Delete local records');
+  assert.match(h.render().html, /Records to delete · 2/);
+  assert.match(h.render().html, /Estimated space freed · 15 MB/);
+  assert.match(h.render().html, /1 protected/);
+  h.click('Cancel');
+  h.click('Clear selection');
+  h.click('Clean group · 2');
+  assert.match(h.render().html, /3 protected/);
+  assert.match(h.render().html, /unmerged Git branches/);
+  assert.equal(h.posts.length, 1);
+  h.open('sessions', id(1));
+  h.skipped.add(id(2));
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', targets: [{ runId: id(2), turn: 2 }, { runId: id(1), turn: 2 }] });
+  assert.match(h.render().html, /Deleted · 1 · Freed 1 KB · Skipped · 1/);
+  assert.equal(h.navigation.snapshot().selectedRunId, undefined);
+  assert.equal(h.refreshes(), 1);
+});
+
+test('quick selection, bulk archive and restore prune selection and clear only successful workbench targets', async ctx => {
+  const h = await harness(ctx);
+  h.pick('Quick select', 'orphanOwners');
+  assert.match(h.render().html, /1 selected/);
+  h.open('sessions', id(6));
+  h.click('Batch archive');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchArchive', targets: [{ runId: id(6), turn: 2 }] });
+  assert.equal(h.navigation.snapshot().selectedRunId, undefined);
+  assert.match(h.render().html, /Archived · 1/);
+  assert.doesNotMatch(h.render().html, /oct-sm-bulk/);
+  h.click('Archived 1');
+  h.check('Select History');
+  h.click('Batch restore');
+  await tick();
+  assert.match(h.render().html, /Restored · 1/);
+  assert.equal(h.refreshes(), 2);
+});
+
+test('single actions copy IDs, support Codex naming, require confirmations and open the selected run', async ctx => {
+  const h = await harness(ctx);
+  h.click('Manage First');
+  assert.match(h.render().html, /codex:\/\/threads\//);
+  h.click('Copy run ID');
+  h.click('Copy thread ID');
+  assert.deepEqual(h.copied, [id(1), threadId]);
+  h.click('Rename');
+  h.control('Rename', 'input').onChange({ currentTarget: { value: 'Updated' } });
+  h.check('Also rename in Codex', false);
+  h.render().controls.find(c => c.tag === 'form')!.props.onSubmit({ preventDefault() {} });
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'rename', title: 'Updated', runId: id(1), turn: 2, native: false });
+  h.click('Manage Updated');
+  h.click('Archive in both');
+  assert.match(h.render().html, /Codex may also archive child threads/);
+  h.click('Cancel');
+  h.click('Manage Updated');
+  h.click('Delete local record');
+  assert.match(h.render().html, /Records to delete · 1/);
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2 });
+  h.click('Second');
+  await tick();
+  assert.equal(h.navigation.snapshot().selectedRunId, id(2));
+  assert.equal(h.navigation.snapshot().activeTab, 'tasks');
+});
+
+test('a refreshed turn invalidates prior selection and confirmation', async ctx => {
+  const h = await harness(ctx);
+  h.check('Select First');
+  h.click('Delete local records');
+  h.update(fixtures.map(row => ({ ...row, turns: 3 })));
+  h.click('Refresh');
+  await tick();
+  assert.doesNotMatch(h.render().html, /role="dialog"|oct-sm-bulk/);
+  assert.deepEqual(h.posts.map(p => p.action), ['list', 'list']);
+});
+
+test('Chinese labels, manual collapse and filter expansion stay usable', async ctx => {
+  const h = await harness(ctx, 'zh');
+  assert.match(h.render().html, /会话管理/);
+  h.click('全部折叠');
+  assert.doesNotMatch(h.render().html, /data-run-id/);
+  h.click('可安全清理');
+  h.render();
+  assert.match(h.render().html, /历史主会话/);
+  assert.equal(h.render().html.match(/data-run-id=/g)?.length, 3);
+  h.click('全部折叠');
+  assert.doesNotMatch(h.render().html, /data-run-id/);
+});
+
+test('large selections respect the 500-target limit and preserve a skipped workbench selection', async ctx => {
+  const many = Array.from({ length: 501 }, (_, index) => ({ ...fixtures[0]!, runId: id(index + 1) }));
+  const h = await harness(ctx, 'en', many);
+  h.open('sessions', id(501));
+  h.skipped.add(id(501));
+  h.click('Collapse all');
+  h.check('Select group Launch plan');
+  h.click('Batch archive');
+  await tick();
+  const parts = h.posts.flatMap(post => 'targets' in post ? [post.targets] : []);
+  assert.deepEqual(parts.map(part => part.length), [500, 1]);
+  assert.equal(new Set(parts.flat().map(item => item.runId)).size, 501);
+  assert.equal(h.navigation.snapshot().selectedRunId, id(501));
+  assert.match(h.render().html, /Archived · 500 · Skipped · 1/);
+  assert.match(h.render().html, /1 selected/);
+});
+
+test('active worktrees can be archived but cannot be forgotten through the row dialog', async ctx => {
+  const h = await harness(ctx);
+  h.click('Manage Protected');
+  assert.ok(h.control('Delete local record').disabled);
+  h.click('Archive in Octopus');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'archive', runId: id(3), turn: 2 });
+  h.click('Manage First');
+  h.click('Archive in both');
+  assert.equal(h.posts.length, 2);
+  h.click('Archive in both');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'nativeArchive', runId: id(1), turn: 2 });
+});

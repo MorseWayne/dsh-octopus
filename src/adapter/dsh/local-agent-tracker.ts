@@ -1,5 +1,5 @@
 import { readRouteDecision, type RouteDecision } from '../../core/route-decision.ts';
-import { sessionSummary } from '../../core/agent-sessions.ts';
+import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason } from '../../core/agent-sessions.ts';
 import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
@@ -28,7 +28,7 @@ import {
 } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
 import { LocalAgentTurnHistory, persistenceWarning, type LocalAgentTurnResult } from './local-agent-turn-history.ts';
-import { LocalAgentRunStore } from './local-agent-run-store.ts';
+import { LocalAgentRunStore, type StoredRun } from './local-agent-run-store.ts';
 
 const MAX_RETAINED_RUNS = 40;
 const MAX_QUEUED_PROMPTS_PER_RUN = 20;
@@ -54,6 +54,9 @@ interface MutableRunRecord {
   cancelling?: boolean;
   cancel?: ((reason?: string) => void) | undefined;
 }
+
+// A null entry forgets the run. Absent keys keep their current snapshot.
+type SessionEdits = Map<string, StoredRun | null>;
 
 export interface StartTrackedRunInput {
   requireTaskReport?: boolean;
@@ -86,6 +89,7 @@ export interface LocalAgentTrackerChange {
   type: 'upsert' | 'delete';
   runId: string;
   sessionId?: string;
+  batch?: readonly LocalAgentTrackerChange[];
 }
 
 export interface LocalAgentTrackerOptions {
@@ -316,7 +320,10 @@ export class LocalAgentRunTracker {
         if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
         return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
       });
-      if (!superseded) {
+      if (superseded) {
+        // A failed commit or eviction can supersede unrelated streaming writes.
+        for (const id of this.inFlightDirty) this.dirty.add(id);
+      } else {
         for (const id of batch) {
           const rec = this.records.get(id);
           const pruneImages = this.pendingImagePrunes.delete(id);
@@ -324,14 +331,13 @@ export class LocalAgentRunTracker {
             rec.history.discardExpired();
             if (pruneImages) this.pruneImages(id);
           } else {
-            new LocalAgentTurnHistory(id, this.storagePath).discard();
             try { this.deleteImages(id); } catch { /* Cleanup is best effort. */ }
           }
         }
         this.indexWarning = undefined;
       }
     } catch (err) {
-      for (const id of batch) this.dirty.add(id);
+      for (const id of this.inFlightDirty) this.dirty.add(id);
       const warning = persistenceWarning('Could not persist the run index', err);
       if (warning !== this.indexWarning) console.warn(warning);
       this.indexWarning = warning;
@@ -362,29 +368,49 @@ export class LocalAgentRunTracker {
     }
     if (!this.dirty.size) return;
     try {
-      this.store.commit(this.dirty, id => {
-        const rec = this.records.get(id);
-        if (rec?.history.hasPendingWrites()) this.retryTurns.add(id);
-        return rec && { snapshot: cloneSnapshot(rec, true), turnIndex: rec.history.index() };
-      });
-      for (const id of this.dirty) {
-        const rec = this.records.get(id);
-        const pruneImages = this.pendingImagePrunes.delete(id);
-        if (rec) {
-          rec.history.discardExpired();
-          if (pruneImages) this.pruneImages(id);
-        } else {
-          new LocalAgentTurnHistory(id, this.storagePath).discard();
-          try { this.deleteImages(id); } catch { /* Cleanup is best effort. */ }
-        }
-      }
-      this.dirty.clear();
-      this.indexWarning = undefined;
+      this.commitPending();
     } catch (err) {
       const warning = persistenceWarning('Could not persist the run index', err);
       if (warning !== this.indexWarning) console.warn(warning);
       this.indexWarning = warning;
     }
+  }
+
+  // Include uncommitted runs (including a retried legacy migration) in the
+  // same manifest. Only publish staged session edits after the rename succeeds.
+  private commitPending(edits?: SessionEdits): number {
+    const dirty = new Set([...this.dirty, ...this.inFlightDirty, ...(edits?.keys() ?? [])]);
+    const freed = this.store?.commit(dirty, id => {
+      const edit = edits?.get(id);
+      if (edit === null) return undefined;
+      const rec = this.records.get(id);
+      if (!rec) return edit;
+      if (rec.history.hasPendingWrites()) this.retryTurns.add(id);
+      const staged = edit ? { ...rec, snapshot: edit.snapshot } : rec;
+      return { snapshot: cloneSnapshot(staged, true), turnIndex: rec.history.index() };
+    }, 'preserve');
+    let freedBytes = 0;
+    for (const id of dirty) {
+      this.inFlightDirty.delete(id);
+      const pruneImages = this.pendingImagePrunes.delete(id);
+      const edit = edits?.get(id);
+      if (edit === null) {
+        this.records.delete(id);
+        freedBytes += freed?.get(id) ?? 0;
+      }
+      const rec = this.records.get(id);
+      if (rec) {
+        if (edit) rec.snapshot = edit.snapshot;
+        rec.history.discardExpired();
+        if (pruneImages) this.pruneImages(id);
+      } else if (!edit) {
+        this.retryTurns.delete(id);
+        try { this.deleteImages(id); } catch { /* Cleanup is best effort. */ }
+      }
+    }
+    this.dirty.clear();
+    this.indexWarning = undefined;
+    return freedBytes;
   }
 
   assertRunPersisted(runId: string): void {
@@ -408,7 +434,7 @@ export class LocalAgentRunTracker {
           ? item.events.map(e => ({ ...e }))
           : [];
         const wasLive = isLocalAgentRunLive(item.phase);
-        const history = new LocalAgentTurnHistory(item.runId, this.storagePath, turnIndex);
+        const history = new LocalAgentTurnHistory(item.runId, this.storagePath, turnIndex, this.store.storage(item.runId));
         const cancelled = wasLive && item.cancelRequested === true;
         const archived = wasLive && parsed.version !== 1 ? history.recoverCommitted(item.turns ?? 1) : undefined;
         const committed = cancelled && !(archived?.status === 'killed' && archived.receipt?.source === 'host_cancel')
@@ -607,7 +633,7 @@ export class LocalAgentRunTracker {
     }
     this.records.set(runId, {
       snapshot,
-      history: new LocalAgentTurnHistory(runId, this.storagePath),
+      history: new LocalAgentTurnHistory(runId, this.storagePath, undefined, this.store?.storage(runId)),
       transcript,
       ...(clippedPrompt !== undefined ? { prompt: clippedPrompt } : {}),
       nextSeq: 2,
@@ -1276,7 +1302,7 @@ export class LocalAgentRunTracker {
   private readonly sessionLocks = new Set<string>();
 
   sessions() {
-    return [...Array.from(this.records.values(), r => sessionSummary(r.snapshot)),
+    return [...Array.from(this.records.values(), r => sessionSummary(r.snapshot, this.store?.storage(r.snapshot.runId))),
       ...Array.from(this.store?.saved.values() ?? [], row => ({ ...row }))];
   }
 
@@ -1289,7 +1315,7 @@ export class LocalAgentRunTracker {
     const stored = this.store.readSession(runId);
     if (!stored || isLocalAgentRunLive(stored.snapshot.phase)) return;
     const { transcript = [], prompt, response, latestDeliveredCorrection, ...snapshot } = stored.snapshot;
-    const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex);
+    const history = new LocalAgentTurnHistory(runId, this.storagePath, stored.turnIndex, this.store.storage(runId));
     this.store.commit(new Set([runId]), () => stored);
     this.records.set(runId, {
       snapshot, history, transcript, ...(prompt !== undefined && { prompt }),
@@ -1302,35 +1328,94 @@ export class LocalAgentRunTracker {
     return this.get(runId, false);
   }
 
+  private sessionBlocker(run: LocalAgentRunSnapshot, turn: number, forget: boolean): SessionBatchSkipReason | undefined {
+    if ((run.turns ?? 1) !== turn) return 'stale';
+    if (isLocalAgentRunLive(run.phase)) return 'live';
+    if (run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) return 'pending';
+    if (forget) {
+      if (run.worktree?.status === 'active') return 'active_worktree';
+      if (run.worktree && hasCheckoutBackups(run.worktree)) return 'pending';
+      if (this.imagePins.has(run.runId)) return 'busy';
+    }
+  }
+
+  private commitSessionEdits(edits: SessionEdits): number {
+    if (!edits.size) return 0;
+    const changes: LocalAgentTrackerChange[] = [];
+    for (const [runId, edit] of edits) {
+      const sessionId = this.records.get(runId)?.snapshot.sessionId ?? this.store?.saved.get(runId)?.owner;
+      changes.push({ type: edit ? 'upsert' : 'delete', runId, ...(sessionId && { sessionId }) });
+    }
+    const freedBytes = this.commitPending(edits);
+    for (const id of edits.keys()) {
+      const timer = this.pendingNotifyTimers.get(id);
+      if (timer) clearTimeout(timer);
+      this.pendingNotifyTimers.delete(id);
+    }
+    this.dispatchChange(changes.length === 1 ? changes[0]! : { ...changes[0]!, batch: changes });
+    return freedBytes;
+  }
+
+  async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
+    busy?: ReadonlySet<string>): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[] }> {
+    const batch: SessionBatchResult = { action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
+    const forgottenOpenCodeRunIds: string[] = [];
+    const edits: SessionEdits = new Map();
+    const seen = new Set<string>();
+    // No await between lock checks and publication. A concurrent native edit
+    // owns its lock until its callback and commit have both finished.
+    for (const { runId, turn } of targets) {
+      if (seen.has(runId)) continue;
+      seen.add(runId);
+      const rec = this.records.get(runId);
+      if (!rec && !this.store?.saved.has(runId)) {
+        batch.skipped.push({ runId, reason: 'missing' });
+        continue;
+      }
+      if (this.loadFailed || this.sessionLocks.has(runId) || busy?.has(runId)) {
+        batch.skipped.push({ runId, reason: 'busy' });
+        continue;
+      }
+      let saved: StoredRun | undefined;
+      try { if (!rec) saved = this.store?.readSession(runId); }
+      catch { /* An unreadable shard cannot be safely modified. */ }
+      const run = rec?.snapshot ?? saved?.snapshot;
+      const reason = run && this.sessionBlocker(run, turn, action === 'batchForget');
+      if (!run || reason) {
+        batch.skipped.push({ runId, reason: reason ?? 'busy' });
+        continue;
+      }
+      if (action === 'batchForget') {
+        edits.set(runId, null);
+        if (run.agent === 'opencode') forgottenOpenCodeRunIds.push(runId);
+      } else {
+        const archived = action === 'batchArchive';
+        if (!!run.sessionArchived !== archived)
+          edits.set(runId, { ...saved, snapshot: { ...run, sessionArchived: archived } });
+      }
+    }
+    batch.requested = seen.size;
+    batch.succeeded = seen.size - batch.skipped.length;
+    batch.freedBytes = this.commitSessionEdits(edits);
+    return { batch, forgottenOpenCodeRunIds };
+  }
+
   async editSession<T>(runId: string, turn: number, edit: (run: LocalAgentRunSnapshot) =>
     Promise<{ result: T; title?: string; archived?: boolean; forget?: boolean }>) {
     if (this.sessionLocks.has(runId) || this.loadFailed) throw new Error('session_busy');
     const rec = this.records.get(runId);
     const saved = rec ? undefined : this.store?.readSession(runId);
     const run = rec?.snapshot ?? saved?.snapshot;
-    if (!run || (run.turns ?? 1) !== turn || isLocalAgentRunLive(run.phase) ||
-        run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) throw new Error('session_busy');
+    if (!run || this.sessionBlocker(run, turn, false)) throw new Error('session_busy');
     this.sessionLocks.add(runId);
     try {
       const change = await edit(run);
-      if (rec && (this.records.get(runId) !== rec || rec.snapshot !== run || isLocalAgentRunLive(run.phase) ||
-          (run.turns ?? 1) !== turn)) throw new Error('session_changed');
-      if (change.forget) {
-        if (run.worktree?.status === 'active' || this.imagePins.has(runId)) throw new Error('active_worktree');
-        if (saved) this.schedulePersist(runId, true);
-        else if (!this.delete(runId)) throw new Error('session_busy');
-        this.assertRunPersisted(runId);
-      } else {
-        const snapshot = { ...run, ...(change.title && { sessionTitle: change.title }),
-          ...(change.archived !== undefined && { sessionArchived: change.archived }) };
-        if (saved) this.store!.commit(new Set([runId]), () => ({ ...saved, snapshot }), true);
-        else if (rec) {
-          rec.snapshot = snapshot;
-          this.schedulePersist(runId, true);
-          this.assertRunPersisted(runId);
-          this.emitChange({ type: 'upsert', runId, ...(run.sessionId && { sessionId: run.sessionId }) }, true);
-        }
-      }
+      if (rec && (this.records.get(runId) !== rec || rec.snapshot !== run)) throw new Error('session_changed');
+      const reason = this.sessionBlocker(run, turn, !!change.forget);
+      if (reason) throw new Error(reason === 'active_worktree' ? reason : 'session_changed');
+      const snapshot = { ...run, ...(change.title && { sessionTitle: change.title }),
+        ...(change.archived !== undefined && { sessionArchived: change.archived }) };
+      this.commitSessionEdits(new Map([[runId, change.forget ? null : { ...saved, snapshot }]]));
       return change.result;
     } finally { this.sessionLocks.delete(runId); }
   }
@@ -1372,7 +1457,8 @@ export class LocalAgentRunTracker {
       const oldest = settled.shift()!;
       const id = oldest.snapshot.runId;
       if (this.store && this.keepSession(oldest.snapshot)) {
-        if (this.loadFailed || oldest.history.hasPendingWrites()) continue;
+        // A failed flush may still have expired turns awaiting publication.
+        if (this.loadFailed || (this.indexWarning && this.dirty.has(id)) || oldest.history.hasPendingWrites()) continue;
         keepBatch.set(id, oldest);
       }
       toEvict.push(oldest);
@@ -1386,6 +1472,7 @@ export class LocalAgentRunTracker {
         for (const [id, rec] of keepBatch) {
           rec.history.discardExpired();
           this.dirty.delete(id);
+          this.inFlightDirty.delete(id);
           this.pendingImagePrunes.delete(id);
           this.retryTurns.delete(id);
         }

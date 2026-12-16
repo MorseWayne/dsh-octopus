@@ -1,4 +1,4 @@
-import { pendingPublication, isLocalAgentRunLive, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
+import { pendingPublication, isLocalAgentRunLive, runTokenCount, safeSlice, type LocalAgentRunSnapshot } from './local-agent-runs.ts';
 
 export const SESSION_PATH = 'api/octopus/sessions';
 export const DEFAULT_TITLE_PREFIX = '🐙';
@@ -13,7 +13,18 @@ export function nativeTitle(value: string, prefix = DEFAULT_TITLE_PREFIX) {
   return label && title && !title.startsWith(label + ' ') ? label + ' ' + title : title;
 }
 
-export function sessionSummary(run: LocalAgentRunSnapshot) {
+export type SessionStorage = { runBytes: number; turnsBytes: number };
+
+function validTime(value?: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+// Array.map(sessionSummary) passes the array index as the second argument.
+export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStorage | number) {
+  const createdAt = validTime(run.startedAt) ? run.startedAt : undefined;
+  const durationMs = validTime(run.durationMs) ? run.durationMs :
+    createdAt !== undefined && validTime(run.finishedAt) && run.finishedAt >= createdAt ? run.finishedAt - createdAt : undefined;
+  const totalTokens = runTokenCount(run.usage);
   return {
     runId: run.runId, owner: run.sessionId, title: run.sessionTitle || run.description,
     agent: run.agent, accountId: run.accountId, threadId: run.threadId, model: run.model,
@@ -22,12 +33,31 @@ export function sessionSummary(run: LocalAgentRunSnapshot) {
     archived: !!run.sessionArchived, live: isLocalAgentRunLive(run.phase),
     pending: !!run.queuedPrompts?.length || !!run.worktree && pendingPublication(run.worktree),
     activeWorktree: run.worktree?.status === 'active',
+    ...(createdAt !== undefined && { createdAt }),
+    ...(durationMs !== undefined && { durationMs }),
+    ...(totalTokens !== undefined && { totalTokens }),
+    ...(typeof storage === 'object' && { runBytes: storage.runBytes, turnsBytes: storage.turnsBytes,
+      storageBytes: storage.runBytes + storage.turnsBytes }),
   };
 }
 
 export type SessionSummary = ReturnType<typeof sessionSummary>;
+export function isSessionSafelyDeletable(row: Pick<SessionSummary, 'live' | 'pending' | 'activeWorktree'>): boolean {
+  return !row.live && !row.pending && !row.activeWorktree;
+}
+
+export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy';
+export type SessionBatchResult = {
+  action: 'batchArchive' | 'batchRestore' | 'batchForget';
+  requested: number;
+  succeeded: number;
+  skipped: Array<{ runId: string; reason: SessionBatchSkipReason }>;
+  freedBytes: number;
+};
+
 export type SessionAction =
   | { action: 'list' }
+  | { action: SessionBatchResult['action']; targets: Array<{ runId: string; turn: number }>; runId?: never }
   | { action: 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore' | 'forget'; runId: string; turn: number }
   | { action: 'rename'; runId: string; turn: number; title: string; native: boolean };
-export type SessionResult = { sessions: SessionSummary[]; native?: 'named' | 'imported' | 'archived' | 'restored' };
+export type SessionResult = { sessions: SessionSummary[]; batch?: SessionBatchResult; native?: 'named' | 'imported' | 'archived' | 'restored' };

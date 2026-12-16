@@ -23,6 +23,7 @@ import { backToChat, openSharedToolsSettings, openWorkbench, selectWorkbenchRun,
 import { leaveAgy, type AgyUnsavedGuard } from './features/agy/AgyConsoleSection.tsx';
 import { DispatchStats } from './RouteEvidence.tsx';
 import { LocalAgentSessionInner } from './LocalAgentSessionView.tsx';
+import { WorkbenchIcon, WorkbenchModal } from './WorkbenchControls.tsx';
 import { AgentSessions } from './AgentSessions.tsx';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel.tsx';
 import {
@@ -649,50 +650,6 @@ export function TaskForm({
   );
 }
 
-function WorkbenchIcon({ name }: { name: 'search' | 'branch' | 'trash' | 'chevron' | 'session' | 'sidebar' }) {
-  const paths = {
-    search: <><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.2 3.2"/></>,
-    branch: <><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></>,
-    trash: <><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></>,
-    chevron: <path d="m6 4 4 4-4 4"/>,
-    session: <path d="M3 3.5h10v7H8l-3 2v-2H3z"/>,
-    sidebar: <><rect x="2" y="2.75" width="12" height="10.5" rx="1.8"/><path d="M6 2.75v10.5"/></>,
-  };
-  return <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
-}
-
-function WorkbenchModal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) {
-  const ref = React.useRef<HTMLDivElement>(null);
-  const closeRef = React.useRef(close);
-  React.useLayoutEffect(() => { closeRef.current = close; }, [close]);
-  React.useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const modal = ref.current;
-    modal?.querySelector<HTMLElement>('button, input, textarea')?.focus();
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (event.defaultPrevented) return;
-        event.preventDefault();
-        closeRef.current();
-      }
-      if (event.key !== 'Tab' || !modal) return;
-      const focusable = Array.from(modal.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]'));
-      if (!focusable.length) { event.preventDefault(); modal.focus(); return; }
-      const first = focusable[0]!, last = focusable[focusable.length - 1]!;
-      if (!modal.contains(document.activeElement)) { event.preventDefault(); first.focus(); }
-      else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-    };
-    document.addEventListener('keydown', keydown);
-    return () => { document.removeEventListener('keydown', keydown); previous?.focus(); };
-  }, []);
-  return <div className="oct-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
-    <div ref={ref} className="oct-modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
-      {children}
-    </div>
-  </div>;
-}
-
 type DeleteTarget = { kind: 'run'; run: LocalAgentRunSnapshot } | { kind: 'group'; group: WorkbenchSessionGroup };
 
 export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftDirtySections, agyGuardRef }: Omit<Props, 'editor'> & {
@@ -969,8 +926,8 @@ export function OctopusWorkbench({ t, config, renderEditor, sessionsById, draftD
         <p className="oct-empty">{t(list.error ? 'dispatchError' : list.loading ? 'hostToolsLoading' : 'octopusEmpty')}</p>
       )}
     </div> : null}
-    {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner">
-      <AgentSessions t={t} runs={list.runs} refresh={list.refresh}/>
+    {activeTab === 'sessions' && <div className="oct-page"><div className="oct-page-inner oct-page-wide">
+      <AgentSessions t={t} runs={list.runs} refresh={list.refresh} sessionsById={sessionsById} storageView={storageView}/>
     </div></div>}
     {activeTab === 'worktrees' && <div className="oct-page"><div className="oct-page-inner"><WorktreeStoragePanel runs={list.runs} disconnected={!!list.error} refreshRuns={list.refresh} view={storageView} t={t} sessionsById={sessionsById}/></div></div>}
     <div className="oct-page" hidden={activeTab === 'tasks' || activeTab === 'sessions' || activeTab === 'worktrees'}>

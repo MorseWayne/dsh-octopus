@@ -9,6 +9,8 @@ import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
 const target = { runId: z.string().regex(/^lar-[a-f0-9]{12}$/), turn: z.number().int().positive() };
 const actions = z.union([
   z.strictObject({ action: z.literal('list') }),
+  z.strictObject({ action: z.enum(['batchArchive', 'batchRestore', 'batchForget']),
+    targets: z.array(z.strictObject(target)).min(1).max(500) }),
   z.strictObject({ ...target, action: z.enum(['open', 'archive', 'restore', 'sync', 'nativeArchive', 'nativeRestore', 'forget']) }),
   z.strictObject({ ...target, action: z.literal('rename'), native: z.boolean(),
     title: z.string().max(200).transform(cleanTitle).pipe(z.string().min(1)) }),
@@ -22,14 +24,22 @@ export function sessionsRoute(manage: ManageSessions) {
       return accountReply({ error: error instanceof Error && error.message === 'native_unavailable'
         ? 'native_unavailable' : 'session_unavailable' }, 409);
     }
-  }, { limit: 2048, allow: input => input.action === 'rename' });
+  }, { limit: 65536, allow: input => input.action === 'rename' || 'targets' in input });
 }
 
 // Only a tracked run can supply an account, workspace or native thread ID.
 export async function manageSession(input: Exclude<SessionAction, { action: 'list' }>,
   tracker: LocalAgentRunTracker, registry: AgentAdapterRegistry, config: LocalAgentsConfig,
-  signal: AbortSignal): Promise<SessionResult> {
+  signal: AbortSignal, busy?: ReadonlySet<string>): Promise<SessionResult> {
   signal.throwIfAborted();
+  if ('targets' in input) {
+    const { batch, forgottenOpenCodeRunIds } = await tracker.batchEditSessions(input.action, input.targets, busy);
+    if (forgottenOpenCodeRunIds.length && registry.manifest('opencode')) {
+      const login = registry.get('opencode').nativeLogin;
+      for (const runId of forgottenOpenCodeRunIds) login?.forget(runId);
+    }
+    return { sessions: tracker.sessions(), batch };
+  }
   const { runId, turn, action } = input;
   if (action === 'open') {
     const run = tracker.openSession(runId);

@@ -41,6 +41,7 @@ export interface RouteActionsHost {
   readonly worktreeBaseDir: string | undefined;
   config(): RoutingConfig;
   withWorktreeWrite<T>(runId: string, fn: () => Promise<T>): Promise<T>;
+  withSessionWrites<T>(runIds: string[], fn: (busy: ReadonlySet<string>) => Promise<T>): Promise<T>;
   startRunFromUi(req: LocalAgentStartRequest, workbench?: Request): ReturnType<NonNullable<LocalAgentRouteActions['start']>>;
   previewRoute(req: LocalAgentPreviewRequest, signal?: AbortSignal, owner?: undefined, workbench?: Request): ReturnType<NonNullable<LocalAgentRouteActions['preview']>>;
   resumeRunFromUi(runId: string, prompt: string, options?: LocalAgentResumeOptions): ReturnType<NonNullable<LocalAgentRouteActions['resume']>>;
@@ -59,13 +60,16 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
   return {
     sessions: async (input, signal) => {
       if (input.action === 'list') return { sessions: host.tracker.sessions() };
-      return host.withWorktreeWrite(input.runId, () => manageSession(
+      const manage = (busy?: ReadonlySet<string>) => manageSession(
         input,
         host.tracker,
         host.adapterRegistry,
         effectiveLocalAgentsConfig(host.config().localAgents),
         AbortSignal.any([signal, host.lifetimeSignal]),
-      ));
+        busy,
+      );
+      return 'targets' in input ? host.withSessionWrites(input.targets.map(target => target.runId), manage)
+        : host.withWorktreeWrite(input.runId, manage);
     },
     allowFollowUp: (runId, request, path) => {
       const run = host.tracker.get(runId, false);

@@ -178,10 +178,13 @@ test('turn and run eviction remove the associated persisted bodies', t => {
   const dir = `${storagePath}.turns`;
   const runDir = readdirSync(dir)[0]!;
   assert.equal(readdirSync(join(dir, runDir)).length, 32);
+  const bytes = readdirSync(join(dir, runDir)).reduce((sum, name) => sum + statSync(join(dir, runDir, name)).size, 0);
+  assert.equal(tracker.sessions()[0]?.turnsBytes, bytes);
   assert.equal(tracker.turnResult(runId, 1), undefined);
   const fresh = new LocalAgentRunTracker({ storagePath });
   assert.equal(fresh.turnResult(runId, 1), undefined);
   assert.equal(fresh.turnResult(runId, 2)?.response, '2');
+  assert.equal(fresh.sessions()[0]?.turnsBytes, bytes);
   for (let n = 0; n < 40; n++) fresh.start(task);
   assert.equal(fresh.get(runId), undefined);
   assert.ok(!readdirSync(dir).includes(runDir));
@@ -301,6 +304,7 @@ test('stream flushes replace only the dirty detail file and recover the latest e
   tracker.appendEvent(live, 'message', 'latest event');
   const serialize = t.mock.method(LocalAgentTurnHistory.prototype, 'index');
   await t.waitFor(() => assert.notEqual(runDetailPath(storagePath, live), initial));
+  assert.equal(tracker.sessions().find(row => row.runId === live)?.runBytes, statSync(runDetailPath(storagePath, live)).size);
   assert.equal(serialize.mock.callCount(), 1);
   serialize.mock.restore();
   assert.equal(runDetailPath(storagePath, idle), idlePath);
@@ -360,10 +364,13 @@ test('flush retries failed canonical turn writes with the original full response
   writeFileSync(storagePath + '.turns', 'blocked');
   const response = 'long answer '.repeat(10_000);
   assert.ok(tracker.finish(id, { phase: 'completed', response })?.persistenceWarning);
+  assert.equal(tracker.sessions()[0]?.turnsBytes, 0);
   const beforeRetry = readFileSync(runDetailPath(storagePath, id));
   rmSync(storagePath + '.turns');
   tracker.flushToDisk();
   // Restart between the canonical rename and publication of the cleared warning.
+  const dir = storagePath + '.turns';
+  assert.equal(tracker.sessions()[0]?.turnsBytes, statSync(join(dir, readdirSync(dir)[0]!, '1.json')).size);
   writeFileSync(runDetailPath(storagePath, id), beforeRetry);
   const result = new LocalAgentRunTracker({ storagePath }).turnResult(id, 1);
   assert.equal(result?.response, response);

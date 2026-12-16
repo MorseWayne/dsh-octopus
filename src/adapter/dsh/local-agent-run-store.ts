@@ -1,12 +1,12 @@
-import { sessionSummary, type SessionSummary } from '../../core/agent-sessions.ts';
+import { sessionSummary, type SessionStorage, type SessionSummary } from '../../core/agent-sessions.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LocalAgentRunSnapshot } from '../../core/local-agent-runs.ts';
-import { persistenceWarning, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
+import { discardTurns, persistenceWarning, readTurnBytes, writePrivateJson, writePrivateJsonAsync, type TurnReference } from './local-agent-turn-history.ts';
 
-interface StoredRun {
+export interface StoredRun {
   snapshot: LocalAgentRunSnapshot;
   turnIndex?: TurnReference[] | undefined;
 }
@@ -55,12 +55,23 @@ export class LocalAgentRunStore {
   // Cold sessions keep their existing private shards. The manifest is the
   // atomic commit point for both eviction and loading a session on demand.
   readonly saved = new Map<string, SessionSummary>();
+  private readonly sizes = new Map<string, SessionStorage>();
   private files = new Map<string, string>();
   private writeVersion = 0;
 
   constructor(path: string) {
     this.path = path;
     this.dir = path + '.runs';
+  }
+
+  // The live history and store share this entry. Polling never touches disk.
+  storage(runId: string): SessionStorage {
+    let size = this.sizes.get(runId);
+    if (!size) {
+      size = { runBytes: 0, turnsBytes: 0 };
+      this.sizes.set(runId, size);
+    }
+    return size;
   }
 
   private checkDirectory(): void {
@@ -88,6 +99,9 @@ export class LocalAgentRunStore {
     const index: LegacyIndex | Manifest = JSON.parse(raw);
     if (!Array.isArray(index?.runs)) throw new Error('Invalid run index');
     if (index.version === 1 || index.version === 2) {
+      for (const run of index.runs) {
+        if (typeof run?.runId === 'string') this.storage(run.runId).turnsBytes = readTurnBytes(this.path, run.runId);
+      }
       return { version: index.version, runs: index.runs.map(snapshot => ({
         snapshot, turnIndex: index.version === 2 ? index.turnIndex?.[snapshot?.runId] : undefined,
       })) };
@@ -102,18 +116,31 @@ export class LocalAgentRunStore {
         throw new Error('Invalid run manifest entry');
       referenced.add(file);
       this.files.set(runId, file);
-      if (savedSession && savedSession.runId === runId && typeof savedSession.title === 'string') {
-        this.saved.set(runId, savedSession);
+      const cold = savedSession && savedSession.runId === runId && typeof savedSession.title === 'string';
+      const size = this.storage(runId);
+      if (cold && typeof savedSession.runBytes === 'number' && typeof savedSession.turnsBytes === 'number' &&
+          Number.isSafeInteger(savedSession.runBytes) && savedSession.runBytes > 0 &&
+          Number.isSafeInteger(savedSession.turnsBytes) && savedSession.turnsBytes >= 0) {
+        size.runBytes = savedSession.runBytes;
+        size.turnsBytes = savedSession.turnsBytes;
+        this.saved.set(runId, { ...savedSession, storageBytes: size.runBytes + size.turnsBytes });
         continue;
       }
+      // Older v3 manifests have no sizes. Backfill once, preserving the cold
+      // reference even when its detail file is temporarily unavailable.
+      size.turnsBytes = readTurnBytes(this.path, runId);
       try {
         const path = join(this.dir, file);
-        if (!lstatSync(path).isFile()) throw new Error('Invalid run detail file');
+        const stat = lstatSync(path);
+        if (!stat.isFile()) throw new Error('Invalid run detail file');
+        size.runBytes = stat.size;
         const run: StoredRun = JSON.parse(readFileSync(path, 'utf8'));
         if (run?.snapshot?.runId !== runId) throw new Error('Invalid run detail');
-        runs.push(run);
+        if (cold) this.saved.set(runId, sessionSummary(run.snapshot, size));
+        else runs.push(run);
       } catch (err) {
         // Keep its reference on future commits. Other runs remain accessible.
+        if (cold) this.saved.set(runId, { ...savedSession, ...size, storageBytes: size.runBytes + size.turnsBytes });
         console.warn(persistenceWarning('Could not load a saved run', err));
       }
     }
@@ -138,21 +165,25 @@ export class LocalAgentRunStore {
     return run;
   }
 
-  commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined, saveSession = false): void {
+  commit(dirty: Set<string>, getRun: (id: string) => StoredRun | undefined,
+    saveSession: boolean | 'preserve' = false): Map<string, number> {
     this.writeVersion++;
     this.checkDirectory();
     const next = new Map(this.files);
     const saved = new Map(this.saved);
     const staged: string[] = [];
+    const sizes = new Map<string, number>();
     try {
       for (const id of dirty) {
         const run = getRun(id);
-        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot));
-        else saved.delete(id);
+        saved.delete(id);
         if (!run) { next.delete(id); continue; }
         const file = randomUUID() + '.json';
-        writePrivateJson(join(this.dir, file), run);
+        const runBytes = writePrivateJson(join(this.dir, file), run);
         staged.push(file);
+        sizes.set(id, runBytes);
+        if (saveSession === true || (saveSession === 'preserve' && this.saved.has(id)))
+          saved.set(id, sessionSummary(run.snapshot, { ...this.storage(id), runBytes }));
         next.set(id, file);
       }
       const manifest: Manifest = { version: 3, runs: Array.from(next, ([runId, file]) => {
@@ -164,9 +195,17 @@ export class LocalAgentRunStore {
       for (const name of staged) this.remove(name);
       throw err;
     }
+    const freedBytes = new Map<string, number>();
     for (const id of dirty) {
       const previous = this.files.get(id);
-      if (previous) this.remove(previous);
+      const removed = previous && this.remove(previous);
+      const size = this.storage(id);
+      if (next.has(id)) size.runBytes = sizes.get(id)!;
+      else {
+        const turnsRemoved = discardTurns(this.path, id);
+        freedBytes.set(id, (removed ? size.runBytes : 0) + (turnsRemoved ? size.turnsBytes : 0));
+        this.sizes.delete(id);
+      }
     }
     this.files = next;
     for (const id of dirty) {
@@ -174,6 +213,7 @@ export class LocalAgentRunStore {
       if (row) this.saved.set(id, row);
       else this.saved.delete(id);
     }
+    return freedBytes;
   }
 
   /**
@@ -193,13 +233,14 @@ export class LocalAgentRunStore {
     if (this.writeVersion !== startVersion) return { superseded: true };
 
     const stagedFiles = new Map<string, string>();
+    const sizes = new Map<string, number>();
     const stagedList: string[] = [];
     try {
       await Promise.all(captured.map(async ([id, run]) => {
         if (!run) return;
         const file = randomUUID() + '.json';
         stagedList.push(file);
-        await writePrivateJsonAsync(join(this.dir, file), run);
+        sizes.set(id, await writePrivateJsonAsync(join(this.dir, file), run));
         stagedFiles.set(id, file);
       }));
 
@@ -211,7 +252,7 @@ export class LocalAgentRunStore {
       const next = new Map(this.files);
       const saved = new Map(this.saved);
       for (const [id, run] of captured) {
-        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot));
+        if (run && saveSession) saved.set(id, sessionSummary(run.snapshot, { ...this.storage(id), runBytes: sizes.get(id)! }));
         else saved.delete(id);
         if (!run) { next.delete(id); continue; }
         next.set(id, stagedFiles.get(id)!);
@@ -222,9 +263,7 @@ export class LocalAgentRunStore {
         return { runId, file, ...(savedSession && { savedSession }) };
       }) };
 
-      // Check version immediately before writing manifest; if superseded after async write,
-      // the sync commit owns the manifest and we do not touch in-memory maps.
-      await writePrivateJsonAsync(this.path, manifest);
+      await writePrivateJsonAsync(this.path, manifest, () => this.writeVersion === startVersion);
       if (this.writeVersion !== startVersion) {
         await Promise.all(stagedList.map(name => this.removeAsync(name)));
         return { superseded: true };
@@ -237,6 +276,11 @@ export class LocalAgentRunStore {
       }
       this.files = next;
       for (const [id] of captured) {
+        if (next.has(id)) this.storage(id).runBytes = sizes.get(id)!;
+        else {
+          discardTurns(this.path, id);
+          this.sizes.delete(id);
+        }
         const row = saved.get(id);
         if (row) this.saved.set(id, row);
         else this.saved.delete(id);
@@ -252,9 +296,13 @@ export class LocalAgentRunStore {
     }
   }
 
-  private remove(name: string): void {
-    try { rmSync(join(this.dir, name), { force: true }); }
-    catch (err) { console.warn(persistenceWarning('Could not remove expired run detail', err)); }
+  private remove(name: string): boolean {
+    try { rmSync(join(this.dir, name)); return true; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+        console.warn(persistenceWarning('Could not remove expired run detail', err));
+      return false;
+    }
   }
 
   private async removeAsync(name: string): Promise<void> {

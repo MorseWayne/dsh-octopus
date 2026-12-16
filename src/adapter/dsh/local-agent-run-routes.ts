@@ -34,7 +34,7 @@ import {
 import { isDelegatedApprovalPolicy, isLocalAgentId, type LocalAgentId, type TaskConstraints, type DelegatedApprovalPolicy } from '../../core/local-agents.ts';
 import { MANUAL_MERGE_PATH, MAX_MANUAL_MEMBERS, type ManualMergeRequest, type ManualMergeResult } from '../../core/manual-merge.ts';
 import { localAgentFetchRegistry } from './local-agent-fetch.ts';
-import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
+import type { LocalAgentRunTracker, LocalAgentTrackerChange } from './local-agent-tracker.ts';
 
 type RunRouteTracker = Pick<LocalAgentRunTracker, 'get' | 'list' | 'subscribe' | 'cancel' | 'readImage' | 'flushToDisk'>;
 
@@ -177,8 +177,11 @@ class TrackerSseHub {
     };
   }
 
-  private broadcast(change: { type: 'upsert' | 'delete'; runId: string; sessionId?: string }): void {
+  private broadcast(change: LocalAgentTrackerChange, detailsOnly = false): void {
     if (this.clients.size === 0) return;
+    // A batch refreshes each affected list once, including delta subscribers.
+    // Detail streams still need a separate update for their own run.
+    if (change.batch) for (const item of change.batch) this.broadcast(item, true);
 
     // Lazily serialize each frame kind at most once per tracker notification so N tabs share one stringify.
     let detailSnapshot: LocalAgentRunSnapshot | undefined | null = null;
@@ -194,7 +197,7 @@ class TrackerSseHub {
 
     for (const client of this.clients) {
       if (client.runId) {
-        if (client.runId !== change.runId) continue;
+        if (change.batch || client.runId !== change.runId) continue;
         if (change.type === 'delete') {
           detailNotFoundFrame ??= encodeSseFrame('not_found', { runId: change.runId });
           client.sendBytes(detailNotFoundFrame, true);
@@ -212,8 +215,10 @@ class TrackerSseHub {
         continue;
       }
 
-      if (client.sessionId && change.sessionId !== client.sessionId) continue;
-      if (client.deltaMode) {
+      if (detailsOnly) continue;
+      if (client.sessionId && client.sessionId !== change.sessionId &&
+          !change.batch?.some(item => item.sessionId === client.sessionId)) continue;
+      if (client.deltaMode && !change.batch) {
         if (change.type === 'delete') {
           listDeltaFrame ??= encodeSseFrame('delete', { runId: change.runId });
           client.sendBytes(listDeltaFrame, true);

@@ -1,8 +1,9 @@
 import type { WorktreeAgentMerge } from '../../core/local-agent-runs.ts';
 import type { LocalTaskReport, LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import type { LocalAgentRunEvidence } from '../../core/agent-adapter.ts';
+import type { SessionStorage } from '../../core/agent-sessions.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -28,25 +29,27 @@ const MAX_RETAINED_TURNS = 32;
 
 const ensuredDirs = new Set<string>();
 
-export function writePrivateJson(path: string, data: unknown): void {
+export function writePrivateJson(path: string, data: unknown): number {
   const dir = dirname(path);
   if (!ensuredDirs.has(dir)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     ensuredDirs.add(dir);
   }
   const temp = `${path}.${randomUUID()}.tmp`;
+  const serialized = JSON.stringify(data);
   try {
     try {
-      writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+      writeFileSync(temp, serialized, { flag: 'wx', mode: 0o600 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+        writeFileSync(temp, serialized, { flag: 'wx', mode: 0o600 });
       } else {
         throw err;
       }
     }
     renameSync(temp, path);
+    return Buffer.byteLength(serialized);
   } catch (err) {
     ensuredDirs.delete(dir);
     try { rmSync(temp, { force: true }); } catch { /* ignore cleanup error */ }
@@ -54,7 +57,7 @@ export function writePrivateJson(path: string, data: unknown): void {
   }
 }
 
-export async function writePrivateJsonAsync(path: string, data: unknown): Promise<void> {
+export async function writePrivateJsonAsync(path: string, data: unknown, current?: () => boolean): Promise<number> {
   const dir = dirname(path);
   if (!ensuredDirs.has(dir)) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -73,7 +76,12 @@ export async function writePrivateJsonAsync(path: string, data: unknown): Promis
         throw err;
       }
     }
-    await rename(temp, path);
+    // A synchronous session edit can supersede a streaming flush during staging.
+    // Keep the version check and the manifest rename in the same event-loop turn.
+    if (!current) await rename(temp, path);
+    else if (current()) renameSync(temp, path);
+    else { await rm(temp, { force: true }); return 0; }
+    return Buffer.byteLength(serialized);
   } catch (err) {
     ensuredDirs.delete(dir);
     try { await rm(temp, { force: true }); } catch { /* ignore cleanup error */ }
@@ -86,10 +94,50 @@ export function persistenceWarning(message: string, error: unknown): string {
   return `${message}${code ? ` (${code})` : ''}.`;
 }
 
+// Legacy/imported run ids are not necessarily safe path components.
+function turnDirectory(storagePath: string, runId: string) {
+  return join(storagePath + '.turns', createHash('sha256').update(runId).digest('hex'));
+}
+
+function fileBytes(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return stat?.isFile() ? stat.size : 0;
+}
+
+export function readTurnBytes(storagePath: string, runId: string): number {
+  const dir = turnDirectory(storagePath, runId);
+  try {
+    if (!lstatSync(dirname(dir), { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 0;
+    return readdirSync(dir).reduce((bytes, name) => bytes + fileBytes(join(dir, name)), 0);
+  } catch (err) {
+    console.warn(persistenceWarning('Could not measure saved turns', err));
+    return 0;
+  }
+}
+
+export function discardTurns(storagePath: string, runId: string): boolean {
+  return removeTurnDirectory(turnDirectory(storagePath, runId));
+}
+
+function removeTurnDirectory(dir: string): boolean {
+  try {
+    if (!lstatSync(dirname(dir), { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
+    rmSync(dir, { recursive: true, force: true });
+    ensuredDirs.delete(dir);
+    return true;
+  } catch (err) {
+    console.warn(persistenceWarning('Could not remove expired turn data', err));
+    return false;
+  }
+}
+
 /** Full answers are written once and read on demand, independently of UI snapshots. */
 export class LocalAgentTurnHistory {
   private readonly runId: string;
   private readonly dir: string | undefined;
+  private readonly storage: SessionStorage | undefined;
   private readonly refs = new Map<number, TurnReference>();
   // Used only without a backing store or if a write failed.
   private readonly volatile = new Map<number, LocalAgentTurnResult>();
@@ -97,10 +145,10 @@ export class LocalAgentTurnHistory {
   private readonly expired = new Set<number>();
   private cached: LocalAgentTurnResult | undefined;
 
-  constructor(runId: string, storagePath?: string, refs?: TurnReference[]) {
+  constructor(runId: string, storagePath?: string, refs?: TurnReference[], storage?: SessionStorage) {
     this.runId = runId;
-    // Legacy/imported run ids are not necessarily safe path components.
-    this.dir = storagePath ? join(`${storagePath}.turns`, createHash('sha256').update(runId).digest('hex')) : undefined;
+    this.dir = storagePath ? turnDirectory(storagePath, runId) : undefined;
+    this.storage = storage;
     if (Array.isArray(refs)) {
       for (const ref of refs.slice(-MAX_RETAINED_TURNS)) {
         if (!ref || !Number.isSafeInteger(ref.turn) || ref.turn < 1 ||
@@ -150,12 +198,19 @@ export class LocalAgentTurnHistory {
       ...(data.response !== undefined ? { response: data.response } : {}), ...(data.error !== undefined ? { error: data.error } : {}) };
   }
 
+  private write(result: LocalAgentTurnResult) {
+    const path = join(this.dir!, `${result.turn}.json`);
+    const previous = fileBytes(path);
+    const bytes = writePrivateJson(path, result);
+    if (this.storage) this.storage.turnsBytes += bytes - previous;
+  }
+
   save(result: LocalAgentTurnResult): LocalAgentTurnResult {
     const { turn, status } = result;
     const ref: TurnReference = { turn, status, ...(result.agentMerge && { agentMerge: result.agentMerge }), ...(result.receipt ? { receipt: result.receipt } : {}), ...(result.callId ? { callId: result.callId } : {}) };
     if (this.dir) {
       try {
-        writePrivateJson(join(this.dir, `${turn}.json`), result);
+        this.write(result);
       } catch (err) {
         ref.persistenceWarning = persistenceWarning('Could not persist the full turn result', err);
         console.warn(ref.persistenceWarning);
@@ -185,7 +240,7 @@ export class LocalAgentTurnHistory {
     let changed = false;
     for (const [turn, saved] of this.volatile) {
       const { persistenceWarning: _warning, ...result } = saved;
-      try { writePrivateJson(join(this.dir, `${turn}.json`), result); }
+      try { this.write(result); }
       catch { continue; } // The original warning and full in-memory answer remain available.
       this.volatile.delete(turn);
       delete this.refs.get(turn)!.persistenceWarning;
@@ -196,8 +251,19 @@ export class LocalAgentTurnHistory {
 
   // Until publication, the previous index may still reference these bodies.
   discardExpired(): void {
-    if (this.dir) for (const turn of this.expired) this.remove(join(this.dir, `${turn}.json`));
+    if (this.dir) for (const turn of this.expired) {
+      const path = join(this.dir, `${turn}.json`);
+      try {
+        const bytes = fileBytes(path);
+        rmSync(path, { force: true });
+        if (this.storage) this.storage.turnsBytes -= bytes;
+      } catch (err) { console.warn(persistenceWarning('Could not remove expired turn data', err)); }
+    }
     this.expired.clear();
+  }
+
+  discard(): void {
+    if (this.dir && removeTurnDirectory(this.dir) && this.storage) this.storage.turnsBytes = 0;
   }
 
   get(turn: number): LocalAgentTurnResult | undefined {
@@ -220,12 +286,5 @@ export class LocalAgentTurnHistory {
       if (ref.persistenceWarning) return metadata;
       return { ...metadata, persistenceWarning: persistenceWarning('Could not read the saved turn result', err) };
     }
-  }
-
-  discard(): void { if (this.dir) this.remove(this.dir); }
-
-  private remove(path: string): void {
-    try { rmSync(path, { recursive: true, force: true }); }
-    catch (err) { console.warn(persistenceWarning('Could not remove expired turn data', err)); }
   }
 }

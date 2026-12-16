@@ -183,6 +183,32 @@ export class LocalAgentWorktreeMaintenance {
     return this.withWorktreeWrites(keys, action);
   }
 
+  // Acquire the union once. Nested per-run locks would deadlock for two
+  // sessions sharing a checkout. Leave occupied keys to their current owner.
+  async withSessionWrites<T>(runIds: string[], action: (busy: ReadonlySet<string>) => Promise<T>): Promise<T> {
+    const roots = new Map<string, string | undefined>();
+    for (const id of new Set(runIds)) roots.set(id, this.deps.tracker.get(id, false)?.worktree?.repoRoot);
+    const gitKeys = new Map<string, string>();
+    for (const root of new Set(roots.values())) {
+      if (!root) continue;
+      const common = await commonGitDirectory(root).catch(() => undefined);
+      if (common) gitKeys.set(root, 'git:' + common);
+    }
+    const busy = new Set<string>();
+    const keys = new Set<string>();
+    for (const [id, root] of roots) {
+      const key = root ?? id;
+      const git = root && gitKeys.get(root);
+      if (this.worktreeWrites.has(key) || (git && this.worktreeWrites.has(git))) {
+        busy.add(id);
+        continue;
+      }
+      keys.add(key);
+      if (git) keys.add(git);
+    }
+    return this.withWorktreeWrites(keys, () => action(busy));
+  }
+
   async withWorktreeWrites<T>(keys: readonly string[] | Set<string>, action: () => Promise<T>): Promise<T> {
     const previous = Array.from(keys, key => this.worktreeWrites.get(key));
     const next = Promise.allSettled(previous).then(action);

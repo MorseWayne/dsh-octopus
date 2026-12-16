@@ -702,7 +702,7 @@ export function truncateRunText(value: string, maxChars: number): string {
   return `${safeSlice(normalized, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
-export function summarizeRunTokens(usage?: Record<string, unknown>): string | undefined {
+export function runTokenCount(usage?: Record<string, unknown>): number | undefined {
   if (!usage) return undefined;
   const num = (...keys: string[]): number | undefined => {
     for (const key of keys) {
@@ -711,14 +711,19 @@ export function summarizeRunTokens(usage?: Record<string, unknown>): string | un
     }
     return undefined;
   };
-  const total = num('total_tokens', 'totalTokens');
+  const total = num('totalTokens', 'total_tokens');
+  if (total !== undefined) return total;
   const input = num('input_tokens', 'inputTokens');
   const output = num('output_tokens', 'outputTokens');
   const cachedRead = num('cached_read_tokens', 'cachedReadTokens');
   const cachedWrite = num('cached_write_tokens', 'cachedWriteTokens');
   const thought = num('thought_tokens', 'thoughtTokens');
   const detailed = [input, output, cachedRead, cachedWrite, thought].filter((v): v is number => v !== undefined);
-  const sum = total ?? (detailed.length > 0 ? detailed.reduce((acc, v) => acc + v, 0) : undefined);
+  return detailed.length > 0 ? detailed.reduce((acc, v) => acc + v, 0) : undefined;
+}
+
+export function summarizeRunTokens(usage?: Record<string, unknown>): string | undefined {
+  const sum = runTokenCount(usage);
   if (sum === undefined || sum <= 0) return undefined;
   if (sum >= 1_000_000) return `${(sum / 1_000_000).toFixed(1)}M tok`;
   if (sum >= 1_000) return `${(sum / 1_000).toFixed(1)}k tok`;
