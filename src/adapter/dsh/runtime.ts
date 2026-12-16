@@ -6,6 +6,8 @@ import { formatAgyStatusReport } from '../engines/agy/runtime/doctor.ts';
 import { createAgyAcpEngine, type AgyAcpEngine } from '../engines/agy/engine.ts';
 import { createEmbeddedAgyAdapter } from '../agents/agy-adapter.ts';
 import { signedInOpenCodeAdapter } from '../agents/opencode-adapter.ts';
+import { createAgentConfinement } from '../sandbox/confinement.ts';
+import type { HostSandboxConfine } from '../sandbox/types.ts';
 import { createAccountCodexAdapter } from '../agents/codex-account-adapter.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { isWithinRoots } from '../engines/agy/runtime/permission-manager.ts';
@@ -112,7 +114,10 @@ export class OctopusRouter {
     }, {
       adapterRegistry: dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
         createAccountCodexAdapter(this.codexAccounts), createEmbeddedAgyAdapter(this.agyEngine),
-        signedInOpenCodeAdapter(stateDir, login),
+        signedInOpenCodeAdapter(stateDir, login, createAgentConfinement({
+          hostSandbox: ctx.get('sandbox') as HostSandboxConfine | undefined,
+          stateDir,
+        })),
       ]),
       ...(dependencies?.adapters ? { adapters: dependencies.adapters } : {}),
       stateDir,

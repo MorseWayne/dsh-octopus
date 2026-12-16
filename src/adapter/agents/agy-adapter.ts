@@ -7,8 +7,8 @@ import type { AgentAccountStatus, AgentQuotaHealth } from '../../core/agent-adap
 import type { LocalAgentQuotaWindow } from '../../core/local-agents.ts';
 import { BUILTIN_AGENT_MANIFESTS } from '../../core/agent-adapter.ts';
 import type { AgentAdapter } from './types.ts';
+import { normalizeDelegatedApproval } from '../acp/delegated-policy.ts';
 import { agyTranscript, isAgyTerminalCall } from '../dsh/agy-transcript.ts';
-import { staticTerminalReply } from '../dsh/agy-terminal-permission.ts';
 
 function accountStatus(account: AccountHealthSnapshot, now: number): AgentAccountStatus {
   const samples = mapQuotaGroupsToFamilies(account.quota?.groups ?? []);
@@ -119,7 +119,7 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
       if (!id) throw new Error('Missing delegated account');
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]);
       const events = agyTranscript(request);
-      const approval = request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto');
+      const approval = normalizeDelegatedApproval(request.approvalPolicy ?? (request.agyPermissionReview ? 'review' : 'auto'));
       const opts: DelegatedTurnOptions = {
         ...(request.onAgyPhase ? { onPhase: request.onAgyPhase } : {}),
         ...(request.images?.length ? { images: request.images } : {}),
@@ -140,8 +140,6 @@ export function createEmbeddedAgyAdapter(engine: AgyAcpEngine): AgentAdapter {
         approvalPolicy: approval,
         ...(request.additionalReadRoots?.length ? { additionalReadRoots: request.additionalReadRoots } : {}),
         ...(request.capabilityBridge ? { bridgeServerName: request.capabilityBridge.serverName, bridgeTools: request.capabilityBridge.toolNames } : {}),
-        commandReviewer: (frame, cwd) =>
-          !staticTerminalReply({ ...frame }, { cwd, allowWrite: true, active: true, reviewEnabled: true }).denied,
         ...(request.cliEffort ? { effort: request.cliEffort } : {}),
         ...(request.resumeThreadId ? { resumeThreadId: request.resumeThreadId } : {}),
         ...(request.capabilityBridge ? { mcpServers: http => [request.capabilityBridge!.toAcpMcpServer({ preferHttp: http })] } : {}),

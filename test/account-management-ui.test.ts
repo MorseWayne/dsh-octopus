@@ -81,9 +81,10 @@ test('account endpoints require a same-origin base, Zen billing approval also ne
     assert.equal(canGrantZenBilling({ ...access, ...patch }, origin), false);
   }
   for (const patch of [{ id: 'codex' }, { command: '' }, { enabled: false }, { available: false },
-    { version: '2.5.2' }, { models: [] }, { models: [{ id: 'other', label: 'Other', efforts: [] }] }]) {
+    { version: '1.9.0' }, { models: [] }, { models: [{ id: 'other', label: 'Other', efforts: [] }] }]) {
     assert.equal(canGrantZenBilling({ ...access, status: { ...status, ...patch } }, origin), false);
   }
+  assert.equal(canGrantZenBilling({ ...access, status: { ...status, version: '2.5.2' } }, origin), true);
 });
 
 test('OpenCode rejects obsolete requests before fetch and drops private maintenance response fields', async t => {

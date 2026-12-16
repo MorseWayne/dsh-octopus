@@ -1,14 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { Agent } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCodeFailure, supportedOpenCodeVersion, type ServiceDiagnosticReason } from '../../../core/opencode.ts';
 import { providerLimit } from '../../../core/opencode-providers.ts';
 import { openNativeDirectory } from './native-directory.ts';
-import { snapshotServiceCli } from './pinned-cli.ts';
 import { serviceRows } from './service-catalog.ts';
 import { exchange, type Service, type ServiceWarning } from './service-http.ts';
 
@@ -52,11 +51,12 @@ async function dataDirectory(uid: number, signal: AbortSignal) {
   return { home: dirname(path), key: JSON.stringify([path, String(st.dev), String(st.ino)]) };
 }
 
-async function verifyInfo(service: Service, signal: AbortSignal) {
+async function verifyInfo(service: Service, signal: AbortSignal): Promise<string> {
   const info = await exchange(service, 'info', signal) as { version?: unknown; pid?: unknown };
-  if (!supportedOpenCodeVersion(info?.version) || info.version !== service.version ||
+  if (!supportedOpenCodeVersion(info?.version) ||
       !Number.isSafeInteger(service.pid) || service.pid <= 0 || info.pid !== service.pid)
     throw failure('protocol');
+  return info.version;
 }
 
 async function warmup(service: Service, parent: AbortSignal, ms: number) {
@@ -152,50 +152,48 @@ export function createManagedService(command: () => string | undefined, options:
       cwd = await mkdtemp(resolve(tmpdir(), 'octopus-opencode-'));
       signal.throwIfAborted();
       stage = 'verify';
-      const { file, version } = await snapshotServiceCli(slot.command, cwd, signal);
+      if (!isAbsolute(slot.command)) throw failure('binary_unverified');
+      const binStat = await stat(slot.command).catch(() => undefined);
+      if (!binStat?.isFile()) throw failure('binary_unverified');
       const password = randomBytes(32).toString('base64url');
       const token = Buffer.from('opencode:' + password).toString('base64');
       const unpadded = token.replace(/=+$/, '');
       const encoded = Buffer.from(password).toString('base64').replace(/=+$/, '');
       stage = 'start';
-      let port: number;
-      try {
-        // The binary copy and hash can take time. Revalidate the XDG path and
-        // directory identity immediately before passing the path to the child.
-        const data = await dataDirectory(uid, signal);
-        if (data.key !== slot.key) throw new OpenCodeFailure('opencode_data_directory');
-        signal.throwIfAborted();
-        const child = slot.child = spawn('/proc/self/fd/3', ['serve', '--stdio', '--hostname', host, '--port', '0'], {
-          cwd, stdio: ['pipe', 'pipe', 'ignore', file.fd],
-          env: { HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
-            XDG_DATA_HOME: data.home, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
-            OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
-            OPENCODE_SERVER_PASSWORD: password },
-        });
-        child.stdin!.on('error', () => {});
-        child.stdout!.on('error', () => stop(slot));
-        child.on('error', () => {
-          stop(slot, 'spawn_failed');
-          if (!child.pid) void cleanup();
-        });
-        child.once('exit', code => {
-          if (!slot.controller.signal.aborted) {
-            warn({ stage: 'exit', reason: 'process_exited', ...(typeof code === 'number' && { exitCode: code }) });
-            stop(slot);
-          }
-        });
-        child.once('close', cleanup);
-        port = await firstPort(child, signal);
-      } finally { await file.close(); }
+      const data = await dataDirectory(uid, signal);
+      if (data.key !== slot.key) throw new OpenCodeFailure('opencode_data_directory');
+      signal.throwIfAborted();
+      const child = slot.child = spawn(slot.command, ['serve', '--stdio', '--hostname', host, '--port', '0'], {
+        cwd, stdio: ['pipe', 'pipe', 'ignore'],
+        env: { ...process.env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
+          XDG_DATA_HOME: data.home, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
+          OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+          OPENCODE_SERVER_PASSWORD: password },
+      });
+      child.stdin!.on('error', () => {});
+      child.stdout!.on('error', () => stop(slot));
+      child.on('error', () => {
+        stop(slot, 'spawn_failed');
+        if (!child.pid) void cleanup();
+      });
+      child.once('exit', code => {
+        if (!slot.controller.signal.aborted) {
+          warn({ stage: 'exit', reason: 'process_exited', ...(typeof code === 'number' && { exitCode: code }) });
+          stop(slot);
+        }
+      });
+      child.once('close', cleanup);
+      const port = await firstPort(child, signal);
       const service: Service = {
-        cwd, port, pid: slot.child.pid!, version, agent: slot.agent, warn, instance: randomBytes(24).toString('hex'),
+        cwd, port, pid: slot.child.pid!, version: '', agent: slot.agent, warn, instance: randomBytes(24).toString('hex'),
         authorization: 'Basic ' + token,
         checkOutput(text) {
           if (text.includes(password) || text.includes(unpadded) || text.includes(encoded)) throw failure('protocol');
         },
       };
       stage = 'warmup';
-      await verifyInfo(service, signal);
+      const version = await verifyInfo(service, signal);
+      (service as { version: string }).version = version;
       await warmup(service, signal, options.warmupMs ?? 3000);
       signal.throwIfAborted();
       slot.established = true;
@@ -215,8 +213,8 @@ export function createManagedService(command: () => string | undefined, options:
     caller.throwIfAborted();
     const cli = resolveCommand();
     const before = revision;
-    const uid = process.getuid?.();
-    if (!cli || process.platform !== 'linux' || process.arch !== 'x64' || uid === undefined || uid !== process.geteuid?.()) {
+    const uid = process.getuid?.() ?? 0;
+    if (!cli) {
       warn({ stage: 'verify', reason: 'binary_unverified' });
       throw failure('binary_unverified');
     }

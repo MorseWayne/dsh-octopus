@@ -6,17 +6,20 @@ import { localModelRef } from './opencode-local.ts';
 import { nativeLoginModel } from './opencode-login.ts';
 
 export const OPEN_CODE_VERSION = '2.5.1';
-// Official anomalyco/opencode linux-x64 ELF hashes, not archive digests.
-// A release must pass the offline authenticated CLI suite before admission.
-export const openCodeBuilds = Object.freeze({
-  '2.5.0': 'ad7ec72fd40aa52e8d0e08061b1084f2eb3416a4eeb505078ec402c6f47e6bb5',
-  [OPEN_CODE_VERSION]: '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b',
-});
-export type OpenCodeVersion = keyof typeof openCodeBuilds;
+export const OPEN_CODE_MINIMUM_VERSION = '2.0.0';
+export type OpenCodeVersion = string;
+/**
+ * Semantic version floor check for OpenCode CLI (>= 2.0.0).
+ * Replaces hardcoded ELF SHA-256 build locks so minor/patch upgrades work without breaking.
+ */
 export function supportedOpenCodeVersion(version: unknown): version is OpenCodeVersion {
-  return typeof version === 'string' && Object.hasOwn(openCodeBuilds, version);
+  if (typeof version !== 'string') return false;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  return Number.isSafeInteger(major) && major >= 2;
 }
-export const openCodeVersions = Object.keys(openCodeBuilds).join(' / ');
+export const openCodeVersions = `>= ${OPEN_CODE_MINIMUM_VERSION}`;
 
 export type OpenCodePrice = 'free' | 'paid' | 'unknown';
 export type OpenCodeDeclaredCapabilities = {

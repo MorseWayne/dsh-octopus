@@ -755,7 +755,7 @@ test('LocalAgentStatusToolView shows failure reason for unavailable enabled exec
   assert.match(html, /Not signed in/);
   assert.match(html, /Codex account status timed out before identity could be confirmed/);
   assert.match(html, /AGY has no active account/);
-  assert.match(html, /opencode_handshake.*2\.5\.1/);
+  assert.match(html, /opencode_handshake.*2\.0\.0/);
   assert.doesNotMatch(html, /sk-synthetic/);
 });
 

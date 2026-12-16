@@ -75,7 +75,8 @@ import {
   requireFileCredentialMode,
 } from './account-quota.ts'
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
-import { buildDelegatedBwrapMaskArgs, maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, trustedBwrap, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { augmentLinuxBwrapArgv } from '../../../sandbox/confinement.ts'
+import { maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
@@ -1149,46 +1150,21 @@ export class AcpSessionPool extends EventEmitter {
     if (!delegation || separator < 0) {
       argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
     }
-    if (process.platform === 'linux' && delegation) {
-      const canonical = (target: string | undefined) => {
-        if (!target) return undefined
-        try { return realpathSync.native(target) } catch { return undefined }
-      }
-      const realTmp = canonical('/tmp') ?? '/tmp'
-      const isUnderTmp = (target: string) => target.startsWith(realTmp === '/' ? '/' : `${realTmp}/`)
-      const needsReadOnlyTmp = isBwrap && separator >= 0 && policy.mode === 'read-only' && !hasTmp && canonical(policy.workspaceRoot) !== realTmp
-      const privateTmp = hasTmp || needsReadOnlyTmp
-      if (policy.mode === 'workspace-write' && (separator < 0 || !privateTmp))
+    if (process.platform === 'linux' && delegation && policy.mode !== 'danger-full-access') {
+      if (policy.mode === 'workspace-write' && (separator < 0 || !hasTmp))
         throw new Error('Delegated workspace-write requires Linux bwrap confinement with a private /tmp')
       if (separator >= 0) {
-        const tmpArgs: string[] = []
-        if (needsReadOnlyTmp) {
-          tmpArgs.push('--tmpfs', '/tmp')
-          const seenTmp = new Set<string>()
-          for (const raw of [policy.workspaceRoot, home ?? env?.HOME, bin, ...(delegation.additionalReadRoots ?? [])]) {
-            if (!raw) continue
-            const resolved = resolve(raw)
-            const real = canonical(resolved)
-            if (!real) continue
-            for (const mountPoint of [resolved, real]) {
-              if (isUnderTmp(mountPoint) && !seenTmp.has(mountPoint)) {
-                seenTmp.add(mountPoint)
-                tmpArgs.push('--ro-bind', real, mountPoint)
-              }
-            }
-          }
-        }
-        if (codexAccountRoots(this.deps.stateDir).some(codexStoreInUse)) {
-          if (!isSystemBwrapCommand(argv)) throw new Error('Untrusted AGY isolation command')
-          argv = [trustedBwrap(), ...argv.slice(1)]
-        }
-        const masks = buildDelegatedBwrapMaskArgs({
-          ...mounts,
-          ...(privateTmp ? { privateTmpRoot: '/tmp' } : {}),
+        argv = augmentLinuxBwrapArgv(argv, {
+          sessionId: policy.sessionId,
+          mode: policy.mode,
+          workspaceRoot: policy.workspaceRoot,
+          stateDir: this.deps.stateDir,
+          activeAccountHome: home ?? env?.HOME,
+          executablePath: bin,
+          engineWritableRoots: filePolicy.additionalWritableRoots,
+          additionalReadRoots: delegation.additionalReadRoots,
+          gitWritePolicy: 'safe-commit',
         })
-        // The outer PID belongs to bwrap. Set the payload cwd inside the mount namespace when mounting a private /tmp.
-        const chdirArgs = policy.mode === 'workspace-write' || needsReadOnlyTmp ? ['--chdir', policy.workspaceRoot] : []
-        argv = [...argv.slice(0, separator), ...tmpArgs, ...masks, ...chdirArgs, ...argv.slice(separator)]
       }
     }
     delegation?.validate()

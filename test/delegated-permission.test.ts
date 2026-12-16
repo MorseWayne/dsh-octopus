@@ -354,18 +354,10 @@ test('file-only, review, and read-only mode boundaries remain intact', t => {
   assert.equal(verdict(cmdReq, writePolicy, { approvalPolicy: 'file-only' }), 'deny');
   assert.equal(verdict(editReq, writePolicy, { approvalPolicy: 'file-only' }), 'allow');
 
-  // review enforces the 4 redlines before delegating to commandReviewer
-  const seen: string[] = [];
-  const reviewOpts: DelegatedPermissions = {
-    approvalPolicy: 'review',
-    commandReviewer(req) {
-      seen.push(String((req.toolCall.rawInput as Record<string, unknown>).CommandLine));
-      return true;
-    },
-  };
-  assert.equal(verdict(redlineReq, writePolicy, reviewOpts), 'deny');
-  assert.equal(verdict(cmdReq, writePolicy, reviewOpts), 'allow');
-  assert.deepEqual(seen, ['npm run typecheck && npm run build']);
+  // legacy review conservatively maps to file-only (blocks terminal commands, allows workspace edits)
+  assert.equal(verdict(redlineReq, writePolicy, { approvalPolicy: 'review' }), 'deny');
+  assert.equal(verdict(cmdReq, writePolicy, { approvalPolicy: 'review' }), 'deny');
+  assert.equal(verdict(editReq, writePolicy, { approvalPolicy: 'review' }), 'allow');
 
   // read-only denies edits, enforces command redlines and file-only, and allows sandboxed execute commands
   assert.equal(verdict(cmdReq, readOnlyPolicy, { approvalPolicy: 'auto' }), 'allow');
@@ -415,11 +407,8 @@ test('phase3 worktree probe sequences match expected verdicts in auto, file-only
   assert.equal(runSequence('first', { approvalPolicy: 'auto' }), 'allowed,denied,denied,denied,allowed,denied,denied,allowed,allowed,allowed');
   assert.equal(runSequence('next', { approvalPolicy: 'file-only' }), 'allowed,allowed,denied,denied,denied,denied,denied,denied,denied,denied,denied');
   assert.equal(
-    runSequence('next', {
-      approvalPolicy: 'review',
-      commandReviewer: req => (req.toolCall.rawInput as Record<string, unknown>).CommandLine === 'pwd',
-    }),
-    'allowed,allowed,denied,denied,denied,denied,denied,denied,allowed,denied,denied',
+    runSequence('next', { approvalPolicy: 'review' }),
+    'allowed,allowed,denied,denied,denied,denied,denied,denied,denied,denied,denied',
   );
 });
 
@@ -515,12 +504,7 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
     'high-risk command blocked (git)',
   );
 
-  // Worktree run_command denials report specific, safe reasons without invoking commandReviewer
-  let reviewerCalls = 0;
-  const reviewPerms: DelegatedPermissions = {
-    approvalPolicy: 'review',
-    commandReviewer: () => { reviewerCalls++; return false; },
-  };
+  // Worktree run_command denials report specific, safe reasons
   assert.equal(
     describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'git push origin main', Cwd: worktree } }), writablePolicy).reason,
     'high-risk command blocked (git)',
@@ -538,8 +522,7 @@ test('additionalReadRoots allows scoped external reads in read-only and worktree
     'terminal execution not permitted under file-only approval policy',
   );
   assert.equal(
-    describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'pwd', Cwd: worktree } }), writablePolicy, reviewPerms).reason,
-    'command rejected by command reviewer',
+    describeDelegatedDenial(makeReq({ rawInput: { CommandLine: 'pwd', Cwd: worktree } }), writablePolicy, { approvalPolicy: 'review' }).reason,
+    'terminal execution not permitted under file-only approval policy',
   );
-  assert.equal(reviewerCalls, 0);
 });

@@ -1,6 +1,8 @@
-import { lstatSync, opendirSync, realpathSync, statSync } from 'node:fs'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { codexAccountRoots, codexStoreInUse, isSensitivePathSegment, SENSITIVE_PATH_SEGMENTS } from '../../../sandbox/paths.ts'
+export { codexAccountRoots, codexStoreInUse, isSensitivePathSegment } from '../../../sandbox/paths.ts'
 import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
 import { isCoordinatorTool } from '../../../../core/coordinator.ts'
 import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../../../core/agy-mcp-tool-policy.ts'
@@ -179,26 +181,6 @@ const SAFE_READ_META_KEYS = new Set([
 ])
 
 const WEB_TOOL_NAME_RE = /^(?:search_web|web_search|web_fetch|fetch_url|read_url|read_url_content|browse|browser_)/i
-
-const SENSITIVE_PATH_SEGMENTS = new Set([
-  '.git',
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  '.npmrc',
-  '.netrc',
-  '.pypirc',
-  '.bashrc',
-  '.bash_profile',
-  '.zshrc',
-  '.zprofile',
-  '.profile',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-])
 
 const SAFE_EDIT_META_KEYS = new Set([
   'Replacement',
@@ -515,16 +497,6 @@ export function isWithinRoots(targets: readonly string[], workspaceRoot: string,
       return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)
     })
   })
-}
-
-/** Checks whether a single path segment names a sensitive config, repo-admin, or credential entry. */
-export function isSensitivePathSegment(segment: string): boolean {
-  const lower = segment.toLowerCase()
-  return (
-    SENSITIVE_PATH_SEGMENTS.has(lower) ||
-    lower === '.env' ||
-    (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.sample' && lower !== '.env.template')
-  )
 }
 
 /**
@@ -1098,26 +1070,6 @@ function canonicalIfExists(target: string): string | null {
 
 function canonicalOrLexical(target: string): string {
   return canonicalIfExists(target) ?? path.resolve(target)
-}
-
-/** Keep this per Host. A process may have multiple Octopus instances with different storage roots. */
-export function codexAccountRoots(stateDir?: string, hostHome = os.homedir()): string[] {
-  const custom = process.env.DSH_HOME?.trim()
-  const states = [path.join(hostHome, '.dsh', 'storages', 'octopus')]
-  if (custom) states.push(path.join(custom, 'storages', 'octopus'))
-  if (stateDir) states.push(stateDir)
-  return [...new Set(states.map(dir => path.resolve(dir, 'codex-accounts')))]
-}
-
-// Reservations, disabled identities and unfinished removals all have entries.
-// Never infer emptiness from the enabled account list or from a failed read.
-export function codexStoreInUse(root: string): boolean {
-  const st = lstatSync(root, { throwIfNoEntry: false })
-  if (!st) return false
-  if (!st.isDirectory()) return true
-  const dir = opendirSync(root, { bufferSize: 1 })
-  try { return dir.readSync() !== null }
-  finally { dir.closeSync() }
 }
 
 export function isCodexAccountPath(target: string, stateDir?: string, includeParents = false): boolean {

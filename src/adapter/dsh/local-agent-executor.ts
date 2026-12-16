@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LiveTerminalPolicy } from './agy-terminal-permission.ts';
+export type LiveTerminalPolicy = () => { allowWrite: boolean; reviewEnabled: boolean; active: boolean };
 import { StringDecoder } from 'node:string_decoder';
 import { safeSlice, type LocalAgentImageAttachment, type LocalAgentRunEventKind, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
 import type { LocalAgentId } from '../../core/local-agents.ts';
@@ -76,7 +76,6 @@ export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, Log
   cliModel: string;
   cliEffort?: string;
   prompt: string;
-  openCodeFork?: import('../engines/opencode/fork.ts').OpenCodeFork;
   turnSkill?: TurnSkill;
   openCodeImage?: import('../engines/opencode/image.ts').OpenCodeImage;
   images?: LocalAgentImageAttachment[];

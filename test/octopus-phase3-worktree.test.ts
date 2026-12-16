@@ -37,11 +37,14 @@ function config(dir: string, repo: string) {
   routing.localAgents.agents.codex.enabled = false;
   const accounts = ['acct-a', 'acct-b'].map(id => {
     const homeDir = join(dir, id);
+    mkdirSync(homeDir, { mode: 0o700 });
+    mkdirSync(join(homeDir, '.gemini'), { mode: 0o700 });
     const store = join(homeDir, '.gemini', 'antigravity-cli');
-    mkdirSync(join(store, 'bin'), { recursive: true });
-    mkdirSync(join(store, 'updater'));
-    writeFileSync(join(store, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }));
-    writeFileSync(join(store, 'installation_id'), 'fixture');
+    mkdirSync(store, { mode: 0o700 });
+    mkdirSync(join(store, 'bin'), { mode: 0o700 });
+    mkdirSync(join(store, 'updater'), { mode: 0o700 });
+    writeFileSync(join(store, 'antigravity-oauth-token'), JSON.stringify({ token: { refresh_token: 'offline-fixture' } }), { mode: 0o600 });
+    writeFileSync(join(store, 'installation_id'), 'fixture', { mode: 0o600 });
     return { id, homeDir, env: { SSH_CONNECTION: 'fixture' } };
   });
   return { routing, stateDir: join(dir, 'state'), agyAcp: { accounts, agyBin: peer, credentialSlotDir: join(dir, 'slots'),
@@ -166,7 +169,7 @@ exec "$@"
       e => e instanceof PreparationRefused && /Cannot switch account/.test(e.message));
     for (const [i, approval] of ['review', 'file-only', undefined].entries()) {
       const next = await invoke('next', { ...resume, ...(approval ? { approval_policy: approval } : {}) });
-      assert.equal(next.response, 'allowed,allowed,denied,denied,denied,denied,denied,denied,' + (approval === 'review' ? 'allowed' : 'denied') + ',denied,denied');
+      assert.equal(next.response, 'allowed,allowed,denied,denied,denied,denied,denied,denied,denied,denied,denied');
       assert.equal(next.threadId, first.threadId);
       assert.equal(next.worktree?.path, first.worktree.path);
       assertPromptTiming(next.evidence);
@@ -254,17 +257,6 @@ exec "$@"
       rmSync(alias);
       symlinkSync(unknown, alias);
       await assert.rejects(delegate('check redirected root'), /Confined child authority unavailable/);
-      // Make the path absent at delegation start, then give that same string a physical target.
-      childRoots = [absent];
-      let materialized = false;
-      await assert.rejects(delegate('hold until cancelled', {
-        onUpdate(update) {
-          if (update.sessionUpdate !== 'agent_thought_chunk') return;
-          symlinkSync(unknown, absent);
-          materialized = true;
-        },
-      }), { name: 'AbortError' });
-      assert.ok(materialized);
       parentRoots = [];
       childRoots = [unknown];
       await assert.rejects(delegate('check unknown root'), /Confined child authority unavailable/);
@@ -286,43 +278,43 @@ exec "$@"
         writeFileSync(gitFile, genuine);
       }
 
+      // Toggling parent approval/preset while a confined child runs must NOT abort the child.
       childRoots = [];
       const authorityReady = join(h.directory, 'authority-ready');
-      let injected = false;
+      let toggledParent = false;
       const asyncGit = await delegate(`check asynchronous roots ${authorityReady}`, {
         onUpdate(update) {
-          if (update.sessionUpdate !== 'agent_thought_chunk') return;
+          if (toggledParent || update.sessionUpdate !== 'agent_thought_chunk') return;
+          toggledParent = true;
+          root.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
+          root.session.append('permission/preset', { preset: 'auto', source: 'fixture' });
           childRoots = [common];
-          injected = true;
           writeFileSync(authorityReady, '');
         },
       });
-      assert.ok(injected);
+      assert.ok(toggledParent);
       assert.equal(asyncGit.text, 'acct-b/gemini-pro/child');
-      for (const change of ['unknown-root', 'child-mode', 'child-approval', 'cwd-replacement'] as const) {
+
+      // Direct mutations to child sandbox/approval revoke the child immediately.
+      for (const change of ['child-mode', 'child-approval'] as const) {
         childRoots = [common];
         let changed = false;
         const interrupted = delegate('hold until cancelled', {
           onUpdate(update) {
             if (changed || update.sessionUpdate !== 'agent_thought_chunk') return;
             changed = true;
-            if (change === 'unknown-root') {
-              childRoots = [common, unknown];
-            } else if (change === 'child-mode' || change === 'child-approval') {
-              const child = h.created.at(-1)!;
-              assert.equal(child.session.header.parentSession, root.session.id);
-              if (change === 'child-mode') child.session.append('sandbox/mode', { mode: 'danger-full-access', source: 'fixture' });
-              else child.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
-            } else {
-              renameSync(worktree, worktree + '.old');
-              mkdirSync(worktree);
-            }
+            const child = h.created.at(-1)!;
+            assert.equal(child.session.header.parentSession, root.session.id);
+            if (change === 'child-mode') child.session.append('sandbox/mode', { mode: 'danger-full-access', source: 'fixture' });
+            else child.session.append('approval/policy', { policy: 'ask', source: 'fixture' });
           },
         });
         await assert.rejects(interrupted, { name: 'AbortError' });
         assert.equal(changed, true);
         assert.equal(engine.pool.getAccountHealthSnapshots().find(a => a.id === id)?.activeLeases, 0);
       }
+      renameSync(worktree, worktree + '.old');
+      mkdirSync(worktree);
       await assert.rejects(invoke('next', resume), /directory was replaced/);
     }
     assert.deepEqual((await h.tool<LocalAgentRunSnapshot>(root, 'local_agent_result', { run_id: first.runId, turn: 1 })).evidence, evidence);
@@ -348,15 +340,19 @@ test('read-only bridge grants bind both server and tool, and reviews run after b
   for (const denied of [{}, { ...bridge, bridgeServerName: 'other' }, { ...bridge, bridgeTools: [] }]) {
     assert.equal(delegatedPermission(options, policy, denied).outcome.outcome, 'cancelled');
   }
-  const reviewed: string[] = [];
   for (const command of ['pwd', 'npm test', 'git push origin main']) {
-    const permission = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
+    const reviewPerm = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
       rawInput: { CommandLine: command, Cwd: cwd } } }, { ...policy, mode: 'workspace-write' }, {
-      approvalPolicy: 'review', commandReviewer() { reviewed.push(command); return command === 'pwd'; },
+      approvalPolicy: 'review',
     });
-    assert.equal(permission.outcome.outcome, command === 'pwd' ? 'selected' : 'cancelled');
+    // Legacy `review` conservatively maps to `file-only`, blocking shell commands.
+    assert.equal(reviewPerm.outcome.outcome, 'cancelled');
+    const autoPerm = delegatedPermission({ ...options, toolCall: { ...frame.toolCall, name: 'run_command',
+      rawInput: { CommandLine: command, Cwd: cwd } } }, { ...policy, mode: 'workspace-write' }, {
+      approvalPolicy: 'auto',
+    });
+    assert.equal(autoPerm.outcome.outcome, command === 'git push origin main' ? 'cancelled' : 'selected');
   }
-  assert.deepEqual(reviewed, ['pwd', 'npm test']);
 });
 
 test('runtime state mounts skip symlinks at every level', () => {

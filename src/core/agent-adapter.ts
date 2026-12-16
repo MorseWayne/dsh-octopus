@@ -1,4 +1,4 @@
-import { openCodeMessage, openCodeReady, openCodeResumeMethod } from './opencode.ts';
+import { openCodeMessage, openCodeReady, openCodeResumeMethod, supportedOpenCodeVersion } from './opencode.ts';
 import { shellWorkspaceOperations, unsupportedTurnInputs, type TurnInputCapabilities, type TurnInputRequirements,
   type WorkspaceOperations, type WorkspaceRequirement, type WorkspaceRequirements } from './local-task-capabilities.ts';
 import type { LocalAgentStatus, LocalAgentQuotaInfo, LocalAgentSelectionMode, LocalAgentWritePolicy } from './local-agents.ts';
@@ -235,7 +235,7 @@ export function openCodeNativeManifest(manifest: AgentCapabilityManifest | undef
 export function executorRefusal(id: string, manifest: AgentCapabilityManifest | undefined,
   boundary: LocalAgentWritePolicy, needs?: TurnInputRequirements, nativeOpenCode = false) {
   const label = manifest?.label ?? id;
-  const policy = builtinManifest(id)?.executionBoundary ?? manifest?.executionBoundary;
+  const policy = manifest?.executionBoundary ?? builtinManifest(id)?.executionBoundary;
   if (policy === 'read-only' && boundary !== 'read-only' && !(id === 'opencode' && nativeOpenCode)) return `${label} requires read-only execution.`;
   if (policy === 'confined' && !(boundary === 'read-only' ? manifest?.supportsStrictReadOnly : manifest?.supportsWorktreeConfinement))
     return `${label} requires a live confined child session for ${boundary} execution. Restore confinement before retrying.`;
@@ -267,19 +267,24 @@ export function openCodeReadOperations(manifest: AgentCapabilityManifest | undef
 export function projectProbeStatus(manifest: AgentCapabilityManifest, status: LocalAgentStatus): LocalAgentStatus {
   if (manifest.id === 'opencode') {
     const available = openCodeReady(status);
+    const confinedWritable = available && manifest.executionBoundary === 'confined' && manifest.supportsWorktreeConfinement;
     const projection = available && status.declared?.httpMcp && status.models.some(m =>
       m.openCode?.origin === 'native' && m.openCode.workspaceTool);
     const transports = effectiveMcpTransports(manifest, status);
     const { verifiedMcpBridge, ...base } = status;
+    const missingModelsOnly = status.available && !available && status.enabled && !status.code &&
+      supportedOpenCodeVersion(status.version) && !!status.declared && status.models.length === 0;
     return { ...base, available,
       ...(status.available && !available && status.enabled && !status.code && {
-        code: 'opencode_handshake', error: openCodeMessage('opencode_handshake'),
+        code: missingModelsOnly ? 'opencode_model' : 'opencode_handshake',
+        error: openCodeMessage(missingModelsOnly ? 'opencode_model' : 'opencode_handshake'),
       }),
       ...(verifiedMcpBridge && transports.length && { verifiedMcpBridge }),
       manifest: { ...manifest, supportsMcpBridge: transports,
-        ...(manifest.workspaceOperations && { workspaceOperations: projection
-          ? openCodeReadOperations(manifest, status) : { readOnly: [], writable: [] } }),
-        supportsLiveSteer: available && status.models.some(row => row.openCode?.origin === 'native'),
+        ...(manifest.workspaceOperations && { workspaceOperations: confinedWritable
+          ? manifest.workspaceOperations
+          : projection ? openCodeReadOperations(manifest, status) : { readOnly: [], writable: [] } }),
+        supportsLiveSteer: available && manifest.supportsLiveSteer,
         supportsNativeResume: available && manifest.supportsNativeResume && !!openCodeResumeMethod(status.declared) } };
   }
   return { ...status, manifest: requiresMcpHandshake(manifest)

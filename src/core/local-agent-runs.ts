@@ -661,7 +661,7 @@ export function canResumeLocalAgentRun(snapshot: Pick<LocalAgentRunSnapshot, 'ph
   if (isLocalAgentRunLive(snapshot.phase)) return false;
   if (!snapshot.agent) return false;
   if (snapshot.agent === 'opencode' && (!snapshot.threadId || (snapshot.worktree &&
-      (!snapshot.worktree.openCodeNative || snapshot.worktree.openCodeEdit ||
+      (snapshot.worktree.openCodeEdit ||
        snapshot.worktree.status !== 'active' || snapshot.phase !== 'completed')))) return false;
   if (snapshot.worktree && isWorktreeClosedForResume(snapshot.worktree)) return false;
   return true;

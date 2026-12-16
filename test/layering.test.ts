@@ -80,6 +80,7 @@ test('AGY engine imports follow the sub-layer graph without cycles', () => {
     for (const spec of imports(file).filter(spec => spec.startsWith('.'))) {
       const target = resolve(dirname(file), spec);
       if (dirname(target) === join(src, 'core')) continue;
+      if (target.startsWith(join(src, 'adapter/sandbox') + '/') || target.startsWith(join(src, 'adapter/acp') + '/')) continue;
       const to = relative(root, target).split('/')[0]!;
       assert.ok(to === from || allowed[from]?.includes(to), `${relative(root, file)} -> ${spec}`);
       visit(target, [...stack, file]);

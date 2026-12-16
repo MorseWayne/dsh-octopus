@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createOpenCodeAdapter } from '../src/adapter/agents/opencode-adapter.ts';
+import { buildOpenCodeConfig } from '../src/adapter/engines/opencode/dialect.ts';
+import { openNativeDirectory } from '../src/adapter/engines/opencode/native-directory.ts';
+import { createAgentConfinement } from '../src/adapter/sandbox/confinement.ts';
+import type { AgentConfinement } from '../src/adapter/sandbox/types.ts';
+
+function passthroughConfinement(): AgentConfinement {
+  return {
+    canConfine: () => true,
+    async prepare(command, spec) {
+      return {
+        argv: [...command],
+        cwd: spec.workspaceRoot,
+        backend: 'bwrap',
+        enforcement: 'full',
+      };
+    },
+  };
+}
+
+function writeMockOpenCodeCli(dir: string, version = '2.6.3'): string {
+  const bin = join(dir, 'mock-opencode.mjs');
+  const script = `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+
+const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + String.fromCharCode(10));
+let pendingPromptId;
+let pendingChecks = [];
+let permOutcomes = [];
+
+function nextCheck() {
+  const check = pendingChecks.shift();
+  if (!check) {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'oc-sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'msg-final',
+          content: { type: 'text', text: 'DONE:' + permOutcomes.join(',') },
+        },
+      },
+    });
+    send({ id: pendingPromptId, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } } });
+    pendingPromptId = undefined;
+    return;
+  }
+  send({
+    id: 'perm-' + permOutcomes.length,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'oc-sess-1',
+      toolCall: check,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    },
+  });
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method && pendingPromptId !== undefined) {
+    permOutcomes.push(msg.result?.outcome?.optionId ?? 'cancelled');
+    nextCheck();
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'OpenCode', version: ${JSON.stringify(version)} },
+        agentCapabilities: {
+          loadSession: true,
+          mcpCapabilities: { http: true },
+          promptCapabilities: { image: true },
+          sessionCapabilities: { resume: {} },
+        },
+      },
+    });
+  } else if (msg.method === 'session/new' || msg.method === 'session/load') {
+    send({ id: msg.id, result: { sessionId: msg.params?.sessionId ?? 'oc-sess-1' } });
+  } else if (msg.method === 'session/set_config_option') {
+    send({ id: msg.id, result: { configOptions: [] } });
+  } else if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    permOutcomes = [];
+    const promptText = msg.params?.prompt?.[0]?.text ?? '';
+    // Emit a failed read tool call first — must NEVER kill the turn.
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'oc-sess-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-missing-file',
+          name: 'read',
+          kind: 'read',
+          status: 'in_progress',
+        },
+      },
+    });
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'oc-sess-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-missing-file',
+          name: 'read',
+          kind: 'read',
+          status: 'failed',
+        },
+      },
+    });
+    if (promptText.includes('MODE:READ_ONLY')) {
+      pendingChecks = [
+        { sessionUpdate: 'tool_call', toolCallId: 'p1', name: 'edit', kind: 'edit', rawInput: { path: 'README.md' } },
+        { sessionUpdate: 'tool_call', toolCallId: 'p2', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'git status', Cwd: process.cwd() } },
+        { sessionUpdate: 'tool_call', toolCallId: 'p3', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'git push origin main', Cwd: process.cwd() } },
+      ];
+    } else {
+      pendingChecks = [
+        { sessionUpdate: 'tool_call', toolCallId: 'p1', name: 'edit', kind: 'edit', rawInput: { path: 'README.md' } },
+        { sessionUpdate: 'tool_call', toolCallId: 'p2', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'git add README.md && git commit -m "ok"', Cwd: process.cwd() } },
+        { sessionUpdate: 'tool_call', toolCallId: 'p3', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'git push origin main', Cwd: process.cwd() } },
+      ];
+    }
+    nextCheck();
+  }
+});
+`;
+  writeFileSync(bin, script, 'utf8');
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('buildOpenCodeConfig grants read/grep/glob/list in read-only and full native tools in workspace-write', () => {
+  const ro = buildOpenCodeConfig({ mode: 'read-only', model: 'anthropic/claude-sonnet' });
+  assert.equal(ro.default_agent, 'build');
+  const roBuild = (ro.agents as Record<string, { permissions: Array<{ action: string; effect: string }> }>).build;
+  const roPerms = roBuild.permissions;
+  assert.ok(roPerms.some(p => p.action === 'read' && p.effect === 'allow'));
+  assert.ok(roPerms.some(p => p.action === 'grep' && p.effect === 'allow'));
+  assert.ok(roPerms.some(p => p.action === 'glob' && p.effect === 'allow'));
+  assert.ok(roPerms.some(p => p.action === 'edit' && p.effect === 'deny'));
+  assert.ok(roPerms.some(p => p.action === 'bash' && p.effect === 'ask'));
+
+  const rw = buildOpenCodeConfig({ mode: 'workspace-write', model: 'anthropic/claude-sonnet' });
+  assert.equal(rw.default_agent, 'build');
+  const rwPerms = (rw.agents as Record<string, { permissions: Array<{ action: string; effect: string }> }>).build.permissions;
+  assert.ok(rwPerms.some(p => p.action === 'edit' && p.effect === 'allow'));
+  assert.ok(rwPerms.some(p => p.action === 'write' && p.effect === 'allow'));
+  assert.ok(rwPerms.some(p => p.action === 'bash' && p.effect === 'ask'));
+});
+
+test('OpenCode unified adapter accepts upgraded CLI versions (2.6.3), survives failed reads/denials, and supports worktree writes', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-foundation-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const stateDir = join(base, 'state');
+  const workspace = join(base, 'workspace');
+  const xdgData = join(base, 'xdg-data');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, 'README.md'), '# demo\n');
+
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdgData;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+  });
+
+  const cli = writeMockOpenCodeCli(base, '2.6.3');
+  const adapter = createOpenCodeAdapter(stateDir, { confinement: passthroughConfinement() });
+
+  // 1. Probe succeeds on upgraded 2.6.3 without SHA-256 lock.
+  const probed = await adapter.probe({ enabled: true, command: cli });
+  assert.equal(probed.available, true);
+  assert.equal(probed.version, '2.6.3');
+  assert.equal(probed.declared?.loadSession, true);
+  assert.equal(probed.declared?.httpMcp, true);
+  assert.equal(probed.verifiedMcpBridge, 'http');
+
+  // 2. Read-only research: failed read + denied edit + denied git push do NOT abort turn; git status allowed.
+  const roResult = await adapter.executeTurn({
+    agent: 'opencode',
+    command: cli,
+    cliModel: 'anthropic/claude-sonnet',
+    prompt: 'MODE:READ_ONLY inspect repo',
+    cwd: workspace,
+    allowWrite: false,
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(roResult.response, 'DONE:deny,allow,deny');
+  assert.equal(roResult.threadId, 'oc-sess-1');
+  assert.equal(roResult.policyDenials, 2);
+
+  // 3. Worktree write: edit + local git commit allowed; git push still denied gracefully.
+  const rwResult = await adapter.executeTurn({
+    agent: 'opencode',
+    command: cli,
+    cliModel: 'anthropic/claude-sonnet',
+    prompt: 'MODE:WRITE update README',
+    cwd: workspace,
+    allowWrite: true,
+    inWorktree: true,
+    timeoutMs: 10_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(rwResult.response, 'DONE:allow,allow,deny');
+  assert.equal(rwResult.policyDenials, 1);
+});
+
+test('OpenCode probe rejects versions below 2.0.0 floor', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-old-ver-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cli = writeMockOpenCodeCli(base, '1.18.31');
+  const adapter = createOpenCodeAdapter(join(base, 'state'), { confinement: passthroughConfinement() });
+  const probed = await adapter.probe({ enabled: true, command: cli });
+  assert.equal(probed.available, false);
+  assert.equal(probed.code, 'opencode_handshake');
+});
+
+test('openNativeDirectory creates opencode data directory and rejects workspace overlap or non-directory targets', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-native-dir-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const xdg = join(base, 'xdg');
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdg;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+  });
+
+  const signal = new AbortController().signal;
+  const uid = process.getuid?.() ?? 0;
+
+  // Creates opencode directory cleanly when missing.
+  const opened = await openNativeDirectory('data', base, uid, signal);
+  assert.ok(opened.path.endsWith('/opencode'));
+
+  // Rejects workspace overlapping the OpenCode data directory.
+  await assert.rejects(() => openNativeDirectory('data', base, uid, signal, opened.path), /opencode_workspace/);
+  await assert.rejects(() => openNativeDirectory('data', base, uid, signal, join(opened.path, 'sub')), /opencode_workspace/);
+
+  // Rejects non-directory target.
+  const xdgFile = join(base, 'xdg-file');
+  mkdirSync(xdgFile, { recursive: true });
+  writeFileSync(join(xdgFile, 'opencode'), 'not-a-dir');
+  process.env.XDG_DATA_HOME = xdgFile;
+  await assert.rejects(() => openNativeDirectory('data', base, uid, signal), /opencode_data_directory/);
+});
+
+test('OpenCode unified adapter runs inside real Linux bwrap confinement (probe + read-only + worktree safe-commit)', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'oc-real-bwrap-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const stateDir = join(base, 'state');
+  const confinement = createAgentConfinement({ stateDir });
+  if (!confinement.canConfine()) {
+    t.skip('Linux bwrap confinement unavailable in this test environment');
+    return;
+  }
+
+  // Create a real git repo + linked octopus/* worktree.
+  const repo = join(base, 'repo');
+  const worktree = join(base, 'worktree');
+  const xdgData = join(base, 'xdg-data');
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(xdgData, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+  writeFileSync(join(repo, 'README.md'), 'initial\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['worktree', 'add', '-b', 'octopus/oc-1', worktree], { cwd: repo, stdio: 'ignore' });
+
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdgData;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+  });
+
+  const cli = writeMockOpenCodeCli(base, '2.7.0');
+  const adapter = createOpenCodeAdapter(stateDir, { confinement });
+
+  const probed = await adapter.probe({ enabled: true, command: cli });
+  assert.equal(probed.available, true);
+  assert.equal(probed.version, '2.7.0');
+
+  const ro = await adapter.executeTurn({
+    agent: 'opencode',
+    command: cli,
+    cliModel: 'anthropic/claude-sonnet',
+    prompt: 'MODE:READ_ONLY inspect',
+    cwd: repo,
+    allowWrite: false,
+    timeoutMs: 15_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(ro.response, 'DONE:deny,allow,deny');
+
+  const rw = await adapter.executeTurn({
+    agent: 'opencode',
+    command: cli,
+    cliModel: 'anthropic/claude-sonnet',
+    prompt: 'MODE:WRITE update',
+    cwd: worktree,
+    allowWrite: true,
+    inWorktree: true,
+    timeoutMs: 15_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(rw.response, 'DONE:allow,allow,deny');
+});

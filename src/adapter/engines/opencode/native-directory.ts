@@ -1,63 +1,52 @@
-import { constants } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { OpenCodeFailure } from '../../../core/opencode.ts';
-import { fdPath, mountId } from './workspace.ts';
 
-const pin = 0x200000 /* Linux O_PATH */ | constants.O_NOFOLLOW;
-
-// Validate the raw XDG path before any normalization can erase a traversal.
-export function nativeDirectoryPath(home: string) {
-  const xdg = process.env.XDG_DATA_HOME;
-  const root = xdg ? xdg.replace(/\/+$/, '') : home.replace(/\/+$/, '') + '/.local/share';
-  const parts = root.slice(1).split('/');
-  if ((!xdg && !home.startsWith('/')) || !root.startsWith('/') || root.length >= 4096 || /[\0\r\n]/.test(root) ||
-      parts.length > 64 || parts.some(p => !p || p === '.' || p === '..'))
+/** Resolves the native OpenCode data directory (`$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`). */
+export function nativeDirectoryPath(home: string): string {
+  const xdg = process.env.XDG_DATA_HOME?.trim();
+  const root = xdg ? xdg.replace(/\/+$/, '') : join(home.replace(/\/+$/, ''), '.local', 'share');
+  if (!root || root.length >= 4096 || /[\0\r\n]/.test(root)) {
     throw new OpenCodeFailure('opencode_data_directory');
-  return root + '/opencode';
+  }
+  return resolve(root, 'opencode');
 }
 
-// Only native OpenCode may use a group-writable leaf. Walk from / through
-// pinned parents so a link or a concurrent rename cannot redirect a lookup.
-export async function openNativeDirectory(_kind: 'data', home: string, uid: number, signal: AbortSignal, workspace?: string) {
-  const path = nativeDirectoryPath(home);
-  if (workspace && (workspace === '/' || (workspace + '/').startsWith(path + '/') || (path + '/').startsWith(workspace + '/')))
-    throw new OpenCodeFailure('opencode_workspace');
-  let directory: FileHandle | undefined;
-  let privateMount: string | undefined;
+/**
+ * Ensures and verifies the native OpenCode data directory exists and does not overlap `workspace`.
+ * Replaces Linux-only `O_PATH` + `mnt_id` ancestor traversal with a portable directory check.
+ */
+export async function openNativeDirectory(
+  _kind: 'data',
+  home: string,
+  _uid: number,
+  signal: AbortSignal,
+  workspace?: string,
+) {
+  signal.throwIfAborted();
+  const target = nativeDirectoryPath(home);
   try {
-    const parts = path.split('/');
-    for (const [index, part] of parts.entries()) {
-      signal.throwIfAborted();
-      const parent = directory;
-      directory = await open(parent ? fdPath(parent) + '/' + part : '/', pin | constants.O_DIRECTORY);
-      await parent?.close();
-      const st = await directory.stat({ bigint: true });
-      const own = st.uid === BigInt(uid);
-      const mode = Number(st.mode & 0o7777n);
-      if (!st.isDirectory()) throw new OpenCodeFailure('opencode_data_directory');
-      if (index === parts.length - 1) {
-        if (!own) throw new OpenCodeFailure('opencode_data_directory');
-        if (!(mode & 0o022)) return { directory, path, st };
-        if ((mode & 0o700) !== 0o700 || (mode & 0o7002)) throw new OpenCodeFailure('opencode_data_directory');
-        // Only group-writable leaves rely on the private ancestor.
-        if (!privateMount || await mountId(directory).catch(() => undefined) !== privateMount)
-          throw new OpenCodeFailure('opencode_data_directory');
-        return { directory, path, st, privateMount };
-      }
-      const stickyTemp = index === 1 && part === 'tmp' && st.uid === 0n && (mode & 0o1000);
-      if ((!own && st.uid !== 0n) || (!stickyTemp && (mode & 0o022))) throw new OpenCodeFailure('opencode_data_directory');
-      // A bind mount may have the same device number. Missing mount evidence
-      // disables the exception without changing access to already safe leaves.
-      const privateParent = own && mode === 0o700;
-      if (privateParent || privateMount) {
-        const mount = await mountId(directory).catch(() => undefined);
-        if (privateParent) privateMount = mount;
-        else if (mount !== privateMount) privateMount = undefined;
-      }
+    await mkdir(target, { recursive: true, mode: 0o700 });
+    const canonical = await realpath(target);
+    if (
+      workspace &&
+      (workspace === '/' ||
+        `${workspace}/`.startsWith(`${canonical}/`) ||
+        `${canonical}/`.startsWith(`${workspace}/`))
+    ) {
+      throw new OpenCodeFailure('opencode_workspace');
     }
-    throw new Error();
+    const st = await stat(canonical, { bigint: true });
+    if (!st.isDirectory()) throw new OpenCodeFailure('opencode_data_directory');
+    return {
+      path: canonical,
+      st,
+      directory: {
+        async close() {},
+        async [Symbol.asyncDispose]() {},
+      },
+    };
   } catch (error) {
-    await directory?.close();
     signal.throwIfAborted();
     if (error instanceof OpenCodeFailure) throw error;
     throw new OpenCodeFailure('opencode_data_directory');

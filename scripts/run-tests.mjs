@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 // Only promote measured, self-contained tests. New suites automatically run in integration.
 const fast = new Set([
-  'account-management-ui', 'active-registry', 'agy-egress-guard', 'config', 'delegated-permission', 'delegation',
+  'account-management-ui', 'acp-delegated-policy', 'active-registry', 'agy-egress-guard', 'config', 'delegated-permission', 'delegation',
   'diff-load-scheduler', 'diff-reviewer-model', 'host-tool-policy', 'local-agent-phase3',
   'local-agent-run-routes', 'local-task-capabilities', 'model-evidence', 'octopus-ui-labels',
   'opencode-billing-ui', 'opencode-offline-witness', 'reviewed-routing', 'revision-guard',

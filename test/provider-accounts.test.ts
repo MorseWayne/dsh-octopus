@@ -20,11 +20,6 @@ import { createDefaultLocalAgentsConfig, recommendScenarioRoutes, selectLocalAge
 import { AcpClient } from '../src/adapter/engines/agy/acp/client.ts';
 import { buildDelegatedBwrapMaskArgs, maskCodexAccounts } from '../src/adapter/engines/agy/runtime/session-cleanup.ts';
 import { isProtectedExternalReadPath, validateExplicitReadPaths, sanitizeAdditionalReadRoots } from '../src/adapter/engines/agy/runtime/permission-manager.ts';
-import { bindOpenCodeCli, openCodeCliFingerprint, snapshotOpenCodeCli } from '../src/adapter/engines/opencode/pinned-cli.ts';
-import type { SandboxSession } from '../src/adapter/engines/opencode/sandbox.ts';
-import { parseModelCatalog } from '../src/adapter/engines/opencode/catalog.ts';
-import { legacyOrigin, seedLegacyBinding } from './fixtures/opencode-legacy.ts';
-import { catalogRow, freeCatalog, zero } from './fixtures/opencode-catalog.ts';
 
 const model = 'opencode/big-pickle';
 const apiKey = 'synthetic-key-123456789';
@@ -36,14 +31,18 @@ const providersPath = '/' + OPENCODE_PROVIDERS_PATH;
 const readProviders = { action: 'readProviders' };
 const onlyNative = 'opencode/native-only';
 let nativeReads = 0;
-const trusted = '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b';
 const synthetic = 'inert test executable';
 const digest = createHash('sha256').update(synthetic).digest('hex');
-const calls: { named: boolean; thread?: string }[] = [];
-let binds = 0;
 
-// Intercept the external service and process boundaries for this test module graph. The
-// runtime must pass its real pin before the fixture can use the inert binary.
+async function seedLegacyBinding(records: Map<string, unknown>, command: string, cliDigest: string, opts: { label: string; key: string }) {
+  const accountId = 'oc-' + 'a'.repeat(32);
+  records.set('octopus/opencode-zen', {
+    version: 1,
+    accounts: [{ accountId, label: opts.label, key: opts.key, command, digest: cliDigest, createdAt: Date.now() }],
+  });
+  return accountId;
+}
+
 const fixtures = {
   managed: undefined as import('../src/adapter/engines/opencode/managed-service.ts').ManagedService | undefined,
   providerReader(managed: import('../src/adapter/engines/opencode/managed-service.ts').ManagedService) {
@@ -61,30 +60,8 @@ const fixtures = {
       { integration:'groq', providers:['groq'], keys:1, env:0, oauth:0, models:[
         { ref:'groq/openai/gpt-oss-120b', enabled:true, text:true, image:false, reasoning:true, tools:true }] }] };
   },
-  async openCodeCliFingerprint(command: string, pin: string) {
-    assert.equal(pin, trusted);
-    return openCodeCliFingerprint(command, digest);
-  },
-  async bindOpenCodeCli(command: string, pin: string) {
-    binds++;
-    assert.equal(pin, trusted);
-    return bindOpenCodeCli(command, digest);
-  },
-  async sandboxSession(input: SandboxSession) {
-    const models = [{ id: model, label: model, efforts: [], imageInput: false }];
-    if (!input.prompt) return { models, version: '2.5.1', declared: { loadSession: true, httpMcp: false },
-      keylessCatalog: freeCatalog('big-pickle'),
-      zenCatalog: parseModelCatalog([catalogRow('big-pickle'), catalogRow('premium', [{ ...zero, input: 1 }])], 'zen') };
-    if (input.identity) {
-      assert.equal(input.identity.digest, trusted);
-      const file = await snapshotOpenCodeCli(input.command, digest, input.identity.binding, input.dataDir!, input.signal);
-      try { assert.equal(await input.identity.readKey(), apiKey); } finally { await file.close(); }
-    }
-    const thread = input.thread ?? 'thread-' + calls.length;
-    await input.onSession?.(thread);
-    input.checkWorkspace?.();
-    calls.push({ named: !!input.identity, thread });
-    return { models, thread, answer: input.identity ? 'named' : 'anonymous' };
+  async probeOpenCodeAcp() {
+    return { version: '2.5.1', declared: { loadSession: true, resume: true, httpMcp: false, image: false, fork: false } };
   },
 };
 const slot = Symbol.for('octopus.offline.providers');
@@ -97,12 +74,10 @@ const hooks = registerHooks({
     if (caller.endsWith('/opencode-account-route.ts') && specifier.endsWith('/native-service.ts'))
       return { shortCircuit: true, url: 'data:text/javascript,export {createNativeProviderActions} from "' +
         new URL(specifier, caller) + '"; export const {providerReader:readNativeProviders}=globalThis[Symbol.for("octopus.offline.providers")]' };
-    if (caller.endsWith('/opencode/identities.ts') && specifier === './pinned-cli.ts')
-      return { shortCircuit: true, url: 'data:text/javascript,export const {bindOpenCodeCli,openCodeCliFingerprint}=globalThis[Symbol.for("octopus.offline.providers")]' };
-    if ((caller.endsWith('/opencode/identities.ts') || caller.endsWith('/agents/opencode-adapter.ts')) && specifier.endsWith('/sandbox.ts')) {
+    if (caller.endsWith('/agents/opencode-adapter.ts') && specifier.endsWith('/dialect.ts')) {
       const actual = new URL(specifier, caller);
-      return { shortCircuit: true, url: 'data:text/javascript,export {assertTrustedDirectory} from "' + actual +
-        '"; export const {sandboxSession}=globalThis[Symbol.for("octopus.offline.providers")]' };
+      return { shortCircuit: true, url: 'data:text/javascript,export {createOpenCodeDialect,mapOpenCodeError} from "' + actual +
+        '"; export const {probeOpenCodeAcp}=globalThis[Symbol.for("octopus.offline.providers")]' };
     }
     return next(specifier, context);
   },
@@ -193,7 +168,6 @@ for (const credentials of [false, true]) test('only signed-in OpenCode models ar
   for (const request of [{model}, {model, accountId}, {model:'opencode/premium',accountId},
     {constraints:{requireFreeOpenCode:true}}]) await assert.rejects(f.delegate({agent:'opencode', ...request}));
   assert.equal(read.mock.callCount(), 0);
-  assert.equal(calls.length, 0);
 });
 
 test('disabled dispatch retains the saved executable for the owner-only provider view', async t => {

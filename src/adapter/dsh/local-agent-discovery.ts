@@ -168,7 +168,7 @@ export class LocalAgentDiscovery {
       // native models. Refresh just the login data on that route.
       if (entry && !options?.forceRefresh && entry.checkedAt + this.ttlMs > Date.now() &&
           (!retry || (includeLogin && id === 'opencode' && this.adapterRegistry.get(id).nativeLogin &&
-            canProjectLogin(entry.status) && entry.status.code === 'opencode_model'))) return entry.status;
+            canProjectLogin(entry.status) && (entry.status.code === 'opencode_model' || entry.status.models.length === 0)))) return entry.status;
       if (isDispatchRoute && !localAgentEnabled(config, id, this.adapterRegistry.get(id).manifest)) {
         return this.probe(id, config, generation, false);
       }

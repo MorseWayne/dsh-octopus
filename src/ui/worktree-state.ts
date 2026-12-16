@@ -30,8 +30,7 @@ export function manualMember(run: Run): ManualMember | undefined {
   const w = run.worktree, prior = w.agentMerge;
   if (!w.directoryIdentity || w.handedOffToRunId || w.directoryRemovedAt || w.mergedAt || w.mergedVia ||
       w.mergedSourceCommit || w.discardedAt || hasPublicationJournal(w) || prior?.verified || prior?.cleanup === 'removed' ||
-      (prior && (prior.turn !== run.turns || (prior.outcome && !['blocked','conflict','diverged','skipped'].includes(prior.outcome)))) ||
-      (run.agent === 'opencode' && !w.openCodeNative)) return;
+      (prior && (prior.turn !== run.turns || (prior.outcome && !['blocked','conflict','diverged','skipped'].includes(prior.outcome))))) return;
   return { runId: run.runId, sessionId: run.sessionId, turn: run.turns };
 }
 
