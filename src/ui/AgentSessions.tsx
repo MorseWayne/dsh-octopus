@@ -311,7 +311,7 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refr
 
 export function AgentSessions(props: Props) {
   const { t, runs, refresh, sessionsById, localAgentsConfig } = props;
-  const isolatedCodex = localAgentsConfig?.codexSessionStorage === 'isolated';
+  const isolatedCodex = (localAgentsConfig?.codexSessionStorage ?? 'isolated') === 'isolated';
   const { rows, storage, act, busy, dialog, setDialog, message, notify, reload } = useSessions(props);
   const [query, setQuery] = React.useState('');
   const [agent, setAgent] = React.useState('');
@@ -385,7 +385,7 @@ export function AgentSessions(props: Props) {
     <div className="oct-sm-modes" role="group" aria-label={t('sessionStorageModes')}>
       <span><strong>Codex</strong> {t(isolatedCodex ? 'sessionIsolated' : 'sessionShared')}
         {!isolatedCodex && localAgentsConfig?.codexAutoArchive !== false && ' · ' + t('sessionAutoArchiveShort')}</span>
-      <span><strong>OpenCode</strong> {t(localAgentsConfig?.opencodeSessionStorage === 'isolated' ? 'sessionIsolated' : 'sessionShared')}</span>
+      <span><strong>OpenCode</strong> {t((localAgentsConfig?.opencodeSessionStorage ?? 'isolated') === 'isolated' ? 'sessionIsolated' : 'sessionShared')}</span>
       <button type="button" disabled={busy} onClick={() => openWorkbench('agents')}>
         {t('sessionConfigure')}<WorkbenchIcon name="chevron"/>
       </button>

@@ -121,7 +121,7 @@ test('provider view loads on mount, handles stale responses, empty results and r
   assert.match(render().html,/Catalog not ready/);
   await click('Refresh providers');
   const result=render();
-  assert.deepEqual(result.controls.map(c=>c.tag),['button', 'input']);
+  assert.deepEqual(result.controls.map(c=>c.tag),['button', 'input', 'button']);
   assert.equal(result.controls[1]?.props.type, 'search');
   assert.equal(result.controls.some(c=>c.props.type==='checkbox'),false,'Mixed environment credentials cannot be authorized');
   assert.match(result.html,/Connected.*OAuth × 1.*API Key × 2.*Environment × 1/);
@@ -398,7 +398,7 @@ test('manual native text reviews exact input, requires both consents, clears on 
     await started;
     assert.doesNotMatch(render().html,/late answer|private upstream|原文|Confirm and send/);
     assert.deepEqual(render().controls.filter(c=>c.tag==='button').map(c=>c.text),
-      [reason === 'unmount' ? 'Loading…' : 'Close and clear']);
+      reason === 'unmount' ? ['Loading…', '+ Connect provider'] : ['Close and clear']);
     if (reason === 'refused') assert.match(render().html,/Preflight failed/);
     else if (reason !== 'unmount') assert.match(render().html,/Outcome unknown.*will not resend/);
   }

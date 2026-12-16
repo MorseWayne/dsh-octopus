@@ -52,7 +52,7 @@ import {
   routeSummary,
   formatLocalAgentLabel,
   effectiveHostCapabilitiesConfig, hostMcpBridgeKind,
-  effectiveLocalAgentsConfig, openCodeWriteAllowed, sessionStorageFor,
+  effectiveLocalAgentsConfig, openCodeWriteAllowed, sessionStorageFor, inheritHostConfigFor,
   findModelInAgent,
   isLocalAgentId,
   selectLocalAgentTarget, LocalCandidatesUnavailable,
@@ -557,10 +557,14 @@ export class LocalAgentTools {
       }
       const snapshot = this.tracker.get(runId, false);
       const nativeStorage = snapshot?.nativeStorage ?? 'shared';
-      const archive = this.access.config().localAgents?.codexAutoArchive;
+      const localAgentsCfg = this.access.config().localAgents;
+      const inheritHostConfig = request.agent === 'codex' || request.agent === 'agy' || request.agent === 'opencode'
+        ? inheritHostConfigFor(localAgentsCfg, request.agent) : undefined;
+      const archive = localAgentsCfg?.codexAutoArchive;
       const sessionTitle = request.agent === 'codex' && snapshot
-        ? nativeTitle(snapshot.sessionTitle || snapshot.description, this.access.config().localAgents?.codexTitlePrefix) : '';
+        ? nativeTitle(snapshot.sessionTitle || snapshot.description, localAgentsCfg?.codexTitlePrefix) : '';
       const execute = (cwd: string) => this.runner({ ...request, cwd, nativeStorage,
+        ...(inheritHostConfig !== undefined && { inheritHostConfig }),
         ...(this.stateDir && { stateDir: this.stateDir }),
         ...(request.agent === 'codex' && {
           autoArchive: archive ?? (nativeStorage === 'shared' && !request.accountId),

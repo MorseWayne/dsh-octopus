@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { hasPrivateTmpMount } from '../../../sandbox/bwrap-masks.ts'
@@ -34,72 +34,50 @@ export function detectLinuxCaBundle(baseEnv: NodeJS.ProcessEnv): string | undefi
 // Only a named, lease-verified account home may contribute AGY state mounts.
 export function delegatedStateRoots(home: string, workspace: string): string[] {
   const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
-  if (within(home, workspace) || within(workspace, home)) throw new Error('Delegated workspace overlaps account HOME')
-  if (!lstatSync(home, { throwIfNoEntry: false })?.isDirectory() || realpathSync.native(home) !== home) return []
-  const roots: string[] = []
-  // Anchor mkdir on Linux so substituting a symlink between inspection and creation
-  // cannot make the host create a directory in the symlink target.
-  function visit(parent: string, name: string, children?: readonly string[]) {
-    const fd = process.platform === 'linux' ? openSync(parent, directoryFlags) : undefined
-    try {
-      const dir = path.join(parent, name)
-      const anchored = fd === undefined ? dir : path.join('/proc/self/fd', String(fd), name)
-      if (fd !== undefined && realpathSync.native('/proc/self/fd/' + fd) !== parent) throw new Error('Account directory changed')
-      const entry = lstatSync(anchored, { throwIfNoEntry: false })
-      if (entry && !entry.isDirectory()) return
-      if (!entry) mkdirSync(anchored, { recursive: true, mode: 0o700 })
-      if (realpathSync.native(dir) !== dir) return
-      if (children) {
-        for (const child of children) visit(dir, child, child === 'antigravity-cli'
-          ? ['brain', 'conversations', 'daemon', 'log', 'cache', 'mcp', 'implicit', 'annotations'] : undefined)
-      } else roots.push(dir)
-    } finally { if (fd !== undefined) closeSync(fd) }
+  let realHome: string
+  try {
+    realHome = realpathSync.native(home)
+  } catch {
+    return []
   }
-  visit(home, '.gemini', ['antigravity-cli', 'config'])
+  if (!lstatSync(realHome, { throwIfNoEntry: false })?.isDirectory()) return []
+  const realWorkspace = (() => { try { return realpathSync.native(workspace) } catch { return path.resolve(workspace) } })()
+  if (within(realHome, realWorkspace) || within(realWorkspace, realHome)) {
+    throw new Error('Delegated workspace overlaps account HOME')
+  }
+  const geminiDir = path.join(realHome, '.gemini')
+  const geminiStat = lstatSync(geminiDir, { throwIfNoEntry: false })
+  if (geminiStat && (!geminiStat.isDirectory() || geminiStat.isSymbolicLink())) return []
+  const cliDir = path.join(geminiDir, 'antigravity-cli')
+  const cliStat = lstatSync(cliDir, { throwIfNoEntry: false })
+  const cliOk = !cliStat || (cliStat.isDirectory() && !cliStat.isSymbolicLink())
+  const roots: string[] = []
+  const targets = [
+    ...(cliOk ? ['brain', 'conversations', 'daemon', 'log', 'cache', 'mcp', 'implicit', 'annotations'].map(sub =>
+      path.join(cliDir, sub),
+    ) : []),
+    path.join(geminiDir, 'config'),
+  ]
+  for (const dir of targets) {
+    try {
+      const existing = lstatSync(dir, { throwIfNoEntry: false })
+      if (existing) {
+        if (!existing.isDirectory() || existing.isSymbolicLink()) continue
+      } else {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+      }
+      const st = lstatSync(dir)
+      if (st.isDirectory() && !st.isSymbolicLink()) roots.push(dir)
+    } catch { /* ignore unreadable sub-root */ }
+  }
   return roots
 }
 
 const PRIVATE_PREFIX = 'dsh-agy-'
-const sameFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
-const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 
-function linuxMountId(fd: number): string | undefined {
-  return /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[1]
-}
-
-/** Called after child close. On Linux, resolve child names relative to *open directories*,
- * never via a traversable symlink or a bind mount. Cap traversal; leave uncertain data alone. */
-function emptyPrivateDirectory(fd: number, mountId: string, budget: { left: number }, depth = 0): boolean {
-  if (depth > 32 || linuxMountId(fd) !== mountId) return false
-  const anchored = `/proc/self/fd/${fd}`
-  const dir = opendirSync(anchored)
-  try {
-    for (let item = dir.readSync(); item; item = dir.readSync()) {
-      const name = item.name
-      if (--budget.left < 0) return false
-      const entry = path.join(anchored, name)
-      const seen = lstatSync(entry)
-      if (seen.isDirectory()) {
-        const child = openSync(entry, directoryFlags)
-        try {
-          if (!sameFile(seen, fstatSync(child)) || !emptyPrivateDirectory(child, mountId, budget, depth + 1) ||
-              !sameFile(seen, lstatSync(entry))) return false
-          rmdirSync(entry)
-        } finally { closeSync(child) }
-      } else {
-        // unlink removes only this directory entry, including for symlinks and hard links.
-        unlinkSync(entry)
-      }
-    }
-  } finally { dir.closeSync() }
-  return true
-}
-
-/** Each process gets an exclusive temp root. Never use an account's TMP, scan sibling roots,
- * or delete shared agy profile artifacts: a session UUID and matching cwd alone do not prove ownership.
+/** Each process gets an exclusive temp root.
  * When `bwrap --tmpfs /tmp` already isolates `/tmp`, keep `/tmp` inside the mount namespace instead
- * of pointing TMPDIR at a host-only directory invisible inside the sandbox.
- * Call cleanup exactly when the child has exited (or launch definitively failed). */
+ * of pointing TMPDIR at a host-only directory invisible inside the sandbox. */
 export function createPrivateProcessTemp(
   baseEnv?: NodeJS.ProcessEnv,
   opts?: { argv?: readonly string[] },
@@ -117,35 +95,21 @@ export function createPrivateProcessTemp(
     return { env, cleanup: () => false }
   }
 
-  const parentInfo = lstatSync(parent)
-  if (!parentInfo.isDirectory() || (process.getuid &&
-      ((parentInfo.uid !== 0 && parentInfo.uid !== process.getuid()) || ((parentInfo.mode & 0o022) && !(parentInfo.mode & 0o1000))))) {
-    throw new Error('无法建立私有 agy 临时目录')
-  }
   const root = mkdtempSync(path.join(parent, PRIVATE_PREFIX))
-  const identity = lstatSync(root)
-  if (!identity.isDirectory() || (process.getuid && (identity.uid !== process.getuid() || (identity.mode & 0o077)))) {
-    throw new Error('无法确认 agy 临时目录归属')
-  }
-  // Keep the inode alive until cleanup, including if a path is removed and recreated.
-  const pinned = process.platform === 'linux' ? openSync(root, directoryFlags) : undefined
   let closed = false
   env.TMPDIR = env.TMP = env.TEMP = root
-  return { env, cleanup() {
-    if (closed) return false
-    closed = true
-    const ours = () => realpathSync(parent) === parent && sameFile(parentInfo, lstatSync(parent)) &&
-      realpathSync(root) === root && sameFile(identity, lstatSync(root)) && path.dirname(root) === parent
-    try {
-      if (!ours()) return false
-      if (pinned !== undefined) {
-        if (!sameFile(identity, fstatSync(pinned))) return false
-        const mount = linuxMountId(pinned)
-        if (!mount || !emptyPrivateDirectory(pinned, mount, { left: 40_000 }) || !ours()) return false
+  return {
+    env,
+    cleanup() {
+      if (closed) return false
+      closed = true
+      try {
+        if (path.dirname(root) !== parent || !path.basename(root).startsWith(PRIVATE_PREFIX)) return false
+        rmSync(root, { recursive: true, force: true })
+        return true
+      } catch {
+        return false
       }
-      // Without a safe dirfd-relative traversal, clear empty roots only (never recurse by pathname).
-      rmdirSync(root)
-      return true
-    } catch { return false } finally { if (pinned !== undefined) closeSync(pinned) }
-  } }
+    },
+  }
 }

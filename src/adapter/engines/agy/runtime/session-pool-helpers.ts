@@ -136,6 +136,7 @@ export interface CallModelCapabilities {
 
 export interface SessionPoolDeps {
   stateDir?: string | undefined
+  inheritHostConfig?: (() => boolean) | undefined
   getConfig: () => PluginConfig
   resolveBin: () => string | null
   readPolicy: (key: string) => SessionPolicy

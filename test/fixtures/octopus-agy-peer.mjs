@@ -25,7 +25,6 @@ const settings = strict ? JSON.parse(process.argv[process.argv.indexOf('--settin
 const confinedWrite = strict && !settings.agentMode;
 if (strict) {
   assert.equal(settings.toolPermission, 'strict');
-  assert.ok(process.argv.includes('--include-default-customizations=false'));
 }
 const homeStore = join(process.env.HOME, '.gemini', 'antigravity-cli');
 const sessionFile = () => join(homeStore, 'conversations', sid);

@@ -36,6 +36,7 @@ export type TurnSkill = <T>(model: string, signal: AbortSignal, submit: (body: s
 
 export interface LocalAgentExecutionRequest extends OpenCodeExecutionTarget, NativeLoginIntent {
   nativeStorage?: NativeStorage;
+  inheritHostConfig?: boolean;
   stateDir?: string;
   autoArchive?: boolean;
   hasQueuedPrompts?: boolean | (() => boolean);

@@ -36,7 +36,7 @@ import { installLocalAgentStatusRoute, type LocalAgentDiscovery } from './local-
 import { installLocalAgentRunRoutes } from './local-agent-run-routes.ts';
 import { LocalAgentTools, type LocalAgentRunner } from './local-agent-tools.ts';
 import { isLocalAgentRunLive } from '../../core/local-agent-runs.ts';
-import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, localAgentWritePolicySummary } from '../../core/local-agents.ts';
+import { effectiveLocalAgentsConfig, genericAcpConfigFingerprint, inheritHostConfigFor, localAgentWritePolicySummary, sessionStorageFor } from '../../core/local-agents.ts';
 import { Config, installConfigValidation, readRoutingConfig } from './config.ts';
 import { promptString, CATEGORY_METADATA_BOUNDARY } from '../../core/prompt-metadata.ts';
 import { scenarioRule } from '../../core/scenario-routing.ts';
@@ -76,7 +76,10 @@ export class OctopusRouter {
     if (usingDefaultStateDir) {
       migrateLegacyOctopusState(dshHome, stateDir, ctx.logger);
     }
+    const inheritHostConfig = (agent: 'codex' | 'agy' | 'opencode') =>
+      () => inheritHostConfigFor(readRoutingConfig(configuration).localAgents, agent);
     this.agyEngine = createAgyAcpEngine(ctx, configuration.agyAcp, stateDir, {
+      inheritHostConfig: inheritHostConfig('agy'),
       isCoordinator: owner => {
         const agent = owner as Agent;
         const mode = sessionMode(ctx, agent);
@@ -90,14 +93,12 @@ export class OctopusRouter {
         : {}),
     });
     const effectiveCoverage = dependencies?.coverage ?? hostToolCoverage(ctx);
-    const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'), true);
+    const checkIsolated = () => this.checkCodexLogin(join(stateDir, 'isolated-homes'));
     this.codexAccounts = new CodexAccounts(stateDir, () => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.codex;
       return resolveLocalAgentCommand('codex', entry.command).command;
     }, () => this.localAgents.discovery.invalidate(), undefined, {
       checkWorkspace: () => this.checkCodexLogin(join(stateDir, 'codex-accounts')),
-      canIsolate: async signal => !this.agyEngine.active || !this.agyEngine.getConfig().enabled ||
-        this.agyEngine.pool.canIsolateCodexAccounts(signal),
     });
     // Owner-only discovery also works before the user enables dispatch.
     const openCodeCommand = () => {
@@ -105,14 +106,14 @@ export class OctopusRouter {
       if (!this.stopped) return resolveLocalAgentCommand('opencode', entry?.command).command;
     };
     const service = (nativeStorage: 'shared' | 'isolated') => createManagedService(openCodeCommand, {
-      stateDir, nativeStorage, checkWorkspace: checkIsolated,
+      stateDir, nativeStorage, inheritHostConfig: inheritHostConfig('opencode'), checkWorkspace: checkIsolated,
       warn: event => ctx.logger.warn('OpenCode service %s', JSON.stringify(event)),
     });
     const login = createNativeLogin(() => {
       const entry = effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode;
       if (!this.stopped && entry?.enabled) return resolveLocalAgentCommand('opencode', entry.command).command;
     }, () => effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.autoParticipate === true, stateDir, service('shared'),
-      () => readRoutingConfig(configuration).localAgents?.opencodeSessionStorage ?? 'shared', service('isolated'));
+      () => sessionStorageFor(effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents), 'opencode'), service('isolated'));
     login.checkSettings();
     this.providerLifetime.signal.addEventListener('abort', login.dispose, { once: true });
     ctx.on('loader/volatile-update', login.checkSettings);
@@ -121,8 +122,8 @@ export class OctopusRouter {
       stateDir,
     });
     const adapterRegistry = dependencies?.adapterRegistry ?? dependencies?.localAgentDiscovery?.adapterRegistry ?? new AgentAdapterRegistry([
-      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated), createEmbeddedAgyAdapter(this.agyEngine),
-      signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated),
+      createAccountCodexAdapter(this.codexAccounts, stateDir, checkIsolated, inheritHostConfig('codex')), createEmbeddedAgyAdapter(this.agyEngine),
+      signedInOpenCodeAdapter(stateDir, login, confinement, checkIsolated, inheritHostConfig('opencode')),
     ]);
     this.syncCustomAcpAdapters = () => {
       if (this.stopped) return;
@@ -158,10 +159,13 @@ export class OctopusRouter {
       if (this.stopped || !effectiveLocalAgentsConfig(readRoutingConfig(configuration).localAgents).agents.opencode?.enabled)
         return undefined;
       return configuration.routing.get();
-    }, login);
+    }, login, () => {
+      login.invalidateCatalog();
+      this.localAgents.discovery.invalidate();
+    });
   }
 
-  private checkCodexLogin(store: string, isolated = false) {
+  private checkCodexLogin(store: string) {
     const wd = this.ctx.get('workingDirectory');
     const roots = new Set<string>();
     const add = (root?: string) => { if (root) roots.add(resolve(root)); };
@@ -173,18 +177,23 @@ export class OctopusRouter {
       add((agent.ctx ?? this.ctx).get('sandboxPolicy')?.resolve({ session: agent.session })?.workspaceRoot);
     }
     for (const run of this.localAgents.tracker.list()) {
+      if (!isLocalAgentRunLive(run.phase)) continue;
       add(run.cwd);
       add(run.worktree?.repoRoot);
       add(run.worktree?.path);
-      if (isLocalAgentRunLive(run.phase)) run.readPaths?.forEach(add);
+      run.readPaths?.forEach(add);
     }
     if (this.agyEngine.active) {
       add(this.agyEngine.getConfig().workspaceRoot);
-      if (isolated ? this.agyEngine.pool.hasUnmaskedIsolatedHomes : this.agyEngine.pool.hasUnmaskedClients)
-        throw new CodexLoginBlocked('account_isolation_busy');
     }
+    const userHome = resolve(homedir());
     for (const root of roots) {
-      if (isWithinRoots([store], root) || isWithinRoots([root], store)) throw new CodexLoginBlocked('unsafe_account_location');
+      // Refuse when a workspace is inside the credential store, or when the store is placed
+      // inside a project workspace (but allow the standard ~/.dsh/storages/octopus under $HOME).
+      if (isWithinRoots([root], store)) throw new CodexLoginBlocked('unsafe_account_location');
+      if (root !== userHome && root !== '/' && isWithinRoots([store], root)) {
+        throw new CodexLoginBlocked('unsafe_account_location');
+      }
     }
   }
 

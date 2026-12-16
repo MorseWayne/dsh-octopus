@@ -336,6 +336,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       const routing = createDefaultRoutingConfig();
       routing.localAgents = {
         ...createDefaultLocalAgentsConfig(),
+        codexSessionStorage: 'shared',
         writePolicy: 'read-only',
         agents: { codex: { enabled: true, command: fakeCodex, fastMode: true }, agy: { enabled: false } },
       };

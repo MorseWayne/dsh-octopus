@@ -27,8 +27,8 @@ test('routing preserves omissions, validates storage and cleanup strictly, and i
     for (const bad of [null, 1, {}, 'unsafe']) assert.throws(() => parseLocalAgentsConfig({ ...raw, [key]: bad }));
   }
   for (const key of ['codexSessionStorage', 'opencodeSessionStorage']) {
-    assert.equal(localDiscoveryKey({ ...raw, [key]: 'shared' }), localDiscoveryKey(raw));
-    assert.notEqual(localDiscoveryKey({ ...raw, [key]: 'isolated' }), localDiscoveryKey(raw));
+    assert.equal(localDiscoveryKey({ ...raw, [key]: 'isolated' }), localDiscoveryKey(raw));
+    assert.notEqual(localDiscoveryKey({ ...raw, [key]: 'shared' }), localDiscoveryKey(raw));
   }
   const config = parseLocalAgentsConfig({ ...raw, codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
     nativeCleanupOnForget: 'none', codexAutoArchive: false });
@@ -220,6 +220,7 @@ test('Codex native errors distinguish unsupported, absent and busy, and archived
 
 test('handoff captures new target storage while preserving the source binding', async t => {
   const { tools, tracker, calls, local, cwd } = fixture(t);
+  local.opencodeSessionStorage = 'shared';
   const source = await tools.startRunFromUi({ agent: 'opencode', cwd, category: 'scout', prompt: 'read' });
   assert.ok(source.ok);
   await t.waitFor(() => assert.ok(tracker.turnResult(source.runId, 1)));

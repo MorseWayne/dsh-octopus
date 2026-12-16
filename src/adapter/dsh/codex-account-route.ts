@@ -9,8 +9,11 @@ import { localAgentFetchRegistry } from './local-agent-fetch.ts';
 const path = '/' + CODEX_ACCOUNTS_PATH;
 const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list') }),
-  z.strictObject({ action: z.literal('start') }),
+  z.strictObject({ action: z.literal('start'), target: z.enum(['managed', 'isolated']).optional() }),
   z.strictObject({ action: z.enum(['status', 'cancel']), operationId: z.string().regex(/^[0-9a-f]{32}$/) }),
+  z.strictObject({ action: z.literal('isolatedStatus') }),
+  z.strictObject({ action: z.literal('isolatedApiKey'), apiKey: z.string().trim().min(1).max(512) }),
+  z.strictObject({ action: z.literal('isolatedLogout') }),
   z.strictObject({ action: z.literal('rename'), accountId: accountIdSchema, label: labelSchema }),
   z.strictObject({ action: z.literal('setEnabled'), accountId: accountIdSchema, enabled: z.boolean() }),
   z.strictObject({ action: z.literal('remove'), accountId: accountIdSchema }),
@@ -20,13 +23,21 @@ export function codexAccountRoute(manager: CodexAccounts) {
   return accountRoute<CodexAccountAction>(path, actionSchema, async (action, request) => {
     switch (action.action) {
       case 'start':
-        try { return await manager.start(request.signal); }
+        try { return await manager.start(request.signal, action.target ?? 'managed'); }
         catch (error) {
           if (error instanceof CodexLoginBlocked) return accountReply({ error: error.code, message: error.message }, 409);
           throw error;
         }
       case 'status':
       case 'cancel': return manager.status(action.operationId, action.action === 'cancel');
+      case 'isolatedStatus': return manager.isolatedStatus();
+      case 'isolatedApiKey':
+        try { return await manager.setIsolatedApiKey(action.apiKey, request.signal); }
+        catch (error) {
+          if (error instanceof CodexLoginBlocked) return accountReply({ error: error.code, message: error.message }, 409);
+          throw error;
+        }
+      case 'isolatedLogout': return manager.logoutIsolated(request.signal);
       default: return manager.manage(action);
     }
   });

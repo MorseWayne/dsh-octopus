@@ -1,0 +1,157 @@
+import * as React from 'react';
+import type { CodexIsolatedAuthStatus } from '../core/local-agent-accounts.ts';
+import {
+  AccountRequestError,
+  codexIsolatedApiKey,
+  codexIsolatedLogout,
+  codexIsolatedStatus,
+  codexLoginHint,
+} from './account-client.ts';
+import { CodexAccounts } from './CodexAccounts.tsx';
+
+export function CodexIsolatedAuth({
+  zh,
+  disabled,
+  savedEnabled,
+  hasCommand,
+  refresh,
+}: {
+  zh: boolean;
+  disabled: boolean;
+  savedEnabled: boolean;
+  hasCommand: boolean;
+  refresh(): void;
+}) {
+  const text = (cn: string, en: string) => (zh ? cn : en);
+  const [info, setInfo] = React.useState<CodexIsolatedAuthStatus>();
+  const [mode, setMode] = React.useState<'idle' | 'device' | 'apiKey'>('idle');
+  const [apiKey, setApiKey] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState('');
+  const [error, setError] = React.useState('');
+  const active = React.useRef<AbortController | null>(null);
+
+  const load = React.useCallback(async () => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    try {
+      const next = await codexIsolatedStatus(controller.signal);
+      if (!controller.signal.aborted) {
+        setInfo(next);
+        setError('');
+      }
+    } catch {
+      if (!controller.signal.aborted) setInfo(undefined);
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (savedEnabled) void load();
+    return () => { active.current?.abort(); active.current = null; };
+  }, [savedEnabled, load]);
+
+  async function saveKey(event: React.FormEvent) {
+    event.preventDefault();
+    const trimmed = apiKey.trim();
+    if (!trimmed || busy || disabled) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const next = await codexIsolatedApiKey(trimmed);
+      setInfo(next);
+      setApiKey('');
+      setMode('idle');
+      setNotice(text('已保存独立目录 API Key。', 'Saved API key to the isolated Codex home.'));
+      refresh();
+    } catch (err) {
+      const block = err instanceof AccountRequestError ? err.loginBlock : undefined;
+      setError(block ? codexLoginHint(block, zh) : text('保存 API Key 失败，请重试。', 'Could not save API key. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout() {
+    if (busy || disabled) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const next = await codexIsolatedLogout();
+      setInfo(next);
+      setNotice(text('已退出独立目录登录。', 'Signed out of the isolated Codex home.'));
+      refresh();
+    } catch {
+      setError(text('退出登录失败，请重试。', 'Could not sign out. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canSignIn = savedEnabled && hasCommand && !disabled;
+  const authLabel = !info
+    ? text('状态读取中…', 'Checking…')
+    : info.signedIn
+      ? info.authMode === 'apiKey'
+        ? text('已配置 API Key', 'Signed in · API Key')
+        : info.authMode === 'chatgpt'
+          ? text('已登录 · ChatGPT', 'Signed in · ChatGPT')
+          : text('已登录', 'Signed in')
+      : text('未登录', 'Not signed in');
+
+  return <div className="dtr-accounts" aria-label={text('Codex 独立目录认证', 'Isolated Codex authentication')}>
+    <div className="dtr-local-models-row">
+      <strong>{text('独立目录认证', 'Isolated Codex Home')}</strong>
+      <span className="dtr-muted">{authLabel}</span>
+    </div>
+    {info?.home && <code className="dtr-muted" style={{ fontSize: '12px', wordBreak: 'break-all' }}>{info.home}</code>}
+    {mode === 'device' ? <CodexAccounts
+      zh={zh}
+      disabled={!canSignIn || busy}
+      target="isolated"
+      onFinish={(result, reason) => {
+        setMode('idle');
+        if (result === 'succeeded') {
+          setError('');
+          setNotice(text('已完成独立目录登录。', 'Signed in to the isolated Codex home.'));
+          void load();
+          refresh();
+        } else if (result === 'cancelled') {
+          setNotice(text('已取消登录。', 'Sign-in cancelled.'));
+        } else {
+          setError(reason ? codexLoginHint(reason, zh)
+            : result === 'expired' ? text('设备码已过期，请重试。', 'Device code expired. Try again.')
+              : text('登录未完成，请重试。', 'Sign-in did not complete. Try again.'));
+        }
+      }}
+    /> : mode === 'apiKey' ? <form className="dtr-stack" onSubmit={saveKey}>
+      <label className="dtr-field">
+        {text('OpenAI / 兼容 API Key（仅保存在独立目录 auth.json）', 'OpenAI / compatible API key (stored only in isolated auth.json)')}
+        <input type="password" autoComplete="off" value={apiKey} disabled={busy || disabled}
+          placeholder="sk-..." onChange={e => setApiKey(e.currentTarget.value)} />
+      </label>
+      <div className="dtr-controls">
+        <button type="button" disabled={busy} onClick={() => { setMode('idle'); setApiKey(''); }}>{text('取消', 'Cancel')}</button>
+        <button type="submit" className="dtr-primary" disabled={busy || disabled || !apiKey.trim()}>
+          {busy ? text('保存中…', 'Saving…') : text('保存密钥', 'Save key')}
+        </button>
+      </div>
+    </form> : <div className="dtr-controls">
+      <button type="button" className="dtr-primary" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('device'); }}>
+        {text('OpenAI 网页登录（设备码）', 'Sign in with OpenAI (device code)')}
+      </button>
+      <button type="button" disabled={!canSignIn || busy} onClick={() => { setError(''); setNotice(''); setMode('apiKey'); }}>
+        {text('输入 API Key', 'Use API key')}
+      </button>
+      {info?.signedIn && <button type="button" disabled={disabled || busy} onClick={logout}>
+        {text('退出登录', 'Sign out')}
+      </button>}
+    </div>}
+    {notice && <span role="status" className="dtr-muted">{notice}</span>}
+    {error && <span role="alert" className="dtr-error">{error}</span>}
+  </div>;
+}

@@ -29,6 +29,8 @@ export interface DelegatedBwrapMaskOptions {
   additionalWritableRoots?: readonly string[] | undefined;
   additionalReadRoots?: readonly string[] | undefined;
   privateTmpRoot?: string | undefined;
+  /** Recursive workspace scan to mask `.env*` files inside confined bwrap runs (default: true; set false to opt out). */
+  maskWorkspaceEnv?: boolean | undefined;
 }
 
 export interface ConfinementSpec {

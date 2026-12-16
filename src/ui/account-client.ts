@@ -2,7 +2,7 @@ import { publicProvider } from '../core/opencode-local.ts';
 import { isOpenCodeModelId, liveZenGrant, openCodeReady, paidZenCandidates } from '../core/opencode.ts';
 import {
   CODEX_ACCOUNTS_PATH, OPENCODE_ACCOUNTS_PATH, OPENCODE_PAID_MODEL_LIMIT,
-  type AccountAction, type ZenPaidGrant,
+  type AccountAction, type CodexIsolatedAuthStatus, type ZenPaidGrant,
   type CodexAccountAction, type OpenCodeAccountAction, type OpenCodeAccountList,
 } from '../core/local-agent-accounts.ts';
 import type { LocalAgentStatus } from '../core/local-agents.ts';
@@ -74,7 +74,7 @@ async function post(agent: ManagedExecutor, action: CodexAccountAction | OpenCod
   });
   const json = response.headers.get('content-type')?.split(';')[0]?.trim() === 'application/json';
   if (!response.ok || !json) {
-    if (json && agent === 'codex' && action.action === 'start' && response.status === 409) {
+    if (json && agent === 'codex' && (action.action === 'start' || action.action === 'isolatedApiKey') && response.status === 409) {
       const body = await response.json().catch(() => undefined);
       throw new AccountRequestError(409, loginBlocks.find(code => code === body?.error));
     }
@@ -89,8 +89,41 @@ export async function hasOpenCodeBindings(signal: AbortSignal) {
   return result.hasBindings as boolean;
 }
 
-export function deviceRequest(action: Exclude<CodexAccountAction, AccountAction>, signal?: AbortSignal) {
+export function deviceRequest(action: Extract<CodexAccountAction, { action: 'start' | 'status' | 'cancel' }>, signal?: AbortSignal) {
   return post('codex', action, signal);
+}
+
+export async function codexIsolatedStatus(signal?: AbortSignal): Promise<CodexIsolatedAuthStatus> {
+  const result = await post('codex', { action: 'isolatedStatus' }, signal);
+  if (typeof result?.home !== 'string' || typeof result?.signedIn !== 'boolean') throw new AccountRequestError(502);
+  return {
+    home: result.home,
+    signedIn: result.signedIn,
+    ...(result.authMode === 'chatgpt' || result.authMode === 'apiKey' || result.authMode === 'unknown'
+      ? { authMode: result.authMode } : {}),
+  };
+}
+
+export async function codexIsolatedApiKey(apiKey: string, signal?: AbortSignal): Promise<CodexIsolatedAuthStatus> {
+  const result = await post('codex', { action: 'isolatedApiKey', apiKey }, signal);
+  if (typeof result?.home !== 'string' || typeof result?.signedIn !== 'boolean') throw new AccountRequestError(502);
+  return {
+    home: result.home,
+    signedIn: result.signedIn,
+    ...(result.authMode === 'chatgpt' || result.authMode === 'apiKey' || result.authMode === 'unknown'
+      ? { authMode: result.authMode } : {}),
+  };
+}
+
+export async function codexIsolatedLogout(signal?: AbortSignal): Promise<CodexIsolatedAuthStatus> {
+  const result = await post('codex', { action: 'isolatedLogout' }, signal);
+  if (typeof result?.home !== 'string' || typeof result?.signedIn !== 'boolean') throw new AccountRequestError(502);
+  return {
+    home: result.home,
+    signedIn: result.signedIn,
+    ...(result.authMode === 'chatgpt' || result.authMode === 'apiKey' || result.authMode === 'unknown'
+      ? { authMode: result.authMode } : {}),
+  };
 }
 
 // Older callers can pass untyped requests. Reject unknown actions and extra

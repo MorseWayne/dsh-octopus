@@ -97,3 +97,73 @@ export async function exchange(service: Service, resource: keyof typeof limits |
     return JSON.parse(text) as unknown;
   } finally { if (!complete) req.destroy(); }
 }
+
+export async function apiRequest(
+  service: Service,
+  options: { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; path: string; body?: unknown; limit?: number },
+  signal: AbortSignal,
+): Promise<unknown> {
+  signal.throwIfAborted();
+  const limit = options.limit ?? 1024 * 1024;
+  const payload = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+  const req = request({
+    host: '127.0.0.1',
+    family: 4,
+    port: service.port,
+    method: options.method,
+    path: options.path,
+    signal,
+    maxHeaderSize: 8192,
+    agent: options.method === 'GET' ? service.agent : false,
+  });
+  req.on('error', () => {});
+  let complete = false;
+  try {
+    req.setHeader('Authorization', service.authorization);
+    req.setHeader('Accept', 'application/json');
+    if (payload !== undefined) {
+      req.setHeader('Content-Type', 'application/json');
+      req.setHeader('Content-Length', Buffer.byteLength(payload));
+    }
+    const response = once(req, 'response', { signal });
+    req.end(payload);
+    const [res] = await response as [IncomingMessage];
+    if (res.statusCode === 204) {
+      res.resume();
+      complete = true;
+      return undefined;
+    }
+    if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+      const errChunks: Buffer[] = [];
+      let errBytes = 0;
+      for await (const chunk of res) {
+        if (errBytes < 4096) {
+          errChunks.push(chunk);
+          errBytes += chunk.length;
+        }
+      }
+      complete = true;
+      if (res.statusCode === 401) throw new OpenCodeFailure('opencode_auth');
+      throw new OpenCodeFailure('opencode_service', 'http');
+    }
+    if (res.headers['content-encoding'] || Number(res.headers['content-length']) > limit) {
+      throw new Error('Oversized OpenCode API response');
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of res) {
+      signal.throwIfAborted();
+      bytes += chunk.length;
+      if (bytes > limit) throw new Error('Oversized OpenCode API response');
+      chunks.push(chunk);
+    }
+    if (!res.complete) throw new Error('Truncated OpenCode API response');
+    complete = true;
+    if (!bytes) return undefined;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+    service.checkOutput(text);
+    return JSON.parse(text) as unknown;
+  } finally {
+    if (!complete) req.destroy();
+  }
+}

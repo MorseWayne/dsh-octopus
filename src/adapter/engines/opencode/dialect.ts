@@ -2,6 +2,7 @@ import type { NativeStorage } from '../../../core/local-agents.ts';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { prepareOpenCodeConfigHome } from './host-config.ts';
 import { loginModel } from '../../../core/opencode-login.ts';
 import {
   openCodeAbort,
@@ -118,7 +119,12 @@ export function buildOpenCodeConfig(options: {
   };
 }
 
-export function buildOpenCodeEnv(dataDir: string, config: Record<string, unknown>, mode?: NativeStorage): NodeJS.ProcessEnv {
+export function buildOpenCodeEnv(
+  dataDir: string,
+  config: Record<string, unknown>,
+  mode?: NativeStorage,
+  configHome?: string,
+): NodeJS.ProcessEnv {
   const env = { ...process.env };
   if (mode === 'isolated') delete env.OPENCODE_DB;
   return {
@@ -126,7 +132,7 @@ export function buildOpenCodeEnv(dataDir: string, config: Record<string, unknown
     XDG_DATA_HOME: dirname(dataDir),
     XDG_CACHE_HOME: '/tmp/opencode-cache',
     XDG_STATE_HOME: '/tmp/opencode-state',
-    XDG_CONFIG_HOME: '/tmp/opencode-config',
+    XDG_CONFIG_HOME: configHome ?? '/tmp/opencode-config',
     TMPDIR: '/tmp',
     OPENCODE_CLIENT: 'acp',
     OPENCODE_ENABLE_QUESTION_TOOL: 'false',
@@ -185,7 +191,7 @@ export async function probeOpenCodeAcp(
   command: string,
   confinement: AgentConfinement,
   signal: AbortSignal,
-  storage?: Pick<OpenCodeDialectOptions, 'stateDir' | 'nativeStorage'>,
+  storage?: Pick<OpenCodeDialectOptions, 'stateDir' | 'nativeStorage' | 'inheritHostConfig'>,
 ): Promise<OpenCodeProbeResult> {
   signal.throwIfAborted();
   const temp = await mkdtemp(join(tmpdir(), 'octo-oc-probe-'));
@@ -198,6 +204,11 @@ export async function probeOpenCodeAcp(
     await mkdir(probeWorkspace, { recursive: true });
     await mkdir(probeState, { recursive: true, mode: 0o700 });
     const data = await openNativeDirectory('data', homedir(), process.getuid?.() ?? 0, signal, probeWorkspace, storage);
+    const configHome = prepareOpenCodeConfigHome({
+      stateDir: storage?.stateDir,
+      nativeStorage: storage?.nativeStorage,
+      inheritHostConfig: storage?.inheritHostConfig,
+    });
     const confined = await confinement.prepare(
       [command, 'acp'],
       {
@@ -205,6 +216,7 @@ export async function probeOpenCodeAcp(
         mode: 'read-only',
         workspaceRoot: probeWorkspace,
         engineWritableRoots: [probeState, data.path],
+        ...(configHome ? { additionalReadRoots: [configHome] } : {}),
         activeAccountHome: data.path,
         stateDir: storage?.stateDir,
         executablePath: command,
@@ -218,9 +230,9 @@ export async function probeOpenCodeAcp(
       args,
       cwd: confined.cwd,
       env: {
-        ...buildOpenCodeEnv(data.path, {}, storage?.nativeStorage),
+        ...buildOpenCodeEnv(data.path, {}, storage?.nativeStorage, configHome ?? probeState),
         HOME: probeState,
-        XDG_CONFIG_HOME: probeState,
+        XDG_CONFIG_HOME: configHome ?? probeState,
         XDG_CACHE_HOME: probeState,
         XDG_STATE_HOME: probeState,
       },
@@ -255,6 +267,7 @@ export async function probeOpenCodeAcp(
 
 export interface OpenCodeDialectOptions {
   readonly nativeStorage?: NativeStorage | undefined;
+  readonly inheritHostConfig?: boolean | undefined;
   readonly command: string;
   readonly runId: string;
   readonly stateDir?: string | undefined;
@@ -271,6 +284,11 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
       const uid = process.getuid?.() ?? 0;
       const storage = await openNativeDirectory('data', homedir(), uid, input.signal, input.cwd, options);
       const dataDir = storage.path;
+      const configHome = prepareOpenCodeConfigHome({
+        stateDir: options.stateDir,
+        nativeStorage: options.nativeStorage,
+        inheritHostConfig: options.inheritHostConfig,
+      });
       const config = buildOpenCodeConfig({
         mode: input.mode,
         model: input.model,
@@ -278,9 +296,13 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
         mcpServerName: input.bridgeServerName,
         mcpToolNames: input.bridgeTools,
       });
+      const readRoots = [
+        ...(input.additionalReadRoots ?? []),
+        ...(configHome ? [configHome] : []),
+      ];
       return {
         command: [options.command, 'acp'],
-        env: buildOpenCodeEnv(dataDir, config, options.nativeStorage),
+        env: buildOpenCodeEnv(dataDir, config, options.nativeStorage, configHome),
         confinement: {
           sessionId: options.runId,
           mode: input.mode,
@@ -288,7 +310,7 @@ export function createOpenCodeDialect(options: OpenCodeDialectOptions): AcpDiale
           engineWritableRoots: [dataDir],
           activeAccountHome: dataDir,
           executablePath: options.command,
-          additionalReadRoots: input.additionalReadRoots,
+          ...(readRoots.length ? { additionalReadRoots: readRoots } : {}),
           stateDir: options.stateDir,
           gitWritePolicy: 'safe-commit',
         },

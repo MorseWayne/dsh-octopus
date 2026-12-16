@@ -6,7 +6,7 @@ import { benchmarkRoute, type BenchmarkStore } from './benchmark-store.ts';
 import { PreparationRefused } from '../../core/dispatch-receipt.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { LOCAL_AGENT_HOST_TOOLS_PATH, LOCAL_AGENT_STATUS_PATH, LOCAL_AGENT_STATUS_TTL_MS, isBuiltinLocalAgentId,
-  findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, sessionStorageFor, participatesInRoute, hasAutomaticOpenCodeModel,
+  findModelInAgent, projectProbeStatus, automaticParticipation, localAgentEnabled, localDiscoveryKey, sessionStorageFor, inheritHostConfigFor, participatesInRoute, hasAutomaticOpenCodeModel,
   type LocalAgentParticipationRequest, type HostToolCatalogItem, type LocalAgentId, type LocalAgentStatus, type LocalAgentsConfig } from '../../core/local-agents.ts';
 import { localAgentFetchRegistry, type LocalAgentFetchRoute } from './local-agent-fetch.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
@@ -22,8 +22,11 @@ const noStore = { 'cache-control': 'no-store' };
 
 export async function probeSingleLocalAgent(id: LocalAgentId, config: LocalAgentsConfig, signal?: AbortSignal, stateDir?: string): Promise<LocalAgentStatus> {
   const adapter = new AgentAdapterRegistry().get(id);
+  const inheritHostConfig = id === 'codex' || id === 'agy' || id === 'opencode' ? inheritHostConfigFor(config, id) : undefined;
   return adapter.probe(config.agents[id] ?? { enabled: localAgentEnabled(config, id, adapter.manifest) }, {
-    nativeStorage: sessionStorageFor(config, id), ...(signal && { signal }), ...(stateDir && { stateDir }),
+    nativeStorage: sessionStorageFor(config, id),
+    ...(inheritHostConfig !== undefined && { inheritHostConfig }),
+    ...(signal && { signal }), ...(stateDir && { stateDir }),
   });
 }
 
@@ -42,7 +45,9 @@ export class LocalAgentDiscovery {
     this.adapterRegistry = resolveAdapterRegistry(options);
     this.probeFn = options?.probeFn ?? ((id, config, signal) => this.adapterRegistry.get(id)
       .probe(config.agents[id] ?? { enabled: true }, {
-        nativeStorage: sessionStorageFor(config, id), ...(signal && { signal }), ...(options?.stateDir && { stateDir: options.stateDir }),
+        nativeStorage: sessionStorageFor(config, id),
+        ...(id === 'codex' || id === 'agy' || id === 'opencode' ? { inheritHostConfig: inheritHostConfigFor(config, id) } : {}),
+        ...(signal && { signal }), ...(options?.stateDir && { stateDir: options.stateDir }),
       }));
     this.ttlMs = options?.ttlMs ?? LOCAL_AGENT_STATUS_TTL_MS;
   }

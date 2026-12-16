@@ -1,5 +1,6 @@
 import { maskCodexTurn } from '../sandbox/bwrap-masks.ts';
 import { isolatedHome } from '../sandbox/isolated-home.ts';
+import { syncCodexHostConfig } from './codex-host-config.ts';
 import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 import { dataUrlForImage, safeSlice, type LocalAgentImageAttachment, type LocalAgentTranscriptItem } from '../../core/local-agent-runs.ts';
@@ -81,8 +82,9 @@ export class RpcError extends Error {
   }
 }
 
-export function codexCliLaunch(stateDir?: string, workspace?: string) {
+export function codexCliLaunch(stateDir?: string, workspace?: string, inheritHostConfig = true) {
   const home = isolatedHome(stateDir, 'codex', workspace);
+  syncCodexHostConfig(home, inheritHostConfig);
   return {
     env: { ...process.env, CODEX_HOME: home },
     args: ['app-server', '-c', 'cli_auth_credentials_store="file"'],
@@ -90,22 +92,24 @@ export function codexCliLaunch(stateDir?: string, workspace?: string) {
 }
 
 function checkManagedConfig(config: Fields) {
-  // A managed login must never reuse a profile, custom provider or inherited servers.
+  // Keep managed accounts bound to file credential storage and official OpenAI endpoints
+  // while allowing non-credential host settings (models, rules, skills, MCP preferences).
   const provider = fields(fields(config.model_providers).openai);
-  if (config.profile || (config.model_provider != null && config.model_provider !== 'openai') ||
+  if ((config.model_provider != null && config.model_provider !== 'openai') ||
       (config.cli_auth_credentials_store != null && config.cli_auth_credentials_store !== 'file') ||
       (config.chatgpt_base_url != null && config.chatgpt_base_url !== 'https://chatgpt.com/backend-api/' &&
         config.chatgpt_base_url !== 'https://chatgpt.com/backend-api') ||
-      config.openai_base_url || provider.base_url || provider.env_key ||
-      Object.keys(fields(config.mcp_servers)).length)
+      config.openai_base_url || provider.base_url || provider.env_key)
     throw new Error('Unexpected managed Codex configuration');
 }
 
 // A session owns one subprocess. Transport failures wake both the handshake and an idle active turn.
-export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir'> & { signal?: AbortSignal; maintenance?: boolean },
+export function connectCodex(req: Pick<CodexRpcExecutionRequest, 'command' | 'cwd' | 'timeoutMs' | 'killGraceMs' | 'nativeStorage' | 'stateDir' | 'inheritHostConfig'> & { signal?: AbortSignal; maintenance?: boolean },
   notify: (method: string, params: Fields) => void, home?: string) {
   // Start outside the project and user home. thread/start supplies the actual workspace.
-  const isolated = !home && req.nativeStorage === 'isolated' ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd) : undefined;
+  const inheritHost = req.inheritHostConfig !== false;
+  if (home) syncCodexHostConfig(home, inheritHost);
+  const isolated = !home && req.nativeStorage === 'isolated' ? codexCliLaunch(req.stateDir, req.maintenance ? undefined : req.cwd, inheritHost) : undefined;
   const env = home ? {
     HOME: home, CODEX_HOME: home, USERPROFILE: home,
     PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter),

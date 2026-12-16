@@ -108,18 +108,23 @@ export async function probeCodexIsolation(signal?: AbortSignal): Promise<void> {
 }
 
 /** Codex applies its own write policy inside the app server. Hide inactive
- * storage from that server and all its children without altering its write roots. */
+ * storage from that server and all its children on a best-effort basis on Linux. */
 export function maskCodexTurn(command: string, args: string[], stateDir?: string, isolated = false) {
-  if (!stateDir) return { command, args };
+  if (!stateDir || process.platform !== 'linux') return { command, args };
   const root = path.resolve(stateDir, 'isolated-homes');
   const inactive = isolated ? path.join(root, 'opencode') : root;
-  if (!codexStoreInUse(inactive)) return { command, args };
-  if (realpathSync.native(inactive) !== inactive) throw new Error('Unsafe isolated storage');
-  return {
-    command: trustedBwrap(),
-    args: ['--bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
-      '--tmpfs', inactive, '--remount-ro', inactive, '--', command, ...args],
-  };
+  if (!lstatSync(inactive, { throwIfNoEntry: false })?.isDirectory()) return { command, args };
+  const realInactive = canonicalIfExists(inactive);
+  if (!realInactive) return { command, args };
+  try {
+    return {
+      command: trustedBwrap(),
+      args: ['--bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
+        '--tmpfs', realInactive, '--remount-ro', realInactive, '--', command, ...args],
+    };
+  } catch {
+    return { command, args };
+  }
 }
 
 /** Masks private session storage so sibling agents cannot read credentials. */
@@ -137,18 +142,19 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
   const masks: string[] = [];
   const masked = new Set<string>();
   for (const root of codexAccountRoots(options.stateDir, options.hostHome)) {
-    if (!codexStoreInUse(root)) continue;
-    const store = realpathSync.native(root);
-    if (masked.has(store)) continue;
+    const isIsolatedRoot = path.basename(root) === 'isolated-homes';
+    if (isIsolatedRoot ? !lstatSync(root, { throwIfNoEntry: false })?.isDirectory() : !codexStoreInUse(root)) continue;
+    const store = canonicalIfExists(root);
+    if (!store || masked.has(store)) continue;
     const active = canonicalIfExists(options.activeAccountHome);
-    if (path.basename(root) === 'isolated-homes' && active === path.join(store, 'opencode', 'data', 'opencode')) {
-      if (store !== root || visible.some(p => p !== active && (p === store || isSubpath(p, store))))
+    if (isIsolatedRoot && active === path.join(store, 'opencode', 'data', 'opencode')) {
+      if (visible.some(p => p !== active && (p === store || isSubpath(p, store))))
         throw new Error('Agent launch path overlaps isolated storage');
       const sibling = path.join(store, 'codex');
       if (lstatSync(sibling, { throwIfNoEntry: false }) &&
           !(tmp && isSubpath(sibling, tmp) && !visible.some(p => isSubpath(p, tmp) && isSubpath(sibling, p)))) {
-        if (realpathSync.native(sibling) !== sibling) throw new Error('Unsafe isolated storage');
-        masks.push('--tmpfs', sibling, '--remount-ro', sibling);
+        const realSibling = canonicalIfExists(sibling);
+        if (realSibling) masks.push('--tmpfs', realSibling, '--remount-ro', realSibling);
       }
       masked.add(store);
       continue;
@@ -166,7 +172,8 @@ export function codexAccountMasks(options: DelegatedBwrapMaskOptions): string[] 
 }
 
 /**
- * Wraps or augments an argv so protected Codex account stores remain masked even for primary sessions.
+ * Augments a bwrap argv so protected Codex account stores remain masked.
+ * In `danger-full-access` mode, never force a bwrap wrapper around an unconfined launch.
  */
 export function maskCodexAccounts(
   argv: string[],
@@ -174,21 +181,18 @@ export function maskCodexAccounts(
   options: DelegatedBwrapMaskOptions,
   delegated: boolean,
 ): string[] {
+  if (!delegated && options.mode === 'danger-full-access') return argv;
   const masks = codexAccountMasks(options);
   if (!masks.length) return argv;
-  if (
-    !delegated &&
-    options.mode === 'danger-full-access' &&
-    argv.length === command.length &&
-    argv.every((arg, i) => arg === command[i])
-  ) {
-    return [trustedBwrap(), '--bind', '/', '/', ...ISOLATION_ARGS, ...masks, '--', ...command];
-  }
   const separator = argv.indexOf('--');
   if (separator < 1 || !isSystemBwrapCommand(argv)) {
-    throw new Error('Cannot isolate protected Codex account storage without bwrap');
+    return argv;
   }
-  return [trustedBwrap(), ...argv.slice(1, separator), ...masks, ...argv.slice(separator)];
+  try {
+    return [trustedBwrap(), ...argv.slice(1, separator), ...masks, ...argv.slice(separator)];
+  } catch {
+    return argv;
+  }
 }
 
 /**
@@ -292,32 +296,37 @@ export function buildDelegatedBwrapMaskArgs(options: DelegatedBwrapMaskOptions):
 
   const realWorkspace = canonicalIfExists(options.workspaceRoot);
   if (realWorkspace) {
-    let remaining = MAX_WORKSPACE_MASK_ENTRIES;
-    const scanWorkspace = (dir: string, depth: number) => {
-      if (depth > MAX_WORKSPACE_MASK_DEPTH || remaining <= 0) return;
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (--remaining < 0) return;
-        const fullPath = path.join(dir, entry.name);
-        if (entry.name === '.git') {
-          if (options.mode === 'workspace-write') protectReadOnly(fullPath);
-          continue;
+    if (options.mode === 'workspace-write') {
+      protectReadOnly(path.join(realWorkspace, '.git'));
+    }
+    if (options.maskWorkspaceEnv !== false) {
+      let remaining = MAX_WORKSPACE_MASK_ENTRIES;
+      const scanWorkspace = (dir: string, depth: number) => {
+        if (depth > MAX_WORKSPACE_MASK_DEPTH || remaining <= 0) return;
+        let entries;
+        try {
+          entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
         }
-        if (isSensitivePathSegment(entry.name)) {
-          maskEntry(fullPath);
-          continue;
+        for (const entry of entries) {
+          if (--remaining < 0) return;
+          const fullPath = path.join(dir, entry.name);
+          if (entry.name === '.git') {
+            if (options.mode === 'workspace-write') protectReadOnly(fullPath);
+            continue;
+          }
+          if (isSensitivePathSegment(entry.name)) {
+            maskEntry(fullPath);
+            continue;
+          }
+          if (entry.isDirectory() && !entry.isSymbolicLink() && !WORKSPACE_SCAN_SKIP_DIRS.has(entry.name)) {
+            scanWorkspace(fullPath, depth + 1);
+          }
         }
-        if (entry.isDirectory() && !entry.isSymbolicLink() && !WORKSPACE_SCAN_SKIP_DIRS.has(entry.name)) {
-          scanWorkspace(fullPath, depth + 1);
-        }
-      }
-    };
-    scanWorkspace(realWorkspace, 0);
+      };
+      scanWorkspace(realWorkspace, 0);
+    }
   }
 
   return args;

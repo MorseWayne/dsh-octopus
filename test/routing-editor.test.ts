@@ -773,10 +773,16 @@ describe('local-only profile migration', () => {
 });
 
 describe('session storage and native cleanup routing settings', () => {
-  const defaults = { codexSessionStorage: 'shared', opencodeSessionStorage: 'shared',
-    codexAutoArchive: true, nativeCleanupOnForget: 'archive' } as const;
-  const changed = { codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
-    codexAutoArchive: false, nativeCleanupOnForget: 'delete' } as const;
+  const defaults = {
+    codexSessionStorage: 'isolated', opencodeSessionStorage: 'isolated',
+    codexInheritHostConfig: true, agyInheritHostConfig: true, opencodeInheritHostConfig: true,
+    codexAutoArchive: true, nativeCleanupOnForget: 'archive',
+  } as const;
+  const changed = {
+    codexSessionStorage: 'shared', opencodeSessionStorage: 'shared',
+    codexInheritHostConfig: false, agyInheritHostConfig: false, opencodeInheritHostConfig: false,
+    codexAutoArchive: false, nativeCleanupOnForget: 'delete',
+  } as const;
   for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
     it(key + ' belongs to agents, reverts to omitted, persists on save and rejects invalid input', async () => {
       const form = new FakeForm();
@@ -790,7 +796,8 @@ describe('session storage and native cleanup routing settings', () => {
       edit(defaults[key]);
       assert.equal(editor.getSnapshot().dirty, false);
       assert.equal(draft().localAgents, undefined);
-      for (const invalid of [null, 'invalid', 1, key === 'codexAutoArchive' ? 'false' : true]) {
+      const isBool = typeof defaults[key] === 'boolean';
+      for (const invalid of [null, 'invalid', 1, isBool ? 'false' : true]) {
         edit(invalid);
         assert.equal(routingDraftIssue(draft())?.field, 'localAgents');
         assert.equal(await editor.save(), false);

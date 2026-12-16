@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCodeFailure, supportedOpenCodeVersion, type ServiceDiagnosticReason } from '../../../core/opencode.ts';
 import { providerLimit } from '../../../core/opencode-providers.ts';
 import { openNativeDirectory } from './native-directory.ts';
+import { prepareOpenCodeConfigHome } from './host-config.ts';
 import { serviceRows } from './service-catalog.ts';
 import { exchange, type Service, type ServiceWarning } from './service-http.ts';
 
@@ -50,7 +51,17 @@ async function dataDirectory(uid: number, signal: AbortSignal, options: Options)
   if (options.nativeStorage === 'isolated') options.checkWorkspace?.();
   const { directory, path, st } = await openNativeDirectory('data', homedir(), uid, signal, undefined, options);
   await directory.close();
-  return { home: dirname(path), key: JSON.stringify([path, String(st.dev), String(st.ino)]) };
+  const inheritHostConfig = options.inheritHostConfig?.() ?? true;
+  const configHome = prepareOpenCodeConfigHome({
+    stateDir: options.stateDir,
+    nativeStorage: options.nativeStorage,
+    inheritHostConfig,
+  });
+  return {
+    home: dirname(path),
+    configHome,
+    key: JSON.stringify([path, String(st.dev), String(st.ino), inheritHostConfig, configHome ?? '']),
+  };
 }
 
 async function verifyInfo(service: Service, signal: AbortSignal): Promise<string> {
@@ -90,6 +101,7 @@ function waitForStart(start: Promise<Service>, signal: AbortSignal) {
 type Options = {
   stateDir?: string | undefined;
   nativeStorage?: NativeStorage;
+  inheritHostConfig?: () => boolean;
   checkWorkspace?: () => void;
   warn?: (event: ServiceWarning) => void;
   idleMs?: number;
@@ -172,7 +184,7 @@ export function createManagedService(command: () => string | undefined, options:
       if (options.nativeStorage === 'isolated') delete env.OPENCODE_DB;
       const child = slot.child = spawn(slot.command, ['serve', '--stdio', '--hostname', host, '--port', '0'], {
         cwd, stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
+        env: { ...env, HOME: cwd, PWD: cwd, TMPDIR: cwd, XDG_CONFIG_HOME: data.configHome ?? cwd, XDG_CACHE_HOME: cwd, XDG_STATE_HOME: cwd,
           XDG_DATA_HOME: data.home, OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1',
           OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
           OPENCODE_SERVER_PASSWORD: password },

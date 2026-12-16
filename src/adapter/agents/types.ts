@@ -76,6 +76,6 @@ export interface AgentAdapter {
   hasConfiguration?(): boolean;
   /** An explicit-only adapter can detect a conflicting pin without starting its CLI. */
   hasRoutingAccount?(accountId: string, model?: string): Promise<boolean>;
-  probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal; nativeStorage?: NativeStorage; stateDir?: string }): Promise<LocalAgentStatus>;
+  probe(entry: LocalAgentEntryConfig, options?: { signal?: AbortSignal; nativeStorage?: NativeStorage; stateDir?: string; inheritHostConfig?: boolean }): Promise<LocalAgentStatus>;
   executeTurn(request: LocalAgentExecutionRequest): Promise<LocalAgentExecutionResult>;
 }

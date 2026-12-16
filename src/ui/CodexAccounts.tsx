@@ -5,8 +5,8 @@ import { AccountRequestError, deviceRequest, type CodexLoginBlock } from './acco
 type Result = Exclude<CodexLoginStatus, 'pending'>;
 
 // Only the explicit device flow owns the short-lived code and polling request.
-export function CodexAccounts({ zh, disabled, onFinish }: {
-  zh: boolean; disabled: boolean; onFinish(result: Result, reason?: CodexLoginBlock): void;
+export function CodexAccounts({ zh, disabled, target = 'managed', onFinish }: {
+  zh: boolean; disabled: boolean; target?: 'managed' | 'isolated'; onFinish(result: Result, reason?: CodexLoginBlock): void;
 }) {
   const [device, setDevice] = React.useState<CodexDeviceLogin>();
   const [waiting, setWaiting] = React.useState(false);
@@ -35,7 +35,7 @@ export function CodexAccounts({ zh, disabled, onFinish }: {
     active.current = controller;
     setWaiting(true);
     try {
-      const data: CodexDeviceLogin = await deviceRequest({ action: 'start' }, controller.signal);
+      const data: CodexDeviceLogin = await deviceRequest({ action: 'start', ...(target !== 'managed' && { target }) }, controller.signal);
       if (typeof data?.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(data.operationId)) throw new Error();
       const { operationId, userCode, verificationUrl, expiresAt } = data;
       if (controller.signal.aborted) {

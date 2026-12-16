@@ -240,6 +240,7 @@ export async function executeCodexTurn(request: LocalAgentExecutionRequest, mana
     const outcome = await runCodexRpcTask({
       ...(managed && { managed, accountId: managed.accountId }),
       ...(request.nativeStorage && { nativeStorage: request.nativeStorage }),
+      ...(request.inheritHostConfig !== undefined && { inheritHostConfig: request.inheritHostConfig }),
       ...(request.stateDir && { stateDir: request.stateDir }),
       ...(request.autoArchive && { autoArchive: true }),
       ...(request.hasQueuedPrompts && { hasQueuedPrompts: request.hasQueuedPrompts }),
@@ -340,7 +341,7 @@ async function manageSession(request: NativeSessionRequest) {
   finally { await rpc.close(); }
 }
 
-export function createCodexAdapter(stateDir?: string, checkIsolated?: () => void): AgentAdapter {
+export function createCodexAdapter(stateDir?: string, checkIsolated?: () => void, inheritHostConfig?: () => boolean): AgentAdapter {
   const manifest = BUILTIN_AGENT_MANIFESTS.codex;
   return {
     manifest, requiresExecutable: true,
@@ -350,20 +351,23 @@ export function createCodexAdapter(stateDir?: string, checkIsolated?: () => void
     },
     async executeTurn(request) {
       if (request.nativeStorage === 'isolated') checkIsolated?.();
-      return executeCodexTurn({ ...request, ...(stateDir && { stateDir }) });
+      const inherit = request.inheritHostConfig ?? inheritHostConfig?.() ?? true;
+      return executeCodexTurn({ ...request, inheritHostConfig: inherit, ...(stateDir && { stateDir }) });
     },
     async probe(entry, options) {
       options?.signal?.throwIfAborted();
       let launch: ReturnType<typeof codexCliLaunch> | undefined;
-      if (options?.nativeStorage === 'isolated') {
+      if (entry.enabled && options?.nativeStorage === 'isolated') {
         try {
           checkIsolated?.();
-          launch = codexCliLaunch(stateDir ?? options.stateDir);
-        } catch {
+          const inherit = options.inheritHostConfig ?? inheritHostConfig?.() ?? true;
+          launch = codexCliLaunch(stateDir ?? options.stateDir, undefined, inherit);
+        } catch (err) {
           // An unsafe CLI directory must not suppress independently managed accounts.
           const { command } = resolveLocalAgentCommand(manifest.id, entry.command);
+          const detail = err instanceof Error && err.message.trim() ? err.message.trim().slice(0, 200) : 'Isolated Codex home unavailable';
           return { id: manifest.id, label: manifest.label, enabled: entry.enabled, available: false,
-            ...(command && { command }), models: [], probedAt: Date.now(), error: 'Isolated Codex home unavailable' };
+            ...(command && { command }), models: [], probedAt: Date.now(), error: detail };
         }
       }
       return cliProbe(manifest.id, manifest.label, (command, signal) => probeCodexAppServer(command, signal, launch), launch?.env)(entry, options);

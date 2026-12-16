@@ -68,8 +68,8 @@ function combine(cli: LocalAgentStatus, additional: Array<{ accountId: string; l
   };
 }
 
-export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: string, checkIsolated?: () => void): AgentAdapter {
-  const cli = createCodexAdapter(stateDir, checkIsolated);
+export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: string, checkIsolated?: () => void, inheritHostConfig?: () => boolean): AgentAdapter {
+  const cli = createCodexAdapter(stateDir, checkIsolated, inheritHostConfig);
   const lifetime = manager.lifetime.signal;
   const manifest = { ...cli.manifest, multiAccount: true, implicitAccountId: cliSelector };
   return {
@@ -86,7 +86,7 @@ export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: str
       const rows = await Promise.all(enabled.map(async ({ accountId, label }) => {
         try {
           const data = await manager.store.use(accountId, command, (home, identity) =>
-            inspectCodex(command, home, signal, rpc => inventory(rpc, identity)));
+            inspectCodex(command, home, signal, rpc => inventory(rpc, identity), options?.inheritHostConfig ?? inheritHostConfig?.() ?? true));
           return { accountId, label, data };
         } catch { return { accountId, label }; }
       }));
@@ -110,7 +110,7 @@ export function createAccountCodexAdapter(manager: CodexAccounts, stateDir?: str
       try {
         signal.throwIfAborted();
         return await manager.store.use(accountId, command, (home, identity) =>
-          executeCodexTurn({ ...(stateDir && { stateDir }), ...request, signal }, {
+          executeCodexTurn({ ...(stateDir && { stateDir }), ...request, inheritHostConfig: request.inheritHostConfig ?? inheritHostConfig?.() ?? true, signal }, {
             home, accountId,
             async verify(rpc) {
               const data = await inventory(rpc, identity);

@@ -75,6 +75,51 @@ function check(ok: unknown): asserts ok {
 
 // Whitelist again at the client boundary. A response from an incompatible
 // host cannot add fields or present a model under a different provider.
+export type OpenCodeIntegrationMethod =
+  | { type: 'key'; label?: string }
+  | { type: 'oauth'; id: string; label: string }
+  | { type: 'env'; names: string[] };
+
+export interface OpenCodeIntegrationSummary {
+  id: string;
+  name: string;
+  methods: OpenCodeIntegrationMethod[];
+  connected: number;
+}
+
+export interface OpenCodeCredentialSummary {
+  id: string;
+  integrationID: string;
+  label: string;
+  active: boolean;
+  type: 'oauth' | 'key' | 'external';
+}
+
+export interface OpenCodeOAuthAttempt {
+  attemptID: string;
+  url: string;
+  instructions: string;
+  mode: 'auto' | 'code';
+  paste?: boolean;
+  expiresAt?: number;
+}
+
+export interface OpenCodeOAuthStatus {
+  status: 'pending' | 'complete' | 'failed' | 'expired';
+  message?: string;
+}
+
+export type OpenCodeAuthAction =
+  | { action: 'listIntegrations' }
+  | { action: 'connectKey'; integrationID: string; key: string; label?: string }
+  | { action: 'oauthStart'; integrationID: string; methodID: string; label?: string }
+  | { action: 'oauthStatus'; integrationID: string; attemptID: string }
+  | { action: 'oauthComplete'; integrationID: string; attemptID: string; code: string }
+  | { action: 'oauthCancel'; integrationID: string; attemptID: string }
+  | { action: 'listCredentials' }
+  | { action: 'activateCredential'; credentialID: string }
+  | { action: 'removeCredential'; credentialID: string };
+
 export function publicSnapshot(value: ProviderSnapshot): ProviderSnapshot {
   check(typeof value?.partial === 'boolean' && Array.isArray(value.sources) && value.sources.length <= providerLimit);
   const integrations = new Set<string>(), providers = new Set<string>(), models = new Set<string>();

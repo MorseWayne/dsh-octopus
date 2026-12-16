@@ -91,10 +91,12 @@ export function resolveRealPath(targetPath: string, baseDir?: string): string | 
 
 export function isCanonicalCodexAccountPath(real: string, stateDir?: string, includeParents = false): boolean {
   if (/(?:^|\/)\.dsh\/storages\/octopus\/(?:codex-accounts|isolated-homes)(?:\/|$)/i.test(real.split(path.sep).join('/'))) return true;
+  const userHome = canonicalOrLexical(os.homedir());
   return codexAccountRoots(stateDir).some(root => {
     const existing = canonicalIfExists(root);
     const store = existing ?? path.join(canonicalOrLexical(path.dirname(root)), path.basename(root));
-    return isSubpathOf(real, store) || (includeParents && isSubpathOf(store, real) && codexStoreInUse(root));
+    const parentOverlap = includeParents && real !== userHome && real !== '/' && isSubpathOf(store, real) && codexStoreInUse(root);
+    return isSubpathOf(real, store) || parentOverlap;
   });
 }
 

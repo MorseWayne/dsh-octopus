@@ -89,17 +89,30 @@ export interface LocalAgentException {
 
 export type NativeStorage = 'shared' | 'isolated';
 export type NativeCleanup = 'none' | 'archive' | 'delete';
+export const DEFAULT_NATIVE_STORAGE: NativeStorage = 'isolated';
 
 export function sessionStorageFor(config: LocalAgentsConfig, agent: string, accountId?: string): NativeStorage {
-  if (agent === 'codex' && !accountId) return config.codexSessionStorage ?? 'shared';
-  if (agent === 'opencode') return config.opencodeSessionStorage ?? 'shared';
+  if (agent === 'codex' && !accountId) return config.codexSessionStorage ?? DEFAULT_NATIVE_STORAGE;
+  if (agent === 'opencode') return config.opencodeSessionStorage ?? DEFAULT_NATIVE_STORAGE;
   // Named Codex accounts always use their own private home, independent of the CLI setting.
   return 'shared';
+}
+
+export function inheritHostConfigFor(
+  config: LocalAgentsConfig | undefined,
+  agent: 'codex' | 'agy' | 'opencode',
+): boolean {
+  if (agent === 'codex') return config?.codexInheritHostConfig !== false;
+  if (agent === 'agy') return config?.agyInheritHostConfig !== false;
+  return config?.opencodeInheritHostConfig !== false;
 }
 
 export interface LocalAgentsConfig {
   codexSessionStorage?: NativeStorage;
   opencodeSessionStorage?: NativeStorage;
+  codexInheritHostConfig?: boolean;
+  agyInheritHostConfig?: boolean;
+  opencodeInheritHostConfig?: boolean;
   codexAutoArchive?: boolean;
   nativeCleanupOnForget?: NativeCleanup;
   codexTitlePrefix?: string;
@@ -243,6 +256,7 @@ export function localDiscoveryKey(config: LocalAgentsConfig): string {
   const extra = Object.keys(config.agents).filter(id => !isBuiltinLocalAgentId(id)).sort();
   return JSON.stringify([
     sessionStorageFor(config, 'codex'), sessionStorageFor(config, 'opencode'),
+    inheritHostConfigFor(config, 'codex'), inheritHostConfigFor(config, 'agy'), inheritHostConfigFor(config, 'opencode'),
     ...LOCAL_AGENT_IDS.map(id => [localAgentEnabled(config, id), config.agents[id]?.command ?? '']),
     ...extra.map(id => [id, config.agents[id]!.enabled, config.agents[id]!.command ?? '']),
     ...(config.customAcpAgents?.length ? [genericAcpConfigFingerprint(config.customAcpAgents)] : []),
@@ -411,7 +425,9 @@ function parseHostCapabilities(input: unknown, path: string): LocalAgentHostCapa
 
 export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.localAgents'): LocalAgentsConfig {
   const src = ownRecord(input, basePath, [
-    'codexTitlePrefix', 'codexSessionStorage', 'opencodeSessionStorage', 'codexAutoArchive', 'nativeCleanupOnForget',
+    'codexTitlePrefix', 'codexSessionStorage', 'opencodeSessionStorage',
+    'codexInheritHostConfig', 'agyInheritHostConfig', 'opencodeInheritHostConfig',
+    'codexAutoArchive', 'nativeCleanupOnForget',
     'agyPermissionReview',
     'hostCapabilities',
     'priority',
@@ -434,6 +450,11 @@ export function parseLocalAgentsConfig(input: unknown, basePath = 'routing.local
     const value = src[key];
     if (value !== 'shared' && value !== 'isolated') fail(basePath + '.' + key, 'expected shared or isolated');
     settings[key] = value;
+  }
+  for (const key of ['codexInheritHostConfig', 'agyInheritHostConfig', 'opencodeInheritHostConfig'] as const) {
+    if (!Object.hasOwn(src, key)) continue;
+    if (typeof src[key] !== 'boolean') fail(basePath + '.' + key, 'must be a boolean');
+    settings[key] = src[key];
   }
   if (Object.hasOwn(src, 'codexAutoArchive')) {
     if (typeof src.codexAutoArchive !== 'boolean') fail(basePath + '.codexAutoArchive', 'must be a boolean');

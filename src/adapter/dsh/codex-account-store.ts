@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ACCOUNT_LABEL_LIMIT, CODEX_ACCOUNT_LIMIT, type AccountAction, type AccountList } from '../../core/local-agent-accounts.ts';
+import { resolveRealPath } from '../sandbox/path-policy.ts';
 import { writePrivateJson } from './local-agent-turn-history.ts';
 
 export const accountIdSchema = z.string().regex(/^cx-[0-9a-f]{32}$/);
@@ -24,7 +25,10 @@ function check(ok: unknown): asserts ok {
 
 function privateDirectory(path: string) {
   const stat = lstatSync(path);
-  check(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o777) === 0o700);
+  check(stat.isDirectory() && !stat.isSymbolicLink() && (process.getuid === undefined || stat.uid === process.getuid()));
+  if ((stat.mode & 0o777) !== 0o700) {
+    try { chmodSync(path, 0o700); } catch { check(false); }
+  }
   check(realpathSync(path) === path);
 }
 
@@ -33,7 +37,9 @@ export class CodexAccountStore {
   private readonly root: string;
   private readonly active = new Map<string, number>();
   constructor(stateDir: string) {
-    this.root = resolve(stateDir, 'codex-accounts');
+    const resolvedState = resolve(stateDir);
+    const canonicalState = resolveRealPath(resolvedState) ?? resolvedState;
+    this.root = join(canonicalState, 'codex-accounts');
   }
 
   private exists() {
@@ -52,10 +58,8 @@ export class CodexAccountStore {
     privateDirectory(dir);
     const home = join(dir, 'home');
     privateDirectory(home);
-    for (const entry of readdirSync(home)) {
-      const stat = lstatSync(join(home, entry), { throwIfNoEntry: false });
-      check(!stat || stat.isDirectory() || (stat.isFile() && stat.nlink === 1));
-    }
+    const authStat = lstatSync(join(home, 'auth.json'), { throwIfNoEntry: false });
+    check(!authStat || (authStat.isFile() && authStat.nlink === 1));
     return home;
   }
 

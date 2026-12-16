@@ -1,3 +1,4 @@
+import { CodexIsolatedAuth } from './CodexIsolatedAuth.tsx';
 import { NativeCleanupSelect } from './NativeCleanupSelect.tsx';
 import { OctopusSelect } from './OctopusSelect.tsx';
 import { DEFAULT_TITLE_PREFIX } from '../core/agent-sessions.ts';
@@ -834,14 +835,27 @@ export function LocalAgentsPanel({
                 closeAccounts();
               }
             }}>
-              {id === 'opencode' && <OpenCodeProviders key={savedLocalCfg.opencodeSessionStorage ?? 'shared'} zh={zh} disabled={disabled}
+              {id === 'opencode' && <OpenCodeProviders key={savedLocalCfg.opencodeSessionStorage ?? 'isolated'} zh={zh} disabled={disabled}
                 savedEnabled={summary.savedEnabled && !summary.hasDraftEnableChange && !summary.commandPath.hasDraftPathChange}
-                statusModels={status?.models}/>}
-              {id === 'codex' ? <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
-                initialAdd={offerLogin}
-                status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
-                bindings={accountId => bindingLabels(id, accountId)}
-                refresh={() => void store.refreshAfterChange()} />
+                statusModels={status?.models}
+                refresh={() => void store.refreshAfterChange()}/>}
+              {id === 'codex' ? <>
+                {(savedLocalCfg.codexSessionStorage ?? 'isolated') === 'isolated' && (
+                  <CodexIsolatedAuth
+                    key={'iso-' + localDiscoveryKey(savedLocalCfg)}
+                    zh={zh}
+                    disabled={disabled}
+                    savedEnabled={summary.savedEnabled}
+                    hasCommand={!!status?.command}
+                    refresh={() => void store.refreshAfterChange()}
+                  />
+                )}
+                <ManagedAccounts key={localDiscoveryKey(savedLocalCfg)} agent={id} zh={zh} disabled={disabled}
+                  initialAdd={offerLogin}
+                  status={status} live={summary.freshness === 'live'} expiresAt={expiresAt} savedEnabled={summary.savedEnabled}
+                  bindings={accountId => bindingLabels(id, accountId)}
+                  refresh={() => void store.refreshAfterChange()} />
+              </>
                 : id === 'agy' && renderAgyConsole?.({
                   // The embedded console already checked its draft before handing off navigation.
                   onOpenDelegationSharedTools: () => {
@@ -1015,21 +1029,36 @@ export function LocalAgentsPanel({
           const codex = key === 'codexSessionStorage';
           const label = t(codex ? 'sessionCodexStorage' : 'sessionOpenCodeStorage');
           const id = instance + '-' + key;
-          const isolated = localCfg[key] === 'isolated';
+          const isolated = (localCfg[key] ?? 'isolated') === 'isolated';
           return <div className="dtr-storage-row" key={key}>
             <label htmlFor={id}>{label}</label>
             <OctopusSelect id={id} aria-label={label} aria-describedby={id + '-hint'} searchable={false}
-              disabled={disabled} value={localCfg[key] ?? 'shared'} onChange={mode => {
+              disabled={disabled} value={localCfg[key] ?? 'isolated'} onChange={mode => {
                 if (mode === 'shared' || mode === 'isolated') update({ [key]: mode });
               }}
               options={[
-                { value: 'shared', label: t('sessionStorageShared') },
                 { value: 'isolated', label: t('sessionStorageIsolated') },
+                { value: 'shared', label: t('sessionStorageShared') },
               ]}/>
             <p id={id + '-hint'} aria-live="polite">{codex
               ? t(isolated ? 'sessionCodexIsolatedHint' : 'sessionCodexSharedHint')
               : t(isolated ? 'sessionOpenCodeIsolatedHint' : 'sessionOpenCodeSharedHint')}
               {codex && <span>{t('sessionCodexManagedHint')}</span>}</p>
+          </div>;
+        })}
+        {([
+          { key: 'codexInheritHostConfig', label: 'sessionInheritCodex', hint: 'sessionInheritCodexHint' },
+          { key: 'agyInheritHostConfig', label: 'sessionInheritAgy', hint: 'sessionInheritAgyHint' },
+          { key: 'opencodeInheritHostConfig', label: 'sessionInheritOpenCode', hint: 'sessionInheritOpenCodeHint' },
+        ] as const).map(item => {
+          const switchId = instance + '-' + item.key;
+          return <div className="dtr-storage-row" key={item.key}>
+            <label htmlFor={switchId}>{t(item.label)}</label>
+            <input id={switchId} type="checkbox" role="switch" className="dtr-switch" disabled={disabled}
+              aria-label={t(item.label)} aria-describedby={switchId + '-hint'}
+              checked={localCfg[item.key] !== false}
+              onChange={event => update({ [item.key]: event.currentTarget.checked })}/>
+            <p id={switchId + '-hint'}>{t(item.hint)}</p>
           </div>;
         })}
         <div className="dtr-storage-row">

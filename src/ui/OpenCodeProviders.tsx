@@ -1,11 +1,12 @@
 import { openCodeDescription } from '../core/opencode.ts';
 import * as React from 'react';
 import type { LocalAgentModelEntry, LocalAgentStatus } from '../core/local-agents.ts';
-import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type ProviderSnapshot } from '../core/opencode-providers.ts';
+import { OPENCODE_PROVIDERS_PATH, publicSnapshot, publicUsage, goWindows, type ConsoleUsage, type OpenCodeAuthAction, type ProviderSnapshot } from '../core/opencode-providers.ts';
 import { openCodeAccess, openCodeModelDetail, useZenGrantExpiry } from './route-models.ts';
 import type { Translate } from './settings-copy.ts';
 import { AccountRequestError } from './account-client.ts';
 import { nativeSendMs, nativeTextProviders, type NativeTextRequest } from '../core/opencode-native-text.ts';
+import { OpenCodeConnect } from './OpenCodeConnect.tsx';
 import { OpenCodeTextTask } from './OpenCodeTextTask.tsx';
 import { nativeLoginModel } from '../core/opencode-login.ts';
 import {
@@ -17,7 +18,7 @@ import {
   type NativeRequestFailure,
 } from './opencode-login-client.ts';
 
-async function post(action: NativeTextRequest | {action:'readProviders' | 'readUsage'}, signal: AbortSignal) {
+async function post(action: NativeTextRequest | OpenCodeAuthAction | {action:'readProviders' | 'readUsage'}, signal: AbortSignal) {
   const url = nativeOpenCodeURL(OPENCODE_PROVIDERS_PATH);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(action.action === 'sendText' ? nativeSendMs + 5000 : 15_000)]);
   const result = await fetch(url, {
@@ -75,11 +76,12 @@ function Usage({zh, disabled}: {zh: boolean; disabled: boolean}) {
   </div>;
 }
 
-export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: {
+export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels, refresh }: {
   zh: boolean;
   disabled: boolean;
   savedEnabled?: boolean | undefined;
   statusModels?: readonly LocalAgentModelEntry[] | undefined;
+  refresh?: (() => void) | undefined;
 }) {
   const text = (cn: string, en: string) => zh ? cn : en;
   const [view, setView] = React.useState<'idle' | 'loading' | NativeRequestFailure | ProviderSnapshot>('idle');
@@ -155,8 +157,18 @@ export function OpenCodeProviders({ zh, disabled, savedEnabled, statusModels }: 
         {view === 'loading' ? text('正在读取…', 'Loading…') : text('刷新供应商', 'Refresh providers')}
       </button>}
     </div>
-    <span>{text('在 OpenCode 中登录或切换账号。启用并保存后，已登录的模型按全局策略和工具能力接单。任务可能发送相关代码、保留历史，消耗订阅额度或按次计费，重试可能额外计费。',
-      'Sign in or switch accounts in OpenCode. Once enabled and saved, signed-in models follow the global write policy and their tool capabilities. Tasks may send relevant code, retain history, use subscription quota or incur charges, including retries.')}</span>
+    <span>{text('在此直接连接 OpenCode 供应商或切换凭据。启用并保存后，已登录的模型按全局策略和工具能力接单。任务可能发送相关代码、保留历史，消耗订阅额度或按次计费，重试可能额外计费。',
+      'Connect OpenCode providers or switch credentials here. Once enabled and saved, signed-in models follow the global write policy and their tool capabilities. Tasks may send relevant code, retain history, use subscription quota or incur charges, including retries.')}</span>
+    {sameOrigin && <OpenCodeConnect
+      zh={zh}
+      disabled={blocked}
+      post={post}
+      onChanged={() => {
+        void read();
+        if (savedEnabled) void store.refresh();
+        refresh?.();
+      }}
+    />}
     {(!sameOrigin || failure?.error === 'denied' || loginError === 'denied') && <span role="alert" className="dtr-error">
       {text('请以所有者身份登录 DSH，并从同源的设置页面重试。',
         'Sign in as the DSH owner and retry from the settings page on the same origin.')}

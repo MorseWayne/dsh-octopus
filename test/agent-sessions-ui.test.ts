@@ -412,10 +412,10 @@ test('current modes link to agents and historical storage controls the Codex des
   assert.equal(h.navigation.snapshot().activeTab, 'agents');
 });
 
-test('standalone sessions show shared storage with auto-archive by default', async ctx => {
+test('standalone sessions show isolated storage by default', async ctx => {
   const h = await harness(ctx);
-  assert.match(h.render().html, /Codex<\/strong> Shared · Auto-archive/);
-  assert.match(h.render().html, /OpenCode<\/strong> Shared/);
+  assert.match(h.render().html, /Codex<\/strong> Isolated/);
+  assert.match(h.render().html, /OpenCode<\/strong> Isolated/);
   h.click('Delete First');
   assert.equal(h.control(h.t('sessionCleanupLabel'), 'picker').value, 'archive');
   assert.match(h.render().html, /Archive linked Codex threads and permanently delete/);
@@ -468,7 +468,7 @@ test('only eligible targets show the native cleanup selector, including after fo
 
 test('Chinese mode summary, OpenCode delete warning and failure receipt use localized copy', async ctx => {
   const h = await harness(ctx, 'zh', [{ ...fixtures[0]!, agent: 'opencode', nativeStorage: 'isolated' }],
-    { opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'none' },
+    { codexSessionStorage: 'shared', opencodeSessionStorage: 'isolated', nativeCleanupOnForget: 'none' },
     [{ archived: 0, deleted: 0, failed: 1, unsupported: 0, skipped: 0 }]);
   assert.match(h.render().html, /共享 · 自动归档/);
   assert.match(h.render().html, /OpenCode<\/strong> 独立隔离/);
@@ -499,27 +499,32 @@ for (const locale of ['en', 'zh'] as const) test(locale + ' storage settings are
   const control = (label: string, tag = 'picker') => render().controls.find(c => c.tag === tag && c.props['aria-label'] === label)!.props;
   const html = render().html;
   assert.ok(html.indexOf('dtr-session-storage') >= 0 && html.indexOf('dtr-session-storage') < html.indexOf('dtr-advanced'));
-  assert.ok(html.includes(t('sessionCodexSharedHint')) && html.includes(t('sessionOpenCodeSharedHint')));
+  assert.ok(html.includes(t('sessionCodexIsolatedHint')) && html.includes(t('sessionOpenCodeIsolatedHint')));
+  assert.ok(html.includes(t('sessionCodexManagedHint')));
+  assert.ok(html.includes('SQLite'));
   const prefix = () => render().controls.find(c => c.props.id === 'test-codex-prefix')!.props;
   assert.equal(prefix().value, '🐙');
   prefix().onChange({ currentTarget: { value: '' } });
   for (const field of ['sessionCodexStorage', 'sessionOpenCodeStorage'] as const) {
-    assert.equal(control(t(field)).value, 'shared');
-    control(t(field)).onChange('isolated');
+    assert.equal(control(t(field)).value, 'isolated');
+    control(t(field)).onChange('shared');
   }
-  assert.ok(render().html.includes('SQLite'));
-  assert.ok(render().html.includes(t('sessionCodexIsolatedHint')));
-  assert.ok(render().html.includes(t('sessionCodexManagedHint')));
+  assert.ok(render().html.includes(t('sessionCodexSharedHint')));
+  assert.ok(render().html.includes(t('sessionOpenCodeSharedHint')));
+  for (const inheritField of ['sessionInheritCodex', 'sessionInheritAgy', 'sessionInheritOpenCode'] as const) {
+    assert.equal(control(t(inheritField), 'input').checked, true);
+  }
   const toggle = control(t('sessionAutoArchive'), 'input');
   assert.equal(toggle.checked, true);
   toggle.onChange({ currentTarget: { checked: false } });
   assert.equal(control(t('sessionCleanupDefault')).value, 'archive');
   control(t('sessionCleanupDefault')).onChange('delete');
   assert.ok(render().html.includes(t('sessionCleanupDeleteHint')));
-  assert.deepEqual({ ...localAgents }, { ...savedAgents, codexTitlePrefix: '', codexSessionStorage: 'isolated',
-    opencodeSessionStorage: 'isolated', codexAutoArchive: false, nativeCleanupOnForget: 'delete' });
+  assert.deepEqual({ ...localAgents }, { ...savedAgents, codexTitlePrefix: '', codexSessionStorage: 'shared',
+    opencodeSessionStorage: 'shared', codexAutoArchive: false, nativeCleanupOnForget: 'delete' });
   const locked = render(true).controls;
-  for (const id of ['test-codex-prefix', 'test-auto-archive', 'test-codexSessionStorage', 'test-opencodeSessionStorage']) {
+  for (const id of ['test-codex-prefix', 'test-auto-archive', 'test-codexSessionStorage', 'test-opencodeSessionStorage',
+    'test-codexInheritHostConfig', 'test-agyInheritHostConfig', 'test-opencodeInheritHostConfig']) {
     assert.ok(locked.find(c => c.props.id === id)?.props.disabled, id);
   }
   assert.ok(locked.find(c => c.props['aria-label'] === t('sessionCleanupDefault'))?.props.disabled);

@@ -140,7 +140,10 @@ function restoreOmissions(draft: RoutingDraft, saved: RoutingConfig): void {
   }
   for (const key of RETIRED_MERGE_KEYS) delete local[key];
   for (const key of ['codexSessionStorage', 'opencodeSessionStorage'] as const) {
-    if (baseline?.[key] === undefined && local[key] === 'shared') delete local[key];
+    if (baseline?.[key] === undefined && local[key] === 'isolated') delete local[key];
+  }
+  for (const key of ['codexInheritHostConfig', 'agyInheritHostConfig', 'opencodeInheritHostConfig'] as const) {
+    if (baseline?.[key] === undefined && local[key] === true) delete local[key];
   }
   if (baseline?.codexTitlePrefix === undefined && local.codexTitlePrefix === DEFAULT_TITLE_PREFIX) delete local.codexTitlePrefix;
   if (baseline?.codexAutoArchive === undefined && local.codexAutoArchive === true) delete local.codexAutoArchive;

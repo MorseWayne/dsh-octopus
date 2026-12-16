@@ -519,6 +519,10 @@ export function deriveExecutorDiagnostics(input: DeriveExecutorDiagnosticInput):
     if (!openCodeReady(status)) {
       if (status.code === 'opencode_model') return make('empty-catalog', 'empty-catalog', 'refresh-detection');
       if (status.code === 'opencode_sandbox') return make('confinement-unavailable', 'opencode-confinement-error', 'opencode-confinement');
+      // CLI handshake succeeded cleanly, but no signed-in provider/model is connected yet (e.g. fresh isolated DB).
+      if (status.available && !status.code && modelCount === 0) {
+        return make('empty-catalog', 'empty-catalog', 'refresh-detection');
+      }
       if (status.code || status.available) return make('probe-failed', 'probe-endpoint-error', 'refresh-detection');
       const err = status.error ?? '';
       if (OPENCODE_PLATFORM_RE.test(err)) {

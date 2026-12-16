@@ -309,6 +309,7 @@ test('runtime owner route → discovery → common selection → real adapter �
   const { command, mode, events, dir } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = createDefaultLocalAgentsConfig();
+  local.codexSessionStorage = 'shared';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
   local.hostCapabilities = { ...createDefaultHostCapabilitiesConfig(), enabled: false };
@@ -340,11 +341,6 @@ test('runtime owner route → discovery → common selection → real adapter �
   assert.equal(before.response, 'executed cli');
   const autoArchived = (await events()).filter(e => e.method === 'thread/archive');
   assert.deepEqual(autoArchived.map(e => e.threadId), ['thread-cli']);
-  isolation.mock.mockImplementationOnce(async () => false);
-  const blocked = await call(route(), { action: 'start' }, 409);
-  assert.equal(blocked.error, 'account_isolation_unavailable');
-  assert.match(blocked.message, /bubblewrap/);
-  await assert.rejects(stat(join(stateDir, 'codex-accounts')), { code: 'ENOENT' });
   await login(route());
   const a = (await call(route(), { action: 'list' })).accounts[0].accountId;
   const cli = { agent: 'codex', model: 'shared', accountId: 'codex-cli' };
@@ -407,6 +403,7 @@ test('login refuses a nested stateDir before spawning or creating any credential
   const { command, events } = await fixture(t);
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
+  local.codexSessionStorage = 'shared';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
   const h = await NativeHarness.create({ routing }, { mountRouter: false });
@@ -437,6 +434,7 @@ test('image and priority eligibility come from the selected account and are rech
   await writeFile(image, Buffer.from('iVBORw0KGgo=', 'base64'));
   const routing = createDefaultRoutingConfig();
   const local = routing.localAgents = createDefaultLocalAgentsConfig();
+  local.codexSessionStorage = 'shared';
   local.agents.codex.command = command;
   local.agents.agy.enabled = false;
   const h = await NativeHarness.create({ routing }, { mountRouter: false });

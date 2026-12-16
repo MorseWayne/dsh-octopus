@@ -473,5 +473,5 @@ test('auxiliary and delegated prompts keep their original invocation even under 
   const child = () => ({ sessionId: 'child', mode: 'read-only' as const, preset: 'read-only', approval: 'never' as const, workspaceRoot: cwd })
   const result = await pool.runDelegatedPrompt('account', 'a', 'worker', child, () => host.readPolicy('main'), signal)
   assert.equal(result.text, 'done')
-  assert.deepEqual(calls[1]!.argv.slice(1), ['--settings', '{"toolPermission":"strict","agentMode":"plan"}', 'acp', '--include-default-customizations=false'])
+  assert.deepEqual(calls[1]!.argv.slice(1), ['--settings', '{"toolPermission":"strict","agentMode":"plan"}', 'acp'])
 })

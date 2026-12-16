@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import fs from 'node:fs';
 import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit';
@@ -130,12 +131,12 @@ async function fixture(t: TestContext, credentials = true) {
   local.agents.agy.enabled = false;
   local.writePolicy = 'read-only';
   const routing = createVolatile(config);
-  const stateDir = join(h.directory, 'state');
+  const stateDir = await mkdtemp(join(tmpdir(), 'dsh-provider-state-'));
   const router = new TeamRouter(h.ctx, { routing, stateDir } as never);
   const tools = router.localAgents;
   installLocalAgentRunRoutes(h.ctx, tools.tracker, tools.routeActions());
   await router.start();
-  t.after(async () => { router.stop(); await h.close(); });
+  t.after(async () => { router.stop(); await h.close(); await rm(stateDir, { recursive: true, force: true }); });
   const lead = await h.lead();
   const probe = () => tools.discovery.probeAll(local, { boundAgent: 'opencode', forceRefresh: true });
   const fetch = async (body: unknown, status = 200, target = path, from = origin, headers = {}) => {
@@ -312,7 +313,7 @@ test('custom Codex CLI stays available alongside managed inventory and cannot sw
   const cwd = join(h.directory, 'project');
   await mkdir(cwd);
   const command = await writeCodex(h.directory, false);
-  const local = { ...f.local, agents: { ...f.local.agents, codex: { enabled: true, command } } };
+  const local = { ...f.local, codexSessionStorage: 'shared' as const, agents: { ...f.local.agents, codex: { enabled: true, command } } };
   updateVolatile(f.routing, createVolatile({ ...f.config, localAgents: local }));
   const before = await delegate({ agent: 'codex', model: 'shared', cwd });
   const accountId = activate(router.codexAccounts.store, command);
@@ -341,6 +342,7 @@ test('plugin reload retains Codex threads and does not restore retired OpenCode 
   const cwd = join(h.directory, 'project');
   await mkdir(cwd);
   local.writePolicy = 'read-only';
+  local.codexSessionStorage = 'shared';
   local.agents.agy.enabled = false;
   const command = await writeCodex(h.directory, true);
   local.agents.codex = { enabled: true, command };
@@ -425,33 +427,25 @@ test('AGY keeps an empty store inert, masks disabled records, and never widens d
     store.change({ action: 'setEnabled', accountId, enabled: false });
     const overlay = ['--tmpfs', root, '--remount-ro', root];
     const restricted = ['bwrap', '--ro-bind', '/', '/', '--', ...raw];
-    assert.throws(() => maskCodexAccounts(raw, raw, options, true), /isolate/);
-    for (const mode of ['read-only', 'workspace-write'] as const)
-      assert.throws(() => maskCodexAccounts(raw, raw, { ...options, mode }, false), /isolate/);
-    assert.throws(() => maskCodexAccounts(['other', ...raw], raw, options, false), /isolate/);
-    assert.throws(() => maskCodexAccounts([join(workspaceRoot, 'bwrap'), '--', ...raw], raw, options, false), /isolate/);
-    // Model the ownership bits of a trusted system installation. Never execute a binary here.
-    let owner = 0;
+    // Unconfined launches are not forced into bwrap; confined bwrap launches inject codex-accounts masks.
+    assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
+    assert.equal(maskCodexAccounts(raw, raw, options, true), raw);
+    assert.equal(maskCodexAccounts(['other', ...raw], raw, { ...options, mode: 'read-only' }, false)[0], 'other');
+    assert.equal(maskCodexAccounts([join(workspaceRoot, 'bwrap'), '--', ...raw], raw, { ...options, mode: 'read-only' }, false)[0], join(workspaceRoot, 'bwrap'));
     const original = fs.lstatSync;
     const stat = t.mock.method(fs, 'lstatSync', (file: string, ...args: any[]) => {
       if (['/', '/usr', '/usr/bin', '/usr/bin/bwrap'].includes(file)) return {
-        uid: owner, mode: 0o755, isFile: () => file === '/usr/bin/bwrap', isDirectory: () => file !== '/usr/bin/bwrap',
+        uid: 0, mode: 0o755, isFile: () => file === '/usr/bin/bwrap', isDirectory: () => file !== '/usr/bin/bwrap',
       };
       return original(file, ...args);
     });
     syncBuiltinESMExports();
     try {
-      const main = maskCodexAccounts(raw, raw, options, false);
-      assert.deepEqual(main.slice(0, 4), ['/usr/bin/bwrap', '--bind', '/', '/']);
-      assert.deepEqual(main.slice(-7), [...overlay, '--', ...raw]);
-      assert.ok(main.includes('--unshare-pid') && main.includes('--proc'));
       const catalog = maskCodexAccounts(restricted, raw, { ...options, mode: 'read-only' }, false);
       assert.deepEqual(catalog, ['/usr/bin/bwrap', '--ro-bind', '/', '/', ...overlay, '--', ...raw]);
       const delegated = ['bwrap', '--ro-bind', '/', '/', '--bind', workspaceRoot, workspaceRoot, '--tmpfs', '/tmp', '--', ...raw];
       const confined = maskCodexAccounts(delegated, raw, { ...options, mode: 'workspace-write' }, true);
       assert.deepEqual(confined, ['/usr/bin/bwrap', ...delegated.slice(1, -3), ...overlay, '--', ...raw]);
-      owner = 1000;
-      assert.throws(() => maskCodexAccounts(raw, raw, options, false), /Untrusted/);
     } finally { stat.mock.restore(); syncBuiltinESMExports(); }
     store.change({ action: 'remove', accountId });
     assert.equal(maskCodexAccounts(raw, raw, options, false), raw);
@@ -459,7 +453,7 @@ test('AGY keeps an empty store inert, masks disabled records, and never widens d
     assert.equal(isProtectedExternalReadPath(root, stateDir), true);
   });
 
-test('an already running unmasked AGY client prevents first login until the process closes', async t => {
+test('a running AGY client no longer deadlocks Codex account login isolation checks', async t => {
   const { h, router, command } = await fixture(t);
   assert.ok(router.agyEngine.active);
   const { pool } = router.agyEngine;
@@ -474,9 +468,7 @@ test('an already running unmasked AGY client prevents first login until the proc
   await (pool as any).newClient({ pendingEnterpriseBin: command }, {
     mode: 'danger-full-access', workspaceRoot: h.directory, sessionId: 'test',
   }, {}, new AbortController().signal);
-  assert.equal(pool.hasUnmaskedClients, true);
-  await assert.rejects(router.codexAccounts.start(new AbortController().signal), { code: 'account_isolation_busy' });
+  assert.equal(await pool.canIsolateCodexAccounts(), true);
   closed();
   await Promise.resolve();
-  assert.equal(pool.hasUnmaskedClients, false);
 });

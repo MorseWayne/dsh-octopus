@@ -236,8 +236,9 @@ describe('native V3 Settings persistence and CAS', { concurrency: false, timeout
     const editor = h.editor();
     const localAgents = {
       ...createDefaultLocalAgentsConfig(),
-      codexSessionStorage: 'isolated' as const,
-      opencodeSessionStorage: 'isolated' as const,
+      codexSessionStorage: 'shared' as const,
+      opencodeSessionStorage: 'shared' as const,
+      codexInheritHostConfig: false,
       codexAutoArchive: false,
       nativeCleanupOnForget: 'none' as const,
       codexTitlePrefix: '',

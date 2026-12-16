@@ -49,8 +49,17 @@ export const CODEX_ACCOUNT_LIMIT = 8;
 export const ACCOUNT_LABEL_LIMIT = 32;
 
 export type CodexAccountAction = AccountAction
-  | { action: 'start' }
-  | { action: 'status' | 'cancel'; operationId: string };
+  | { action: 'start'; target?: 'managed' | 'isolated' | undefined }
+  | { action: 'status' | 'cancel'; operationId: string }
+  | { action: 'isolatedStatus' }
+  | { action: 'isolatedApiKey'; apiKey: string }
+  | { action: 'isolatedLogout' };
+
+export interface CodexIsolatedAuthStatus {
+  home: string;
+  signedIn: boolean;
+  authMode?: 'chatgpt' | 'apiKey' | 'unknown';
+}
 
 export interface CodexDeviceLogin {
   operationId: string;

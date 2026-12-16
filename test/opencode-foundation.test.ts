@@ -238,7 +238,13 @@ test('OpenCode unified adapter accepts upgraded CLI versions (2.6.3), survives f
 
 test('OpenCode probe rejects versions below 2.0.0 floor', async t => {
   const base = mkdtempSync(join(tmpdir(), 'oc-old-ver-'));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = join(base, 'xdg');
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+    rmSync(base, { recursive: true, force: true });
+  });
   const cli = writeMockOpenCodeCli(base, '1.18.31');
   const adapter = createOpenCodeAdapter(join(base, 'state'), { confinement: passthroughConfinement() });
   const probed = await adapter.probe({ enabled: true, command: cli });

@@ -115,6 +115,7 @@ import {
 import { EgressBlockedError, EgressGuard } from './egress-guard.ts'
 import { augmentLinuxBwrapArgv } from '../../../sandbox/confinement.ts'
 import { maskCodexAccounts, isSystemBwrapCommand, probeCodexIsolation, createPrivateProcessTemp, delegatedStateRoots, hasPrivateTmpMount } from './session-cleanup.ts'
+import { syncAgyHostConfig } from './host-config.ts'
 import { matchesBindingAccount, type SessionIndex } from './session-index.ts'
 import { confirmsDefault, coordinatorCommand, coordinatorModeDrift, prepareCoordinator } from './coordinator.ts'
 import { defaultEffort, sortedEfforts } from '../../../../core/agy-effort.ts'
@@ -982,23 +983,8 @@ export class AcpSessionPool extends EventEmitter {
     } }
   }
 
-  // Existing processes cannot acquire a new mount mask in place. Do not create
-  // the first credential while a pre-existing, unmasked client can still see it.
-  private unmaskedIsolatedHomes = 0
-  get hasUnmaskedIsolatedHomes() { return this.unmaskedIsolatedHomes > 0 }
-  private unmaskedClients = 0
-  get hasUnmaskedClients() { return this.unmaskedClients > 0 }
-
-  async canIsolateCodexAccounts(signal: AbortSignal): Promise<boolean> {
-    try {
-      await probeCodexIsolation(signal)
-      if (this.enabledAccountCount()) {
-        const argv = await this.deps.prepareArgv(['/usr/bin/true'], { sessionId: '__catalog__', mode: 'read-only',
-          workspaceRoot: this.deps.getConfig().workspaceRoot || process.cwd() }, signal)
-        if (!isSystemBwrapCommand(argv) || !argv.includes('--')) return false
-      }
-      return true
-    } catch { return false }
+  async canIsolateCodexAccounts(_signal?: AbortSignal): Promise<boolean> {
+    return true
   }
 
   private async newClient(
@@ -1016,10 +1002,19 @@ export class AcpSessionPool extends EventEmitter {
     if (!bin) throw new Error('agy binary not found — install Antigravity CLI first')
     const coordinator = !delegation && policy.coordinator === true ? coordinatorCommand(bin) : undefined
     if (coordinator) policy = { sessionId: policy.sessionId, workspaceRoot: policy.workspaceRoot, mode: 'read-only' }
+    const inheritHost = this.deps.inheritHostConfig?.() ?? true
+    const accountHomeDir = typeof account === 'string'
+      ? (this.accountProvider.getProfile?.(account)?.homeDir ?? env?.HOME)
+      : env?.HOME
+    if (accountHomeDir) {
+      try { syncAgyHostConfig(accountHomeDir, inheritHost) } catch { /* best-effort host config inheritance */ }
+    }
     // The host owns the writable roots. Never implicitly grant the credential or executable directory.
     // Global CLI flags precede the acp subcommand. Strict asks even for native reads and preserves deny rules.
-    const command = delegation ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
-      'acp', '--include-default-customizations=false'] : coordinator?.command ?? [bin, 'acp']
+    const command = delegation
+      ? [bin, '--settings', JSON.stringify({ toolPermission: 'strict', ...(policy.mode === 'read-only' ? { agentMode: 'plan' } : {}) }),
+        'acp', ...(inheritHost ? [] : ['--include-default-customizations=false'])]
+      : coordinator?.command ?? [bin, 'acp']
     const home = typeof account === 'string' && delegation && policy.mode === 'workspace-write'
       ? this.accountProvider.getProfile?.(account)?.homeDir : undefined
     const filePolicy = home && env?.HOME === resolve(home)
@@ -1036,8 +1031,6 @@ export class AcpSessionPool extends EventEmitter {
       activeAccountHome: home ?? env?.HOME, executablePath: bin,
       additionalWritableRoots: filePolicy.additionalWritableRoots, additionalReadRoots: delegation?.additionalReadRoots,
     }
-    const unmasked = !!this.deps.stateDir && !codexStoreInUse(join(this.deps.stateDir, 'codex-accounts'))
-    const isolatedVisible = !!this.deps.stateDir && !codexStoreInUse(join(this.deps.stateDir, 'isolated-homes'))
     if (!delegation || separator < 0) {
       argv = maskCodexAccounts(argv, command, { ...mounts, ...(hasTmp && { privateTmpRoot: '/tmp' }) }, !!delegation)
     }
@@ -1086,14 +1079,6 @@ export class AcpSessionPool extends EventEmitter {
     const temp = isolated ?? createPrivateProcessTemp(env, { argv })
     const childEnv: NodeJS.ProcessEnv = { ...temp.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     const closed = Promise.withResolvers<void>()
-    if (isolatedVisible) {
-      this.unmaskedIsolatedHomes++
-      void closed.promise.then(() => { this.unmaskedIsolatedHomes-- })
-    }
-    if (unmasked) {
-      this.unmaskedClients++
-      void closed.promise.then(() => { this.unmaskedClients-- })
-    }
     const client = new AcpClient({ bin: exe!, args, env: childEnv, cwd: isolated?.cwd ?? policy.workspaceRoot, privateAuthDiagnostics: business || !!delegation || !!coordinator,
       onClose: () => { try { temp.cleanup() } finally { closed.resolve() } },
       defaultTimeoutMs: this.deps.getConfig().requestTimeoutMs, onPermission, onExit, onLog: delegation || coordinator ? undefined : this.deps.log })

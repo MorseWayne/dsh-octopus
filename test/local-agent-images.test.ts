@@ -88,7 +88,7 @@ test('overlapping steers are rejected and failed replacement retains the queued 
   try {
     const context = { agents: { get: () => undefined }, logger: { warn() {}, info() {} }, tools: { include() {} }, effect() {}, get: () => undefined };
     const service = new LocalAgentTools(context as never, { config: () => createDefaultRoutingConfig(), root: () => true }, { tracker });
-    const runId = tracker.start({ background: true, category: 'debugging', description: 'steer', prompt: 'x', readOnly: true, agent: 'codex', model: 'gpt-6.2-sol' });
+    const runId = tracker.start({ background: true, category: 'debugging', description: 'steer', prompt: 'x', readOnly: true, agent: 'codex', model: 'gpt-6.2-sol', nativeStorage: 'isolated' });
     let finish!: (value: boolean) => void;
     (service as any).liveControls.set(runId, { steer: () => new Promise<boolean>(resolve => { finish = resolve; }) });
     (service as any).discovery.probeAll = async () => [{ id: 'codex', label: 'Codex', enabled: true, available: true, signedIn: true, command: '/codex', models: [{ id: 'gpt-6.2-sol', label: 'Sol', efforts: ['high'], cliModel: 'gpt-6.2-sol', imageInput: true }], probedAt: Date.now() }];
