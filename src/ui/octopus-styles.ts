@@ -816,6 +816,15 @@ export const workbenchStyles = `
 .oct-sm-group > header:only-child { border-radius: 11px; }
 .oct-sm-check { display: grid; place-items: center; min-height: 32px; cursor: pointer; }
 .oct-sm-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--oct-accent); cursor: pointer; }
+.oct-sm-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 4px 10px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.oct-sm-all:has(:checked, :indeterminate) { color: var(--oct-accent); }
 .oct-sm-check input:disabled { opacity: .45; cursor: not-allowed; }
 .oct-sessions .oct-sm-group-toggle { flex: 1; gap: 8px; text-align: start; min-height: 42px; }
 .oct-sm-group-toggle strong, .oct-sm-path, .oct-session-open, .oct-sm-detail > * {
@@ -840,7 +849,7 @@ export const workbenchStyles = `
 .oct-sm-tag[data-tone="error"] { color: var(--oct-danger); }
 .oct-sm-tag[data-tone="worktree"] { color: var(--oct-info); }
 .oct-sm-group > header > span, .oct-sm-group time { white-space: nowrap; font-size: 12px; }
-.oct-sessions .oct-sm-clean, .oct-sessions .oct-session-merge {
+.oct-sessions .oct-session-merge {
   color: var(--oct-accent);
   font-size: 12px;
   font-weight: 520;
@@ -848,11 +857,26 @@ export const workbenchStyles = `
   border-radius: 6px;
   white-space: nowrap;
 }
-.oct-sm-clean:hover, .oct-session-merge:hover { background: var(--oct-hover); }
+.oct-session-merge:hover { background: var(--oct-hover); }
+.oct-sessions .oct-sm-group-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  white-space: nowrap;
+  font-weight: 550;
+}
+.oct-sessions .oct-sm-row-delete { color: var(--oct-muted); }
+.oct-sessions :is(.oct-sm-row-delete, .oct-sm-group-delete, .oct-sm-button.oct-sm-danger):is(:hover, :focus-visible):not(:disabled) {
+  background: color-mix(in srgb, var(--oct-danger) 10%, var(--oct-bg));
+  color: var(--oct-danger);
+  outline-color: var(--oct-danger);
+}
 .oct-sm-row {
   display: grid;
   align-items: center;
-  grid-template-columns: 15px 8px minmax(0, 1fr) 84px 64px 30px;
+  grid-template-columns: 15px 8px minmax(0, 1fr) 84px 64px 30px 30px;
   min-height: 66px;
   box-sizing: border-box;
   padding-block: 10px;
@@ -881,6 +905,26 @@ export const workbenchStyles = `
 .oct-sm-actions a { color: var(--oct-accent); text-decoration: none; }
 .oct-sm-actions > div button { flex: none; color: var(--oct-accent); }
 .oct-sm-actions small { color: var(--oct-muted); padding-inline: 10px; }
+.oct-sm-warning {
+  padding: 12px;
+  border: 1px solid var(--oct-line-strong);
+  border-radius: 8px;
+}
+.oct-sm-warning[data-force=true] {
+  background: color-mix(in srgb, var(--oct-danger) 7%, var(--oct-bg));
+  border-color: color-mix(in srgb, var(--oct-danger) 35%, var(--oct-line));
+}
+.oct-sm-warning :is(label, div) { display: flex; align-items: flex-start; gap: 9px; }
+.oct-sm-warning label { cursor: pointer; font-weight: 600; }
+.oct-sm-warning input { margin: 2px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--oct-danger); }
+.oct-sm-warning svg { color: var(--oct-danger); flex: none; margin-top: 2px; }
+.oct-sm-warning div { margin-top: 9px; }
+.oct-sm-warning ul { list-style: none; padding: 0; margin: 0; }
+.oct-sm-warning li + li { margin-top: 6px; }
+.oct-sm-owner-note { border-top: 1px solid var(--oct-line); padding-top: 12px; }
+.oct-sessions .oct-modal-actions .oct-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--oct-danger) 85%, black);
+}
 .oct-sm-estimate { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; margin: 14px 0; padding: 12px; background: var(--oct-rail-bg); border-radius: 8px; }
 @container (max-width: 960px) {
   .oct-sm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -911,13 +955,14 @@ export const workbenchStyles = `
   .oct-sm-group > header { flex-wrap: wrap; padding-block: 6px; gap: 4px 8px; }
   .oct-sessions .oct-sm-group-toggle { flex-basis: calc(100% - 26px); min-height: 32px; }
   .oct-sm-group > header > span { margin-inline-start: 24px; }
-  .oct-sm-clean { margin-inline-start: auto; }
-  .oct-sm-row { grid-template-columns: 15px 7px minmax(0, 1fr) 32px; gap: 6px; }
+  .oct-sm-group-delete { margin-inline-start: auto; }
+  .oct-sm-row { grid-template-columns: 15px 7px minmax(0, 1fr) 30px 30px; gap: 6px; }
   .oct-sm-main { grid-column: 3; }
-  .oct-sm-more { grid-column: 4; grid-row: 1; }
+  .oct-sm-row-delete { grid-column: 4; grid-row: 1; }
+  .oct-sm-more { grid-column: 5; grid-row: 1; }
   .oct-sm-size { grid-column: 3; grid-row: 2; text-align: start; font-size: 12px; }
   .oct-sm-size small { display: inline; margin-inline-start: 4px; }
-  .oct-sm-row time { grid-column: 3 / -1; grid-row: 2; }
+  .oct-sm-row time { grid-column: 4 / -1; grid-row: 2; }
   .oct-sm-bulk { gap: 5px; padding: 8px; }
   .oct-sm-bulk > span { width: 100%; }
   .oct-sessions .oct-sm-button { padding-inline: 8px; }

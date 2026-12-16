@@ -45,7 +45,7 @@ test('overview counts distinct owners, matched worktrees and strictly safe recor
   assert.equal(rows[2]!.recordBytes, 20);
   assert.equal(rows[2]!.worktreeBytes, 250);
   assert.deepEqual(sessionOverview(rows), { total: 7, live: 1, completed: 3, failed: 3, archived: 1,
-    mainSessions: 2, historical: 1, activeWorktrees: 1, recordBytes: 400, worktreeBytes: 250,
+    mainSessions: 2, historical: 1, pending: 1, worktrees: 7, activeWorktrees: 1, recordBytes: 400, worktreeBytes: 250,
     totalBytes: 650, cleanable: 4, reclaimableBytes: 330 });
 });
 
@@ -85,10 +85,23 @@ test('filters combine archive scope, status, agent, owner and searchable identif
   }
 });
 
-test('presets stay inside the visible scope, exclude protected rows and apply strict day boundaries', () => {
+test('only the cleanable preset excludes protected rows and day boundaries stay strict', () => {
   const current = filterSessions(rows, false, 'all', '', '');
-  assert.deepEqual(ids(selectPreset(current, 'older7d', now)), ['old', 'direct']);
-  for (const key of ['older30d', 'failed', 'orphanOwners'] as const)
-    assert.deepEqual(ids(selectPreset(current, key, now)), ['old']);
+  assert.deepEqual(ids(selectPreset(current, 'older7d', now)), ['live', 'tree', 'old', 'wait', 'direct']);
+  assert.deepEqual(ids(selectPreset(current, 'older30d', now)), ['live', 'tree', 'old', 'wait']);
+  assert.deepEqual(ids(selectPreset(current, 'cleanable', now)), ['ok', 'old', 'direct']);
+  assert.deepEqual(ids(selectPreset(current, 'withWorktree', now)), ids(current));
+  for (const key of ['failed', 'orphanOwners'] as const)
+    assert.deepEqual(ids(selectPreset(current.map(row => ({ ...row, activeWorktree: true })), key, now)), ['old', 'wait']);
   assert.deepEqual(ids(selectPreset(filterSessions(rows, true, 'all', '', ''), 'failed', now)), ['archived']);
+});
+
+test('worktree presets recognize retained metadata, branch-only records and measured zero-byte directories', () => {
+  const { branch, worktreeStatus, ...plain } = rows[1]!;
+  const mixed = [plain, { ...plain, runId: 'branch', branch }, { ...plain, runId: 'empty', worktreeBytes: 0 },
+    { ...plain, runId: 'active', activeWorktree: true }, { ...plain, runId: 'merged', worktreeStatus: 'merged' as const },
+    { ...plain, runId: 'transfer', worktreeStatus: 'handed_off' as const }];
+  assert.deepEqual(ids(selectPreset(mixed, 'withWorktree', now)), ['branch', 'empty', 'active', 'merged', 'transfer']);
+  assert.equal(sessionOverview(mixed).worktrees, 5);
+  assert.equal(sessionOverview(mixed).activeWorktrees, 1);
 });

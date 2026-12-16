@@ -4,14 +4,17 @@ import { localAgentEnabled, type LocalAgentsConfig } from '../../core/local-agen
 import type { AgentAdapterRegistry } from '../agents/registry.ts';
 import { resolveLocalAgentCommand } from '../agents/cli.ts';
 import { accountReply, accountRoute } from './account-route.ts';
-import type { LocalAgentRunTracker } from './local-agent-tracker.ts';
+import type { ForceForget, LocalAgentRunTracker } from './local-agent-tracker.ts';
 
 const target = { runId: z.string().regex(/^lar-[a-f0-9]{12}$/), turn: z.number().int().positive() };
+const targets = z.array(z.strictObject(target)).min(1).max(500);
+const force = z.boolean().optional().default(false);
 const actions = z.union([
   z.strictObject({ action: z.literal('list') }),
-  z.strictObject({ action: z.enum(['batchArchive', 'batchRestore', 'batchForget']),
-    targets: z.array(z.strictObject(target)).min(1).max(500) }),
-  z.strictObject({ ...target, action: z.enum(['open', 'archive', 'restore', 'sync', 'nativeArchive', 'nativeRestore', 'forget']) }),
+  z.strictObject({ action: z.enum(['batchArchive', 'batchRestore']), targets }),
+  z.strictObject({ action: z.literal('batchForget'), targets, force }),
+  z.strictObject({ ...target, action: z.literal('forget'), force }),
+  z.strictObject({ ...target, action: z.enum(['open', 'archive', 'restore', 'sync', 'nativeArchive', 'nativeRestore']) }),
   z.strictObject({ ...target, action: z.literal('rename'), native: z.boolean(),
     title: z.string().max(200).transform(cleanTitle).pipe(z.string().min(1)) }),
 ]);
@@ -21,8 +24,10 @@ export function sessionsRoute(manage: ManageSessions) {
   return accountRoute('/' + SESSION_PATH, actions, async (action, request) => {
     try { return await manage(action, request.signal); }
     catch (error) {
-      return accountReply({ error: error instanceof Error && error.message === 'native_unavailable'
-        ? 'native_unavailable' : 'session_unavailable' }, 409);
+      const code = error instanceof Error ? error.message : '';
+      return accountReply({ error: code === 'native_unavailable' || code === 'worktree_failed' ||
+        (action.action === 'forget' && action.force && ['live', 'busy', 'missing', 'stale'].includes(code))
+        ? code : 'session_unavailable' }, 409);
     }
   }, { limit: 65536, allow: input => input.action === 'rename' || 'targets' in input });
 }
@@ -30,17 +35,24 @@ export function sessionsRoute(manage: ManageSessions) {
 // Only a tracked run can supply an account, workspace or native thread ID.
 export async function manageSession(input: Exclude<SessionAction, { action: 'list' }>,
   tracker: LocalAgentRunTracker, registry: AgentAdapterRegistry, config: LocalAgentsConfig,
-  signal: AbortSignal, busy?: ReadonlySet<string>): Promise<SessionResult> {
+  signal: AbortSignal, busy?: ReadonlySet<string>, cleanup?: ForceForget): Promise<SessionResult> {
   signal.throwIfAborted();
-  if ('targets' in input) {
-    const { batch, forgottenOpenCodeRunIds } = await tracker.batchEditSessions(input.action, input.targets, busy);
+  if ('targets' in input || (input.action === 'forget' && input.force)) {
+    const forced = (input.action === 'forget' || input.action === 'batchForget') && input.force === true;
+    if (forced && !cleanup) throw new Error('worktree_failed');
+    const { batch, forgottenOpenCodeRunIds } = await tracker.batchEditSessions(
+      input.action === 'forget' ? 'batchForget' : input.action,
+      'targets' in input ? input.targets : [input], busy, forced ? cleanup : undefined);
+    if (input.action === 'forget' && batch.skipped.length) throw new Error(batch.skipped[0]!.reason);
     if (forgottenOpenCodeRunIds.length && registry.manifest('opencode')) {
       const login = registry.get('opencode').nativeLogin;
       for (const runId of forgottenOpenCodeRunIds) login?.forget(runId);
     }
+    if (input.action === 'forget') return { sessions: tracker.sessions(), ...(batch.freedWorktrees && { freedWorktree: true }) };
     return { sessions: tracker.sessions(), batch };
   }
   const { runId, turn, action } = input;
+  if (busy?.has(runId)) throw new Error('session_busy');
   if (action === 'open') {
     const run = tracker.openSession(runId);
     if (!run || (run.turns ?? 1) !== turn) throw new Error('session_unavailable');

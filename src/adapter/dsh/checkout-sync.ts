@@ -238,11 +238,29 @@ async function expectedFiles(repo: string, head: string, commit: string, env?: N
   return files;
 }
 
+// A backup is content addressed, never a ref name supplied by the receipt.
+export function checkoutBackup(plan: CheckoutSync) {
+  const retained = new Set<string>();
+  for (const { before, after } of plan.files) {
+    if (before && !equal(before, after)) {
+      retained.add(before.blob);
+      if (after) retained.add(after.blob);
+    }
+  }
+  if (!retained.size) return;
+  if (!isMergeOid(plan.head) || [...retained].some(oid => !isMergeOid(oid) || oid.length !== plan.head.length))
+    throw new Error('invalid_journal');
+  const bytes = Buffer.concat([...retained].sort().flatMap(oid =>
+    [Buffer.from('100644 ' + oid + '\0'), Buffer.from(oid, 'hex')]));
+  const tree = createHash(plan.head.length === 40 ? 'sha1' : 'sha256')
+    .update('tree ' + bytes.length + '\0').update(bytes).digest('hex');
+  return { bytes, tree, ref: 'refs/octopus/checkout-backups/' + tree };
+}
+
 // 382739a kept the dirty preimage and synthesized output in a content-
 // addressed tree. Reconstruct the exact tree without writing Git objects.
 // The tree proves retention, while replaying each merge binds it to its path.
 async function verifyLegacyDelta(repo: string, plan: CheckoutSync, expected: CheckoutSyncFile[]) {
-  const retained = new Set<string>();
   const merges: { base: string; local: string; target: string; result: string }[] = [];
   const reject = () => { throw new Error('legacy_backup_unverified'); };
   if (!plan.checkout || plan.files.length !== expected.length) return reject();
@@ -273,18 +291,11 @@ async function verifyLegacyDelta(repo: string, plan: CheckoutSync, expected: Che
         }
       }
     }
-    if (before && !equal(before, after)) {
-      retained.add(before.blob);
-      if (after) retained.add(after.blob);
-    }
   }
   try {
-    if (retained.size) {
-      const bytes = Buffer.concat([...retained].sort().flatMap(oid =>
-        [Buffer.from('100644 ' + oid + '\0'), Buffer.from(oid, 'hex')]));
-      const tree = createHash(plan.head.length === 40 ? 'sha1' : 'sha256')
-        .update('tree ' + bytes.length + '\0').update(bytes).digest('hex');
-      const ref = 'refs/octopus/checkout-backups/' + tree;
+    const backup = checkoutBackup(plan);
+    if (backup) {
+      const { bytes, tree, ref } = backup;
       const evidence = await git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(objecttype) %(symref)', ref]);
       if (evidence.toString().trim() !== ref + ' ' + tree + ' tree' ||
           !(await git(repo, ['cat-file', 'tree', tree])).equals(bytes)) return reject();

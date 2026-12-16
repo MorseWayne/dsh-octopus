@@ -6,13 +6,14 @@ import { loadStatefulUiBundle } from './fixtures/stateful-ui.ts';
 import { makeT } from './native-ui-helpers.ts';
 
 const threadId = 'a4edf621-d76b-4aad-b934-e24179decb25';
-const base = { ...sessionSummary(makeRun()), activeWorktree: false, archived: false, pending: false,
+const { worktree, ...plain } = makeRun();
+const base = { ...sessionSummary(plain), activeWorktree: false, archived: false, pending: false,
   agent: 'codex', threadId, model: 'gpt-5', owner: 'main', project: '/repo', turns: 2, durationMs: 42000, totalTokens: 12400 };
 const id = (n: number) => 'lar-' + String(n).padStart(12, '0');
 const fixtures = [
   { ...base, runId: id(1), title: 'First', storageBytes: 1024, updatedAt: 100 },
   { ...base, runId: id(2), title: 'Second', phase: 'failed', storageBytes: 15 * 1024 ** 2, updatedAt: 200 },
-  { ...base, runId: id(3), title: 'Protected', activeWorktree: true, storageBytes: 100, updatedAt: 300 },
+  { ...base, runId: id(3), title: 'Protected', activeWorktree: true, worktreeStatus: 'active', storageBytes: 100, updatedAt: 300 },
   { ...base, runId: id(4), title: 'In progress', phase: 'running', live: true, storageBytes: 500, updatedAt: 400 },
   { ...base, runId: id(5), title: 'Queued', pending: true, storageBytes: 200, updatedAt: 500 },
   { ...base, runId: id(6), owner: 'old', title: 'History', phase: 'killed', storageBytes: 1024, updatedAt: 600 },
@@ -24,7 +25,7 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
   const posts: SessionAction[] = [];
   const copied: string[] = [];
   const skipped = new Set<string>();
-  let refreshes = 0;
+  let refreshes = 0, loads = 0;
   const t = makeT(locale);
   const h = await loadStatefulUiBundle(`
     export { AgentSessions } from './src/ui/AgentSessions.tsx';
@@ -41,22 +42,31 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
         const ids = input.targets.map(item => item.runId);
         const done = ids.filter(key => !skipped.has(key));
         const deleted = input.action === 'batchForget';
+        const freedWorktrees = input.action === 'batchForget' && input.force
+          ? sessions.filter(row => done.includes(row.runId) && row.worktreeStatus).length : 0;
         const freedBytes = deleted ? sessions.reduce((sum, row) => sum + (done.includes(row.runId) ? row.storageBytes! : 0), 0) : 0;
         sessions = deleted ? sessions.filter(row => !done.includes(row.runId)) :
           sessions.map(row => done.includes(row.runId) ? { ...row, archived: input.action === 'batchArchive' } : row);
         return Response.json({ sessions, batch: { action: input.action, requested: ids.length, succeeded: done.length,
-          freedBytes, skipped: ids.filter(key => skipped.has(key)).map(runId => ({ runId, reason: 'busy' })) } });
+          freedBytes, freedWorktrees, skipped: ids.filter(key => skipped.has(key)).map(runId => ({ runId, reason: deleted ? 'worktree_failed' : 'busy' })) } });
       }
+      if (input.action === 'forget' && skipped.has(input.runId))
+        return Response.json({ error: 'worktree_failed' }, { status: 409 });
+      const freedWorktree = input.action === 'forget' && input.force &&
+        sessions.some(row => row.runId === input.runId && row.worktreeStatus);
       if (input.action === 'forget') sessions = sessions.filter(row => row.runId !== input.runId);
       if (input.action === 'rename') sessions = sessions.map(row => row.runId === input.runId ? { ...row, title: input.title } : row);
-      return Response.json({ sessions });
+      return Response.json({ sessions, freedWorktree });
     },
   });
   const unbind = h.exports.bindOctopusLayout({ selectPanel() {} });
   ctx.after(() => { h.resetHooks(); unbind(); });
   const snapshot = { items: [{ runId: id(3), sizeBytes: 2 * 1024 ** 3 }] };
   const props = { t, runs: [], refresh: () => refreshes++, sessionsById: { main: { title: 'Launch plan' } },
-    storageView: { cached: () => snapshot, load: async () => ({ ok: true, snapshot }) } };
+    storageView: { cached: () => snapshot, load: async () => {
+      loads++;
+      return { ok: true, snapshot: { items: snapshot.items.filter(item => sessions.some(row => row.runId === item.runId)) } };
+    } } };
   const render = () => h.render(h.exports.AgentSessions, props);
   const control = (label: string, tag = 'button') => {
     const found = render().controls.find(c => c.tag === tag && (c.props['aria-label'] === label || c.text === label));
@@ -72,7 +82,7 @@ async function harness(ctx: TestContext, locale: 'en' | 'zh' = 'en', initial: Se
   const pick = (label: string, value: string) => control(label, 'picker').onChange(value);
   render();
   await tick();
-  return { t, render, control, click, check, pick, posts, copied, skipped, refreshes: () => refreshes,
+  return { t, render, control, click, check, pick, posts, copied, skipped, refreshes: () => refreshes, loads: () => loads,
     update: (rows: SessionSummary[]) => { sessions = rows; }, navigation: h.exports.workbenchNavigation, open: h.exports.openWorkbench };
 }
 
@@ -105,34 +115,134 @@ test('overview, owner/project/flat modes, strict size ordering and status filter
   assert.equal(navigation.snapshot().activeTab, 'worktrees');
 });
 
-test('group selection is indeterminate, protects live and queued rows, and confirms only safe record bytes', async ctx => {
+test('force off limits a mixed group to safe records and reports worktree cleanup failures', async ctx => {
   const h = await harness(ctx);
-  for (const label of ['In progress', 'Queued']) assert.equal(h.control('Select ' + label, 'input').disabled, true);
   h.check('Select Protected');
-  assert.equal(h.control('Delete local records').disabled, true);
-  const box = { indeterminate: false };
-  h.control('Select group Launch plan', 'input').ref(box);
-  assert.ok(box.indeterminate);
+  for (const label of ['Select group Launch plan', 'Select all']) {
+    const box = { indeterminate: false };
+    h.control(label, 'input').ref(box);
+    assert.ok(box.indeterminate);
+  }
   h.check('Select group Launch plan');
-  assert.match(h.render().html, /3 selected/);
-  h.click('Delete local records');
-  assert.match(h.render().html, /Records to delete · 2/);
+  assert.match(h.render().html, /5 selected/);
+  assert.match(h.render().html, /2.01 GB reclaimable · With worktrees · 1 · Running · 1/);
+  h.click('Delete selected');
+  const warning = h.render().html;
+  assert.match(warning, /Active worktrees · 1/);
+  assert.match(warning, /Running tasks · 1/);
+  assert.match(warning, /Pending sessions · 1/);
+  assert.match(warning, /Estimated space freed · 2.01 GB/);
+  assert.equal(h.control(h.t('sessionForce'), 'input').checked, true);
+  h.check(h.t('sessionForce'), false);
+  assert.match(h.render().html, /Sessions to delete · 2/);
   assert.match(h.render().html, /Estimated space freed · 15 MB/);
-  assert.match(h.render().html, /1 protected/);
-  h.click('Cancel');
-  h.click('Clear selection');
-  h.click('Clean group · 2');
-  assert.match(h.render().html, /3 protected/);
-  assert.match(h.render().html, /unmerged Git branches/);
+  assert.match(h.render().html, /Protected sessions skipped · 3/);
   assert.equal(h.posts.length, 1);
   h.open('sessions', id(1));
   h.skipped.add(id(2));
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', targets: [{ runId: id(2), turn: 2 }, { runId: id(1), turn: 2 }] });
-  assert.match(h.render().html, /Deleted · 1 · Freed 1 KB · Skipped · 1/);
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: false,
+    targets: [{ runId: id(1), turn: 2 }, { runId: id(2), turn: 2 }] });
+  assert.match(h.render().html, /Deleted · 1 · Freed 1 KB · Skipped · 1 · Worktree cleanup failures · 1/);
   assert.equal(h.navigation.snapshot().selectedRunId, undefined);
   assert.equal(h.refreshes(), 1);
+  assert.equal(h.loads(), 2);
+});
+
+test('each row offers immediate delete including live, active and pending sessions', async ctx => {
+  const h = await harness(ctx);
+  for (const row of fixtures) {
+    const button = h.control('Delete ' + row.title);
+    assert.match(button.className, /oct-sm-row-delete/);
+    assert.equal(button.disabled, false);
+    h.click('Delete ' + row.title);
+    if (row.activeWorktree || row.live || row.pending) assert.ok(h.control(h.t('sessionForce'), 'input').checked);
+    h.click('Delete');
+    await tick();
+    assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: row.runId, turn: 2, force: true });
+    if (row.activeWorktree) {
+      assert.match(h.render().html, /Session and associated worktree deleted/);
+      assert.doesNotMatch(h.render().html, /2 GB worktrees/);
+    }
+  }
+  h.render();
+  assert.equal(h.loads(), fixtures.length + 1);
+  assert.ok(h.control('Select all', 'input').disabled);
+});
+
+test('retained sessions clean worktree artifacts without an extra toggle', async ctx => {
+  const h = await harness(ctx, 'en', [{ ...fixtures[0]!, worktreeStatus: 'merged' }]);
+  h.click('Delete First');
+  assert.match(h.render().html, /remaining worktrees, managed branches/);
+  assert.doesNotMatch(h.render().html, /oct-sm-warning/);
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, force: true });
+});
+
+for (const mode of ['owner', 'project'] as const) test(mode + ' headers delete the entire all-active group', async ctx => {
+  const h = await harness(ctx, 'en', fixtures.slice(0, 2).map(row => ({ ...row, activeWorktree: true, worktreeStatus: 'active' })));
+  if (mode === 'project') h.click('By project');
+  h.click('Collapse all');
+  h.click((mode === 'owner' ? 'Delete all' : 'Delete group') + ' · 2');
+  const html = h.render().html;
+  assert.equal(html.includes('DSH main session is unaffected'), mode === 'owner');
+  assert.match(html, /Active worktrees · 2/);
+  h.check(h.t('sessionForce'), false);
+  assert.equal(h.control('Delete').disabled, true);
+  h.check(h.t('sessionForce'));
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: true,
+    targets: [{ runId: id(2), turn: 2 }, { runId: id(1), turn: 2 }] });
+  assert.match(h.render().html, /Deleted · 2 · Worktrees removed · 2 · Freed 15 MB/);
+  assert.equal(h.loads(), 2);
+});
+
+for (const mode of ['By main session', 'By project', 'Flat list']) test(mode + ' selects all visible sessions for force deletion', async ctx => {
+  const h = await harness(ctx);
+  h.click(mode);
+  h.check('Select all');
+  assert.equal(h.control('Select all', 'input').checked, true);
+  assert.match(h.render().html, /6 selected/);
+  h.check('Select all', false);
+  assert.doesNotMatch(h.render().html, /oct-sm-bulk/);
+  h.control('Search title, project, model or ID', 'input').onChange({ currentTarget: { value: 'launch' } });
+  h.check('Select all');
+  h.click('Delete selected');
+  h.click('Delete');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchForget', force: true,
+    targets: fixtures.slice(0, 5).map(({ runId }) => ({ runId, turn: 2 })) });
+});
+
+test('force batches preserve every chunk and aggregate removals, skips and bytes before one reload', async ctx => {
+  const many = Array.from({ length: 502 }, (_, index) => ({ ...fixtures[2]!, runId: id(index + 1), storageBytes: 1024 }));
+  const h = await harness(ctx, 'en', many);
+  h.skipped.add(id(501));
+  h.click('Collapse all');
+  h.check('Select all');
+  h.click('Delete selected');
+  h.click('Delete');
+  await tick();
+  const parts = h.posts.filter(post => post.action === 'batchForget');
+  assert.deepEqual(parts.map(part => [part.targets.length, part.force]), [[500, true], [2, true]]);
+  assert.deepEqual(parts.flatMap(part => part.targets), many.map(({ runId }) => ({ runId, turn: 2 })));
+  assert.match(h.render().html, /Deleted · 501 · Worktrees removed · 501 · Freed 501 KB · Skipped · 1/);
+  assert.equal(h.loads(), 2);
+});
+
+test('archive ignores selected running and pending tasks without blocking delete', async ctx => {
+  const h = await harness(ctx);
+  h.check('Select Queued');
+  h.check('Select In progress');
+  assert.equal(h.control('Batch archive').disabled, true);
+  assert.equal(h.control('Delete selected').disabled, false);
+  h.check('Select Protected');
+  h.click('Batch archive');
+  await tick();
+  assert.deepEqual(h.posts.at(-1), { action: 'batchArchive', targets: [{ runId: id(3), turn: 2 }] });
 });
 
 test('quick selection, bulk archive and restore prune selection and clear only successful workbench targets', async ctx => {
@@ -172,11 +282,11 @@ test('single actions copy IDs, support Codex naming, require confirmations and o
   assert.match(h.render().html, /Codex may also archive child threads/);
   h.click('Cancel');
   h.click('Manage Updated');
-  h.click('Delete local record');
-  assert.match(h.render().html, /Records to delete · 1/);
+  h.click('Delete session');
+  assert.match(h.render().html, /Sessions to delete · 1/);
   h.click('Delete');
   await tick();
-  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2 });
+  assert.deepEqual(h.posts.at(-1), { action: 'forget', runId: id(1), turn: 2, force: true });
   h.click('Second');
   await tick();
   assert.equal(h.navigation.snapshot().selectedRunId, id(2));
@@ -186,7 +296,7 @@ test('single actions copy IDs, support Codex naming, require confirmations and o
 test('a refreshed turn invalidates prior selection and confirmation', async ctx => {
   const h = await harness(ctx);
   h.check('Select First');
-  h.click('Delete local records');
+  h.click('Delete selected');
   h.update(fixtures.map(row => ({ ...row, turns: 3 })));
   h.click('Refresh');
   await tick();
@@ -224,10 +334,15 @@ test('large selections respect the 500-target limit and preserve a skipped workb
   assert.match(h.render().html, /1 selected/);
 });
 
-test('active worktrees can be archived but cannot be forgotten through the row dialog', async ctx => {
+test('actions dialog allows force delete while preserving archive behavior', async ctx => {
   const h = await harness(ctx);
+  for (const title of ['Protected', 'Queued', 'In progress']) {
+    h.click('Manage ' + title);
+    h.click('Delete session');
+    assert.equal(h.control(h.t('sessionForce'), 'input').checked, true);
+    h.click('Cancel');
+  }
   h.click('Manage Protected');
-  assert.ok(h.control('Delete local record').disabled);
   h.click('Archive in Octopus');
   await tick();
   assert.deepEqual(h.posts.at(-1), { action: 'archive', runId: id(3), turn: 2 });
@@ -237,4 +352,29 @@ test('active worktrees can be archived but cannot be forgotten through the row d
   h.click('Archive in both');
   await tick();
   assert.deepEqual(h.posts.at(-1), { action: 'nativeArchive', runId: id(1), turn: 2 });
+});
+
+test('failed single cleanup keeps the row visible and explains why', async ctx => {
+  const h = await harness(ctx);
+  h.skipped.add(id(3));
+  h.click('Delete Protected');
+  h.click('Delete');
+  await tick();
+  assert.match(h.render().html, /Worktree cleanup failed. The session record was kept/);
+  assert.ok(h.control('Delete Protected'));
+  assert.equal(h.loads(), 2);
+});
+
+test('Chinese quick presets and group confirmation explain the scope and receipt', async ctx => {
+  const h = await harness(ctx, 'zh');
+  h.pick('快速选择', 'cleanable');
+  assert.match(h.render().html, /已选 3 项/);
+  h.pick('快速选择', 'withWorktree');
+  assert.match(h.render().html, /已选 1 项/);
+  h.click('删除全部 · 5');
+  assert.ok(h.control('强制删除关联 Worktree 与运行中任务', 'input').checked);
+  assert.match(h.render().html, /DSH 主会话本身不受影响/);
+  h.click('删除');
+  await tick();
+  assert.match(h.render().html, /已删除 5 个子会话 · 已清理 1 个 Worktree · 已释放 15 MB/);
 });

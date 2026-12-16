@@ -7,7 +7,7 @@ export type GroupBy = 'owner' | 'project' | 'flat';
 export type SortBy = 'updatedAt' | 'createdAt' | 'storageBytes' | 'turns';
 export type SortDir = 'desc' | 'asc';
 export type SessionFilter = 'all' | 'live' | 'completed' | 'failed' | 'worktree' | 'cleanable';
-export type Preset = 'older7d' | 'older30d' | 'failed' | 'orphanOwners';
+export type Preset = 'older7d' | 'older30d' | 'failed' | 'orphanOwners' | 'cleanable' | 'withWorktree';
 
 function valid(value?: number): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -65,9 +65,14 @@ export function sessionRows(rows: readonly SessionSummary[], sessions: Workbench
 
 export type SessionRow = ReturnType<typeof sessionRows>[number];
 
+function hasWorktree(row: SessionRow) {
+  return row.activeWorktree || row.worktreeStatus === 'merged' || row.worktreeStatus === 'handed_off' ||
+    row.worktreeBytes !== undefined || !!row.branch;
+}
+
 export function sessionOverview(rows: readonly SessionRow[]) {
   const owners = new Set<string>(), historical = new Set<string>();
-  let live = 0, completed = 0, archived = 0, activeWorktrees = 0;
+  let live = 0, completed = 0, archived = 0, pending = 0, worktrees = 0, activeWorktrees = 0;
   let recordBytes = 0, worktreeBytes = 0, cleanable = 0, reclaimableBytes = 0;
   for (const row of rows) {
     if (row.live) live++;
@@ -75,13 +80,15 @@ export function sessionOverview(rows: readonly SessionRow[]) {
     if (row.owner) owners.add(row.owner);
     if (row.isOrphanOwner) historical.add(row.ownerKey);
     if (row.archived) archived++;
+    if (row.pending) pending++;
+    if (hasWorktree(row)) worktrees++;
     if (row.activeWorktree) activeWorktrees++;
     recordBytes += row.recordBytes;
     worktreeBytes += row.worktreeBytes ?? 0;
     if (isSessionSafelyDeletable(row)) { cleanable++; reclaimableBytes += row.recordBytes; }
   }
   return { total: rows.length, live, completed, failed: rows.length - live - completed, archived,
-    mainSessions: owners.size, historical: historical.size, activeWorktrees, recordBytes, worktreeBytes,
+    mainSessions: owners.size, historical: historical.size, pending, worktrees, activeWorktrees, recordBytes, worktreeBytes,
     totalBytes: recordBytes + worktreeBytes, cleanable, reclaimableBytes };
 }
 
@@ -108,7 +115,8 @@ export function filterSessions(rows: readonly SessionRow[], archived: boolean, s
 
 export function selectPreset(visible: readonly SessionRow[], preset: Preset, now: number) {
   return visible.filter(row => {
-    if (!isSessionSafelyDeletable(row)) return false;
+    if (preset === 'cleanable') return isSessionSafelyDeletable(row);
+    if (preset === 'withWorktree') return hasWorktree(row);
     if (preset === 'failed') return failed(row);
     if (preset === 'orphanOwners') return row.isOrphanOwner;
     return now - row.updatedAt > (preset === 'older7d' ? 7 : 30) * 86400000;

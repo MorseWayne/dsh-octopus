@@ -31,6 +31,7 @@ import {
 } from '../local-agent-worktree.ts';
 import { manualMerge } from '../manual-merge.ts';
 import { sameOriginLoginWorkbench } from '../opencode-account-route.ts';
+import { forceRemoveRunWorktree } from '../worktree/force-remove.ts';
 import { reviewEdit } from '../opencode-worktree.ts';
 
 export interface RouteActionsHost {
@@ -56,6 +57,21 @@ export interface RouteActionsHost {
   reviewStorageForCleanup(signal: AbortSignal, language?: 'en' | 'zh'): Promise<{ ok: true; snapshot: WorktreeStorageSnapshot; verdicts: SmartCleanupVerdict[] }>;
 }
 
+function cancelAndWait(tracker: LocalAgentRunTracker, runId: string, turn?: number) {
+  // Cancellation signals the producer; wait for its terminal snapshot before
+  // removing its worktree or the record that makes it visible to the user.
+  return new Promise<boolean>(resolve => {
+    let done = false;
+    const finish = (value: boolean) => { if (done) return; done = true; clearTimeout(timer); unsubscribe(); resolve(value); };
+    const check = () => { const current = tracker.get(runId, false); if (!current || !isLocalAgentRunLive(current.phase)) finish(true); };
+    const unsubscribe = tracker.subscribe(change => { if (change.runId === runId) check(); });
+    const timer = setTimeout(() => finish(false), 10_000);
+    const outcome = tracker.cancel(runId, 'Deleted from UI', turn);
+    check();
+    if (outcome !== 'requested' && !done) finish(false);
+  });
+}
+
 export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentRouteActions {
   return {
     sessions: async (input, signal) => {
@@ -67,9 +83,14 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
         effectiveLocalAgentsConfig(host.config().localAgents),
         AbortSignal.any([signal, host.lifetimeSignal]),
         busy,
+        {
+          cancelAndWait: (id, turn) => cancelAndWait(host.tracker, id, turn),
+          removeWorktree: (run, forgotten) => forceRemoveRunWorktree(host, run, forgotten),
+        },
       );
       return 'targets' in input ? host.withSessionWrites(input.targets.map(target => target.runId), manage)
-        : host.withWorktreeWrite(input.runId, manage);
+        : input.action === 'forget' ? host.withSessionWrites([input.runId], manage)
+        : host.withWorktreeWrite(input.runId, () => manage());
     },
     allowFollowUp: (runId, request, path) => {
       const run = host.tracker.get(runId, false);
@@ -91,18 +112,7 @@ export function buildLocalAgentRouteActions(host: RouteActionsHost): LocalAgentR
       if (options?.onlySettled && (isLocalAgentRunLive(run.phase) || run.worktree?.status === 'active'))
         return { ok: false as const, status: 409, error: 'Run is active or has an unmerged worktree' };
       if (isLocalAgentRunLive(run.phase)) {
-        // Cancellation signals the producer; wait for its terminal snapshot before
-        // removing its worktree or the record that makes it visible to the user.
-        const stopped = await new Promise<boolean>(resolve => {
-          let done = false;
-          const finish = (value: boolean) => { if (done) return; done = true; clearTimeout(timer); unsubscribe(); resolve(value); };
-          const check = () => { const current = host.tracker.get(runId, false); if (!current || !isLocalAgentRunLive(current.phase)) finish(true); };
-          const unsubscribe = host.tracker.subscribe(change => { if (change.runId === runId) check(); });
-          const timer = setTimeout(() => finish(false), 10_000);
-          const outcome = host.tracker.cancel(runId, 'Deleted from UI');
-          check();
-          if (outcome !== 'requested' && !done) finish(false);
-        });
+        const stopped = await cancelAndWait(host.tracker, runId, run.turns);
         if (!stopped) return { ok: false as const, status: 409, error: 'Could not stop the running agent; the task was preserved' };
         run = host.tracker.get(runId, false);
         if (!run) return { ok: false as const, status: 404, error: 'Run not found' };

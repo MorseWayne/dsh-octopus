@@ -3,6 +3,7 @@ import * as React from 'react';
 const paths = {
   search: <><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.2 3.2"/></>,
   branch: <><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5c0 4-8 2-8 6"/></>,
+  warning: <path d="M8 1.8 14.5 14h-13L8 1.8ZM8 6v3.5M8 11.6v.1"/>,
   trash: <><path d="M3 4.5h10M6 4.5V3h4v1.5M5 6.5v6h6v-6M7 7.5v3.5M9 7.5v3.5"/></>,
   chevron: <path d="m6 4 4 4-4 4"/>,
   session: <path d="M3 3.5h10v7H8l-3 2v-2H3z"/>,

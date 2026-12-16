@@ -464,3 +464,95 @@ test('route skips an occupied checkout and acquires shared repository keys once 
   const { batch } = await sessions({ action: 'batchArchive', targets: targets.slice(0, 2) }, signal);
   assert.equal(batch?.succeeded, 2);
 });
+
+test('only forget actions accept boolean force, with safe defaults and bounded cancellation', async t => {
+  const tracker = new LocalAgentRunTracker();
+  const tools = new LocalAgentTools({ logger: { warn() {} } } as never,
+    { config: createDefaultRoutingConfig, root: () => true }, { tracker });
+  const route = sessionsRoute(tools.routeActions().sessions!);
+  const origin = 'https://octopus.test';
+  const post = (body: unknown) => route.fetch(new Request(origin + '/' + SESSION_PATH, {
+    method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const runId = tracker.start(task);
+  const target = { runId, turn: 1 };
+  const targets = [target];
+  const batch = { action: 'batchForget', targets };
+  tracker.enqueuePrompt(runId, { prompt: 'queued' });
+  let cancelled = 0;
+  tracker.setCancel(runId, () => { cancelled++; });
+  for (const action of ['batchArchive', 'batchRestore'])
+    assert.equal((await post({ action, targets, force: true })).status, 400);
+  for (const force of [0, 'true', null]) {
+    assert.equal((await post({ ...batch, force })).status, 400);
+    assert.equal((await post({ action: 'forget', ...target, force })).status, 400);
+  }
+  for (const request of [batch, { ...batch, force: false }])
+    assert.deepEqual((await (await post(request)).json()).batch.skipped, [{ runId, reason: 'live' }]);
+  assert.equal((await post({ ...target, action: 'forget', turn: 2, force: true })).status, 409);
+  const release = tracker.pinImages(runId, []);
+  assert.deepEqual((await (await post({ ...batch, force: true })).json()).batch.skipped, [{ runId, reason: 'busy' }]);
+  release();
+  assert.equal(cancelled, 0);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = post({ ...batch, force: true });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(cancelled, 1);
+  assert.equal(tracker.get(runId)?.queuedPrompts, undefined);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual((await (await pending).json()).batch, {
+    action: 'batchForget', requested: 1, succeeded: 0, skipped: [{ runId, reason: 'live' }],
+    freedBytes: 0, freedWorktrees: 0,
+  });
+  assert.ok(tracker.get(runId));
+  tracker.finish(runId, { phase: 'killed' });
+  assert.deepEqual(await (await post({ action: 'forget', ...target, force: true })).json(), { sessions: [] });
+});
+
+test('force holds session locks through cleanup, isolates failures and only forgets committed OpenCode logins', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const targets = [1, 2].map(() => {
+    const runId = tracker.start({ ...task, agent: 'opencode' });
+    tracker.finish(runId, { phase: 'completed' });
+    return { runId, turn: 1 };
+  });
+  const forgotten: string[] = [];
+  const adapter = createCodexAdapter();
+  const adapters = new AgentAdapterRegistry([{ ...adapter, manifest: { ...adapter.manifest, id: 'opencode' },
+    nativeLogin: { async load() {}, project: base => base, forget: id => forgotten.push(id) } }]);
+  const result = await manageSession({ action: 'batchForget', targets, force: true }, tracker, adapters, config, signal, undefined, {
+    async cancelAndWait() { throw new Error('unexpected cancellation'); },
+    async removeWorktree(run) {
+      assert.ok(tracker.get(run.runId));
+      assert.equal(tracker.prepareResume(run.runId, 'race'), undefined);
+      assert.equal((await tracker.batchEditSessions('batchForget', targets)).batch.succeeded, 0);
+      if (run.runId === targets[0]!.runId) throw new Error('filesystem failure');
+      return { removed: false };
+    },
+  });
+  assert.deepEqual(result.batch?.skipped, [{ runId: targets[0]!.runId, reason: 'worktree_failed' }]);
+  assert.equal(result.batch?.succeeded, 1);
+  assert.deepEqual(forgotten, [targets[1]!.runId]);
+  assert.equal(result.sessions[0]?.runId, targets[0]!.runId);
+});
+
+test('force rechecks image pins before publishing the whole batch', async () => {
+  const tracker = new LocalAgentRunTracker();
+  const targets = [1, 2].map(() => {
+    const runId = tracker.start(task);
+    tracker.finish(runId, { phase: 'completed' });
+    return { runId, turn: 1 };
+  });
+  let release: (() => void) | undefined;
+  const { batch } = await tracker.batchEditSessions('batchForget', targets, undefined, {
+    async cancelAndWait() { return false; },
+    async removeWorktree(run) {
+      if (run.runId === targets[1]!.runId) release = tracker.pinImages(targets[0]!.runId, []);
+      return { removed: false };
+    },
+  });
+  assert.deepEqual(batch.skipped, [{ runId: targets[0]!.runId, reason: 'busy' }]);
+  assert.equal(batch.succeeded, 1);
+  assert.ok(tracker.get(targets[0]!.runId));
+  release?.();
+});

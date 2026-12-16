@@ -32,6 +32,7 @@ export function sessionSummary(run: LocalAgentRunSnapshot, storage?: SessionStor
     updatedAt: run.finishedAt ?? run.updatedAt, turns: run.turns ?? 1, phase: run.phase,
     archived: !!run.sessionArchived, live: isLocalAgentRunLive(run.phase),
     pending: !!run.queuedPrompts?.length || !!run.worktree && pendingPublication(run.worktree),
+    ...(run.worktree && { worktreeStatus: run.worktree.status }),
     activeWorktree: run.worktree?.status === 'active',
     ...(createdAt !== undefined && { createdAt }),
     ...(durationMs !== undefined && { durationMs }),
@@ -46,18 +47,21 @@ export function isSessionSafelyDeletable(row: Pick<SessionSummary, 'live' | 'pen
   return !row.live && !row.pending && !row.activeWorktree;
 }
 
-export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy';
+export type SessionBatchSkipReason = 'missing' | 'stale' | 'live' | 'pending' | 'active_worktree' | 'busy' | 'worktree_failed';
 export type SessionBatchResult = {
   action: 'batchArchive' | 'batchRestore' | 'batchForget';
   requested: number;
   succeeded: number;
   skipped: Array<{ runId: string; reason: SessionBatchSkipReason }>;
   freedBytes: number;
+  freedWorktrees?: number;
 };
 
 export type SessionAction =
   | { action: 'list' }
-  | { action: SessionBatchResult['action']; targets: Array<{ runId: string; turn: number }>; runId?: never }
-  | { action: 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore' | 'forget'; runId: string; turn: number }
+  | { action: 'batchForget'; targets: Array<{ runId: string; turn: number }>; force?: boolean; runId?: never }
+  | { action: 'batchArchive' | 'batchRestore'; targets: Array<{ runId: string; turn: number }>; runId?: never }
+  | { action: 'open' | 'archive' | 'restore' | 'sync' | 'nativeArchive' | 'nativeRestore'; runId: string; turn: number }
+  | { action: 'forget'; runId: string; turn: number; force?: boolean }
   | { action: 'rename'; runId: string; turn: number; title: string; native: boolean };
-export type SessionResult = { sessions: SessionSummary[]; batch?: SessionBatchResult; native?: 'named' | 'imported' | 'archived' | 'restored' };
+export type SessionResult = { sessions: SessionSummary[]; batch?: SessionBatchResult; freedWorktree?: boolean; native?: 'named' | 'imported' | 'archived' | 'restored' };

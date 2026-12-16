@@ -352,14 +352,14 @@ async function assertOrdinaryIndex(cwd: string, env = process.env, includeOthers
 }
 
 
-function coverageRetentionPath(baseDir: string, path: string, identity: string) {
+export function coverageRetentionPath(baseDir: string, path: string, identity: string) {
   const key = createHash('sha256').update(JSON.stringify([resolve(path), identity])).digest('hex');
   return join(dirname(baseDir), 'ai-covered-worktrees', key);
 }
 
 // Keep an identity-bound marker outside the checkout even when the tracker
 // archives or evicts its receipt. TTL must never treat that checkout as unused.
-function retentionPath(baseDir: string, path: string, identity: string) {
+export function retentionPath(baseDir: string, path: string, identity: string) {
   return join(dirname(baseDir), 'manual-merge-retained', basename(coverageRetentionPath(baseDir, path, identity)));
 }
 

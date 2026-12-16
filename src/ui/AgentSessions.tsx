@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchResult, type SessionSummary } from '../core/agent-sessions.ts';
+import { isSessionSafelyDeletable, sessionSummary, type SessionAction, type SessionBatchResult } from '../core/agent-sessions.ts';
 import type { LocalAgentRunSnapshot } from '../core/local-agent-runs.ts';
 import { formatLocalAgentLabel } from '../core/local-agents.ts';
 import { sessionRequest, type createWorktreeStorageView } from './local-agent-runs-client.ts';
@@ -21,21 +21,26 @@ type Props = {
   storageView?: Pick<ReturnType<typeof createWorktreeStorageView>, 'cached' | 'load'> | undefined;
 };
 type Dialog = { kind: 'actions' | 'rename' | 'nativeArchive'; row: SessionRow }
-  | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string };
+  | { kind: 'forget' | 'batchForget'; items: SessionRow[]; label?: string; scope?: 'owner' | 'group' };
 type Act = (input: SessionAction) => void;
 const groups = { owner: 'sessionOwnerMode', project: 'sessionProjectMode', flat: 'sessionFlat' } as const;
 const sorts = { updatedAt: 'sessionUpdated', createdAt: 'sessionCreated', storageBytes: 'sessionSize', turns: 'sessionTurnCount' } as const;
 const filters = { all: 'octopusAll', live: 'octopusRunning', completed: 'localAgentsPhaseCompleted',
   failed: 'sessionInactive', worktree: 'sessionWorktree', cleanable: 'sessionCleanable' } as const;
-const presets = { older7d: 'sessionWeek', older30d: 'sessionMonth', failed: 'sessionInactive', orphanOwners: 'sessionPastOnly' } as const;
+const presets = { cleanable: 'sessionAllSafe', withWorktree: 'sessionAllTrees',
+  older7d: 'sessionWeek', older30d: 'sessionMonth', failed: 'sessionInactive', orphanOwners: 'sessionPastOnly' } as const;
 const target = (row: SessionRow) => ({ runId: row.runId, turn: row.turns });
-const selectable = (row: SessionRow) => !row.live && !row.pending;
+const forgetDialog = (row: SessionRow): Dialog => ({ kind: 'forget', items: [row], label: row.title });
 
 function receipt(t: Translate, batch: SessionBatchResult) {
-  const key = batch.action === 'batchForget' ? 'sessionDeletedCount' :
-    batch.action === 'batchArchive' ? 'sessionArchivedCount' : 'sessionRestoredCount';
-  return t(key, { count: batch.succeeded, size: formatBytes(batch.freedBytes) }) +
-    (batch.skipped.length ? ' · ' + t('sessionSkipped', { count: batch.skipped.length }) : '');
+  const parts = [t(batch.action === 'batchForget' ? 'sessionDeletedCount' :
+    batch.action === 'batchArchive' ? 'sessionArchivedCount' : 'sessionRestoredCount', { count: batch.succeeded })];
+  if (batch.freedWorktrees) parts.push(t('sessionFreedTrees', { count: batch.freedWorktrees }));
+  if (batch.action === 'batchForget') parts.push(t('sessionFreed', { size: formatBytes(batch.freedBytes) }));
+  if (batch.skipped.length) parts.push(t('sessionSkipped', { count: batch.skipped.length }));
+  const failures = batch.skipped.filter(item => item.reason === 'worktree_failed').length;
+  if (failures) parts.push(t('sessionTreeFailures', { count: failures }));
+  return parts.join(' · ');
 }
 
 function useSessions({ runs, refresh, t, storageView }: Props) {
@@ -80,7 +85,8 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
             return items.every(item => {
               const next = latest.get(item.runId);
               return next && next.turns === item.turns && next.archived === item.archived &&
-                next.live === item.live && next.pending === item.pending && next.activeWorktree === item.activeWorktree;
+                next.live === item.live && next.pending === item.pending && next.activeWorktree === item.activeWorktree &&
+                next.worktreeStatus === item.worktreeStatus && next.branch === item.branch;
             }) ? previous : undefined;
           });
           return;
@@ -94,22 +100,27 @@ function useSessions({ runs, refresh, t, storageView }: Props) {
           batch.requested += part.requested;
           batch.succeeded += part.succeeded;
           batch.freedBytes += part.freedBytes;
+          batch.freedWorktrees = (batch.freedWorktrees ?? 0) + (part.freedWorktrees ?? 0);
           batch.skipped.push(...part.skipped);
           if (part.action !== 'batchRestore' && request.targets.some(item => item.runId === selected) &&
               !part.skipped.some(item => item.runId === selected)) selectWorkbenchRun();
         } else {
           if (selected === request.runId && ['forget', 'archive', 'nativeArchive'].includes(request.action)) selectWorkbenchRun();
-          notify(t(result.native === 'imported' ? 'sessionImported' : result.native === 'named' ? 'sessionSynced' : 'sessionSaved'));
+          if (request.action === 'forget') notify(t(result.freedWorktree ? 'sessionDeletedTree' : 'sessionDeleted'));
+          else notify(t(result.native === 'imported' ? 'sessionImported' : result.native === 'named' ? 'sessionSynced' : 'sessionSaved'));
         }
       }
       if (batch) notify(receipt(t, batch));
     } catch (error) {
+      const code = error instanceof Error ? error.message : '';
       if (!controller.signal.aborted) notify((batch ? receipt(t, batch) + ' · ' : '') +
-        t(error instanceof Error && error.message === 'native_unavailable' ? 'sessionNativeFailed' : 'sessionFailed'));
+        t(code === 'native_unavailable' ? 'sessionNativeFailed' : code === 'worktree_failed' ? 'sessionTreeFailed' :
+          code === 'live' ? 'sessionStopFailed' : 'sessionFailed'));
     } finally {
       if (pending.current === controller) {
         pending.current = null;
         setBusy(false);
+        if (input.action === 'forget' || input.action === 'batchForget') reload(n => n + 1);
         if (input.action !== 'list') { setDialog(undefined); refresh(); }
       }
     }
@@ -139,14 +150,19 @@ function SessionDialog({ dialog, show, close, act, t, busy }: {
   const codex = row?.agent === 'codex' && !!row.threadId;
   const [title, setTitle] = React.useState(row?.title ?? '');
   const [native, setNative] = React.useState(codex);
+  const [force, setForce] = React.useState(true);
   const [copied, setCopied] = React.useState('');
   const heading = t(dialog.kind === 'actions' ? 'sessionMore' : dialog.kind === 'rename' ? 'sessionRename'
-    : dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : 'sessionConfirm');
+    : dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : dialog.kind === 'forget' ? 'sessionConfirmOne' : 'sessionConfirm');
   const copy = async (id: string) => {
     try { await navigator.clipboard.writeText(id); setCopied(t('sessionCopied')); }
     catch { setCopied(t('sessionCopyFailed')); }
   };
-  const safe = 'items' in dialog ? dialog.items.filter(isSessionSafelyDeletable) : [];
+  const items = 'items' in dialog ? dialog.items : [];
+  const stats = sessionOverview(items);
+  const safe = items.filter(isSessionSafelyDeletable);
+  const itemsToDelete = force ? items : safe;
+  const estimate = force ? stats.totalBytes : stats.reclaimableBytes;
   const label = 'items' in dialog ? dialog.label : dialog.row.title;
   return <WorkbenchModal title={heading} close={close}>
     <div className="oct-modal-head"><h2>{heading}</h2>
@@ -160,17 +176,16 @@ function SessionDialog({ dialog, show, close, act, t, busy }: {
       {copied && <span role="status">{copied}</span>}
       {codex && !row.accountId && /^[a-f0-9-]{36}$/i.test(row.threadId!) &&
         <a href={'codex://threads/' + encodeURIComponent(row.threadId!)}>{t('sessionCodex')} ↗</a>}
-      {!selectable(row) ? <p>{t('sessionPending')}</p> : <fieldset disabled={busy}>
+      {row.live || row.pending ? <p>{t('sessionPending')}</p> : <fieldset disabled={busy}>
         <button type="button" onClick={() => show({ kind: 'rename', row })}>{t('sessionRename')}</button>
         {codex && <button type="button" onClick={() => act({ ...target(row), action: 'sync' })}>{t('sessionSync')}</button>}
         <button type="button" onClick={() => act({ ...target(row), action: row.archived ? 'restore' : 'archive' })}>
           {t(row.archived ? 'sessionRestore' : 'sessionLocalArchive')}</button>
         {codex && <button type="button" onClick={() => row.archived ? act({ ...target(row), action: 'nativeRestore' })
           : show({ kind: 'nativeArchive', row })}>{t(row.archived ? 'sessionNativeRestore' : 'sessionNativeArchive')}</button>}
-        <button type="button" className="oct-sm-danger" disabled={!isSessionSafelyDeletable(row)}
-          onClick={() => show({ kind: 'forget', items: [row], label: row.title })}>{t('sessionForget')}</button>
-        {row.activeWorktree && <small>{t('sessionNoDelete')}</small>}
       </fieldset>}
+      <button type="button" className="oct-sm-danger" disabled={busy}
+        onClick={() => show(forgetDialog(row))}>{t('sessionForget')}</button>
     </div>}
     {row && dialog.kind === 'rename' && <form onSubmit={event => {
       event.preventDefault();
@@ -184,29 +199,44 @@ function SessionDialog({ dialog, show, close, act, t, busy }: {
         <button disabled={busy || !title.trim()} type="submit">{heading}</button></div>
     </form>}
     {'items' in dialog && <>
-      <div className="oct-sm-estimate">
-        <strong>{t('sessionEstimate', { count: safe.length })}</strong>
-        <span>{t('sessionDeleteSize', { size: formatBytes(sessionOverview(safe).recordBytes) })}</span>
-        {safe.length < dialog.items.length && <span>{t('sessionProtected', { count: dialog.items.length - safe.length })}</span>}
+      <div className="oct-sm-estimate" aria-live="polite">
+        <strong>{t('sessionEstimate', { count: itemsToDelete.length })}</strong>
+        <span>{t('sessionDeleteSize', { size: formatBytes(estimate) })}</span>
+        {force && stats.worktrees > 0 && <span>{t('sessionTreeCount', { count: stats.worktrees })}
+          {' · '}{t('sessionSplit', { records: formatBytes(stats.recordBytes),
+            trees: formatBytes(items.some(item => item.worktreeBytes !== undefined) ? stats.worktreeBytes : undefined) })}</span>}
+        {!force && <span>{t('sessionProtected', { count: stats.total - safe.length })}</span>}
       </div>
+      {stats.total > safe.length && <div className="oct-sm-warning" data-force={force}>
+        <label><input type="checkbox" checked={force} disabled={busy} aria-label={t('sessionForce')}
+          onChange={event => setForce(event.currentTarget.checked)}/>{t('sessionForce')}</label>
+        {force && <div><WorkbenchIcon name="warning"/><ul>
+          {stats.activeWorktrees > 0 && <li>{t('sessionForceActive', { count: stats.activeWorktrees })}</li>}
+          {stats.live > 0 && <li>{t('sessionForceLive', { count: stats.live })}</li>}
+          {stats.pending > 0 && <li>{t('sessionForcePending', { count: stats.pending })}</li>}
+        </ul></div>}
+      </div>}
       <p>{t('sessionForgetHint')}</p>
+      {force && stats.worktrees > stats.activeWorktrees && <p>{t('sessionRetainedHint')}</p>}
+      {!force && <p>{t('sessionKeepTrees')}</p>}
+      {dialog.scope === 'owner' && <p className="oct-sm-owner-note">{t(force ? 'sessionOwnerHint' : 'sessionOwnerSafeHint')}</p>}
     </>}
     {dialog.kind === 'nativeArchive' && <p>{t('sessionNativeHint')}</p>}
     {dialog.kind !== 'actions' && dialog.kind !== 'rename' && <div className="oct-modal-actions">
       <button type="button" disabled={busy} onClick={close}>{t('localAgentsWorktreeCancel')}</button>
-      <button type="button" className="oct-danger" disabled={busy || ('items' in dialog && !safe.length)}
+      <button type="button" className="oct-danger" disabled={busy || ('items' in dialog && !itemsToDelete.length)}
         onClick={() => {
           if (dialog.kind === 'nativeArchive') act({ action: 'nativeArchive', ...target(dialog.row) });
-          else if (dialog.kind === 'forget') act({ action: 'forget', ...target(safe[0]!) });
-          else act({ action: 'batchForget', targets: safe.map(target) });
+          else if (dialog.kind === 'forget') act({ action: 'forget', ...target(itemsToDelete[0]!), force });
+          else act({ action: 'batchForget', targets: itemsToDelete.map(target), force });
         }}>{t(dialog.kind === 'nativeArchive' ? 'sessionNativeArchive' : 'octopusDeleteAction')}</button>
     </div>}
   </WorkbenchModal>;
 }
 
-function SessionItem({ row, run, mode, t, busy, checked, toggle, act, more, refresh, now }: {
+function SessionItem({ row, run, mode, t, busy, checked, toggle, act, show, refresh, now }: {
   row: SessionRow; run: LocalAgentRunSnapshot | undefined; mode: GroupBy; t: Translate; busy: boolean;
-  checked: boolean; toggle: (checked: boolean) => void; act: Act; more: () => void; refresh: () => void; now: number;
+  checked: boolean; toggle: (checked: boolean) => void; act: Act; show: (dialog: Dialog) => void; refresh: () => void; now: number;
 }) {
   const locale = t('language');
   const state = row.live ? 'ongoing' : row.phase === 'completed' ? 'done' : row.phase === 'failed' ? 'error' : 'stopped';
@@ -216,20 +246,19 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, more, refr
     row.durationMs !== undefined && formatSessionDuration(row.durationMs, locale),
     row.totalTokens !== undefined && t('sessionTokens', { count: formatCompactTokens(row.totalTokens) }),
     mode !== 'project' && row.project && row.projectName, mode !== 'owner' && row.ownerTitle].filter(Boolean).join(' · ');
-  const hint = !selectable(row) ? t('sessionPending') : row.activeWorktree ? t('sessionNoDelete') : undefined;
-  const showMerge = !row.archived && selectable(row) && (row.activeWorktree || run?.worktree?.status === 'merged') &&
+  const showMerge = !row.archived && !row.live && !row.pending && (row.activeWorktree || run?.worktree?.status === 'merged') &&
     row.owner && run?.turns === row.turns && run.sessionId === row.owner &&
     run.worktree?.branch === row.branch && run.worktree?.repoRoot === row.project;
   return <article className="oct-sm-row" data-selected={checked} data-run-id={row.runId}>
-    <label title={hint} className="oct-sm-check"><input type="checkbox" aria-label={t('sessionSelectRow', { name: row.title })}
-      title={hint} checked={checked} disabled={busy || !selectable(row)} onChange={e => toggle(e.currentTarget.checked)}/></label>
+    <label className="oct-sm-check"><input type="checkbox" aria-label={t('sessionSelectRow', { name: row.title })}
+      checked={checked} disabled={busy} onChange={e => toggle(e.currentTarget.checked)}/></label>
     <span className="oct-run-dot" data-state={state} title={phase} role="img" aria-label={phase}/>
     <div className="oct-sm-main">
       <div className="oct-sm-title">
         <button type="button" className="oct-session-open" title={t('sessionOpen') + ' · ' + row.title}
           onClick={() => act({ action: 'open', ...target(row) })} disabled={busy}>{row.title}</button>
         {(state === 'error' || state === 'stopped') && <span className="oct-sm-tag" data-tone={state}>{phase}</span>}
-        {row.activeWorktree && <span className="oct-sm-tag" data-tone="worktree" title={t('sessionNoDelete')}>
+        {row.activeWorktree && <span className="oct-sm-tag" data-tone="worktree">
           <WorkbenchIcon name="branch"/>{t('sessionWorktree')}</span>}
         {row.archived && <span className="oct-sm-tag">{t('sessionArchive')}</span>}
         {showMerge && <ManualMergeButton t={t} className="oct-session-merge" run={run} disabled={busy} onChange={refresh}/>}
@@ -244,8 +273,11 @@ function SessionItem({ row, run, mode, t, busy, checked, toggle, act, more, refr
       {row.worktreeBytes !== undefined && <small title={t('sessionWorktreeSize', { size: formatBytes(row.worktreeBytes) })}>{t('sessionTreeHint')}</small>}
     </div>
     <time title={new Date(row.updatedAt).toLocaleString(locale)}>{formatCompactRelativeTime(row.updatedAt, now, locale)}</time>
+    <button className="oct-icon-button oct-sm-row-delete" type="button" disabled={busy} aria-haspopup="dialog"
+      aria-label={t('sessionDeleteRow', { name: row.title })} title={t('sessionForget')}
+      onClick={() => show(forgetDialog(row))}><WorkbenchIcon name="trash"/></button>
     <button className="oct-icon-button oct-sm-more" type="button" disabled={busy} aria-haspopup="dialog"
-      aria-label={t('sessionActions', { name: row.title })} title={t('sessionMore')} onClick={more}>⋯</button>
+      aria-label={t('sessionActions', { name: row.title })} title={t('sessionMore')} onClick={() => show({ kind: 'actions', row })}>⋯</button>
   </article>;
 }
 
@@ -273,9 +305,9 @@ export function AgentSessions(props: Props) {
   const isOpen = (group: typeof sections[number]) => expanded.get(group.key) ?? (filtered || group.live || recent.has(group.key));
   const allOpen = sections.every(isOpen);
   const current = new Map(runs.map(run => [run.runId, run]));
-  const selected = visible.filter(row => selectable(row) && selection.get(row.runId) === row.turns);
+  const selected = visible.filter(row => selection.get(row.runId) === row.turns);
   const selectedStats = sessionOverview(selected);
-  const protectedCount = selected.length - selectedStats.cleanable;
+  const archivable = selected.filter(row => !row.live && !row.pending);
   const now = Date.now();
 
   React.useEffect(() => {
@@ -289,7 +321,6 @@ export function AgentSessions(props: Props) {
     setSelection(prev => {
       const next = new Map(prev);
       for (const row of items) {
-        if (!selectable(row)) continue;
         if (checked) next.set(row.runId, row.turns);
         else next.delete(row.runId);
       }
@@ -352,6 +383,13 @@ export function AgentSessions(props: Props) {
       </div>
     </div>
     <div className="oct-sm-toolbar">
+      <label className="oct-sm-check oct-sm-all">
+        <input type="checkbox" aria-label={t('sessionSelectAll')} disabled={busy || !visible.length}
+          ref={el => { if (el) el.indeterminate = selected.length > 0 && selected.length < visible.length; }}
+          checked={visible.length > 0 && selected.length === visible.length}
+          onChange={e => toggle(visible, e.currentTarget.checked)}/>
+        {t('sessionSelectAll')}
+      </label>
       <div className="oct-sm-pills" role="group" aria-label={t('sessionStatus')}>
         {(Object.keys(filters) as SessionFilter[]).map(key => <button key={key} type="button"
           aria-pressed={status === key} onClick={() => setStatus(key)}>{t(filters[key])}</button>)}
@@ -375,13 +413,13 @@ export function AgentSessions(props: Props) {
     <div role="status" className="oct-sm-notice">{busy ? t('sessionBusy') : message}</div>
     {selected.length > 0 && <div className="oct-sm-bulk">
       <strong>{t('sessionSelected', { count: selected.length })}</strong>
-      <span>{selectedStats.cleanable ? t('sessionEligible', { count: selectedStats.cleanable, size: formatBytes(selectedStats.reclaimableBytes) })
-        : t('sessionNoDelete')}{!!protectedCount && ' · ' + t('sessionProtected', { count: protectedCount })}</span>
-      <button className="oct-sm-button" type="button" disabled={busy}
-        onClick={() => act({ action: archived ? 'batchRestore' : 'batchArchive', targets: selected.map(target) })}>
+      <span>{t('sessionReclaim', { size: formatBytes(selectedStats.totalBytes) })}
+        {selectedStats.worktrees > 0 && ' · ' + t('sessionTreeCount', { count: selectedStats.worktrees })}
+        {selectedStats.live > 0 && ' · ' + t('sessionLiveCount', { count: selectedStats.live })}</span>
+      <button className="oct-sm-button" type="button" disabled={busy || !archivable.length}
+        onClick={() => act({ action: archived ? 'batchRestore' : 'batchArchive', targets: archivable.map(target) })}>
         {t(archived ? 'sessionBatchRestore' : 'sessionBatchArchive')}</button>
-      <button type="button" className="oct-sm-button oct-sm-danger" disabled={busy || !selectedStats.cleanable}
-        title={!selectedStats.cleanable ? t('sessionNoDelete') : undefined}
+      <button type="button" className="oct-sm-button oct-sm-danger" disabled={busy}
         onClick={() => setDialog({ kind: 'batchForget', items: selected })}>
         <WorkbenchIcon name="trash"/>{t('sessionBatchForget')}</button>
       <button type="button" className="oct-icon-button" title={t('sessionDeselect')} aria-label={t('sessionDeselect')}
@@ -390,7 +428,7 @@ export function AgentSessions(props: Props) {
 
     {!sections.length && !busy && <p className="oct-empty">{t('sessionEmpty')}</p>}
     {sections.map(group => {
-      const choices = group.items.filter(selectable);
+      const choices = group.items;
       const count = choices.filter(row => selection.get(row.runId) === row.turns).length;
       const open = mode === 'flat' || isOpen(group);
       return <section key={group.key} className="oct-sm-group">
@@ -409,13 +447,15 @@ export function AgentSessions(props: Props) {
           </button>
           <span>{formatBytes(group.recordBytes)}</span>
           <time title={new Date(group.latest).toLocaleString(t('language'))}>{formatCompactRelativeTime(group.latest, now, t('language'))}</time>
-          {!!group.cleanable && <button className="oct-sm-clean" type="button" disabled={busy}
-            onClick={() => setDialog({ kind: 'batchForget', items: group.items, label: group.title })}>
-            {t('sessionCleanGroup')} · {group.cleanable}</button>}
+          {group.items.length > 0 && <button className="oct-sm-group-delete oct-sm-danger" type="button"
+            disabled={busy} aria-haspopup="dialog" title={t(mode === 'owner' ? 'sessionOwnerDeleteTitle' : 'sessionGroupDeleteTitle')}
+            onClick={() => setDialog({ kind: 'batchForget', items: group.items, label: group.title,
+              scope: mode === 'owner' ? 'owner' : 'group' })}>
+            <WorkbenchIcon name="trash"/>{t(mode === 'owner' ? 'sessionDeleteAll' : 'sessionDeleteGroup')} · {group.items.length}</button>}
         </header>}
         {open && group.items.map(row => <SessionItem key={row.runId} row={row} t={t} now={now} mode={mode}
-          run={current.get(row.runId)} busy={busy} checked={selection.get(row.runId) === row.turns && selectable(row)}
-          toggle={checked => toggle([row], checked)} act={act} more={() => setDialog({ kind: 'actions', row })} refresh={refresh}/>)}
+          run={current.get(row.runId)} busy={busy} checked={selection.get(row.runId) === row.turns}
+          toggle={checked => toggle([row], checked)} act={act} show={setDialog} refresh={refresh}/>)}
       </section>;
     })}
     {dialog && <SessionDialog key={dialog.kind} dialog={dialog} show={setDialog} close={() => { if (!busy) setDialog(undefined); }}

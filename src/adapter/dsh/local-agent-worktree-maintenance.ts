@@ -176,7 +176,7 @@ export class LocalAgentWorktreeMaintenance {
   // Serialize Host mutations through tracker persistence. Another tab may be
   // merging the same run, or a different worktree of the same base checkout.
   async withWorktreeWrite<T>(runId: string, action: () => Promise<T>): Promise<T> {
-    const repoRoot = this.deps.tracker.get(runId, false)?.worktree?.repoRoot;
+    const repoRoot = this.deps.tracker.sessionWorktree(runId)?.repoRoot;
     if (!repoRoot) return this.withWorktreeWrites([runId], action);
     const common = await commonGitDirectory(repoRoot).catch(() => undefined);
     const keys = common ? [repoRoot, 'git:' + common] : [repoRoot];
@@ -187,14 +187,17 @@ export class LocalAgentWorktreeMaintenance {
   // sessions sharing a checkout. Leave occupied keys to their current owner.
   async withSessionWrites<T>(runIds: string[], action: (busy: ReadonlySet<string>) => Promise<T>): Promise<T> {
     const roots = new Map<string, string | undefined>();
-    for (const id of new Set(runIds)) roots.set(id, this.deps.tracker.get(id, false)?.worktree?.repoRoot);
+    const busy = new Set<string>();
+    for (const id of new Set(runIds)) {
+      try { roots.set(id, this.deps.tracker.sessionWorktree(id)?.repoRoot); }
+      catch { busy.add(id); } // Never mutate a cold session under a guessed lock.
+    }
     const gitKeys = new Map<string, string>();
     for (const root of new Set(roots.values())) {
       if (!root) continue;
       const common = await commonGitDirectory(root).catch(() => undefined);
       if (common) gitKeys.set(root, 'git:' + common);
     }
-    const busy = new Set<string>();
     const keys = new Set<string>();
     for (const [id, root] of roots) {
       const key = root ?? id;
@@ -206,7 +209,14 @@ export class LocalAgentWorktreeMaintenance {
       keys.add(key);
       if (git) keys.add(git);
     }
-    return this.withWorktreeWrites(keys, () => action(busy));
+    return this.withWorktreeWrites(keys, () => {
+      // A live run may have acquired its first checkout during Git discovery.
+      for (const [id, root] of roots) {
+        const current = this.deps.tracker.get(id, false);
+        if (current && current.worktree?.repoRoot !== root) busy.add(id);
+      }
+      return action(busy);
+    });
   }
 
   async withWorktreeWrites<T>(keys: readonly string[] | Set<string>, action: () => Promise<T>): Promise<T> {

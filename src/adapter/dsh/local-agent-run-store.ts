@@ -118,7 +118,7 @@ export class LocalAgentRunStore {
       this.files.set(runId, file);
       const cold = savedSession && savedSession.runId === runId && typeof savedSession.title === 'string';
       const size = this.storage(runId);
-      if (cold && typeof savedSession.runBytes === 'number' && typeof savedSession.turnsBytes === 'number' &&
+      if (cold && (!savedSession.branch || savedSession.worktreeStatus) && typeof savedSession.runBytes === 'number' && typeof savedSession.turnsBytes === 'number' &&
           Number.isSafeInteger(savedSession.runBytes) && savedSession.runBytes > 0 &&
           Number.isSafeInteger(savedSession.turnsBytes) && savedSession.turnsBytes >= 0) {
         size.runBytes = savedSession.runBytes;
@@ -126,7 +126,7 @@ export class LocalAgentRunStore {
         this.saved.set(runId, { ...savedSession, storageBytes: size.runBytes + size.turnsBytes });
         continue;
       }
-      // Older v3 manifests have no sizes. Backfill once, preserving the cold
+      // Older v3 manifests lack sizes or worktree status. Backfill once, preserving the cold
       // reference even when its detail file is temporarily unavailable.
       size.turnsBytes = readTurnBytes(this.path, runId);
       try {

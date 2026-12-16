@@ -3,7 +3,7 @@ import { sessionSummary, type SessionBatchResult, type SessionBatchSkipReason } 
 import { openCodeMessage } from '../../core/opencode.ts';
 import { assessLocalDelivery, type LocalTaskReport, type LocalTurnReceipt } from '../../core/local-turn-receipt.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
+import { lstatSync, existsSync, readFileSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, fstatSync, readdirSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import {
   finalWorktreeReceipt,
@@ -54,6 +54,18 @@ interface MutableRunRecord {
   cancelling?: boolean;
   cancel?: ((reason?: string) => void) | undefined;
 }
+
+export interface ForceForget {
+  cancelAndWait(runId: string, turn: number): Promise<boolean>;
+  removeWorktree(run: LocalAgentRunSnapshot, forgotten: (id: string) => boolean): Promise<{ removed: boolean }>;
+}
+
+type ForgetCandidate = {
+  run: LocalAgentRunSnapshot;
+  turn: number;
+  hot: boolean;
+  root: string | undefined;
+};
 
 // A null entry forgets the run. Absent keys keep their current snapshot.
 type SessionEdits = Map<string, StoredRun | null>;
@@ -222,7 +234,9 @@ export class LocalAgentRunTracker {
 
   private deleteImages(runId: string): void {
     if (!this.storagePath || !/^lar-[a-f0-9]{12}$/.test(runId)) return;
-    rmSync(join(dirname(this.storagePath), 'images', runId), { recursive: true, force: true });
+    const root = join(dirname(this.storagePath), 'images');
+    if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory())
+      rmSync(join(root, runId), { recursive: true, force: true });
   }
 
   pinImages(runId: string, images: readonly LocalAgentImageAttachment[]): () => void {
@@ -249,7 +263,11 @@ export class LocalAgentRunTracker {
     const ids = new Set([...rec.transcript.flatMap(item => item.kind === 'user' ? item.images ?? [] : []), ...(rec.snapshot.queuedPrompts ?? []).flatMap(item => item.images ?? [])].map(item => item.id));
     for (const id of this.imagePins.get(runId)?.keys() ?? []) ids.add(id);
     const dir = join(dirname(this.storagePath), 'images', runId);
-    try { for (const name of readdirSync(dir)) { const match = /^([a-f0-9]{32})\.(png|jpg|gif|webp)$/.exec(name); if (match && !ids.has(match[1])) rmSync(join(dir, name), { force: true }); } } catch { /* Cleanup is best effort. */ }
+    try {
+      if (!lstatSync(dirname(dir), { throwIfNoEntry: false })?.isDirectory() ||
+          !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+      for (const name of readdirSync(dir)) { const match = /^([a-f0-9]{32})\.(png|jpg|gif|webp)$/.exec(name); if (match && !ids.has(match[1])) rmSync(join(dir, name), { force: true }); }
+    } catch { /* Cleanup is best effort. */ }
   }
 
   subscribe(listener: (change: LocalAgentTrackerChange) => void): () => void {
@@ -1306,6 +1324,11 @@ export class LocalAgentRunTracker {
       ...Array.from(this.store?.saved.values() ?? [], row => ({ ...row }))];
   }
 
+  // Read a cold receipt without reopening the run or evicting another session.
+  sessionWorktree(runId: string) {
+    return (this.records.get(runId)?.snapshot ?? this.store?.readSession(runId)?.snapshot)?.worktree;
+  }
+
   // Reload only a user-selected, previously settled run. Preserve the original
   // evidence, owner and turn references so all normal resume checks still run.
   openSession(runId: string) {
@@ -1328,9 +1351,11 @@ export class LocalAgentRunTracker {
     return this.get(runId, false);
   }
 
-  private sessionBlocker(run: LocalAgentRunSnapshot, turn: number, forget: boolean): SessionBatchSkipReason | undefined {
+  private sessionBlocker(run: LocalAgentRunSnapshot, turn: number, forget: boolean, force = false): SessionBatchSkipReason | undefined {
     if ((run.turns ?? 1) !== turn) return 'stale';
+    if (force && this.imagePins.has(run.runId)) return 'busy';
     if (isLocalAgentRunLive(run.phase)) return 'live';
+    if (force) return;
     if (run.queuedPrompts?.length || (run.worktree && pendingPublication(run.worktree))) return 'pending';
     if (forget) {
       if (run.worktree?.status === 'active') return 'active_worktree';
@@ -1357,16 +1382,16 @@ export class LocalAgentRunTracker {
   }
 
   async batchEditSessions(action: SessionBatchResult['action'], targets: Array<{ runId: string; turn: number }>,
-    busy?: ReadonlySet<string>): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[] }> {
+    busy?: ReadonlySet<string>, force?: ForceForget): Promise<{ batch: SessionBatchResult; forgottenOpenCodeRunIds: string[] }> {
     const batch: SessionBatchResult = { action, requested: 0, succeeded: 0, skipped: [], freedBytes: 0 };
     const forgottenOpenCodeRunIds: string[] = [];
     const edits: SessionEdits = new Map();
-    const seen = new Set<string>();
-    // No await between lock checks and publication. A concurrent native edit
-    // owns its lock until its callback and commit have both finished.
+    const seen = new Map<string, number>();
+    const pending = new Map<string, ForgetCandidate>();
+    if (force && action !== 'batchForget') throw new Error('invalid_session_action');
     for (const { runId, turn } of targets) {
       if (seen.has(runId)) continue;
-      seen.add(runId);
+      seen.set(runId, seen.size);
       const rec = this.records.get(runId);
       if (!rec && !this.store?.saved.has(runId)) {
         batch.skipped.push({ runId, reason: 'missing' });
@@ -1380,7 +1405,11 @@ export class LocalAgentRunTracker {
       try { if (!rec) saved = this.store?.readSession(runId); }
       catch { /* An unreadable shard cannot be safely modified. */ }
       const run = rec?.snapshot ?? saved?.snapshot;
-      const reason = run && this.sessionBlocker(run, turn, action === 'batchForget');
+      const reason = run && this.sessionBlocker(run, turn, action === 'batchForget', !!force);
+      if (force && run && (!reason || reason === 'live')) {
+        pending.set(runId, { run, turn, hot: !!rec, root: run.worktree?.repoRoot });
+        continue;
+      }
       if (!run || reason) {
         batch.skipped.push({ runId, reason: reason ?? 'busy' });
         continue;
@@ -1395,9 +1424,62 @@ export class LocalAgentRunTracker {
       }
     }
     batch.requested = seen.size;
-    batch.succeeded = seen.size - batch.skipped.length;
-    batch.freedBytes = this.commitSessionEdits(edits);
-    return { batch, forgottenOpenCodeRunIds };
+    // Hold every selected session lock through the single manifest commit.
+    for (const id of pending.keys()) this.sessionLocks.add(id);
+    try {
+      if (force) {
+        batch.freedWorktrees = await this.prepareForceForget(pending, force, edits, batch.skipped);
+        // A pin can arrive while another checkout in the batch is being removed.
+        for (const id of edits.keys()) {
+          const candidate = pending.get(id)!;
+          const reason = this.forceBlocker(candidate);
+          if (reason) {
+            edits.delete(id);
+            batch.skipped.push({ runId: id, reason });
+          } else if (candidate.run.agent === 'opencode') forgottenOpenCodeRunIds.push(id);
+        }
+        batch.skipped.sort((a, b) => seen.get(a.runId)! - seen.get(b.runId)!);
+      }
+      batch.succeeded = seen.size - batch.skipped.length;
+      batch.freedBytes = this.commitSessionEdits(edits);
+      return { batch, forgottenOpenCodeRunIds };
+    } finally {
+      for (const id of pending.keys()) this.sessionLocks.delete(id);
+    }
+  }
+
+  private forceBlocker({ run, hot, turn, root }: ForgetCandidate): SessionBatchSkipReason | undefined {
+    const current = hot ? this.records.get(run.runId)?.snapshot : run;
+    if (!current) return 'missing';
+    if (current !== run || current.worktree?.repoRoot !== root) return 'busy';
+    return this.sessionBlocker(current, turn, true, true);
+  }
+
+  private async prepareForceForget(pending: Map<string, ForgetCandidate>, force: ForceForget,
+    edits: SessionEdits, skipped: SessionBatchResult['skipped']) {
+    // Start cancellations together so even a large batch has one bounded wait.
+    const timedOut = new Set<string>();
+    await Promise.all(Array.from(pending, async ([id, { run, turn }]) => {
+      if (!isLocalAgentRunLive(run.phase)) return;
+      if (run.queuedPrompts?.length) this.clearQueuedPrompts(id);
+      if (!await force.cancelAndWait(id, turn).catch(() => false)) timedOut.add(id);
+    }));
+
+    let removed = 0;
+    for (const [runId, candidate] of pending) {
+      const reason = this.forceBlocker(candidate) ?? (timedOut.has(runId) ? 'live' : undefined);
+      if (reason) {
+        skipped.push({ runId, reason });
+        continue;
+      }
+      try {
+        if ((await force.removeWorktree(candidate.run, id => edits.has(id))).removed) removed++;
+        edits.set(runId, null);
+      } catch {
+        skipped.push({ runId, reason: 'worktree_failed' });
+      }
+    }
+    return removed;
   }
 
   async editSession<T>(runId: string, turn: number, edit: (run: LocalAgentRunSnapshot) =>
