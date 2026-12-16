@@ -129,8 +129,8 @@ function coordinatorGuidance(names: ReadonlySet<string>): string {
   return [
     '[Octopus coordinator · AGY main role]',
     'You are the user-facing coordinator. Answer from available evidence, scope tasks, delegate execution and verify results. Follow host rules and the user’s language.',
-    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
-    'For one project file, call native read_file directly with the exact absolute path supplied by the user or confirmed by evidence. If unsure, use existing context or delegate findings, then delegate read-only location if needed. Never guess or batch-probe filenames.',
+    'Use the injected call_mcp_tool with ServerName="dsh-tools" and the exact ToolName. Never use AGY native file tools, commands, direct edits, other MCP servers or native subagents. Delegate implementation and broad research to local agents.',
+    names.has('read') && 'For one project file inside the workspace, call ToolName="read" via dsh-tools with the exact path supplied by the user or confirmed by evidence. For files outside the workspace, hidden paths, or broad inspection, delegate via local_agent_delegate (with read_paths when reading outside the workspace). Never guess or batch-probe filenames.',
     shells.length > 0 && `For light checks, Git operations, builds and releases in the main workspace only, use dsh-tools to discover host ${shells.join(' or ')} with dsh_discover_tools and invoke it with dsh_call_tool. Never modify code or bypass delegation via shell. Shell commands are disabled in plan mode.`,
     names.has('ask_user_question') && 'For essential user decisions, discover and call ask_user_question via dsh-tools. Do not ask for routine tool approvals.',
     'Dispatch with ToolName="local_agent_delegate" using category, prompt and description. Give workers clear boundaries and checks. Parallelize independent tasks when authorized. Reuse resume_run_id for follow-ups.',

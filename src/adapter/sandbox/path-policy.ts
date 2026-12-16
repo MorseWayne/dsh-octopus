@@ -385,3 +385,73 @@ export function isSafeReadTarget(
   }
   return isWithinAdditionalReadRoots(target, workspaceRoot, additionalReadRoots, stateDir);
 }
+
+/**
+ * Fail-closed check for coordinator single-file access: requires a physical, non-symlink,
+ * single-link regular file inside `workspaceRoot` with no sensitive or hidden segments
+ * (except direct root `.github/workflows/*.ya?ml`) and outside managed account stores.
+ */
+export function isPhysicalWorkspaceFile(workspaceRoot: string, targetPath: string): boolean {
+  if (
+    !workspaceRoot ||
+    typeof targetPath !== 'string' ||
+    !targetPath.trim() ||
+    /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(targetPath) ||
+    targetPath.endsWith(path.sep) ||
+    targetPath.endsWith('/')
+  ) {
+    return false;
+  }
+  const resolvedRoot = path.resolve(workspaceRoot);
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(resolvedRoot);
+  } catch {
+    return false;
+  }
+  let candidate: string;
+  if (path.isAbsolute(targetPath)) {
+    const normalized = path.normalize(targetPath);
+    if (normalized !== targetPath) return false;
+    if (resolvedRoot !== realRoot && (normalized === resolvedRoot || normalized.startsWith(resolvedRoot + path.sep))) {
+      candidate = realRoot + normalized.slice(resolvedRoot.length);
+    } else {
+      candidate = normalized;
+    }
+  } else {
+    candidate = path.resolve(realRoot, targetPath);
+  }
+  const rel = path.relative(realRoot, candidate);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  const parts = rel.split(path.sep);
+  const workflow =
+    parts.length === 3 &&
+    parts[0] === '.github' &&
+    parts[1] === 'workflows' &&
+    /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!);
+  if (parts.some((part, i) => !part || part === '.' || part === '..' || isSensitivePathSegment(part) || (part.startsWith('.') && !(workflow && i === 0)))) {
+    return false;
+  }
+  let current = realRoot;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!);
+    const expectFile = i === parts.length - 1;
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (info.isSymbolicLink() || (expectFile ? !info.isFile() || info.nlink !== 1 : !info.isDirectory())) {
+      return false;
+    }
+  }
+  try {
+    if (realpathSync(current) !== current) return false;
+  } catch {
+    return false;
+  }
+  return !isCodexAccountPath(current);
+}

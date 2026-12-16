@@ -32,11 +32,6 @@ export function logDiagnostic(log: ((msg: string) => void) | undefined, msg: str
   try { log?.(msg) } catch { /* Observation must not affect dispatch, outcome or retries. */ }
 }
 
-// The client observes the actual decision before serializing it. Keep policy reasons
-// off the wire and discard them automatically if cancellation replaces the result.
-export type CoordinatorReadDenial = 'missing_file' | 'blocked'
-export const coordinatorReadDenials = new WeakMap<RequestPermissionResult, CoordinatorReadDenial>()
-
 type ToolStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 function bucket(status: ToolStatus) { return status === 'completed' || status === 'failed' ? status : 'unfinished' }
 
@@ -55,7 +50,6 @@ export class PromptDiagnostics {
   permissionRequests = 0
   allowed = 0
   denied = 0
-  private readonly readDenials: Partial<Record<CoordinatorReadDenial, number>> = {}
   cancelled = 0
   otherSelections = 0
   lateUpdates = 0
@@ -111,16 +105,8 @@ export class PromptDiagnostics {
     if (interaction) { this.otherSelections++; return }
     const kind = Array.isArray(req.options) ? req.options.find(o => o?.optionId === outcome.optionId)?.kind : undefined
     if (kind === 'allow_once' || kind === 'allow_always') { this.allowed++; record(true) }
-    else if (kind === 'reject_once' || kind === 'reject_always') {
-      this.denied++
-      const reason = coordinatorReadDenials.get(result)
-      if (reason) this.readDenials[reason] = (this.readDenials[reason] ?? 0) + 1
-      record(false)
-    } else this.otherSelections++ // Non-binary ACP choices are not tool authorizations.
-  }
-
-  get onlyMissingReadDenials(): boolean {
-    return this.denied > 0 && !this.cancelled && this.readDenials.missing_file === this.denied
+    else if (kind === 'reject_once' || kind === 'reject_always') { this.denied++; record(false) }
+    else this.otherSelections++ // Non-binary ACP choices are not tool authorizations.
   }
 
   summary(log: ((msg: string) => void) | undefined, context: {
@@ -140,7 +126,6 @@ export class PromptDiagnostics {
       thoughtChunks: this.thoughtChunks, thoughtChars: this.thoughtChars, nativeTools, completed: this.completed,
       failed: this.failed, unfinished: this.unfinished, reverseMcpCalls: this.reverseMcpCalls,
       permissionRequests: this.permissionRequests, allowed: this.allowed, denied: this.denied, cancelled: this.cancelled,
-      ...(Object.keys(this.readDenials).length && { coordinatorReadDenials: { source: 'octopus_auto_policy', ...this.readDenials } }),
       otherSelections: this.otherSelections, lateUpdates: this.lateUpdates, lateActivityUpdates: this.lateActivityUpdates,
       lateTextChars: this.lateTextChars, ...(this.droppedToolFrames ? { droppedToolFrames: this.droppedToolFrames } : {}) })}`)
   }

@@ -679,8 +679,11 @@ export class ReverseMcpBridge {
   }
 
   private async previewHostResult(name: string, result: BridgeToolResult, coordinator: boolean): Promise<BridgeToolResult> {
-    // A history page contains up to 4096 UTF-16 units plus its offset marker.
-    const defaultLimit = coordinator && name === READ_HISTORY_TOOL_NAME ? 13_000 : 6_500
+    // A history page contains up to 4096 UTF-16 units plus its offset marker;
+    // coordinator single-file reads use DSH `read` pagination directly without native spill files.
+    const defaultLimit = coordinator
+      ? name === READ_HISTORY_TOOL_NAME ? 13_000 : name === 'read' ? 24_000 : 6_500
+      : 6_500
     const limit = Math.floor(this.opts.maxInlineTextBytes ?? defaultLimit)
     if (!Number.isFinite(limit) || limit <= 0) return result
     const texts = result.content.flatMap(block => block.type === 'text' ? [block.text] : [])

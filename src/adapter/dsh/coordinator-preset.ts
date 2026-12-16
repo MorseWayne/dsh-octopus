@@ -1,12 +1,10 @@
-import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import { MIRROR_TOOL_NAME, READ_HISTORY_TOOL_NAME } from '../../core/agy-types.ts';
 import { COORDINATOR_PRESET, isCoordinatorTool } from '../../core/coordinator.ts';
-import { hasSensitiveTargetInRoots, isWithinRoots } from '../sandbox/path-policy.ts';
+import { isPhysicalWorkspaceFile } from '../sandbox/path-policy.ts';
 
 export const name = 'octopus-coordinator-tools';
 export const inject = ['agents', 'tools', 'workingDirectory'];
@@ -71,18 +69,15 @@ function guard(ctx: Context, exec: ToolExecution) {
   }
   if (exec.name !== 'read' && exec.name !== 'read_image' && exec.name !== 'present') return;
   const args = exec.arguments as { file_path?: unknown; path?: unknown; files?: {path?: unknown}[] };
-  const paths = exec.name === 'present' ? (Array.isArray(args?.files) ? args.files.map(file => file?.path) : []) : [args?.file_path ?? args?.path];
+  const paths = exec.name === 'present'
+    ? (Array.isArray(args?.files) ? args.files.map(file => file?.path) : [])
+    : [args?.file_path, args?.path].filter(p => p !== undefined);
   const wd = ctx.workingDirectory;
   const root = wd.get(exec.agent.session);
   const invalid = 'Only individual project files are available here. Delegate broader inspection.';
   if (!root || wd.host(exec.agent.session) || !paths?.length) return invalid;
   for (const path of paths) {
-    if (typeof path !== 'string' || !path || path.includes('\0')) return invalid;
-    const file = resolve(root, path);
-    try {
-      const stat = statSync(file);
-      if (!stat.isFile() || stat.nlink !== 1 || !isWithinRoots([file], root) || hasSensitiveTargetInRoots([file], root)) return invalid;
-    } catch { return invalid; }
+    if (typeof path !== 'string' || !isPhysicalWorkspaceFile(root, path)) return invalid;
   }
 }
 

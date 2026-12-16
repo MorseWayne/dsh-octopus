@@ -367,7 +367,7 @@ export function resolveToolExposure(
       toolName !== DSH_CALL_TOOL_NAME && toolName !== DSH_DISCOVER_TOOLS_NAME &&
       effective.coordinatorTool(toolName)
     )
-    const mode = !allowed ? 'off' : group.id === 'subagents' ? 'eager' : 'lazy'
+    const mode = !allowed ? 'off' : (group.id === 'subagents' || toolName === 'read') ? 'eager' : 'lazy'
     return { mode, group, replacedNative: false, overridden: false }
   }
   const override = Object.hasOwn(effective.overrides, toolName) ? effective.overrides[toolName] : undefined

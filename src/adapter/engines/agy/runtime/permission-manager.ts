@@ -1,10 +1,6 @@
-import path from 'node:path'
-import { isSensitivePathSegment } from '../../../sandbox/paths.ts'
 export { codexStoreInUse } from '../../../sandbox/paths.ts'
 import {
   hasSensitiveTargetInRoots,
-  isCanonicalCodexAccountPath,
-  isCodexAccountPath,
   isSafeReadTarget,
   isWithinRoots,
 } from '../../../sandbox/path-policy.ts'
@@ -36,8 +32,6 @@ import { terminalFrame } from '../../../../core/agy-terminal-action.ts'
 import { isCoordinatorTool } from '../../../../core/coordinator.ts'
 import { DSH_CALL_TOOL_NAME, DSH_DISCOVER_TOOLS_NAME } from '../../../../core/agy-mcp-tool-policy.ts'
 import { READ_HISTORY_TOOL_NAME } from '../../../../core/agy-types.ts'
-import { coordinatorReadDenials, type CoordinatorReadDenial } from '../../../acp/prompt-diagnostics.ts'
-import { resolveManagedProfilePath } from '../acp/turn-outcome.ts'
 import type { AcpToolCallUpdate, RequestPermissionParams, RequestPermissionResult } from '../../../acp/protocol.ts'
 
 const DIRECT_DSH_MCP_NAME_RE = /^mcp_dsh-tools_[A-Za-z0-9_.:-]+$/
@@ -444,38 +438,6 @@ function isSafeAutoWorkspaceEdit(req: RequestPermissionParams, p: SessionPolicy)
 
 type PermissionDisposition = 'allow' | 'auto-review' | 'ask' | 'deny'
 
-// ACP executes relative paths in the coordinator's private directory. Require the same
-// absolute, physical workspace file in every supplied representation of the request.
-function coordinatorRead(call: AcpToolCallUpdate, root: string): 'allow' | CoordinatorReadDenial {
-  if (call.kind !== 'read' || coordinatorTerminalFrame(call)) return 'blocked'
-  let target: string | undefined
-  for (const raw of [call.rawInput, call.args]) {
-    if (raw === undefined) continue
-    const input = asRecord(raw)
-    if (!input) return 'blocked'
-    const { Path, AbsolutePath, StartLine, EndLine, toolSummary, ...extra } = input
-    const file = Path === undefined ? AbsolutePath : Path
-    if (Object.keys(extra).length || (Path !== undefined && AbsolutePath !== undefined) ||
-        !isValidPathString(file) || !path.isAbsolute(file) || path.normalize(file) !== file || file.endsWith(path.sep) ||
-        /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(file) ||
-        (target !== undefined && target !== file) || (toolSummary !== undefined && typeof toolSummary !== 'string') ||
-        [StartLine, EndLine].some(n => n !== undefined && !(typeof n === 'number' && Number.isSafeInteger(n) && n > 0))) return 'blocked'
-    target = file
-  }
-  if (!target || (call.locations !== undefined && (!Array.isArray(call.locations) ||
-      call.locations.some(loc => loc?.path !== target)))) return 'blocked'
-  const parts = path.relative(root, target).split(path.sep)
-  const workflow = parts.length === 3 && parts[0] === '.github' && parts[1] === 'workflows' &&
-    /^[\w-][\w.-]*\.ya?ml$/.test(parts[2]!)
-  if (parts.some((part, i) => isSensitivePathSegment(part) || (part.startsWith('.') && !(workflow && i === 0)))) return 'blocked'
-
-  let missing = false
-  const file = resolveManagedProfilePath(root, parts, 'file', leaf => { missing = leaf === target })
-  if (file?.path === target && !isCodexAccountPath(target)) return 'allow'
-  // The resolver verified the physical parent. Do not probe the absent leaf again.
-  return missing && !isCanonicalCodexAccountPath(target) ? 'missing_file' : 'blocked'
-}
-
 // Only nested MCP Arguments may carry a shell command to the DSH tool pipeline.
 function coordinatorTerminalFrame(call: AcpToolCallUpdate): boolean {
   return Object.hasOwn(call, 'command') || terminalFrame({ ...call })
@@ -596,13 +558,10 @@ export async function decidePermission(
           !Array.isArray(req.options) || new Set(req.options.map(o => o.optionId)).size !== req.options.length ||
           req.options.some(o => typeof o.optionId !== 'string' || !o.optionId.trim() || o._meta)) return cancelled()
       if (!isInteractionQuestion(req)) {
-        const read = call.name === 'read_file' ? coordinatorRead(call, p.workspaceRoot) : undefined
-        const allowed = read ? read === 'allow' : opts?.hasReverseMcpBridge === true && coordinatorMcp(call)
+        const allowed = opts?.hasReverseMcpBridge === true && coordinatorMcp(call)
         const choice = req.options.filter(o => o.kind === (allowed ? 'allow_once' : 'reject_once'))
         if (choice.length !== 1 || signal.aborted || policyKey(readPolicy()) !== policyKey(p)) return cancelled()
-        const result: RequestPermissionResult = { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } }
-        if (read && read !== 'allow') coordinatorReadDenials.set(result, read)
-        return result
+        return { outcome: { outcome: 'selected', optionId: choice[0]!.optionId } }
       }
       if (!call.toolCallId.slice('interaction_'.length).trim() || coordinatorTerminalFrame(call) ||
           (call.name !== undefined && call.name !== 'ask_question') || !call.title?.trim() ||

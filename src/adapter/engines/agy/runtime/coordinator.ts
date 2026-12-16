@@ -75,9 +75,9 @@ description: Octopus coordinator
 mainAgent: true
 subagent: false
 excludeDefaultComponents: true
-tools: [read_file, ask_question, update_steps]
+tools: [ask_question, update_steps]
 ---
-Coordinate work through the attached DSH tools. Use absolute paths for single-file reads in ${JSON.stringify(workspace)}.
+Coordinate work through the attached DSH tools. Use the dsh-tools read tool for single-file reads in ${JSON.stringify(workspace)}.
 `, { flag: 'wx', mode: 0o600 })
     if (profile?.authMethod === 'oauth-business') {
       writeFileSync(join(cli, 'settings.json'), JSON.stringify({
